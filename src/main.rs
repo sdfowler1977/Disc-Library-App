@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
-#[path="../crates/disc-os-ffi/src/capture.rs"] mod capture;
+mod capture;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 mod dvd_reader;
@@ -11,7 +11,7 @@ mod series;
 #[cfg(any(windows,test))]mod detail;
 mod disc;
 mod reliability;
-#[cfg(windows)] #[path="../crates/disc-os-ffi/src/media.rs"] mod media;
+#[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;

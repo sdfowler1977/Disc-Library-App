@@ -8,3 +8,8 @@ pub mod umask;
 pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
+
+#[cfg(windows)]
+pub mod media_mf;
+#[cfg(windows)]
+pub mod capture_win;

@@ -1,0 +1,189 @@
+//! Media Foundation orchestration over thin safe COM wrappers in disc-os-ffi.
+use disc_os_ffi::media_mf::*;
+pub use disc_os_ffi::media_mf::{probe, Info};
+use std::path::Path;
+type R<T> = Result<T, String>;
+
+fn geometry(i: &Info, height: u32) -> R<((u32, u32), (u32, u32), (u32, u32))> {
+    let (w, h) = i.size;
+    if w < 16 || h < 16 || w > 8192 || h > 4320 {
+        return Err("Unsupported picture size".into());
+    }
+    let par = if i.par.0 == 0 || i.par.1 == 0 {
+        (1, 1)
+    } else {
+        i.par
+    };
+    let mut fps = i.fps;
+    if fps.1 == 0 || fps.0 as f64 / fps.1 as f64 > 120.0 || fps.0 == 0 {
+        return Err("Invalid frame rate".into());
+    }
+    if fps.0 > 1000000 {
+        fps = (
+            (fps.0 as f64 / fps.1 as f64 * 10000.0).round() as u32,
+            10000,
+        )
+    }
+    if height == 0 {
+        return Ok((i.size, par, fps));
+    }
+    let aspect = w as f64 * par.0 as f64 / h as f64 / par.1 as f64;
+    if !(0.25..=4.0).contains(&aspect) {
+        return Err("Invalid aspect ratio".into());
+    }
+    let even = |x: f64| (x * 0.5).round() as u32 * 2;
+    let oh = (height as f64).min(height as f64 * 16.0 / 9.0 / aspect);
+    Ok(((even(oh * aspect), even(oh)), (1, 1), fps))
+}
+pub fn encode(
+    src: &Path,
+    out: &Path,
+    height: u32,
+    hw: bool,
+    detail: bool,
+    quality: crate::quality::Quality,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    let _s = Session::new()?;
+    let r = C::reader(src)?;
+    let i = r.info()?;
+    let (size, par, fps) = geometry(&i, height)?;
+    r.decode()?;
+    let raw = C::ty(VID, NV)?;
+    raw.geometry(size, par, fps)?;
+    r.set(V, &raw)?;
+    let w = C::writer(out, hw)?;
+    let t = C::ty(VID, kind(u32::from_le_bytes(*b"H264")))?;
+    t.geometry(size, par, fps)?;
+    t.u(g(0xad76a80b2d5c4e0bb37564e520137036), 100)?;
+    t.u(BPS, quality.kbps(size.1, false) * 1000)?;
+    let v = w.stream(&t, &r.current(V)?)?;
+    let t = C::ty(AUD, kind(0x1610))?;
+    t.u(CHANNELS, 2)?;
+    t.u(HZ, 48000)?;
+    t.u(BITS, 16)?;
+    t.u(BYTES, 24000)?;
+    let a = w.stream(&t, &r.current(A)?)?;
+    w.begin_writing()?;
+    let mut model = crate::detail::Filter::default();
+    let mut done = [false; 2];
+    let mut first = [None; 2];
+    let mut last = [0i64; 2];
+    let mut count = [0u64; 2];
+    let mut zero = None;
+    while !done[0] || !done[1] {
+        let n = if done[0] || (!done[1] && last[1] < last[0]) {
+            1
+        } else {
+            0
+        };
+        let (sample, ts, flags) = r.read([V, A][n])?;
+        if flags & 2 != 0 {
+            done[n] = true;
+        }
+        if sample.is_null() {
+            if !done[n] && flags & 256 != 0 {
+                last[n] = ts;
+            }
+            continue;
+        }
+        if flags & 32 != 0 && n == 0 && r.current(V)?.ratio(SIZE) != size {
+            return Err("Frame size changed during encoding".into());
+        }
+        first[n].get_or_insert(ts);
+        let start = *zero.get_or_insert(ts);
+        let adj = (ts - start).max(0);
+        if count[n] > 0 && ts < last[n] - 1_000_000 {
+            return Err("Disc timestamps reset. Review title boundaries.".into());
+        }
+        last[n] = ts;
+        count[n] += 1;
+        if detail && n == 0 {
+            sample.pixels(|p| model.process(p, size.0 as usize, size.1 as usize))?;
+        }
+        sample.set_sample_time(adj)?;
+        w.write_sample([v, a][n], &sample)?;
+        if n == 0 && count[n] % 8 == 1 {
+            progress((adj as f32 / i.ticks.max(1) as f32).min(0.999))?
+        }
+    }
+    w.finalize()?;
+    drop(w);
+    if count.contains(&0) || (last[0] - last[1]).abs() > 25_000_000 {
+        return Err(format!("Incomplete audio or video {count:?}"));
+    }
+    let d = (last[0] - first[0].unwrap_or(0)) as f64 / 1e7;
+    if i.ticks as f64 / 1e7 > d * 1.03 + 2.0 {
+        return Err(format!("Short read. Only {d:.1} seconds decoded"));
+    }
+    let check = C::reader(out)?;
+    let result = check.info()?;
+    check.decode()?;
+    if result.size != size
+        || result.audio != 0x1610
+        || result.video != 0x34363248
+        || (result.ticks as f64 / 1e7 - d).abs() > 2.0
+    {
+        return Err(format!("MP4 verification failed {result:?}"));
+    }
+    Ok(format!(
+        "{} × {}   ·   {:.1} s   ·   H.264 / AAC   ·   {} Mbps target",
+        size.0,
+        size.1,
+        result.ticks as f64 / 1e7,
+        quality.kbps(size.1, false) as f32 / 1000.
+    ))
+}
+
+pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()> {
+    let _s = Session::new()?;
+    let r = C::reader(src)?;
+    let i = r.info()?;
+    r.select(ALL, false)?;
+    r.select(V, true)?;
+    let ((w, h), par, fps) = geometry(&i, 360)?;
+    let t = C::ty(VID, NV)?;
+    t.geometry((w, h), par, fps)?;
+    r.set(V, &t)?;
+    let (w, h) = (w as usize, h as usize);
+    let mut first = None;
+    loop {
+        let (sample, ts, f) = r.read(V)?;
+        if f & 2 != 0 {
+            break;
+        }
+        if sample.is_null() {
+            continue;
+        }
+        let start = *first.get_or_insert(ts);
+        let ms = (ts - start) / 10000;
+        if ms > 30000 {
+            break;
+        }
+        let mut buf = vec![0u32; 640 * 360];
+        sample.pixels(|p| {
+            if p.len() < w * h * 3 / 2 {
+                return Err("Preview format unavailable".into());
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let c = p[y * w + x] as i32 - 16;
+                    let uv = w * h + y / 2 * w + (x & !1);
+                    let u = p[uv] as i32 - 128;
+                    let v = p[uv + 1] as i32 - 128;
+                    let k = |f: i32| ((298 * c + f + 128) >> 8).clamp(0, 255) as u32;
+                    buf[(y + (360 - h) / 2) * 640 + x + (640 - w) / 2] =
+                        (k(409 * v) << 16) | (k(-100 * u - 208 * v) << 8) | k(516 * u);
+                }
+            }
+            Ok(())
+        })?;
+        if !frame(buf, ms) {
+            break;
+        }
+    }
+    Ok(())
+}
+pub fn target(i: &Info, h: u32) -> R<(u32, u32)> {
+    Ok(geometry(i, h)?.0)
+}
