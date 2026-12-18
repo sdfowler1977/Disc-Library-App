@@ -11,25 +11,25 @@ mkdir -p "$root/engine" "$root/state" "$config" "$apps"
 active=0
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet disc-library-node; then
     active=1
-    if ! command -v python3 >/dev/null 2>&1; then echo "Stop the idle worker first.";exit 1;fi
-    python3 - "$root" <<'PY'
-import sys,json,pathlib,urllib.request
-root=pathlib.Path(sys.argv[1])
-key=(root/'state/node.key').read_text().strip()
-def call(name,offset):
- b=json.dumps(dict(jsonrpc='2.0',id=1,method='tools/call',params=dict(name=name,arguments=dict(offset=offset,limit=100)))).encode()
- r=urllib.request.Request('http://127.0.0.1:18768/mcp',b,{'Authorization':'Bearer '+key,'Content-Type':'application/json'})
- with urllib.request.urlopen(r,timeout=10)as f:data=json.load(f)['result']
- if data.get('isError'):raise SystemExit('Could not verify idle state')
- return data.get('structuredContent') or json.loads(data['content'][0]['text'])
-jobs=[]
-while True:
- page=call('list_jobs',len(jobs))
- jobs.extend(page['jobs'])
- if len(jobs)>=page['total']:break
- if not page['jobs']:raise SystemExit('Could not read worker queue')
-if any(j['phase'] not in ('Saved','Stopped','Attention') for j in jobs):raise SystemExit('Worker busy. Finish the current jobs before updating.')
-PY
+    client="engine/disc-client"
+    if [ ! -x "$client" ]; then client="$root/engine/disc-client"; fi
+    if [ ! -x "$client" ]; then echo "Stop the idle worker first.";exit 1;fi
+    key=$(cat "$root/state/node.key" 2>/dev/null) || { echo "Could not verify idle state";exit 1; }
+    peer="$root/state/install-check.peer.$$"
+    (umask 077; printf '127.0.0.1:18768\n%s\n' "$key" > "$peer")
+    offset=0
+    while :; do
+        if ! page=$("$client" "$peer" call list_jobs "{\"offset\":$offset,\"limit\":100}" 2>/dev/null); then rm -f "$peer"; echo "Could not verify idle state";exit 1; fi
+        total=$(printf '%s\n' "$page" | sed -n 's/.*"total":\([0-9][0-9]*\).*/\1/p')
+        if [ -z "$total" ]; then rm -f "$peer"; echo "Could not verify idle state";exit 1; fi
+        phases=$(printf '%s\n' "$page" | grep -o '"phase":"[^"]*"' || true)
+        count=$(printf '%s\n' "$page" | grep -o '"phase":' | wc -l)
+        if printf '%s\n' "$phases" | grep -v '^$' | grep -qv '"phase":"\(Saved\|Stopped\|Attention\)"'; then rm -f "$peer"; echo "Worker busy. Finish the current jobs before updating.";exit 1; fi
+        offset=$((offset + count))
+        if [ "$offset" -ge "$total" ]; then break; fi
+        if [ "$count" -eq 0 ]; then rm -f "$peer"; echo "Could not read worker queue";exit 1; fi
+    done
+    rm -f "$peer"
 fi
 backup="$root/backup-$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$backup/engine"
