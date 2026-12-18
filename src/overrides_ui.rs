@@ -75,6 +75,9 @@ impl App {
     }
 
     fn draw_advanced(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        // The Advanced panel covers the page and any dialog under it. Drop their hit regions so
+        // a click on an Advanced control cannot land on a hidden control registered earlier.
+        self.hits.clear();
         c.panel(0, 0, w, h, 0, 0x09111c, 0x09111c);
         let width = 760;
         let ht = match self.page {
