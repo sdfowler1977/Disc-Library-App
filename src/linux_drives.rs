@@ -92,7 +92,7 @@ pub fn drives() -> Vec<Drive> {
         }
     }
     // Explicit mounts also support optical drives passed into a VM or container.
-    let roots_str = crate::overrides::resolve_mount_roots(&crate::queue::Config::load().extra).value;
+    let roots_str = crate::overrides::resolve_mount_roots(&crate::overrides::load_extra_settings()).value;
     if !roots_str.is_empty() {
         let roots = std::ffi::OsString::from(roots_str);
         for root in std::env::split_paths(&roots).filter(|p| p.is_absolute() && p.is_dir()) {

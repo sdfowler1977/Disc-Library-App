@@ -466,6 +466,23 @@ fn read_engines_file(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Load the persisted advanced settings the same way queue::Config::load does,
+/// for binaries (disc-node) that share overrides but do not declare the queue module.
+#[allow(dead_code)]
+pub fn load_extra_settings() -> ExtraSettings {
+    let mut seed = ExtraSettings::default();
+    if env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(s) = fs::read_to_string(default_data_dir().join("settings")) {
+            seed.load_from_lines(s.lines().skip(16));
+        }
+    }
+    let home = resolve_data_dir(&seed).value;
+    let s = fs::read_to_string(home.join("settings")).unwrap_or_default();
+    let mut ex = ExtraSettings::default();
+    ex.load_from_lines(s.lines().skip(16));
+    ex
+}
+
 pub fn resolve_data_dir(extra: &ExtraSettings) -> Resolved<PathBuf> {
     let cli = get_cli_override("data_dir");
     let env_val = env::var("DISC_LIBRARY_DATA").ok();
