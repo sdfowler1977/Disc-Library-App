@@ -1,11 +1,10 @@
-//! Thin Win32 window, GDI text and native shell picker. No web view or GUI framework.
+//! Thin safe wrappers over Win32 window, GDI, clipboard and shell COM calls.
+//! Windowing logic lives in src/win_platform.rs.
 #![allow(non_snake_case)]
-use std::{
-    path::PathBuf,
-    ptr::null,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub type H = isize;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct Rect {
@@ -26,10 +25,11 @@ pub struct Msg {
     y: i32,
     private: u32,
 }
+pub type WindowProc = unsafe extern "system" fn(H, u32, usize, H) -> H;
 #[repr(C)]
 struct Class {
     style: u32,
-    proc: unsafe extern "system" fn(H, u32, usize, H) -> H,
+    proc: WindowProc,
     cls: i32,
     wnd: i32,
     inst: H,
@@ -68,11 +68,11 @@ extern "system" {
     ) -> H;
     fn DefWindowProcW(w: H, m: u32, a: usize, b: H) -> H;
     fn ShowWindow(w: H, n: i32) -> i32;
-    pub fn GetClientRect(w: H, r: *mut Rect) -> i32;
-    pub fn PeekMessageW(m: *mut Msg, w: H, x: u32, y: u32, f: u32) -> i32;
-    pub fn TranslateMessage(m: *const Msg) -> i32;
-    pub fn DispatchMessageW(m: *const Msg) -> H;
-    pub fn GetKeyState(k: i32) -> i16;
+    fn GetClientRect(w: H, r: *mut Rect) -> i32;
+    fn PeekMessageW(m: *mut Msg, w: H, x: u32, y: u32, f: u32) -> i32;
+    fn TranslateMessage(m: *const Msg) -> i32;
+    fn DispatchMessageW(m: *const Msg) -> H;
+    fn GetKeyState(k: i32) -> i16;
     fn GetSystemMetrics(k: i32) -> i32;
     fn GetDpiForSystem() -> u32;
     fn SetProcessDpiAwarenessContext(c: H) -> i32;
@@ -88,6 +88,11 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(f: u32, h: H) -> H;
     fn GetClipboardData(f: u32) -> H;
+    fn DestroyWindow(w: H) -> i32;
+    fn SetForegroundWindow(w: H) -> i32;
+    fn SetFocus(w: H) -> H;
+    fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
+    fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -135,10 +140,12 @@ extern "system" {
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
     fn CoTaskMemFree(p: *mut u16);
 }
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 pub static QUIT: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: H) -> H {
     match m {
         16 | 2 => {
@@ -148,348 +155,40 @@ unsafe extern "system" fn proc(w: H, m: u32, a: usize, b: H) -> H {
         20 => 1,
         36 if b != 0 => {
             let info = b as *mut i32;
-            *info.add(6) = 920;
-            *info.add(7) = 610;
+            // SAFETY: for WM_GETMINMAXINFO (36) Windows passes a valid, writable MINMAXINFO in lParam;
+            // indices 6 and 7 are ptMinTrackSize.x and ptMinTrackSize.y.
+            unsafe {
+                *info.add(6) = 920;
+                *info.add(7) = 610;
+            }
             0
         }
-        _ => DefWindowProcW(w, m, a, b),
+        _ => def_window_proc(w, m, a, b),
     }
 }
-pub fn confirm(w: H, msg: &str) -> bool {
-    unsafe { MessageBoxW(w, wide(msg).as_ptr(), wide("Disc Library").as_ptr(), 0x134) == 6 }
-}
-pub fn clip(w: H, text: Option<&str>) -> String {
-    unsafe {
-        let mut out = String::new();
-        if OpenClipboard(w) == 0 {
-            return out;
-        }
-        if let Some(t) = text {
-            let s = wide(t);
-            let h = GlobalAlloc(2, s.len() * 2);
-            let p = GlobalLock(h);
-            if !p.is_null() {
-                p.copy_from_nonoverlapping(s.as_ptr(), s.len());
-                GlobalUnlock(h);
-                EmptyClipboard();
-                SetClipboardData(13, h);
-            }
-        } else {
-            let h = GetClipboardData(13);
-            let p = GlobalLock(h);
-            if !p.is_null() {
-                let v = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(2048));
-                out = String::from_utf16_lossy(
-                    &v[..v.iter().position(|c| *c == 0).unwrap_or(v.len())],
-                );
-                GlobalUnlock(h);
-            }
-        }
-        CloseClipboard();
-        out
-    }
-}
-pub fn cursor(hand: bool) {
-    unsafe {
-        SetCursor(LoadCursorW(0, if hand { 32649 } else { 32512 }));
-    }
-}
-pub fn start(hidden: bool) -> H {
-    unsafe {
-        CoInitializeEx(std::ptr::null_mut(), 2);
-        SetProcessDpiAwarenessContext(-4);
-        if hidden {
-            return 0;
-        }
-        let inst = GetModuleHandleW(null());
-        let name = wide("DiscLibraryWindow");
-        let class = Class {
-            style: 3,
-            proc,
-            cls: 0,
-            wnd: 0,
-            inst,
-            icon: LoadIconW(inst, 1),
-            cursor: LoadCursorW(0, 32512),
-            bg: 0,
-            menu: 0,
-            name: name.as_ptr(),
-        };
-        RegisterClassW(&class);
-        let sw = GetSystemMetrics(0);
-        let sh = GetSystemMetrics(1);
-        let d = (GetDpiForSystem() as f32 / 96.0)
-            .min(sw as f32 / 1320.)
-            .min(sh as f32 / 900.);
-        let x = (1240. * d) as i32;
-        let y = (818. * d) as i32;
-        let w = CreateWindowExW(
-            0,
-            name.as_ptr(),
-            wide("Disc Library").as_ptr(),
-            0xcf0000,
-            (sw - x) / 2,
-            (sh - y) / 2 - 15,
-            x,
-            y,
-            0,
-            0,
-            inst,
-            0,
-        );
-        DwmSetWindowAttribute(w, 20, &1, 4);
-        DwmSetWindowAttribute(w, 35, &0x170e08, 4);
-        ShowWindow(w, 1);
-        w
-    }
-}
-pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
-    unsafe {
-        let class = [
-            0x9c, 0x5a, 0x1c, 0xdc, 0x8a, 0xe8, 0xde, 0x4d, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20,
-            0xae, 0xf7,
-        ];
-        let iid = [
-            0x88, 0x72, 0x7c, 0xd5, 0xad, 0xd4, 0x68, 0x47, 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32,
-            0xd9, 0x60,
-        ];
-        let mut obj = 0;
-        if CoCreateInstance(class.as_ptr(), 0, 1, iid.as_ptr(), &mut obj) < 0 {
-            return None;
-        }
-        macro_rules! call{($obj:expr,$slot:expr $(,$t:ty=>$v:expr)*)=>{{
- let f:extern "system" fn(H,$($t),*)->i32=std::mem::transmute(*(*($obj as *const *const H)).add($slot));f($obj,$($v),*)
- }}}
-        let mut opts = 0u32;
-        call!(obj,10,*mut u32=>&mut opts);
-        let flag = if folder { 32 } else { 0x1000 };
-        call!(obj,9,u32=>opts|flag|64|0x800|8);
-        call!(obj,17,*const u16=>wide(title).as_ptr());
-        let mut value = None;
-        if call!(obj,3,H=>w) == 0 {
-            let mut item = 0;
-            if call!(obj,20,*mut H=>&mut item) == 0 {
-                let mut p = std::ptr::null_mut();
-                if call!(item,5,u32=>0x80058000,*mut *mut u16=>&mut p) == 0 && !p.is_null() {
-                    let mut len = 0;
-                    while *p.add(len) != 0 {
-                        len += 1
-                    }
-                    value = Some(PathBuf::from(String::from_utf16_lossy(
-                        std::slice::from_raw_parts(p, len),
-                    )));
-                    CoTaskMemFree(p)
-                }
-                call!(item, 2);
-            }
-        }
-        call!(obj, 2);
-        value
-    }
-}
-pub struct Canvas {
-    pub w: i32,
-    pub h: i32,
-    pub scale: f32,
-    dc: H,
-    bitmap: H,
-    old: H,
-    fonts: std::collections::HashMap<(i32, i32), H>,
-    pixels: *mut u32,
-}
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old);
-            DeleteDC(self.dc);
-            DeleteObject(self.bitmap);
-            for f in self.fonts.values() {
-                DeleteObject(*f);
-            }
-        }
-    }
-}
-impl Canvas {
-    pub fn new(w: i32, h: i32) -> Self {
-        unsafe {
-            let dc = CreateCompatibleDC(0);
-            let b = Bmi {
-                size: 40,
-                w,
-                h: -h,
-                planes: 1,
-                bits: 32,
-                ..Default::default()
-            };
-            let mut pixels = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(dc, &b, 0, &mut pixels, 0, 0);
-            assert!(!pixels.is_null());
-            let old = SelectObject(dc, bitmap);
-            SetBkMode(dc, 1);
-            Self {
-                w,
-                h,
-                scale: (w as f32 / 1200.).min(h as f32 / 750.),
-                dc,
-                bitmap,
-                old,
-                fonts: Default::default(),
-                pixels,
-            }
-        }
-    }
-    pub fn px(&self, n: i32) -> i32 {
-        (n as f32 * self.scale).round() as i32
-    }
-    pub fn data(&mut self) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.w * self.h) as usize) }
-    }
-    pub fn flush(&self) {
-        unsafe {
-            GdiFlush();
-        }
-    }
-    pub fn show(&self, w: H) {
-        unsafe {
-            let d = GetDC(w);
-            BitBlt(d, 0, 0, self.w, self.h, self.dc, 0, 0, 0xcc0020);
-            ReleaseDC(w, d);
-        }
-    }
-    pub fn save(&mut self, p: &str) {
-        self.flush();
-        let mut b = b"BM".to_vec();
-        let len = (self.w * self.h * 4) as u32;
-        for v in [
-            54 + len,
-            0,
-            54,
-            40,
-            self.w as u32,
-            (-self.h) as u32,
-            0x00200001,
-            0,
-            len,
-            0,
-            0,
-            0,
-            0,
-        ] {
-            b.extend(v.to_le_bytes())
-        }
-        unsafe {
-            b.extend_from_slice(std::slice::from_raw_parts(
-                self.pixels as *const u8,
-                len as usize,
-            ))
-        }
-        std::fs::write(p, b).unwrap()
-    }
-    pub fn text(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        s: &str,
-        size: i32,
-        bold: bool,
-        color: u32,
-        align: u32,
-    ) {
-        unsafe {
-            let ht = self.px(size);
-            let weight = if bold { 620 } else { 400 };
-            let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
-                CreateFontW(
-                    -ht,
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    5,
-                    0,
-                    wide("Segoe UI").as_ptr(),
-                )
-            });
-            let prev = SelectObject(self.dc, font);
-            SetTextColor(self.dc, color.swap_bytes() >> 8);
-            let mut r = Rect {
-                l: self.px(x),
-                t: self.px(y),
-                r: self.px(x + w),
-                b: self.px(y + h),
-            };
-            DrawTextW(
-                self.dc,
-                wide(s).as_ptr(),
-                -1,
-                &mut r,
-                align | 4 | 32 | 2048 | 0x8000,
-            );
-            SelectObject(self.dc, prev);
-            GdiFlush();
-        }
-    }
-}
-
-#[link(name="user32")]
-extern "system" {
-    fn DestroyWindow(w:H)->i32;
-    fn SetForegroundWindow(w:H)->i32;
-    fn SetFocus(w:H)->H;
-    fn AdjustWindowRect(r:*mut Rect,style:u32,menu:i32)->i32;
-}
-unsafe extern "system" fn dvd_proc(w:H,m:u32,a:usize,b:H)->H{
+unsafe extern "system" fn dvd_proc(w: H, m: u32, a: usize, b: H) -> H {
     match m {
-        16 => { QUIT.store(true,Ordering::Relaxed); 0 },
-        20 => 1,
-        _ => DefWindowProcW(w,m,a,b),
-    }
-}
-pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }
-impl DvdWindow {
-    pub fn create(title:&str, hidden:bool)->Result<Self,String>{
-        unsafe {
-            SetProcessDpiAwarenessContext(-4);
-            let inst=GetModuleHandleW(null());
-            let name=wide("DiscLibraryRemote");
-            let class=Class{ style:3,proc:dvd_proc,cls:0,wnd:0,inst,icon:LoadIconW(inst,1),
-                cursor:LoadCursorW(0,32512),bg:0,menu:0,name:name.as_ptr() };
-            RegisterClassW(&class);
-            let sw=GetSystemMetrics(0);
-            let sh=GetSystemMetrics(1);
-            let scale=(GetDpiForSystem() as f32/96.).min(sw as f32/900.).min(sh as f32/740.);
-            let px=|x:i32|(x as f32*scale).round() as i32;
-            let style=0x02ca0000; // WS_CLIPCHILDREN, caption, minimize and close
-            let mut r=Rect{l:0,t:0,r:px(760),b:px(612)};
-            AdjustWindowRect(&mut r,style,0);
-            let (w,h)=(r.r-r.l,r.b-r.t);
-            QUIT.store(false,Ordering::Relaxed);
-            let hwnd=CreateWindowExW(0,name.as_ptr(),wide(title).as_ptr(),style,
-                (sw-w)/2,(sh-h)/2,w,h,0,0,inst,0);
-            if hwnd==0 { return Err("Could not open DVD controls".into()); }
-            DwmSetWindowAttribute(hwnd,20,&1,4);
-            DwmSetWindowAttribute(hwnd,35,&0x170e08,4);
-            let screen=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("").as_ptr(),
-                0x56000004,px(20),px(58),px(720),px(405),hwnd,0,inst,0);
-            if screen==0 {DestroyWindow(hwnd);return Err("Could not open DVD picture".into());}
-            if !hidden {ShowWindow(hwnd,1);SetForegroundWindow(hwnd);SetFocus(hwnd);}
-            Ok(Self{hwnd,screen,scale})
+        16 => {
+            QUIT.store(true, Ordering::Relaxed);
+            0
         }
+        20 => 1,
+        _ => def_window_proc(w, m, a, b),
     }
-    pub fn focus(&self){unsafe { SetFocus(self.hwnd); }}
 }
-impl Drop for DvdWindow {
-    fn drop(&mut self){unsafe{DestroyWindow(self.hwnd);}}
+pub fn main_window_proc() -> WindowProc {
+    proc
+}
+pub fn dvd_window_proc() -> WindowProc {
+    dvd_proc
 }
 
+pub fn def_window_proc(w: H, m: u32, a: usize, b: H) -> H {
+    // SAFETY: forwards the message parameters exactly as Windows delivered them to the window procedure.
+    unsafe { DefWindowProcW(w, m, a, b) }
+}
+
+// Message loop
 pub fn peek_message(m: &mut Msg) -> bool {
     // SAFETY: m is a valid writable Msg pointer; null HWND and 0..0 filter inspect the calling thread's queue with PM_REMOVE (1).
     unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
@@ -500,23 +199,415 @@ pub fn get_key_state(k: i32) -> i16 {
 }
 pub fn translate_message(m: &Msg) {
     // SAFETY: m is a valid immutable Msg pointer retrieved from PeekMessageW.
-    unsafe { TranslateMessage(m); }
+    unsafe {
+        TranslateMessage(m);
+    }
 }
 pub fn dispatch_message(m: &Msg) {
     // SAFETY: m is a valid immutable Msg pointer retrieved from PeekMessageW.
-    unsafe { DispatchMessageW(m); }
+    unsafe {
+        DispatchMessageW(m);
+    }
 }
 pub fn get_client_rect(w: H) -> Rect {
     let mut r = Rect::default();
     // SAFETY: r is a valid writable Rect pointer; Win32 handles invalid HWND by returning 0 without writing out of bounds.
-    unsafe { GetClientRect(w, &mut r); }
+    unsafe {
+        GetClientRect(w, &mut r);
+    }
     r
 }
 pub fn post_key_message(hwnd: H, key: usize) -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
-    }
     // SAFETY: WM_KEYDOWN (0x100) takes only scalar wParam/lParam values and no pointers.
     unsafe { PostMessageW(hwnd, 0x100, key, 0) != 0 }
+}
+
+// Process and module
+pub fn co_initialize_apartment() {
+    // SAFETY: null reserved pointer and COINIT_APARTMENTTHREADED (2) are valid arguments.
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 2);
+    }
+}
+pub fn set_per_monitor_dpi_aware() {
+    // SAFETY: -4 is the DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 pseudo-handle; no pointers involved.
+    unsafe {
+        SetProcessDpiAwarenessContext(-4);
+    }
+}
+pub fn module_handle() -> H {
+    // SAFETY: null requests the handle of the calling process module.
+    unsafe { GetModuleHandleW(std::ptr::null()) }
+}
+pub fn system_metric(k: i32) -> i32 {
+    // SAFETY: GetSystemMetrics accepts any index and takes no pointers.
+    unsafe { GetSystemMetrics(k) }
+}
+pub fn dpi_for_system() -> u32 {
+    // SAFETY: GetDpiForSystem takes no arguments.
+    unsafe { GetDpiForSystem() }
+}
+
+// Windows
+pub fn load_app_icon(inst: H) -> H {
+    // SAFETY: resource id 1 names the application icon; a missing resource returns null.
+    unsafe { LoadIconW(inst, 1) }
+}
+pub fn load_cursor_id(id: usize) -> H {
+    // SAFETY: null instance with a system cursor id (IDC_*) is valid; no pointers involved.
+    unsafe { LoadCursorW(0, id) }
+}
+pub fn set_cursor(c: H) {
+    // SAFETY: SetCursor accepts a cursor handle or null and takes no pointers.
+    unsafe {
+        SetCursor(c);
+    }
+}
+#[allow(clippy::too_many_arguments)]
+pub fn register_class(name: &[u16], proc: WindowProc, inst: H, icon: H, cursor: H) -> u16 {
+    let class = Class {
+        style: 3,
+        proc,
+        cls: 0,
+        wnd: 0,
+        inst,
+        icon,
+        cursor,
+        bg: 0,
+        menu: 0,
+        name: name.as_ptr(),
+    };
+    // SAFETY: class is a fully initialized WNDCLASSW whose name buffer is NUL-terminated and alive for the call.
+    unsafe { RegisterClassW(&class) }
+}
+#[allow(clippy::too_many_arguments)]
+pub fn create_window(
+    class: &[u16],
+    title: &[u16],
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: H,
+    inst: H,
+) -> H {
+    // SAFETY: class and title are NUL-terminated UTF-16 buffers alive for the call; other arguments are scalars or handles.
+    unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            0,
+            inst,
+            0,
+        )
+    }
+}
+pub fn dwm_set_u32(w: H, attr: u32, value: u32) {
+    // SAFETY: value is a valid u32 and the size 4 matches the attribute's DWORD type.
+    unsafe {
+        DwmSetWindowAttribute(w, attr, &value, 4);
+    }
+}
+pub fn show_window(w: H, n: i32) {
+    // SAFETY: ShowWindow takes a handle and a show command; no pointers involved.
+    unsafe {
+        ShowWindow(w, n);
+    }
+}
+pub fn set_foreground_window(w: H) {
+    // SAFETY: SetForegroundWindow takes a handle; no pointers involved.
+    unsafe {
+        SetForegroundWindow(w);
+    }
+}
+pub fn set_focus(w: H) {
+    // SAFETY: SetFocus takes a handle; no pointers involved.
+    unsafe {
+        SetFocus(w);
+    }
+}
+pub fn destroy_window(w: H) {
+    // SAFETY: DestroyWindow takes a handle; no pointers involved.
+    unsafe {
+        DestroyWindow(w);
+    }
+}
+pub fn adjust_window_rect(r: &mut Rect, style: u32) -> i32 {
+    // SAFETY: r is a valid writable Rect and menu flag 0 means no menu.
+    unsafe { AdjustWindowRect(r, style, 0) }
+}
+
+// Dialogs and clipboard
+pub fn message_box_yes_no(w: H, msg: &str) -> bool {
+    let text = wide(msg);
+    let caption = wide("Disc Library");
+    // SAFETY: text and caption are NUL-terminated UTF-16 buffers alive for the call.
+    unsafe { MessageBoxW(w, text.as_ptr(), caption.as_ptr(), 0x134) == 6 }
+}
+pub fn open_clipboard(w: H) -> bool {
+    // SAFETY: OpenClipboard takes a handle; no pointers involved.
+    unsafe { OpenClipboard(w) != 0 }
+}
+pub fn close_clipboard() {
+    // SAFETY: CloseClipboard takes no arguments and is called after a successful OpenClipboard.
+    unsafe {
+        CloseClipboard();
+    }
+}
+pub fn empty_clipboard() {
+    // SAFETY: EmptyClipboard takes no arguments and is called while the clipboard is open.
+    unsafe {
+        EmptyClipboard();
+    }
+}
+/// Allocate a moveable global block holding a copy of the NUL-terminated UTF-16 text.
+pub fn global_alloc_utf16(s: &[u16]) -> H {
+    // SAFETY: GMEM_MOVEABLE (2) allocation of s.len()*2 bytes; no pointers involved.
+    unsafe { GlobalAlloc(2, s.len() * 2) }
+}
+pub fn set_clipboard_utf16(h: H, s: &[u16]) -> bool {
+    // SAFETY: h is a moveable global block of at least s.len()*2 bytes allocated by global_alloc_utf16.
+    let p = unsafe { GlobalLock(h) };
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: p points to at least s.len() writable u16 elements and does not overlap s.
+    unsafe {
+        p.copy_from_nonoverlapping(s.as_ptr(), s.len());
+        GlobalUnlock(h);
+    }
+    true
+}
+pub fn set_clipboard_data_unicode(h: H) {
+    // SAFETY: h is a moveable global block holding NUL-terminated UTF-16; the clipboard is open and takes ownership.
+    unsafe {
+        SetClipboardData(13, h);
+    }
+}
+/// Read the clipboard CF_UNICODETEXT contents (at most 2048 UTF-16 units, up to the NUL).
+pub fn clipboard_unicode_text() -> Option<String> {
+    // SAFETY: CF_UNICODETEXT (13) returns a global handle or null; the clipboard is open.
+    let h = unsafe { GetClipboardData(13) };
+    // SAFETY: GlobalLock accepts any handle and returns null on failure.
+    let p = unsafe { GlobalLock(h) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: p is locked memory of GlobalSize(h) bytes, so GlobalSize(h)/2 u16 elements are readable.
+    let out = unsafe {
+        let v = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(2048));
+        String::from_utf16_lossy(&v[..v.iter().position(|c| *c == 0).unwrap_or(v.len())])
+    };
+    // SAFETY: h was locked above.
+    unsafe {
+        GlobalUnlock(h);
+    }
+    Some(out)
+}
+
+// Shell file dialog (IFileOpenDialog COM object kept as a raw interface pointer)
+pub fn create_file_open_dialog() -> Option<H> {
+    let class = [
+        0x9c, 0x5a, 0x1c, 0xdc, 0x8a, 0xe8, 0xde, 0x4d, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae,
+        0xf7,
+    ];
+    let iid = [
+        0x88, 0x72, 0x7c, 0xd5, 0xad, 0xd4, 0x68, 0x47, 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9,
+        0x60,
+    ];
+    let mut obj = 0;
+    // SAFETY: class and iid are 16-byte GUIDs (CLSID_FileOpenDialog, IID_IFileOpenDialog) and obj is a valid out pointer.
+    if unsafe { CoCreateInstance(class.as_ptr(), 0, 1, iid.as_ptr(), &mut obj) } < 0 {
+        return None;
+    }
+    Some(obj)
+}
+/// Call COM vtable slot on obj with no extra arguments.
+fn com_slot0(obj: H, slot: usize) -> i32 {
+    // SAFETY: obj is a live COM interface pointer whose first word is its vtable; slot indexes a method with this signature.
+    unsafe {
+        let f: extern "system" fn(H) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj)
+    }
+}
+fn com_slot_u32_out(obj: H, slot: usize, out: &mut u32) -> i32 {
+    // SAFETY: obj is a live COM interface pointer; slot indexes a method taking one u32 out pointer, and out is valid.
+    unsafe {
+        let f: extern "system" fn(H, *mut u32) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj, out)
+    }
+}
+fn com_slot_u32(obj: H, slot: usize, v: u32) -> i32 {
+    // SAFETY: obj is a live COM interface pointer; slot indexes a method taking one u32 scalar.
+    unsafe {
+        let f: extern "system" fn(H, u32) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj, v)
+    }
+}
+fn com_slot_wstr(obj: H, slot: usize, s: &[u16]) -> i32 {
+    // SAFETY: obj is a live COM interface pointer; slot indexes a method taking one NUL-terminated UTF-16 string, and s is NUL-terminated.
+    unsafe {
+        let f: extern "system" fn(H, *const u16) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj, s.as_ptr())
+    }
+}
+fn com_slot_handle(obj: H, slot: usize, w: H) -> i32 {
+    // SAFETY: obj is a live COM interface pointer; slot indexes a method taking one HWND-sized scalar.
+    unsafe {
+        let f: extern "system" fn(H, H) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj, w)
+    }
+}
+fn com_slot_handle_out(obj: H, slot: usize, out: &mut H) -> i32 {
+    // SAFETY: obj is a live COM interface pointer; slot indexes a method taking one interface out pointer, and out is valid.
+    unsafe {
+        let f: extern "system" fn(H, *mut H) -> i32 =
+            std::mem::transmute(*(*(obj as *const *const H)).add(slot));
+        f(obj, out)
+    }
+}
+pub fn dialog_get_options(obj: H) -> u32 {
+    let mut opts = 0u32;
+    com_slot_u32_out(obj, 10, &mut opts);
+    opts
+}
+pub fn dialog_set_options(obj: H, opts: u32) {
+    com_slot_u32(obj, 9, opts);
+}
+pub fn dialog_set_title(obj: H, title: &[u16]) {
+    com_slot_wstr(obj, 17, title);
+}
+pub fn dialog_show(obj: H, owner: H) -> i32 {
+    com_slot_handle(obj, 3, owner)
+}
+pub fn dialog_get_result(obj: H) -> Option<H> {
+    let mut item = 0;
+    if com_slot_handle_out(obj, 20, &mut item) == 0 {
+        Some(item)
+    } else {
+        None
+    }
+}
+pub fn shell_item_display_name(item: H) -> Option<String> {
+    let mut p: *mut u16 = std::ptr::null_mut();
+    // SAFETY: item is a live IShellItem; slot 5 is GetDisplayName(SIGDN, LPWSTR*), and p is a valid out pointer.
+    let hr = unsafe {
+        let f: extern "system" fn(H, u32, *mut *mut u16) -> i32 =
+            std::mem::transmute(*(*(item as *const *const H)).add(5));
+        f(item, 0x80058000, &mut p)
+    };
+    if hr != 0 || p.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    // SAFETY: p is a NUL-terminated UTF-16 string allocated by the shell.
+    let value = unsafe {
+        while *p.add(len) != 0 {
+            len += 1
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    };
+    // SAFETY: p was allocated by the shell and is freed once with CoTaskMemFree.
+    unsafe { CoTaskMemFree(p) }
+    Some(value)
+}
+pub fn com_release(obj: H) {
+    com_slot0(obj, 2);
+}
+
+// GDI canvas
+pub fn create_compatible_dc() -> H {
+    // SAFETY: null creates a memory DC compatible with the screen.
+    unsafe { CreateCompatibleDC(0) }
+}
+/// Create a top-down 32-bit DIB section; returns (bitmap, pixel pointer).
+pub fn create_dib_section_32(dc: H, w: i32, h: i32) -> (H, *mut u32) {
+    let b = Bmi {
+        size: 40,
+        w,
+        h: -h,
+        planes: 1,
+        bits: 32,
+        ..Default::default()
+    };
+    let mut pixels = std::ptr::null_mut();
+    // SAFETY: b is a valid BITMAPINFOHEADER-sized structure and pixels is a valid out pointer.
+    let bitmap = unsafe { CreateDIBSection(dc, &b, 0, &mut pixels, 0, 0) };
+    (bitmap, pixels)
+}
+pub fn select_object(dc: H, o: H) -> H {
+    // SAFETY: dc and o are GDI handles owned by the caller (or previously returned by GDI).
+    unsafe { SelectObject(dc, o) }
+}
+pub fn delete_dc(dc: H) {
+    // SAFETY: dc is a memory DC created by create_compatible_dc and no longer selected into.
+    unsafe {
+        DeleteDC(dc);
+    }
+}
+pub fn delete_object(o: H) {
+    // SAFETY: o is a GDI object owned by the caller and not selected into any DC.
+    unsafe {
+        DeleteObject(o);
+    }
+}
+pub fn set_bk_mode_transparent(dc: H) {
+    // SAFETY: dc is a valid DC; TRANSPARENT (1) is a valid mode.
+    unsafe {
+        SetBkMode(dc, 1);
+    }
+}
+/// Borrow the DIB pixel buffer of w*h pixels.
+pub fn dib_pixels<'a>(pixels: *mut u32, w: i32, h: i32) -> &'a mut [u32] {
+    // SAFETY: pixels comes from CreateDIBSection for a w by h 32-bit bitmap and stays valid until the bitmap is deleted;
+    // callers hold the owning Canvas mutably.
+    unsafe { std::slice::from_raw_parts_mut(pixels, (w * h) as usize) }
+}
+/// Copy the DIB pixel bytes (len bytes) out of the buffer.
+pub fn dib_bytes(pixels: *mut u32, len: usize) -> Vec<u8> {
+    // SAFETY: pixels points to at least len bytes of DIB memory owned by the Canvas.
+    unsafe { std::slice::from_raw_parts(pixels as *const u8, len).to_vec() }
+}
+pub fn gdi_flush() {
+    // SAFETY: GdiFlush takes no arguments.
+    unsafe {
+        GdiFlush();
+    }
+}
+pub fn blit_to_window(w: H, dc: H, width: i32, height: i32) {
+    // SAFETY: w is a window handle and dc is the canvas memory DC; GetDC/ReleaseDC are paired.
+    unsafe {
+        let d = GetDC(w);
+        BitBlt(d, 0, 0, width, height, dc, 0, 0, 0xcc0020);
+        ReleaseDC(w, d);
+    }
+}
+pub fn create_font(height: i32, weight: i32, face: &[u16]) -> H {
+    // SAFETY: face is a NUL-terminated UTF-16 buffer alive for the call; remaining arguments are scalars.
+    unsafe { CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+}
+pub fn set_text_color(dc: H, color: u32) {
+    // SAFETY: dc is a valid DC and color is a COLORREF scalar.
+    unsafe {
+        SetTextColor(dc, color);
+    }
+}
+pub fn draw_text(dc: H, s: &[u16], r: &mut Rect, flags: u32) {
+    // SAFETY: s is a NUL-terminated UTF-16 buffer and r is a valid writable Rect.
+    unsafe {
+        DrawTextW(dc, s.as_ptr(), -1, r, flags);
+    }
 }

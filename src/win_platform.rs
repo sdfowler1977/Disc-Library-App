@@ -1,26 +1,262 @@
-//! Windows windowing and GDI surface bridge over disc-os-ffi.
-pub use disc_os_ffi::platform_win::{
-    clip, confirm, cursor, dispatch_message, get_client_rect, get_key_state, peek_message, pick,
-    post_key_message, start, translate_message, wide, DvdWindow, Msg, Rect, H, QUIT,
+//! Thin Win32 window, GDI text and native shell picker. No web view or GUI framework.
+#![allow(non_snake_case)]
+use disc_os_ffi::platform_win as ffi;
+use std::{
+    path::PathBuf,
+    sync::atomic::Ordering,
 };
+pub use disc_os_ffi::platform_win::{Msg, Rect, H, QUIT};
 
-pub struct Canvas(disc_os_ffi::platform_win::Canvas);
-
+pub fn wide(s: &str) -> Vec<u16> {
+    ffi::wide(s)
+}
+pub fn confirm(w: H, msg: &str) -> bool {
+    ffi::message_box_yes_no(w, msg)
+}
+pub fn clip(w: H, text: Option<&str>) -> String {
+    {
+        let mut out = String::new();
+        if !ffi::open_clipboard(w) {
+            return out;
+        }
+        if let Some(t) = text {
+            let s = wide(t);
+            let h = ffi::global_alloc_utf16(&s);
+            if ffi::set_clipboard_utf16(h, &s) {
+                ffi::empty_clipboard();
+                ffi::set_clipboard_data_unicode(h);
+            }
+        } else {
+            if let Some(text) = ffi::clipboard_unicode_text() {
+                out = text;
+            }
+        }
+        ffi::close_clipboard();
+        out
+    }
+}
+pub fn cursor(hand: bool) {
+    ffi::set_cursor(ffi::load_cursor_id(if hand { 32649 } else { 32512 }));
+}
+pub fn start(hidden: bool) -> H {
+    {
+        ffi::co_initialize_apartment();
+        ffi::set_per_monitor_dpi_aware();
+        if hidden {
+            return 0;
+        }
+        let inst = ffi::module_handle();
+        let name = wide("DiscLibraryWindow");
+        ffi::register_class(
+            &name,
+            ffi::main_window_proc(),
+            inst,
+            ffi::load_app_icon(inst),
+            ffi::load_cursor_id(32512),
+        );
+        let sw = ffi::system_metric(0);
+        let sh = ffi::system_metric(1);
+        let d = (ffi::dpi_for_system() as f32 / 96.0)
+            .min(sw as f32 / 1320.)
+            .min(sh as f32 / 900.);
+        let x = (1240. * d) as i32;
+        let y = (818. * d) as i32;
+        let w = ffi::create_window(
+            &name,
+            &wide("Disc Library"),
+            0xcf0000,
+            (sw - x) / 2,
+            (sh - y) / 2 - 15,
+            x,
+            y,
+            0,
+            inst,
+        );
+        ffi::dwm_set_u32(w, 20, 1);
+        ffi::dwm_set_u32(w, 35, 0x170e08);
+        ffi::show_window(w, 1);
+        w
+    }
+}
+pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
+    {
+        let obj = ffi::create_file_open_dialog()?;
+        let opts = ffi::dialog_get_options(obj);
+        let flag = if folder { 32 } else { 0x1000 };
+        ffi::dialog_set_options(obj, opts | flag | 64 | 0x800 | 8);
+        ffi::dialog_set_title(obj, &wide(title));
+        let mut value = None;
+        if ffi::dialog_show(obj, w) == 0 {
+            if let Some(item) = ffi::dialog_get_result(obj) {
+                if let Some(name) = ffi::shell_item_display_name(item) {
+                    value = Some(PathBuf::from(name));
+                }
+                ffi::com_release(item);
+            }
+        }
+        ffi::com_release(obj);
+        value
+    }
+}
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    pub scale: f32,
+    dc: H,
+    bitmap: H,
+    old: H,
+    fonts: std::collections::HashMap<(i32, i32), H>,
+    pixels: *mut u32,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        ffi::select_object(self.dc, self.old);
+        ffi::delete_dc(self.dc);
+        ffi::delete_object(self.bitmap);
+        for f in self.fonts.values() {
+            ffi::delete_object(*f);
+        }
+    }
+}
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
-        Self(disc_os_ffi::platform_win::Canvas::new(w, h))
+        {
+            let dc = ffi::create_compatible_dc();
+            let (bitmap, pixels) = ffi::create_dib_section_32(dc, w, h);
+            assert!(!pixels.is_null());
+            let old = ffi::select_object(dc, bitmap);
+            ffi::set_bk_mode_transparent(dc);
+            Self {
+                w,
+                h,
+                scale: (w as f32 / 1200.).min(h as f32 / 750.),
+                dc,
+                bitmap,
+                old,
+                fonts: Default::default(),
+                pixels,
+            }
+        }
+    }
+    pub fn px(&self, n: i32) -> i32 {
+        (n as f32 * self.scale).round() as i32
+    }
+    pub fn data(&mut self) -> &mut [u32] {
+        ffi::dib_pixels(self.pixels, self.w, self.h)
+    }
+    pub fn flush(&self) {
+        ffi::gdi_flush();
+    }
+    pub fn show(&self, w: H) {
+        ffi::blit_to_window(w, self.dc, self.w, self.h);
+    }
+    pub fn save(&mut self, p: &str) {
+        self.flush();
+        let mut b = b"BM".to_vec();
+        let len = (self.w * self.h * 4) as u32;
+        for v in [
+            54 + len,
+            0,
+            54,
+            40,
+            self.w as u32,
+            (-self.h) as u32,
+            0x00200001,
+            0,
+            len,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            b.extend(v.to_le_bytes())
+        }
+        b.extend_from_slice(&ffi::dib_bytes(self.pixels, len as usize));
+        std::fs::write(p, b).unwrap()
+    }
+    pub fn text(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        s: &str,
+        size: i32,
+        bold: bool,
+        color: u32,
+        align: u32,
+    ) {
+        {
+            let ht = self.px(size);
+            let weight = if bold { 620 } else { 400 };
+            let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
+                ffi::create_font(-ht, weight, &wide("Segoe UI"))
+            });
+            let prev = ffi::select_object(self.dc, font);
+            ffi::set_text_color(self.dc, color.swap_bytes() >> 8);
+            let mut r = Rect {
+                l: self.px(x),
+                t: self.px(y),
+                r: self.px(x + w),
+                b: self.px(y + h),
+            };
+            ffi::draw_text(self.dc, &wide(s), &mut r, align | 4 | 32 | 2048 | 0x8000);
+            ffi::select_object(self.dc, prev);
+            ffi::gdi_flush();
+        }
     }
 }
 
-impl std::ops::Deref for Canvas {
-    type Target = disc_os_ffi::platform_win::Canvas;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }
+impl DvdWindow {
+    pub fn create(title:&str, hidden:bool)->Result<Self,String>{
+        {
+            ffi::set_per_monitor_dpi_aware();
+            let inst=ffi::module_handle();
+            let name=wide("DiscLibraryRemote");
+            ffi::register_class(&name, ffi::dvd_window_proc(), inst, ffi::load_app_icon(inst), ffi::load_cursor_id(32512));
+            let sw=ffi::system_metric(0);
+            let sh=ffi::system_metric(1);
+            let scale=(ffi::dpi_for_system() as f32/96.).min(sw as f32/900.).min(sh as f32/740.);
+            let px=|x:i32|(x as f32*scale).round() as i32;
+            let style=0x02ca0000; // WS_CLIPCHILDREN, caption, minimize and close
+            let mut r=Rect{l:0,t:0,r:px(760),b:px(612)};
+            ffi::adjust_window_rect(&mut r,style);
+            let (w,h)=(r.r-r.l,r.b-r.t);
+            QUIT.store(false,Ordering::Relaxed);
+            let hwnd=ffi::create_window(&name,&wide(title),style,
+                (sw-w)/2,(sh-h)/2,w,h,0,inst);
+            if hwnd==0 { return Err("Could not open DVD controls".into()); }
+            ffi::dwm_set_u32(hwnd,20,1);
+            ffi::dwm_set_u32(hwnd,35,0x170e08);
+            let screen=ffi::create_window(&wide("STATIC"),&wide(""),
+                0x56000004,px(20),px(58),px(720),px(405),hwnd,inst);
+            if screen==0 {ffi::destroy_window(hwnd);return Err("Could not open DVD picture".into());}
+            if !hidden {ffi::show_window(hwnd,1);ffi::set_foreground_window(hwnd);ffi::set_focus(hwnd);}
+            Ok(Self{hwnd,screen,scale})
+        }
     }
+    pub fn focus(&self){ffi::set_focus(self.hwnd);}
+}
+impl Drop for DvdWindow {
+    fn drop(&mut self){ffi::destroy_window(self.hwnd);}
 }
 
-impl std::ops::DerefMut for Canvas {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
+pub fn peek_message(m: &mut Msg) -> bool {
+    ffi::peek_message(m)
+}
+pub fn get_key_state(k: i32) -> i16 {
+    ffi::get_key_state(k)
+}
+pub fn translate_message(m: &Msg) {
+    ffi::translate_message(m);
+}
+pub fn dispatch_message(m: &Msg) {
+    ffi::dispatch_message(m);
+}
+pub fn get_client_rect(w: H) -> Rect {
+    ffi::get_client_rect(w)
+}
+pub fn post_key_message(hwnd: H, key: usize) -> bool {
+    ffi::post_key_message(hwnd, key)
 }
