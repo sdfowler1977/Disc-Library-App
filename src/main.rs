@@ -19,7 +19,7 @@ mod net;
 mod paint;
 mod quality;
 mod restoration;
-#[path="../crates/disc-os-ffi/src/playback.rs"] mod playback;
+mod playback;
 #[allow(dead_code)] mod dvd_remote;
 mod planner;
 mod queue;

@@ -4,19 +4,12 @@ use serde_json::json;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    ffi::{c_void, CString},
+    ffi::CString,
     fs,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-type P = *mut c_void;
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    #[allow(dead_code)] fn LoadLibraryExW(path: *const u16, file: P, flags: u32) -> P;
-    #[allow(dead_code)] fn GetProcAddress(lib: P, name: *const u8) -> P;
-}
 fn disc_url(root:&Path)->String{
     let name = root.to_string_lossy().replace('\\', "/");
     name.trim_start_matches('/').replace('%',"%25").replace('#',"%23").replace('?',"%3F").replace(' ',"%20")
@@ -263,14 +256,14 @@ pub(crate) fn title_inventory(root:&Path)->R<(Vec<serde_json::Value>,Option<u64>
     }
     Ok((out,unindexed))
 }
-include!("../../../src/auto_feature.rs");
-include!("../../../src/cell_map.rs");
-include!("../../../src/supplement.rs");
+include!("auto_feature.rs");
+include!("cell_map.rs");
+include!("supplement.rs");
 pub(crate) fn single_feature(all:&[serde_json::Value],unknown:Option<u64>)->bool{
     auto_feature(all,unknown).is_some()||mapped_feature(all,unknown).is_some()||menu_pair(all).is_some()
 }
 pub(crate) fn paired_editions(all:&[serde_json::Value],unknown:Option<u64>)->bool{menu_pair(all).is_some()||mapped_feature(all,unknown).is_some()}
-include!("../../../src/batch_reader.rs");
+include!("batch_reader.rs");
 fn counterpart<'a>(
     all: &'a [serde_json::Value],
     base: &serde_json::Value,
@@ -446,126 +439,50 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
         Some(pause)
     }
 }
-unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str) -> R<serde_json::Value> {
-    #[cfg(windows)]
-    let lib={
-    let path = dir.join("libvlc.dll");
-    let utf: Vec<_> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let lib = LoadLibraryExW(utf.as_ptr(), std::ptr::null_mut(), 0x1100);
-    lib};
-    #[cfg(target_os="linux")]
-    let lib={
-        let _=dir;
-        crate::native::init_threads();
-        let h=crate::native::library("libvlc.so.5");
-        if h.is_null(){return Err("Install the system VLC 3 runtime with DVD playback support.".into());}
-        h
-    };
-    #[cfg(target_os="linux")]
-    use crate::native::symbol as GetProcAddress;
-    if lib.is_null() {
-        let err = std::io::Error::last_os_error();
-        #[cfg(windows)]
-        if !interactive && err.raw_os_error() == Some(193) {
-            let all = titles(root)?;
-            let features = menu_features(&all);
-            let title = *features.first().ok_or("No supported DVD title with audio was found.")?;
-            let base = all.iter().find(|v| v["title"] == title).ok_or("Unsupported DVD feature")?;
-            let stream = base["tracks"]
-                .as_array()
-                .and_then(|tracks| {
-                    tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64) && t["role"] == 1)
-                        .or_else(|| tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64)))
-                        .or_else(|| tracks.first())
-                })
-                .and_then(|t| t["stream"].as_i64())
-                .unwrap_or(0) as i32;
-            let mut chosen = select(&all, title as usize, 48512 | (stream & 7))?;
-            prefer_english(&mut chosen);
-            return Ok(chosen);
-        }
-        return Err(format!("Matching VLC runtime required: {err}"));
-    }
-    macro_rules! api {
-        ($n:ident,$t:ty) => {{
-            let p = GetProcAddress(lib, concat!("libvlc_", stringify!($n), "\0").as_ptr());
-            if p.is_null() {
-                return Err(stringify!($n).to_string());
+fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str) -> R<serde_json::Value> {
+    let url = format!("dvd:///{}", disc_url(root));
+    let player = match disc_os_ffi::libvlc::LibVlcPlayer::open(dir, &url, interactive) {
+        Ok(pl) => pl,
+        Err(disc_os_ffi::libvlc::OpenError::WrongArch(msg)) => {
+            #[cfg(windows)]
+            if !interactive {
+                let all = titles(root)?;
+                let features = menu_features(&all);
+                let title = *features.first().ok_or("No supported DVD title with audio was found.")?;
+                let base = all.iter().find(|v| v["title"] == title).ok_or("Unsupported DVD feature")?;
+                let stream = base["tracks"]
+                    .as_array()
+                    .and_then(|tracks| {
+                        tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64) && t["role"] == 1)
+                            .or_else(|| tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64)))
+                            .or_else(|| tracks.first())
+                    })
+                    .and_then(|t| t["stream"].as_i64())
+                    .unwrap_or(0) as i32;
+                let mut chosen = select(&all, title as usize, 48512 | (stream & 7))?;
+                prefer_english(&mut chosen);
+                return Ok(chosen);
             }
-            std::mem::transmute::<P, $t>(p)
-        }};
-    }
-    let init = api!(new, unsafe extern "C" fn(i32, *const *const i8) -> P);
-    let open = api!(media_new_location, unsafe extern "C" fn(P, *const i8) -> P);
-    let create = api!(media_player_new_from_media, unsafe extern "C" fn(P) -> P);
-    let play = api!(media_player_play, unsafe extern "C" fn(P) -> i32);
-    let pause = api!(media_player_set_pause, unsafe extern "C" fn(P,i32));
-    let stop = api!(media_player_stop, unsafe extern "C" fn(P));
-    let release = api!(media_player_release, unsafe extern "C" fn(P));
-    let md_free = api!(media_release, unsafe extern "C" fn(P));
-    let close = api!(release, unsafe extern "C" fn(P));
-    let title = api!(media_player_get_title, unsafe extern "C" fn(P) -> i32);
-    let title_count = api!(media_player_get_title_count, unsafe extern "C" fn(P) -> i32);
-    let chapter = api!(media_player_get_chapter, unsafe extern "C" fn(P) -> i32);
-    let length = api!(media_player_get_length, unsafe extern "C" fn(P) -> i64);
-    let time = api!(media_player_get_time, unsafe extern "C" fn(P) -> i64);
-    let jump = api!(media_player_set_title, unsafe extern "C" fn(P, i32));
-    let nav = api!(media_player_navigate, unsafe extern "C" fn(P, i32));
-    let snap = api!(
-        video_take_snapshot,
-        unsafe extern "C" fn(P, u32, *const i8, u32, u32) -> i32
-    );
-    let audio = api!(audio_get_track, unsafe extern "C" fn(P) -> i32);
-    #[cfg(target_os="linux")]
-    let attach=api!(media_player_set_xwindow,unsafe extern "C" fn(P,u32));
-    #[cfg(windows)]
-    let attach=api!(media_player_set_hwnd, unsafe extern "C" fn(P,isize));
-    let keys=api!(video_set_key_input, unsafe extern "C" fn(P,u32));
-    let mouse=api!(video_set_mouse_input, unsafe extern "C" fn(P,u32));
-    let mut remote=if interactive {Some(crate::dvd_remote::Remote::open(label,cfg!(test))?)}else{None};
-    let args = [
-        "--ignore-config",
-        "--aout=dummy",
-        if interactive {"--no-video-deco"}else{"--vout=dummy"},
-        "--no-video-title-show",
-        "--no-metadata-network-access",
-        "--no-repeat",
-        "--no-loop",
-        "--quiet",
-    ]
-    .map(|s| CString::new(s).unwrap());
-    let ptrs = args.each_ref().map(|v| v.as_ptr());
-    let vlc = init(ptrs.len() as i32, ptrs.as_ptr());
-    if vlc.is_null() {
-        return Err("Unable to initialize playback".into());
-    }
-    let m = open(
-        vlc,
-        cs(&format!(
-            "dvd:///{}",
-            disc_url(root)
-        ))?
-        .as_ptr(),
-    );
-    if m.is_null() {
-        close(vlc);
-        return Err("Unable to open DVD".into());
-    }
-    let p = create(m);
-    md_free(m);
-    if p.is_null() {
-        close(vlc);
-        return Err("No player".into());
-    }
+            return Err(msg);
+        }
+        Err(disc_os_ffi::libvlc::OpenError::Other(msg)) => return Err(msg),
+    };
+    let mut remote = if interactive { Some(crate::dvd_remote::Remote::open(label, cfg!(test))?) } else { None };
+    let p = ();
+    let play = |_: ()| player.play();
+    let pause = |_: (), v: i32| player.set_pause(v);
+    let title = |_: ()| player.title();
+    let title_count = |_: ()| player.title_count();
+    let chapter = |_: ()| player.chapter();
+    let length = |_: ()| player.length();
+    let time = |_: ()| player.time();
+    let jump = |_: (), t: i32| player.set_title(t);
+    let nav = |_: (), n: i32| player.navigate(n);
+    let snap = |_: (), path: &std::ffi::CStr| player.snapshot(path);
+    let audio = |_: ()| player.audio_track();
     let res = (|| -> R<serde_json::Value> {
-        if let Some(r)=remote.as_ref(){
-            attach(p,r.window.screen as _);
-            keys(p,0);
-            mouse(p,1);
+        if let Some(r) = remote.as_ref() {
+            player.attach_screen(r.window.screen as _);
         }
         if play(p) != 0 {
             return Err("Unable to start menu".into());
@@ -634,14 +551,14 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                     if start.elapsed().as_secs()>105{return Err("Test timeout".into());}
                     if requested && t==0 && start.elapsed().as_secs()>=20 && !job.join("test.btn").exists(){
                         let path=cs(&job.join("test-menu.png").display().to_string())?;
-                        if snap(p,0,path.as_ptr(),0,0)==0 {
+                        if snap(p,&path)==0 {
                             fs::write(job.join("test.btn"),b"enter").msg()?;
                             remote.test_key(match mode.as_str() {"cancel"=>27,"next"=>78,_=>13});
                         }
                     }
                     if ready && job.join("test.btn").is_file() && len>1200000 {
                         let path=cs(&job.join("test-opening.png").display().to_string())?;
-                        snap(p,0,path.as_ptr(),0,0);
+                        snap(p,&path);
                         remote.test_key(85);
                     }
                 }
@@ -735,7 +652,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                                     if prior.is_some(){idx["prior_feature"]=json!(true);}
                                     if mapped==Some(target){idx["mapped_feature"]=json!(true);}
                                     if prev.is_some_and(|(clock,s)|now>clock && s==stream) && began.elapsed().as_millis()>=1200 {
-                                        if snap(p,0,cs(&job.join("opening.png").display().to_string())?.as_ptr(),0,0)==0
+                                        if snap(p,&cs(&job.join("opening.png").display().to_string())?)==0
                                             && title(p)==target && audio(p)==stream && length(p)==runtime {
                                             idx["player_ready_s"]=json!(elapsed);
                                             eprintln!("Confirmed main feature {target} at {now} ms, chapter {ch}, audio {stream}");
@@ -780,7 +697,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                             .filter(|idx|idx["cell_layout"]!="mismatch" && idx["duplicate_cells"]!=true
                                 && mapped_title.is_none_or(|n|n==t)){
                             if last_clock>0 && now>last_clock
-                                && snap(p,0,cs(&job.join("opening.png").display().to_string())?.as_ptr(),0,0)==0
+                                && snap(p,&cs(&job.join("opening.png").display().to_string())?)==0
                                 && title(p)==t && length(p)==len && audio(p)==track {
                                 idx["first_play"]=json!(true);
                                 return Ok(idx)
@@ -809,7 +726,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
             if requested && !pressed && t == 0 {
                 let elapsed = since.elapsed().as_secs();
                 if !picture.ready(elapsed, || {
-                    let ok = snap(p, 0, menu_path.as_ptr(), 0, 0) == 0;
+                    let ok = snap(p, &menu_path) == 0;
                     eprintln!("DVD menu picture at {elapsed}s available={ok}");
                     ok
                 }) {
@@ -889,13 +806,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                         now
                     ));
                 }
-                let _ = snap(
-                    p,
-                    0,
-                    cs(&job.join("opening.png").display().to_string())?.as_ptr(),
-                    0,
-                    0,
-                );
+                let _ = snap(p, &cs(&job.join("opening.png").display().to_string())?);
                 let mut idx = select(&all, t as usize, track)?;
                 idx["menu_length_ms"] = json!(len);
                 idx["play_ms"] = json!(now);
@@ -915,13 +826,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                         continue;
                     }
                 }
-                let _ = snap(
-                    p,
-                    0,
-                    cs(&job.join("destination.png").display().to_string())?.as_ptr(),
-                    0,
-                    0,
-                );
+                let _ = snap(p, &cs(&job.join("destination.png").display().to_string())?);
                 if adjacent.is_none() && requested_wide.is_none() && main_length>0 && len>0 && len!=main_length
                     && std::env::var_os("DISC_PLAY_UP").is_none() && title(p)==0 {
                     eprintln!("Different submenu opened. Returning to the main menu to try the adjacent button.");
@@ -952,9 +857,6 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
         }
         Err("Play did not select a feature. No output published.".into())
     })();
-    stop(p);
-    release(p);
-    close(vlc);
     res
 }
 // VLC can exit successfully at a read failure, sometimes even logging EOF.
@@ -1377,7 +1279,7 @@ fn confirmed_title(all: &[serde_json::Value], saved: &serde_json::Value, key: &s
                 !v[field].is_null() && v[field] == saved[field]))
 }
 
-include!("../../../src/audio_route.rs");
+include!("audio_route.rs");
 pub(crate) fn reader_command(exe:&Path,job:&Path,root:&Path,protocol:&str,title:u64,chapter:u64,end:u64,seek_ms:Option<u64>,idx:&serde_json::Value)->R<Command> {
     let source = format!(
         "{protocol}:///{}#{title}:{chapter}-{title}:{end}",
@@ -1472,7 +1374,7 @@ pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
         fresh
         }
     } else {
-        let automatic = if request.exists() { None } else { Some(unsafe { menu(dir,root,&job,false,label) }) };
+        let automatic = if request.exists() { None } else { Some(menu(dir,root,&job,false,label)) };
         // Only the user's DVD menu action can start an interactive player.
         match automatic {
             Some(value) if !request.exists() => value?,
@@ -1480,7 +1382,7 @@ pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
                 if let Some(Err(error)) = other { eprintln!("Automatic selection stopped. {error}"); }
                 if !drives().contains(&drive) { return Err("Disc changed before menu".into()); }
                 fs::write(job.join("manual.open"), "1").msg()?;
-                unsafe { menu(dir,root,&job,true,label)? }
+                menu(dir,root,&job,true,label)?
             }
         }
     };
@@ -1604,7 +1506,7 @@ mod read_tests {
     #[test]
     fn recorded_dvd_boundaries_and_read_failures() {
         let mut totals=[0;3];
-        for (n,line) in include_str!("../../../src/reader_cases.jsonl").lines().enumerate() {
+        for (n,line) in include_str!("reader_cases.jsonl").lines().enumerate() {
             let x:serde_json::Value=serde_json::from_str(line).unwrap();
             let idx=&x["idx"];
             let log=x["log"].as_str().unwrap();
@@ -1849,7 +1751,7 @@ mod read_tests {
         let root = std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
         let job = std::path::PathBuf::from(std::env::var_os("DISC_TEST_MENU_PATH").unwrap());
         fs::create_dir_all(&job).unwrap();
-        let idx = unsafe { menu(&dir, &root, &job, false, "DVD control test") }.unwrap();
+        let idx = menu(&dir, &root, &job, false, "DVD control test").unwrap();
         assert!(idx["expected_ms"].as_u64().unwrap() >= 1200000);
         fs::write(job.join("auto-selection.json"), idx.to_string()).unwrap();
     }
@@ -1901,7 +1803,7 @@ mod read_tests {
         let root=std::path::PathBuf::from(std::env::var_os("DISC_TEST_DRIVE").unwrap());
         let job=std::path::PathBuf::from(std::env::var_os("DISC_TEST_MENU_PATH").unwrap());
         fs::create_dir_all(&job).unwrap();
-        let result=unsafe{menu(&dir,&root,&job,true,"DVD control test")};
+        let result=menu(&dir,&root,&job,true,"DVD control test");
         if std::env::var("DISC_TEST_MENU").unwrap()=="cancel" {
             assert_eq!(result.unwrap_err(),"DVD menu cancelled");
         }else{

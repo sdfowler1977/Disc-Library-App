@@ -13,3 +13,5 @@ pub mod platform_linux;
 pub mod media_mf;
 #[cfg(windows)]
 pub mod capture_win;
+
+pub mod libvlc;
