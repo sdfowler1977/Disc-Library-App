@@ -823,8 +823,55 @@ pub fn resolve_library_scan_queen(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// Environment variables and the CLI override store are process-wide; every test that
+/// reads or changes them holds this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
+#[cfg(test)]
+pub(crate) struct TestDataDir {
+    previous: Option<std::ffi::OsString>,
+    pub(crate) path: PathBuf,
+}
+#[cfg(test)]
+impl TestDataDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        let path = env::temp_dir().join(format!(
+            "disc-library-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let previous = env::var_os("DISC_LIBRARY_DATA");
+        env::set_var("DISC_LIBRARY_DATA", &path);
+        Self { previous, path }
+    }
+}
+#[cfg(test)]
+impl Drop for TestDataDir {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(v) => env::set_var("DISC_LIBRARY_DATA", v),
+            None => env::remove_var("DISC_LIBRARY_DATA"),
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn env_read_lock() -> std::sync::MutexGuard<'static, ()> {
+        super::test_env_lock()
+    }
     use super::*;
 
     #[test]
@@ -1089,11 +1136,6 @@ mod tests {
     }
 
     // Environment variables are process-wide; serialize tests that change them.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    /// Hold while a test resolves values that depend on the alias environment variables.
-    fn env_read_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl EnvGuard {
@@ -1124,7 +1166,7 @@ mod tests {
 
     #[test]
     fn alias_pairs_resolve_the_same_way() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         for (neutral, legacy, which) in [
@@ -1158,7 +1200,7 @@ mod tests {
 
     #[test]
     fn neutral_name_beats_legacy_name_when_both_are_set() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         env::set_var("DISC_PLANNER", "neutral-runner");

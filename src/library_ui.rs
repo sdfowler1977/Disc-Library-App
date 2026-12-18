@@ -915,10 +915,11 @@ impl App {
     }
 }
 
+// Runs offscreen: start(true) creates no window and the layout is drawn on an in-memory canvas.
 #[test]
-#[ignore]
 fn series_library_review_controls() {
-    assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("library-layout");
     let mut a = App::new(start(true));
     let dir = home().join(id()).join("Movies");
     fs::create_dir_all(&dir).unwrap();
