@@ -12,8 +12,11 @@ impl App {
         badge: Option<String>,
         btn_key: &str,
         btn_label: &str,
+        tip: &[String],
+        tips: &mut Vec<(i32, i32, i32, i32, Vec<String>)>,
     ) {
         c.panel(x, y, s, 46, 8, FIELD, if badge.is_some() { AMBER } else { LINE });
+        tips.push((x, y, s - 116, 46, tip.to_vec()));
         c.txt(x + 12, y + 5, s - 130, label, 13, true, WHITE);
         let disp: String = if value.is_empty() {
             "Default".to_owned()
@@ -49,8 +52,11 @@ impl App {
         effective: bool,
         badge: Option<String>,
         key: &str,
+        tip: &[String],
+        tips: &mut Vec<(i32, i32, i32, i32, Vec<String>)>,
     ) {
         c.panel(x, y, s, 42, 8, FIELD, if badge.is_some() { AMBER } else { LINE });
+        tips.push((x, y, s - 74, 42, tip.to_vec()));
         c.txt(x + 12, y + 11, s - 280, label, 13, true, WHITE);
         if let Some(b) = badge {
             c.txt(x + s - 268, y + 12, 195, &b, 12, true, AMBER);
@@ -72,7 +78,10 @@ impl App {
         c.panel(0, 0, w, h, 0, 0x09111c, 0x09111c);
         let width = 760;
         let ht = match self.page {
+            #[cfg(target_os = "linux")]
             Page::Main => 636,
+            #[cfg(not(target_os = "linux"))]
+            Page::Main => 584,
             Page::Connections => 636,
             Page::Details => 260,
             Page::Library => 430,
@@ -97,6 +106,7 @@ impl App {
         let ex = self.edit.extra.clone();
         let hdir = home();
         let mut y = t + 66;
+        let mut tips: Vec<(i32, i32, i32, i32, Vec<String>)> = Vec::new();
 
         match self.page {
             Page::Main => {
@@ -104,67 +114,84 @@ impl App {
                 let r50 = crate::overrides::resolve_data_dir(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#50 Data folder override (DISC_LIBRARY_DATA)",
+                    crate::overrides::LBL_DATA_DIR,
                     &r50.value.display().to_string(),
                     r50.source.badge(),
                     "adv:data_dir", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_LIBRARY_DATA", &r50.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 51: FFmpeg path
                 let r51 = crate::overrides::resolve_engine("DISC_FFMPEG", &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#51 FFmpeg path (DISC_FFMPEG / DVD engines.txt)",
+                    crate::overrides::LBL_VIDEO_ENGINE,
                     &r51.value,
                     r51.source.badge(),
                     "adv:ffmpeg_path", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_FFMPEG, DVD engines.txt", &r51.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 52: VLC path
                 let r52 = crate::overrides::resolve_engine("DISC_VLC", &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#52 VLC path (DISC_VLC / DVD engines.txt)",
+                    crate::overrides::LBL_PLAYBACK_ENGINE,
                     &r52.value,
                     r52.source.badge(),
                     "adv:vlc_path", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_VLC, DVD engines.txt", &r52.source),
+                &mut tips,
                 );
                 y += 52;
-                // Row 59: Mount roots (Linux)
-                let r59 = crate::overrides::resolve_mount_roots(&ex);
-                self.draw_adv_row(
-                    c, x, y, s,
-                    "#59 Mount roots — Linux (DISC_MOUNTS)",
-                    if r59.value.is_empty() { "Auto" } else { &r59.value },
-                    r59.source.badge(),
-                    "adv:mount_roots", "Add root…",
-                );
-                y += 52;
+                #[cfg(target_os = "linux")]
+                {
+                    // Mount roots (Linux builds only)
+                    #[cfg(target_os = "linux")]
+                    let r59 = crate::overrides::resolve_mount_roots(&ex);
+                    self.draw_adv_row(
+                        c, x, y, s,
+                        crate::overrides::LBL_MOUNT_ROOTS,
+                        if r59.value.is_empty() { "Auto" } else { &r59.value },
+                        r59.source.badge(),
+                        "adv:mount_roots", "Add root…",
+                    &crate::overrides::tooltip_lines("DISC_MOUNTS", &r59.source),
+                    &mut tips,
+                    );
+                    y += 52;
+                }
                 // Row 56: Sequential processing
                 let r56 = crate::overrides::resolve_sequential(&ex);
                 self.draw_adv_toggle_row(
                     c, x, y, s,
-                    "#56 Sequential processing (DISC_SEQUENTIAL)",
+                    crate::overrides::LBL_SEQUENTIAL,
                     r56.value,
                     r56.source.badge(),
                     "adv:sequential",
+                &crate::overrides::tooltip_lines("DISC_SEQUENTIAL", &r56.source),
+                &mut tips,
                 );
                 y += 48;
                 // Row 57: Force software encoder
                 let r57 = crate::overrides::resolve_force_software(&ex);
                 self.draw_adv_toggle_row(
                     c, x, y, s,
-                    "#57 Force software encoder (DISC_SOFTWARE / --cpu)",
+                    crate::overrides::LBL_FORCE_SOFTWARE,
                     r57.value,
                     r57.source.badge(),
                     "adv:force_software",
+                &crate::overrides::tooltip_lines("DISC_SOFTWARE, --cpu", &r57.source),
+                &mut tips,
                 );
                 y += 48;
                 // Row 58: Menu navigation Up presses
                 let r58 = crate::overrides::resolve_play_up(&ex);
                 let up_txt = r58.value.map(|n| n.to_string()).unwrap_or_else(|| "Auto (map-based)".into());
                 c.panel(x, y, s, 44, 8, FIELD, if r58.is_overridden() { AMBER } else { LINE });
-                c.txt(x + 12, y + 6, s - 220, "#58 Menu nav Up presses (DISC_PLAY_UP)", 13, true, WHITE);
+                tips.push((x, y, s - 204, 44, crate::overrides::tooltip_lines("DISC_PLAY_UP", &r58.source)));
+                c.txt(x + 12, y + 6, s - 220, crate::overrides::LBL_PLAY_UP, 13, true, WHITE);
                 if let Some(b) = r58.source.badge() {
                     c.txt(x + 12, y + 24, 150, &up_txt, 12, false, SOFT);
                     c.txt(x + 170, y + 24, 240, &b, 12, true, AMBER);
@@ -179,20 +206,24 @@ impl App {
                 let r65 = crate::overrides::resolve_import_source(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#65 Import folder/file (--import)",
+                    crate::overrides::LBL_IMPORT,
                     if r65.value.is_empty() { "Choose source then Run" } else { &r65.value },
                     r65.source.badge(),
                     "adv:import_run", "Run import",
+                &crate::overrides::tooltip_lines("--import", &r65.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 66: --queen-dvd action
                 let r66 = crate::overrides::resolve_queen_dvd_source(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#66 Guided DVD conversion (--queen-dvd)",
+                    crate::overrides::LBL_GUIDED_DVD,
                     if r66.value.is_empty() { "Uses mounted DVD & settings" } else { &r66.value },
                     r66.source.badge(),
                     "adv:queen_dvd_run", "Run DVD",
+                &crate::overrides::tooltip_lines("--queen-dvd", &r66.source),
+                &mut tips,
                 );
                 y += 54;
                 c.txt(x, y + 8, s - 160, "Precedence: CLI > env > config > GUI. Click Apply on Settings to save.", 12, false, SOFT);
@@ -203,83 +234,100 @@ impl App {
                 let r54a = crate::overrides::resolve_planner_runner(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#54 Planner runner (DISC_RLLM)",
+                    crate::overrides::LBL_PLANNER_RUNNER,
                     &r54a.value,
                     r54a.source.badge(),
                     "adv:planner_runner", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_RLLM", &r54a.source),
+                &mut tips,
                 );
                 y += 52;
                 let r54b = crate::overrides::resolve_planner_home(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#54 Planner home (DISC_RLLM_HOME)",
+                    crate::overrides::LBL_PLANNER_HOME,
                     &r54b.value,
                     r54b.source.badge(),
                     "adv:planner_home", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_RLLM_HOME", &r54b.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 55: Planner peer file
                 let r55 = crate::overrides::resolve_planner_peer(&hdir, &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#55 Planner peer file (queen.peer)",
+                    crate::overrides::LBL_PLANNER_PEER,
                     if r55.value.is_empty() { "Absent (local)" } else { &r55.value },
                     r55.source.badge(),
                     "adv:planner_peer", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_PLANNER_PEER, queen.peer", &r55.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 53: FFprobe path (node)
                 let r53 = crate::overrides::resolve_engine("DISC_FFPROBE", &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#53 FFprobe path — node (DISC_FFPROBE)",
+                    crate::overrides::LBL_MEDIA_PROBE,
                     &r53.value,
                     r53.source.badge(),
                     "adv:ffprobe_path", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_FFPROBE, DVD engines.txt", &r53.source),
+                &mut tips,
                 );
                 y += 52;
                 // Row 63: Node home / weights / bind IP / advertise
                 let r63h = crate::overrides::resolve_node_home(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#63 Node home (DISC_NODE_HOME)",
+                    crate::overrides::LBL_NODE_HOME,
                     &r63h.value,
                     r63h.source.badge(),
                     "adv:node_home", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_NODE_HOME", &r63h.source),
+                &mut tips,
                 );
                 y += 52;
                 let r63w = crate::overrides::resolve_node_weights(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#63 Node weights (DISC_WEIGHTS)",
+                    crate::overrides::LBL_NODE_WEIGHTS,
                     &r63w.value,
                     r63w.source.badge(),
                     "adv:node_weights", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_WEIGHTS", &r63w.source),
+                &mut tips,
                 );
                 y += 52;
                 let r63i = crate::overrides::resolve_node_ip(&ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#63 Node bind IP (DISC_NODE_IP)",
+                    crate::overrides::LBL_NODE_IP,
                     if r63i.value.is_empty() { "Loopback" } else { &r63i.value },
                     r63i.source.badge(),
                     "adv:node_ip_toggle", "Cycle IP",
+                &crate::overrides::tooltip_lines("DISC_NODE_IP", &r63i.source),
+                &mut tips,
                 );
                 y += 52;
                 let r63a = crate::overrides::resolve_node_advertise(&ex);
                 self.draw_adv_toggle_row(
                     c, x, y, s,
-                    "#63 Node advertise mDNS (DISC_ADVERTISE)",
+                    crate::overrides::LBL_NODE_ADVERTISE,
                     r63a.value,
                     r63a.source.badge(),
                     "adv:node_advertise",
+                &crate::overrides::tooltip_lines("DISC_ADVERTISE", &r63a.source),
+                &mut tips,
                 );
                 y += 48;
                 // Row 64: Headless MCP server port
                 let r64 = crate::overrides::resolve_serve_port(&ex);
                 let port_txt = r64.value.map(|p| p.to_string()).unwrap_or_else(|| "Auto (18767)".into());
                 c.panel(x, y, s, 46, 8, FIELD, if r64.is_overridden() { AMBER } else { LINE });
-                c.txt(x + 12, y + 6, s - 280, "#64 Headless MCP server port (--serve [port])", 13, true, WHITE);
+                tips.push((x, y, s - 258, 46, crate::overrides::tooltip_lines("DISC_SERVE_PORT, --serve [port]", &r64.source)));
+                c.txt(x + 12, y + 6, s - 280, crate::overrides::LBL_SERVE_PORT, 13, true, WHITE);
                 if let Some(b) = r64.source.badge() {
                     c.txt(x + 12, y + 25, 130, &port_txt, 12, false, SOFT);
                     c.txt(x + 150, y + 25, 220, &b, 12, true, AMBER);
@@ -296,10 +344,12 @@ impl App {
                 let r60 = crate::overrides::resolve_search_peer(&hdir, &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#60 Scene search service peer (search.peer)",
+                    crate::overrides::LBL_SEARCH_PEER,
                     if r60.value.is_empty() { "Absent (skip)" } else { &r60.value },
                     r60.source.badge(),
                     "adv:search_peer", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_SEARCH_PEER, search.peer", &r60.source),
+                &mut tips,
                 );
                 y += 66;
                 c.txt(x, y + 8, s - 160, "Precedence: CLI > env > config > GUI.", 12, false, SOFT);
@@ -310,39 +360,47 @@ impl App {
                 let r61 = crate::overrides::resolve_titles_tsv(&hdir, &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#61 Custom title map (titles.tsv)",
+                    crate::overrides::LBL_TITLES,
                     &r61.value.display().to_string(),
                     r61.source.badge(),
                     "adv:titles_tsv", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_TITLES_TSV, titles.tsv", &r61.source),
+                &mut tips,
                 );
                 y += 56;
                 // Row 62: Bundled catalog / specials overrides
                 let r62a = crate::overrides::resolve_catalog_overrides(&hdir, &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#62 Catalog map override (catalog.tsv)",
+                    crate::overrides::LBL_CATALOG,
                     if r62a.value.is_empty() { "Bundled" } else { &r62a.value },
                     r62a.source.badge(),
                     "adv:catalog_overrides", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_CATALOG_TSV, catalog.tsv", &r62a.source),
+                &mut tips,
                 );
                 y += 56;
                 let r62b = crate::overrides::resolve_specials_overrides(&hdir, &ex);
                 self.draw_adv_row(
                     c, x, y, s,
-                    "#62 Specials map override (specials.tsv)",
+                    crate::overrides::LBL_SPECIALS,
                     if r62b.value.is_empty() { "Bundled" } else { &r62b.value },
                     r62b.source.badge(),
                     "adv:specials_overrides", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_SPECIALS_TSV, specials.tsv", &r62b.source),
+                &mut tips,
                 );
                 y += 56;
                 // Row 67: --library-scan [--queen]
                 let r67 = crate::overrides::resolve_library_scan_queen(&ex);
                 self.draw_adv_toggle_row(
                     c, x, y, s,
-                    "#67 Library scan planner suggestions (--library-scan --queen)",
+                    crate::overrides::LBL_LIBRARY_SCAN,
                     r67.value,
                     r67.source.badge(),
                     "adv:library_scan_queen",
+                &crate::overrides::tooltip_lines("DISC_LIBRARY_SCAN_PLANNER, --library-scan --queen", &r67.source),
+                &mut tips,
                 );
                 y += 54;
                 self.btn(c, x, y, 220, 36, "adv:library_scan_run", "Run library scan", 1);
@@ -350,10 +408,37 @@ impl App {
             }
             _ => {}
         }
+        self.draw_adv_tooltip(c, w, h, &tips);
+    }
+
+    fn draw_adv_tooltip(&mut self, c: &mut Canvas, w: i32, h: i32, tips: &[(i32, i32, i32, i32, Vec<String>)]) {
+        for (tx, ty, tw, th, _) in tips {
+            self.hit(c, *tx, *ty, *tw, *th, "adv:tip");
+        }
+        let (hx, hy) = self.hover;
+        let Some((_, ry, _, rh, lines)) = tips
+            .iter()
+            .find(|(tx, ty, tw, th, _)| hx >= *tx && hx < tx + tw && hy >= *ty && hy < ty + th)
+        else {
+            return;
+        };
+        let tw = lines.iter().map(|l| l.chars().count() as i32 * 7 + 24).max().unwrap_or(120).min(w - 16);
+        let th = lines.len() as i32 * 20 + 12;
+        let tx = hx.clamp(8, (w - tw - 8).max(8));
+        let mut ty = ry + rh + 6;
+        if ty + th > h - 8 {
+            ty = ry - th - 6;
+        }
+        c.panel(tx, ty, tw, th, 8, 0x142539, CYAN);
+        for (i, line) in lines.iter().enumerate() {
+            let color = if i == 0 { WHITE } else { AMBER };
+            c.txt(tx + 12, ty + 6 + i as i32 * 20, tw - 20, line, 12, i > 0, color);
+        }
     }
 
     fn handle_advanced_action(&mut self, key: &str) -> Option<R<()>> {
         match key {
+            "adv:tip" => Some(Ok(())),
             "adv:open" => {
                 self.adv_open = !self.adv_open;
                 Some(Ok(()))
@@ -372,21 +457,21 @@ impl App {
             "adv:ffmpeg_path" => {
                 if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
                     self.edit.extra.ffmpeg_path = p;
-                    self.status = "FFmpeg path updated. Click Save & Apply.".into();
+                    self.status = "Video engine path updated. Click Save & Apply.".into();
                 }
                 Some(Ok(()))
             }
             "adv:vlc_path" => {
                 if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
                     self.edit.extra.vlc_path = p;
-                    self.status = "VLC path updated. Click Save & Apply.".into();
+                    self.status = "Playback engine path updated. Click Save & Apply.".into();
                 }
                 Some(Ok(()))
             }
             "adv:ffprobe_path" => {
                 if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
                     self.edit.extra.ffprobe_path = p;
-                    self.status = "FFprobe path updated. Click Save & Apply.".into();
+                    self.status = "Media probe path updated. Click Save & Apply.".into();
                 }
                 Some(Ok(()))
             }

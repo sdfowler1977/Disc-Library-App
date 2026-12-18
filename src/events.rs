@@ -17,6 +17,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             }
             a.page = Page::Details;
             a.adv_open = true;
+        } else if screen == "tooltip-example" {
+            a.page = Page::Main;
+            a.adv_open = true;
+            // Hover over the "Sequential processing" row (4th row on Windows, 5th on Linux).
+            let top = (750 - if cfg!(target_os = "linux") { 636 } else { 584 }) / 2;
+            let row = if cfg!(target_os = "linux") { 4 } else { 3 };
+            a.hover = (300, top + 66 + row * 52 + 60 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();

@@ -25,11 +25,22 @@ impl OverrideSource {
         )
     }
 
+    /// Plain amber badge text. The exact flag, variable or file is named in the row tooltip.
     pub fn badge(&self) -> Option<String> {
         match self {
-            OverrideSource::Cli(flag) => Some(format!("overridden by CLI {flag}")),
-            OverrideSource::Env(var) => Some(format!("overridden by {var}")),
-            OverrideSource::ConfigFile(name) => Some(format!("overridden by {name}")),
+            OverrideSource::Cli(_) => Some("Set by command line".to_owned()),
+            OverrideSource::Env(_) => Some("Set by environment".to_owned()),
+            OverrideSource::ConfigFile(_) => Some("Set by config file".to_owned()),
+            OverrideSource::Gui | OverrideSource::Default => None,
+        }
+    }
+
+    /// The exact source name (flag, variable or file) when a higher-precedence source wins.
+    pub fn exact_source(&self) -> Option<&str> {
+        match self {
+            OverrideSource::Cli(flag) => Some(flag.as_str()),
+            OverrideSource::Env(var) => Some(var.as_str()),
+            OverrideSource::ConfigFile(name) => Some(name.as_str()),
             OverrideSource::Gui | OverrideSource::Default => None,
         }
     }
@@ -45,6 +56,78 @@ impl<T> Resolved<T> {
     pub fn is_overridden(&self) -> bool {
         self.source.is_overridden()
     }
+}
+
+/// User-visible Advanced labels (DL-103). Plain names only: inventory numbers, environment
+/// variables, command-line flags and file names live in the row tooltip instead.
+pub const LBL_DATA_DIR: &str = "Data folder override";
+pub const LBL_VIDEO_ENGINE: &str = "Video engine path";
+pub const LBL_PLAYBACK_ENGINE: &str = "Playback engine path";
+pub const LBL_MEDIA_PROBE: &str = "Media probe path (node)";
+pub const LBL_PLANNER_RUNNER: &str = "Planner runner";
+pub const LBL_PLANNER_HOME: &str = "Planner home";
+pub const LBL_PLANNER_PEER: &str = "Planner peer";
+pub const LBL_SEQUENTIAL: &str = "Sequential processing";
+pub const LBL_FORCE_SOFTWARE: &str = "Force software encoder";
+pub const LBL_PLAY_UP: &str = "Menu nav Up presses";
+#[cfg(target_os = "linux")]
+pub const LBL_MOUNT_ROOTS: &str = "Mount roots (Linux)";
+pub const LBL_SEARCH_PEER: &str = "Scene search service peer";
+pub const LBL_TITLES: &str = "Custom title map";
+pub const LBL_CATALOG: &str = "Catalog map override";
+pub const LBL_SPECIALS: &str = "Specials map override";
+pub const LBL_NODE_HOME: &str = "Node home";
+pub const LBL_NODE_WEIGHTS: &str = "Node weights";
+pub const LBL_NODE_IP: &str = "Node bind IP";
+pub const LBL_NODE_ADVERTISE: &str = "Node advertise over local network";
+pub const LBL_SERVE_PORT: &str = "Headless server port";
+pub const LBL_IMPORT: &str = "Import folder/file";
+pub const LBL_GUIDED_DVD: &str = "Guided DVD conversion";
+pub const LBL_LIBRARY_SCAN: &str = "Library scan planner suggestions";
+
+/// Every Advanced label that this build can show.
+pub fn advanced_labels() -> Vec<&'static str> {
+    let labels = vec![
+        LBL_DATA_DIR,
+        LBL_VIDEO_ENGINE,
+        LBL_PLAYBACK_ENGINE,
+        LBL_MEDIA_PROBE,
+        LBL_PLANNER_RUNNER,
+        LBL_PLANNER_HOME,
+        LBL_PLANNER_PEER,
+        LBL_SEQUENTIAL,
+        LBL_FORCE_SOFTWARE,
+        LBL_PLAY_UP,
+        LBL_SEARCH_PEER,
+        LBL_TITLES,
+        LBL_CATALOG,
+        LBL_SPECIALS,
+        LBL_NODE_HOME,
+        LBL_NODE_WEIGHTS,
+        LBL_NODE_IP,
+        LBL_NODE_ADVERTISE,
+        LBL_SERVE_PORT,
+        LBL_IMPORT,
+        LBL_GUIDED_DVD,
+        LBL_LIBRARY_SCAN,
+    ];
+    #[cfg(target_os = "linux")]
+    let labels = {
+        let mut labels = labels;
+        labels.push(LBL_MOUNT_ROOTS);
+        labels
+    };
+    labels
+}
+
+/// Hover tooltip for an Advanced row: the sources that can set it, plus the exact
+/// flag, variable or file when a higher-precedence source is overriding the value.
+pub fn tooltip_lines(sources: &str, source: &OverrideSource) -> Vec<String> {
+    let mut lines = vec![format!("Can be set by: {sources}")];
+    if let (Some(badge), Some(exact)) = (source.badge(), source.exact_source()) {
+        lines.push(format!("{badge}: {exact}"));
+    }
+    lines
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -665,7 +748,7 @@ mod tests {
         );
         assert_eq!(r_cli.value, "cli_val");
         assert_eq!(r_cli.source, OverrideSource::Cli("--flag".into()));
-        assert_eq!(r_cli.source.badge().as_deref(), Some("overridden by CLI --flag"));
+        assert_eq!(r_cli.source.badge().as_deref(), Some("Set by command line"));
 
         let r_env = resolve_str(
             None,
@@ -676,7 +759,7 @@ mod tests {
         );
         assert_eq!(r_env.value, "env_val");
         assert_eq!(r_env.source, OverrideSource::Env("DISC_X".into()));
-        assert_eq!(r_env.source.badge().as_deref(), Some("overridden by DISC_X"));
+        assert_eq!(r_env.source.badge().as_deref(), Some("Set by environment"));
 
         let r_cfg = resolve_str(
             None,
@@ -687,7 +770,7 @@ mod tests {
         );
         assert_eq!(r_cfg.value, "cfg_val");
         assert_eq!(r_cfg.source, OverrideSource::ConfigFile("cfg.txt".into()));
-        assert_eq!(r_cfg.source.badge().as_deref(), Some("overridden by cfg.txt"));
+        assert_eq!(r_cfg.source.badge().as_deref(), Some("Set by config file"));
 
         let r_gui = resolve_str(
             None,
@@ -815,5 +898,64 @@ mod tests {
         assert!(!resolve_library_scan_queen(&extra).value);
 
         clear_cli_overrides();
+    }
+    #[test]
+    fn advanced_labels_name_no_model_company_tool_or_inventory_number() {
+        let banned = [
+            "queen", "qwen", "ffmpeg", "vlc", "ffprobe", "lavf", "rllm", "mcp",
+            "disc_", "--", ".tsv", ".txt", ".peer", "#",
+        ];
+        let labels = advanced_labels();
+        assert!(labels.len() >= 22, "expected every Advanced label, got {}", labels.len());
+        for label in labels {
+            let lower = label.to_lowercase();
+            for b in banned {
+                assert!(!lower.contains(b), "label {label:?} contains banned text {b:?}");
+            }
+            assert!(!label.chars().any(|c| c.is_ascii_digit() && label.contains('#')), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn advanced_panel_source_labels_are_clean() {
+        // Every label drawn by the Advanced panels comes from the LBL_* constants above.
+        let ui = include_str!("overrides_ui.rs");
+        for line in ui.lines() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("LBL_") || t.starts_with("self.draw_adv") {
+                let lower = t.to_lowercase();
+                for b in ["queen", "ffmpeg", "ffprobe", "rllm"] {
+                    assert!(!lower.contains(b) || t.contains("adv:"), "ui line leaks {b:?}: {t}");
+                }
+            }
+        }
+        assert!(!ui.contains("\"#5"), "inventory numbers must not appear in Advanced labels");
+        assert!(!ui.contains("\"#6"), "inventory numbers must not appear in Advanced labels");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn mount_roots_row_absent_outside_linux() {
+        assert!(!advanced_labels().iter().any(|l| l.contains("Mount roots")));
+        let ui = include_str!("overrides_ui.rs");
+        let at = ui.find("LBL_MOUNT_ROOTS").expect("mount roots row is referenced behind a cfg gate");
+        let before = &ui[..at];
+        let gate = before.rfind("#[cfg(target_os = \"linux\")]").expect("cfg gate");
+        assert!(before[gate..].lines().count() <= 12, "mount roots row must be gated with cfg(target_os = \"linux\")");
+    }
+
+    #[test]
+    fn plain_badges_and_tooltip_exact_source() {
+        assert_eq!(OverrideSource::Cli("--cpu".into()).badge().as_deref(), Some("Set by command line"));
+        assert_eq!(OverrideSource::Env("DISC_SEQUENTIAL".into()).badge().as_deref(), Some("Set by environment"));
+        assert_eq!(OverrideSource::ConfigFile("titles.tsv".into()).badge().as_deref(), Some("Set by config file"));
+        assert_eq!(OverrideSource::Gui.badge(), None);
+        let t = tooltip_lines("DISC_SEQUENTIAL", &OverrideSource::Env("DISC_SEQUENTIAL".into()));
+        assert_eq!(t, vec!["Can be set by: DISC_SEQUENTIAL".to_string(), "Set by environment: DISC_SEQUENTIAL".to_string()]);
+        let t = tooltip_lines("--cpu", &OverrideSource::Default);
+        assert_eq!(t, vec!["Can be set by: --cpu".to_string()]);
     }
 }
