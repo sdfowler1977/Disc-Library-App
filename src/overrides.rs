@@ -1170,6 +1170,8 @@ mod tests {
 
     #[test]
     fn planner_peer_reads_neutral_file_before_legacy_file() {
+        // Reads CLI overrides and the environment; serialize with tests that change them.
+        let _env_lock = env_read_lock();
         let tmp = env::temp_dir().join(format!("dl103-peer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
