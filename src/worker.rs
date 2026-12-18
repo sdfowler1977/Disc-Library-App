@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 #[path = "disc.rs"]
 mod disc;
+#[cfg(target_os = "linux")]
+#[path = "../crates/disc-os-ffi/src/syscall_linux.rs"]
+mod syscall_linux;
 use disc::*;
 use std::{
     fs::{self, File},
@@ -167,10 +170,7 @@ fn run() -> R<()> {
  let mut now=Instant::now();stage(t,&part,|_,v|{if now.elapsed().as_secs()>=1{println!("{v}");now=Instant::now()}Ok(())})?;
  // Publish without replacing even if another machine wins the race.
  #[cfg(target_os="linux")]{
- use std::os::unix::ffi::OsStrExt;use std::ffi::CString;
- extern "C"{fn syscall(n:i64,...)->i64;}
- let c=|p:&Path|CString::new(p.as_os_str().as_bytes()).map_err(|e|e.to_string());
- let (a,b)=(c(&part)?,c(&end)?);if unsafe{syscall(316,-100i64,a.as_ptr(),-100i64,b.as_ptr(),1i64)}!=0{return Err(std::io::Error::last_os_error().to_string())}
+ syscall_linux::rename_noreplace_syscall(&part,&end).map_err(|e|e.to_string())?;
  }
  #[cfg(not(target_os="linux"))]fs::rename(part,&end).msg()?;
  println!("{}",end.display())},
