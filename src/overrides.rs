@@ -419,6 +419,35 @@ fn engines_lines() -> Option<Vec<String>> {
     Some(text.lines().map(str::to_owned).collect())
 }
 
+/// Neutral DVD engines.txt key for a legacy engines key, if it has one.
+pub fn neutral_engine_key(legacy: &str) -> Option<&'static str> {
+    match legacy {
+        "DISC_FFMPEG" => Some("DISC_VIDEO_ENGINE"),
+        "DISC_VLC" => Some("DISC_PLAYBACK_ENGINE"),
+        "DISC_FFPROBE" => Some("DISC_MEDIA_PROBE"),
+        _ => None,
+    }
+}
+
+/// Looks up an engines key in DVD engines.txt lines, trying the neutral key before the legacy key.
+/// Returns the key that supplied the value.
+pub fn engines_alias_value(lines: &[String], legacy: &str) -> Option<(&'static str, String)> {
+    if let Some(neutral) = neutral_engine_key(legacy) {
+        if let Some(v) = engines_value(lines, neutral) {
+            return Some((neutral, v));
+        }
+    }
+    engines_value(lines, legacy).map(|v| {
+        let name: &'static str = match legacy {
+            "DISC_FFMPEG" => "DISC_FFMPEG",
+            "DISC_VLC" => "DISC_VLC",
+            "DISC_FFPROBE" => "DISC_FFPROBE",
+            _ => "",
+        };
+        (name, v)
+    })
+}
+
 fn engines_value(lines: &[String], key: &str) -> Option<String> {
     lines
         .iter()
@@ -480,10 +509,11 @@ pub fn resolve_engine(key: &str, extra: &ExtraSettings) -> Resolved<String> {
     };
     // DVD engines.txt: neutral key first, legacy key as alias.
     let lines = engines_lines().unwrap_or_default();
-    let (cfg_name, cfg_val) = match engines_value(&lines, neutral) {
-        Some(v) if !neutral.is_empty() => (format!("DVD engines.txt ({neutral})"), Some(v)),
-        _ => (format!("DVD engines.txt ({key})"), engines_value(&lines, key)),
+    let (cfg_key, cfg_val) = match engines_alias_value(&lines, key) {
+        Some((k, v)) => (k, Some(v)),
+        None => (key, None),
     };
+    let cfg_name = format!("DVD engines.txt ({cfg_key})");
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
         Some((env_name, env_val)),
@@ -1200,5 +1230,23 @@ mod tests {
                 "Set by command line: --queen-dvd".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn engines_txt_neutral_key_wins_and_legacy_key_still_works() {
+        let legacy_only: Vec<String> = vec!["DISC_VLC=C:\\legacy\\reader.exe".into(), "DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
+        let both: Vec<String> = vec![
+            "DISC_VLC=C:\\legacy\\reader.exe".into(),
+            "DISC_PLAYBACK_ENGINE=C:\\neutral\\reader.exe".into(),
+            "DISC_FFMPEG=C:\\legacy\\enc.exe".into(),
+            "DISC_VIDEO_ENGINE=C:\\neutral\\enc.exe".into(),
+            "DISC_MEDIA_PROBE=C:\\neutral\\probe.exe".into(),
+        ];
+        assert_eq!(engines_alias_value(&legacy_only, "DISC_VLC"), Some(("DISC_VLC", "C:\\legacy\\reader.exe".to_string())));
+        assert_eq!(engines_alias_value(&legacy_only, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
+        assert_eq!(engines_alias_value(&both, "DISC_VLC"), Some(("DISC_PLAYBACK_ENGINE", "C:\\neutral\\reader.exe".to_string())));
+        assert_eq!(engines_alias_value(&both, "DISC_FFMPEG"), Some(("DISC_VIDEO_ENGINE", "C:\\neutral\\enc.exe".to_string())));
+        assert_eq!(engines_alias_value(&both, "DISC_FFPROBE"), Some(("DISC_MEDIA_PROBE", "C:\\neutral\\probe.exe".to_string())));
+        assert_eq!(engines_alias_value(&legacy_only, "DISC_FFPROBE"), None);
     }
 }

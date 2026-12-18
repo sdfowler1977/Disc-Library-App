@@ -69,7 +69,8 @@ fn engine(key:&str,default:&str)->PathBuf {
     }
     if let Ok(exe)=env::current_exe(){
         if let Ok(data)=fs::read_to_string(exe.with_file_name("DVD engines.txt")){
-            if let Some(p)=data.lines().find_map(|l|l.strip_prefix(&format!("{key}="))).map(|p|PathBuf::from(p.trim())).filter(|p|p.is_absolute()){return p}
+            let lines: Vec<String> = data.lines().map(str::to_owned).collect();
+            if let Some(p)=overrides::engines_alias_value(&lines, key).map(|(_, v)|PathBuf::from(v)).filter(|p|p.is_absolute()){return p}
         }
         if cfg!(windows) {return exe.with_file_name(format!("{default}.exe"))}
     }
@@ -524,6 +525,7 @@ fn worker_roundtrip(){
     }
 }
 fn main() -> R<()> {
+    overrides::apply_env_aliases();
     let extra = load_node_extra();
     let root = PathBuf::from(overrides::resolve_node_home(&extra).value);
     fs::create_dir_all(root.join("jobs")).s()?;
@@ -568,5 +570,24 @@ fn main() -> R<()> {
     println!("Disc node listening on loopback and {ip:?}");
     loop {
         thread::park()
+    }
+}
+
+#[cfg(test)]
+mod node_alias_tests {
+    use super::*;
+
+    #[test]
+    fn engines_txt_with_only_neutral_keys_resolves_in_node_fallback() {
+        let lines: Vec<String> = "DISC_VIDEO_ENGINE=C:\\neutral\\enc.exe\nDISC_PLAYBACK_ENGINE=C:\\neutral\\reader.exe\nDISC_MEDIA_PROBE=C:\\neutral\\probe.exe\n"
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFMPEG").map(|(_, v)| v), Some("C:\\neutral\\enc.exe".to_string()));
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_VLC").map(|(_, v)| v), Some("C:\\neutral\\reader.exe".to_string()));
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFPROBE").map(|(_, v)| v), Some("C:\\neutral\\probe.exe".to_string()));
+        // Legacy-only files keep working.
+        let legacy: Vec<String> = vec!["DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
+        assert_eq!(overrides::engines_alias_value(&legacy, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
     }
 }
