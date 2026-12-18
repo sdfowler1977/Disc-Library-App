@@ -356,10 +356,10 @@ fn hardware_selection_requires_a_successful_probe() {
         );
         assert_eq!(&tried[..], &all[..=i]);
     }
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new("encoder");
     Quality::default().apply_encoder(&mut cmd, NvidiaHq, 1080, true);
     assert!(!cmd.get_args().any(|v| v == "-spatial-aq"));
-    let mut grain = Command::new("ffmpeg");
+    let mut grain = Command::new("encoder");
     Quality::parse("maximum", "grain")
         .unwrap()
         .apply_encoder(&mut grain, NvidiaHq, 2160, true);
