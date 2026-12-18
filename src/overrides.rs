@@ -1310,4 +1310,75 @@ mod tests {
         assert_eq!(engines_alias_value(&both, "DISC_FFPROBE"), Some(("DISC_MEDIA_PROBE", "C:\\neutral\\probe.exe".to_string())));
         assert_eq!(engines_alias_value(&legacy_only, "DISC_FFPROBE"), None);
     }
+
+    #[test]
+    fn override_precedence_cli_env_config_gui_default() {
+        let _lock = super::test_env_lock();
+        let _env = EnvGuard::clear(&["DISC_TITLES_TSV", "DISC_SEQUENTIAL", "DISC_LIBRARY_DATA"]);
+        let data = super::TestDataDir::new("precedence");
+        clear_cli_overrides();
+
+        // Path setting: titles.tsv. Config layer is the titles.tsv file in the data folder.
+        let default_titles = data.path.join("titles.tsv");
+        let mut gui = ExtraSettings::default();
+        let r = resolve_titles_tsv(&data.path, &gui);
+        assert_eq!(r.source, OverrideSource::Default);
+        assert_eq!(r.value, default_titles);
+
+        gui.titles_tsv = "gui-titles.tsv".into();
+        let r = resolve_titles_tsv(&data.path, &gui);
+        assert_eq!(r.source, OverrideSource::Gui);
+        assert_eq!(r.value, PathBuf::from("gui-titles.tsv"));
+
+        fs::write(&default_titles, "KEY\tTitle\n").unwrap();
+        let r = resolve_titles_tsv(&data.path, &gui);
+        assert_eq!(r.source, OverrideSource::ConfigFile("titles.tsv".into()));
+        assert_eq!(r.value, default_titles);
+
+        env::set_var("DISC_TITLES_TSV", "env-titles.tsv");
+        let r = resolve_titles_tsv(&data.path, &gui);
+        assert_eq!(r.source, OverrideSource::Env("DISC_TITLES_TSV".into()));
+        assert_eq!(r.value, PathBuf::from("env-titles.tsv"));
+
+        set_cli_override("titles_tsv", "--titles-tsv", "cli-titles.tsv");
+        let r = resolve_titles_tsv(&data.path, &gui);
+        assert_eq!(r.source, OverrideSource::Cli("--titles-tsv".into()));
+        assert_eq!(r.value, PathBuf::from("cli-titles.tsv"));
+
+        // Peel layers back off in reverse order.
+        clear_cli_overrides();
+        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Env("DISC_TITLES_TSV".into()));
+        env::remove_var("DISC_TITLES_TSV");
+        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::ConfigFile("titles.tsv".into()));
+        fs::remove_file(&default_titles).unwrap();
+        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Gui);
+        gui.titles_tsv.clear();
+        assert_eq!(resolve_titles_tsv(&data.path, &gui).source, OverrideSource::Default);
+
+        // Bool setting: sequential processing. It has no config-file layer; its saved
+        // Advanced value (the settings file) is the GUI layer.
+        let mut gui = ExtraSettings::default();
+        let r = resolve_sequential(&gui);
+        assert_eq!((r.value, r.source), (false, OverrideSource::Default));
+
+        gui.sequential = true;
+        let r = resolve_sequential(&gui);
+        assert_eq!((r.value, r.source), (true, OverrideSource::Gui));
+
+        env::set_var("DISC_SEQUENTIAL", "false");
+        let r = resolve_sequential(&gui);
+        assert_eq!((r.value, r.source), (false, OverrideSource::Env("DISC_SEQUENTIAL".into())));
+
+        set_cli_override("sequential", "--sequential", "true");
+        let r = resolve_sequential(&gui);
+        assert_eq!((r.value, r.source), (true, OverrideSource::Cli("--sequential".into())));
+
+        clear_cli_overrides();
+        assert_eq!(resolve_sequential(&gui).source, OverrideSource::Env("DISC_SEQUENTIAL".into()));
+        env::remove_var("DISC_SEQUENTIAL");
+        assert_eq!(resolve_sequential(&gui).source, OverrideSource::Gui);
+        gui.sequential = false;
+        assert_eq!(resolve_sequential(&gui).source, OverrideSource::Default);
+        clear_cli_overrides();
+    }
 }
