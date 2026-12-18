@@ -1,5 +1,5 @@
 //! Stand-alone Rust Linux companion. Mounted optical media, plus an optional
-//! bridge to an existing local ComfyUI workflow. No shell, uploads or installers.
+//! bridge to an existing local AI workflow. No shell, uploads or installers.
 #![allow(dead_code)]
 #[path = "disc.rs"]
 mod disc;
@@ -102,7 +102,7 @@ fn submit(job: &Path, workflow: &str, port: u16) -> R<()> {
                 return mark(&job.join("complete"), id);
             }
             Some("error") => {
-                return Err("Workflow failed. Inspect the local ComfyUI server.".into())
+                return Err("Workflow failed. Inspect the local workflow server.".into())
             }
             _ => {}
         }
