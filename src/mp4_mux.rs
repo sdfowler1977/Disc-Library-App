@@ -507,7 +507,20 @@ mod tests {
         mp4.extend_from_slice(&box_wrap(b"mdat", &[0u8; 16]));
         ftyp.clear();
 
-        let path = std::env::temp_dir().join("disc_mp4_mux_test.mp4");
+        // Unique per process and call: the disc-library and disc-node test binaries
+        // compile this test too, so a fixed name lets concurrent runs overwrite
+        // each other's file between tagging and probing.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "disc_mp4_mux_test-{}-{}-{}.mp4",
+            std::process::id(),
+            nonce,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::write(&path, &mp4).unwrap();
         tag_mp4_audio_tracks(
             &path,
