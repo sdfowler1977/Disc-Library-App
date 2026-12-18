@@ -644,4 +644,4 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
 }
 
 #[cfg(target_os="linux")]
-include!("linux_drives.rs");
+include!("../../../src/linux_drives.rs");

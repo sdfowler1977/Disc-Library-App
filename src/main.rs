@@ -1,31 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
-mod capture;
+#[path="../crates/disc-os-ffi/src/capture.rs"] mod capture;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 mod dvd_reader;
-mod library;
+#[path="../crates/disc-os-ffi/src/library.rs"] mod library;
 #[allow(dead_code)] mod mp4_mux;
 mod series;
 #[allow(dead_code)] mod sr_engine;
 #[cfg(any(windows,test))]mod detail;
-mod disc;
+#[path="../crates/disc-os-ffi/src/disc.rs"] mod disc;
 mod reliability;
-#[cfg(windows)] mod media;
-#[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
-#[cfg(windows)] #[path="win_platform.rs"] mod native;
-#[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
+#[cfg(windows)] #[path="../crates/disc-os-ffi/src/media.rs"] mod media;
+#[cfg(target_os="linux")] #[path="../crates/disc-os-ffi/src/linux_media.rs"] mod media;
+#[cfg(windows)] #[path="../crates/disc-os-ffi/src/win_platform.rs"] mod native;
+#[cfg(target_os="linux")] #[path="../crates/disc-os-ffi/src/linux_platform.rs"] mod native;
 mod net;
 mod paint;
 mod quality;
 mod restoration;
-mod playback;
-#[allow(dead_code)] mod dvd_remote;
+#[path="../crates/disc-os-ffi/src/playback.rs"] mod playback;
+#[allow(dead_code)] #[path="../crates/disc-os-ffi/src/dvd_remote.rs"] mod dvd_remote;
 mod planner;
-mod queue;
+#[path="../crates/disc-os-ffi/src/queue.rs"] mod queue;
 mod ui;
 fn main() {
-    #[cfg(target_os="linux")] unsafe { extern "C"{fn umask(m:u32)->u32;} umask(0o077); }
+    #[cfg(target_os="linux")] include!("../crates/disc-os-ffi/src/umask.rs");
     let a: Vec<_> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "--serve") {
         if let Err(e) = bridge::headless(a.get(2).and_then(|s| s.parse().ok())) {

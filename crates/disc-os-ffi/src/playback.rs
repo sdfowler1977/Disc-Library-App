@@ -263,14 +263,14 @@ pub(crate) fn title_inventory(root:&Path)->R<(Vec<serde_json::Value>,Option<u64>
     }
     Ok((out,unindexed))
 }
-include!("auto_feature.rs");
-include!("cell_map.rs");
-include!("supplement.rs");
+include!("../../../src/auto_feature.rs");
+include!("../../../src/cell_map.rs");
+include!("../../../src/supplement.rs");
 pub(crate) fn single_feature(all:&[serde_json::Value],unknown:Option<u64>)->bool{
     auto_feature(all,unknown).is_some()||mapped_feature(all,unknown).is_some()||menu_pair(all).is_some()
 }
 pub(crate) fn paired_editions(all:&[serde_json::Value],unknown:Option<u64>)->bool{menu_pair(all).is_some()||mapped_feature(all,unknown).is_some()}
-include!("batch_reader.rs");
+include!("../../../src/batch_reader.rs");
 fn counterpart<'a>(
     all: &'a [serde_json::Value],
     base: &serde_json::Value,
@@ -1377,7 +1377,7 @@ fn confirmed_title(all: &[serde_json::Value], saved: &serde_json::Value, key: &s
                 !v[field].is_null() && v[field] == saved[field]))
 }
 
-include!("audio_route.rs");
+include!("../../../src/audio_route.rs");
 pub(crate) fn reader_command(exe:&Path,job:&Path,root:&Path,protocol:&str,title:u64,chapter:u64,end:u64,seek_ms:Option<u64>,idx:&serde_json::Value)->R<Command> {
     let source = format!(
         "{protocol}:///{}#{title}:{chapter}-{title}:{end}",
@@ -1604,7 +1604,7 @@ mod read_tests {
     #[test]
     fn recorded_dvd_boundaries_and_read_failures() {
         let mut totals=[0;3];
-        for (n,line) in include_str!("reader_cases.jsonl").lines().enumerate() {
+        for (n,line) in include_str!("../../../src/reader_cases.jsonl").lines().enumerate() {
             let x:serde_json::Value=serde_json::from_str(line).unwrap();
             let idx=&x["idx"];
             let log=x["log"].as_str().unwrap();

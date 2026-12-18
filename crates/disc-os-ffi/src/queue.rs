@@ -142,7 +142,7 @@ pub fn lookup(label: &str) -> String {
     for row in custom
         .lines()
         .rev()
-        .chain(include_str!("../catalog.tsv").lines())
+        .chain(include_str!("../../../catalog.tsv").lines())
     {
         if let Some((k, v)) = row.split_once('\t') {
             if k.eq_ignore_ascii_case(label) {
@@ -853,20 +853,20 @@ impl Job {
     }
 }
 static READER: Mutex<()> = Mutex::new(());
-#[path="recovery.rs"]
+#[path="../../../src/recovery.rs"]
 mod recovery;
 pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
 include!("dvd_queue.rs");
-include!("english_repair.rs");
-include!("batch.rs");
-include!("preserve.rs");
+include!("../../../src/english_repair.rs");
+include!("../../../src/batch.rs");
+include!("../../../src/preserve.rs");
 #[cfg(test)]
-#[path="library_tests.rs"]
+#[path="../../../src/library_tests.rs"]
 mod library_tests;
-#[path="chapter_rescue.rs"]
+#[path="../../../src/chapter_rescue.rs"]
 mod chapter_rescue;
 pub use chapter_rescue::resume_chapters;
-include!("job_status.rs");
+include!("../../../src/job_status.rs");
 fn read_job(dir: &Path) -> Option<Job> {
     let key = dir.file_name()?.to_str()?.to_string();
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit() || b == b'-') {

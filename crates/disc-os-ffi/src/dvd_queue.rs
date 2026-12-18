@@ -120,7 +120,7 @@ fn timing_retry(error: &str) -> bool {
         || error.starts_with("Picture count mismatch:")
 }
 
-include!("automatic.rs");
+include!("../../../src/automatic.rs");
 #[cfg(test)]
 #[test]
 fn eject_checks_original_volume_and_waits_for_removal(){

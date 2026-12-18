@@ -1,11 +1,11 @@
 #[allow(dead_code)] mod disc_optical;
-#[allow(dead_code)] mod disc;
+#[allow(dead_code)] #[path="../crates/disc-os-ffi/src/disc.rs"] mod disc;
 #[allow(dead_code)] mod restoration;
 use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
-#[cfg(windows)] #[allow(dead_code)] mod media;
+#[cfg(windows)] #[allow(dead_code)] #[path="../crates/disc-os-ffi/src/media.rs"] mod media;
 #[cfg(windows)] use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};
