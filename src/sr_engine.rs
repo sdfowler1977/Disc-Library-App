@@ -516,7 +516,20 @@ mod tests {
         })
         .to_string();
         let hdr_bytes = hdr.as_bytes();
-        let dir = std::env::temp_dir().join("disc_sr_engine_test");
+        // Unique per process and call: the disc-library and disc-node test binaries
+        // compile this test too, so a fixed directory lets a concurrent run delete
+        // or race this one's model file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "disc_sr_engine_test-{}-{}-{}",
+            std::process::id(),
+            nonce,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("mini.safetensors");
         {
