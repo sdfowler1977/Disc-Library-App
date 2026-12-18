@@ -560,7 +560,7 @@ impl CaptureHandle {
         }
 
         /// Drain available WASAPI loopback audio and return stereo 16-bit PCM resampled to 48 kHz.
-        fn read_stereo_48k_pcm(&self) -> Vec<u8> {
+        fn read_stereo_48k_pcm(&self, resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>) -> Vec<u8> {
             let mut stereo_src: Vec<i16> = Vec::new();
             loop {
                 let mut pkt_len = 0u32;
@@ -878,7 +878,7 @@ impl CaptureHandle {
 
                 // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to QPC wall-clock
                 let mut pcm = if let Some(ref wa) = wasapi {
-                    wa.read_stereo_48k_pcm()
+                    wa.read_stereo_48k_pcm(resample_stereo_i16)
                 } else {
                     Vec::new()
                 };

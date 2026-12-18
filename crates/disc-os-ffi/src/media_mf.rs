@@ -6,7 +6,7 @@ type P = *mut std::ffi::c_void;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct G(u32, u16, u16, [u8; 8]);
-const fn g(v: u128) -> G {
+pub const fn g(v: u128) -> G {
     G(
         (v >> 96) as u32,
         (v >> 80) as u16,
@@ -14,7 +14,7 @@ const fn g(v: u128) -> G {
         (v as u64).to_be_bytes(),
     )
 }
-const fn kind(id: u32) -> G {
+pub const fn kind(id: u32) -> G {
     G(id, 0, 16, [128, 0, 0, 170, 0, 56, 155, 113])
 }
 pub const MAJOR: G = g(0x48eba18ef8c94687bf110a74c9f96a8f);
@@ -23,11 +23,11 @@ pub const SIZE: G = g(0x1652c33dd6b24012b83472030849a37d);
 pub const RATE: G = g(0xc459a2e83d2c4e44b132fee5156c7bb0);
 pub const PAR: G = g(0xc6376a1e8d0a4027be456d9a0ad39bb6);
 const INT: G = g(0xe2724bb8e6764806b4b2a8d6efb44ccd);
-const BPS: G = g(0x20332624fb0d4d9ebd0dcbf6786c102e);
-const CHANNELS: G = g(0x37e48bf5645e4c5b89deada9e29b696a);
+pub const BPS: G = g(0x20332624fb0d4d9ebd0dcbf6786c102e);
+pub const CHANNELS: G = g(0x37e48bf5645e4c5b89deada9e29b696a);
 pub const HZ: G = g(0x5faeeae702904c319e8ac534f68d9dba);
 pub const BITS: G = g(0xf2deb57f40fa4764aa33ed4f2d1ff669);
-const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
+pub const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
 const PROCESS: G = g(0x0f81da2cb5374672a8b2a681b17307a3);
 pub const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 pub const DUR: G = g(0x6c990d33bb8e477a85980d5d96fcd88a);
@@ -35,7 +35,7 @@ pub const VID: G = kind(0x73646976);
 pub const AUD: G = kind(0x73647561);
 pub const V: u32 = 0xfffffffc;
 pub const A: u32 = 0xfffffffd;
-const ALL: u32 = 0xfffffffe;
+pub const ALL: u32 = 0xfffffffe;
 #[link(name = "mfplat")]
 extern "system" {
     fn MFStartup(ver: u32, flags: u32) -> i32;
