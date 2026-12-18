@@ -1,3 +1,4 @@
+#[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod disc;
 #[allow(dead_code)] mod restoration;
 use restoration::Quality;

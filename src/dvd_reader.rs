@@ -69,53 +69,49 @@ pub fn decode_dvd_time_ms(bytes: &[u8]) -> u64 {
     (h * 3600 + m * 60 + s) * 1000 + (frames * 1000 / fps)
 }
 
-/// Parse audio tracks from a VTS_xx_0.IFO buffer.
+fn resolved_to_ifo_track(r: crate::disc_optical::ifo::ResolvedAudioTrack) -> IfoAudioTrack {
+    let codec = match r.track.coding {
+        crate::disc_optical::ifo::AudioCoding::Ac3 => "ac3",
+        crate::disc_optical::ifo::AudioCoding::Mpeg1
+        | crate::disc_optical::ifo::AudioCoding::Mpeg2Ext => "mpeg",
+        crate::disc_optical::ifo::AudioCoding::Lpcm => "lpcm",
+        crate::disc_optical::ifo::AudioCoding::Dts => "dts",
+        crate::disc_optical::ifo::AudioCoding::Unknown(_) => "other",
+    }
+    .to_string();
+    IfoAudioTrack {
+        index: r.track.index as usize,
+        codec,
+        language: r.track.language,
+        channels: r.track.channels,
+        stream_id: r.substream_id,
+    }
+}
+
+/// Parse audio tracks from a VTS_xx_0.IFO buffer using the owned disc-optical IFO parser
+/// and PGC 1 audio stream control table.
+#[allow(dead_code)]
 pub fn parse_vts_audio_tracks(ifo: &[u8]) -> R<Vec<IfoAudioTrack>> {
-    if ifo.len() < 0x244 || &ifo[0..12] != b"DVDVIDEO-VTS" {
-        return Err("Not a valid VTS_xx_0.IFO header".into());
-    }
-    let count = (be16(ifo, 0x202)? as usize).min(8);
-    let mut tracks = Vec::with_capacity(count);
-    for i in 0..count {
-        let base = 0x204 + i * 8;
-        let b0 = ifo[base];
-        let b1 = ifo[base + 1];
-        let codec_id = (b0 >> 5) & 0x07;
-        let codec = match codec_id {
-            0 => "ac3",
-            2 | 3 => "mpeg",
-            4 => "lpcm",
-            6 => "dts",
-            _ => "other",
-        }
-        .to_string();
-        let channels = (b1 & 0x07) + 1;
-        let lang_type = (b0 >> 2) & 0x03;
-        let language = if lang_type == 1 && ifo[base + 2].is_ascii_alphabetic() && ifo[base + 3].is_ascii_alphabetic() {
-            String::from_utf8_lossy(&ifo[base + 2..base + 4]).to_ascii_lowercase()
-        } else {
-            "und".into()
-        };
-        let stream_id = match codec_id {
-            0 => 0x80 + i as u8,
-            6 => 0x88 + i as u8,
-            4 => 0xA0 + i as u8,
-            _ => 0xC0 + i as u8,
-        };
-        tracks.push(IfoAudioTrack {
-            index: i,
-            codec,
-            language,
-            channels,
-            stream_id,
-        });
-    }
-    Ok(tracks)
+    let resolved = crate::disc_optical::ifo::parse_vts_audio_map(ifo)?;
+    Ok(resolved.into_iter().map(resolved_to_ifo_track).collect())
+}
+
+/// Select the default audio track from a VTS_xx_0.IFO buffer (e.g. "en" for English main).
+#[allow(dead_code)]
+pub fn select_default_vts_audio(
+    ifo: &[u8],
+    preferred_lang: &str,
+) -> R<Option<crate::disc_optical::ifo::ResolvedAudioTrack>> {
+    let resolved = crate::disc_optical::ifo::parse_vts_audio_map(ifo)?;
+    Ok(crate::disc_optical::ifo::select_default_audio_track(&resolved, preferred_lang).cloned())
 }
 
 /// Parse a PGC (1-based) from VTS_xx_0.IFO to obtain cell sector spans and audio tracks.
 pub fn parse_vts_pgc(ifo: &[u8], title_set: u8, pgc_num: usize) -> R<IfoPgc> {
-    let audio_tracks = parse_vts_audio_tracks(ifo)?;
+    let audio_tracks = crate::disc_optical::ifo::parse_vts_audio_map_for_pgc(ifo, pgc_num)?
+        .into_iter()
+        .map(resolved_to_ifo_track)
+        .collect();
     let pgci_sector = be32(ifo, 0xCC)? as usize;
     let pgci_off = pgci_sector * 2048;
     if pgci_off + 8 > ifo.len() {
@@ -369,5 +365,61 @@ mod tests {
         let mut css = clear;
         css[20] = 0xB0;
         assert!(sector_is_css_scrambled(&css));
+    }
+
+    #[test]
+    fn owned_ifo_pgc_audio_map_and_english_main_default() {
+        let vts = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            angles: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio16x9,
+            audio_tracks: vec![
+                crate::disc_optical::ifo::AudioTrack {
+                    index: 0,
+                    coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                    channels: 6,
+                    language: "en".into(),
+                    role: crate::disc_optical::ifo::AudioRole::Normal,
+                },
+                crate::disc_optical::ifo::AudioTrack {
+                    index: 1,
+                    coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                    channels: 6,
+                    language: "en".into(),
+                    role: crate::disc_optical::ifo::AudioRole::VisuallyImpaired,
+                },
+                crate::disc_optical::ifo::AudioTrack {
+                    index: 2,
+                    coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                    channels: 6,
+                    language: "es".into(),
+                    role: crate::disc_optical::ifo::AudioRole::Normal,
+                },
+                crate::disc_optical::ifo::AudioTrack {
+                    index: 3,
+                    coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                    channels: 6,
+                    language: "fr".into(),
+                    role: crate::disc_optical::ifo::AudioRole::Normal,
+                },
+            ],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    first_sector: 0,
+                    last_sector: 100,
+                    duration_secs: 10,
+                    vob_id: 1,
+                    cell_id: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let ifo = crate::disc_optical::ifo::build_vts_ifo(&vts);
+        let picked = select_default_vts_audio(&ifo, "en").unwrap().unwrap();
+        assert_eq!(picked.track.language, "en");
+        assert_eq!(picked.track.channels, 6);
+        assert_eq!(picked.track.role, crate::disc_optical::ifo::AudioRole::Normal);
+        assert_eq!(picked.substream_id, 0x80);
     }
 }

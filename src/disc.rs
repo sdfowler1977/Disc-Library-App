@@ -336,9 +336,10 @@ fn bcd(b: u8) -> u64 {
 }
 /// Map the actual selected program chain, never the longest VOB or a menu.
 pub fn recovery_title(root:&Path,set:usize,chain:usize,ifo:&[u8])->Option<Title>{
-    if !(1..=99).contains(&set) || chain==0 || !ifo.starts_with(b"DVDVIDEO-VTS"){return None}
+    if !(1..=99).contains(&set) || chain==0 {return None}
+    let pgc_count = crate::disc_optical::ifo::vts_pgc_count(ifo).ok()?;
     let table=take(ifo,204,4)?*2048;
-    if table==0 || chain>take(ifo,table,2)?{return None}
+    if table==0 || chain>pgc_count{return None}
     let p=table+take(ifo,table+12+8*(chain-1),4)?;
     let cells=*ifo.get(p+3)? as usize;
     let row=p+take(ifo,p+232,2)?;
@@ -510,8 +511,9 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             let mut found = false;
             if let Some(b) = names.get(&format!("{base}_0.IFO")).and_then(|p| small(p)) {
                 let table = take(&b, 204, 4).unwrap_or(0) * 2048;
-                if table != 0 && b.starts_with(b"DVDVIDEO-VTS") {
-                    for i in 0..take(&b, table, 2).unwrap_or(0).min(512) {
+                if table != 0 && crate::disc_optical::ifo::vts_pgc_count(&b).is_ok() {
+                    let pgc_count = crate::disc_optical::ifo::vts_pgc_count(&b).unwrap_or(0);
+                    for i in 0..pgc_count.min(512) {
                         if let Some(t) = dvd_pgc(&b, table, i, &files, n) {
                             found = true;
                             if !list.iter().any(|x| x.parts == t.parts) {

@@ -1,0 +1,805 @@
+use std::fs;
+use std::path::Path;
+
+pub const SECTOR_SIZE: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectRatio {
+    Ratio4x3,
+    Ratio16x9,
+}
+
+impl AspectRatio {
+    pub fn label(self) -> &'static str {
+        match self {
+            AspectRatio::Ratio4x3 => "4:3",
+            AspectRatio::Ratio16x9 => "16:9",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCoding {
+    Ac3,
+    Mpeg1,
+    Mpeg2Ext,
+    Lpcm,
+    Dts,
+    Unknown(u8),
+}
+
+impl AudioCoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioCoding::Ac3 => "AC-3",
+            AudioCoding::Mpeg1 => "MPEG-1",
+            AudioCoding::Mpeg2Ext => "MPEG-2",
+            AudioCoding::Lpcm => "LPCM",
+            AudioCoding::Dts => "DTS",
+            AudioCoding::Unknown(_) => "Unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioRole {
+    Unspecified,
+    Normal,
+    VisuallyImpaired,
+    DirectorsComments,
+    AltDirectorsComments,
+}
+
+impl AudioRole {
+    pub fn code(self) -> u8 {
+        match self {
+            AudioRole::Unspecified => 0,
+            AudioRole::Normal => 1,
+            AudioRole::VisuallyImpaired => 2,
+            AudioRole::DirectorsComments => 3,
+            AudioRole::AltDirectorsComments => 4,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Self {
+        match c {
+            1 => AudioRole::Normal,
+            2 => AudioRole::VisuallyImpaired,
+            3 => AudioRole::DirectorsComments,
+            4 => AudioRole::AltDirectorsComments,
+            _ => AudioRole::Unspecified,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioRole::Unspecified => "unspecified",
+            AudioRole::Normal => "main",
+            AudioRole::VisuallyImpaired => "visually-impaired",
+            AudioRole::DirectorsComments => "commentary",
+            AudioRole::AltDirectorsComments => "alt-commentary",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub index: u8,
+    pub coding: AudioCoding,
+    pub channels: u8,
+    pub language: String,
+    pub role: AudioRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellSpec {
+    pub vob_id: u16,
+    pub cell_id: u8,
+    pub first_sector: u32,
+    pub last_sector: u32,
+    pub duration_secs: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgcSpec {
+    pub chapters: u16,
+    pub cells: Vec<CellSpec>,
+    pub vm_commands: Vec<[u8; 8]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtsSpec {
+    pub vts_number: u8,
+    pub aspect: AspectRatio,
+    pub angles: u8,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub pgcs: Vec<PgcSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleSummary {
+    pub title_number: u16,
+    pub vts_number: u8,
+    pub vts_title_number: u8,
+    pub chapters: u16,
+    pub angles: u8,
+    pub aspect: AspectRatio,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub cell_count: u8,
+    pub vm_command_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DvdSummary {
+    pub titles: Vec<TitleSummary>,
+    pub menu_vm_commands: Vec<[u8; 8]>,
+}
+
+fn to_bcd(v: u8) -> u8 {
+    ((v / 10) << 4) | (v % 10)
+}
+
+fn encode_dvd_time(total_secs: u32) -> [u8; 4] {
+    let h = ((total_secs / 3600) % 99) as u8;
+    let m = ((total_secs / 60) % 60) as u8;
+    let s = (total_secs % 60) as u8;
+    // Top 2 bits of byte 3 = 0b11 (30 fps NTSC)
+    [to_bcd(h), to_bcd(m), to_bcd(s), 0xC0]
+}
+
+fn read_u16_be(buf: &[u8], off: usize) -> Result<u16, String> {
+    if off + 2 > buf.len() {
+        return Err(format!("IFO read_u16 out of bounds at 0x{off:X}"));
+    }
+    Ok(u16::from_be_bytes([buf[off], buf[off + 1]]))
+}
+
+fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, String> {
+    if off + 4 > buf.len() {
+        return Err(format!("IFO read_u32 out of bounds at 0x{off:X}"));
+    }
+    Ok(u32::from_be_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+    ]))
+}
+
+/// Writes a spec-compliant VIDEO_TS.IFO (DVDVIDEO-VMG) with TT_SRPT and VMGM menu VM commands.
+pub fn build_vmg_ifo(vts_list: &[VtsSpec], menu_vm_commands: &[[u8; 8]]) -> Vec<u8> {
+    // Sector 0: VMGI_MAT (2048 bytes)
+    // Sector 1: TT_SRPT (2048 bytes)
+    // Sector 2: VMGM_PGCI_UT (2048 bytes) carrying menu VM commands
+    let mut buf = vec![0u8; 3 * SECTOR_SIZE];
+    buf[0..12].copy_from_slice(b"DVDVIDEO-VMG");
+    buf[0x0C..0x10].copy_from_slice(&2u32.to_be_bytes()); // last sector of VMG
+    buf[0x1C..0x20].copy_from_slice(&2u32.to_be_bytes()); // last sector of VMGI
+    buf[0x20..0x22].copy_from_slice(&0x0011u16.to_be_bytes()); // spec 1.1
+    buf[0x26..0x28].copy_from_slice(&1u16.to_be_bytes()); // volume count
+    buf[0x28..0x2A].copy_from_slice(&1u16.to_be_bytes()); // volume number
+    buf[0x2A] = 1; // side ID
+    buf[0x3E..0x40].copy_from_slice(&(vts_list.len() as u16).to_be_bytes()); // VTS count
+    buf[0xC4..0xC8].copy_from_slice(&1u32.to_be_bytes()); // sector pointer to TT_SRPT
+    buf[0xC8..0xCC].copy_from_slice(&2u32.to_be_bytes()); // sector pointer to VMGM_PGCI_UT
+
+    // Sector 1: TT_SRPT
+    let tt_base = SECTOR_SIZE;
+    let mut entries: Vec<(u8, u8, u16, u8)> = Vec::new();
+    for vts in vts_list {
+        for (pgc_idx, pgc) in vts.pgcs.iter().enumerate() {
+            entries.push((vts.vts_number, (pgc_idx + 1) as u8, pgc.chapters, vts.angles));
+        }
+    }
+    let nr_titles = entries.len() as u16;
+    let tt_end = (8 + entries.len() * 12 - 1) as u32;
+    buf[tt_base..tt_base + 2].copy_from_slice(&nr_titles.to_be_bytes());
+    buf[tt_base + 4..tt_base + 8].copy_from_slice(&tt_end.to_be_bytes());
+    for (idx, &(vts_num, vts_ttn, chapters, angles)) in entries.iter().enumerate() {
+        let e = tt_base + 8 + idx * 12;
+        buf[e] = 0x3C; // playback type: sequential
+        buf[e + 1] = angles.max(1);
+        buf[e + 2..e + 4].copy_from_slice(&chapters.to_be_bytes());
+        buf[e + 6] = vts_num;
+        buf[e + 7] = vts_ttn;
+    }
+
+    // Sector 2: VMGM_PGCI_UT with 1 LU ("en") and 1 menu PGC holding menu_vm_commands
+    let ut_base = 2 * SECTOR_SIZE;
+    buf[ut_base..ut_base + 2].copy_from_slice(&1u16.to_be_bytes()); // nr_of_lus = 1
+    let cmd_bytes = menu_vm_commands.len() * 8;
+    let ut_end = (16 + 16 + 0xEC + 8 + cmd_bytes - 1) as u32;
+    buf[ut_base + 4..ut_base + 8].copy_from_slice(&ut_end.to_be_bytes());
+    // LU entry at +8 (8 bytes): lang "en", offset to LU table = 16
+    buf[ut_base + 8..ut_base + 10].copy_from_slice(b"en");
+    buf[ut_base + 12..ut_base + 16].copy_from_slice(&16u32.to_be_bytes());
+    // LU table at +16: nr_of_srp = 1, end_byte, SRP at +24 pointing to PGC at +32 (offset 16 from LU)
+    let lu_base = ut_base + 16;
+    buf[lu_base..lu_base + 2].copy_from_slice(&1u16.to_be_bytes());
+    buf[lu_base + 4..lu_base + 8].copy_from_slice(&((16 + 0xEC + 8 + cmd_bytes - 1) as u32).to_be_bytes());
+    buf[lu_base + 8] = 0x82; // entry PGC, title menu
+    buf[lu_base + 12..lu_base + 16].copy_from_slice(&16u32.to_be_bytes());
+    // Menu PGC at lu_base + 16
+    let pgc_base = lu_base + 16;
+    buf[pgc_base + 0xE4..pgc_base + 0xE6].copy_from_slice(&0xECu16.to_be_bytes()); // command_tbl_offset
+    let cmd_base = pgc_base + 0xEC;
+    buf[cmd_base..cmd_base + 2].copy_from_slice(&(menu_vm_commands.len() as u16).to_be_bytes()); // nr_of_pre
+    buf[cmd_base + 2..cmd_base + 4].copy_from_slice(&0u16.to_be_bytes()); // nr_of_post
+    buf[cmd_base + 4..cmd_base + 6].copy_from_slice(&0u16.to_be_bytes()); // nr_of_cell
+    buf[cmd_base + 6..cmd_base + 8].copy_from_slice(&((8 + cmd_bytes - 1) as u16).to_be_bytes());
+    for (i, cmd) in menu_vm_commands.iter().enumerate() {
+        let p = cmd_base + 8 + i * 8;
+        buf[p..p + 8].copy_from_slice(cmd);
+    }
+
+    buf
+}
+
+/// Writes a spec-compliant VTS_XX_0.IFO (DVDVIDEO-VTS) with VTSI_MAT, VTS_PTT_SRPT, and VTS_PGCIT.
+pub fn build_vts_ifo(vts: &VtsSpec) -> Vec<u8> {
+    // Sector 0: VTSI_MAT
+    // Sector 1: VTS_PTT_SRPT
+    // Sector 2..: VTS_PGCIT
+    let pgcit_bytes = build_vts_pgcit(vts);
+    let pgcit_sectors = pgcit_bytes.len().div_ceil(SECTOR_SIZE).max(1);
+    let total_sectors = 2 + pgcit_sectors;
+    let mut buf = vec![0u8; total_sectors * SECTOR_SIZE];
+
+    buf[0..12].copy_from_slice(b"DVDVIDEO-VTS");
+    buf[0x0C..0x10].copy_from_slice(&((total_sectors - 1) as u32).to_be_bytes());
+    buf[0x1C..0x20].copy_from_slice(&((total_sectors - 1) as u32).to_be_bytes());
+    buf[0x20..0x22].copy_from_slice(&0x0011u16.to_be_bytes());
+    buf[0xC8..0xCC].copy_from_slice(&1u32.to_be_bytes()); // VTS_PTT_SRPT sector
+    buf[0xCC..0xD0].copy_from_slice(&2u32.to_be_bytes()); // VTS_PGCIT sector
+
+    // VTS video attributes at 0x200 (2 bytes):
+    // bits 15..14 = 01 (MPEG-2), bits 13..12 = 00 (NTSC), bits 11..10 = aspect (00 = 4:3, 11 = 16:9)
+    let aspect_bits: u16 = match vts.aspect {
+        AspectRatio::Ratio4x3 => 0b00 << 10,
+        AspectRatio::Ratio16x9 => 0b11 << 10,
+    };
+    let video_attr: u16 = (0b01 << 14) | aspect_bits;
+    buf[0x200..0x202].copy_from_slice(&video_attr.to_be_bytes());
+
+    // VTS audio stream count at 0x202 (u16), VTS_AST_ATR at 0x204 (8 bytes each, up to 8 tracks)
+    let audio_count = vts.audio_tracks.len().min(8) as u16;
+    buf[0x202..0x204].copy_from_slice(&audio_count.to_be_bytes());
+    for (i, tr) in vts.audio_tracks.iter().take(8).enumerate() {
+        let a = 0x204 + i * 8;
+        let coding_bits: u8 = match tr.coding {
+            AudioCoding::Ac3 => 0,
+            AudioCoding::Mpeg1 => 2,
+            AudioCoding::Mpeg2Ext => 3,
+            AudioCoding::Lpcm => 4,
+            AudioCoding::Dts => 6,
+            AudioCoding::Unknown(c) => c & 0x07,
+        };
+        // Byte 0: coding (bits 7..5) | lang_type = 01 (bits 3..2)
+        buf[a] = (coding_bits << 5) | (0b01 << 2);
+        // Byte 1: channels - 1 (bits 2..0)
+        buf[a + 1] = tr.channels.saturating_sub(1) & 0x07;
+        // Bytes 2..4: ISO 639-1 language code
+        let lang_bytes = tr.language.as_bytes();
+        buf[a + 2] = *lang_bytes.first().unwrap_or(&b'e');
+        buf[a + 3] = *lang_bytes.get(1).unwrap_or(&b'n');
+        // Byte 5: code extension (role)
+        buf[a + 5] = tr.role.code();
+    }
+
+    // Sector 1: VTS_PTT_SRPT
+    let ptt_base = SECTOR_SIZE;
+    let nr_pgcs = vts.pgcs.len() as u16;
+    buf[ptt_base..ptt_base + 2].copy_from_slice(&nr_pgcs.to_be_bytes());
+    let mut data_off = 8 + (vts.pgcs.len() * 4);
+    for (i, pgc) in vts.pgcs.iter().enumerate() {
+        let ptr_pos = ptt_base + 8 + i * 4;
+        buf[ptr_pos..ptr_pos + 4].copy_from_slice(&(data_off as u32).to_be_bytes());
+        for ch in 1..=pgc.chapters {
+            let entry_pos = ptt_base + data_off;
+            buf[entry_pos..entry_pos + 2].copy_from_slice(&((i + 1) as u16).to_be_bytes()); // pgcn
+            buf[entry_pos + 2..entry_pos + 4].copy_from_slice(&ch.to_be_bytes()); // pgn
+            data_off += 4;
+        }
+    }
+    buf[ptt_base + 4..ptt_base + 8].copy_from_slice(&((data_off - 1) as u32).to_be_bytes());
+
+    // Sector 2..: VTS_PGCIT
+    buf[2 * SECTOR_SIZE..2 * SECTOR_SIZE + pgcit_bytes.len()].copy_from_slice(&pgcit_bytes);
+    buf
+}
+
+fn build_vts_pgcit(vts: &VtsSpec) -> Vec<u8> {
+    let nr = vts.pgcs.len();
+    let header_len = 8 + nr * 8;
+    let mut out = vec![0u8; header_len];
+    out[0..2].copy_from_slice(&(nr as u16).to_be_bytes());
+
+    for (i, pgc) in vts.pgcs.iter().enumerate() {
+        let pgc_off = out.len();
+        let srp = 8 + i * 8;
+        out[srp] = 0x80 | ((i + 1) as u8 & 0x7F); // entry PGC for title i+1
+        out[srp + 4..srp + 8].copy_from_slice(&(pgc_off as u32).to_be_bytes());
+
+        // Fixed PGC header is 0xEC bytes
+        let mut pgc_buf = vec![0u8; 0xEC];
+        pgc_buf[2] = pgc.chapters as u8; // nr_of_programs
+        pgc_buf[3] = pgc.cells.len() as u8; // nr_of_cells
+        let total_secs: u32 = pgc.cells.iter().map(|c| u32::from(c.duration_secs)).sum();
+        pgc_buf[4..8].copy_from_slice(&encode_dvd_time(total_secs));
+
+        // Command table
+        if !pgc.vm_commands.is_empty() {
+            let cmd_off = pgc_buf.len() as u16;
+            pgc_buf[0xE4..0xE6].copy_from_slice(&cmd_off.to_be_bytes());
+            let cmd_bytes = pgc.vm_commands.len() * 8;
+            pgc_buf.extend_from_slice(&(pgc.vm_commands.len() as u16).to_be_bytes());
+            pgc_buf.extend_from_slice(&0u16.to_be_bytes());
+            pgc_buf.extend_from_slice(&0u16.to_be_bytes());
+            pgc_buf.extend_from_slice(&((8 + cmd_bytes - 1) as u16).to_be_bytes());
+            for cmd in &pgc.vm_commands {
+                pgc_buf.extend_from_slice(cmd);
+            }
+        }
+
+        // Cell playback info table (24 bytes per cell)
+        let c_pb_off = pgc_buf.len() as u16;
+        pgc_buf[0xE8..0xEA].copy_from_slice(&c_pb_off.to_be_bytes());
+        for cell in &pgc.cells {
+            let mut c = [0u8; 24];
+            c[4..8].copy_from_slice(&encode_dvd_time(u32::from(cell.duration_secs)));
+            c[8..12].copy_from_slice(&cell.first_sector.to_be_bytes());
+            c[20..24].copy_from_slice(&cell.last_sector.to_be_bytes());
+            pgc_buf.extend_from_slice(&c);
+        }
+
+        // Cell position info table (4 bytes per cell)
+        let c_pos_off = pgc_buf.len() as u16;
+        pgc_buf[0xEA..0xEC].copy_from_slice(&c_pos_off.to_be_bytes());
+        for cell in &pgc.cells {
+            pgc_buf.extend_from_slice(&cell.vob_id.to_be_bytes());
+            pgc_buf.push(0);
+            pgc_buf.push(cell.cell_id);
+        }
+
+        out.extend_from_slice(&pgc_buf);
+    }
+
+    let end_byte = (out.len() - 1) as u32;
+    out[4..8].copy_from_slice(&end_byte.to_be_bytes());
+    out
+}
+
+fn parse_vts_ifo(bytes: &[u8]) -> Result<(AspectRatio, Vec<AudioTrack>, Vec<(u8, usize)>), String> {
+    if bytes.len() < SECTOR_SIZE || &bytes[0..12] != b"DVDVIDEO-VTS" {
+        return Err("invalid VTS IFO magic".to_string());
+    }
+    let video_attr = read_u16_be(bytes, 0x200)?;
+    let aspect = match (video_attr >> 10) & 0x03 {
+        0b11 => AspectRatio::Ratio16x9,
+        _ => AspectRatio::Ratio4x3,
+    };
+
+    let audio_count = (read_u16_be(bytes, 0x202)? as usize).min(8);
+    let mut audio_tracks = Vec::with_capacity(audio_count);
+    for i in 0..audio_count {
+        let a = 0x204 + i * 8;
+        let b0 = bytes[a];
+        let b1 = bytes[a + 1];
+        let coding = match (b0 >> 5) & 0x07 {
+            0 => AudioCoding::Ac3,
+            2 => AudioCoding::Mpeg1,
+            3 => AudioCoding::Mpeg2Ext,
+            4 => AudioCoding::Lpcm,
+            6 => AudioCoding::Dts,
+            other => AudioCoding::Unknown(other),
+        };
+        let channels = (b1 & 0x07) + 1;
+        let language = if bytes[a + 2].is_ascii_alphabetic() && bytes[a + 3].is_ascii_alphabetic() {
+            String::from_utf8_lossy(&bytes[a + 2..a + 4]).to_ascii_lowercase()
+        } else {
+            "und".to_string()
+        };
+        let role = AudioRole::from_code(bytes[a + 5]);
+        audio_tracks.push(AudioTrack {
+            index: i as u8,
+            coding,
+            channels,
+            language,
+            role,
+        });
+    }
+
+    let pgcit_sector = read_u32_be(bytes, 0xCC)? as usize;
+    let mut pgc_stats = Vec::new();
+    if pgcit_sector > 0 {
+        let pgcit_base = pgcit_sector * SECTOR_SIZE;
+        if pgcit_base + 8 <= bytes.len() {
+            let nr_pgcs = read_u16_be(bytes, pgcit_base)? as usize;
+            pgc_stats.reserve(nr_pgcs);
+            for i in 0..nr_pgcs {
+                let srp = pgcit_base + 8 + i * 8;
+                if srp + 8 > bytes.len() {
+                    break;
+                }
+                let pgc_rel = read_u32_be(bytes, srp + 4)? as usize;
+                let pgc_pos = pgcit_base + pgc_rel;
+                if pgc_pos + 0xE6 > bytes.len() {
+                    break;
+                }
+                let cell_count = bytes[pgc_pos + 3];
+                let cmd_off = read_u16_be(bytes, pgc_pos + 0xE4)? as usize;
+                let cmd_count = if cmd_off > 0 && pgc_pos + cmd_off + 6 <= bytes.len() {
+                    let pre = read_u16_be(bytes, pgc_pos + cmd_off)? as usize;
+                    let post = read_u16_be(bytes, pgc_pos + cmd_off + 2)? as usize;
+                    let cell = read_u16_be(bytes, pgc_pos + cmd_off + 4)? as usize;
+                    pre + post + cell
+                } else {
+                    0
+                };
+                pgc_stats.push((cell_count, cmd_count));
+            }
+        }
+    }
+
+    Ok((aspect, audio_tracks, pgc_stats))
+}
+
+/// Owned DVD-Video IFO reader: opens VIDEO_TS/VIDEO_TS.IFO and each referenced VTS_XX_0.IFO.
+pub fn read_dvd_structure(root: &Path) -> Result<DvdSummary, String> {
+    let video_ts = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else {
+        root.to_path_buf()
+    };
+    let vmg_path = video_ts.join("VIDEO_TS.IFO");
+    let vmg = fs::read(&vmg_path)
+        .map_err(|e| format!("failed to read {}: {e}", vmg_path.display()))?;
+    if vmg.len() < SECTOR_SIZE || &vmg[0..12] != b"DVDVIDEO-VMG" {
+        return Err("invalid VIDEO_TS.IFO magic".to_string());
+    }
+
+    // Parse VMGM menu VM commands if present
+    let mut menu_vm_commands = Vec::new();
+    let ut_sector = read_u32_be(&vmg, 0xC8)? as usize;
+    if ut_sector > 0 && ut_sector * SECTOR_SIZE + 24 <= vmg.len() {
+        let ut_base = ut_sector * SECTOR_SIZE;
+        let nr_lus = read_u16_be(&vmg, ut_base)?;
+        if nr_lus > 0 {
+            let lu_rel = read_u32_be(&vmg, ut_base + 12)? as usize;
+            let lu_base = ut_base + lu_rel;
+            let nr_srp = read_u16_be(&vmg, lu_base)?;
+            if nr_srp > 0 {
+                let pgc_rel = read_u32_be(&vmg, lu_base + 12)? as usize;
+                let pgc_pos = lu_base + pgc_rel;
+                let cmd_off = read_u16_be(&vmg, pgc_pos + 0xE4)? as usize;
+                if cmd_off > 0 {
+                    let pre = read_u16_be(&vmg, pgc_pos + cmd_off)? as usize;
+                    for i in 0..pre {
+                        let p = pgc_pos + cmd_off + 8 + i * 8;
+                        if p + 8 <= vmg.len() {
+                            let mut cmd = [0u8; 8];
+                            cmd.copy_from_slice(&vmg[p..p + 8]);
+                            menu_vm_commands.push(cmd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse TT_SRPT
+    let tt_sector = read_u32_be(&vmg, 0xC4)? as usize;
+    let tt_base = tt_sector * SECTOR_SIZE;
+    let nr_titles = read_u16_be(&vmg, tt_base)? as usize;
+
+    let mut vts_cache: std::collections::BTreeMap<u8, (AspectRatio, Vec<AudioTrack>, Vec<(u8, usize)>)> =
+        std::collections::BTreeMap::new();
+    let mut titles = Vec::with_capacity(nr_titles);
+
+    for i in 0..nr_titles {
+        let e = tt_base + 8 + i * 12;
+        let angles = vmg[e + 1];
+        let chapters = read_u16_be(&vmg, e + 2)?;
+        let vts_number = vmg[e + 6];
+        let vts_title_number = vmg[e + 7];
+
+        if !vts_cache.contains_key(&vts_number) {
+            let vts_path = video_ts.join(format!("VTS_{vts_number:02}_0.IFO"));
+            let vts_bytes = fs::read(&vts_path)
+                .map_err(|err| format!("failed to read {}: {err}", vts_path.display()))?;
+            let parsed = parse_vts_ifo(&vts_bytes)?;
+            vts_cache.insert(vts_number, parsed);
+        }
+
+        let (aspect, audio_tracks, pgc_stats) = &vts_cache[&vts_number];
+        let pgc_idx = usize::from(vts_title_number.saturating_sub(1));
+        let (cell_count, vm_command_count) = pgc_stats.get(pgc_idx).copied().unwrap_or((0, 0));
+
+        titles.push(TitleSummary {
+            title_number: (i + 1) as u16,
+            vts_number,
+            vts_title_number,
+            chapters,
+            angles,
+            aspect: *aspect,
+            audio_tracks: audio_tracks.clone(),
+            cell_count,
+            vm_command_count,
+        });
+    }
+
+    Ok(DvdSummary {
+        titles,
+        menu_vm_commands,
+    })
+}
+
+/// An IFO audio track resolved against the PGC audio stream control table
+/// so the physical DVD private_stream_1 substream ID (e.g. 0x80..0x87 for AC-3,
+/// 0x88..0x8F for DTS, 0xA0..0xA7 for LPCM) is known explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAudioTrack {
+    pub track: AudioTrack,
+    pub available: bool,
+    pub substream_id: u8,
+}
+
+fn substream_base(coding: AudioCoding) -> u8 {
+    match coding {
+        AudioCoding::Ac3 => 0x80,
+        AudioCoding::Dts => 0x88,
+        AudioCoding::Lpcm => 0xA0,
+        AudioCoding::Mpeg1 | AudioCoding::Mpeg2Ext => 0xC0,
+        AudioCoding::Unknown(_) => 0x80,
+    }
+}
+
+fn normalize_lang2(lang: &str) -> String {
+    let l = lang.trim().to_ascii_lowercase();
+    match l.as_str() {
+        "eng" => "en".to_string(),
+        "fra" | "fre" => "fr".to_string(),
+        "spa" => "es".to_string(),
+        "deu" | "ger" => "de".to_string(),
+        "ita" => "it".to_string(),
+        "jpn" => "ja".to_string(),
+        _ => l.chars().take(2).collect(),
+    }
+}
+
+/// Parses a VTS_XX_0.IFO buffer and resolves every audio stream's language, coding,
+/// channels, role, availability, and physical substream ID from PGC 1's audio stream control table.
+/// Returns the number of PGCs in VTS_PGCI after validating the VTS_XX_0.IFO header.
+pub fn vts_pgc_count(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.len() < SECTOR_SIZE || &bytes[0..12] != b"DVDVIDEO-VTS" {
+        return Err("invalid VTS IFO magic".to_string());
+    }
+    let pgcit_sector = read_u32_be(bytes, 0xCC)? as usize;
+    if pgcit_sector == 0 {
+        return Ok(0);
+    }
+    let pgcit_base = pgcit_sector * SECTOR_SIZE;
+    if pgcit_base + 8 > bytes.len() {
+        return Err("VTS_PGCI out of bounds".to_string());
+    }
+    Ok(read_u16_be(bytes, pgcit_base)? as usize)
+}
+
+/// Parses a VTS_XX_0.IFO buffer and resolves every audio stream's language, coding,
+/// channels, role, availability, and physical substream ID from the given 1-based PGC's
+/// audio stream control table.
+pub fn parse_vts_audio_map_for_pgc(
+    bytes: &[u8],
+    pgc_num: usize,
+) -> Result<Vec<ResolvedAudioTrack>, String> {
+    let (_aspect, audio_tracks, _pgc_stats) = parse_vts_ifo(bytes)?;
+    let pgcit_sector = read_u32_be(bytes, 0xCC)? as usize;
+    let pgc_pos = if pgcit_sector > 0 && pgc_num > 0 {
+        let pgcit_base = pgcit_sector * SECTOR_SIZE;
+        if pgcit_base + 8 <= bytes.len() {
+            let nr_pgcs = read_u16_be(bytes, pgcit_base)? as usize;
+            if pgc_num <= nr_pgcs {
+                let srp = pgcit_base + 8 + (pgc_num - 1) * 8;
+                if srp + 8 <= bytes.len() {
+                    let pgc_rel = read_u32_be(bytes, srp + 4)? as usize;
+                    Some(pgcit_base + pgc_rel)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(audio_tracks.len());
+    for tr in audio_tracks {
+        let base = substream_base(tr.coding);
+        let (available, substream_id) = if let Some(pgc) = pgc_pos {
+            let off = pgc + 0x0C + usize::from(tr.index) * 2;
+            if off + 2 <= bytes.len() {
+                let ctrl = read_u16_be(bytes, off)?;
+                let avail = (ctrl & 0x8000) != 0;
+                let phys = ((ctrl >> 8) & 0x07) as u8;
+                (avail, base.wrapping_add(phys))
+            } else {
+                (true, base.wrapping_add(tr.index))
+            }
+        } else {
+            (true, base.wrapping_add(tr.index))
+        };
+        out.push(ResolvedAudioTrack {
+            track: tr,
+            available,
+            substream_id,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses a VTS_XX_0.IFO buffer and resolves every audio stream's language, coding,
+/// channels, role, availability, and physical substream ID from PGC 1's audio stream control table.
+pub fn parse_vts_audio_map(bytes: &[u8]) -> Result<Vec<ResolvedAudioTrack>, String> {
+    parse_vts_audio_map_for_pgc(bytes, 1)
+}
+
+/// Selects the default audio stream for a title:
+/// 1. Available track matching `preferred_lang` (e.g. "en") with Normal or Unspecified role
+///    (never VisuallyImpaired or DirectorsComments when a main track exists), preferring
+///    highest channel count (e.g. 5.1 over 2.0) then lowest track index.
+/// 2. Any available track matching `preferred_lang`.
+/// 3. First available Normal/Unspecified track.
+/// 4. First track overall.
+pub fn select_default_audio_track<'a>(
+    tracks: &'a [ResolvedAudioTrack],
+    preferred_lang: &str,
+) -> Option<&'a ResolvedAudioTrack> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let want = normalize_lang2(preferred_lang);
+    let is_main_role = |r: AudioRole| matches!(r, AudioRole::Normal | AudioRole::Unspecified);
+    let lang_eq = |t: &AudioTrack| normalize_lang2(&t.language) == want;
+
+    let best_in = |iter: Vec<&'a ResolvedAudioTrack>| -> Option<&'a ResolvedAudioTrack> {
+        iter.into_iter().max_by(|a, b| {
+            a.track
+                .channels
+                .cmp(&b.track.channels)
+                .then_with(|| b.track.index.cmp(&a.track.index))
+        })
+    };
+
+    let avail: Vec<&ResolvedAudioTrack> = tracks.iter().filter(|t| t.available).collect();
+    let pool = if avail.is_empty() {
+        tracks.iter().collect::<Vec<_>>()
+    } else {
+        avail
+    };
+
+    let pref_main: Vec<_> = pool
+        .iter()
+        .copied()
+        .filter(|t| lang_eq(&t.track) && is_main_role(t.track.role))
+        .collect();
+    if let Some(pick) = best_in(pref_main) {
+        return Some(pick);
+    }
+
+    let pref_any: Vec<_> = pool.iter().copied().filter(|t| lang_eq(&t.track)).collect();
+    if let Some(pick) = best_in(pref_any) {
+        return Some(pick);
+    }
+
+    let any_main: Vec<_> = pool
+        .iter()
+        .copied()
+        .filter(|t| is_main_role(t.track.role))
+        .collect();
+    if let Some(pick) = best_in(any_main) {
+        return Some(pick);
+    }
+
+    pool.into_iter().next()
+}
+
+#[cfg(test)]
+mod audio_select_tests {
+    use super::*;
+
+    fn mk(idx: u8, lang: &str, ch: u8, role: AudioRole, sub: u8) -> ResolvedAudioTrack {
+        ResolvedAudioTrack {
+            track: AudioTrack {
+                index: idx,
+                coding: AudioCoding::Ac3,
+                channels: ch,
+                language: lang.to_string(),
+                role,
+            },
+            available: true,
+            substream_id: sub,
+        }
+    }
+
+    #[test]
+    fn book_of_life_layout_picks_english_main_0x80_not_french_or_vi() {
+        let tracks = vec![
+            mk(0, "en", 6, AudioRole::Unspecified, 0x80),
+            mk(1, "en", 6, AudioRole::VisuallyImpaired, 0x81),
+            mk(2, "es", 2, AudioRole::Unspecified, 0x82),
+            mk(3, "fr", 2, AudioRole::Unspecified, 0x83),
+        ];
+        let picked = select_default_audio_track(&tracks, "en").expect("pick");
+        assert_eq!(picked.track.index, 0);
+        assert_eq!(picked.track.language, "en");
+        assert_eq!(picked.substream_id, 0x80);
+    }
+
+    #[test]
+    fn french_first_disc_still_picks_english_main_not_first_stream() {
+        let tracks = vec![
+            mk(0, "fr", 6, AudioRole::Normal, 0x80),
+            mk(1, "es", 2, AudioRole::Normal, 0x81),
+            mk(2, "en", 6, AudioRole::VisuallyImpaired, 0x82),
+            mk(3, "en", 6, AudioRole::Normal, 0x83),
+        ];
+        let picked = select_default_audio_track(&tracks, "en").expect("pick");
+        assert_eq!(picked.track.index, 3);
+        assert_eq!(picked.track.language, "en");
+        assert_eq!(picked.substream_id, 0x83);
+    }
+
+    #[test]
+    fn parses_pgc_audio_stream_control_remapped_substream() {
+        let mut ifo = build_vts_ifo(&VtsSpec {
+            vts_number: 2,
+            aspect: AspectRatio::Ratio16x9,
+            angles: 1,
+            audio_tracks: vec![
+                AudioTrack {
+                    index: 0,
+                    coding: AudioCoding::Ac3,
+                    channels: 6,
+                    language: "fr".to_string(),
+                    role: AudioRole::Normal,
+                },
+                AudioTrack {
+                    index: 1,
+                    coding: AudioCoding::Ac3,
+                    channels: 6,
+                    language: "en".to_string(),
+                    role: AudioRole::Normal,
+                },
+            ],
+            pgcs: vec![PgcSpec {
+                chapters: 1,
+                cells: vec![CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 100,
+                    duration_secs: 60,
+                }],
+                vm_commands: vec![],
+            }],
+        });
+        // Set PGC 1 audio stream control table: stream 0 -> 0x8000 (0x80), stream 1 -> 0x8200 (0x82)
+        let pgcit_base = (read_u32_be(&ifo, 0xCC).unwrap() as usize) * SECTOR_SIZE;
+        let pgc_rel = read_u32_be(&ifo, pgcit_base + 12).unwrap() as usize;
+        let pgc = pgcit_base + pgc_rel;
+        ifo[pgc + 0x0C..pgc + 0x0E].copy_from_slice(&0x8000u16.to_be_bytes());
+        ifo[pgc + 0x0E..pgc + 0x10].copy_from_slice(&0x8200u16.to_be_bytes());
+
+        let resolved = parse_vts_audio_map(&ifo).expect("parse audio map");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].substream_id, 0x80);
+        assert_eq!(resolved[1].substream_id, 0x82);
+        let picked = select_default_audio_track(&resolved, "en").expect("pick");
+        assert_eq!(picked.track.language, "en");
+        assert_eq!(picked.substream_id, 0x82);
+    }
+}

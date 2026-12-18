@@ -100,29 +100,54 @@ pub(crate) fn alternate_tracks(idx: &serde_json::Value) -> Vec<(u64, &'static st
 }
 
 pub(crate) fn prefer_english(idx: &mut serde_json::Value) {
-    let tracks = idx["tracks"].as_array();
-    let best_english = tracks
-        .into_iter()
-        .flatten()
-        .filter(|x| x["lang"] == 25966 && matches!(x["role"].as_u64(), Some(0 | 1)))
-        .filter_map(|x| x["stream"].as_u64().filter(|s| *s < 8))
-        .min()
-        .or_else(|| {
-            tracks
-                .into_iter()
-                .flatten()
-                .filter(|x| x["lang"] == 25966)
-                .filter_map(|x| x["stream"].as_u64().filter(|s| *s < 8))
-                .min()
-        });
-    if let Some(n) = best_english {
+    let tracks = idx["tracks"].as_array().cloned().unwrap_or_default();
+    let resolved: Vec<crate::disc_optical::ifo::ResolvedAudioTrack> = tracks
+        .iter()
+        .filter_map(|x| {
+            let stream = x["stream"].as_u64().filter(|s| *s < 8)? as u8;
+            let lang_code = x["lang"].as_u64().unwrap_or(0) as u16;
+            let lb = lang_code.to_be_bytes();
+            let language = if lb[0].is_ascii_alphabetic() && lb[1].is_ascii_alphabetic() {
+                String::from_utf8_lossy(&lb).to_ascii_lowercase()
+            } else {
+                "und".to_string()
+            };
+            let role = crate::disc_optical::ifo::AudioRole::from_code(
+                x["role"].as_u64().unwrap_or(0) as u8,
+            );
+            let channels = x["channels"].as_u64().unwrap_or(6) as u8;
+            Some(crate::disc_optical::ifo::ResolvedAudioTrack {
+                track: crate::disc_optical::ifo::AudioTrack {
+                    index: stream,
+                    coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                    channels,
+                    language,
+                    role,
+                },
+                available: true,
+                substream_id: 0x80 + stream,
+            })
+        })
+        .collect();
+    let picked = crate::disc_optical::ifo::select_default_audio_track(&resolved, "en");
+    if let Some(best) = picked.filter(|t| t.track.language == "en") {
+        let n = (best.substream_id & 7) as u64;
         idx["audio_id"] = json!(48512 + n);
         idx["language"] = json!("eng");
     } else if let Some(stream) = idx["audio_id"].as_u64().map(|x| x & 7) {
         if let Some(lang) = tracks
-            .into_iter()
-            .flatten()
+            .iter()
             .find(|x| x["stream"].as_u64() == Some(stream))
+            .and_then(|x| x["lang"].as_u64())
+        {
+            idx["language"] = json!(iso639_2(lang));
+        }
+    } else if let Some(best) = picked {
+        let n = (best.substream_id & 7) as u64;
+        idx["audio_id"] = json!(48512 + n);
+        if let Some(lang) = tracks
+            .iter()
+            .find(|x| x["stream"].as_u64() == Some(n))
             .and_then(|x| x["lang"].as_u64())
         {
             idx["language"] = json!(iso639_2(lang));
@@ -258,4 +283,35 @@ fn multi_track_english_first_and_iso_codes() {
     assert_eq!(alts[0], (131, "eng", "English Commentary".to_string()));
     assert_eq!(alts[1], (128, "spa", "Spanish".to_string()));
     assert_eq!(alts[2], (129, "fra", "French".to_string()));
+}
+
+#[test]
+fn book_of_life_layout_prefers_english_main_51_over_vi_and_french() {
+    let mut idx = json!({
+        "audio_id": 48515,
+        "tracks": [
+            {"stream": 0, "role": 0, "lang": 25966, "channels": 6},
+            {"stream": 1, "role": 2, "lang": 25966, "channels": 6},
+            {"stream": 2, "role": 0, "lang": 25971, "channels": 6},
+            {"stream": 3, "role": 0, "lang": 26226, "channels": 6}
+        ]
+    });
+    prefer_english(&mut idx);
+    assert_eq!(idx["audio_id"], 48512);
+    assert_eq!(idx["language"], "eng");
+    assert_eq!(reader_audio(&idx), Some(48512));
+}
+
+#[test]
+fn prefers_english_51_over_earlier_english_stereo() {
+    let mut idx = json!({
+        "audio_id": 48512,
+        "tracks": [
+            {"stream": 0, "role": 1, "lang": 25966, "channels": 2},
+            {"stream": 1, "role": 1, "lang": 25966, "channels": 6}
+        ]
+    });
+    prefer_english(&mut idx);
+    assert_eq!(idx["audio_id"], 48513);
+    assert_eq!(idx["language"], "eng");
 }

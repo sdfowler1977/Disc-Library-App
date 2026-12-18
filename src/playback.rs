@@ -138,20 +138,40 @@ fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
         .filter(|&x| x + 1000 < duration)
         .collect();
     let mut tracks = vec![];
-    let mut channels=json!({});
-    let mut ordinal=0;
-    for i in 0..word(a, 514, 2)?.min(8) {
-        let control = word(a, c + 12 + i * 2, 1)?;
-        let attr = 516 + i * 8;
-        if control & 128 != 0 && matches!(word(a,attr,1)?>>5,0|2|3|4|6){
-            if word(a,attr,1)?>>5==0{channels[(control&7).to_string()]=json!(ordinal);}
-            ordinal+=1;
+    let mut channels = json!({});
+    let mut ordinal = 0usize;
+    for resolved in crate::disc_optical::ifo::parse_vts_audio_map_for_pgc(a, chain)? {
+        if !resolved.available {
+            continue;
         }
-        if control & 128 != 0 && word(a, attr, 1)? >> 5 == 0 {
-            tracks.push(
-                json!({"stream":control&7,"lang":word(a,attr+2,2)?,"role":word(a,attr+5,1)?}),
-            );
+        let supported = matches!(
+            resolved.track.coding,
+            crate::disc_optical::ifo::AudioCoding::Ac3
+                | crate::disc_optical::ifo::AudioCoding::Mpeg1
+                | crate::disc_optical::ifo::AudioCoding::Mpeg2Ext
+                | crate::disc_optical::ifo::AudioCoding::Lpcm
+                | crate::disc_optical::ifo::AudioCoding::Dts
+        );
+        if !supported {
+            continue;
         }
+        let stream = (resolved.substream_id & 7) as usize;
+        if resolved.track.coding == crate::disc_optical::ifo::AudioCoding::Ac3 {
+            channels[stream.to_string()] = json!(ordinal);
+            let lb = resolved.track.language.as_bytes();
+            let lang_code = if lb.len() >= 2 && resolved.track.language != "und" {
+                ((lb[0] as usize) << 8) | (lb[1] as usize)
+            } else {
+                0usize
+            };
+            tracks.push(json!({
+                "stream": stream,
+                "lang": lang_code,
+                "role": resolved.track.role.code(),
+                "channels": resolved.track.channels
+            }));
+        }
+        ordinal += 1;
     }
     let mut result=json!({"title":title,"set":set,"chapter_count":chapters,"start_ms":marks,"expected_ms":duration,"sectors":sectors,"first_sector":first,"pal":pal,"wide":word(a,512,1)?&12==12,"tracks":tracks});
     result["chapter_sectors"]=json!(chapter_sectors);

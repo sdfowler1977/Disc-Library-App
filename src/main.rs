@@ -2,6 +2,7 @@
 mod bridge;
 mod capture;
 mod command;
+#[allow(dead_code)] mod disc_optical;
 mod dvd_reader;
 mod library;
 #[allow(dead_code)] mod mp4_mux;
