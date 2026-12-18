@@ -21,4 +21,29 @@ dvd_reader track IDs on the remap fixture:
 
 Why 0.4.41 picks 0x80: its `prefer_english` takes the lowest English main stream number. On this fixture that number is the stereo track. Swap (a) prefers the English main track with the most channels, which is the 5.1 track on 0x81.
 
-Tests: `remap_fixture_tests` in `src/main.rs`.
+Tests: `remap_fixture_tests` in `src/remap_fixture_tests.rs`.
+
+## Book of Life output tracks
+
+Both output files were read with the app media probe (`disc-library --probe`, which reports only size, frame rate and duration) and then by walking the MP4 `moov` boxes directly, read-only:
+
+- Reference, installed 0.4.41: `%TEMP%\dl041-installed-bol\movies\Book Of Life.mp4`
+- Swap (a): `movie-reference\swap-a-run\movies\Book.mp4`
+
+Both files have the same 7 tracks, and neither has a `bin_data` track:
+
+| # | Sample entry | Handler | Channels | Language | Name | Enabled (default) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | avc1 1920x1080 | vide | | und | VideoHandler | yes |
+| 2 | mp4a | soun | 2 | eng | Stereo for TV | yes |
+| 3 | ac-3 | soun | 6 | eng | Original Dolby Digital | no |
+| 4 | ac-3 | soun | 6 | eng | English Audio Description | no |
+| 5 | ac-3 | soun | 2 | spa | Spanish | no |
+| 6 | ac-3 | soun | 2 | fra | French | no |
+| 7 | text | text | | | SubtitleHandler (chapter track; tracks 1-6 reference it with `tref/chap`) | no |
+
+The stereo track is the default and is downmixed from the English 5.1 track, the same as 0.4.41.
+
+## check-policy
+
+check-policy reports 141 violations and exits with code 1 on this commit. The 017b249 baseline gives the same 141 violations and exit code 1, so swap (a) adds 0 violations.
