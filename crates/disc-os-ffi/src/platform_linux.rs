@@ -589,3 +589,26 @@ impl Canvas {
         }
     }
 }
+
+pub fn peek_message(m: &mut Msg) -> bool {
+    // SAFETY: Delegates to the Linux event queue helper with a valid writable Msg reference.
+    unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
+}
+pub fn get_key_state(k: i32) -> i16 {
+    // SAFETY: Delegates to the Linux key state helper taking only a scalar key code.
+    unsafe { GetKeyState(k) }
+}
+pub fn translate_message(m: &Msg) {
+    // SAFETY: Delegates to the Linux no-op TranslateMessage shim.
+    unsafe { TranslateMessage(m); }
+}
+pub fn dispatch_message(m: &Msg) {
+    // SAFETY: Delegates to the Linux no-op DispatchMessageW shim.
+    unsafe { DispatchMessageW(m); }
+}
+pub fn get_client_rect(w: H) -> Rect {
+    let mut r = Rect::default();
+    // SAFETY: Delegates to the Linux client-rect helper with a valid writable Rect reference.
+    unsafe { GetClientRect(w, &mut r); }
+    r
+}

@@ -489,3 +489,34 @@ impl DvdWindow {
 impl Drop for DvdWindow {
     fn drop(&mut self){unsafe{DestroyWindow(self.hwnd);}}
 }
+
+pub fn peek_message(m: &mut Msg) -> bool {
+    // SAFETY: m is a valid writable Msg pointer; null HWND and 0..0 filter inspect the calling thread's queue with PM_REMOVE (1).
+    unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
+}
+pub fn get_key_state(k: i32) -> i16 {
+    // SAFETY: GetKeyState accepts any virtual-key code and takes no pointers.
+    unsafe { GetKeyState(k) }
+}
+pub fn translate_message(m: &Msg) {
+    // SAFETY: m is a valid immutable Msg pointer retrieved from PeekMessageW.
+    unsafe { TranslateMessage(m); }
+}
+pub fn dispatch_message(m: &Msg) {
+    // SAFETY: m is a valid immutable Msg pointer retrieved from PeekMessageW.
+    unsafe { DispatchMessageW(m); }
+}
+pub fn get_client_rect(w: H) -> Rect {
+    let mut r = Rect::default();
+    // SAFETY: r is a valid writable Rect pointer; Win32 handles invalid HWND by returning 0 without writing out of bounds.
+    unsafe { GetClientRect(w, &mut r); }
+    r
+}
+pub fn post_key_message(hwnd: H, key: usize) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
+    }
+    // SAFETY: WM_KEYDOWN (0x100) takes only scalar wParam/lParam values and no pointers.
+    unsafe { PostMessageW(hwnd, 0x100, key, 0) != 0 }
+}

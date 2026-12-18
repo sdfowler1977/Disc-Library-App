@@ -50,9 +50,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
     let mut msg = Msg::default();
     let mut last = Instant::now();
     loop {
-        while unsafe { PeekMessageW(&mut msg, 0, 0, 0, 1) } != 0 {
+        while peek_message(&mut msg) {
             let mut hit = None;
-            let ctrl = unsafe { GetKeyState(17) } < 0;
+            let ctrl = get_key_state(17) < 0;
             match msg.id {
                 0x200 | 0x201 | 0x202 => {
                     let prev = a.at();
@@ -83,7 +83,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                         27 => a.close(),
                         9 => {
                             let len = a.hits.len().max(1);
-                            a.focus = if unsafe { GetKeyState(16) } < 0 {
+                            a.focus = if get_key_state(16) < 0 {
                                 a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
                             } else {
                                 a.focus.wrapping_add(1) % len
@@ -111,12 +111,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                 15 | 5 => dirty = true,
                 _ => {}
             }
-            unsafe {
-                if hit.is_none() {
-                    TranslateMessage(&msg);
-                }
-                DispatchMessageW(&msg);
+            if hit.is_none() {
+                translate_message(&msg);
             }
+            dispatch_message(&msg);
             if let Some(i) = hit {
                 if let Some(k) = a.hits.get(i).map(|h| h.action.clone()) {
                     if let Err(e) = a.action(&k) {
@@ -190,8 +188,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
         }
         dirty |= a.poll();
         if dirty || last.elapsed().as_secs() >= 3 {
-            let mut r = Rect::default();
-            unsafe { GetClientRect(win, &mut r) };
+            let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
                 if c.w != r.r || c.h != r.b {
                     c = Canvas::new(r.r, r.b)

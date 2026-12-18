@@ -178,15 +178,11 @@ impl Remote {
     pub fn test_key(&self,k:usize){crate::native::test_key(self.window.hwnd,k);}
     #[cfg(all(test,windows))]
     pub fn test_key(&self, k: usize) {
-        #[link(name = "user32")]
-        extern "system" {
-            fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
-        }
-        assert_ne!(unsafe { PostMessageW(self.window.hwnd, 0x100, k, 0) }, 0);
+        assert!(post_key_message(self.window.hwnd, k));
     }
     pub fn poll(&mut self) -> Option<Action> {
         let mut m = Msg::default();
-        while unsafe { PeekMessageW(&mut m, 0, 0, 0, 1) } != 0 {
+        while peek_message(&mut m) {
             if m.id == 0x100 {
                 if let Some(v) = key(m.wp) {
                     if m.lp & (1 << 30) == 0 {
@@ -219,10 +215,8 @@ impl Remote {
                     _ => {}
                 }
             }
-            unsafe {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+            translate_message(&m);
+            dispatch_message(&m);
             if QUIT.load(Ordering::Relaxed) {
                 return Some(Cancel);
             }

@@ -4,3 +4,7 @@
 pub mod drives;
 pub mod fs;
 pub mod umask;
+#[cfg(windows)]
+pub mod platform_win;
+#[cfg(target_os = "linux")]
+pub mod platform_linux;

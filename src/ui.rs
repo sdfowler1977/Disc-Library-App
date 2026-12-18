@@ -1038,7 +1038,7 @@ impl App {
     }
 }
 include!("dialogs.rs");
-include!("../crates/disc-os-ffi/src/events.rs");
+include!("events.rs");
 
 #[cfg(test)]
 mod ui_tests {
