@@ -464,6 +464,13 @@ impl Canvas {
         }
         std::fs::write(p, b).unwrap()
     }
+    /// Write the canvas as a PNG carrying the build id, screen name and capture time.
+    pub fn save_snapshot(&mut self, p: &str, screen: &str) {
+        self.flush();
+        let (w, h) = (self.w as usize, self.h as usize);
+        let pixels = self.data().to_vec();
+        crate::snapshot_png::write(p, w, h, &pixels, screen).unwrap()
+    }
     pub fn text(
         &mut self,
         x: i32,

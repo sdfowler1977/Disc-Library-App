@@ -18,6 +18,7 @@ mod reliability;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
 mod net;
 mod paint;
+mod snapshot_png;
 mod quality;
 mod restoration;
 mod playback;

@@ -66,7 +66,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             }
         }
         a.draw(&mut c);
-        c.save(p);
+        c.save_snapshot(p, screen);
         return;
     }
     let (tx, rx) = mpsc::sync_channel(1);
