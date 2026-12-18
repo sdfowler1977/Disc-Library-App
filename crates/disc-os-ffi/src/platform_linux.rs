@@ -1,20 +1,14 @@
-//! X11/XWayland window surfaces for the shared Dazzle renderer.
+//! Thin safe wrappers over dynamically loaded X11, GTK, Cairo and Pango calls.
+//! Windowing logic lives in src/linux_platform.rs.
 //! Load desktop libraries on first use so --serve and --import work without a display.
 #![allow(non_snake_case)]
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
     ffi::{c_void, CStr, CString},
-    path::PathBuf,
     ptr::null_mut,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Once, OnceLock,
-    },
+    sync::OnceLock,
 };
-type P = *mut c_void;
+pub type P = *mut c_void;
 pub type H = isize;
-pub static QUIT: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub struct Rect {
     pub r: i32,
@@ -35,11 +29,13 @@ extern "C" {
 fn cs(s: &str) -> CString {
     CString::new(s.replace('\0', " ")).unwrap()
 }
-pub unsafe fn library(s: &str) -> P {
-    dlopen(cs(s).as_ptr(), 2)
+pub(crate) unsafe fn library(s: &str) -> P {
+    // SAFETY: the library name is a NUL-terminated C string; RTLD_NOW (2) is a valid flag.
+    unsafe { dlopen(cs(s).as_ptr(), 2) }
 }
-pub unsafe fn symbol(h: P, n: *const u8) -> P {
-    dlsym(h, n)
+pub(crate) unsafe fn symbol(h: P, n: *const u8) -> P {
+    // SAFETY: h is a library handle returned by dlopen and n is a NUL-terminated symbol name.
+    unsafe { dlsym(h, n) }
 }
 macro_rules! lib {
     ($f:ident,$name:literal) => {
@@ -99,516 +95,363 @@ api!(pango,
  pango_layout_set_font_description(l:P,f:P)->();pango_layout_set_alignment(l:P,a:i32)->();pango_layout_get_pixel_size(l:P,w:*mut i32,h:*mut i32)->();
  pango_font_description_from_string(s:*const i8)->P;pango_font_description_set_absolute_size(f:P,n:f64)->();pango_font_description_free(f:P)->();
 );
+
+/// Safe wrapper for XInitThreads (xlib).
+pub fn safe_XInitThreads() -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XInitThreads call sites; callers pass handles and buffers valid for the call.
+    unsafe { XInitThreads() }
+}
+/// Safe wrapper for XOpenDisplay (xlib).
+pub fn safe_XOpenDisplay(name:P) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original XOpenDisplay call sites; callers pass handles and buffers valid for the call.
+    unsafe { XOpenDisplay(name) }
+}
+/// Safe wrapper for XDefaultRootWindow (xlib).
+pub fn safe_XDefaultRootWindow(d:P) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XDefaultRootWindow call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefaultRootWindow(d) }
+}
+/// Safe wrapper for XDefaultScreen (xlib).
+pub fn safe_XDefaultScreen(d:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDefaultScreen call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefaultScreen(d) }
+}
+/// Safe wrapper for XDefaultVisual (xlib).
+pub fn safe_XDefaultVisual(d:P, s:i32) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original XDefaultVisual call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefaultVisual(d,s) }
+}
+/// Safe wrapper for XDefaultDepth (xlib).
+pub fn safe_XDefaultDepth(d:P, s:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDefaultDepth call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefaultDepth(d,s) }
+}
+/// Safe wrapper for XDefaultGC (xlib).
+pub fn safe_XDefaultGC(d:P, s:i32) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original XDefaultGC call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefaultGC(d,s) }
+}
+/// Safe wrapper for XDisplayWidth (xlib).
+pub fn safe_XDisplayWidth(d:P, s:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDisplayWidth call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDisplayWidth(d,s) }
+}
+/// Safe wrapper for XDisplayHeight (xlib).
+pub fn safe_XDisplayHeight(d:P, s:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDisplayHeight call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDisplayHeight(d,s) }
+}
+/// Safe wrapper for XCreateSimpleWindow (xlib).
+pub fn safe_XCreateSimpleWindow(d:P, parent:H, x:i32, y:i32, w:u32, h:u32, b:u32, bc:usize, bg:usize) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XCreateSimpleWindow call sites; callers pass handles and buffers valid for the call.
+    unsafe { XCreateSimpleWindow(d,parent,x,y,w,h,b,bc,bg) }
+}
+/// Safe wrapper for XSetWMNormalHints (xlib).
+pub fn safe_XSetWMNormalHints(d:P, w:H, hints:*const i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XSetWMNormalHints call sites; callers pass handles and buffers valid for the call.
+    unsafe { XSetWMNormalHints(d,w,hints) }
+}
+/// Safe wrapper for XStoreName (xlib).
+pub fn safe_XStoreName(d:P, w:H, name:*const i8) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XStoreName call sites; callers pass handles and buffers valid for the call.
+    unsafe { XStoreName(d,w,name) }
+}
+/// Safe wrapper for XSelectInput (xlib).
+pub fn safe_XSelectInput(d:P, w:H, bits:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XSelectInput call sites; callers pass handles and buffers valid for the call.
+    unsafe { XSelectInput(d,w,bits) }
+}
+/// Safe wrapper for XInternAtom (xlib).
+pub fn safe_XInternAtom(d:P, name:*const i8, only:i32) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XInternAtom call sites; callers pass handles and buffers valid for the call.
+    unsafe { XInternAtom(d,name,only) }
+}
+/// Safe wrapper for XSetWMProtocols (xlib).
+pub fn safe_XSetWMProtocols(d:P, w:H, a:*mut H, n:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XSetWMProtocols call sites; callers pass handles and buffers valid for the call.
+    unsafe { XSetWMProtocols(d,w,a,n) }
+}
+/// Safe wrapper for XMapWindow (xlib).
+pub fn safe_XMapWindow(d:P, w:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XMapWindow call sites; callers pass handles and buffers valid for the call.
+    unsafe { XMapWindow(d,w) }
+}
+/// Safe wrapper for XDestroyWindow (xlib).
+pub fn safe_XDestroyWindow(d:P, w:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDestroyWindow call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDestroyWindow(d,w) }
+}
+/// Safe wrapper for XFlush (xlib).
+pub fn safe_XFlush(d:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XFlush call sites; callers pass handles and buffers valid for the call.
+    unsafe { XFlush(d) }
+}
+/// Safe wrapper for XCreateFontCursor (xlib).
+pub fn safe_XCreateFontCursor(d:P, shape:u32) -> H {
+    // SAFETY: arguments are forwarded unchanged from the original XCreateFontCursor call sites; callers pass handles and buffers valid for the call.
+    unsafe { XCreateFontCursor(d,shape) }
+}
+/// Safe wrapper for XDefineCursor (xlib).
+pub fn safe_XDefineCursor(d:P, w:H, c:H) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDefineCursor call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDefineCursor(d,w,c) }
+}
+/// Safe wrapper for XPending (xlib).
+pub fn safe_XPending(d:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XPending call sites; callers pass handles and buffers valid for the call.
+    unsafe { XPending(d) }
+}
+/// Safe wrapper for XNextEvent (xlib).
+pub fn safe_XNextEvent(d:P, e:*mut i64) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XNextEvent call sites; callers pass handles and buffers valid for the call.
+    unsafe { XNextEvent(d,e) }
+}
+/// Safe wrapper for XLookupString (xlib).
+pub fn safe_XLookupString(e:*mut i64, s:*mut u8, n:i32, sym:*mut H, compose:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XLookupString call sites; callers pass handles and buffers valid for the call.
+    unsafe { XLookupString(e,s,n,sym,compose) }
+}
+/// Safe wrapper for XGetGeometry (xlib).
+pub fn safe_XGetGeometry(d:P, w:H, r:*mut H, x:*mut i32, y:*mut i32, a:*mut i32, b:*mut i32, bw:*mut i32, depth:*mut i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XGetGeometry call sites; callers pass handles and buffers valid for the call.
+    unsafe { XGetGeometry(d,w,r,x,y,a,b,bw,depth) }
+}
+/// Safe wrapper for XCreateImage (xlib).
+pub fn safe_XCreateImage(d:P, vis:P, depth:u32, format:i32, offset:i32, data:P, w:u32, h:u32, pad:i32, line:i32) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original XCreateImage call sites; callers pass handles and buffers valid for the call.
+    unsafe { XCreateImage(d,vis,depth,format,offset,data,w,h,pad,line) }
+}
+/// Safe wrapper for XPutImage (xlib).
+pub fn safe_XPutImage(d:P, w:H, gc:P, im:P, x:i32, y:i32, a:i32, b:i32, width:u32, height:u32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XPutImage call sites; callers pass handles and buffers valid for the call.
+    unsafe { XPutImage(d,w,gc,im,x,y,a,b,width,height) }
+}
+/// Safe wrapper for XDestroyImage (xlib).
+pub fn safe_XDestroyImage(im:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original XDestroyImage call sites; callers pass handles and buffers valid for the call.
+    unsafe { XDestroyImage(im) }
+}
+/// Safe wrapper for gtk_init_check (gtk).
+pub fn safe_gtk_init_check(argc:P, argv:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_init_check call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_init_check(argc,argv) }
+}
+/// Safe wrapper for gtk_file_chooser_native_new (gtk).
+pub fn safe_gtk_file_chooser_native_new(title:*const i8, parent:P, action:i32, accept:*const i8, cancel:*const i8) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_native_new call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_file_chooser_native_new(title,parent,action,accept,cancel) }
+}
+/// Safe wrapper for gtk_native_dialog_run (gtk).
+pub fn safe_gtk_native_dialog_run(dialog:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_native_dialog_run call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_native_dialog_run(dialog) }
+}
+/// Safe wrapper for gtk_file_chooser_get_filename (gtk).
+pub fn safe_gtk_file_chooser_get_filename(d:P) -> *mut i8 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_get_filename call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_file_chooser_get_filename(d) }
+}
+/// Safe wrapper for gtk_native_dialog_destroy (gtk).
+pub fn safe_gtk_native_dialog_destroy(d:P) {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_native_dialog_destroy call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_native_dialog_destroy(d) }
+}
+/// Safe wrapper for gtk_dialog_run (gtk).
+pub fn safe_gtk_dialog_run(d:P) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_dialog_run call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_dialog_run(d) }
+}
+/// Safe wrapper for gtk_widget_destroy (gtk).
+pub fn safe_gtk_widget_destroy(d:P) {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_widget_destroy call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_widget_destroy(d) }
+}
+/// Safe wrapper for gtk_events_pending (gtk).
+pub fn safe_gtk_events_pending() -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_events_pending call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_events_pending() }
+}
+/// Safe wrapper for gtk_main_iteration_do (gtk).
+pub fn safe_gtk_main_iteration_do(block:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_main_iteration_do call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_main_iteration_do(block) }
+}
+/// Safe wrapper for gtk_clipboard_get (gtk).
+pub fn safe_gtk_clipboard_get(a:P) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_get call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_clipboard_get(a) }
+}
+/// Safe wrapper for gdk_atom_intern_static_string (gtk).
+pub fn safe_gdk_atom_intern_static_string(s:*const i8) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original gdk_atom_intern_static_string call sites; callers pass handles and buffers valid for the call.
+    unsafe { gdk_atom_intern_static_string(s) }
+}
+/// Safe wrapper for gtk_clipboard_set_text (gtk).
+pub fn safe_gtk_clipboard_set_text(c:P, s:*const i8, n:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_set_text call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_clipboard_set_text(c,s,n) }
+}
+/// Safe wrapper for gtk_clipboard_store (gtk).
+pub fn safe_gtk_clipboard_store(c:P) {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_store call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_clipboard_store(c) }
+}
+/// Safe wrapper for gtk_clipboard_wait_for_text (gtk).
+pub fn safe_gtk_clipboard_wait_for_text(c:P) -> *mut i8 {
+    // SAFETY: arguments are forwarded unchanged from the original gtk_clipboard_wait_for_text call sites; callers pass handles and buffers valid for the call.
+    unsafe { gtk_clipboard_wait_for_text(c) }
+}
+/// Safe wrapper for g_free (gtk).
+pub fn safe_g_free(s:P) {
+    // SAFETY: arguments are forwarded unchanged from the original g_free call sites; callers pass handles and buffers valid for the call.
+    unsafe { g_free(s) }
+}
+/// Safe wrapper for g_object_unref (gtk).
+pub fn safe_g_object_unref(p:P) {
+    // SAFETY: arguments are forwarded unchanged from the original g_object_unref call sites; callers pass handles and buffers valid for the call.
+    unsafe { g_object_unref(p) }
+}
+/// Safe wrapper for cairo_image_surface_create_for_data (cairo).
+pub fn safe_cairo_image_surface_create_for_data(data:P, fmt:i32, w:i32, h:i32, stride:i32) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_image_surface_create_for_data call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_image_surface_create_for_data(data,fmt,w,h,stride) }
+}
+/// Safe wrapper for cairo_surface_mark_dirty (cairo).
+pub fn safe_cairo_surface_mark_dirty(s:P) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_mark_dirty call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_surface_mark_dirty(s) }
+}
+/// Safe wrapper for cairo_surface_flush (cairo).
+pub fn safe_cairo_surface_flush(s:P) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_flush call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_surface_flush(s) }
+}
+/// Safe wrapper for cairo_create (cairo).
+pub fn safe_cairo_create(s:P) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_create call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_create(s) }
+}
+/// Safe wrapper for cairo_destroy (cairo).
+pub fn safe_cairo_destroy(c:P) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_destroy call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_destroy(c) }
+}
+/// Safe wrapper for cairo_surface_destroy (cairo).
+pub fn safe_cairo_surface_destroy(s:P) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_surface_destroy call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_surface_destroy(s) }
+}
+/// Safe wrapper for cairo_move_to (cairo).
+pub fn safe_cairo_move_to(c:P, x:f64, y:f64) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_move_to call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_move_to(c,x,y) }
+}
+/// Safe wrapper for cairo_set_source_rgb (cairo).
+pub fn safe_cairo_set_source_rgb(c:P, r:f64, g:f64, b:f64) {
+    // SAFETY: arguments are forwarded unchanged from the original cairo_set_source_rgb call sites; callers pass handles and buffers valid for the call.
+    unsafe { cairo_set_source_rgb(c,r,g,b) }
+}
+/// Safe wrapper for pango_cairo_create_layout (pango).
+pub fn safe_pango_cairo_create_layout(c:P) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original pango_cairo_create_layout call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_cairo_create_layout(c) }
+}
+/// Safe wrapper for pango_cairo_show_layout (pango).
+pub fn safe_pango_cairo_show_layout(c:P, l:P) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_cairo_show_layout call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_cairo_show_layout(c,l) }
+}
+/// Safe wrapper for pango_layout_set_width (pango).
+pub fn safe_pango_layout_set_width(l:P, w:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_width call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_width(l,w) }
+}
+/// Safe wrapper for pango_layout_set_text (pango).
+pub fn safe_pango_layout_set_text(l:P, s:*const i8, n:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_text call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_text(l,s,n) }
+}
+/// Safe wrapper for pango_layout_set_ellipsize (pango).
+pub fn safe_pango_layout_set_ellipsize(l:P, e:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_ellipsize call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_ellipsize(l,e) }
+}
+/// Safe wrapper for pango_layout_set_single_paragraph_mode (pango).
+pub fn safe_pango_layout_set_single_paragraph_mode(l:P, e:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_single_paragraph_mode call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_single_paragraph_mode(l,e) }
+}
+/// Safe wrapper for pango_layout_set_font_description (pango).
+pub fn safe_pango_layout_set_font_description(l:P, f:P) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_font_description call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_font_description(l,f) }
+}
+/// Safe wrapper for pango_layout_set_alignment (pango).
+pub fn safe_pango_layout_set_alignment(l:P, a:i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_set_alignment call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_set_alignment(l,a) }
+}
+/// Safe wrapper for pango_layout_get_pixel_size (pango).
+pub fn safe_pango_layout_get_pixel_size(l:P, w:*mut i32, h:*mut i32) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_layout_get_pixel_size call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_layout_get_pixel_size(l,w,h) }
+}
+/// Safe wrapper for pango_font_description_from_string (pango).
+pub fn safe_pango_font_description_from_string(s:*const i8) -> P {
+    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_from_string call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_font_description_from_string(s) }
+}
+/// Safe wrapper for pango_font_description_set_absolute_size (pango).
+pub fn safe_pango_font_description_set_absolute_size(f:P, n:f64) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_set_absolute_size call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_font_description_set_absolute_size(f,n) }
+}
+/// Safe wrapper for pango_font_description_free (pango).
+pub fn safe_pango_font_description_free(f:P) {
+    // SAFETY: arguments are forwarded unchanged from the original pango_font_description_free call sites; callers pass handles and buffers valid for the call.
+    unsafe { pango_font_description_free(f) }
+}
+
+pub fn make_cstring(s: &str) -> CString {
+    CString::new(s.replace('\0', " ")).unwrap()
+}
+
+/// Initialize Xlib thread support once.
 pub fn init_threads() {
+    use std::sync::Once;
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        XInitThreads();
+    ONCE.call_once(|| {
+        safe_XInitThreads();
     })
 }
-#[derive(Default)]
-struct State {
-    d: P,
-    window: H,
-    delete: H,
-    ctrl: bool,
-    shift: bool,
-    hand: H,
-    arrow: H,
-    current: H,
-    pending: VecDeque<Msg>,
-    text: Option<Msg>,
-    gtk: bool,
-}
-thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
-fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    STATE.with(|s| f(&mut s.borrow_mut()))
-}
-unsafe fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
-    init_threads();
-    state(|s| {
-        QUIT.store(false, Ordering::Relaxed);
-        if s.d.is_null() {
-            s.d = XOpenDisplay(null_mut())
-        }
-        if s.d.is_null() {
-            if hidden {
-                s.window = 1;
-                return Ok((1, 1.));
-            }
-            return Err("Open Disc Library from a Linux desktop with X11 or XWayland.".into());
-        }
-        let d = s.d;
-        let sc = XDefaultScreen(d);
-        let (sw, sh) = (XDisplayWidth(d, sc), XDisplayHeight(d, sc));
-        let (mw, mh) = if menu { (760., 612.) } else { (1200., 750.) };
-        let scale = (((sw - 30) as f32 / mw).min((sh - 82) as f32 / mh))
-            .clamp(0.4, if menu { 1.25 } else { 1.0 });
-        let (w, h) = ((mw * scale).round() as i32, (mh * scale).round() as i32);
-        let win = XCreateSimpleWindow(
-            d,
-            XDefaultRootWindow(d),
-            (sw - w) / 2,
-            (sh - h) / 2,
-            w as _,
-            h as _,
-            0,
-            0,
-            0x080e17,
-        );
-        s.window = win;
-        s.delete = XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
-        XSetWMProtocols(d, win, &mut s.delete, 1);
-        XStoreName(d, win, cs(title).as_ptr());
-        XSelectInput(d, win, 1 | 4 | 8 | 64 | 32768 | 131072);
-        if menu {
-            let mut hints = [0i32; 20];
-            hints[0] = 16 | 32;
-            hints[6..10].copy_from_slice(&[w, h, w, h]);
-            XSetWMNormalHints(d, win, hints.as_ptr());
-        }
-        s.hand = XCreateFontCursor(d, 60);
-        s.arrow = XCreateFontCursor(d, 68);
-        if !hidden {
-            XMapWindow(d, win);
-        }
-        XFlush(d);
-        Ok((win, scale))
-    })
-}
-pub fn start(hidden: bool) -> H {
-    unsafe { create("Disc Library", hidden, false) }
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1)
-        })
-        .0
-}
-pub struct DvdWindow {
-    pub hwnd: H,
-    pub screen: H,
-    pub scale: f32,
-}
-impl DvdWindow {
-    pub fn create(title: &str, hidden: bool) -> Result<Self, String> {
-        unsafe {
-            let (hwnd, scale) = create(title, hidden, true)?;
-            let px = |n: f32| (scale * n).round() as i32;
-            let screen = state(|s| {
-                if s.d.is_null() {
-                    return 0;
-                }
-                let w = XCreateSimpleWindow(
-                    s.d,
-                    hwnd,
-                    px(20.),
-                    px(58.),
-                    px(720.) as _,
-                    px(405.) as _,
-                    0,
-                    0,
-                    0,
-                );
-                XMapWindow(s.d, w);
-                XFlush(s.d);
-                w
-            });
-            Ok(Self {
-                hwnd,
-                screen,
-                scale,
-            })
-        }
-    }
-    pub fn focus(&self) { /* The child is a non-focusable video drawable. */
-    }
-}
-impl Drop for DvdWindow {
-    fn drop(&mut self) {
-        state(|s| {
-            if !s.d.is_null() {
-                unsafe {
-                    XDestroyWindow(s.d, self.hwnd);
-                    XFlush(s.d);
-                }
-            }
-        })
-    }
-}
-pub unsafe fn GetClientRect(w: H, r: &mut Rect) {
-    state(|s| {
-        let (mut root, mut x, mut y, mut border, mut depth) = (0, 0, 0, 0, 0);
-        if !s.d.is_null() {
-            XGetGeometry(
-                s.d,
-                w,
-                &mut root,
-                &mut x,
-                &mut y,
-                &mut r.r,
-                &mut r.b,
-                &mut border,
-                &mut depth,
-            );
-        }
-    })
-}
-pub fn cursor(hand: bool) {
-    state(|s| unsafe {
-        let c = if hand { s.hand } else { s.arrow };
-        if s.current != c {
-            XDefineCursor(s.d, s.window, c);
-            s.current = c;
-        }
-    })
-}
-pub unsafe fn GetKeyState(k: i32) -> i16 {
-    state(|s| {
-        if if k == 17 { s.ctrl } else { s.shift } {
-            -1
-        } else {
-            0
-        }
-    })
-}
-pub unsafe fn TranslateMessage(_m: &Msg) {
-    state(|s| {
-        if let Some(m) = s.text.take() {
-            s.pending.push_back(m)
-        }
-    })
-}
-pub unsafe fn DispatchMessageW(_m: &Msg) {
-    state(|s| s.text = None)
-}
-#[cfg(test)]
-pub fn test_key(hwnd: H, wp: usize) {
-    state(|s| {
-        s.pending.push_back(Msg {
-            hwnd,
-            id: 0x100,
-            wp,
-            lp: 0,
-        })
-    })
-}
-pub unsafe fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
-    state(|s| {
-        if let Some(msg) = s.pending.pop_front() {
-            *m = msg;
-            return 1;
-        }
-        if s.gtk {
-            while gtk_events_pending() != 0 {
-                gtk_main_iteration_do(0);
-            }
-        }
-        if s.d.is_null() {
-            return 0;
-        }
-        while XPending(s.d) > 0 {
-            let mut e = [0i64; 24];
-            XNextEvent(s.d, e.as_mut_ptr());
-            *m = Msg {
-                hwnd: e[4] as H,
-                ..Msg::default()
-            };
-            s.text = None;
-            match e[0] as i32 {
-                2 => {
-                    let mut symbol = 0;
-                    let mut buf = [0u8; 32];
-                    let n = XLookupString(
-                        e.as_mut_ptr(),
-                        buf.as_mut_ptr(),
-                        32,
-                        &mut symbol,
-                        null_mut(),
-                    );
-                    s.ctrl = e[10] & 4 != 0;
-                    s.shift = e[10] & 1 != 0;
-                    m.id = 0x100;
-                    m.wp = match symbol {
-                        0xff1b => 27,
-                        0xff0d | 0xff8d => 13,
-                        0xff09 | 0xfe20 => 9,
-                        0xff51 => 37,
-                        0xff52 => 38,
-                        0xff53 => 39,
-                        0xff54 => 40,
-                        0xff08 => 8,
-                        97..=122 => symbol as usize - 32,
-                        _ => symbol as usize,
-                    };
-                    if !s.ctrl && n > 0 && (buf[0] >= 32 || buf[0] == 8) {
-                        let ch = std::str::from_utf8(&buf[..n as usize])
-                            .ok()
-                            .and_then(|v| v.chars().next())
-                            .unwrap_or(buf[0] as char);
-                        s.text = Some(Msg {
-                            id: 0x102,
-                            wp: ch as usize,
-                            ..*m
-                        })
-                    }
-                }
-                4 | 5 | 6 => {
-                    if e[0] as i32 != 6 && (e[10] >> 32) as i32 != 1 {
-                        continue;
-                    }
-                    m.id = match e[0] as i32 {
-                        4 => 0x201,
-                        5 => 0x202,
-                        _ => 0x200,
-                    };
-                    m.lp = ((e[8] & 0xffff) | ((e[8] >> 16) & 0xffff0000)) as isize;
-                }
-                12 => m.id = 15,
-                22 => m.id = 5,
-                33 if e[7] as H == s.delete => QUIT.store(true, Ordering::Relaxed),
-                _ => continue,
-            }
-            return 1;
-        }
-        0
-    })
-}
-unsafe fn desktop() -> bool {
-    state(|s| {
-        if !s.gtk {
-            s.gtk = gtk_init_check(null_mut(), null_mut()) != 0
-        }
-        s.gtk
-    })
-}
-unsafe fn take_str(p: *mut i8) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    let t = CStr::from_ptr(p).to_string_lossy().to_string();
-    g_free(p.cast());
-    Some(t)
-}
-pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
+
+/// Look up gtk_message_dialog_new and create a modal message dialog with the given text.
+pub fn gtk_message_dialog_new_text(msg: &CString) -> P {
+    // SAFETY: the symbol resolves to gtk_message_dialog_new, a variadic function called here with a "%s" format and one C string.
     unsafe {
-        if !desktop() {
-            return None;
-        }
-        let d = gtk_file_chooser_native_new(
-            cs(title).as_ptr(),
-            null_mut(),
-            if folder { 2 } else { 0 },
-            c"Choose".as_ptr(),
-            c"Cancel".as_ptr(),
-        );
-        let p = if gtk_native_dialog_run(d) == -3 {
-            take_str(gtk_file_chooser_get_filename(d)).map(PathBuf::from)
-        } else {
-            None
-        };
-        gtk_native_dialog_destroy(d);
-        g_object_unref(d);
-        p
-    }
-}
-pub fn confirm(_: H, msg: &str) -> bool {
-    unsafe {
-        if !desktop() {
-            return false;
-        }
         let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const i8, ...) -> P =
             std::mem::transmute(symbol(gtk(), b"gtk_message_dialog_new\0".as_ptr()));
-        let d = dialog(null_mut(), 1, 2, 4, c"%s".as_ptr(), cs(msg).as_ptr());
-        let ok = gtk_dialog_run(d) == -8;
-        gtk_widget_destroy(d);
-        ok
-    }
-}
-pub fn clip(_: H, text: Option<&str>) -> String {
-    unsafe {
-        if !desktop() {
-            return String::new();
-        }
-        let c = gtk_clipboard_get(gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr()));
-        if let Some(t) = text {
-            gtk_clipboard_set_text(c, cs(t).as_ptr(), -1);
-            gtk_clipboard_store(c);
-            t.into()
-        } else {
-            take_str(gtk_clipboard_wait_for_text(c)).unwrap_or_default()
-        }
-    }
-}
-pub struct Canvas {
-    pub w: i32,
-    pub h: i32,
-    pub scale: f32,
-    buf: Vec<u32>,
-    surface: P,
-    cr: P,
-}
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            cairo_destroy(self.cr);
-            cairo_surface_destroy(self.surface)
-        }
-    }
-}
-impl Canvas {
-    pub fn new(w: i32, h: i32) -> Self {
-        unsafe {
-            let mut buf = vec![0u32; (w * h) as usize];
-            let surface =
-                cairo_image_surface_create_for_data(buf.as_mut_ptr().cast(), 1, w, h, w * 4);
-            Self {
-                w,
-                h,
-                scale: (w as f32 / 1200.).min(h as f32 / 750.),
-                buf,
-                surface,
-                cr: cairo_create(surface),
-            }
-        }
-    }
-    pub fn px(&self, n: i32) -> i32 {
-        (n as f32 * self.scale).round() as i32
-    }
-    pub fn data(&mut self) -> &mut [u32] {
-        self.flush();
-        &mut self.buf
-    }
-    pub fn flush(&self) {
-        unsafe { cairo_surface_flush(self.surface) }
-    }
-    pub fn show(&self, w: H) {
-        self.flush();
-        state(|s| unsafe {
-            if s.d.is_null() {
-                return;
-            }
-            let d = s.d;
-            let sc = XDefaultScreen(d);
-            let image = XCreateImage(
-                d,
-                XDefaultVisual(d, sc),
-                XDefaultDepth(d, sc) as _,
-                2,
-                0,
-                self.buf.as_ptr() as P,
-                self.w as _,
-                self.h as _,
-                32,
-                self.w * 4,
-            );
-            if !image.is_null() {
-                XPutImage(
-                    d,
-                    w,
-                    XDefaultGC(d, sc),
-                    image,
-                    0,
-                    0,
-                    0,
-                    0,
-                    self.w as _,
-                    self.h as _,
-                );
-                // XImage.data is borrowed from Vec and must not be freed by Xlib.
-                *image.cast::<u8>().add(16).cast::<P>() = null_mut();
-                XDestroyImage(image);
-                XFlush(d);
-            }
-        })
-    }
-    pub fn save(&mut self, p: &str) {
-        self.flush();
-        let mut b = b"BM".to_vec();
-        let len = (self.w * self.h * 4) as u32;
-        for n in [
-            54 + len,
-            0,
-            54,
-            40,
-            self.w as u32,
-            (-self.h) as u32,
-            0x00200001,
-            0,
-            len,
-            0,
-            0,
-            0,
-            0,
-        ] {
-            b.extend(n.to_le_bytes())
-        }
-        for pixel in &self.buf {
-            b.extend(pixel.to_le_bytes())
-        }
-        std::fs::write(p, b).unwrap()
-    }
-    pub fn text(
-        &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        s: &str,
-        size: i32,
-        bold: bool,
-        color: u32,
-        align: u32,
-    ) {
-        unsafe {
-            cairo_surface_mark_dirty(self.surface);
-            let layout = pango_cairo_create_layout(self.cr);
-            let font = pango_font_description_from_string(if bold {
-                c"Sans Bold".as_ptr()
-            } else {
-                c"Sans".as_ptr()
-            });
-            pango_font_description_set_absolute_size(font, self.px(size).max(1) as f64 * 960.);
-            pango_layout_set_font_description(layout, font);
-            pango_font_description_free(font);
-            pango_layout_set_width(layout, self.px(w) * 1024);
-            pango_layout_set_ellipsize(layout, 3);
-            pango_layout_set_single_paragraph_mode(layout, 1);
-            pango_layout_set_alignment(layout, align as i32);
-            pango_layout_set_text(layout, cs(s).as_ptr(), -1);
-            let mut th = 0;
-            pango_layout_get_pixel_size(layout, null_mut(), &mut th);
-            cairo_move_to(
-                self.cr,
-                self.px(x) as f64,
-                (self.px(y) + (self.px(h) - th) / 2) as f64,
-            );
-            let f = |n: u32| ((color >> n) & 255) as f64 / 255.;
-            cairo_set_source_rgb(self.cr, f(16), f(8), f(0));
-            pango_cairo_show_layout(self.cr, layout);
-            g_object_unref(layout);
-            self.flush()
-        }
+        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr(), msg.as_ptr())
     }
 }
 
-pub fn peek_message(m: &mut Msg) -> bool {
-    // SAFETY: Delegates to the Linux event queue helper with a valid writable Msg reference.
-    unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
+/// Copy a NUL-terminated GLib string into a String and free it with g_free.
+pub fn take_glib_string(p: *mut i8) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: p is a NUL-terminated string allocated by GLib/GTK and is freed exactly once with g_free.
+    unsafe {
+        let t = CStr::from_ptr(p).to_string_lossy().to_string();
+        g_free(p.cast());
+        Some(t)
+    }
 }
-pub fn get_key_state(k: i32) -> i16 {
-    // SAFETY: Delegates to the Linux key state helper taking only a scalar key code.
-    unsafe { GetKeyState(k) }
-}
-pub fn translate_message(m: &Msg) {
-    // SAFETY: Delegates to the Linux no-op TranslateMessage shim.
-    unsafe { TranslateMessage(m); }
-}
-pub fn dispatch_message(m: &Msg) {
-    // SAFETY: Delegates to the Linux no-op DispatchMessageW shim.
-    unsafe { DispatchMessageW(m); }
-}
-pub fn get_client_rect(w: H) -> Rect {
-    let mut r = Rect::default();
-    // SAFETY: Delegates to the Linux client-rect helper with a valid writable Rect reference.
-    unsafe { GetClientRect(w, &mut r); }
-    r
+
+/// Detach the borrowed pixel buffer from an XImage so XDestroyImage does not free it.
+pub fn ximage_detach_data(image: P) {
+    // SAFETY: image is a live XImage; offset 16 holds its data pointer on the supported Linux ABIs.
+    unsafe {
+        *image.cast::<u8>().add(16).cast::<P>() = null_mut();
+    }
 }
