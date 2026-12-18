@@ -130,7 +130,7 @@ impl App {
                     &r51.value,
                     r51.source.badge(),
                     "adv:ffmpeg_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_FFMPEG, DVD engines.txt", &r51.source),
+                &crate::overrides::tooltip_lines("DISC_VIDEO_ENGINE, DVD engines.txt", &r51.source),
                 &mut tips,
                 );
                 y += 52;
@@ -142,7 +142,7 @@ impl App {
                     &r52.value,
                     r52.source.badge(),
                     "adv:vlc_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_VLC, DVD engines.txt", &r52.source),
+                &crate::overrides::tooltip_lines("DISC_PLAYBACK_ENGINE, DVD engines.txt", &r52.source),
                 &mut tips,
                 );
                 y += 52;
@@ -222,7 +222,7 @@ impl App {
                     if r66.value.is_empty() { "Uses mounted DVD & settings" } else { &r66.value },
                     r66.source.badge(),
                     "adv:queen_dvd_run", "Run DVD",
-                &crate::overrides::tooltip_lines("--queen-dvd", &r66.source),
+                &crate::overrides::tooltip_lines("--guided-dvd", &r66.source),
                 &mut tips,
                 );
                 y += 54;
@@ -238,7 +238,7 @@ impl App {
                     &r54a.value,
                     r54a.source.badge(),
                     "adv:planner_runner", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_RLLM", &r54a.source),
+                &crate::overrides::tooltip_lines("DISC_PLANNER", &r54a.source),
                 &mut tips,
                 );
                 y += 52;
@@ -249,7 +249,7 @@ impl App {
                     &r54b.value,
                     r54b.source.badge(),
                     "adv:planner_home", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_RLLM_HOME", &r54b.source),
+                &crate::overrides::tooltip_lines("DISC_PLANNER_HOME", &r54b.source),
                 &mut tips,
                 );
                 y += 52;
@@ -261,7 +261,7 @@ impl App {
                     if r55.value.is_empty() { "Absent (local)" } else { &r55.value },
                     r55.source.badge(),
                     "adv:planner_peer", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_PLANNER_PEER, queen.peer", &r55.source),
+                &crate::overrides::tooltip_lines("DISC_PLANNER_PEER, planner.peer", &r55.source),
                 &mut tips,
                 );
                 y += 52;
@@ -273,7 +273,7 @@ impl App {
                     &r53.value,
                     r53.source.badge(),
                     "adv:ffprobe_path", "Choose…",
-                &crate::overrides::tooltip_lines("DISC_FFPROBE, DVD engines.txt", &r53.source),
+                &crate::overrides::tooltip_lines("DISC_MEDIA_PROBE, DVD engines.txt", &r53.source),
                 &mut tips,
                 );
                 y += 52;
@@ -399,7 +399,7 @@ impl App {
                     r67.value,
                     r67.source.badge(),
                     "adv:library_scan_queen",
-                &crate::overrides::tooltip_lines("DISC_LIBRARY_SCAN_PLANNER, --library-scan --queen", &r67.source),
+                &crate::overrides::tooltip_lines("DISC_LIBRARY_SCAN_PLANNER, --library-scan --guided", &r67.source),
                 &mut tips,
                 );
                 y += 54;

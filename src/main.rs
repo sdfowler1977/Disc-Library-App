@@ -27,6 +27,7 @@ mod queue;
 mod ui;
 fn main() {
     #[cfg(target_os="linux")] unsafe { extern "C"{fn umask(m:u32)->u32;} umask(0o077); }
+    overrides::apply_env_aliases();
     let a: Vec<_> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "--serve") {
         let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());

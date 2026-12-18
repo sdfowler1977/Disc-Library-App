@@ -24,6 +24,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             let top = (750 - if cfg!(target_os = "linux") { 636 } else { 584 }) / 2;
             let row = if cfg!(target_os = "linux") { 4 } else { 3 };
             a.hover = (300, top + 66 + row * 52 + 60 + 20);
+        } else if screen == "tooltip-legacy" {
+            a.page = Page::Connections;
+            a.adv_open = true;
+            // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
+            let top = (750 - 636) / 2;
+            a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();

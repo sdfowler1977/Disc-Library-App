@@ -372,6 +372,62 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+/// Neutral primary names and their legacy aliases (DL-103). When both are set, the neutral one wins.
+pub const ENV_ALIASES: &[(&str, &str)] = &[
+    ("DISC_PLANNER", "DISC_RLLM"),
+    ("DISC_PLANNER_HOME", "DISC_RLLM_HOME"),
+    ("DISC_VIDEO_ENGINE", "DISC_FFMPEG"),
+    ("DISC_PLAYBACK_ENGINE", "DISC_VLC"),
+    ("DISC_MEDIA_PROBE", "DISC_FFPROBE"),
+];
+
+fn legacy_env_name(neutral: &str) -> Option<&'static str> {
+    ENV_ALIASES.iter().find(|(n, _)| *n == neutral).map(|(_, l)| *l)
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Reads a neutral environment variable, falling back to its legacy alias.
+/// Returns the name that supplied the value, so the tooltip can name the exact source.
+pub fn env_alias(neutral: &'static str) -> (&'static str, Option<String>) {
+    if let Some(v) = nonempty_env(neutral) {
+        return (neutral, Some(v));
+    }
+    if let Some(legacy) = legacy_env_name(neutral) {
+        if let Some(v) = nonempty_env(legacy) {
+            return (legacy, Some(v));
+        }
+    }
+    (neutral, None)
+}
+
+/// Copies each neutral environment variable onto its legacy name, so code that still reads
+/// the legacy name sees the neutral value. Neutral wins when both are set.
+pub fn apply_env_aliases() {
+    for (neutral, legacy) in ENV_ALIASES {
+        if let Some(v) = env::var_os(neutral).filter(|v| !v.is_empty()) {
+            env::set_var(legacy, v);
+        }
+    }
+}
+
+fn engines_lines() -> Option<Vec<String>> {
+    let exe = env::current_exe().ok()?;
+    let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
+    Some(text.lines().map(str::to_owned).collect())
+}
+
+fn engines_value(lines: &[String], key: &str) -> Option<String> {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+#[allow(dead_code)]
 fn read_engines_file(key: &str) -> Option<String> {
     let exe = env::current_exe().ok()?;
     let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
@@ -399,6 +455,13 @@ pub fn resolve_data_dir(extra: &ExtraSettings) -> Resolved<PathBuf> {
 }
 
 pub fn resolve_engine(key: &str, extra: &ExtraSettings) -> Resolved<String> {
+    // `key` is the legacy engines key; map it to the neutral name.
+    let neutral: &'static str = match key {
+        "DISC_FFMPEG" => "DISC_VIDEO_ENGINE",
+        "DISC_VLC" => "DISC_PLAYBACK_ENGINE",
+        "DISC_FFPROBE" => "DISC_MEDIA_PROBE",
+        _ => "",
+    };
     let (cli_key, gui_val) = match key {
         "DISC_FFMPEG" => ("ffmpeg_path", extra.ffmpeg_path.as_str()),
         "DISC_VLC" => ("vlc_path", extra.vlc_path.as_str()),
@@ -410,12 +473,21 @@ pub fn resolve_engine(key: &str, extra: &ExtraSettings) -> Resolved<String> {
     } else {
         get_cli_override(cli_key)
     };
-    let env_val = env::var(key).ok();
-    let cfg_val = read_engines_file(key);
+    let (env_name, env_val) = if neutral.is_empty() {
+        (key, env::var(key).ok())
+    } else {
+        env_alias(neutral)
+    };
+    // DVD engines.txt: neutral key first, legacy key as alias.
+    let lines = engines_lines().unwrap_or_default();
+    let (cfg_name, cfg_val) = match engines_value(&lines, neutral) {
+        Some(v) if !neutral.is_empty() => (format!("DVD engines.txt ({neutral})"), Some(v)),
+        _ => (format!("DVD engines.txt ({key})"), engines_value(&lines, key)),
+    };
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
-        Some((key, env_val)),
-        Some(("DVD engines.txt", cfg_val)),
+        Some((env_name, env_val)),
+        Some((cfg_name.as_str(), cfg_val)),
         gui_val,
         "",
     )
@@ -423,10 +495,10 @@ pub fn resolve_engine(key: &str, extra: &ExtraSettings) -> Resolved<String> {
 
 pub fn resolve_planner_runner(extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("planner_runner");
-    let env_val = env::var("DISC_RLLM").ok();
+    let (env_name, env_val) = env_alias("DISC_PLANNER");
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
-        Some(("DISC_RLLM", env_val)),
+        Some((env_name, env_val)),
         None,
         &extra.planner_runner,
         "",
@@ -435,10 +507,10 @@ pub fn resolve_planner_runner(extra: &ExtraSettings) -> Resolved<String> {
 
 pub fn resolve_planner_home(extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("planner_home");
-    let env_val = env::var("DISC_RLLM_HOME").ok();
+    let (env_name, env_val) = env_alias("DISC_PLANNER_HOME");
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
-        Some(("DISC_RLLM_HOME", env_val)),
+        Some((env_name, env_val)),
         None,
         &extra.planner_home,
         "",
@@ -448,12 +520,19 @@ pub fn resolve_planner_home(extra: &ExtraSettings) -> Resolved<String> {
 pub fn resolve_planner_peer(home_dir: &Path, extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("planner_peer");
     let env_val = env::var("DISC_PLANNER_PEER").ok();
-    let peer_file = home_dir.join("queen.peer");
+    // planner.peer is the neutral file name; queen.peer stays as the legacy alias.
+    let neutral_peer = home_dir.join("planner.peer");
+    let legacy_peer = home_dir.join("queen.peer");
+    let (peer_name, peer_file) = if neutral_peer.is_file() {
+        ("planner.peer", neutral_peer)
+    } else {
+        ("queen.peer", legacy_peer)
+    };
     let cfg_val = peer_file.is_file().then(|| peer_file.display().to_string());
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
         Some(("DISC_PLANNER_PEER", env_val)),
-        Some(("queen.peer", cfg_val)),
+        Some((peer_name, cfg_val)),
         &extra.planner_peer,
         "",
     )
@@ -739,6 +818,7 @@ mod tests {
 
     #[test]
     fn precedence_cli_over_env_over_config_over_gui_over_default() {
+        let _env_lock = env_read_lock();
         let r_cli = resolve_str(
             Some(("--flag", "cli_val")),
             Some(("DISC_X", Some("env_val".into()))),
@@ -791,6 +871,7 @@ mod tests {
 
     #[test]
     fn bool_precedence_cli_over_env_over_gui_over_default() {
+        let _env_lock = env_read_lock();
         let r_cli = resolve_bool(
             Some(("--cpu", true)),
             Some(("DISC_SOFTWARE", Some("0".into()))),
@@ -820,6 +901,7 @@ mod tests {
 
     #[test]
     fn all_18_hidden_settings_resolvers_respect_gui_and_cli_overrides() {
+        let _env_lock = env_read_lock();
         clear_cli_overrides();
         let tmp = env::temp_dir().join("dl103_test_home");
         let extra = ExtraSettings {
@@ -957,5 +1039,166 @@ mod tests {
         assert_eq!(t, vec!["Can be set by: DISC_SEQUENTIAL".to_string(), "Set by environment: DISC_SEQUENTIAL".to_string()]);
         let t = tooltip_lines("--cpu", &OverrideSource::Default);
         assert_eq!(t, vec!["Can be set by: --cpu".to_string()]);
+    }
+
+    // Environment variables are process-wide; serialize tests that change them.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Hold while a test resolves values that depend on the alias environment variables.
+    fn env_read_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl EnvGuard {
+        fn clear(vars: &[&'static str]) -> Self {
+            let saved = vars.iter().map(|k| (*k, env::var_os(k))).collect();
+            for k in vars {
+                env::remove_var(k);
+            }
+            EnvGuard(saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    const ALIAS_ENV: &[&str] = &[
+        "DISC_PLANNER", "DISC_RLLM", "DISC_PLANNER_HOME", "DISC_RLLM_HOME",
+        "DISC_VIDEO_ENGINE", "DISC_FFMPEG", "DISC_PLAYBACK_ENGINE", "DISC_VLC",
+        "DISC_MEDIA_PROBE", "DISC_FFPROBE",
+    ];
+
+    #[test]
+    fn alias_pairs_resolve_the_same_way() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::clear(ALIAS_ENV);
+        let extra = ExtraSettings::default();
+        for (neutral, legacy, which) in [
+            ("DISC_PLANNER", "DISC_RLLM", 0),
+            ("DISC_PLANNER_HOME", "DISC_RLLM_HOME", 1),
+            ("DISC_VIDEO_ENGINE", "DISC_FFMPEG", 2),
+            ("DISC_PLAYBACK_ENGINE", "DISC_VLC", 3),
+            ("DISC_MEDIA_PROBE", "DISC_FFPROBE", 4),
+        ] {
+            let resolve = |extra: &ExtraSettings| -> Resolved<String> {
+                match which {
+                    0 => resolve_planner_runner(extra),
+                    1 => resolve_planner_home(extra),
+                    2 => resolve_engine("DISC_FFMPEG", extra),
+                    3 => resolve_engine("DISC_VLC", extra),
+                    _ => resolve_engine("DISC_FFPROBE", extra),
+                }
+            };
+            env::set_var(neutral, "alias-value");
+            let a = resolve(&extra);
+            env::remove_var(neutral);
+            env::set_var(legacy, "alias-value");
+            let b = resolve(&extra);
+            env::remove_var(legacy);
+            assert_eq!(a.value, "alias-value", "{neutral}");
+            assert_eq!(a.value, b.value, "{neutral} vs {legacy}");
+            assert_eq!(a.source, OverrideSource::Env(neutral.to_owned()));
+            assert_eq!(b.source, OverrideSource::Env(legacy.to_owned()));
+        }
+    }
+
+    #[test]
+    fn neutral_name_beats_legacy_name_when_both_are_set() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::clear(ALIAS_ENV);
+        let extra = ExtraSettings::default();
+        env::set_var("DISC_PLANNER", "neutral-runner");
+        env::set_var("DISC_RLLM", "legacy-runner");
+        env::set_var("DISC_PLANNER_HOME", "neutral-home");
+        env::set_var("DISC_RLLM_HOME", "legacy-home");
+        env::set_var("DISC_VIDEO_ENGINE", "neutral-video");
+        env::set_var("DISC_FFMPEG", "legacy-video");
+        env::set_var("DISC_PLAYBACK_ENGINE", "neutral-play");
+        env::set_var("DISC_VLC", "legacy-play");
+        env::set_var("DISC_MEDIA_PROBE", "neutral-probe");
+        env::set_var("DISC_FFPROBE", "legacy-probe");
+        assert_eq!(resolve_planner_runner(&extra).value, "neutral-runner");
+        assert_eq!(resolve_planner_home(&extra).value, "neutral-home");
+        assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "neutral-video");
+        assert_eq!(resolve_engine("DISC_VLC", &extra).value, "neutral-play");
+        assert_eq!(resolve_engine("DISC_FFPROBE", &extra).value, "neutral-probe");
+        // Code that still reads the legacy name sees the neutral value after startup mapping.
+        apply_env_aliases();
+        assert_eq!(env::var("DISC_RLLM").unwrap(), "neutral-runner");
+        assert_eq!(env::var("DISC_RLLM_HOME").unwrap(), "neutral-home");
+        assert_eq!(env::var("DISC_FFMPEG").unwrap(), "neutral-video");
+        assert_eq!(env::var("DISC_VLC").unwrap(), "neutral-play");
+        assert_eq!(env::var("DISC_FFPROBE").unwrap(), "neutral-probe");
+    }
+
+    #[test]
+    fn planner_peer_reads_neutral_file_before_legacy_file() {
+        let tmp = env::temp_dir().join(format!("dl103-peer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let extra = ExtraSettings::default();
+        fs::write(tmp.join("queen.peer"), "legacy").unwrap();
+        let legacy = resolve_planner_peer(&tmp, &extra);
+        assert_eq!(legacy.value, tmp.join("queen.peer").display().to_string());
+        assert_eq!(legacy.source, OverrideSource::ConfigFile("queen.peer".into()));
+        fs::write(tmp.join("planner.peer"), "neutral").unwrap();
+        let neutral = resolve_planner_peer(&tmp, &extra);
+        assert_eq!(neutral.value, tmp.join("planner.peer").display().to_string());
+        assert_eq!(neutral.source, OverrideSource::ConfigFile("planner.peer".into()));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_aliases_keep_legacy_flags_and_accept_neutral_flags() {
+        let _env_lock = env_read_lock();
+        clear_cli_overrides();
+        let extra = ExtraSettings::default();
+        set_cli_override("queen_dvd_source", "--guided-dvd", "D:\\");
+        let a = resolve_queen_dvd_source(&extra);
+        set_cli_override("queen_dvd_source", "--queen-dvd", "D:\\");
+        let b = resolve_queen_dvd_source(&extra);
+        assert_eq!(a.value, b.value);
+        assert_eq!(a.source, OverrideSource::Cli("--guided-dvd".into()));
+        assert_eq!(b.source, OverrideSource::Cli("--queen-dvd".into()));
+        set_cli_override("library_scan_queen", "--library-scan --guided", "true");
+        let c = resolve_library_scan_queen(&extra);
+        set_cli_override("library_scan_queen", "--library-scan --queen", "true");
+        let d = resolve_library_scan_queen(&extra);
+        assert!(c.value && d.value);
+        clear_cli_overrides();
+    }
+
+    #[test]
+    fn tooltip_shows_neutral_by_default_and_legacy_only_when_in_use() {
+        let ui = include_str!("overrides_ui.rs");
+        let defaults: Vec<&str> = ui.lines().filter(|l| l.contains("tooltip_lines(")).collect();
+        assert!(defaults.len() >= 20);
+        for line in &defaults {
+            let lower = line.to_lowercase();
+            for b in ["queen", "rllm", "ffmpeg", "vlc", "ffprobe"] {
+                assert!(!lower.contains(b), "default tooltip leaks {b:?}: {line}");
+            }
+        }
+        let d = tooltip_lines("DISC_PLANNER", &OverrideSource::Default);
+        assert_eq!(d, vec!["Can be set by: DISC_PLANNER".to_string()]);
+        let legacy = tooltip_lines("DISC_PLANNER", &OverrideSource::Env("DISC_RLLM".into()));
+        assert_eq!(legacy[1], "Set by environment: DISC_RLLM");
+        let neutral = tooltip_lines("DISC_PLANNER", &OverrideSource::Env("DISC_PLANNER".into()));
+        assert_eq!(neutral[1], "Set by environment: DISC_PLANNER");
+        let cli = tooltip_lines("--guided-dvd", &OverrideSource::Cli("--queen-dvd".into()));
+        assert_eq!(
+            cli,
+            vec![
+                "Can be set by: --guided-dvd".to_string(),
+                "Set by command line: --queen-dvd".to_string()
+            ]
+        );
     }
 }
