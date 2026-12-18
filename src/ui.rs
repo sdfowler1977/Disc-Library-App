@@ -1037,7 +1037,7 @@ impl App {
         }
     }
 }
-include!("../crates/disc-os-ffi/src/dialogs.rs");
+include!("dialogs.rs");
 include!("../crates/disc-os-ffi/src/events.rs");
 
 #[cfg(test)]

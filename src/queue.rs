@@ -142,7 +142,7 @@ pub fn lookup(label: &str) -> String {
     for row in custom
         .lines()
         .rev()
-        .chain(include_str!("../../../catalog.tsv").lines())
+        .chain(include_str!("../catalog.tsv").lines())
     {
         if let Some((k, v)) = row.split_once('\t') {
             if k.eq_ignore_ascii_case(label) {
@@ -853,20 +853,20 @@ impl Job {
     }
 }
 static READER: Mutex<()> = Mutex::new(());
-#[path="../../../src/recovery.rs"]
+#[path="recovery.rs"]
 mod recovery;
 pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
 include!("dvd_queue.rs");
-include!("../../../src/english_repair.rs");
-include!("../../../src/batch.rs");
-include!("../../../src/preserve.rs");
+include!("english_repair.rs");
+include!("batch.rs");
+include!("preserve.rs");
 #[cfg(test)]
-#[path="../../../src/library_tests.rs"]
+#[path="library_tests.rs"]
 mod library_tests;
-#[path="../../../src/chapter_rescue.rs"]
+#[path="chapter_rescue.rs"]
 mod chapter_rescue;
 pub use chapter_rescue::resume_chapters;
-include!("../../../src/job_status.rs");
+include!("job_status.rs");
 fn read_job(dir: &Path) -> Option<Job> {
     let key = dir.file_name()?.to_str()?.to_string();
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
@@ -1063,38 +1063,18 @@ fn copy_and_verify(
 include!("linux_fs.rs");
 #[cfg(windows)]
 pub(crate) fn publish(part: &Path, end: &Path) -> R<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
-    }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    if unsafe { MoveFileW(w(part).as_ptr(), w(end).as_ptr()) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(())
+    disc_os_ffi::fs::publish_no_replace(part, end)
 }
 #[cfg(windows)]
 fn reserve(path: &Path, n: u64) -> R<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDiskFreeSpaceExW(p: *const u16, a: *mut u64, t: usize, f: usize) -> i32;
-    }
-    let w = path
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let mut avail = 0;
-    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, 0, 0) } != 0
-        && avail < n.saturating_add(32 * 1024 * 1024)
-    {
-        return Err(format!(
-            "Low space. Need {:.1} GB on {}",
-            n as f64 / 1e9,
-            path.display()
-        ));
+    if let Some(avail) = disc_os_ffi::fs::available_disk_bytes(path) {
+        if avail < n.saturating_add(32 * 1024 * 1024) {
+            return Err(format!(
+                "Low space. Need {:.1} GB on {}",
+                n as f64 / 1e9,
+                path.display()
+            ));
+        }
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Stand-alone Rust Linux companion. Mounted optical media, plus an optional
 //! bridge to an existing local AI workflow. No shell, uploads or installers.
 #![allow(dead_code)]
-#[path = "../crates/disc-os-ffi/src/disc.rs"]
+#[path = "disc.rs"]
 mod disc;
 use disc::*;
 use std::{

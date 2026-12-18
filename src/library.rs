@@ -31,7 +31,6 @@ fn read(p: &Path) -> R<V> {
 }
 #[cfg(windows)]
 fn mapped(p: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
     use std::path::{Component, Prefix};
     let mut components = p.components();
     let Component::Prefix(drive) = components.next()? else {
@@ -43,18 +42,7 @@ fn mapped(p: &Path) -> Option<PathBuf> {
     if components.next() != Some(Component::RootDir) {
         return None;
     }
-    let name = [letter as u16, b':' as u16, 0];
-    let mut buf = vec![0u16; 32768];
-    let mut size = buf.len() as u32;
-    #[link(name = "mpr")]
-    unsafe extern "system" {
-        fn WNetGetConnectionW(local: *const u16, remote: *mut u16, len: *mut u32) -> u32;
-    }
-    if unsafe { WNetGetConnectionW(name.as_ptr(), buf.as_mut_ptr(), &mut size) } != 0 {
-        return None;
-    }
-    let len = buf.iter().position(|v| *v == 0)?;
-    let base = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+    let base = disc_os_ffi::fs::mapped_network_share(letter)?;
     base.is_absolute().then(|| base.join(components.as_path()))
 }
 #[cfg(not(windows))]

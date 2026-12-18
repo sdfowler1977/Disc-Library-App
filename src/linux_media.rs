@@ -159,15 +159,14 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()
     let mut stdout = child.stdout.take().unwrap();
     let mut count = 0;
     loop {
-        let mut data = vec![0u32; 640 * 360];
-        if stdout
-            .read_exact(unsafe {
-                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast(), data.len() * 4)
-            })
-            .is_err()
-        {
+        let mut raw = vec![0u8; 640 * 360 * 4];
+        if stdout.read_exact(&mut raw).is_err() {
             break;
         }
+        let data: Vec<u32> = raw
+            .chunks_exact(4)
+            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
         if !frame(data, count * 1000 / 24) {
             let _ = child.kill();
             let _ = child.wait();

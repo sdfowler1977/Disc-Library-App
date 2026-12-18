@@ -4,15 +4,15 @@ mod bridge;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 mod dvd_reader;
-#[path="../crates/disc-os-ffi/src/library.rs"] mod library;
+mod library;
 #[allow(dead_code)] mod mp4_mux;
 mod series;
 #[allow(dead_code)] mod sr_engine;
 #[cfg(any(windows,test))]mod detail;
-#[path="../crates/disc-os-ffi/src/disc.rs"] mod disc;
+mod disc;
 mod reliability;
 #[cfg(windows)] #[path="../crates/disc-os-ffi/src/media.rs"] mod media;
-#[cfg(target_os="linux")] #[path="../crates/disc-os-ffi/src/linux_media.rs"] mod media;
+#[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="../crates/disc-os-ffi/src/win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="../crates/disc-os-ffi/src/linux_platform.rs"] mod native;
 mod net;
@@ -22,10 +22,10 @@ mod restoration;
 #[path="../crates/disc-os-ffi/src/playback.rs"] mod playback;
 #[allow(dead_code)] #[path="../crates/disc-os-ffi/src/dvd_remote.rs"] mod dvd_remote;
 mod planner;
-#[path="../crates/disc-os-ffi/src/queue.rs"] mod queue;
+mod queue;
 mod ui;
 fn main() {
-    #[cfg(target_os="linux")] include!("../crates/disc-os-ffi/src/umask.rs");
+    #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     let a: Vec<_> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "--serve") {
         if let Err(e) = bridge::headless(a.get(2).and_then(|s| s.parse().ok())) {

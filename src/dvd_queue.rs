@@ -78,7 +78,7 @@ impl Drop for Tasks {
         for c in &mut self.0 {
             if c.try_wait().ok().flatten().is_none() {
                 #[cfg(unix)]
-                unsafe { extern "C" { fn kill(pid:i32,signal:i32)->i32; } kill(-(c.id() as i32),9); }
+                disc_os_ffi::fs::kill_process_group(c.id());
                 #[cfg(windows)]
                 if let Some(root) = std::env::var_os("SystemRoot") {
                     let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
@@ -120,7 +120,7 @@ fn timing_retry(error: &str) -> bool {
         || error.starts_with("Picture count mismatch:")
 }
 
-include!("../../../src/automatic.rs");
+include!("automatic.rs");
 #[cfg(test)]
 #[test]
 fn eject_checks_original_volume_and_waits_for_removal(){

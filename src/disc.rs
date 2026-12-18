@@ -32,58 +32,22 @@ pub fn kind(root: &Path) -> String {
 }
 #[cfg(windows)]
 pub fn drives() -> Vec<Drive> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetLogicalDrives() -> u32;
-        fn GetDriveTypeW(p: *const u16) -> u32;
-        fn GetVolumeInformationW(
-            p: *const u16,
-            l: *mut u16,
-            n: u32,
-            s: *mut u32,
-            m: usize,
-            f: usize,
-            a: usize,
-            b: u32,
-        ) -> i32;
-        fn SetThreadErrorMode(m: u32, p: *mut u32) -> i32;
-    }
     let mut out = vec![];
-    let mut old = 0;
-    unsafe { SetThreadErrorMode(1, &mut old) };
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let w = [65 + i, 58, 92, 0].map(|x| x as u16);
-        if unsafe { GetDriveTypeW(w.as_ptr()) } != 5 {
-            continue;
-        }
-        let root: PathBuf = String::from_utf16_lossy(&w[..3]).into();
-        let mut l = [0u16; 261];
-        let mut n = 0;
-        let mounted =
-            unsafe { GetVolumeInformationW(w.as_ptr(), l.as_mut_ptr(), 261, &mut n, 0, 0, 0, 0) }
-                != 0;
-        let k = if mounted { kind(&root) } else { String::new() };
-        let label = if k.is_empty() {
-            String::new()
-        } else {
-            String::from_utf16_lossy(&l[..l.iter().position(|&c| c == 0).unwrap_or(260)])
-        };
+    for info in disc_os_ffi::drives::enumerate_optical_drives() {
+        let k = if info.mounted { kind(&info.root) } else { String::new() };
+        let label = if k.is_empty() { String::new() } else { info.label };
+        let n = info.serial;
         out.push(Drive {
             key: if k.is_empty() {
                 String::new()
             } else {
                 format!("{n:08x}-{label}")
             },
-            root,
-            kind: if mounted && k.is_empty() { "Unrecognized".into() } else { k },
+            root: info.root,
+            kind: if info.mounted && k.is_empty() { "Unrecognized".into() } else { k },
             label,
-        })
+        });
     }
-    unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
     out
 }
 #[cfg(windows)]
@@ -91,18 +55,7 @@ pub fn eject(d: &Drive) -> R<()> {
     if d.key.is_empty() || !drives().contains(d) {
         return Err("Disc changed before eject".into());
     }
-    #[link(name = "winmm")]
-    extern "system" {
-        fn mciSendStringW(c: *const u16, a: usize, b: u32, w: usize) -> u32;
-    }
-    let cmd = |s: String| unsafe {
-        mciSendStringW(
-            s.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr(),
-            0,
-            0,
-            0,
-        )
-    };
+    let cmd = |s: String| disc_os_ffi::drives::mci_send_string(&s);
     let alias = format!(
         "disc{}",
         d.root.display().to_string().chars().next().unwrap()
@@ -644,4 +597,4 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
 }
 
 #[cfg(target_os="linux")]
-include!("../../../src/linux_drives.rs");
+include!("linux_drives.rs");

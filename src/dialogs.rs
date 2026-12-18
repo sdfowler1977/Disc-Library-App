@@ -566,27 +566,10 @@ impl App {
     }
     #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(w: H, op: H, file: *const u16, p: H, dir: H, how: i32) -> H;
-        }
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
-        if unsafe {
-            ShellExecuteW(
-                self.win,
-                0,
-                wide(&p.display().to_string()).as_ptr(),
-                0,
-                0,
-                1,
-            )
-        } <= 32
-        {
-            return Err("Cannot open folder".into());
-        }
-        Ok(())
+        disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
         self.focus = usize::MAX;

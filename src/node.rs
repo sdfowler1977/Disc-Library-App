@@ -1,5 +1,5 @@
 #[allow(dead_code)] mod disc_optical;
-#[allow(dead_code)] #[path="../crates/disc-os-ffi/src/disc.rs"] mod disc;
+#[allow(dead_code)] mod disc;
 #[allow(dead_code)] mod restoration;
 use restoration::Quality;
 mod detail;
