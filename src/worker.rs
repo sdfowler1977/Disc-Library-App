@@ -194,7 +194,19 @@ mod tests {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let root = std::env::temp_dir().join(format!("movie-worker-test-{}", std::process::id()));
+        // Unique per call: PID plus a timestamp and a process-wide counter, so
+        // two calls in one process or concurrent processes never share a root.
+        static WORKER_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "movie-worker-test-{}-{}-{}",
+            std::process::id(),
+            nonce,
+            WORKER_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         let job = root.join("12345-1");
         fs::create_dir(&job).unwrap();

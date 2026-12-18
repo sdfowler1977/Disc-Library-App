@@ -1675,7 +1675,16 @@ mod read_tests {
             packet.extend_from_slice(data);
             packet
         }
-        let path=std::env::temp_dir().join(format!("disc-menu-{}.mpg",std::process::id()));
+        // Unique per call: PID plus a timestamp and a process-wide counter, so
+        // two calls in one process or concurrent processes never share a file.
+        static DISC_MENU_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "disc-menu-{}-{}-{}.mpg",
+            std::process::id(),
+            nonce,
+            DISC_MENU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let video=|t,rate|pes(224,t,&[0,0,1,179,45,1,224,36,rate,1,0]);
         let audio=|t,rate|pes(189,t,&[128,0,0,0,11,119,0,0,rate]);
         let opening=[video(90000,17),audio(90000,30)].concat();
