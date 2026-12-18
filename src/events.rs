@@ -4,7 +4,26 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
     let mut c = Canvas::new(1200, 750);
     if let Some(p) = snapshot {
         a.drives = drives();
-        if screen=="library"{
+        if screen == "advanced-main" {
+            a.page = Page::Main;
+            a.adv_open = true;
+        } else if screen == "advanced-connections" {
+            a.page = Page::Connections;
+            a.adv_open = true;
+        } else if screen == "advanced-review" {
+            if let Some(j) = a.jobs.first() {
+                a.selected = j.id.clone();
+                a.title = j.name.clone();
+            }
+            a.page = Page::Details;
+            a.adv_open = true;
+        } else if screen == "advanced-library" {
+            let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
+            a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
+            a.lib.settings = Some(settings);
+            a.page = Page::Library;
+            a.adv_open = true;
+        } else if screen=="library"{
             let settings=Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan=crate::library::scan(&settings,None,false).unwrap_or_default();
             a.lib.settings=Some(settings);

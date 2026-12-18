@@ -19,8 +19,10 @@ pub fn cli(a: &[String]) -> R<String> {
         if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
     },
     "--library-scan"=>{
+        let use_q = a.iter().any(|v|v=="--queen");
+        if use_q { crate::overrides::set_cli_override("library_scan_queen", "--library-scan --queen", "true"); }
         let s=crate::library::Settings::load(&std::path::absolute(arg(2)?).msg()?);
-        let plan=crate::library::scan(&s,None,a.iter().any(|v|v=="--queen"))?;
+        let plan=crate::library::scan(&s,None,use_q || crate::overrides::resolve_library_scan_queen(&Config::load().extra).value)?;
         Ok(serde_json::json!({"root":s.movies,"network":s.network,"tv":s.tv,"files":plan.count,"issues":plan.issues,"moves":plan.changes.iter().map(|m|serde_json::json!({"from":m.from,"to":m.to,"queen":m.ai})).collect::<Vec<_>>()}).to_string())
     },
     "--disc-plan"=>crate::series::inspect(Path::new(arg(2)?),arg(3)?),
@@ -39,7 +41,8 @@ pub fn cli(a: &[String]) -> R<String> {
  "--queen-dvd"=>{
  let src=std::path::absolute(arg(2)?).msg()?;
  let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
- cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
+ crate::overrides::set_cli_override("queen_dvd_source", "--queen-dvd", &src.display().to_string());
+ cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
  cfg.quality.cli(a)?;
  let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
  let mut j=Job::new(src,Some(drive));if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}

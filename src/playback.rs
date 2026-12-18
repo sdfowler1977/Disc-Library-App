@@ -708,7 +708,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                 }
                 eprintln!("DVD player ready at {elapsed}s with {count} titles");
                 opened=Some(Instant::now());
-                if std::env::var_os("DISC_PLAY_UP").is_none() {
+                if crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none() {
                     if let Ok((all,unindexed))=title_inventory(root){
                         let prior=drives().into_iter().find(|d|d.root==root && d.kind=="DVD")
                             .and_then(|d|prior_choice(&all,&d.key));
@@ -829,12 +829,8 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                 } else {
                     main_length=len;
                 }
-                for _ in 0..std::env::var("DISC_PLAY_UP")
-                    .ok()
-                    .and_then(|x| x.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(10)
-                {
+                let play_up = crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.unwrap_or(0).min(255) as u8;
+                for _ in 0..play_up {
                     nav(p, 1);
                     sleep(Duration::from_millis(400))
                 }
@@ -923,7 +919,7 @@ unsafe fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str
                     0,
                 );
                 if adjacent.is_none() && requested_wide.is_none() && main_length>0 && len>0 && len!=main_length
-                    && std::env::var_os("DISC_PLAY_UP").is_none() && title(p)==0 {
+                    && crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none() && title(p)==0 {
                     eprintln!("Different submenu opened. Returning to the main menu to try the adjacent button.");
                     adjacent=Some(main_length);
                     attempt=None;
@@ -1446,7 +1442,7 @@ pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
     let request=job.join("manual.request");
     let repeat = job.join("repeat.json");
     let automatic=if !repeat.is_file() && !request.exists() && !job.join("retry-menu").exists()
-        && std::env::var_os("DISC_PLAY_UP").is_none(){
+        && crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none(){
         title_inventory(root).ok().and_then(|(all,unknown)|indexed_movie(&all,unknown,&drive.key))
     }else{None};
     let mut idx = if let Some(choice)=automatic.filter(|_|!request.exists()) {

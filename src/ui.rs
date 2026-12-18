@@ -73,6 +73,7 @@ struct App {
     cap_idx: usize,
     cap_title: String,
     cap_is_tv: bool,
+    adv_open: bool,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -127,6 +128,7 @@ impl App {
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
             cap_is_tv: false,
+            adv_open: false,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -882,6 +884,7 @@ impl App {
         let sw = side - 48;
         c.icon(x + 9, top + 32, "controls", CYAN);
         c.txt(x + 33, top + 15, 167, "Settings", 21, true, WHITE);
+        self.btn(c, x + 138, top + 12, 92, 28, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
         let a = self.cfg.data();
         let b = self.edit.data();
         let changes = a.lines().zip(b.lines()).filter(|(x, y)| x != y).count();
@@ -1035,9 +1038,13 @@ impl App {
         if self.page != Page::Main {
             self.overlay(c, w, h)
         }
+        if self.adv_open {
+            self.draw_advanced(c, w, h)
+        }
     }
 }
 include!("dialogs.rs");
+include!("overrides_ui.rs");
 include!("events.rs");
 
 #[cfg(test)]

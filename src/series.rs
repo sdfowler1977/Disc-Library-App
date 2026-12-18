@@ -432,8 +432,11 @@ fn specials(
     }
     // Match a known edition by its label, runtime and chapter counts.
     // Identifiers are metadata only. Selection and validation stay generic.
-    for line in include_str!("../specials.tsv")
+    let sp_path = crate::overrides::resolve_specials_overrides(&crate::queue::home(), &crate::queue::Config::load().extra).value;
+    let sp_override = if sp_path.is_empty() { String::new() } else { std::fs::read_to_string(&sp_path).unwrap_or_default() };
+    for line in sp_override
         .lines()
+        .chain(include_str!("../specials.tsv").lines())
         .filter(|s| !s.starts_with('#'))
     {
         let mut fields = line.split('\t');

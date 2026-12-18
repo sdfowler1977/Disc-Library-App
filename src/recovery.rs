@@ -1384,7 +1384,8 @@ impl Job {
             &dir.join("Scenes.json"),
             &serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?,
         )?;
-        let path = home().join("search.peer");
+        let resolved_sp = crate::overrides::resolve_search_peer(&home(), &Config::load().extra).value;
+        let path = if resolved_sp.is_empty() { home().join("search.peer") } else { PathBuf::from(resolved_sp) };
         if !path.is_file() {
             return Ok(());
         }

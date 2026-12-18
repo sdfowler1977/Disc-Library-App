@@ -9,24 +9,20 @@ fn record(p: &Path) -> R<Record> {
     serde_json::from_slice(&fs::read(p).msg()?).map_err(|e| e.to_string())
 }
 pub(crate) fn program(key: &str) -> R<PathBuf> {
-    let path = std::env::var_os(key)
-        .map(PathBuf::from)
-        .or_else(|| {
-            let text = fs::read_to_string(
-                std::env::current_exe()
-                    .ok()?
-                    .with_file_name("DVD engines.txt"),
-            )
-            .ok()?;
-            text.lines()
-                .find_map(|l| l.strip_prefix(&format!("{key}=")))
-                .map(|v| PathBuf::from(v.trim()))
-        })
-        .or_else(|| if cfg!(target_os="linux"){ match key {
-            "DISC_FFMPEG"=>Some(PathBuf::from("/usr/bin/ffmpeg")),
-            "DISC_VLC"=>Some(PathBuf::from("/usr/bin/vlc")), _=>None,
-        }}else{None})
-        .ok_or_else(|| format!("Set {key} in DVD engines.txt beside Disc Library"))?;
+    let ex = Config::load().extra;
+    let resolved = crate::overrides::resolve_engine(key, &ex);
+    let path = if !resolved.value.is_empty() {
+        Some(PathBuf::from(resolved.value))
+    } else if cfg!(target_os = "linux") {
+        match key {
+            "DISC_FFMPEG" => Some(PathBuf::from("/usr/bin/ffmpeg")),
+            "DISC_VLC" => Some(PathBuf::from("/usr/bin/vlc")),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    .ok_or_else(|| format!("Set {key} in DVD engines.txt beside Disc Library"))?;
     if path.is_absolute() && path.is_file() {
         Ok(path)
     } else {
@@ -509,7 +505,7 @@ impl Job {
         }
     }
     fn encode_read(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, ff: &Path, mut timing: bool) -> R<()> {
-        let mut software = !cfg.hw;
+        let mut software = !cfg.hw || crate::overrides::resolve_force_software(&cfg.extra).value;
         loop {
             self.check()?;
             let log = encoder_log(software, timing);

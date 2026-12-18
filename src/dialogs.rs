@@ -129,6 +129,9 @@ impl App {
             self.btn(c,x+s-158,t+436,158,42,"quality_done","Done",1);
             return
         }
+        if matches!(self.page, Page::Connections | Page::Details) {
+            self.btn(c, x + s - 196, t + 18, 108, 32, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
+        }
         if self.page == Page::Connections {
             let paired = home().join("worker.peer").is_file();
             let watched = self.edit.watch.clone();
@@ -589,6 +592,9 @@ impl App {
         Ok(())
     }
     fn action(&mut self, key: &str) -> R<()> {
+        if let Some(res) = self.handle_advanced_action(key) {
+            return res;
+        }
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());

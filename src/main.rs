@@ -3,6 +3,7 @@ mod bridge;
 mod capture;
 mod command;
 #[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod overrides;
 mod dvd_reader;
 mod library;
 #[allow(dead_code)] mod mp4_mux;
@@ -28,13 +29,26 @@ fn main() {
     #[cfg(target_os="linux")] unsafe { extern "C"{fn umask(m:u32)->u32;} umask(0o077); }
     let a: Vec<_> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "--serve") {
-        if let Err(e) = bridge::headless(a.get(2).and_then(|s| s.parse().ok())) {
+        let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
+        if let Some(p) = cli_port {
+            overrides::set_cli_override("serve_port", "--serve", &p.to_string());
+        }
+        let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
+        if let Err(e) = bridge::headless(port.map(u64::from)) {
             eprintln!("{e}");
             std::process::exit(1)
         }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
+        for arg in a.iter().skip(4) {
+            if let Some(spec) = arg.strip_prefix("--cli-override=") {
+                let mut parts = spec.splitn(3, '=');
+                if let (Some(k), Some(f), Some(v)) = (parts.next(), parts.next(), parts.next()) {
+                    overrides::set_cli_override(k, f, v);
+                }
+            }
+        }
         ui::run(
             None,
             a.get(2).map(String::as_str),
