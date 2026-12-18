@@ -152,30 +152,148 @@ fn tag_captured_mp4(path: &std::path::Path) {
 }
 #[cfg(windows)]
 pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<CaptureHandle> {
-    let s = disc_os_ffi::capture_win::CaptureSource {
-        id: source.id.clone(),
-        label: source.label.clone(),
-        hwnd: source.hwnd,
-    };
-    let h = disc_os_ffi::capture_win::start_capture(
-        &s,
-        out,
-        fps,
-        bgra_to_nv12,
-        resample_stereo_i16,
-        qpc_delta_to_hns,
-        tag_captured_mp4,
-    )?;
-    let stop = h.stop.clone();
-    let started = h.started;
-    let frames = h.frames.clone();
-    let _output = h._output.clone();
-    let inner = h.worker;
-    let worker = thread::spawn(move || -> R<CaptureSummary> {
-        let res = match inner {
-            Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())??,
-            None => return Err("Capture already stopped".into()),
+    use disc_os_ffi::capture_win as ffi;
+    let fps = fps.clamp(5, 60);
+    let hwnd = source.hwnd;
+    let (raw_w, raw_h) = ffi::source_dimensions(hwnd);
+    let w = (raw_w as usize) & !1;
+    let h = (raw_h as usize) & !1;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let frames = Arc::new(AtomicU64::new(0));
+    let stop_c = stop.clone();
+    let frames_c = frames.clone();
+    let out_c = out.clone();
+
+    let inner = thread::spawn(move || -> R<ffi::CaptureSummary> {
+        let _mf = ffi::MfSession::start()?;
+
+        // Use real DXGI Desktop Duplication for monitor capture (hwnd == 0).
+        // Use PrintWindow only when the user specifically picked a single window (hwnd != 0).
+        let mut dxgi = if hwnd == 0 {
+            ffi::DxgiDuplicator::open().ok()
+        } else {
+            None
         };
+        let backend = if dxgi.is_some() {
+            "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
+        } else if hwnd != 0 {
+            "Win32 Window Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+        } else {
+            "Win32 Display Capture + WASAPI Loopback + Media Foundation H.264/AAC"
+        };
+
+        let wasapi = ffi::WasapiLoopback::open();
+
+        // Create Media Foundation MP4 SinkWriter
+        let mut sink = ffi::Mp4SinkWriter::create()?;
+        sink.enable_hardware_transforms()?;
+        sink.open_url(&out_c)?;
+
+        // Output video stream (H.264) and input video stream (NV12)
+        sink.configure_video(w, h, fps)?;
+        // Output audio stream (AAC 48kHz stereo 192kbps) and input audio stream (PCM 48kHz 16-bit stereo)
+        sink.configure_audio()?;
+        sink.begin_writing()?;
+
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut nv12 = vec![0u8; w * h * 3 / 2];
+        let frame_dur_hns: i64 = 10_000_000 / fps as i64;
+        let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+        let timeout_ms = (1000 / fps).clamp(8, 33);
+        let freq = ffi::qpc_freq();
+        let qpc_start = ffi::qpc_now();
+        let start_time = Instant::now();
+        let mut v_idx: u64 = 0;
+        let mut last_v_ts: i64 = -1;
+        let mut audio_samples_written: u64 = 0;
+        let mut have_frame = false;
+
+        // Prime first frame via DXGI before loop so static screens still produce a real frame immediately
+        if let Some(ref mut d) = dxgi {
+            if let Ok(true) = d.acquire_bgra(100, w, h, &mut bgra) {
+                have_frame = true;
+            }
+        }
+
+        while !stop_c.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+
+            if let Some(ref mut d) = dxgi {
+                match d.acquire_bgra(timeout_ms, w, h, &mut bgra) {
+                    Ok(true) => {
+                        have_frame = true;
+                    }
+                    Ok(false) => {
+                        // Screen unchanged during timeout — reuse last DXGI frame if we have one,
+                        // or grab one initial frame if desktop has not presented yet.
+                        if !have_frame {
+                            let _ = ffi::capture_window_bgra(0, w as i32, h as i32, &mut bgra);
+                            have_frame = true;
+                        }
+                    }
+                    Err(e) if e == "DXGI_ACCESS_LOST" => {
+                        dxgi = ffi::DxgiDuplicator::open().ok();
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+            }
+
+            // Stamp EVERY video frame with real QPC wall-clock HNS timestamp!
+            let now_hns = qpc_delta_to_hns(ffi::qpc_now() - qpc_start, freq);
+            let v_ts = if v_idx == 0 {
+                0
+            } else {
+                now_hns.max(last_v_ts + 1)
+            };
+            last_v_ts = v_ts;
+
+            bgra_to_nv12(&bgra, w, h, &mut nv12);
+            sink.write_video(&nv12, v_ts, frame_dur_hns)?;
+
+            // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to QPC wall-clock
+            let mut pcm = if let Some(ref wa) = wasapi {
+                wa.read_stereo_48k_pcm(resample_stereo_i16)
+            } else {
+                Vec::new()
+            };
+            let target_samples = ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
+            if pcm.is_empty() && audio_samples_written < target_samples {
+                let missing = (target_samples - audio_samples_written).min(48000 / 2) as usize;
+                if missing > 0 {
+                    pcm = vec![0u8; missing * 4];
+                }
+            }
+            if !pcm.is_empty() {
+                let sample_frames = (pcm.len() / 4) as u64;
+                let a_ts = (audio_samples_written * 10_000_000 / 48000) as i64;
+                let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
+                sink.write_audio(&pcm, a_ts, a_dur)?;
+                audio_samples_written += sample_frames;
+            }
+
+            v_idx += 1;
+            frames_c.store(v_idx, Ordering::Relaxed);
+            let spent = tick.elapsed();
+            if spent < frame_interval {
+                thread::sleep(frame_interval - spent);
+            }
+        }
+
+        sink.finalize()?;
+        // Tag audio track with ISO 639-2 language code via mp4_mux
+        tag_captured_mp4(&out_c);
+        Ok(ffi::CaptureSummary {
+            output: out_c,
+            frames: v_idx,
+            duration_ms: start_time.elapsed().as_millis() as u64,
+            backend: backend.into(),
+        })
+    });
+    let worker = thread::spawn(move || -> R<CaptureSummary> {
+        let res = ffi::join_worker(Some(inner))?;
         Ok(CaptureSummary {
             output: res.output,
             frames: res.frames,
@@ -183,8 +301,9 @@ pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<Captur
             backend: res.backend,
         })
     });
-    Ok(CaptureHandle { stop, started, frames, _output, worker: Some(worker) })
+    Ok(CaptureHandle { stop, started: Instant::now(), frames, _output: out, worker: Some(worker) })
 }
+
 
 
 #[cfg(test)]
