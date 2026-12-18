@@ -337,7 +337,7 @@ impl App {
                 self.btn(c, x + s - 250, y + 7, 42, 32, "adv:serve_port_dec", "-", 0);
                 self.btn(c, x + s - 202, y + 7, 42, 32, "adv:serve_port_inc", "+", 0);
                 self.btn(c, x + s - 154, y + 7, 62, 32, "adv:serve_port_auto", "Auto", 0);
-                self.btn(c, x + s - 86, y + 7, 78, 32, "adv:serve_start", "Serve", 1);
+                self.btn(c, x + s - 86, y + 7, 78, 32, "adv:serve_start", if self.serve.is_some() { "Stop" } else { "Serve" }, if self.serve.is_some() { 2 } else { 1 });
             }
             Page::Details => {
                 // Row 60: Scene search service peer
@@ -590,11 +590,23 @@ impl App {
                 Some(Ok(()))
             }
             "adv:serve_start" => {
-                let port = crate::overrides::resolve_serve_port(&self.edit.extra).value;
-                self.status = format!(
-                    "Headless server configured for port {}.",
-                    port.map(|p| p.to_string()).unwrap_or_else(|| "auto (18767)".into())
-                );
+                if let Some((state, _)) = self.serve.take() {
+                    let address = state.address();
+                    drop(state);
+                    self.status = format!("Headless server stopped ({address}).");
+                    return Some(Ok(()));
+                }
+                let port = crate::overrides::resolve_serve_port(&self.edit.extra)
+                    .value
+                    .unwrap_or(18767);
+                self.status = match bridge::State::start_headless(Some(port)) {
+                    Ok(started) => {
+                        let address = started.0.address();
+                        self.serve = Some(started);
+                        format!("Headless server serving on {address}.")
+                    }
+                    Err(e) => format!("Headless server on port {port} did not start: {e}"),
+                };
                 Some(Ok(()))
             }
             "adv:import_run" => {

@@ -87,6 +87,8 @@ pub struct State {
     server: Option<net::Server>,
     shared: Arc<Desktop>,
     bind: String,
+    /// Port chosen for the headless server (--serve [port] or the Connections Serve button).
+    bind_port: Option<u16>,
 }
 #[derive(Default)]
 struct Desktop {
@@ -96,6 +98,26 @@ struct Desktop {
     changed: Mutex<Option<Config>>,
 }
 impl State {
+    /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
+    /// Uses the same setup as --serve; dropping the returned state stops the server.
+    pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        let c = Config::load();
+        if !c.mcp {
+            return Err("Enable MCP in Connections first".into());
+        }
+        let mut s = State::default();
+        s.bind_port = port;
+        s.update(&crate::queue::history());
+        let (tx, rx) = mpsc::channel();
+        let address = s.configure(&c, tx);
+        if !address.starts_with("http") {
+            return Err(address);
+        }
+        Ok((s, rx))
+    }
+    pub fn address(&self) -> String {
+        self.bind.split(' ').next().unwrap_or("").to_owned()
+    }
     pub fn busy(&self) -> bool {
         self.shared.jobs.lock().unwrap().iter().any(Job::active)
     }
@@ -141,7 +163,9 @@ impl State {
                 Ok(s) => s.port(),
                 Err(e) => return format!("MCP unavailable. {e}"),
             }
-        } else { 18767 };
+        } else {
+            self.bind_port.unwrap_or(18767)
+        };
         let address = format!("http://{host}:{port}/mcp");
         let tag = format!("{address} {}", cfg.advertise);
         if self.server.is_some() && self.bind == tag {
@@ -461,23 +485,12 @@ impl App for Desktop {
     }
 }
 
-pub fn headless(seconds: Option<u64>) -> R<()> {
-    let c = Config::load();
-    let mut s = State::default();
+pub fn headless(port: Option<u64>) -> R<()> {
+    let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
-    let (tx, rx) = mpsc::channel();
-    s.update(&queue);
-    if !c.mcp {
-        return Err("Enable MCP in Connections first".into());
-    }
-    let address = s.configure(&c, tx);
-    if !address.starts_with("http") {
-        return Err(address);
-    }
-    println!("{address}");
-    let start = Instant::now();
+    println!("{}", s.address());
     let mut sync=Instant::now();
-    while seconds.is_none_or(|t| start.elapsed().as_secs() < t) || queue.iter().any(Job::active) {
+    loop {
         if sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
@@ -491,7 +504,6 @@ pub fn headless(seconds: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

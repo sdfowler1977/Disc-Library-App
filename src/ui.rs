@@ -74,6 +74,8 @@ struct App {
     cap_title: String,
     cap_is_tv: bool,
     adv_open: bool,
+    /// Headless server started by the Connections Advanced Serve button, with its job channel.
+    serve: Option<(bridge::State, Receiver<Job>)>,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -129,6 +131,7 @@ impl App {
             cap_title: "Stream Capture".into(),
             cap_is_tv: false,
             adv_open: false,
+            serve: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
