@@ -441,9 +441,9 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
 }
 fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str) -> R<serde_json::Value> {
     let url = format!("dvd:///{}", disc_url(root));
-    let player = match disc_os_ffi::libvlc::LibVlcPlayer::open(dir, &url, interactive) {
+    let player = match disc_os_ffi::dvd_menu_player::DvdMenuPlayer::open(dir, &url, interactive) {
         Ok(pl) => pl,
-        Err(disc_os_ffi::libvlc::OpenError::WrongArch(msg)) => {
+        Err(disc_os_ffi::dvd_menu_player::OpenError::WrongArch(msg)) => {
             #[cfg(windows)]
             if !interactive {
                 let all = titles(root)?;
@@ -465,7 +465,7 @@ fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str) -> R<
             }
             return Err(msg);
         }
-        Err(disc_os_ffi::libvlc::OpenError::Other(msg)) => return Err(msg),
+        Err(disc_os_ffi::dvd_menu_player::OpenError::Other(msg)) => return Err(msg),
     };
     let mut remote = if interactive { Some(crate::dvd_remote::Remote::open(label, cfg!(test))?) } else { None };
     let p = ();

@@ -14,4 +14,4 @@ pub mod media_mf;
 #[cfg(windows)]
 pub mod capture_win;
 
-pub mod libvlc;
+pub mod dvd_menu_player;

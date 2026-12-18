@@ -18,7 +18,7 @@ pub enum OpenError {
     Other(String),
 }
 
-pub struct LibVlcPlayer {
+pub struct DvdMenuPlayer {
     vlc: P,
     player: P,
     play_fn: unsafe extern "C" fn(P) -> i32,
@@ -43,7 +43,7 @@ pub struct LibVlcPlayer {
     mouse_fn: unsafe extern "C" fn(P, u32),
 }
 
-impl LibVlcPlayer {
+impl DvdMenuPlayer {
     pub fn open(dir: &Path, media_url: &str, interactive: bool) -> Result<Self, OpenError> {
         #[cfg(windows)]
         let lib = {
@@ -248,7 +248,7 @@ impl LibVlcPlayer {
     }
 }
 
-impl Drop for LibVlcPlayer {
+impl Drop for DvdMenuPlayer {
     fn drop(&mut self) {
         // SAFETY: self.player and self.vlc are valid handles owned exclusively by self; stop/release/close once on Drop.
         unsafe {
