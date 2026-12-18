@@ -1015,3 +1015,104 @@ fn series_library_review_controls() {
     a.input("First movie");
     assert_eq!(a.lib.disc["items"][0]["name"], "First movie");
 }
+
+// Every dialog and Advanced panel, at the minimum, default and large window sizes and at the
+// physical client sizes those windows take at 100%, 125%, 150% and 200% display scaling,
+// including the SurfaceLT default window (1838x1171 physical at 150%). Runs offscreen.
+#[test]
+fn dialog_and_advanced_controls_stay_inside_the_window() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("dialog-layout");
+    let mut a = App::new(start(true));
+    let dir = home().join(id()).join("Movies");
+    fs::create_dir_all(&dir).unwrap();
+    a.cfg.dest = dir.display().to_string();
+    a.edit = a.cfg.clone();
+    let settings = Shelves::load(&dir);
+    a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
+    a.lib.settings = Some(settings);
+    let screens: [(&str, Page, bool); 12] = [
+        ("main", Page::Main, false),
+        ("details", Page::Details, false),
+        ("connections", Page::Connections, false),
+        ("quality", Page::Quality, false),
+        ("preview", Page::Preview, false),
+        ("capture", Page::Capture, false),
+        ("library", Page::Library, false),
+        ("batch", Page::Batch, false),
+        ("advanced-main", Page::Main, true),
+        ("advanced-connections", Page::Connections, true),
+        ("advanced-review", Page::Details, true),
+        ("advanced-library", Page::Library, true),
+    ];
+    // Physical client sizes. Canvas::new derives the layout scale from the client size, so a
+    // display scale factor only changes the physical size a given window occupies.
+    let sizes: [(&str, i32, i32); 9] = [
+        ("minimum 920x610", 920, 610),
+        ("default 1200x750 at 100%", 1200, 750),
+        ("1920x1080", 1920, 1080),
+        ("default at 125%", 1500, 938),
+        ("default at 150%", 1800, 1125),
+        ("default at 200%", 2400, 1500),
+        ("minimum at 150%", 1380, 915),
+        ("minimum at 200%", 1840, 1220),
+        ("SurfaceLT default window at 150%", 1838, 1171),
+    ];
+    for (name, page, adv) in screens {
+        a.page = page;
+        a.adv_open = adv;
+        for (label, w, h) in sizes {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            assert!(!a.hits.is_empty(), "{name} at {label}: no controls drawn");
+            if adv {
+                // Controls hidden under the Advanced panel must not stay clickable.
+                assert!(
+                    a.hits.iter().all(|r| r.action.starts_with("adv:") || r.action == "apply"),
+                    "{name} at {label}: a control under the Advanced panel is still clickable"
+                );
+            }
+            if adv && page == Page::Connections {
+                assert!(
+                    a.hits.iter().any(|r| r.action == "adv:serve_start"),
+                    "{name} at {label}: Serve control missing"
+                );
+            }
+            for (i, r) in a.hits.iter().enumerate() {
+                // Out of bounds or clipped: the whole control, including its 3 px focus ring,
+                // must lie inside the logical window and the physical client area.
+                assert!(
+                    r.x >= 3
+                        && r.y >= 3
+                        && r.x + r.w <= lw - 3
+                        && r.y + r.h <= lh - 3
+                        && c.px(r.x + r.w) <= w
+                        && c.px(r.y + r.h) <= h,
+                    "{name} at {label}: {} ({},{} {}x{}) outside {}x{} logical",
+                    r.action,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    lw,
+                    lh
+                );
+                // A click resolves to the first hit region under the pointer, so an overlap
+                // would make the later control unreachable.
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x
+                            || b.x + b.w <= r.x
+                            || r.y + r.h <= b.y
+                            || b.y + b.h <= r.y,
+                        "{name} at {label}: {} overlaps {}",
+                        r.action,
+                        b.action
+                    )
+                }
+            }
+        }
+    }
+}
