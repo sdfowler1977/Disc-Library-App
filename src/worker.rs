@@ -3,6 +3,11 @@
 #![allow(dead_code)]
 #[path = "disc.rs"]
 mod disc;
+#[allow(dead_code)]
+mod disc_optical;
+// disc.rs includes linux_drives.rs, which reads mount roots through overrides.
+#[allow(dead_code)]
+mod overrides;
 #[cfg(target_os = "linux")]
 #[path = "../crates/disc-os-ffi/src/syscall_linux.rs"]
 mod syscall_linux;
