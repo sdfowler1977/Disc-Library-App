@@ -1,0 +1,645 @@
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+pub type R<T> = Result<T, String>;
+pub trait Io<T> {
+    fn msg(self) -> R<T>;
+}
+impl<T> Io<T> for std::io::Result<T> {
+    fn msg(self) -> R<T> {
+        self.map_err(|e| e.to_string())
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Drive {
+    pub root: PathBuf,
+    pub label: String,
+    pub key: String,
+    pub kind: String,
+}
+pub fn kind(root: &Path) -> String {
+    if root.join("VIDEO_TS/VIDEO_TS.IFO").is_file() {
+        "DVD"
+    } else if root.join("BDMV/index.bdmv").is_file() {
+        "Blu-ray"
+    } else {
+        ""
+    }
+    .into()
+}
+#[cfg(windows)]
+pub fn drives() -> Vec<Drive> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(p: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            p: *const u16,
+            l: *mut u16,
+            n: u32,
+            s: *mut u32,
+            m: usize,
+            f: usize,
+            a: usize,
+            b: u32,
+        ) -> i32;
+        fn SetThreadErrorMode(m: u32, p: *mut u32) -> i32;
+    }
+    let mut out = vec![];
+    let mut old = 0;
+    unsafe { SetThreadErrorMode(1, &mut old) };
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let w = [65 + i, 58, 92, 0].map(|x| x as u16);
+        if unsafe { GetDriveTypeW(w.as_ptr()) } != 5 {
+            continue;
+        }
+        let root: PathBuf = String::from_utf16_lossy(&w[..3]).into();
+        let mut l = [0u16; 261];
+        let mut n = 0;
+        let mounted =
+            unsafe { GetVolumeInformationW(w.as_ptr(), l.as_mut_ptr(), 261, &mut n, 0, 0, 0, 0) }
+                != 0;
+        let k = if mounted { kind(&root) } else { String::new() };
+        let label = if k.is_empty() {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&l[..l.iter().position(|&c| c == 0).unwrap_or(260)])
+        };
+        out.push(Drive {
+            key: if k.is_empty() {
+                String::new()
+            } else {
+                format!("{n:08x}-{label}")
+            },
+            root,
+            kind: if mounted && k.is_empty() { "Unrecognized".into() } else { k },
+            label,
+        })
+    }
+    unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+    out
+}
+#[cfg(windows)]
+pub fn eject(d: &Drive) -> R<()> {
+    if d.key.is_empty() || !drives().contains(d) {
+        return Err("Disc changed before eject".into());
+    }
+    #[link(name = "winmm")]
+    extern "system" {
+        fn mciSendStringW(c: *const u16, a: usize, b: u32, w: usize) -> u32;
+    }
+    let cmd = |s: String| unsafe {
+        mciSendStringW(
+            s.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr(),
+            0,
+            0,
+            0,
+        )
+    };
+    let alias = format!(
+        "disc{}",
+        d.root.display().to_string().chars().next().unwrap()
+    );
+    let mut err = cmd(format!(
+        "open {} type cdaudio alias {alias}",
+        d.root.display().to_string().trim_end_matches('\\')
+    ));
+    if err == 0 {
+        err = cmd(format!("set {alias} door open"));
+        cmd(format!("close {alias}"));
+    }
+    if err != 0 {
+        Err("Please eject manually".into())
+    } else {
+        Ok(())
+    }
+}
+pub fn clean(label: &str) -> String {
+    let s: String = label
+        .chars()
+        .map(|c| {
+            if c.is_control() || "_<>:\"/\\|?*".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let s = s
+        .trim_matches([' ', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if s.len() > 160 || s.is_empty() {
+        return String::new();
+    }
+    let base = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str())
+        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4)
+    {
+        return String::new();
+    }
+    s
+}
+pub fn guess(label: &str) -> String {
+    let s = clean(&label.replace('.', " "));
+    let mut v: Vec<&str> = s.split_whitespace().collect();
+    while let Some(x) = v.last() {
+        if [
+            "DVD",
+            "DVD9",
+            "DVD5",
+            "BD",
+            "US",
+            "PAL",
+            "NTSC",
+            "WS",
+            "FS",
+            "BLURAY",
+            "BLU-RAY",
+            "WIDESCREEN",
+            "480P",
+            "1080P",
+            "2160P",
+            "DISC1",
+            "D1",
+            "16X9",
+            "R1",
+        ]
+        .contains(&x.to_ascii_uppercase().as_str())
+        {
+            v.pop();
+        } else {
+            break;
+        }
+    }
+    let mut year = String::new();
+    if v.len() > 1 {
+        let y = v.last().unwrap().trim_matches(['(', ')', '[', ']']);
+        if (1888..=2099).contains(&y.parse::<u16>().unwrap_or(0)) {
+            year = format!(" ({y})");
+            v.pop();
+        }
+    }
+    let mut t = v.join(" ");
+    let u = t.to_uppercase();
+    let key = u.trim_end_matches(|c: char| c.is_numeric() || c == ' ' || c == '-');
+    if key.is_empty()
+        || [
+            "VIDEO TS",
+            "VIDEO",
+            "NEW VOLUME",
+            "DVD VIDEO",
+            "DVDROM",
+            "DVD ROM",
+            "BDMV",
+            "BD ROM",
+            "BD VIDEO",
+            "DISC",
+            "UNTITLED",
+            "MOVIE",
+            "TITLE",
+            "NO NAME",
+            "MY DISC",
+            "DVD",
+            "BLU RAY",
+        ]
+        .contains(&key)
+        || u.starts_with("VTS ")
+    {
+        return String::new();
+    }
+    if u == t && t.len() > 4 {
+        t = v
+            .iter()
+            .map(|word| {
+                let mut cs = word.chars();
+                let f = cs.next().unwrap();
+                format!("{}{}", f, cs.as_str().to_lowercase())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    t + &year
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub path: PathBuf,
+    pub start: u64,
+    pub bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Title {
+    pub label: String,
+    pub secs: u64,
+    pub parts: Vec<Span>,
+    pub ext: String,
+    pub manual: bool,
+    pub edition: Option<Edition>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edition {
+    pub wide: bool,
+    pub duration_ms: u64,
+    pub chapters: Vec<u64>,
+}
+impl Edition {
+    pub fn aspect(&self) -> &'static str {
+        if self.wide {
+            "16:9"
+        } else {
+            "4:3"
+        }
+    }
+    // Size is a poor guide to which cut a title contains. Require matching
+    // chapter positions, allowing a small offset for the opening logo.
+    pub fn counterpart(&self, other: &Self) -> bool {
+        if self.wide == other.wide
+            || self.duration_ms.min(other.duration_ms) < 1_200_000
+            || self.duration_ms.abs_diff(other.duration_ms) > 15_000
+            || self.chapters.len() < 3
+            || self.chapters.len() != other.chapters.len()
+        {
+            return false;
+        }
+        self.chapters
+            .iter()
+            .zip(&other.chapters)
+            .all(|(a, b)| a.abs_diff(*b) <= 15_000)
+    }
+}
+
+fn program_edition(b: &[u8], p: usize, row: usize, cells: usize) -> Option<Edition> {
+    let wide = match b.get(512)? & 12 {
+        0 => false,
+        12 => true,
+        _ => return None,
+    };
+    let programs = *b.get(p + 2)? as usize;
+    let map = p + take(b, p + 230, 2)?;
+    let pal = b.get(p + 7)? >> 6 == 1;
+    let mut chapters = Vec::new();
+    let mut ticks = 0;
+    let ms = |n: u64| if pal { n * 40 } else { (n * 1001 + 15) / 30 };
+    for i in 0..cells {
+        if chapters.len() < programs && *b.get(map + chapters.len())? as usize == i + 1 {
+            chapters.push(ms(ticks));
+        }
+        let pos = row + i * 24 + 4;
+        let secs = bcd(*b.get(pos)?) * 3600 + bcd(*b.get(pos + 1)?) * 60 + bcd(*b.get(pos + 2)?);
+        ticks += secs * if pal { 25 } else { 30 } + bcd(b.get(pos + 3)? & 63);
+    }
+    if chapters.len() != programs || chapters.first() != Some(&0) {
+        return None;
+    }
+    let duration_ms = ms(ticks);
+    chapters.retain(|t| t + 1000 < duration_ms);
+    Some(Edition {
+        wide,
+        duration_ms,
+        chapters,
+    })
+}
+impl Title {
+    pub fn len(&self) -> u64 {
+        self.parts.iter().map(|x| x.bytes).sum()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}   ·   {}   ·   {:.2} GB",
+            self.label,
+            if self.secs > 0 {
+                format!("{}h {:02}m", self.secs / 3600, (self.secs / 60) % 60)
+            } else {
+                "Check length".into()
+            },
+            self.len() as f64 / 1e9
+        )
+    }
+}
+fn take(b: &[u8], o: usize, n: usize) -> Option<usize> {
+    Some(
+        b.get(o..o + n)?
+            .iter()
+            .fold(0, |a, &x| (a << 8) + x as usize),
+    )
+}
+fn bcd(b: u8) -> u64 {
+    (b / 16 * 10 + b % 16) as u64
+}
+/// Map the actual selected program chain, never the longest VOB or a menu.
+pub fn recovery_title(root:&Path,set:usize,chain:usize,ifo:&[u8])->Option<Title>{
+    if !(1..=99).contains(&set) || chain==0 || !ifo.starts_with(b"DVDVIDEO-VTS"){return None}
+    let table=take(ifo,204,4)?*2048;
+    if table==0 || chain>take(ifo,table,2)?{return None}
+    let p=table+take(ifo,table+12+8*(chain-1),4)?;
+    let cells=*ifo.get(p+3)? as usize;
+    let row=p+take(ifo,p+232,2)?;
+    // Never flatten interleaved angles or jump over an authored cell command.
+    for i in 0..cells{
+        let r=row+i*24;
+        if *ifo.get(r)?&0xf4!=0 || *ifo.get(r+3)?!=0 {return None}
+    }
+    let mut files=Vec::new();
+    for i in 1..=9 {
+        let path=root.join("VIDEO_TS").join(format!("VTS_{set:02}_{i}.VOB"));
+        let Some(file)=whole(path) else {break};
+        if file.bytes%2048!=0{return None}
+        files.push(file);
+    }
+    dvd_pgc(ifo,table,chain-1,&files,set as u8)
+}
+fn dvd_pgc(b: &[u8], table: usize, i: usize, files: &[Span], set: u8) -> Option<Title> {
+    let p = table + take(b, table + 12 + 8 * i, 4)?;
+    let cells = *b.get(p + 3)? as usize;
+    let secs = bcd(*b.get(p + 4)?) * 3600 + bcd(*b.get(p + 5)?) * 60 + bcd(*b.get(p + 6)?);
+    if secs == 0 || secs > 86400 {
+        return None;
+    }
+    let row = p + take(b, p + 232, 2)?;
+    let mut parts: Vec<Span> = vec![];
+    for j in 0..cells {
+        let r = row + j * 24;
+        if b.get(r)? & 0xf4 != 0 {
+            return None;
+        }
+        let first = take(b, r + 8, 4)? as u64 * 2048;
+        let end = (take(b, r + 20, 4)? as u64 + 1) * 2048;
+        let mut pos = 0;
+        for f in files {
+            let lo = first.max(pos);
+            let hi = end.min(pos + f.bytes);
+            if lo < hi {
+                if let Some(last) = parts
+                    .last_mut()
+                    .filter(|last| last.path == f.path && last.start + last.bytes == lo - pos)
+                {
+                    last.bytes += hi - lo
+                } else {
+                    parts.push(Span {
+                        path: f.path.clone(),
+                        start: lo - pos,
+                        bytes: hi - lo,
+                    })
+                }
+            }
+            pos += f.bytes;
+        }
+        if end > pos || end <= first {
+            return None;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let edition = program_edition(b, p, row, cells);
+    let aspect = edition
+        .as_ref()
+        .map(|e| format!("  /  {}", e.aspect()))
+        .unwrap_or_default();
+    Some(Title {
+        label: format!("DVD {set:02}  /  Title {}{aspect}", i + 1),
+        edition,
+        secs,
+        parts,
+        ext: "vob".into(),
+        manual: false,
+    })
+}
+fn whole(p: PathBuf) -> Option<Span> {
+    let m = p.symlink_metadata().ok()?;
+    if !m.is_file() || m.len() == 0 {
+        return None;
+    }
+    Some(Span {
+        bytes: m.len(),
+        path: p,
+        start: 0,
+    })
+}
+fn small(path: &Path) -> Option<Vec<u8>> {
+    let f = File::open(path).ok()?;
+    if f.metadata().ok()?.len() > 16_777_216 {
+        return None;
+    }
+    let mut b = vec![];
+    f.take(16_777_216).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+fn playlist(p: &Path, root: &Path) -> Option<Title> {
+    let b = small(p)?;
+    if !b.starts_with(b"MPLS") {
+        return None;
+    }
+    let start = take(&b, 8, 4)?;
+    let count = take(&b, start + 6, 2)?;
+    if count == 0 || count > 512 {
+        return None;
+    }
+    let mut o = start + 10;
+    let mut parts = vec![];
+    let mut dur = 0;
+    for _ in 0..count {
+        let n = take(&b, o, 2)?;
+        o += 2;
+        let clip = std::str::from_utf8(b.get(o..o + 5)?).ok()?;
+        if !clip.bytes().all(|c| c.is_ascii_digit()) || b.get(o + 5..o + 9)? != b"M2TS" {
+            return None;
+        }
+        let a = take(&b, o + 12, 4)?;
+        let z = take(&b, o + 16, 4)?;
+        if z <= a {
+            return None;
+        }
+        dur += z - a;
+        let s = root.join("BDMV/STREAM").join(format!("{clip}.m2ts"));
+        parts.push(whole(s.clone()).or_else(|| whole(s.with_extension("M2TS")))?);
+        o += n;
+    }
+    Some(Title {
+        label: format!("Playlist {}", p.file_stem()?.to_str()?),
+        edition: None,
+        secs: (dur / 45000) as u64,
+        manual: parts.len() != 1,
+        parts,
+        ext: "m2ts".into(),
+    })
+}
+pub fn scan(root: &Path) -> R<Vec<Title>> {
+    if root.is_file() {
+        let part = whole(root.into()).ok_or("No readable video")?;
+        return Ok(vec![Title {
+            edition: None,
+            parts: vec![part],
+            label: "Video file".into(),
+            secs: 0,
+            ext: root
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            manual: false,
+        }]);
+    }
+    let mut list = Vec::<Title>::new();
+    if root.join("AACS").exists() || root.join("BDSVM").exists() {
+        return Err("Protected Blu-ray. Add a playable video file instead.".into());
+    }
+    let dvd = root.join("VIDEO_TS");
+    if dvd.is_dir() {
+        let names = fs::read_dir(&dvd)
+            .msg()?
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().to_uppercase(), e.path()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for n in 1..100 {
+            let base = format!("VTS_{n:02}");
+            let files: Vec<_> = (1..=9)
+                .filter_map(|i| whole(names.get(&format!("{base}_{i}.VOB"))?.clone()))
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let mut found = false;
+            if let Some(b) = names.get(&format!("{base}_0.IFO")).and_then(|p| small(p)) {
+                let table = take(&b, 204, 4).unwrap_or(0) * 2048;
+                if table != 0 && b.starts_with(b"DVDVIDEO-VTS") {
+                    for i in 0..take(&b, table, 2).unwrap_or(0).min(512) {
+                        if let Some(t) = dvd_pgc(&b, table, i, &files, n) {
+                            found = true;
+                            if !list.iter().any(|x| x.parts == t.parts) {
+                                list.push(t)
+                            }
+                        }
+                    }
+                }
+            }
+            if !found {
+                list.push(Title {
+                    edition: None,
+                    label: format!("DVD set {n:02} • full stream"),
+                    secs: 0,
+                    parts: files,
+                    ext: "vob".into(),
+                    manual: true,
+                })
+            }
+        }
+    } else if root.join("BDMV").is_dir() {
+        if let Ok(entries) = fs::read_dir(root.join("BDMV/PLAYLIST")) {
+            for p in entries.flatten().take(4096) {
+                if let Some(t) = playlist(&p.path(), root) {
+                    if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                        list.push(t)
+                    }
+                }
+            }
+        }
+        if list.is_empty() {
+            for p in fs::read_dir(root.join("BDMV/STREAM"))
+                .msg()?
+                .flatten()
+                .take(4096)
+            {
+                if p.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("m2ts"))
+                {
+                    if let Some(s) = whole(p.path()) {
+                        list.push(Title {
+                            edition: None,
+                            label: format!("Clip {}", p.file_name().to_string_lossy()),
+                            secs: 0,
+                            parts: vec![s],
+                            ext: "m2ts".into(),
+                            manual: true,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    list.sort_by_key(|t| std::cmp::Reverse((t.secs, t.len())));
+    if let Some(mate) = edition_pair(&list) {
+        list.swap(1, mate);
+        if list[1].edition.as_ref().is_some_and(|e| e.wide) {
+            list.swap(0, 1);
+        }
+    }
+    if list.is_empty() {
+        return Err("No readable DVD or Blu-ray feature found. Choose the folder containing VIDEO_TS or BDMV.".into());
+    }
+    Ok(list)
+}
+fn edition_pair(t: &[Title]) -> Option<usize> {
+    let first = t.first()?.edition.as_ref()?;
+    let mut matches = t
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, x)| x.edition.as_ref().is_some_and(|e| first.counterpart(e)));
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(i)
+}
+pub fn review(t: &[Title]) -> bool {
+    let f = &t[0];
+    let mate = edition_pair(t);
+    f.manual
+        || f.secs < 2400
+        || t.iter()
+            .enumerate()
+            .skip(1)
+            .any(|(i, v)| Some(i) != mate && (v.secs * 5 >= f.secs * 4 || v.len() > f.len()))
+}
+pub fn scrambled(data:&[u8])->bool {
+    data.chunks_exact(2048).any(|s|s.starts_with(&[0,0,1,186]) && s[20]&0x30!=0
+        && s[14..17]==[0,0,1] && (s[17]==0xbd || s[17]&0xf0==0xe0))
+}
+pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) -> R<()> {
+    let mut file = File::create_new(dst).msg()?;
+    let start = Instant::now();
+    let mut b = vec![0; 2 * 1024 * 1024];
+    let mut done = 0u64;
+    let total = t.len();
+    for part in &t.parts {
+        let mut f = File::open(&part.path).msg()?;
+        f.seek(SeekFrom::Start(part.start)).msg()?;
+        let mut left = part.bytes;
+        while left > 0 {
+            let n = left.min(b.len() as u64) as usize;
+            f.read_exact(&mut b[..n])
+                .map_err(|e| format!("Read failed. The disc may be damaged or protected. {e}"))?;
+            if t.ext == "vob" && scrambled(&b[..n])
+            {
+                return Err("Protected DVD. Add a playable video file instead.".into());
+            }
+            file.write_all(&b[..n]).msg()?;
+            left -= n as u64;
+            done += n as u64;
+            tick(
+                done as f32 / total as f32,
+                format!(
+                    "{:.1} MB/s   ·   {:.2} / {:.2} GB",
+                    done as f64 / 1e6 / start.elapsed().as_secs_f64().max(0.01),
+                    done as f64 / 1e9,
+                    total as f64 / 1e9
+                ),
+            )?;
+        }
+    }
+    file.sync_all().msg()?;
+    if file.metadata().msg()?.len() != total {
+        return Err("Staged file incomplete".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+include!("linux_drives.rs");

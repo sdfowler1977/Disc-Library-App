@@ -1,0 +1,129 @@
+{
+  "actions": {},
+  "bindings": {
+    "movie.feature": {
+      "bound": true,
+      "provenance": "dialogs.rs|j.options.get"
+    },
+    "movie.selection": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.jobs[ii].pick"
+    },
+    "drive.status": {
+      "bound": true,
+      "provenance": "ui.rs|self.drive().cloned()"
+    },
+    "job.status": {
+      "bound": true,
+      "provenance": "ui.rs|self.jobs.iter()"
+    },
+    "movie.settings": {
+      "bound": true,
+      "provenance": "ui.rs|self.edit.height"
+    },
+    "agent.status": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.network"
+    },
+    "media.frames": {
+      "bound": true,
+      "provenance": "dialogs.rs|c.video("
+    },
+    "page.disc-library.import.breakaway_registry": {
+      "bound": true,
+      "provenance": "ui.rs|enum Page"
+    },
+    "page.disc-library.import.context_support": {
+      "bound": true,
+      "provenance": "ui.rs|caption"
+    },
+    "page.disc-library.import.live_config": {
+      "bound": true,
+      "provenance": "ui.rs|self.edit.data()"
+    },
+    "page.disc-library.import.overlay_stack": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.close()"
+    },
+    "page.disc-library.import.status": {
+      "bound": true,
+      "provenance": "ui.rs|self.status"
+    },
+    "page.disc-library.import.title_action": {
+      "bound": true,
+      "provenance": "ui.rs|\"setup\""
+    },
+    "page.disc-library.review.breakaway_registry": {
+      "bound": true,
+      "provenance": "ui.rs|enum Page"
+    },
+    "page.disc-library.review.context_support": {
+      "bound": true,
+      "provenance": "dialogs.rs|Type to rename"
+    },
+    "page.disc-library.review.live_config": {
+      "bound": true,
+      "provenance": "ui.rs|self.edit.data()"
+    },
+    "page.disc-library.review.overlay_stack": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.close()"
+    },
+    "page.disc-library.review.status": {
+      "bound": true,
+      "provenance": "dialogs.rs|j.phase"
+    },
+    "page.disc-library.review.title_action": {
+      "bound": true,
+      "provenance": "dialogs.rs|\"retry\""
+    },
+    "page.disc-library.connections.breakaway_registry": {
+      "bound": true,
+      "provenance": "ui.rs|enum Page"
+    },
+    "page.disc-library.connections.context_support": {
+      "bound": true,
+      "provenance": "dialogs.rs|Share this folder"
+    },
+    "page.disc-library.connections.live_config": {
+      "bound": true,
+      "provenance": "ui.rs|self.edit.data()"
+    },
+    "page.disc-library.connections.overlay_stack": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.close()"
+    },
+    "page.disc-library.connections.status": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.network"
+    },
+    "page.disc-library.connections.title_action": {
+      "bound": true,
+      "provenance": "dialogs.rs|\"apply\""
+    },
+    "page.disc-library.preview.breakaway_registry": {
+      "bound": true,
+      "provenance": "ui.rs|enum Page"
+    },
+    "page.disc-library.preview.context_support": {
+      "bound": true,
+      "provenance": "dialogs.rs|Silent preview"
+    },
+    "page.disc-library.preview.live_config": {
+      "bound": true,
+      "provenance": "ui.rs|self.edit.data()"
+    },
+    "page.disc-library.preview.overlay_stack": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.close()"
+    },
+    "page.disc-library.preview.status": {
+      "bound": true,
+      "provenance": "dialogs.rs|self.prev_error"
+    },
+    "page.disc-library.preview.title_action": {
+      "bound": true,
+      "provenance": "dialogs.rs|\"pause\""
+    }
+  }
+}

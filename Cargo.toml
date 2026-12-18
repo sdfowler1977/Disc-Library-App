@@ -1,0 +1,26 @@
+[package]
+name="disc-library"
+version="0.4.41"
+edition="2021"
+default-run="disc-library"
+[profile.release]
+strip=true
+opt-level=3
+
+[dependencies]
+serde_json="1"
+base64="0.22"
+sha2="0.10"
+getrandom="0.3"
+httparse="1"
+mdns-sd={version="0.17", default-features=false}
+
+[[bin]]
+name="disc-library"
+path="src/main.rs"
+[[bin]]
+name="disc-node"
+path="src/node.rs"
+[[bin]]
+name="disc-client"
+path="src/client.rs"

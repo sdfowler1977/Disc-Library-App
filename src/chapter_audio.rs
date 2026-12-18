@@ -1,0 +1,185 @@
+// A DVD chapter starts at a video boundary. The selected audio PES can
+// begin or end part-way through an AC-3 sync frame. Keep every whole frame
+// without re-encoding it and never skip forward over an interior error.
+fn frame_size(h: &[u8]) -> Option<usize> {
+    if h.len() < 5 || h[..2] != [0x0b, 0x77] || h[4] >= 38 {
+        return None;
+    }
+    Some(
+        4 * [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+        ][h[4] as usize / 2],
+    )
+}
+fn complete_ac3(p: &Path) -> R<(u64, u64)> {
+    let mut f = BufReader::new(File::open(p).msg()?);
+    let mut sample = vec![0u8; 7680];
+    f.read_exact(&mut sample).msg()?;
+    let (begin, size) = (0..2560)
+        .find_map(|n| {
+            let size = frame_size(&sample[n..])?;
+            (n < size
+                && frame_size(&sample[n + size..]) == Some(size)
+                && frame_size(&sample[n + 2 * size..]) == Some(size))
+            .then_some((n, size))
+        })
+        .ok_or("No intact Dolby frame at chapter boundary")?;
+    let mut data = vec![0u8; size];
+    let length = f.get_ref().metadata().msg()?.len();
+    let end = length - (length - begin as u64) % size as u64;
+    let mut f = BufReader::new(File::open(p).msg()?);
+    f.read_exact(&mut data[..begin]).msg()?;
+    for _ in 0..(end - begin as u64) / size as u64 {
+        f.read_exact(&mut data).msg()?;
+        if frame_size(&data) != Some(size) {
+            return Err("Broken Dolby frame inside chapter".into());
+        }
+    }
+    let tail = (length - end) as usize;
+    if tail > 0 {
+        f.read_exact(&mut data[..tail]).msg()?;
+        if data[0] != 11
+            || tail >= 2 && data[1] != 119
+            || tail >= 5 && frame_size(&data[..tail]) != Some(size)
+        {
+            return Err("Unknown audio data after chapter".into());
+        }
+    }
+    Ok((begin as u64, end))
+}
+// DVD private stream 1 records the PTS of its first new audio frame,
+// even if the packet starts with the tail of the preceding frame.
+fn first_pts(path: &Path, stream: u8) -> R<Option<i64>> {
+    let mut bytes = vec![];
+    File::open(path)
+        .msg()?
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .msg()?;
+    let kind = if stream == 0xe0 { stream } else { 0xbd };
+    for (i, _) in bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, x)| *x == [0, 0, 1, kind])
+    {
+        let p = &bytes[i..];
+        if p.len() < 14 || p[6] & 0xc0 != 0x80 || p[7] & 0x80 == 0 || p[8] < 5 {
+            continue;
+        }
+        if kind == 0xbd {
+            let at = 9 + p[8] as usize;
+            if p.get(at) != Some(&stream) || p.get(at + 1).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+        }
+        let h = &p[9..14];
+        if h[0] & h[2] & h[4] & 1 == 0 {
+            continue;
+        }
+        return Ok(Some(
+            ((h[0] as i64 & 14) << 29)
+                | ((h[1] as i64) << 22)
+                | ((h[2] as i64 & 254) << 14)
+                | ((h[3] as i64) << 7)
+                | (h[4] as i64 >> 1),
+        ));
+    }
+    Ok(None)
+}
+fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
+    use std::io::{Seek, SeekFrom};
+    let raw = dir.join("program-raw.ac3");
+    let path = dir.join("program.ac3");
+    let parts = ["program-prefix.mpg", "feature.mpg", "program-suffix.mpg"]
+        .into_iter()
+        .filter(|name| dir.join(name).is_file())
+        .collect::<Vec<_>>();
+    let input = format!("concat:{}", parts.join("|"));
+    let video = first_pts(&dir.join("feature.mpg"), 0xe0)?.ok_or("Missing chapter video clock")?;
+    let mut audio = None;
+    for part in &parts {
+        audio = first_pts(
+            &dir.join(part),
+            crate::playback::reader_audio(idx).ok_or("No stream")? as u8,
+        )?;
+        if audio.is_some() {
+            break;
+        }
+    }
+    let offset = (video - audio.ok_or("Missing chapter sound clock")? + (1i64 << 32))
+        .rem_euclid(1i64 << 33)
+        - (1i64 << 32);
+    let expected = idx["expected_ms"]
+        .as_u64()
+        .filter(|x| *x < 86400000)
+        .ok_or("No chapter duration")?;
+    if !(-9000..=90 * 90000).contains(&offset) {
+        return Err("Discontinuous chapter sound clock".into());
+    }
+    run(ff(exe, dir).args([
+        "-i",
+        &input,
+        "-map",
+        &selected(idx)?,
+        "-c:a",
+        "copy",
+        "-bsf:a",
+        "setts=pts=N*2880:dts=N*2880:duration=2880",
+        "-f",
+        "ac3",
+        "program-raw.ac3",
+    ]))?;
+    let (first, end) = complete_ac3(&raw)?;
+    let mut file = File::open(&raw).msg()?;
+    let len = file.metadata().msg()?.len();
+    file.seek(SeekFrom::Start(first)).msg()?;
+    let mut h = [0; 5];
+    file.read_exact(&mut h).msg()?;
+    let size = frame_size(&h).ok_or("No Dolby frame")? as u64;
+    // Round both endpoints on the same 90 kHz clock. Adjacent chapters
+    // share a boundary and a frame can belong to only one of them.
+    let pos = |ticks: i64| first + ((ticks + 1440).max(0) as u64 / 2880) * size;
+    let end = end.min(pos(offset + 90 * expected as i64));
+    let first = pos(offset);
+    if first >= end {
+        return Err("No sound within this chapter".into());
+    }
+    file.seek(SeekFrom::Start(first)).msg()?;
+    let mut target = File::create(&path).msg()?;
+    if std::io::copy(&mut file.take(end - first), &mut target).msg()? != end - first {
+        return Err("Incomplete chapter sound".into());
+    }
+    drop(target);
+    let duration = dolby_duration(&path)?;
+    let delta = duration.abs_diff(expected);
+    if delta > 100 {
+        return Err(format!("Chapter audio and video differ by {delta} ms"));
+    }
+    let hash = crate::net::digest(&path)?;
+    save(
+        &dir.join("chapter-audio.json"),
+        &json!({"offset_ticks":offset,"leading_bytes":first,"trailing_bytes":len-end,"audio_ms":duration,"sha256":hash})
+            .to_string(),
+    )?;
+    save(&dir.join("source.sha"), &format!("SHA256={hash}\n"))?;
+    let _ = fs::remove_file(raw);
+    Ok(())
+}
+#[test]
+fn only_partial_edge_frames_are_removed() {
+    let path = std::env::temp_dir().join(format!("{}.ac3", id()));
+    let mut data = vec![13; 120];
+    let mut packet = vec![0; 768];
+    packet[..5].copy_from_slice(&[11, 119, 0, 0, 20]);
+    for _ in 0..14 {
+        data.extend(&packet)
+    }
+    let end = data.len();
+    data.extend(&packet[..200]);
+    fs::write(&path, &data).unwrap();
+    assert_eq!(complete_ac3(&path).unwrap(), (120, end as u64));
+    data[120 + 7 * 768] = 0;
+    fs::write(&path, &data).unwrap();
+    assert!(complete_ac3(&path).is_err());
+    fs::remove_file(path).unwrap()
+}

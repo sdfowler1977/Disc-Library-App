@@ -1,0 +1,57 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod bridge;
+mod capture;
+mod command;
+mod dvd_reader;
+mod library;
+#[allow(dead_code)] mod mp4_mux;
+mod series;
+#[allow(dead_code)] mod sr_engine;
+#[cfg(any(windows,test))]mod detail;
+mod disc;
+mod reliability;
+#[cfg(windows)] mod media;
+#[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
+#[cfg(windows)] mod native;
+#[cfg(target_os="linux")] #[path="linux_native.rs"] mod native;
+mod net;
+mod paint;
+mod quality;
+mod restoration;
+mod playback;
+#[allow(dead_code)] mod dvd_remote;
+mod queen;
+mod queue;
+mod ui;
+fn main() {
+    #[cfg(target_os="linux")] unsafe { extern "C"{fn umask(m:u32)->u32;} umask(0o077); }
+    let a: Vec<_> = std::env::args().collect();
+    if a.get(1).is_some_and(|s| s == "--serve") {
+        if let Err(e) = bridge::headless(a.get(2).and_then(|s| s.parse().ok())) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--snapshot") {
+        ui::run(
+            None,
+            a.get(2).map(String::as_str),
+            a.get(3).map(String::as_str).unwrap_or(""),
+        );
+    } else if a.len() == 3 && a[1] == "--skip-disc" {
+        ui::run(Some(&a[2]), None, "")
+    } else if a.len() > 1 {
+        match command::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+    } else {
+        ui::run(None, None, "")
+    }
+}
+#[cfg(test)]
+mod tests;

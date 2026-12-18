@@ -1,0 +1,47 @@
+{
+  "closure_effect": "NONE",
+  "count_mode": "product_defined",
+  "current_inventory_is_not_limit": true,
+  "current_page_count": 4,
+  "fixed_count": false,
+  "format": "dazzle.page-catalog.v1",
+  "maximum_page_count": "host_policy",
+  "minimum_page_count": 0,
+  "navigation_source": "catalog_order",
+  "pack": "disc-library",
+  "pages": [
+    {
+      "id": "page.disc-library.import",
+      "order": 0,
+      "source": "page.disc-library.import.dzv3",
+      "title": "Disc Library"
+    },
+    {
+      "id": "page.disc-library.review",
+      "order": 1,
+      "source": "page.disc-library.review.dzv3",
+      "title": "Review"
+    },
+    {
+      "id": "page.disc-library.preview",
+      "order": 2,
+      "source": "page.disc-library.preview.dzv3",
+      "title": "Preview"
+    },
+    {
+      "id": "page.disc-library.connections",
+      "order": 3,
+      "source": "page.disc-library.connections.dzv3",
+      "title": "Connections"
+    }
+  ],
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "supports_add_remove_reorder": true
+}

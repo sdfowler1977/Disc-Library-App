@@ -1,0 +1,21 @@
+{
+  "closure_effect": "NONE",
+  "format": "dazzle.acceptance-scenarios.v1",
+  "runtime_authority": false,
+  "scenarios": [
+    "page.disc-library.review.loading_to_ready",
+    "page.disc-library.review.honest_empty",
+    "page.disc-library.review.scoped_error",
+    "page.disc-library.review.offline_denied_unsupported",
+    "page.disc-library.review.keyboard_focus",
+    "page.disc-library.review.rtl_translation_expansion",
+    "page.disc-library.review.high_contrast_reduced_motion",
+    "page.disc-library.review.target_matrix",
+    "page.disc-library.review.binding_failure",
+    "page.disc-library.review.cancel_timeout_uncertain",
+    "page.disc-library.review.package_roundtrip",
+    "page.disc-library.review.catalog_add_remove_reorder_without_count_lock"
+  ],
+  "source_id": "page.disc-library.review",
+  "status": "required_not_executed"
+}

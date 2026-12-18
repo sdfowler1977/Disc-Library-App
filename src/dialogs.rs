@@ -1,0 +1,928 @@
+impl App {
+    fn overlay(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.hits.clear();
+        for p in c.data() {
+            *p = (*p >> 2) & 0x3f3f3f
+        }
+        if matches!(self.page,Page::Library|Page::Batch){self.library_panel(c,w,h);return}
+        let width = if self.page == Page::Preview { 696 } else { 632 };
+        let ht = if self.page == Page::Connections {
+            654
+        } else if self.page == Page::Preview {
+            548
+        } else {
+            504
+        };
+        let l = (w - width) / 2;
+        let t = (h - ht) / 2;
+        let x = l + 28;
+        let s = width - 56;
+        c.panel(l, t, width, ht, 20, PANEL, 0x3c536a);
+        self.btn(c, l + width - 63, t + 18, 36, 34, "close", "@close", 0);
+        c.txt(
+            x,
+            t + 17,
+            s - 66,
+            match self.page {
+                Page::Details => "Movie details",
+                Page::Preview => "Video preview",
+                Page::Quality => "Video quality", Page::Capture => "Stream capture",
+                _ => "Connections",
+            },
+            23,
+            true,
+            WHITE,
+        );
+        c.line(x, t + 68, x + s, t + 68, 1., LINE);
+        if self.page == Page::Capture {
+            c.txt(x, t + 82, s - 130, "Capture source (DXGI / Window + WASAPI Loopback -> MP4)", 14, true, WHITE);
+            self.btn(c, x + s - 120, t + 76, 120, 30, "capture_refresh", "Refresh", 0);
+            let show_n = self.cap_sources.len().min(4);
+            for i in 0..show_n {
+                let src = &self.cap_sources[i];
+                let selected = i == self.cap_idx;
+                let label: String = src.label.chars().take(52).collect();
+                self.btn(
+                    c,
+                    x,
+                    t + 114 + i as i32 * 36,
+                    s,
+                    32,
+                    &format!("cap_src:{i}"),
+                    &label,
+                    if selected { 2 } else { 0 },
+                );
+            }
+            c.txt(x, t + 266, 110, "Title (type):", 14, true, WHITE);
+            c.panel(x + 112, t + 260, s - 112, 34, 8, FIELD, if self.capture.is_none() { CYAN } else { LINE });
+            let title_show = if self.cap_title.is_empty() { "Stream Capture" } else { &self.cap_title };
+            c.txt(x + 122, t + 268, s - 132, title_show, 14, false, WHITE);
+
+            c.txt(x, t + 308, 110, "Library:", 14, true, WHITE);
+            self.btn(c, x + 112, t + 302, 130, 32, "cap_cat:movie", "Movies", if !self.cap_is_tv { 2 } else { 0 });
+            self.btn(c, x + 252, t + 302, 130, 32, "cap_cat:tv", "TV Shows", if self.cap_is_tv { 2 } else { 0 });
+
+            let target_dir = if !self.cfg.dest.is_empty() {
+                let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
+                if self.cap_is_tv { lib.tv } else { lib.movies }
+            } else {
+                home()
+            };
+            let dest_label = format!("Destination: {}", target_dir.display());
+            c.txt(x, t + 346, s, &dest_label, 13, false, SOFT);
+
+            if let Some(ref cap) = self.capture {
+                let secs = cap.elapsed().as_secs();
+                let frames = cap.frames();
+                c.txt(
+                    x,
+                    t + 378,
+                    s,
+                    &format!("Recording {:02}:{:02}   ({frames} frames)", secs / 60, secs % 60),
+                    16,
+                    true,
+                    CYAN,
+                );
+                self.btn(c, x, t + 422, 180, 42, "capture_toggle", "Stop capture", 1);
+            } else {
+                c.txt(x, t + 378, s, "Ready. Uses DXGI Desktop Duplication + WASAPI + Media Foundation H.264/AAC.", 13, false, SOFT);
+                self.btn(c, x, t + 422, 180, 42, "capture_toggle", "Start capture", 1);
+            }
+            self.btn(c, x + s - 125, t + 422, 125, 42, "close", "Close", 0);
+            return;
+        }
+        if self.page == Page::Quality {
+            use crate::quality::{RATE_LABELS,TEXTURE_LABELS,Quality};
+            let q=self.edit.quality;
+            if self.edit.remote && self.edit.ai!="@paired"{
+                c.txt(x,t+98,s,"The exchange workflow sets its own final bitrate and filters.",16,true,WHITE);
+                c.txt(x,t+136,s,"Choose Standard, Adaptive or Queen to use local quality controls.",15,false,SOFT);
+                self.btn(c,x+s-125,t+436,125,42,"close","Back",1);
+                return
+            }
+            c.txt(x,t+86,s,"Video bitrate",17,true,WHITE);
+            let h=self.edit.height;
+            for (i,label) in RATE_LABELS.iter().enumerate(){
+                let b=Quality{rate_id:i,..q}.kbps(h,self.edit.queen) as f32/1000.;
+                let name=if h==0{label.to_string()}else{format!("{label}   {b} Mbps")};
+                self.btn(c,x+i as i32*195,t+119,186,40,&format!("rate{i}"),&name,if i==q.rate_id{2}else{0});
+            }
+            let size=if h==0{"Target depends on the source resolution. Higher rates use more space.".into()}else{
+                let gb=(q.kbps(h,self.edit.queen) as f32/1000.+if self.edit.queen{0.65}else{0.22})*0.675;
+                format!("About {gb:.1} GB for 90 minutes. File size varies with the film.")
+            };
+            c.txt(x,t+173,s,&size,15,false,SOFT);
+            c.line(x,t+213,x+s,t+213,1.,LINE);
+            c.txt(x,t+230,s,"Texture cleanup",17,true,WHITE);
+            for (i,label) in TEXTURE_LABELS.iter().enumerate(){
+                self.btn(c,x+i as i32*195,t+265,186,40,&format!("texture{i}"),label,if i==q.texture_id{2}else{0});
+            }
+            let (title,desc)=match q.texture_id{
+                1=>("For a mix of soft and blocky areas","Smooths compression edges before scaling and limits sharpening."),
+                2=>("For grain, speckles and halos","Reduces flicker and block edges. Turns off added sharpening."),
+                _=>("Keep the selected enhancement as usual","Change the bitrate alone without applying extra cleanup.")
+            };
+            c.panel(x,t+324,s,88,10,FIELD,LINE);
+            c.txt(x+16,t+338,s-32,title,16,true,CYAN);
+            c.txt(x+16,t+369,s-32,desc,14,false,SOFT);
+            self.btn(c,x,t+436,150,42,"quality_reset","Use defaults",0);
+            self.btn(c,x+s-158,t+436,158,42,"quality_done","Done",1);
+            return
+        }
+        if self.page == Page::Connections {
+            let paired = home().join("worker.peer").is_file();
+            let watched = self.edit.watch.clone();
+            let path = self.edit.ai.clone();
+            c.txt(x, t + 78, s, "Recording intake", 16, true, WHITE);
+            self.btn(
+                c,
+                x,
+                t + 108,
+                s - 92,
+                36,
+                "watch",
+                if self.edit.watch.is_empty() {
+                    "Choose a folder for finished recordings"
+                } else {
+                    watched.as_str()
+                },
+                2,
+            );
+            self.btn(c, x + s - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
+            c.line(x, t + 158, x + s, t + 158, 1., LINE);
+            c.txt(x, t + 169, 220, "AI processing", 17, true, WHITE);
+            self.btn(c, x + 236, t + 166, 96, 32, "loadpeer", "Pair file", 0);
+            self.btn(
+                c,
+                x + 342,
+                t + 166,
+                104,
+                32,
+                if paired { "testpeer" } else { "" },
+                "Test link",
+                0,
+            );
+            self.btn(c, x + 456, t + 166, 120, 32, "unai", "Use local", 0);
+            let selected = self.edit.ai == "@paired";
+            self.btn(
+                c,
+                x,
+                t + 212,
+                272,
+                36,
+                if paired { "usepeer" } else { "" },
+                if paired {
+                    "Paired MCP worker"
+                } else {
+                    "No worker paired"
+                },
+                if selected { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x + 282,
+                t + 212,
+                s - 282,
+                36,
+                "ai",
+                if !selected && !self.edit.ai.is_empty() {
+                    path.as_str()
+                } else {
+                    "Use exchange folder"
+                },
+                if !selected && !self.edit.ai.is_empty() {
+                    2
+                } else {
+                    0
+                },
+            );
+            for (i, (label, d)) in [("CPU", "cpu"), ("GPU 0", "cuda:0"), ("GPU 1", "cuda:1")]
+                .iter()
+                .enumerate()
+            {
+                self.btn(
+                    c,
+                    x + i as i32 * 110,
+                    t + 259,
+                    101,
+                    34,
+                    if selected { d } else { "" },
+                    label,
+                    if self.edit.device == *d { 2 } else { 0 },
+                )
+            }
+            c.txt(
+                x + 332,
+                t + 265,
+                s - 332,
+                "Real-ESRGAN   /   4× model",
+                14,
+                false,
+                SOFT,
+            );
+            c.txt(x, t + 300, s, &self.peer_status, 14, false, CYAN);
+            c.line(x, t + 338, x + s, t + 338, 1., LINE);
+            c.txt(x, t + 350, s, "Harness access", 17, true, WHITE);
+            self.toggle(c, x, t + 385, 258, "mcp", "MCP server", self.edit.mcp);
+            self.toggle(
+                c,
+                x + 295,
+                t + 385,
+                s - 295,
+                "share",
+                "Allow Tailscale",
+                self.edit.share,
+            );
+            self.toggle(
+                c,
+                x,
+                t + 431,
+                258,
+                "announce",
+                "Advertise via mDNS",
+                self.edit.advertise,
+            );
+            self.btn(
+                c,
+                x + 295,
+                t + 431,
+                137,
+                37,
+                if self.cfg.mcp && !self.mcp.key.is_empty() {
+                    "token"
+                } else {
+                    ""
+                },
+                "Copy token",
+                0,
+            );
+            self.btn(c, x + 442, t + 431, 134, 37, "browse", "Discover", 0);
+            c.txt(x, t + 478, s, &self.network, 15, true, CYAN);
+            c.txt(
+                x,
+                t + 510,
+                s,
+                "Paired clients can read job data, submit media and download results.",
+                14,
+                false,
+                SOFT,
+            );
+            c.txt(
+                x,
+                t + 536,
+                s,
+                "Keep the token private. Discovery announces addresses only.",
+                14,
+                false,
+                SOFT,
+            );
+            self.btn(c, x, t + 586, 132, 42, "rekey", "Rotate key", 0);
+            self.btn(c, x + s - 232, t + 586, 102, 42, "close", "Back", 0);
+            self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
+            return;
+        }
+        let Some(i) = self.index() else { return };
+        let j = self.jobs[i].clone();
+        if self.page == Page::Preview {
+            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
+            if let Some(frame) = &self.frame {
+                c.video(x, t + 84, frame)
+            } else {
+                c.center(
+                    x + 10,
+                    t + 231,
+                    620,
+                    48,
+                    if self.prev_error.is_empty() {
+                        "Opening video…"
+                    } else {
+                        &self.prev_error
+                    },
+                    15,
+                    false,
+                    SOFT,
+                )
+            }
+            c.txt(
+                x,
+                t + 472,
+                247,
+                &format!("{:.1} s    /    Silent preview", self.ms as f32 / 1000.),
+                15,
+                false,
+                SOFT,
+            );
+            self.btn(
+                c,
+                x + 274,
+                t + 464,
+                106,
+                41,
+                if self.stream.is_none() { "" } else { "pause" },
+                if self.paused { "Resume" } else { "Pause" },
+                0,
+            );
+            self.btn(c, x + 390, t + 464, 108, 41, "preview", "Replay", 0);
+            self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
+            return;
+        }
+        let can = !j.active() && j.phase != "Saved" && j.phase != "Archived";
+        c.txt(
+            x,
+            t + 86,
+            s,
+            "Movie name and optional year",
+            15,
+            true,
+            WHITE,
+        );
+        c.panel(x, t + 119, s, 44, 8, FIELD, if can { CYAN } else { LINE });
+        if can && self.all {
+            c.panel(x + 8, t + 125, s - 16, 32, 5, 0x25495e, 0x25495e)
+        }
+        c.txt(
+            x + 14,
+            t + 128,
+            s - 28,
+            &if self.title.is_empty() {
+                "Type a movie name here".into()
+            } else if can && !self.all {
+                format!("{}│", self.title)
+            } else {
+                self.title.clone()
+            },
+            16,
+            false,
+            if self.title.is_empty() { MUTED } else { WHITE },
+        );
+        let sel = j.options.get(j.pick);
+        c.txt(
+            x,
+            t + 182,
+            s - 110,
+            &sel.map(|v| v.summary())
+                .unwrap_or_else(|| "Feature information unavailable".into()),
+            15,
+            true,
+            SOFT,
+        );
+        let canpick = can && j.ready.as_os_str().is_empty();
+        self.btn(
+            c,
+            x + s - 86,
+            t + 176,
+            38,
+            34,
+            if canpick && j.pick > 0 { "earlier" } else { "" },
+            "@back",
+            0,
+        );
+        self.btn(
+            c,
+            x + s - 39,
+            t + 176,
+            38,
+            34,
+            if canpick && j.pick + 1 < j.options.len() {
+                "later"
+            } else {
+                ""
+            },
+            "@go",
+            0,
+        );
+        c.line(x, t + 225, x + s, t + 225, 1., LINE);
+        c.txt(
+            x,
+            t + 238,
+            s,
+            &j.phase,
+            17,
+            true,
+            if j.active() || j.phase == "Saved" || j.phase=="Bonus disc" {
+                CYAN
+            } else {
+                AMBER
+            },
+        );
+        c.txt(x, t + 269, s, &j.note, 15, false, WHITE);
+        c.txt(
+            x,
+            t + 300,
+            s,
+            &j.playable().display().to_string(),
+            14,
+            false,
+            SOFT,
+        );
+        if !j.note.is_empty() {
+            self.btn(c, x, t + 341, 134, 36, "copy", "Copy details", 0)
+        }
+        if can {
+            self.btn(c, x + 144, t + 341, 165, 36, "archive", "Archive job", 0)
+        }
+        if self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
+            self.btn(c,x+320,t+341,158,36,"job_menu","DVD menu",2);
+        }
+        if can && j.can_repair() {
+            self.btn(c,x,t+383,165,36,"donor","Match DVD folder",2);
+            self.btn(c,x+174,t+383,162,36,"scene_search","Copy search link",0);
+            c.txt(x+350,t+393,s-350,"Title and estimated chapter",13,false,MUTED);
+        } else {c.txt(
+            x,
+            t + 389,
+            s,
+            if j.phase=="Bonus disc" {
+                "For extras, choose DVD menu before reinserting the bonus DVD."
+            } else if can {
+                "Type to rename. Use Ctrl+A to replace the complete title."
+            } else if j.active() {
+                "This job uses the settings saved when it was started."
+            } else {
+                "Your original source is unchanged."
+            },
+            14,
+            false,
+            MUTED,
+        );}
+        self.btn(
+            c,
+            x,
+            t + 432,
+            120,
+            44,
+            if !j.active() && j.phase!="Saved" && j.recovery_folder().is_dir() {
+                "recovery"
+            } else if matches!(j.phase.as_str(),"Needs file"|"Bonus disc") {""} else {"preview"},
+            if !j.active() && j.phase!="Saved" && j.recovery_folder().is_dir() {"Recovery"} else {"Preview"},
+            0,
+        );
+        if j.active() {
+            self.btn(
+                c,
+                x + 130,
+                t + 432,
+                116,
+                44,
+                "pause_job",
+                if j.paused.load(Ordering::Relaxed) {
+                    "Resume"
+                } else {
+                    "Pause"
+                },
+                0,
+            );
+        }
+        if can {
+            self.btn(c, x + 130, t + 432, 116, 44, "pair", "Pair file", 0);
+        }
+        self.btn(c, x + s - 255, t + 432, 97, 44, "close", "Back", 0);
+        let (k, label) = if j.active() {
+            ("stop", "Stop job")
+        } else if j.phase == "Saved" {
+            ("show", "Show folder")
+        } else if j.phase == "Archived" {
+            ("restore", "Restore job")
+        } else if j.phase == "Needs file" {
+            ("listen", "Set intake")
+        } else if j.phase=="Bonus disc" {
+            ("close","Done")
+        } else if j.phase == "Review" {
+            ("retry", "Convert")
+        } else {
+            ("retry", "Retry")
+        };
+        self.btn(c, x + s - 146, t + 432, 146, 44, k, label, 1)
+    }
+    fn close(&mut self) {
+        self.stream = None;
+        self.focus = usize::MAX;
+        self.page = match self.page {
+            Page::Preview => Page::Details,
+            _ => Page::Main,
+        }
+    }
+    fn input(&mut self, s: &str) {
+        if self.page==Page::Batch{return self.batch_text(s)}
+        if self.page == Page::Capture && self.capture.is_none() {
+            for ch in s.chars() {
+                if ch == '' {
+                    self.cap_title.pop();
+                } else if !ch.is_control() && self.cap_title.len() < 120 {
+                    self.cap_title.push(ch);
+                }
+            }
+            return;
+        }
+        if self.page != Page::Details
+            || !self
+                .index()
+                .is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved")
+        {
+            return;
+        }
+        if self.all {
+            self.title.clear();
+            self.all = false
+        }
+        for ch in s.chars() {
+            if ch == '\u{8}' {
+                self.title.pop();
+            } else if !ch.is_control() && self.title.len() < 156 {
+                self.title.push(ch)
+            }
+        }
+    }
+    fn apply(&mut self) -> R<()> {
+        if self.locked("apply") || self.mcp.busy() {
+            return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if !self.edit.dest.is_empty() || self.page != Page::Connections {
+            self.edit.validate()?;
+        }
+        fs::create_dir_all(home()).msg()?;
+        save(&home().join("settings"), &self.edit.data())?;
+        self.cfg = self.edit.clone();
+        self.connect();
+        self.page = Page::Main;
+        if self.cfg.mcp && !self.network.starts_with("http") {
+            self.status = self.network.clone();
+            return Ok(());
+        }
+        self.status = if self.cfg.auto {
+            "Settings saved. Auto-start is on."
+        } else {
+            "Settings saved. Choose Read disc or Add video."
+        }
+        .into();
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    fn open(&self,p:PathBuf)->R<()>{
+        if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
+        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
+        std::thread::spawn(move || {let _=child.wait();});
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn open(&self, p: PathBuf) -> R<()> {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(w: H, op: H, file: *const u16, p: H, dir: H, how: i32) -> H;
+        }
+        if !p.is_dir() {
+            return Err("Choose a connected movie folder first".into());
+        }
+        if unsafe {
+            ShellExecuteW(
+                self.win,
+                0,
+                wide(&p.display().to_string()).as_ptr(),
+                0,
+                0,
+                1,
+            )
+        } <= 32
+        {
+            return Err("Cannot open folder".into());
+        }
+        Ok(())
+    }
+    fn action(&mut self, key: &str) -> R<()> {
+        self.focus = usize::MAX;
+        if self.locked(key) {
+            return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(action)=key.strip_prefix("lib:"){
+            if let Err(e)=self.library_action(action){self.lib.note=e.clone();return Err(e)}
+            return Ok(())
+        }
+        let ii = self.index().unwrap_or(0);
+        match key {
+            "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
+            "quality"=>self.page=Page::Quality,
+            "quality_reset"=>self.edit.quality=Default::default(),
+            "quality_done"=>{self.page=Page::Main;self.status="Press Apply to save the quality settings.".into()},
+            "rate0"|"rate1"|"rate2"=>self.edit.quality.rate_id=key[4..].parse().unwrap(),
+            "texture0"|"texture1"|"texture2"=>self.edit.quality.texture_id=key[7..].parse().unwrap(),
+            "setup" if self.edit.dest.is_empty() => {
+                self.action("dest")?;
+                if !self.edit.dest.is_empty() {
+                    self.apply()?
+                }
+            }
+            "setup" | "apply" => self.apply()?,
+            "watch" | "ai" | "dest" => {
+                if let Some(p) = pick(
+                    self.win,
+                    true,
+                    match key {
+                        "watch" => "Select a recording intake folder",
+                        "ai" => "Select an AI exchange folder",
+                        _ => "Where should new MP4 movies be saved?",
+                    },
+                ) {
+                    let s = p.to_string_lossy().to_string();
+                    match key {
+                        "watch" => self.edit.watch = s,
+                        "ai" => {self.edit.ai = s;self.edit.remote=true;self.edit.detail=false;self.edit.queen=false;},
+                        _ => self.edit.dest = s,
+                    }
+                    self.status = "Press Apply to save these settings.".into()
+                }
+            }
+            "auto" => self.edit.auto = !self.edit.auto,
+            "eject" => self.edit.eject = !self.edit.eject,
+            "hw" => self.edit.hw = !self.edit.hw,
+            "mcp" => {self.edit.mcp=!self.edit.mcp;if !self.edit.mcp{self.edit.share=false;self.edit.advertise=false}},
+ "share"=>{self.edit.share=!self.edit.share;if self.edit.share{self.edit.mcp=true}else{self.edit.advertise=false}},
+ "announce"=>{self.edit.advertise=!self.edit.advertise;if self.edit.advertise{self.edit.share=true;self.edit.mcp=true}},
+ "usepeer"=>{self.edit.ai="@paired".into();self.edit.remote=true;self.edit.detail=false;self.edit.queen=false;if self.edit.height==0{self.edit.height=1080}},
+ "loadpeer"=>if let Some(p)=pick(self.win,false,"Choose a private Disc Library .peer file"){
+ let cl=crate::net::Client::load(&p)?;fs::create_dir_all(home()).msg()?;
+ save(&home().join("worker.peer"),&format!("{}\n{}",cl.addr,cl.key))?;
+ self.peer_status=format!("Paired with {}. Test the connection.",cl.addr);self.action("usepeer")?
+ },
+ "testpeer"|"browse"=>{
+ let tx=self.notice_tx.clone();let test=key=="testpeer";self.peer_status="Checking services…".into();
+ thread::spawn(move||{let r=if test{crate::net::Client::load(&home().join("worker.peer")).and_then(|p|p.negotiate().map(|v|format!("{}   •   {}",p.addr,v["engines"])))}
+ else{crate::net::discover().map(|v|if v["peers"].as_array().is_some_and(|a|a.is_empty()){"No local broadcasts found. Pair directly across Tailscale.".into()}else{v["peers"].as_array().unwrap().iter().filter_map(|x|x["url"].as_str()).collect::<Vec<_>>().join("   ")})};
+ let _=tx.send(r.unwrap_or_else(|e|e));});},
+ "cpu"|"cuda:0"|"cuda:1"=>self.edit.device=key.into(),
+ "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set(false);fs::create_dir_all(home()).msg()?;save(&home().join("harness-v2.key"),&crate::net::random())?;self.connect()}},
+ "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
+            "unwatch" => self.edit.watch.clear(),
+            "unai" => {
+ self.edit.queen=false;
+ self.edit.detail=false;
+                self.edit.ai.clear();
+                self.edit.remote = false
+            }
+            "token" => {
+                clip(self.win, Some(&self.mcp.key));
+                self.peer_status = "Harness token copied to clipboard.".into()
+            }
+            "destination" => self.open(self.cfg.dest.clone().into())?,
+            "capture_page" => {
+                self.cap_sources = crate::capture::list_sources();
+                if self.cap_idx >= self.cap_sources.len() {
+                    self.cap_idx = 0;
+                }
+                self.page = Page::Capture;
+            }
+            "capture_refresh" => {
+                self.cap_sources = crate::capture::list_sources();
+                if self.cap_idx >= self.cap_sources.len() {
+                    self.cap_idx = 0;
+                }
+            }
+            "cap_cat:movie" => {
+                self.cap_is_tv = false;
+            }
+            "cap_cat:tv" => {
+                self.cap_is_tv = true;
+            }
+            "capture_toggle" => {
+                if let Some(handle) = self.capture.take() {
+                    match handle.stop() {
+                        Ok(summary) => {
+                            let title = {
+                                let t = self.cap_title.trim();
+                                if t.is_empty() { "Stream Capture".to_string() } else { t.to_string() }
+                            };
+                            let mut j = Job::new(summary.output.clone(), None);
+                            j.name = title;
+                            j.phase = "Saved".into();
+                            j.pct = 1.0;
+                            j.saved = summary.output.clone();
+                            j.note = format!(
+                                "Stream capture ({} frames, {:.1}s, {})",
+                                summary.frames,
+                                summary.duration_ms as f64 / 1000.0,
+                                summary.backend
+                            );
+                            let _ = j.persist();
+                            self.jobs.insert(0, j);
+                            self.status = format!(
+                                "Saved capture {} ({} frames, {:.1}s)",
+                                summary.output.display(),
+                                summary.frames,
+                                summary.duration_ms as f64 / 1000.0
+                            );
+                        }
+                        Err(e) => {
+                            self.status = format!("Capture error: {e}");
+                        }
+                    }
+                } else {
+                    let out_dir = if !self.cfg.dest.is_empty() {
+                        let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
+                        if self.cap_is_tv { lib.tv } else { lib.movies }
+                    } else {
+                        home()
+                    };
+                    fs::create_dir_all(&out_dir).msg()?;
+                    let raw_title = self.cap_title.trim();
+                    let safe_title = clean(if raw_title.is_empty() { "Stream Capture" } else { raw_title });
+                    let base_name = if safe_title.is_empty() { "Stream Capture".to_string() } else { safe_title };
+                    let candidate = out_dir.join(format!("{base_name}.mp4"));
+                    let out_file = if candidate.exists() {
+                        out_dir.join(format!("{base_name}-{}.mp4", id()))
+                    } else {
+                        candidate
+                    };
+                    let src = self
+                        .cap_sources
+                        .get(self.cap_idx)
+                        .cloned()
+                        .unwrap_or(crate::capture::CaptureSource {
+                            id: "monitor:0".into(),
+                            label: "Primary Display — DXGI".into(),
+                            hwnd: 0,
+                        });
+                    self.capture = Some(crate::capture::start_capture(&src, out_file, 30)?);
+                    self.status = format!("Capturing {} [{}]...", src.label, src.id);
+                }
+            }
+            k if k.starts_with("cap_src:") => {
+                if let Ok(idx) = k["cap_src:".len()..].parse::<usize>() {
+                    if idx < self.cap_sources.len() {
+                        self.cap_idx = idx;
+                    }
+                }
+            }
+            "disc_log" => {
+                let dir=crate::reliability::export()?;
+                self.open(dir)?;
+                self.status="Disc log updated. Open Disc reliability.txt for trends and attempts.".into();
+            }
+            "show" => {
+                if let Some(p) = self.jobs[ii].saved.parent() {
+                    self.open(p.into())?
+                }
+            }
+            "export" => {
+                if let Some(p) = pick(self.win, true, "Export settings to this folder") {
+                    let target = p.join(format!("Movie-settings-{}.txt", id()));
+                    let mut f = fs::File::create_new(target).msg()?;
+                    std::io::Write::write_all(&mut f, self.edit.data().as_bytes()).msg()?;
+                    self.status = "Exported settings without the connection token.".into()
+                }
+            }
+            "reset" => {
+                self.edit = self.cfg.clone();
+                self.status = "Reverted pending changes.".into()
+            }
+            "nextdrive" => self.di = (self.di + 1) % self.drives.len().max(1),
+            "disc" => {
+                if let Some(d) = self.drive().cloned() {
+                    self.seen.insert(d.root.display().to_string() + &d.key);
+                    self.add(d.root.clone(), Some(d))
+                }
+            }
+            "folder" | "file" => {
+                if self.cfg.dest.is_empty() {
+                    self.action("setup")?;
+                }
+                if self.cfg.dest.is_empty() {
+                    return Ok(());
+                }
+                if self.cfg != self.edit {
+                    return Err("Apply Settings first".into());
+                }
+                if let Some(p) = pick(
+                    self.win,
+                    key == "folder",
+                    if key == "folder" {
+                        "Select the folder containing VIDEO_TS or BDMV"
+                    } else {
+                        "Select a playable video"
+                    },
+                ) {
+                    self.add(p, None)
+                }
+            }
+            "pair" => {
+                if let Some(p) = pick(self.win, false, "Select a finished recording of this movie")
+                {
+                    let title = clean(&self.title);
+                    if !title.is_empty() {
+                        self.jobs[ii].name = title.clone();
+                        remember(&self.jobs[ii].label, &title)
+                    }
+                    self.pair(ii, p)
+                }
+            }
+            "connections" | "listen" => self.page = Page::Connections,
+            "close" => self.close(),
+            "scene_search"=>{
+                let url=self.jobs[ii].scene_search()?;
+                clip(self.win,Some(&url));
+                self.status="Search link copied. The estimated chapter may differ from the actual scene.".into();
+            }
+            "donor"=>{
+                if !self.jobs[ii].can_repair() || self.cfg!=self.edit{return Err("Apply the original recovery settings first.".into())}
+                if let Some(folder)=pick(self.win,true,"Select the matching DVD or VIDEO_TS folder"){
+                    self.jobs[ii].donor=Some(folder);
+                    let result=self.action("retry");
+                    self.jobs[ii].donor=None;
+                    result?;
+                }
+            }
+            "recovery" => self.open(self.jobs[ii].recovery_folder())?,
+            "preview" => self.preview(),
+            "pause" => self.paused = !self.paused,
+            "copy" => {
+                let j = &self.jobs[ii];
+                clip(
+                    self.win,
+                    Some(&format!(
+                        "{}\n{}\n{}\n{}",
+                        j.title(),
+                        j.phase,
+                        j.note,
+                        j.playable().display()
+                    )),
+                );
+                self.status = "Job details copied.".into()
+            }
+            "archive" | "restore" => {
+                let j = &mut self.jobs[ii];
+                if !j.active() && j.phase != "Saved" {
+                    j.phase = if key == "archive" {
+                        "Archived"
+                    } else if j.note.starts_with("Encrypted disc") {
+                        "Needs file"
+                    } else {
+                        "Review"
+                    }
+                    .into();
+                    j.persist()?;
+                    self.close()
+                }
+            }
+            "stop" => {
+                self.jobs[ii].control(true,false)?;
+                self.status = "Stopping after the current operation…".into();
+                self.close()
+            }
+            "earlier" => self.jobs[ii].pick = self.jobs[ii].pick.saturating_sub(1),
+            "later" => self.jobs[ii].pick += 1,
+            "retry" => {
+                if self.cfg != self.edit {
+                    return Err("Apply your settings before retrying".into());
+                }
+                let title = clean(&self.title);
+                if title.is_empty() {
+                    return Err("Enter a valid movie name".into());
+                }
+                let j = &mut self.jobs[ii];
+                if !j.active() && j.phase != "Saved" {
+                    j.name = title;
+                    if j.phase!="Review" {j.manual=Arc::new(AtomicBool::new(false));}
+                    remember(&j.label, &j.name);
+                    j.stop = Arc::new(AtomicBool::new(false));
+                    j.paused = Arc::new(AtomicBool::new(false));
+                    j.phase = "Scanning".into();
+                    j.trigger="retry";
+                    j.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
+                    self.mcp.update(&self.jobs);
+                    self.close();
+                    self.tab = 0;
+                    self.offset = 0
+                }
+            }
+            "prev" => self.offset = self.offset.saturating_sub(1),
+            "next" => self.offset += 1,
+            "mode0" | "mode1" | "mode2" | "mode3" => {
+                self.edit.queen = key=="mode3";
+                if (self.edit.queen || key=="mode2") && self.edit.height==0 {self.edit.height=1080;}
+                self.edit.detail = key == "mode1";
+                self.edit.remote = key == "mode2";
+                if self.edit.remote && self.edit.ai.is_empty() {
+                    self.page = Page::Connections
+                }
+            }
+            _ if key.starts_with("tab") => {
+                self.tab = key[3..].parse().unwrap_or(0);
+                self.offset = 0
+            }
+            "size0" if self.edit.queen || self.edit.remote => {
+                return Err("Source size requires Standard or Adaptive. Select 1080p or 4K for this mode.".into());
+            }
+            _ if key.starts_with("size") => self.edit.height = key[4..].parse().unwrap_or(1080),
+            _ if key.starts_with("job") => {
+                self.selected = key[3..].into();
+                if let Some(i) = self.index() {
+                    self.title = self.jobs[i].name.clone();
+                    self.all = false;
+                    if let Some(v)=self.jobs[i].pending_batch().filter(|_|!self.jobs[i].active()&&self.jobs[i].phase!="Saved"){
+                        self.batch_editor(v)
+                    }else{self.page = Page::Details}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

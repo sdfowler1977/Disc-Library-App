@@ -1,0 +1,217 @@
+use crate::native::Canvas;
+pub const WHITE: u32 = 0xf2f7ff;
+pub const SOFT: u32 = 0xa6b9cd;
+pub const MUTED: u32 = 0x849ab3;
+pub const CYAN: u32 = 0x61dfe8;
+pub const DARK: u32 = 0x061825;
+pub const LINE: u32 = 0x243649;
+pub const PANEL: u32 = 0x0e1927;
+pub const FIELD: u32 = 0x142437;
+pub const GREEN: u32 = 0x61dfaf;
+pub const AMBER: u32 = 0xffc684;
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = (t.clamp(0., 1.) * 256.) as u32;
+    let k = |n: u32| ((((a >> n) & 255) * (256 - t) + ((b >> n) & 255) * t) >> 8) << n;
+    k(16) | k(8) | k(0)
+}
+impl Canvas {
+    pub fn panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, fill: u32, line: u32) {
+        let (x0, y0, x1, y1, r) = (
+            self.px(x),
+            self.px(y),
+            self.px(x + w),
+            self.px(y + h),
+            self.px(r) as f32,
+        );
+        let width = self.w;
+        let height = self.h;
+        let border = self.scale.max(1.0);
+        let data = self.data();
+        for y in y0.max(0)..y1.min(height) {
+            let v = ((y - y0).min(y1 - 1 - y) as f32 + 0.5).min(r);
+            let a = if v >= r {
+                0.
+            } else {
+                r - (v * (2. * r - v)).sqrt()
+            };
+            let b = if v < border && r >= border {
+                (x1 - x0) as f32
+            } else if r > border {
+                r - ((r - border).powi(2) - (r - v).powi(2)).max(0.).sqrt()
+            } else {
+                0.
+            };
+            let start = (x0 + a.floor() as i32).max(0);
+            let end = (x1 - a.floor() as i32).min(width);
+            if start >= end {
+                continue;
+            }
+            let row = &mut data[(y * width + start) as usize..(y * width + end) as usize];
+            let count = row.len();
+            let edge = ((b - a.floor()).ceil() as usize).min(count / 2);
+            if edge >= count / 2 {
+                row.fill(line)
+            } else {
+                row[..edge].fill(line);
+                row[edge..count - edge].fill(fill);
+                row[count - edge..].fill(line)
+            }
+            if a.fract() > 0. {
+                for i in [0, count - 1] {
+                    row[i] = mix(row[i], 0x09121e, a.fract())
+                }
+            }
+        }
+    }
+    pub fn txt(&mut self, x: i32, y: i32, w: i32, s: &str, n: i32, b: bool, c: u32) {
+        self.text(x, y, w, n + 8, s, n, b, c, 0)
+    }
+    pub fn center(&mut self, x: i32, y: i32, w: i32, h: i32, s: &str, n: i32, b: bool, c: u32) {
+        self.text(x, y, w, h, s, n, b, c, 1)
+    }
+    pub fn dot(&mut self, x: i32, y: i32, r: i32, c: u32) {
+        self.panel(x - r, y - r, 2 * r, 2 * r, r, c, c)
+    }
+    pub fn line(&mut self, x: i32, y: i32, u: i32, v: i32, thick: f32, c: u32) {
+        let (x, y, u, v) = (
+            self.px(x) as f32,
+            self.px(y) as f32,
+            self.px(u) as f32,
+            self.px(v) as f32,
+        );
+        let w = self.w;
+        let h = self.h;
+        let r = thick * self.scale / 2.;
+        let data = self.data();
+        let (dx, dy) = (u - x, v - y);
+        let dd = (dx * dx + dy * dy).max(0.001);
+        for py in ((y.min(v) - r - 1.) as i32).max(0)..((y.max(v) + r + 2.) as i32).min(h) {
+            for px in ((x.min(u) - r - 1.) as i32).max(0)..((x.max(u) + r + 2.) as i32).min(w) {
+                let (a, b) = (px as f32 - x, py as f32 - y);
+                let t = ((a * dx + b * dy) / dd).clamp(0., 1.);
+                let dist = ((a - t * dx).powi(2) + (b - t * dy).powi(2)).sqrt();
+                if dist < r + 0.5 {
+                    let k = (py * w + px) as usize;
+                    data[k] = mix(data[k], c, r + 0.5 - dist)
+                }
+            }
+        }
+    }
+    pub fn disc(&mut self, cx: i32, cy: i32, rad: i32, large: bool) {
+        let w = self.w;
+        let h = self.h;
+        let x = self.px(cx);
+        let y = self.px(cy);
+        let r = self.px(rad);
+        let bound = if large {
+            (r as f32 * 1.26) as i32
+        } else {
+            r + 1
+        };
+        let data = self.data();
+        for j in (y - bound).max(0)..(y + bound).min(h) {
+            for i in (x - bound).max(0)..(x + bound).min(w) {
+                let a = (i - x) as f32 / r as f32;
+                let b = (j - y) as f32 / r as f32;
+                let d = (a * a + b * b).sqrt();
+                let idx = (j * w + i) as usize;
+                let bg = data[idx];
+                let angle = b.atan2(a);
+                let spin = (angle * 2. + 1.38).cos() * 0.5 + 0.5;
+                let inner = if large { 0.135 } else { 0.22 };
+                let mut col = if d > 1. {
+                    let mut f = 0.4 * (1. - (d - 1.) * 4.).max(0.).powi(2);
+                    if large && ((d - 1.11).abs() < 0.004 || (d - 1.245).abs() < 0.004) {
+                        f += 0.29
+                    }
+                    mix(bg, 0x257d9b, f)
+                } else if d < inner {
+                    bg
+                } else if d < inner + 0.017 {
+                    0xa2ecfa
+                } else if d < 0.29 {
+                    mix(0x0b1b30, 0x699aba, spin * 0.7)
+                } else if d < 0.304 {
+                    0x091626
+                } else if d < 0.316 {
+                    0x76b8ce
+                } else {
+                    let sheen = (angle * 2. - 0.15).cos() * 0.5 + 0.5;
+                    let bands = 0.055 * (d * 330.).sin() + 0.027 * (d * 634.).cos();
+                    let mut c = mix(0x0e2541, 0x2f75b8, 0.08 + spin * 0.75 + bands);
+                    c = mix(c, 0x6f52c0, 0.7 * sheen.powi(5));
+                    c = mix(c, 0x33d9db, (angle * 2. + 1.8).cos().max(0.).powi(4) * 0.78);
+                    c = mix(c, 0xb2e8fa, spin.powi(18) * 0.79 + bands);
+                    c = mix(c, 0xcda9ff, sheen.powi(25) * 0.66);
+                    if d > 0.977 {
+                        mix(c, 0xc6f8ff, 0.77)
+                    } else if d > 0.964 {
+                        0x1d3654
+                    } else {
+                        c
+                    }
+                };
+                if !large && d > 0.29 && d < 0.98 {
+                    col = mix(0x3893b4, 0x96fff6, spin)
+                }
+                data[idx] = col;
+            }
+        }
+    }
+    pub fn video(&mut self, x: i32, y: i32, frame: &[u32]) {
+        let (x0, y0, w, h) = (self.px(x), self.px(y), self.px(640), self.px(360));
+        let width = self.w;
+        let height = self.h;
+        let p = self.data();
+        for j in 0..h {
+            if y0 + j < 0 || y0 + j >= height {
+                continue;
+            }
+            for i in 0..w {
+                if x0 + i >= 0 && x0 + i < width {
+                    p[((y0 + j) * width + x0 + i) as usize] =
+                        frame[(j * 360 / h * 640 + i * 640 / w) as usize]
+                }
+            }
+        }
+    }
+    pub fn icon(&mut self, x: i32, y: i32, k: &str, c: u32) {
+        let lines: &[(i32, i32, i32, i32)] = match k {
+            "plus" => &[(-6, 0, 6, 0), (0, -6, 0, 6)],
+            "folder" => &[
+                (-9, -6, -3, -6),
+                (-3, -6, 0, -3),
+                (0, -3, 8, -3),
+                (8, -3, 8, 6),
+                (8, 6, -9, 6),
+                (-9, 6, -9, -6),
+                (-8, 0, 8, 0),
+            ],
+            "go" => &[(-2, -5, 3, 0), (3, 0, -2, 5)],
+            "back" => &[(2, -5, -3, 0), (-3, 0, 2, 5)],
+            "close" => &[(-5, -5, 5, 5), (5, -5, -5, 5)],
+            "ok" => &[(-6, 0, -2, 4), (-2, 4, 6, -5)],
+            "controls" => &[
+                (-8, -5, 8, -5),
+                (-8, 1, 8, 1),
+                (-8, 7, 8, 7),
+                (-3, -7, -3, -3),
+                (3, -1, 3, 3),
+                (-1, 5, -1, 9),
+            ],
+            "queue" => &[
+                (-8, -6, -6, -6),
+                (-8, 0, -6, 0),
+                (-8, 6, -6, 6),
+                (-2, -6, 8, -6),
+                (-2, 0, 8, 0),
+                (-2, 6, 8, 6),
+            ],
+            "play" => &[(-4, -6, 5, 0), (5, 0, -4, 6), (-4, 6, -4, -6)],
+            _ => &[],
+        };
+        for (a, b, d, e) in lines {
+            self.line(x + a, y + b, x + d, y + e, 1.85, c)
+        }
+    }
+}

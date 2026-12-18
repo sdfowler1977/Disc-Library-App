@@ -1,0 +1,211 @@
+pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
+    let win = start(snapshot.is_some());
+    let mut a = App::new(win);
+    let mut c = Canvas::new(1200, 750);
+    if let Some(p) = snapshot {
+        a.drives = drives();
+        if screen=="library"{
+            let settings=Shelves::load(std::path::Path::new(&a.cfg.dest));
+            a.lib.plan=crate::library::scan(&settings,None,false).unwrap_or_default();
+            a.lib.settings=Some(settings);
+            a.page=Page::Library;
+        }else if screen=="batch"{
+            if let Some(v)=a.jobs.iter().find_map(Job::pending_batch){a.batch_editor(v)}
+        }else if screen == "quality" {
+            a.page=Page::Quality
+        }else if screen == "connections" {
+            a.page = Page::Connections
+        } else if let Some(j) = a.jobs.first() {
+            a.selected = j.id.clone();
+            a.title = j.name.clone();
+            if screen == "review" {
+                a.page = Page::Details
+            }
+            if screen == "preview" {
+                a.preview();
+                if let Some(Ok(Ok((buf, ms)))) = a
+                    .stream
+                    .as_ref()
+                    .map(|r| r.recv_timeout(Duration::from_secs(5)))
+                {
+                    a.frame = Some(buf);
+                    a.ms = ms
+                }
+            }
+        }
+        a.draw(&mut c);
+        c.save(p);
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || loop {
+        if tx.send(drives()).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2000))
+    });
+    let mut initial_scan=true;
+    let mut dirty = true;
+    let mut down = None;
+    let mut msg = Msg::default();
+    let mut last = Instant::now();
+    loop {
+        while unsafe { PeekMessageW(&mut msg, 0, 0, 0, 1) } != 0 {
+            let mut hit = None;
+            let ctrl = unsafe { GetKeyState(17) } < 0;
+            match msg.id {
+                0x200 | 0x201 | 0x202 => {
+                    let prev = a.at();
+                    a.hover = (
+                        ((msg.lp as i16) as f32 / c.scale) as i32,
+                        (((msg.lp >> 16) as i16) as f32 / c.scale) as i32,
+                    );
+                    let ix = a.at();
+                    if prev != ix {
+                        dirty = true
+                    }
+                    cursor(ix.is_some());
+                    if msg.id == 0x201 {
+                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone())
+                    }
+                    if msg.id == 0x202 {
+                        if let Some(i) = ix {
+                            if down.as_ref() == Some(&a.hits[i].action) {
+                                hit = Some(i)
+                            }
+                        }
+                        down = None
+                    }
+                }
+                0x100 => {
+                    dirty = true;
+                    match msg.wp {
+                        27 => a.close(),
+                        9 => {
+                            let len = a.hits.len().max(1);
+                            a.focus = if unsafe { GetKeyState(16) } < 0 {
+                                a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+                            } else {
+                                a.focus.wrapping_add(1) % len
+                            }
+                        }
+                        13 | 32 if a.focus < a.hits.len() => {
+                            hit = Some(a.focus);
+                        }
+                        65 if ctrl => a.all = true,
+                        86 if ctrl => a.input(&clip(win, None)),
+                        13 if a.page == Page::Details => {
+                            if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
+                                hit = Some(i)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                0x102 if !ctrl => {
+                    if let Some(ch) = char::from_u32(msg.wp as u32) {
+                        a.input(&ch.to_string());
+                        dirty = true
+                    }
+                }
+                15 | 5 => dirty = true,
+                _ => {}
+            }
+            unsafe {
+                if hit.is_none() {
+                    TranslateMessage(&msg);
+                }
+                DispatchMessageW(&msg);
+            }
+            if let Some(i) = hit {
+                if let Some(k) = a.hits.get(i).map(|h| h.action.clone()) {
+                    if let Err(e) = a.action(&k) {
+                        a.status = e;
+                        if matches!(a.page,Page::Library|Page::Batch) {
+                            a.lib.note=a.status.clone()
+                        } else if a.page != Page::Main {
+                            a.page = Page::Main
+                        }
+                    }
+                    dirty = true
+                }
+            }
+        }
+        if QUIT.swap(false, Ordering::Relaxed) {
+            if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
+ for j in &a.jobs{j.stop.store(true,Ordering::Relaxed)}
+ let t=Instant::now();while t.elapsed().as_secs()<3&&a.jobs.iter().any(|j|j.active() && !j.external){while let Ok(j)=a.rx.try_recv(){if let Some(i)=a.jobs.iter().position(|v|v.id==j.id){a.jobs[i]=j}}thread::sleep(Duration::from_millis(40))}break}
+        }
+        if let Ok(d) = rx.try_recv() {
+            if d != a.drives {
+                for v in &d {
+                    if !a.drives.contains(v) && (!v.key.is_empty() || !v.kind.is_empty()) {
+                        let reason=if v.key.is_empty() {"unrecognized"}
+                            else if skip_disc==Some(v.key.as_str()) {"maintenance_restart"}
+                            else if a.jobs.iter().any(|j|j.active() && j.drive.as_ref()==Some(v)) {"already_running"}
+                            else if !a.cfg.auto {"auto_off"}
+                            else if a.edit!=a.cfg {"pending_settings"} else if a.cfg.validate().is_err() {"invalid_settings"}
+                            else {"detected"};
+                        crate::reliability::drive(v,reason);
+                    }
+                }
+                for v in &a.drives {
+                    if !v.key.is_empty() && !d.contains(v){crate::reliability::drive(v,"removed");}
+                }
+                if initial_scan && skip_disc.is_none() {
+                    for v in &d {
+                        if !v.key.is_empty() && a.jobs.iter().any(|j| j.drive.as_ref()==Some(v) && j.recovery_preview().is_some()) {
+                            a.seen.insert(v.root.display().to_string()+&v.key);
+                            a.status="Recovered copy available. Select Retry to read the DVD again.".into();
+                            crate::reliability::drive(v,"review_available");
+                        }
+                    }
+                }
+                // A maintenance restart should not submit the loaded DVD again.
+                if let Some(key) = skip_disc {
+                    if let Some(v) = d.iter().find(|v| !v.key.is_empty() && v.key == key) {
+                        a.seen.insert(v.root.display().to_string() + &v.key);
+                        a.status = "Disc ready. Select Retry to start the previous job.".into();
+                        skip_disc = None;
+                    } else if d.iter().any(|v| !v.key.is_empty()) {
+                        skip_disc = None;
+                    }
+                }
+                a.seen.retain(|k| {
+                    d.iter()
+                        .any(|v| *k == v.root.display().to_string() + &v.key)
+                });
+                a.di = d.iter().position(|v| !v.key.is_empty()).unwrap_or(0);
+                if let Some(drive) = d.get(a.di) {
+                    if drive.kind=="Unrecognized" {
+                        a.status="Disc mounted. No readable DVD or Blu-ray movie structure found.".into();
+                    } else if !drive.key.is_empty() && a.cfg.auto && a.edit != a.cfg {
+                        a.status="Disc ready. Apply or reset pending changes to start automatically.".into();
+                    }
+                }
+                a.drives = d;
+                dirty = true
+            }
+            initial_scan=false;
+        }
+        dirty |= a.poll();
+        if dirty || last.elapsed().as_secs() >= 3 {
+            let mut r = Rect::default();
+            unsafe { GetClientRect(win, &mut r) };
+            if r.r > 16 && r.b > 16 {
+                if c.w != r.r || c.h != r.b {
+                    c = Canvas::new(r.r, r.b)
+                }
+                a.draw(&mut c);
+                c.show(win)
+            }
+            dirty = false;
+            last = Instant::now()
+        }
+        thread::sleep(Duration::from_millis(if a.stream.is_some() {
+            6
+        } else {
+            16
+        }));
+    }
+}

@@ -1,0 +1,85 @@
+use crate::{disc::*, media, queue::*};
+use std::{fs, path::Path, sync::mpsc};
+pub fn cli(a: &[String]) -> R<String> {
+    let arg = |n: usize| {
+        a.get(n)
+            .map(String::as_str)
+            .ok_or("Missing argument".to_string())
+    };
+    match arg(1)?{
+    "--retry-disc"=>{
+        let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
+        let cfg=Config::load();cfg.validate()?;
+        if !cfg.queen || !j.drive.as_ref().is_some_and(|d|d.kind=="DVD" && !d.key.is_empty() && drives().contains(d)){return Err("Insert the original DVD in Queen mode".into())}
+        j.trigger="retry";
+        let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,true);
+        let mut last=None;
+        for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
+        let end=last.ok_or("Missing job")?;
+        if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
+    },
+    "--library-scan"=>{
+        let s=crate::library::Settings::load(&std::path::absolute(arg(2)?).msg()?);
+        let plan=crate::library::scan(&s,None,a.iter().any(|v|v=="--queen"))?;
+        Ok(serde_json::json!({"root":s.movies,"network":s.network,"tv":s.tv,"files":plan.count,"issues":plan.issues,"moves":plan.changes.iter().map(|m|serde_json::json!({"from":m.from,"to":m.to,"queen":m.ai})).collect::<Vec<_>>()}).to_string())
+    },
+    "--disc-plan"=>crate::series::inspect(Path::new(arg(2)?),arg(3)?),
+    "--disc-log"=>crate::reliability::export().map(|p|p.display().to_string()),
+ "--resume-chapters"=>crate::queue::resume_chapters(arg(2)?),
+ "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
+ "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
+ "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
+ "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(arg(4)?)),
+ "--queen-plan"=>crate::queen::plan(Path::new(arg(2)?),Path::new(arg(3)?)),
+ "--queen-recover-timing"=>crate::queen::recover_timing(Path::new(arg(2)?),Path::new(arg(3)?)),
+ "--queen-recheck-audio"=>crate::queen::recheck_audio(Path::new(arg(2)?),Path::new(arg(3)?)),
+ "--queen-render"=>crate::queen::render(Path::new(arg(2)?),Path::new(arg(3)?)),
+ "--queen-verify"=>crate::queen::verify(Path::new(arg(2)?),Path::new(arg(3)?),arg(4)?),
+ "--queen-collect"=>crate::queue::collect_queen(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(arg(4)?),arg(5)?),
+ "--queen-dvd"=>{
+ let src=std::path::absolute(arg(2)?).msg()?;
+ let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
+ cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
+ cfg.quality.cli(a)?;
+ let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
+ let mut j=Job::new(src,Some(drive));if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
+ let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,false);
+ let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
+ let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
+ },
+ "--drives"=>Ok(drives().iter().map(|d|format!("{} {} {}",d.root.display(),d.kind,lookup(&d.label))).collect::<Vec<_>>().join("\n")),
+ "--probe"=>{
+     let path=Path::new(arg(2)?);
+     match media::probe(path){
+         Ok(info)=>Ok(format!("{info:?}")),
+         Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)
+     }
+ },
+ "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
+ "--import"=>{
+ let src=std::path::absolute(arg(2)?).msg()?;let dest=std::path::absolute(arg(3)?).msg()?;
+ let mut cfg=Config::load();cfg.dest=dest.display().to_string();cfg.height=match a.get(4).map(String::as_str){Some("2160")=>2160,Some("source")=>0,_=>1080};cfg.eject=false;
+ cfg.queen=false;cfg.hw=!a.iter().any(|s|s=="--cpu");cfg.detail=a.iter().any(|s|s=="--detail");cfg.quality.cli(a)?;
+ cfg.remote=false;if let Some(i)=a.iter().position(|s|s=="--exchange"){cfg.remote=true;cfg.ai=arg(i+1)?.to_owned()}
+ let mut j=Job::new(src,None);if let Some(i)=a.iter().position(|s|s=="--name"){j.name=arg(i+1)?.to_owned()}
+ let approve=if let Some(i)=a.iter().position(|s|s=="--title"){j.pick=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid title number")?.checked_sub(1).ok_or("Start from title 1")?;true}else{false};
+ let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,approve);
+ let mut last=None;for x in rx{last=Some(x)}let r=last.ok_or("The worker was interrupted")?;
+ if r.phase=="Saved"{Ok(format!("{}   {}",r.saved.display(),r.note))}else{Err(format!("{}   {}",r.phase,r.note))}
+ },
+ "--capture-test"=>{
+     let out = std::path::absolute(arg(2)?).msg()?;
+     let secs: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(2).clamp(1, 30);
+     let src = crate::capture::list_sources().into_iter().next().ok_or("No capture source")?;
+     let handle = crate::capture::start_capture(&src, out, 15)?;
+     std::thread::sleep(std::time::Duration::from_secs(secs));
+     let summary = handle.stop()?;
+     let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
+     Ok(format!("Captured {} ({} frames, {}ms, backend={}, moov={}, mdat={}, tracks={})",
+         summary.output.display(), summary.frames, summary.duration_ms, summary.backend,
+         probe.has_moov, probe.has_mdat, probe.tracks.len()))
+ },
+ "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE.".into())
+ }
+}

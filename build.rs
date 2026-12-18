@@ -1,0 +1,51 @@
+use std::{fs, path::PathBuf};
+fn main() {
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let dir = root.join("design");
+    println!("cargo:rerun-if-changed=design");
+    if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
+        println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
+    }
+    // Compile Dazzle slot names and labels into the native renderer. The rest
+    // of each design file is editable layout and accessibility metadata.
+    let mut code = String::new();
+    for page in ["import", "review", "connections", "preview"] {
+        let def =
+            fs::read_to_string(dir.join(format!("dazzle/page.disc-library.{page}.dzv3"))).unwrap();
+        let line = def
+            .lines()
+            .find(|l| l.trim().starts_with("\"surface_identity\":"))
+            .unwrap();
+        let id = line.split_once(':').unwrap().1.trim().trim_end_matches(',');
+        code.push_str(&format!(
+            "pub const PAGE_{}:&str={id};\n",
+            page.to_uppercase()
+        ));
+    }
+    let spec = fs::read_to_string(dir.join("ui.json")).unwrap();
+    for name in [
+        "Read disc",
+        "Add video",
+        "Disc folder",
+        "Movie folder",
+        "Resolution",
+        "Auto-start on insert",
+        "Eject after reading",
+        "Connections",
+        "Export",
+        "Apply",
+    ] {
+        let k = name.to_uppercase().replace([' ', '-'], "_");
+        let text = spec
+            .split("\"name\":\"")
+            .filter_map(|s| s.split('"').next())
+            .find(|&s| s == name)
+            .unwrap();
+        code.push_str(&format!("pub const {k}:&str={text:?};\n"))
+    }
+    fs::write(
+        PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("design.rs"),
+        code,
+    )
+    .unwrap();
+}

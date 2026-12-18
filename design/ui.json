@@ -1,0 +1,21 @@
+{
+ "spec": "ui/1",
+ "state": {"queue":"Waiting for media","mode":"MP4","profile":"1080p"},
+ "tree": [
+  {"component":"section","name":"Disc Library","children":[
+    {"component":"group","name":"Import","children":[{"component":"widget","name":"Read disc"},{"component":"widget","name":"Add video"},{"component":"widget","name":"Disc folder"}]},
+    {"component":"group","name":"Queue","children":[{"component":"widget","name":"All jobs"},{"component":"widget","name":"Review"},{"component":"widget","name":"Saved"},{"component":"widget","name":"Preview"},{"component":"widget","name":"Details"}]}
+  ]},
+  {"component":"section","name":"Live Config","children":[
+   {"component":"widget","name":"Movie folder"},
+   {"component":"widget","name":"Resolution"},
+   {"component":"widget","name":"Encoder"},
+   {"component":"widget","name":"Auto-start on insert"},
+   {"component":"widget","name":"Eject after reading"},
+   {"component":"widget","name":"AI enhancement"},
+   {"component":"widget","name":"Connections"},
+   {"component":"widget","name":"Export"},
+   {"component":"widget","name":"Apply"}
+  ]}
+ ]
+}

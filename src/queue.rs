@@ -1,0 +1,1219 @@
+use crate::{disc::*, media};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+pub fn home() -> PathBuf {
+    std::env::var_os("DISC_LIBRARY_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(target_os="linux")]
+            {return std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+                .unwrap_or_else(||PathBuf::from(std::env::var_os("HOME").expect("Set HOME")).join(".local/share")).join("DiscLibrary");}
+            #[cfg(windows)]
+            PathBuf::from(
+                std::env::var_os("LOCALAPPDATA")
+                    .unwrap_or_else(|| std::env::temp_dir().into_os_string()),
+            )
+            .join("DiscLibrary")
+        })
+}
+pub fn id() -> String {
+    format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    )
+}
+pub fn save(path: &Path, data: &str) -> R<()> {
+    let tmp = path.with_extension(format!("{}.tmp", id()));
+    let mut f = File::create_new(&tmp).msg()?;
+    f.write_all(data.as_bytes()).msg()?;
+    f.sync_all().msg()?;
+    drop(f);
+    fs::rename(tmp, path).msg()
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct Config {
+    pub dest: String,
+    pub height: u32,
+    pub auto: bool,
+    pub eject: bool,
+    pub hw: bool,
+    pub detail: bool,
+    pub watch: String,
+    pub ai: String,
+    pub remote: bool,
+    pub mcp: bool,
+    pub share: bool,
+    pub advertise: bool,
+    pub device: String,
+    pub queen: bool,
+    pub quality: crate::quality::Quality,
+}
+impl Config {
+    pub fn load() -> Self {
+        let s = fs::read_to_string(home().join("settings")).unwrap_or_default();
+        let mut l = s.lines();
+        let mut next = || l.next().unwrap_or("").to_owned();
+        Self {
+            dest: next(),
+            height: match next().as_str() {
+                "0" => 0,
+                "2160" => 2160,
+                _ => 1080,
+            },
+            auto: next() == "true",
+            eject: next() == "true",
+            hw: next() != "false",
+            detail: next() == "true",
+            watch: next(),
+            ai: next(),
+            remote: next() == "true",
+            mcp: next() == "true",
+            share: next() == "true",
+            advertise: next() == "true",
+            device: match next().as_str() {
+                "cuda:0" => "cuda:0",
+                "cuda:1" => "cuda:1",
+                _ => "cpu",
+            }
+            .into(),
+            queen: next() == "true",
+            quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
+        }
+    }
+    pub fn data(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            self.dest,
+            self.height,
+            self.auto,
+            self.eject,
+            self.hw,
+            self.detail,
+            self.watch,
+            self.ai,
+            self.remote,
+            self.mcp,
+            self.share,
+            self.advertise,
+            self.device,
+            self.queen,
+            self.quality.rate(),
+            self.quality.texture()
+        )
+    }
+    pub fn validate(&self) -> R<()> {
+        if self.queen && (!matches!(self.height, 1080 | 2160) || self.remote || self.detail) {
+            return Err("Choose 1080p or 4K for Queen and disable other enhancement modes.".into());
+        }
+        if self.dest.is_empty() || !Path::new(&self.dest).is_absolute() {
+            return Err("Choose a movie folder first".into());
+        }
+        if self.remote && (self.ai.is_empty() || self.height == 0) {
+            return Err("Choose an AI exchange folder and a target size".into());
+        }
+        for (a, b) in [
+            (&self.dest, &self.watch),
+            (&self.dest, &self.ai),
+            (&self.ai, &self.watch),
+        ] {
+            if !a.is_empty() && a.eq_ignore_ascii_case(b) {
+                return Err("Use separate movie, intake and AI folders".into());
+            }
+        }
+        Ok(())
+    }
+}
+pub fn lookup(label: &str) -> String {
+    let custom = fs::read_to_string(home().join("titles.tsv")).unwrap_or_default();
+    for row in custom
+        .lines()
+        .rev()
+        .chain(include_str!("../catalog.tsv").lines())
+    {
+        if let Some((k, v)) = row.split_once('\t') {
+            if k.eq_ignore_ascii_case(label) {
+                return clean(v);
+            }
+        }
+    }
+    guess(label)
+}
+pub fn remember(label: &str, title: &str) {
+    if !label.is_empty()
+        && !guess(label).is_empty()
+        && !label.contains(['\n', '\t', '\r'])
+        && lookup(label) != title
+    {
+        if let Ok(mut f) = File::options()
+            .append(true)
+            .create(true)
+            .open(home().join("titles.tsv"))
+        {
+            let _ = writeln!(f, "{label}\t{title}");
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Job {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub source: PathBuf,
+    pub drive: Option<Drive>,
+    pub options: Vec<Title>,
+    pub pick: usize,
+    pub phase: String,
+    pub note: String,
+    pub pct: f32,
+    pub ready: PathBuf,
+    pub saved: PathBuf,
+    pub stop: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub manual: Arc<AtomicBool>,
+    pub trigger: &'static str,
+    pub attempt: String,
+    pub external: bool,
+    pub worker: String,
+    pub expected: u64,
+    pub remote_id: String,
+    pub donor: Option<PathBuf>,
+    pub program: Option<(usize,usize)>,
+}
+impl Job {
+    pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
+        let label = if let Some(x) = &d {
+            x.label.clone()
+        } else {
+            let file = p.file_name().unwrap_or_default();
+            Path::new(file)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        Self {
+            id: id(),
+            name: if d
+                .as_ref()
+                .is_some_and(|drive| drive.key == "abed7703-ALICE_IN_WONDERLAND" || (cfg!(target_os="linux") && drive.label=="ALICE_IN_WONDERLAND"))
+                && lookup(&label) == guess(&label)
+            {
+                "Alice in Wonderland (1951)".into()
+            } else {
+                lookup(&label)
+            },
+            label,
+            source: p,
+            drive: d,
+            phase: "Scanning".into(),
+            ..Default::default()
+        }
+    }
+    // A failed automatic menu attempt can be superseded by a later save.
+    // Keep the original job details. Never dismiss a failed edition, a
+    // partially read movie, or a failure on a different volume.
+    pub fn resolved_menu<'a>(&self, jobs: &'a [Job]) -> Option<&'a Job> {
+        if self.phase != "Needs selection" && (self.phase != "Attention" || !(self.note.starts_with("Menu action did not open")
+            || self.note.starts_with("Play did not select a feature"))) { return None; }
+        let disc = self.drive.as_ref()?;
+        if disc.key.is_empty() || disc.kind != "DVD" { return None; }
+        let stamp = |id: &str| id.split('-').next()?.parse::<u128>().ok();
+        let failed = stamp(&self.id)?;
+        jobs.iter().find(|j| j.phase == "Saved" && stamp(&j.id).is_some_and(|t| t > failed)
+            && j.drive.as_ref().is_some_and(|d| d.key == disc.key && d.kind == disc.kind))
+    }
+    pub fn needs_review(&self, jobs: &[Job]) -> bool {
+        !self.active() && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
+            && self.resolved_menu(jobs).is_none()
+    }
+    pub fn active(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "Scanning"
+                | "Reading"
+                | "Recovering"
+                | "Selecting"
+                | "DVD menu"
+                | "Queued"
+                | "Converting"
+                | "Verifying"
+                | "Saving"
+                | "Sending"
+                | "Checking"
+                | "Waiting"
+        )
+    }
+    pub fn local(&self) -> PathBuf {
+        let root=home().join("cache").join(&self.id);
+        if let Some((i,_))=self.program{root.join("programs").join(i.to_string())}else{root}
+    }
+    pub fn title(&self) -> String {
+        if self.name.is_empty() {
+            if self.label.is_empty() {
+                "Untitled".into()
+            } else {
+                self.label.clone()
+            }
+        } else {
+            self.name.clone()
+        }
+    }
+    pub fn playable(&self) -> PathBuf {
+        if let Some(p)=self.recovery_preview(){return p}
+        if !self.saved.as_os_str().is_empty() {
+            return self.saved.clone();
+        }
+        if !self.ready.as_os_str().is_empty() {
+            return self.ready.clone();
+        }
+        self.options
+            .get(self.pick)
+            .and_then(|t| t.parts.first())
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| self.source.clone())
+    }
+    fn check(&self) -> R<()> {
+        while !self.stop.load(Ordering::Relaxed) {
+            if !self.worker.is_empty() {
+                if self.signal("stop").exists() {return Err("Stopped by user".into())}
+                if self.signal("pause").exists() {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+            if !self.paused.load(Ordering::Relaxed) {break;}
+            thread::sleep(Duration::from_millis(100))
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            Err("Stopped by user".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub fn persist(&self) -> R<()> {
+        let dir = self.local();
+        if self.phase != "Saved" && saved_job(&dir).is_some() {
+            return Err("This job was already saved. Refreshing the queue.".into());
+        }
+        fs::create_dir_all(&dir).msg()?;
+        save(
+            &dir.join("job"),
+            &format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                self.name,
+                self.label,
+                self.source.display(),
+                self.ready.display(),
+                self.saved.display(),
+                self.phase,
+                self.note.replace(['\r', '\n'], " "),
+                self.expected,
+                self.remote_id,
+                self.pick,
+                self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
+                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or("")
+            ),
+        )
+    }
+    fn event(&mut self, tx: &Sender<Job>, phase: &str, pct: f32, note: &str) {
+        let transition = phase != self.phase;
+        if transition {crate::reliability::phase(self,phase,note);}
+        self.phase = phase.into();
+        self.pct = pct;
+        self.note = note.into();
+        if let Some((idx,total))=self.program{
+            if self.active(){
+                let mut progress=self.clone();
+                progress.note=format!("{idx}/{total}  ·  {}  ·  {note}",self.name);
+                progress.program=None;
+                progress.publish_status(transition);
+                let _=tx.send(progress);
+            }
+            return;
+        }
+        self.publish_status(transition);
+        crate::reliability::progress(self,transition);
+        if transition && self.drive.is_some() && !self.id.is_empty() {
+            // Append small stage records separately from the current job.
+            // A subsequent retry must not erase the previous failure.
+            let record = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"), "phase": phase, "message": note,
+                "time": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+            });
+            if let Ok(mut history) = fs::OpenOptions::new().create(true).append(true)
+                .open(self.local().join("stages.jsonl")) {
+                let _ = writeln!(history, "{record}");
+            }
+        }
+        let _ = tx.send(self.clone());
+    }
+    pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
+        thread::spawn(move || {
+            let _owner = match self.own_job() {
+                Ok(v)=>v,
+                Err(e)=>{
+                    self.phase="Attention".into();
+                    self.note=e;
+                    let _=tx.send(background_job(&self.local()).unwrap_or(self));
+                    return;
+                }
+            };
+            // A completed recovery may have been published between opening
+            // the job dialog and clicking Retry. Never overwrite that receipt.
+            if let Some(done) = saved_job(&self.local()) {
+                let _ = tx.send(done);
+                return;
+            }
+            crate::reliability::begin(&mut self,&cfg,approve);
+            // Record the attempt before any drive, network, or engine access.
+            if let Err(e) = self.persist() {
+                self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
+                crate::reliability::finish(&self);
+                return;
+            }
+            let outcome = self.run(&tx, &cfg, approve);
+            if let Err(e) = outcome {
+                let phase = if self.check().is_err() || e=="DVD menu cancelled" {
+                    "Stopped"
+                } else if e.contains("-2147286263") || e.contains("Protected") {
+                    "Needs file"
+                } else if e.ends_with("Choose DVD menu to select Play manually.") {
+                    "Needs selection"
+                } else if e.starts_with("Existing") {
+                    "Duplicate"
+                } else {
+                    "Attention"
+                };
+                let msg = if phase == "Needs file" {
+                    "Encrypted disc. Pair a playable video file or use the intake folder."
+                } else {
+                    &e
+                };
+                let idle;
+                let msg=if phase=="Attention" && msg.starts_with("Incomplete DVD") && self.recovery_preview_path().is_some(){
+                    idle=format!("{msg} Safe to eject.");
+                    &idle
+                }else{msg};
+                self.event(&tx, phase, 0.0, msg)
+            }
+            let _ = self.persist();
+            if self.drive.is_some() {
+                crate::reliability::finish(&self);
+            }
+        });
+    }
+    fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {
+        self.check()?;
+        if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
+            return self.restore_sound(tx,cfg,&d);
+        }
+        if self.trigger=="auto" && !self.manual.load(Ordering::Relaxed) && self.donor.is_none()
+            && self.ready.as_os_str().is_empty() {
+            if let Some(d)=self.drive.clone().filter(|d|crate::playback::bonus_disc(d)) {
+                self.check()?;
+                if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
+                    let mut note="Insert the movie disc. This DVD contains special features.";
+                    if cfg.eject {
+                        let result=release_disc(&d);
+                        crate::reliability::step(self,result,"");
+                        if matches!(result,"eject_busy"|"eject_failed"){note="Bonus DVD. Eject it and insert the movie disc.";}
+                    }
+                    self.event(tx,"Bonus disc",0.,note);
+                    return Ok(())
+                }
+            }
+        }
+        if let Some(folder)=self.donor.take(){
+            self.repair_from_folder(tx,cfg,&folder)?;
+            if cfg.queen {
+                let drive=self.drive.as_ref().ok_or("Missing original disc identity")?;
+                if self.reusable_dvd(cfg,drive).is_none(){return Err("Repaired source did not match job settings".into())}
+            }
+        }
+        if cfg.queen && self.drive.as_ref().is_some_and(|d|d.kind=="DVD") && self.ready.as_os_str().is_empty() {
+            return self.queen_dvd(tx, cfg);
+        }
+        if self.ready.as_os_str().is_empty() {
+            if let Some(d) = &self.drive {
+                if !drives().contains(d) {
+                    return Err("Reinsert the original disc to continue".into());
+                }
+            }
+            if self.options.is_empty() {
+                self.options = scan(&self.source)?;
+            }
+            let is_disc = self.source.is_dir();
+            if !approve && (self.name.is_empty() || is_disc && review(&self.options)) {
+                self.event(
+                    tx,
+                    "Review",
+                    0.0,
+                    "Confirm the movie name and feature before encoding",
+                );
+                return Ok(());
+            }
+            let t = self
+                .options
+                .get(self.pick)
+                .ok_or("Select a feature")?
+                .clone();
+            if self.expected == 0 || is_disc {
+                self.expected = t.secs
+            }
+            if t.ext == "m2ts" && t.parts.len() > 1 {
+                return Err(
+                    "Multi-clip playlist needs a joined source. Pair a playable file.".into(),
+                );
+            }
+            self.name = clean(&self.name);
+            if self.name.is_empty() {
+                return Err("Enter a valid movie title".into());
+            }
+            cfg.validate()?;
+            self.check_destination(tx,cfg)?;
+            if is_disc {
+                self.event(tx, "Queued", 0.0, "Waiting for the disc reader");
+                let _permit = READER.lock().map_err(|_| "Drive worker interrupted")?;
+                self.check()?;
+                if let Some(d) = &self.drive {
+                    if !drives().contains(d) {
+                        return Err("Reinsert the original disc".into());
+                    }
+                }
+                fs::create_dir_all(self.local()).msg()?;
+                reserve(&self.local(), t.len())?;
+                let p = self.local().join(format!("source-{}.{}", id(), t.ext));
+                self.event(tx, "Reading", 0.0, &t.summary());
+                let mut last = Instant::now();
+                let pending=t.ext=="vob" && self.local().join("recovery").is_dir();
+                if pending {
+                    self.standard_recovery(tx,&t,&p)?;
+                } else if let Err(e) = stage(&t, &p, |f, n| {
+                    self.check()?;
+                    if last.elapsed().as_millis() > 200 {
+                        self.event(tx, "Reading", f, &n);
+                        last = Instant::now()
+                    }
+                    Ok(())
+                }) {
+                    if t.ext=="vob" && e.starts_with("Read failed") {
+                        self.check()?;
+                        if self.drive.as_ref().is_some_and(|d|!drives().contains(d)){return Err("Disc changed during recovery".into())}
+                        let prefix=self.local().join("prefix-current.part");
+                        let key=self.drive.as_ref().map(|d|d.key.as_str()).unwrap_or("folder");
+                        save(&self.local().join("prefix.id"),&recovery::fingerprint(&t,key)?)?;
+                        fs::rename(&p,&prefix).msg()?;
+                        self.standard_recovery(tx,&t,&p)?;
+                        let _=fs::remove_file(prefix);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                        return Err(e);
+                    }
+                }
+                self.ready = p;
+                self.persist()?;
+            } else {
+                self.ready = self.source.clone()
+            }
+        }
+        self.check()?;
+        cfg.validate()?;
+        self.name = clean(&self.name);
+        if self.name.is_empty() {
+            return Err("Enter a movie name".into());
+        }
+        self.check_destination(tx,cfg)?;
+        self.persist()?;
+        let dir = self.local();
+        if self.preserve_source(tx,cfg,&dir)? {
+            self.clean_recovery();
+            if self.source!=self.ready && self.ready.parent()==Some(&dir) &&
+                self.ready.file_name().is_some_and(|n|n.to_string_lossy().starts_with("source-")){
+                let _=fs::remove_file(&self.ready);
+            }
+            return Ok(())
+        }
+        let mut local = dir.join(format!("render-{}.mp4", id()));
+        let stamp = self.ready.metadata().msg()?;
+        let key = format!(
+            "{}-{:?}-{}-{}-{}-{}-{:?}-{}",
+            stamp.len(),
+            stamp.modified().ok(),
+            cfg.height,
+            cfg.hw,
+            cfg.detail,
+            cfg.remote,
+            cfg.quality,
+            self.ready.display()
+        );
+        let receipt = dir.join("verified");
+        let cache = fs::read_to_string(&receipt).unwrap_or_default();
+        let mut rows = cache.lines();
+        let match_key = rows.next() == Some(key.as_str());
+        let name = rows.next().unwrap_or("");
+        let cached = dir.join(name);
+        let resume = match_key
+            && name.starts_with("render-")
+            && name.ends_with(".mp4")
+            && name
+                .chars()
+                .all(|x| x.is_ascii_alphanumeric() || x == '.' || x == '-')
+            && cached.is_file()
+            && cached.metadata().msg()?.len().to_string() == rows.next().unwrap_or("")
+            && media::probe(&cached).is_ok();
+        if resume {
+            local = cached;
+        }
+        let info = media::probe(&self.ready)?;
+        if self.expected > 0
+            && info.ticks > 0
+            && (self.expected as f64 - info.ticks as f64 / 1e7).abs()
+                > 5.0f64.max(self.expected as f64 * 0.02)
+        {
+            return Err(
+                "Runtime differs from the selected feature. Check the file or add separately."
+                    .into(),
+            );
+        }
+        let h = if cfg.remote { 0 } else { cfg.height };
+        self.event(
+            tx,
+            "Queued",
+            0.0,
+            "Ready for the encoder. The disc is no longer needed.",
+        );
+        let note = if resume {
+            rows.next().unwrap_or("Verified MP4").to_owned()
+        } else {
+            let _permit = EncodePermit::acquire();
+            self.check()?;
+            reserve(
+                &dir,
+                (info.ticks / 10_000_000 + 1).saturating_mul(
+                    cfg.quality.kbps(media::target(&info, h)?.1, false) as u64 * 140 + 100_000,
+                ),
+            )?;
+            let mut note = String::new();
+            let input = self.ready.clone();
+            for hw in if cfg.hw {
+                vec![true, false]
+            } else {
+                vec![false]
+            } {
+                let label = if hw {
+                    "Hardware preferred"
+                } else {
+                    "Software encoder"
+                };
+                let mut last = Instant::now();
+                self.event(tx, "Converting", 0.0, label);
+                let mut notify = |f| {
+                    self.check()?;
+                    if last.elapsed().as_millis() > 180 {
+                        self.event(tx, "Converting", f, label);
+                        last = Instant::now()
+                    }
+                    Ok(())
+                };
+                let result = if !cfg.remote && (cfg.quality.cleanup() || hw && program("DISC_FFMPEG").is_ok()) {
+                    crate::quality::encode(
+                        &program("DISC_FFMPEG")?,
+                        &input,
+                        &local,
+                        &info,
+                        cfg,
+                        hw,
+                        &mut notify,
+                    )
+                } else {
+                    media::encode(
+                        &input,
+                        &local,
+                        h,
+                        hw,
+                        cfg.detail && !cfg.remote,
+                        if cfg.remote {
+                            Default::default()
+                        } else {
+                            cfg.quality
+                        },
+                        &mut notify,
+                    )
+                };
+                match result {
+                    Ok(desc) => {
+                        note = desc;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&local);
+                        self.check()?;
+                        if !hw {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            save(
+                &receipt,
+                &format!(
+                    "{}\n{}\n{}\n{}",
+                    key,
+                    local.file_name().unwrap().to_string_lossy(),
+                    local.metadata().msg()?.len(),
+                    note
+                ),
+            )?;
+            note
+        };
+        self.check()?;
+        let mut src = local.clone();
+        let mut msg = note;
+        if cfg.remote {
+            let expected = media::target(&info, cfg.height)?;
+            if cfg.ai == "@paired" {
+                let peer = crate::net::Client::load(&home().join("worker.peer"))?;
+                let pause = self.paused.clone();
+                let stop = self.stop.clone();
+                src = dir.join(format!(
+                    "remote-{}-{}.mp4",
+                    cfg.height,
+                    cfg.device.replace(':', "-")
+                ));
+                peer.render(
+                    &local,
+                    &src,
+                    expected,
+                    "realesrgan",
+                    &cfg.device,
+                    (cfg.quality!=Default::default()).then_some((cfg.quality.rate(),cfg.quality.texture())),
+                    |phase, f, n| {
+                        if phase != "Waiting" {
+                            self.check()?
+                        }
+                        self.event(tx, phase, f, n);
+                        Ok(())
+                    },
+                    &pause,
+                    &stop,
+                )?;
+            } else {
+                let root = PathBuf::from(&cfg.ai);
+                if !root.is_dir() {
+                    return Err("AI exchange folder is offline".into());
+                }
+                self.remote_id = id();
+                let job = root.join(&self.remote_id);
+                fs::create_dir(&job).msg()?;
+
+                transfer(&local, &job.join("input.mp4"), |f| {
+                    self.check()?;
+                    self.event(tx, "Sending", f, "Preparing AI request");
+                    Ok(())
+                })?;
+                save(&job.join("request.json"),&format!("{{\"schema\":1,\"width\":{},\"height\":{},\"input\":\"input.mp4\",\"output\":\"result.mp4\"}}",expected.0,expected.1))?;
+                self.event(
+                    tx,
+                    "Waiting",
+                    0.0,
+                    "AI worker requested. Use Details to stop.",
+                );
+                self.persist()?;
+                while !job.join("complete").is_file() {
+                    if let Err(e) = self.check() {
+                        let _ = File::create_new(job.join("cancel"));
+                        return Err(e);
+                    }
+                    if job.join("failed").exists() {
+                        return Err("AI worker reported a failure. Check its log.".into());
+                    }
+                    thread::sleep(Duration::from_secs(2))
+                }
+                src = job.join("result.mp4");
+                if src.symlink_metadata().msg()?.file_type().is_symlink() {
+                    return Err("Invalid AI result link".into());
+                }
+            }
+            let out = media::probe(&src)?;
+            let base = media::probe(&local)?;
+            if out.size != expected
+                || out.video != 0x34363248
+                || out.audio != 0x1610
+                || out.ticks.abs_diff(base.ticks) > 15_000_000
+            {
+                return Err("AI result failed size, format or duration checks".into());
+            }
+            msg = format!(
+                "{} × {}   ·   External AI   ·   H.264 / AAC",
+                out.size.0, out.size.1
+            )
+        }
+        self.check()?;
+        self.deliver(tx, cfg, &src, &msg)?;
+        self.clean_recovery();
+        if self.source != self.ready
+            && self.ready.parent() == Some(&dir)
+            && self
+                .ready
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("source-"))
+        {
+            let _ = fs::remove_file(&self.ready);
+        }
+        if cfg.remote && cfg.ai == "@paired" && src.parent() == Some(&dir) {
+            let _ = fs::remove_file(&src);
+            let _ = fs::remove_file(src.with_extension("transfer"));
+        }
+        let _ = fs::remove_file(local);
+        let _ = fs::remove_file(receipt);
+        Ok(())
+    }
+    pub(crate) fn deliver(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        src: &Path,
+        msg: &str,
+    ) -> R<()> {
+        for n in 0..=3 {
+            self.check()?;
+            match self.deliver_once(tx,cfg,src,msg) {
+                Err(e) if n<3 && self.drive.is_some() && self.saved.as_os_str().is_empty() && temporary_destination(&e) => {
+                    self.wait_destination(tx,n,&e)?;
+                }
+                result=>return result
+            }
+        }
+        unreachable!()
+    }
+    fn deliver_once(&mut self, tx:&Sender<Job>,cfg:&Config,src:&Path,msg:&str)->R<()>{
+        let end = preflight(cfg,&self.name)?;
+        let part = end.with_file_name(format!(".disc-{}.part", id()));
+        let mut last = Instant::now();
+        self.event(tx, "Saving", 0.0, "Copying to the movie folder");
+        transfer(src, &part, |f| {
+            self.check()?;
+            if last.elapsed().as_millis() > 150 {
+                if f < 0.5 {
+                    self.event(tx, "Saving", 2.0 * f, "Copying to the movie folder")
+                } else {
+                    self.event(tx, "Verifying", 2.0 * f - 1.0, "Comparing every byte")
+                };
+                last = Instant::now()
+            }
+            Ok(())
+        })?;
+        // Both platforms publish without replacing a concurrent writer.
+        if let Err(e) = self.check().and_then(|_| publish(&part, &end)) {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+        self.saved = end;
+        let mut note=msg.to_owned();
+        if self.trigger!="episode" {
+            match crate::library::on_save(Path::new(&cfg.dest),&self.saved){
+                Ok(Some(p))=>self.saved=p,
+                Ok(None)=>(),
+                Err(e)=>{note.push_str(" · Library review needed");crate::reliability::step(self,"organize_pending",&e);}
+            }
+        }
+        if let Some(d)=self.drive.clone().filter(|_|cfg.eject) {
+            // Record publication before invoking an OS tray command. An
+            // interruption during ejection must never resubmit the movie.
+            let mut receipt=self.clone();
+            receipt.phase="Saved".into();
+            receipt.note=msg.to_owned();
+            receipt.persist()?;
+            // Keep this drive occupied until the verified save and tray check
+            // are both finished. The next insertion must get its own job.
+            self.event(tx,"Saving",1.,"Movie verified · Ejecting the original disc");
+            let result=release_disc(&d);
+            crate::reliability::step(self,result,"");
+            if matches!(result,"eject_failed"|"eject_busy"){
+                note.push_str(" · Saved. Please check the drive tray.");
+            }
+        }
+        self.event(tx, "Saved", 1.0, &note);
+        self.persist()?;
+        Ok(())
+    }
+}
+static READER: Mutex<()> = Mutex::new(());
+#[path="recovery.rs"]
+mod recovery;
+pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
+include!("dvd_queue.rs");
+include!("english_repair.rs");
+include!("batch.rs");
+include!("preserve.rs");
+#[cfg(test)]
+#[path="library_tests.rs"]
+mod library_tests;
+#[path="chapter_rescue.rs"]
+mod chapter_rescue;
+pub use chapter_rescue::resume_chapters;
+include!("job_status.rs");
+fn read_job(dir: &Path) -> Option<Job> {
+    let key = dir.file_name()?.to_str()?.to_string();
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
+    let data = fs::read_to_string(dir.join("job")).ok()?;
+    let mut l = data.lines();
+    let mut next = || l.next().unwrap_or("").to_string();
+    let mut j = Job {
+        id: key,
+        name: next(),
+        label: next(),
+        source: next().into(),
+        ready: next().into(),
+        saved: next().into(),
+        phase: next(),
+        note: next(),
+        expected: next().parse().unwrap_or(0),
+        remote_id: next(),
+        pick: next().parse().unwrap_or_default(),
+        ..Default::default()
+    };
+    let disc_key = next();
+    if !disc_key.is_empty() {
+        j.drive = Some(Drive {
+            root: j.source.clone(),
+            label: j.label.clone(),
+            key: disc_key,
+            kind: next(),
+        });
+    }
+    if j.phase.is_empty() { return None; }
+    if j.phase == "Saved" {
+        if !j.saved.is_absolute() { return None; }
+        j.pct = 1.0;
+    }
+    Some(j)
+}
+pub(crate) fn moved(from:&Path,to:&Path){
+    if let Ok(entries)=fs::read_dir(home().join("cache")){
+        for entry in entries.flatten(){
+            if let Some(mut j)=saved_job(&entry.path()).filter(|j| j.saved==from){
+                j.saved=to.into();
+                if let Err(e)=j.persist(){eprintln!("Updating movie history: {e}")}
+            }
+            relocate_batch(&entry.path(),from,to);
+        }
+    }
+}
+fn saved_job(dir: &Path) -> Option<Job> {
+    read_job(dir).filter(|j| j.phase == "Saved")
+}
+// Reconcile successful saves from another worker without resetting live jobs,
+// in-memory review choices or the pause/cancel flags of a running conversion.
+pub fn sync_saved(jobs:&mut Vec<Job>)->bool {
+    let mut changed=false;
+    let known: std::collections::HashMap<_,_> = jobs.iter().enumerate()
+        .map(|(i,j)| (j.id.clone(),i)).collect();
+    let Ok(entries)=fs::read_dir(home().join("cache")) else {return false;};
+    for entry in entries.flatten(){
+        let key=entry.file_name();
+        let Some(id)=key.to_str() else {continue};
+        let previous=known.get(id).copied();
+        if previous.is_some_and(|i| jobs[i].active() && !jobs[i].external){continue;}
+        if let Some(i)=previous.filter(|&i|jobs[i].phase=="Saved"){
+            if let Some(sample)=saved_job(&entry.path()).filter(|j|j.saved!=jobs[i].saved){
+                jobs[i].saved=sample.saved;changed=true;
+            }
+            continue;
+        }
+        let dir=entry.path();
+        let result=saved_job(&dir).or_else(||background_job(&dir)).or_else(||{
+            if !previous.is_some_and(|i|jobs[i].external){return None;}
+            let mut stopped=read_job(&dir)?;
+            if stopped.active(){stopped.phase="Stopped".into();stopped.note="Background worker exited. Retry to resume.".into();}
+            Some(stopped)
+        });
+        if let Some(done)=result {
+            if let Some(i)=previous{
+                if jobs[i].external && done.external && jobs[i].phase==done.phase && jobs[i].note==done.note
+                    && jobs[i].pct==done.pct && jobs[i].worker==done.worker && jobs[i].paused.load(Ordering::Relaxed)==done.paused.load(Ordering::Relaxed) { continue; }
+                jobs[i]=done;
+            }else{jobs.push(done);}
+            changed=true;
+        }
+    }
+    changed
+}
+pub fn history() -> Vec<Job> {
+    let mut out = vec![];
+    if let Ok(entries) = fs::read_dir(home().join("cache")) {
+        for entry in entries.flatten() {
+            if let Some(mut j) = read_job(&entry.path()) {
+                if j.phase!="Saved" {
+                    if let Some(active)=background_job(&entry.path()){out.push(active);continue;}
+                }
+                if j.active() {
+                    j.phase = "Stopped".into();
+                    j.note = "Interrupted. Retry to resume from the last complete step.".into()
+                }
+                if matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped")
+                    && (j.note == "Reinsert the original DVD" || j.note == "Stopped by user"
+                        || j.note.starts_with("Title duration mismatch"))
+                {
+                    if let Some(reason) = j.drive.as_ref().and_then(|d| last_read_problem(&entry.path(), d)) {
+                        j.note = reason;
+                    }
+                }
+                out.push(j)
+            }
+        }
+    }
+    out.sort_by(|a, b| b.id.cmp(&a.id));
+    out
+}
+fn preflight(c: &Config, name: &str) -> R<PathBuf> {
+    let root = Path::new(&c.dest);
+    if !root.is_dir() {
+        return Err("Movie folder unavailable. Reconnect or change it in Settings.".into());
+    }
+    if name.is_empty() || clean(name) != name {
+        return Err("Enter a valid movie title".into());
+    }
+    let want = name.to_lowercase();
+    for x in fs::read_dir(root).msg()? {
+        let entry=x.msg()?;
+        let p = entry.path();
+        let same = |x: &std::ffi::OsStr| x.to_string_lossy().to_lowercase() == want;
+        if entry.file_type().msg()?.is_dir() && crate::library::folder(&p) {
+            if crate::library::collection_conflict(&p,name)? {return Err("Existing title or folder preserved. Check the collection.".into())}
+            continue;
+        }
+        if p.file_name().is_some_and(same) || p.file_stem().is_some_and(same) {
+            return Err("Existing title preserved. Review before saving another copy.".into());
+        }
+    }
+    Ok(root.join(format!("{name}.mp4")))
+}
+fn transfer(src: &Path, dst: &Path, f: impl FnMut(f32) -> R<()>) -> R<()> {
+    let a = File::open(src).msg()?;
+    let len = a.metadata().msg()?.len();
+    if let Some(dir) = dst.parent() {
+        reserve(dir, len)?
+    }
+    if len == 0 {
+        return Err("No movie data".into());
+    }
+    let b = File::create_new(dst).msg()?;
+    // Only clean up a file created by this transfer, including on cancellation.
+    let result = copy_and_verify(src, dst, a, b, len, f);
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+fn copy_and_verify(
+    src: &Path, dst: &Path, mut a: File, mut b: File, len: u64,
+    mut f: impl FnMut(f32) -> R<()>,
+) -> R<()> {
+    let mut block = vec![0; 2 * 1024 * 1024];
+    let mut other = block.clone();
+    let mut done = 0u64;
+    loop {
+        let n = a.read(&mut block).msg()?;
+        if n == 0 {
+            break;
+        }
+        b.write_all(&block[..n]).msg()?;
+        done += n as u64;
+        f(done as f32 / len as f32 * 0.5)?
+    }
+    b.sync_all().msg()?;
+    drop(b);
+    let mut b = File::open(dst).msg()?;
+    if b.metadata().msg()?.len() != len {
+        return Err("Size mismatch".into());
+    }
+    let mut a = File::open(src).msg()?;
+    done = 0;
+    while done < len {
+        let n = (len - done).min(block.len() as u64) as usize;
+        a.read_exact(&mut block[..n]).msg()?;
+        b.read_exact(&mut other[..n]).msg()?;
+        if block[..n] != other[..n] {
+            return Err("Copy verification failed".into());
+        }
+        done += n as u64;
+        f(0.5 + done as f32 / len as f32 * 0.5)?
+    }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+include!("linux_fs.rs");
+#[cfg(windows)]
+pub(crate) fn publish(part: &Path, end: &Path) -> R<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+    }
+    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    if unsafe { MoveFileW(w(part).as_ptr(), w(end).as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn reserve(path: &Path, n: u64) -> R<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(p: *const u16, a: *mut u64, t: usize, f: usize) -> i32;
+    }
+    let w = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mut avail = 0;
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, 0, 0) } != 0
+        && avail < n.saturating_add(32 * 1024 * 1024)
+    {
+        return Err(format!(
+            "Low space. Need {:.1} GB on {}",
+            n as f64 / 1e9,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod movie_delivery_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Needs a dedicated temporary DISC_LIBRARY_DATA"]
+    fn flat_library_and_history_preserve_existing_movies() {
+        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let root = home().join(id());
+        fs::create_dir_all(&root).unwrap();
+        let cfg = Config { dest: root.display().to_string(), ..Config::load() };
+        let src = home().join(format!("{}.mp4", id()));
+        fs::write(&src, b"complete movie").unwrap();
+        let mut j = Job::new(src.clone(), None);
+        j.name = "Sample (2009)".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        j.deliver(&tx, &cfg, &src, "ok").unwrap();
+        let file = root.join("Sample (2009).mp4");
+        assert_eq!(j.saved, file);
+        assert_eq!(saved_job(&j.local()).unwrap().saved, file);
+        fs::remove_file(j.local().join("job")).unwrap();
+        fs::remove_dir(j.local()).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert!(preflight(&cfg, "sample (2009)").is_err());
+        assert!(preflight(&cfg, "../Escape").is_err());
+        let part = root.join(".competing.part");
+        fs::write(&part, "another job").unwrap();
+        assert!(publish(&part, &file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"complete movie");
+        fs::create_dir(root.join("Legacy")).unwrap();
+        assert!(preflight(&cfg, "Legacy").is_err());
+    }
+
+    #[test]
+    fn later_save_resolves_only_an_earlier_menu_failure_on_the_same_disc() {
+        let mut failed = Job { id:"1-1".into(), phase:"Attention".into(),
+            note:"Menu action did not open a feature".into(),
+            drive:Some(Drive{kind:"DVD".into(),key:"disc-1".into(), ..Default::default()}),
+            ..Default::default() };
+        let saved = Job { id:"2-1".into(),phase:"Saved".into(),..failed.clone() };
+        let jobs = [saved];
+        assert!(!failed.needs_review(&jobs));
+        failed.id="3-1".into();
+        assert!(failed.needs_review(&jobs));
+        failed.id="1-1".into();
+        failed.drive.as_mut().unwrap().key="disc-2".into();
+        assert!(failed.needs_review(&jobs));
+        failed.drive.as_mut().unwrap().key="disc-1".into();
+        failed.note="DVD read failed".into();
+        assert!(failed.needs_review(&jobs));
+    }
+
+    #[test]
+    fn interrupted_copy_only_removes_its_own_partial_file() {
+        let dir = std::env::temp_dir().join(id());
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("movie");
+        let part = dir.join(".partial");
+        fs::write(&src, "source").unwrap();
+        assert!(transfer(&src, &part, |_| Err("cancel".into())).is_err());
+        assert!(!part.exists());
+        fs::write(&part, "other job").unwrap();
+        assert!(transfer(&src, &part, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"other job");
+        fs::remove_file(&part).unwrap();
+        fs::remove_file(&src).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
+
+fn sequential_mode() -> bool {
+    std::env::var("DISC_SEQUENTIAL")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+fn parallel_encode_slots() -> usize {
+    if sequential_mode() {
+        return 1;
+    }
+    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    if cores >= 4 { 2 } else { 1 }
+}
+
+struct EncodePermit;
+impl EncodePermit {
+    fn gate() -> &'static (Mutex<usize>, std::sync::Condvar) {
+        static GATE: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> =
+            std::sync::OnceLock::new();
+        GATE.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+    }
+    fn acquire() -> Self {
+        let (lock, cv) = Self::gate();
+        let limit = parallel_encode_slots();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limit {
+            active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+impl Drop for EncodePermit {
+    fn drop(&mut self) {
+        let (lock, cv) = Self::gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+#[test]
+fn parallel_encode_permit_allows_bounded_concurrency() {
+    let p1 = EncodePermit::acquire();
+    let slots = parallel_encode_slots();
+    assert!(slots >= 1 && slots <= 2);
+    drop(p1);
+}

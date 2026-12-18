@@ -1,0 +1,27 @@
+{
+  "actions": {},
+  "bindings": {
+    "movie.feature": {
+      "honest_unavailable_state": true,
+      "provenance": true,
+      "required": true
+    },
+    "movie.selection": {
+      "honest_unavailable_state": true,
+      "provenance": true,
+      "required": true
+    }
+  },
+  "closure_effect": "NONE",
+  "consumer": "disc-library",
+  "format": "dazzle.consumer-adapter-requirements.v1",
+  "source_id": "page.disc-library.review",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  }
+}

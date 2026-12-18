@@ -1,0 +1,1137 @@
+//! Shared MCP, HTTP range transfer, authentication and discovery.
+#![allow(dead_code)]
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value as V};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+pub type R<T> = Result<T, String>;
+pub trait Io<T> {
+    fn s(self) -> R<T>;
+}
+impl<T, E: std::fmt::Display> Io<T> for Result<T, E> {
+    fn s(self) -> R<T> {
+        self.map_err(|e| e.to_string())
+    }
+}
+pub const CHUNK: usize = 4 * 1024 * 1024;
+const QUEUE: &str = "movie://queue";
+const DNS: &str = "_disc-library._tcp.local.";
+const VERSION: &str = "2025-11-25";
+static IO: Mutex<()> = Mutex::new(());
+pub fn random() -> String {
+    let mut v = [0u8; 32];
+    getrandom::fill(&mut v).expect("OS randomness");
+    v.iter().map(|x| format!("{x:02x}")).collect()
+}
+pub fn secret(p: &Path) -> R<String> {
+    if !p.exists() {
+        let mut o = File::options();
+        o.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(p).s()?;
+        f.write_all(random().as_bytes()).s()?;
+        f.sync_all().s()?;
+    }
+    let k = fs::read_to_string(p).s()?.trim().to_owned();
+    if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid key".into());
+    }
+    Ok(k)
+}
+pub fn field<'a>(a: &'a V, k: &str) -> R<&'a str> {
+    a[k].as_str()
+        .filter(|v| !v.is_empty() && v.len() <= 4096 && !v.chars().any(char::is_control))
+        .ok_or_else(|| format!("Provide {k}"))
+}
+pub fn uid(v: &str) -> R<&str> {
+    if v.is_empty() || v.len() > 96 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        Err("Invalid ID".into())
+    } else {
+        Ok(v)
+    }
+}
+pub fn number(a: &V, k: &str) -> R<u64> {
+    a[k].as_u64()
+        .ok_or_else(|| format!("Provide an unsigned {k}"))
+}
+pub fn digest(p: &Path) -> R<String> {
+    let mut f = File::open(p).s()?;
+    let mut h = Sha256::new();
+    let mut b = vec![0; 1024 * 1024];
+    loop {
+        let n = f.read(&mut b).s()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&b[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+pub fn tool(name: &str, desc: &str, spec: &str) -> V {
+    let mut props = json!({});
+    let mut req = vec![];
+    for item in spec.split_whitespace() {
+        let (k, kind) = item.split_once(':').unwrap_or((item, "string"));
+        if !k.ends_with('?') {
+            req.push(k)
+        }
+        let k = k.trim_end_matches('?');
+        props[k] = match kind {
+            "n" => json!({"type":"integer","minimum":0}),
+            "b" => json!({"type":"boolean"}),
+            _ if kind.contains('|') => {
+                json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
+            }
+            _ => json!({"type":"string","minLength":1}),
+        };
+    }
+    json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":req,"additionalProperties":false}})
+}
+pub trait App: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn root(&self) -> PathBuf;
+    fn queue(&self) -> V;
+    fn tools(&self) -> Vec<V>;
+    fn dispatch(&self, method: &str, args: &V) -> R<V>;
+    fn output(&self, job: &str) -> R<PathBuf>;
+}
+fn catalog(a: &dyn App) -> Vec<V> {
+    let mut t=vec![
+ tool("get_capabilities","Negotiate server roles, transfer limits, transports and supported media.",""),
+ tool("begin_upload","Reserve an immutable video by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v upload_id?"),
+ tool("upload_video","Append a base64 chunk at the exact byte offset, up to 4 MiB decoded. Returns next offset.","upload_id offset:n data"),
+ tool("finish_upload","Verify length and SHA-256 before making the video available for processing.","upload_id"),
+ tool("download_video","Read a verified job output in resumable base64 chunks. Offset and length are bytes.","job_id offset:n length:n"),
+ tool("validate_output","Read the verified output metadata including complete SHA-256, media dimensions and duration.","job_id"),
+ tool("list_jobs","List queue records, most recent first. Optional pagination, maximum 100 rows.","offset?:n limit?:n"),
+ tool("get_job_status","Get phase, progress, pause state and error information for a job.","job_id"),
+ tool("pause_job","Pause a running job at the next processing boundary.","job_id"),
+ tool("resume_job","Resume a paused job.","job_id"),
+ tool("cancel_job","Stop processing this job without removing the source.","job_id"),
+ tool("list_upscalers","Enumerate supported and available processing engines.",""),
+ tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
+ ];
+    t.extend(a.tools());
+    t
+}
+pub fn input(root: &Path, id: &str) -> R<PathBuf> {
+    let dir = root.join("uploads").join(uid(id)?);
+    let m: V = serde_json::from_slice(&fs::read(dir.join("meta")).s()?).s()?;
+    let p = dir.join(format!("video.{}", uid(field(&m, "extension")?)?));
+    if !p.symlink_metadata().s()?.is_file() {
+        return Err("Upload is not finalized".into());
+    }
+    Ok(p)
+}
+fn reserve(root: &Path, x: &V) -> R<V> {
+    let n = number(x, "size")?;
+    let sha = field(x, "sha256")?.to_ascii_lowercase();
+    if !(1..=128 * 1024 * 1024 * 1024).contains(&n)
+        || sha.len() != 64
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Require SHA-256 and 1 byte to 128 GiB".into());
+    }
+    let ext = field(x, "extension")?;
+    let key = x
+        .get("upload_id")
+        .and_then(V::as_str)
+        .map(String::from)
+        .unwrap_or_else(random);
+    let dir = root.join("uploads").join(uid(&key)?);
+    let meta = json!({"size":n,"sha256":sha,"extension":ext});
+    let _guard = IO.lock().unwrap();
+    if !x["upload_id"].is_null() {
+        let old: V = serde_json::from_slice(&fs::read(dir.join("meta")).s()?).s()?;
+        if old != meta {
+            return Err("The content identity changed".into());
+        }
+    } else {
+        fs::create_dir_all(root.join("uploads")).s()?;
+        fs::create_dir(&dir).s()?;
+        fs::write(dir.join("meta"), meta.to_string()).s()?;
+        File::create_new(dir.join("part")).s()?;
+    }
+    let ready = input(root, &key).is_ok();
+    let off = if ready {
+        n
+    } else {
+        dir.join("part").metadata().s()?.len()
+    };
+    Ok(
+        json!({"upload_id":key,"offset":off,"size":n,"complete":ready,"chunk_bytes":CHUNK,"put":format!("/video/upload/{key}")}),
+    )
+}
+fn write_part(root: &Path, id: &str, off: u64, b: &[u8]) -> R<V> {
+    if b.is_empty() || b.len() > CHUNK {
+        return Err("Invalid chunk size".into());
+    }
+    let _guard = IO.lock().unwrap();
+    let d = root.join("uploads").join(uid(id)?);
+    let m: V = serde_json::from_slice(&fs::read(d.join("meta")).s()?).s()?;
+    let mut f = File::options().append(true).open(d.join("part")).s()?;
+    let n = f.metadata().s()?.len();
+    if off != n || n + b.len() as u64 > number(&m, "size")? {
+        return Err(format!("Expected offset {n}. Check declared length."));
+    }
+    f.write_all(b).s()?;
+    Ok(json!({"offset":n+b.len()as u64}))
+}
+fn finish(root: &Path, key: &str) -> R<V> {
+    let d = root.join("uploads").join(uid(key)?);
+    let m: V = serde_json::from_slice(&fs::read(d.join("meta")).s()?).s()?;
+    if input(root, key).is_err() {
+        let p = d.join("part");
+        let f = File::options().append(true).open(&p).s()?;
+        if f.metadata().s()?.len() != number(&m, "size")? {
+            return Err("Upload incomplete".into());
+        }
+        f.sync_all().s()?;
+        drop(f);
+        if digest(&p)? != field(&m, "sha256")? {
+            return Err("SHA-256 mismatch. Start a fresh upload.".into());
+        }
+        fs::rename(
+            p,
+            d.join(format!("video.{}", uid(field(&m, "extension")?)?)),
+        )
+        .s()?;
+    }
+    Ok(json!({"upload_id":key,"complete":true,"sha256":m["sha256"]}))
+}
+fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
+    let mut f = File::open(p).s()?;
+    let n = f.metadata().s()?.len();
+    if start >= n || len == 0 || len > CHUNK as u64 {
+        return Err("Range must fit the file and 4 MiB chunk limit".into());
+    }
+    f.seek(SeekFrom::Start(start)).s()?;
+    let mut data = vec![0; len.min(n - start) as usize];
+    f.read_exact(&mut data).s()?;
+    Ok((data, n))
+}
+fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
+    let t = catalog(a)
+        .into_iter()
+        .find(|t| t["name"] == k)
+        .ok_or("Unknown tool")?;
+    let schema = &t["inputSchema"];
+    let args = x.as_object().ok_or("Expected an argument object")?;
+    for r in schema["required"].as_array().unwrap() {
+        if x[r.as_str().unwrap()].is_null() {
+            return Err(format!("Missing {r}"));
+        }
+    }
+    for (key, v) in args {
+        let d = &schema["properties"][key];
+        let ok = match d["type"].as_str() {
+            Some("string") => v
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+            Some("integer") => v.is_u64(),
+            Some("boolean") => v.is_boolean(),
+            _ => false,
+        };
+        if !ok
+            || d["enum"]
+                .as_array()
+                .is_some_and(|choices| !choices.contains(v))
+        {
+            return Err(format!("Invalid {key}"));
+        }
+    }
+    match k {
+        "get_capabilities" => Ok(
+            json!({"server":a.name(),"version":env!("CARGO_PKG_VERSION"),"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+        ),
+        "begin_upload" => reserve(&a.root(), x),
+        "upload_video" => write_part(
+            &a.root(),
+            field(x, "upload_id")?,
+            number(x, "offset")?,
+            &B64.decode(x["data"].as_str().unwrap()).s()?,
+        ),
+        "finish_upload" => finish(&a.root(), field(x, "upload_id")?),
+        "download_video" => {
+            let start = number(x, "offset")?;
+            let (b, n) = chunk(
+                &a.output(uid(field(x, "job_id")?)?)?,
+                start,
+                number(x, "length")?,
+            )?;
+            Ok(
+                json!({"data":B64.encode(&b),"offset":start,"next":start+b.len()as u64,"size":n,"eof":start+b.len()as u64==n}),
+            )
+        }
+        "validate_output" => {
+            let id = uid(field(x, "job_id")?)?;
+            let p = a.output(id)?;
+            let mut info = a.dispatch(k, x)?;
+            info["sha256"] = json!(digest(&p)?);
+            info["size"] = json!(p.metadata().s()?.len());
+            info["download"] = json!(format!("/video/output/{id}"));
+            Ok(info)
+        }
+        "list_jobs" => {
+            let q = a.queue();
+            let items = q.as_array().ok_or("Bad queue")?;
+            let start = x["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = x["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
+            Ok(
+                json!({"total":items.len(),"jobs":items.iter().skip(start).take(limit).collect::<Vec<_>>()}),
+            )
+        }
+        "get_job_status" => a
+            .queue()
+            .as_array()
+            .ok_or("Bad queue")?
+            .iter()
+            .find(|v| v["job_id"] == x["job_id"])
+            .cloned()
+            .ok_or("Unknown job".into()),
+        _ => a.dispatch(k, x),
+    }
+}
+fn rpc(a: &dyn App, b: &V) -> Option<V> {
+    let id = &b["id"];
+    let err =
+        |code: i64, m: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}});
+    if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
+        return Some(err(-32600, "Invalid JSON-RPC request"));
+    }
+    if b.get("id").is_none() {
+        return None;
+    }
+    let p = &b["params"];
+    let value = match b["method"].as_str()? {
+        "initialize" => {
+            let ver = match p["protocolVersion"].as_str() {
+                Some(v @ ("2025-03-26" | "2025-06-18")) => v,
+                _ => VERSION,
+            };
+            json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":env!("CARGO_PKG_VERSION")},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download."})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":catalog(a)}),
+        "resources/list" => {
+            json!({"resources":[{"uri":QUEUE,"name":"Movie queue","mimeType":"application/json"}]})
+        }
+        "resources/templates/list" => json!({"resourceTemplates":[]}),
+        "resources/read" if p["uri"] == QUEUE => {
+            json!({"contents":[{"uri":QUEUE,"mimeType":"application/json","text":a.queue().to_string()}]})
+        }
+        "resources/subscribe" | "resources/unsubscribe" if p["uri"] == QUEUE => json!({}),
+        "tools/call" => {
+            let args = p.get("arguments").cloned().unwrap_or(json!({}));
+            match command(a, p["name"].as_str().unwrap_or(""), &args) {
+                Ok(result) => {
+                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":false})
+                }
+                Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
+            }
+        }
+        _ => return Some(err(-32601, "Unknown method or resource")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":value}))
+}
+
+fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
+    write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
+    s.write_all(b).s()
+}
+type Subs = Mutex<std::collections::HashSet<String>>;
+fn serve(
+    mut s: TcpStream,
+    a: &dyn App,
+    key: &str,
+    live: &AtomicBool,
+    subscriptions: &Subs,
+) -> R<()> {
+    s.set_nonblocking(false).s()?;
+    s.set_read_timeout(Some(Duration::from_secs(30))).s()?;
+    s.set_write_timeout(Some(Duration::from_secs(60))).s()?;
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    let mut headers = [httparse::EMPTY_HEADER; 48];
+    let mut req;
+    loop {
+        let n = s.read(&mut buf).s()?;
+        if n == 0 || data.len() > 32768 {
+            return Err("Header too long".into());
+        }
+        data.extend_from_slice(&buf[..n]);
+        if data.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    req = httparse::Request::new(&mut headers);
+    let httparse::Status::Complete(start) = req.parse(&data).s()? else {
+        return Err("Invalid HTTP".into());
+    };
+    let get = |k: &str| {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(k))
+            .and_then(|v| std::str::from_utf8(v.value).ok())
+            .unwrap_or("")
+            .trim()
+    };
+    let addr = s.local_addr().s()?;
+    let allowed = get("host") == addr.to_string()
+        || addr.ip().is_loopback() && get("host") == format!("localhost:{}", addr.port());
+    let actual = get("authorization")
+        .strip_prefix("Bearer ")
+        .unwrap_or("")
+        .as_bytes();
+    if !live.load(Relaxed)
+        || !allowed
+        || !get("origin").is_empty()
+        || actual.len() != key.len()
+        || actual
+            .iter()
+            .zip(key.as_bytes())
+            .fold(0u8, |x, (a, b)| x | (a ^ b))
+            != 0
+    {
+        return reply(&mut s, "403 Forbidden", "", b"Access denied");
+    }
+    let len = get("Content-Length").parse::<usize>().unwrap_or(0);
+    if len > 6 * 1024 * 1024 || !get("Transfer-Encoding").is_empty() {
+        return reply(
+            &mut s,
+            "413 Payload Too Large",
+            "",
+            b"Use Content-Length and bounded chunks",
+        );
+    }
+    if get("Expect").eq_ignore_ascii_case("100-continue") {
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").s()?
+    }
+    let mut b = vec![0; len];
+    let have = len.min(data.len() - start);
+    b[..have].copy_from_slice(&data[start..start + have]);
+    s.read_exact(&mut b[have..]).s()?;
+    if !live.load(Relaxed) {
+        return Err("Listener disabled".into());
+    }
+    let path = req.path.unwrap_or("");
+    let method = req.method.unwrap_or("");
+    let json = "Content-Type: application/json\r\n";
+    if path == "/mcp" {
+        if !matches!(
+            get("MCP-Protocol-Version"),
+            "" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+        ) {
+            return reply(&mut s, "400 Bad Request", "", b"Unsupported MCP version");
+        }
+        let sid = if get("mcp-session-id").is_empty() {
+            s.peer_addr().s()?.ip().to_string()
+        } else {
+            uid(get("mcp-session-id"))?.to_string()
+        };
+        if method == "DELETE" {
+            subscriptions.lock().unwrap().remove(&sid);
+            return reply(&mut s, "204 No Content", "", b"");
+        }
+        if method == "GET" && get("accept").contains("text/event-stream") {
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n: connected\n\n").s()?;
+            let mut prev = V::Null;
+            let mut count = 0;
+            while live.load(Relaxed) {
+                let subscribed = subscriptions.lock().unwrap().contains(&sid);
+                let now = if subscribed { a.queue() } else { V::Null };
+                if !subscribed {
+                    prev = V::Null
+                }
+                if subscribed && now != prev {
+                    let msg = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":QUEUE}});
+                    write!(s, "event: message\ndata: {msg}\n\n").s()?;
+                    prev = now;
+                } else if count % 20 == 0 {
+                    s.write_all(b": heartbeat\n\n").s()?
+                }
+                count += 1;
+                thread::sleep(Duration::from_millis(500))
+            }
+            return Ok(());
+        }
+        if method != "POST" {
+            return reply(
+                &mut s,
+                "405 Method Not Allowed",
+                "Allow: POST, GET\r\n",
+                b"",
+            );
+        }
+        let call = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+            ),
+        };
+        let mut reply_headers = json.to_string();
+        if call["method"] == "initialize" {
+            reply_headers.push_str(&format!("Mcp-Session-Id: {}\r\n", random()))
+        }
+        if call["params"]["uri"] == QUEUE && call["jsonrpc"] == "2.0" {
+            match call["method"].as_str() {
+                Some("resources/subscribe") => {
+                    let mut subs = subscriptions.lock().unwrap();
+                    if subs.len() > 1024 {
+                        return reply(&mut s, "429 Too Many Requests", "", b"Too many subscribers");
+                    }
+                    subs.insert(sid);
+                }
+                Some("resources/unsubscribe") => {
+                    subscriptions.lock().unwrap().remove(&sid);
+                }
+                _ => {}
+            }
+        }
+        return match rpc(a, &call) {
+            None => reply(&mut s, "202 Accepted", "", b""),
+            Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
+        };
+    }
+    let action = (|| -> R<()> {
+        if let Some(id) = path
+            .strip_prefix("/video/upload/")
+            .filter(|_| method == "PUT")
+        {
+            let v = write_part(&a.root(), id, get("Upload-Offset").parse().s()?, &b)?;
+            return reply(&mut s, "200 OK", json, v.to_string().as_bytes());
+        }
+        if let Some(id) = path
+            .strip_prefix("/video/output/")
+            .filter(|_| method == "GET")
+        {
+            let (x, y) = get("Range")
+                .strip_prefix("bytes=")
+                .and_then(|s| s.split_once('-'))
+                .ok_or("Expected range")?;
+            let x: u64 = x.parse().s()?;
+            let end: u64 = y.parse().s()?;
+            let (b, n) = chunk(
+                &a.output(uid(id)?)?,
+                x,
+                end.checked_sub(x)
+                    .and_then(|x| x.checked_add(1))
+                    .ok_or("Invalid range")?,
+            )?;
+            return reply(&mut s,"206 Partial Content",&format!("Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {x}-{}/{n}\r\n",x+b.len()as u64-1),&b);
+        }
+        reply(&mut s, "404 Not Found", "", b"")
+    })();
+    if let Err(e) = action {
+        reply(&mut s, "409 Conflict", "", e.as_bytes())?
+    }
+    Ok(())
+}
+pub struct Server {
+    live: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+    mdns: Option<mdns_sd::ServiceDaemon>,
+    fullname: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.live.store(false, Relaxed);
+        if let Some(d) = self.mdns.take() {
+            let _ = d.unregister(&self.fullname);
+            let _ = d.shutdown();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+pub fn private(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
+}
+pub fn overlay() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("100.100.100.100:53").ok()?;
+    if let std::net::IpAddr::V4(ip) = s.local_addr().ok()?.ip() {
+        if private(ip) && !ip.is_loopback() {
+            return Some(ip);
+        }
+    }
+    None
+}
+pub fn listen(
+    a: Arc<dyn App>,
+    key: &str,
+    port: u16,
+    ip: Option<Ipv4Addr>,
+    announce: bool,
+) -> R<Server> {
+    let live = Arc::new(AtomicBool::new(true));
+    let mut server = Server {
+        live: live.clone(),
+        threads: vec![],
+        mdns: None,
+        fullname: String::new(),
+    };
+    let mut addresses = vec![Ipv4Addr::LOCALHOST];
+    if let Some(i) = ip {
+        if !private(i) {
+            return Err("Use a Tailscale IP".into());
+        }
+        if !i.is_loopback() {
+            addresses.push(i)
+        }
+    }
+    let subs = Arc::new(Subs::default());
+    let count = Arc::new(AtomicUsize::new(0));
+    for host in addresses {
+        let sock = TcpListener::bind((host, port)).s()?;
+        sock.set_nonblocking(true).s()?;
+        let subs = subs.clone();
+        let a = a.clone();
+        let running = live.clone();
+        let token = key.to_owned();
+        let count = count.clone();
+        server.threads.push(thread::spawn(move || {
+            while running.load(Relaxed) {
+                match sock.accept() {
+                    Ok((s, _)) if count.load(Relaxed) < 24 => {
+                        let subscribed = subs.clone();
+                        let c = count.clone();
+                        c.fetch_add(1, Relaxed);
+                        let a = a.clone();
+                        let k = token.clone();
+                        let l = running.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed) {
+                                eprintln!("MCP connection closed: {e}")
+                            }
+                            c.fetch_sub(1, Relaxed);
+                        });
+                    }
+                    _ => thread::sleep(Duration::from_millis(12)),
+                }
+            }
+        }));
+    }
+    if announce {
+        let addr = ip
+            .ok_or("Enable Tailscale access to advertise")?
+            .to_string();
+        let daemon = mdns_sd::ServiceDaemon::new().s()?;
+        let title = format!("{}-{}", a.name(), addr.replace('.', "-"));
+        let info = mdns_sd::ServiceInfo::new(
+            DNS,
+            &title,
+            &format!("{title}.local."),
+            addr.as_str(),
+            port,
+            &[
+                ("path", "/mcp"),
+                ("role", a.name()),
+                ("auth", "bearer"),
+                ("tailnet", addr.as_str()),
+            ][..],
+        )
+        .s()?;
+        server.fullname = info.get_fullname().to_owned();
+        daemon.register(info).s()?;
+        server.mdns = Some(daemon);
+    }
+    Ok(server)
+}
+pub fn discover() -> R<V> {
+    let d = mdns_sd::ServiceDaemon::new().s()?;
+    let receiver = d.browse(DNS).s()?;
+    let start = Instant::now();
+    let mut list = vec![];
+    while start.elapsed().as_secs() < 3 {
+        if let Ok(mdns_sd::ServiceEvent::ServiceResolved(v)) =
+            receiver.recv_timeout(Duration::from_millis(100))
+        {
+            if let Some(ip) = v
+                .get_property_val_str("tailnet")
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .filter(|x| private(*x))
+            {
+                let entry = json!({"role":v.get_property_val_str("role"),"url":format!("http://{ip}:{}/mcp",v.get_port()),"trusted":false});
+                if !list.contains(&entry) {
+                    list.push(entry)
+                }
+            }
+        }
+    }
+    let _ = d.shutdown();
+    Ok(json!({"peers":list}))
+}
+#[derive(Clone)]
+pub struct Client {
+    pub addr: SocketAddr,
+    pub key: String,
+    session: Arc<Mutex<String>>,
+}
+impl Client {
+    pub fn load(path: &Path) -> R<Self> {
+        let f = fs::read_to_string(path).s()?;
+        let mut l = f.lines();
+        let addr: SocketAddr = l
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches("http://")
+            .trim_end_matches("/mcp")
+            .parse()
+            .s()?;
+        if !matches!(addr.ip(),std::net::IpAddr::V4(ip) if private(ip)) {
+            return Err("Only localhost and Tailscale peers are supported".into());
+        }
+        let key = l.next().unwrap_or("").trim().to_owned();
+        if key.len() != 64 || !key.bytes().all(|x| x.is_ascii_hexdigit()) {
+            return Err("Invalid pairing token".into());
+        }
+        Ok(Self {
+            addr,
+            key,
+            session: Default::default(),
+        })
+    }
+    pub fn http(&self, verb: &str, path: &str, headers: &str, b: &[u8]) -> R<Vec<u8>> {
+        let mut s = TcpStream::connect_timeout(&self.addr, Duration::from_secs(6)).s()?;
+        s.set_read_timeout(Some(Duration::from_secs(1800))).s()?;
+        s.set_write_timeout(Some(Duration::from_secs(60))).s()?;
+        let scope = self.session.lock().unwrap().clone();
+        let session = if scope.is_empty() {
+            String::new()
+        } else {
+            format!("MCP-Session-Id: {scope}\r\nMCP-Protocol-Version: {VERSION}\r\n")
+        };
+        write!(s,"{verb} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n{session}{headers}\r\n",self.addr,self.key,b.len()).s()?;
+        s.write_all(b).s()?;
+        let mut v = vec![];
+        s.take(8 * 1024 * 1024).read_to_end(&mut v).s()?;
+        let mut h = [httparse::EMPTY_HEADER; 32];
+        let mut resp = httparse::Response::new(&mut h);
+        let httparse::Status::Complete(off) = resp.parse(&v).s()? else {
+            return Err("Incomplete HTTP response".into());
+        };
+        if !matches!(resp.code, Some(200 | 202 | 206)) {
+            return Err(format!("Remote returned HTTP {}", resp.code.unwrap_or(0)));
+        }
+        if let Some(n) = resp
+            .headers
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case("Content-Length"))
+        {
+            if std::str::from_utf8(n.value).s()?.parse::<usize>().s()? != v.len() - off {
+                return Err("Short transfer".into());
+            }
+        }
+        if let Some(h) = resp
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("MCP-Session-Id"))
+        {
+            let id = std::str::from_utf8(h.value).s()?;
+            if id.bytes().all(|c| (0x21..=0x7e).contains(&c)) {
+                *self.session.lock().unwrap() = id.to_owned()
+            }
+        }
+        Ok(v[off..].to_vec())
+    }
+    pub fn rpc(&self, method: &str, p: V) -> R<V> {
+        let mut m = json!({"jsonrpc":"2.0","method":method,"params":p});
+        if !method.starts_with("notifications/") {
+            m["id"] = json!(1)
+        }
+        let b = self.http(
+            "POST",
+            "/mcp",
+            "Content-Type: application/json\r\n",
+            m.to_string().as_bytes(),
+        )?;
+        if b.is_empty() {
+            return Ok(V::Null);
+        }
+        let v: V = serde_json::from_slice(&b).s()?;
+        if !v["error"].is_null() {
+            return Err(v["error"].to_string());
+        }
+        Ok(v["result"].clone())
+    }
+    pub fn call(&self, name: &str, x: V) -> R<V> {
+        let r = self.rpc("tools/call", json!({"name":name,"arguments":x}))?;
+        if r["isError"] == true {
+            return Err(r["content"][0]["text"]
+                .as_str()
+                .unwrap_or("Worker error")
+                .into());
+        }
+        if !r["structuredContent"].is_null() {
+            return Ok(r["structuredContent"].clone());
+        }
+        serde_json::from_str(
+            r["content"][0]["text"]
+                .as_str()
+                .ok_or("Missing structured result")?,
+        )
+        .s()
+    }
+    pub fn negotiate(&self) -> R<V> {
+        let hello=self.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"disc-library","version":env!("CARGO_PKG_VERSION")}}))?;
+        if hello["capabilities"]["tools"].is_null() {
+            return Err("Peer has no tools".into());
+        }
+        self.rpc("notifications/initialized", json!({}))?;
+        let t = self.rpc("tools/list", json!({}))?;
+        let tools = t["tools"].as_array().ok_or("Missing tools")?;
+        for k in [
+            "begin_upload",
+            "finish_upload",
+            "request_upscale",
+            "get_job_status",
+            "validate_output",
+            "download_video",
+            "list_upscalers",
+        ] {
+            if !tools.iter().any(|x| x["name"] == k) {
+                return Err(format!("Peer lacks {k}"));
+            }
+        }
+        self.call("list_upscalers", json!({}))
+    }
+}
+
+impl Client {
+    pub fn render(
+        &self,
+        video: &Path,
+        out: &Path,
+        geometry: (u32, u32),
+        engine: &str,
+        device: &str,
+        quality: Option<(&str,&str)>,
+        mut tick: impl FnMut(&str, f32, &str) -> R<()>,
+        pause: &AtomicBool,
+        stop: &AtomicBool,
+    ) -> R<()> {
+        let engines = self.negotiate()?;
+        if !engines["engines"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == engine))
+        {
+            return Err(format!("Paired worker lacks {engine}"));
+        }
+        if let Some((rate,cleanup))=quality {
+            for (name,value) in [("bitrate",rate),("cleanup",cleanup)]{
+                if !engines[name].as_array().is_some_and(|a|a.iter().any(|v|v==value)){
+                    return Err(format!("Paired worker does not support {name} {value}. Update it before sending this movie."))
+                }
+            }
+        }
+        let caps = self.call("get_capabilities", json!({})).unwrap_or(V::Null);
+        let raw = caps["upload"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("PUT /video/upload"))
+            && caps["download"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("GET /video/output"));
+        let n = video.metadata().s()?.len();
+        tick("Sending", 0., "Checking file identity")?;
+        let sha = digest(video)?;
+        let ext = video
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("mp4")
+            .to_lowercase();
+        let stamp = out.with_extension("transfer");
+        let mut rec: V =
+            serde_json::from_slice(&fs::read(&stamp).unwrap_or_default()).unwrap_or(json!({}));
+        let identity = format!(
+            "{}-{sha}-{}-{}-{engine}-{device}-{quality:?}",
+            self.addr, geometry.0, geometry.1
+        );
+        if rec["identity"] != identity {
+            rec = json!({"identity":identity})
+        }
+        let mut params = json!({"size":n,"sha256":sha,"extension":ext});
+        if rec["upload_id"].is_string() {
+            params["upload_id"] = rec["upload_id"].clone()
+        }
+        let mut up = self.call("begin_upload", params.clone())?;
+        let id = field(&up, "upload_id")?.to_string();
+        rec["upload_id"] = json!(id);
+        params["upload_id"] = json!(id);
+        fs::write(&stamp, rec.to_string()).s()?;
+        let mut f = File::open(video).s()?;
+        let mut b = vec![0; CHUNK];
+        let mut failed = 0;
+        while number(&up, "offset")? < n {
+            let pos = number(&up, "offset")?;
+            tick(
+                "Sending",
+                pos as f32 / n as f32,
+                "Uploading verified chunks",
+            )?;
+            f.seek(SeekFrom::Start(pos)).s()?;
+            let size = (n - pos).min(CHUNK as u64) as usize;
+            f.read_exact(&mut b[..size]).s()?;
+            if !raw {
+                up = self.call(
+                    "upload_video",
+                    json!({"upload_id":id,"offset":pos,"data":B64.encode(&b[..size])}),
+                )?;
+                continue;
+            }
+            match self.http(
+                "PUT",
+                &format!("/video/upload/{id}"),
+                &format!("Upload-Offset: {pos}\r\nContent-Type: application/octet-stream\r\n"),
+                &b[..size],
+            ) {
+                Ok(data) => {
+                    up = serde_json::from_slice(&data).s()?;
+                    failed = 0
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed > 3 {
+                        return Err(e);
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                    up = self.call("begin_upload", params.clone())?
+                }
+            }
+        }
+        self.call("finish_upload", json!({"upload_id":id}))?;
+        let mut job = rec["job_id"].as_str().unwrap_or("").to_string();
+        if job.is_empty() {
+            let mut req=json!({"upload_id":id,"width":geometry.0,"height":geometry.1,"engine":engine,"device":device});
+            if let Some((rate,cleanup))=quality{req["bitrate"]=json!(rate);req["cleanup"]=json!(cleanup)}
+            let result=self.call("request_upscale",req)?;
+            job = field(&result, "job_id")?.into();
+            rec["job_id"] = json!(job);
+            fs::write(&stamp, rec.to_string()).s()?;
+        }
+        let q = json!({"job_id":job});
+        loop {
+            if stop.load(Relaxed) {
+                let _ = self.call("cancel_job", q.clone());
+                return Err("Stopped".into());
+            }
+            let s = self.call("get_job_status", q.clone())?;
+            match s["phase"].as_str() {
+                Some("Saved") => break,
+                Some("Attention" | "Needs selection" | "Stopped") => {
+                    rec["job_id"] = V::Null;
+                    fs::write(&stamp, rec.to_string()).s()?;
+                    return Err(s["message"].as_str().unwrap_or("Worker failed").into());
+                }
+                _ => {}
+            }
+            if pause.load(Relaxed) != s["paused"].as_bool().unwrap_or(false) {
+                let _ = self.call(
+                    if pause.load(Relaxed) {
+                        "pause_job"
+                    } else {
+                        "resume_job"
+                    },
+                    q.clone(),
+                );
+            }
+            tick(
+                "Waiting",
+                s["progress"].as_f64().unwrap_or(0.) as f32,
+                &format!(
+                    "Worker {}  /  {}",
+                    s["phase"].as_str().unwrap_or("pending"),
+                    engine
+                ),
+            )?;
+            thread::sleep(Duration::from_millis(600));
+        }
+        tick("Verifying", 0., "Checking remote result")?;
+        let report = self.call("validate_output", q)?;
+        let n = number(&report, "size")?;
+        let partial = out.with_extension(format!("{job}.part"));
+        let mut dest = File::options()
+            .create(true)
+            .append(true)
+            .open(&partial)
+            .s()?;
+        let mut pos = dest.metadata().s()?.len();
+        while pos < n {
+            tick(
+                "Sending",
+                pos as f32 / n as f32,
+                "Downloading processed video",
+            )?;
+            let end = n.min(pos + CHUNK as u64) - 1;
+            let b = if raw {
+                self.http(
+                    "GET",
+                    &format!("/video/output/{job}"),
+                    &format!("Range: bytes={pos}-{end}\r\n"),
+                    &[],
+                )?
+            } else {
+                let v = self.call(
+                    "download_video",
+                    json!({"job_id":job,"offset":pos,"length":end-pos+1}),
+                )?;
+                B64.decode(v["data"].as_str().ok_or("Missing data")?).s()?
+            };
+            if b.len() as u64 != end - pos + 1 {
+                return Err("Unexpected result length".into());
+            }
+            dest.write_all(&b).s()?;
+            pos = end + 1;
+        }
+        dest.sync_all().s()?;
+        drop(dest);
+        if digest(&partial)? != field(&report, "sha256")? {
+            let _ = fs::remove_file(partial);
+            return Err("Download digest mismatch".into());
+        }
+        if out.exists() {
+            if digest(out)? != field(&report, "sha256")? {
+                return Err("Choose a new output filename".into());
+            }
+            let _ = fs::remove_file(partial);
+        } else {
+            fs::rename(partial, out).s()?
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    struct Test(PathBuf);
+    impl App for Test {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn root(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![]
+        }
+        fn dispatch(&self, _: &str, _: &V) -> R<V> {
+            Err("Rejected".into())
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            input(&self.0, id)
+        }
+    }
+    #[test]
+    fn corrupted_and_out_of_order_chunks_are_rejected() {
+        let root = std::env::temp_dir().join(random());
+        let backend = Test(root.clone());
+        let begin = command(
+            &backend,
+            "begin_upload",
+            &json!({"size":4,"sha256":"0".repeat(64),"extension":"mp4"}),
+        )
+        .unwrap();
+        let id = field(&begin, "upload_id").unwrap();
+        assert!(input(&root, "../other").is_err());
+        assert!(write_part(&root, id, 1, b"x").is_err());
+        write_part(&root, id, 0, b"data").unwrap();
+        assert!(finish(&root, id).is_err());
+        assert!(input(&root, id).is_err());
+        assert!(command(
+            &backend,
+            "begin_upload",
+            &json!({"size":4,"sha256":"0".repeat(64),"extension":"exe"})
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap()
+    }
+    #[test]
+    fn authenticated_streamable_http() {
+        use std::io::{BufRead, BufReader};
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let key = random();
+        let _server = listen(Arc::new(Test(root.clone())), &key, port, None, false).unwrap();
+        let file = root.join("test.peer");
+        fs::write(&file, format!("127.0.0.1:{port}\n{key}")).unwrap();
+        let peer = Client::load(&file).unwrap();
+        assert!(peer
+            .http("POST", "/mcp", "Origin: https://example.com\r\n", b"{}")
+            .is_err());
+        let info = peer
+            .rpc("initialize", json!({"protocolVersion":"2025-11-25"}))
+            .unwrap();
+        assert_eq!(info["serverInfo"]["name"], "test");
+        assert!(!peer.session.lock().unwrap().is_empty());
+        peer.rpc("notifications/initialized", json!({})).unwrap();
+        peer.rpc("resources/subscribe", json!({"uri":QUEUE}))
+            .unwrap();
+        let mut s = TcpStream::connect(peer.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(s,"GET /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nAccept: text/event-stream\r\nMCP-Session-Id: {}\r\n\r\n",peer.addr,peer.session.lock().unwrap()).unwrap();
+        let evt = BufReader::new(s)
+            .lines()
+            .map_while(Result::ok)
+            .find(|l| l.contains("notifications/resources/updated"));
+        assert!(evt.is_some());
+        peer.rpc("resources/unsubscribe", json!({"uri":QUEUE}))
+            .unwrap();
+        let data = vec![71u8; CHUNK + 77];
+        let hash = format!("{:x}", Sha256::digest(&data));
+        let req = json!({"size":data.len(),"sha256":hash,"extension":"mp4"});
+        let up = peer.call("begin_upload", req.clone()).unwrap();
+        let id = field(&up, "upload_id").unwrap();
+        let url = format!("/video/upload/{id}");
+        peer.http("PUT", &url, "Upload-Offset: 0\r\n", &data[..CHUNK])
+            .unwrap();
+        let mut req = req;
+        req["upload_id"] = json!(id);
+        assert_eq!(peer.call("begin_upload", req).unwrap()["offset"], CHUNK);
+        peer.call(
+            "upload_video",
+            json!({"upload_id":id,"offset":CHUNK,"data":B64.encode(&data[CHUNK..])}),
+        )
+        .unwrap();
+        peer.call("finish_upload", json!({"upload_id":id})).unwrap();
+        assert_eq!(
+            peer.http(
+                "GET",
+                &format!("/video/output/{id}"),
+                "Range: bytes=4194304-4194380\r\n",
+                &[]
+            )
+            .unwrap(),
+            data[CHUNK..]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

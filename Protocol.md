@@ -1,0 +1,53 @@
+# Disc Library MCP 0.2
+
+## Services
+
+The Windows desktop serves **23 tools**. It is an MCP client toward a paired worker and an MCP server toward your harness. The Linux processor serves **18 tools** directly. Both expose Streamable HTTP with bearer authentication. Endpoints are /mcp on port 18767 for Windows and 18768 for Linux. Incoming calls require the service's own secret. The two endpoints use independent secrets. The Windows app supports remote connections over Tailscale. Plain HTTP here travels over loopback or the encrypted Tailscale link. Do not expose either port publicly.
+
+Initialize with JSON-RPC 2.0, a clientInfo object, capabilities and protocolVersion 2025-11-25. Versions 2025-03-26 and 2025-06-18 are supported. Send the returned Mcp-Session-Id on subsequent calls. Send notifications/initialized, then tools/list. Use tools/call with params containing name and arguments. Read structuredContent or the JSON in content[0].text. Tool failures return isError. Browser Origin headers are rejected. Native clients should include Content-Length, use POST for requests, and send Accept with application/json and text/event-stream.
+
+Use resources/list and resources/read for **movie://queue**. To stream changes, issue resources/subscribe with that URI and open an authenticated GET on /mcp with the same session ID and Accept set to text/event-stream. When notifications/resources/updated arrives, read the queue again. Unsubscribe with resources/unsubscribe or close the session with DELETE. Periodic polling of get_job_status is also supported. The service does not send data to arbitrary callback URLs.
+
+## Tool sequence
+
+| Tool | How to use it |
+| --- | --- |
+| get_capabilities | Check protocol versions, chunk size, transfer routes and the advertised tools. |
+| list_drives, scan_disc | Use a drive_id returned by the Windows app. Inspect numbered features, duration and review status. |
+| list_upscalers, probe_worker | Inspect configured engines. Use probe_worker on the desktop for live negotiation with the paired endpoint. |
+| get_configuration, set_configuration | Read applied settings. On Windows change height, engine, device or hardware for new jobs. Height is 0, 1080 or 2160. |
+| begin_upload | Supply size in bytes, sha256 in hexadecimal and extension without a dot. Save upload_id. Repeat with that same identity and upload_id to recover offset. |
+| upload_video | Supply upload_id, offset and a standard base64 data string. Maximum decoded chunk is 4 MiB. Wait for the returned offset. |
+| finish_upload, get_movie_info | Supply upload_id to verify the complete digest and then probe the media. |
+| start_conversion | On Windows supply exactly one upload_id or drive_id, plus title and optionally feature, height, engine, hardware and device. On Linux supply upload_id, width and height. |
+| request_upscale | On Windows supply upload_id, title, height, engine and device. On Linux supply upload_id, width, height, engine and device. Use even dimensions. |
+| movie_queue, list_jobs, get_job_status | Read the desktop summary or use paginated listing and per-job status. Progress is a fraction within the current phase. |
+| pause_job, resume_job, cancel_job | Supply job_id. Changes take effect at processing boundaries. Already-running codec calls may need time to return. |
+| review_job | Windows can retry a stopped job or supply title, feature and an optional paired upload_id. |
+| validate_output | Supply job_id after Saved. Verify the geometry, codecs, duration, size and SHA-256. |
+| download_video | Supply job_id, offset and length in bytes. Decode data from base64 and continue from next until eof. Confirm the final digest. |
+| discover_services | Browse the local _disc-library._tcp.local. namespace for three seconds. Treat results as untrusted until independently paired. |
+
+The desktop supports standard, adaptive, realesrgan and exchange. Paired Real-ESRGAN supports cpu, cuda:0 or cuda:1. Device selection is explicit. Separate jobs may use separate GPU lanes. The exchange option supports external programs following the file contract. A queue ID is specific to the service that created it.
+
+## Large transfers
+
+For binary upload use PUT /video/upload/{upload_id} with Upload-Offset and Content-Length, then finish_upload through MCP. For binary download use GET /video/output/{job_id} with a bounded Range header such as `bytes=0-4194303`. Maximum request or response range is 4 MiB. Use the same bearer token. Each upload can contain up to 128 GiB. Resume with the same identity. Invalid offsets are rejected. Check the status and hash before using a file.
+
+The paired client performs capability negotiation and uses the binary routes when available. It can also transfer chunks using tools. Future workers need to implement these media tools and result fields. A generic language model alone does not process frames.
+
+## Bundled command-line client
+
+A private .peer file contains an IPv4 address with port on line one and the 64-character bearer token on line two. Never put a token in a command-line argument. The existing Surface pairing is for Bodhi. To access the desktop with this client, use a separate .peer file with 127.0.0.1:18767 and the key copied from Connections.
+
+```powershell
+$peer = Join-Path $env:LOCALAPPDATA 'DiscLibrary\worker.peer'
+.\disc-client.exe $peer list
+.\disc-client.exe $peer call list_upscalers '{}'
+.\disc-client.exe $peer render '.\Connection test (2026).mp4' '.\New result.mp4' 384 216 realesrgan cpu
+.\disc-client.exe --discover
+```
+
+The render command targets a processing node. It writes the result and uses a .transfer sidecar for resumption. The desktop can run without its window using --serve after enabling MCP in Connections. This mode serves the applied queue settings and MCP calls. Use the GUI for insertion and recording-folder automation. Do not launch two listeners on the same port.
+
+Protocol references include [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [MCP resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources).
