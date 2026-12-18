@@ -1274,8 +1274,8 @@ mod tests {
             ),
         )
         .unwrap();
-        crate::queen::render(&result, &ff).unwrap();
-        crate::queen::verify(&result, &ff, "Recovered sample").unwrap();
+        crate::planner::render(&result, &ff).unwrap();
+        crate::planner::verify(&result, &ff, "Recovered sample").unwrap();
         assert!(ff_cmd(&ff, &result.join("verified.mp4")));
         fs::write(result.join("feature.mpg"), vec![0; bytes.len()]).unwrap();
         assert!(verify_sector_bytes(&result).is_err());

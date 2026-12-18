@@ -586,7 +586,7 @@ fn history(discs: &mut Discs, known: &BTreeMap<String, u64>, attempts: &mut Vec<
                 }
                 problems.insert("Disc read");
             }
-            if crate::queen::damaged_source(&p) {
+            if crate::planner::damaged_source(&p) {
                 problems.insert("Disc read");
                 d.notes.insert("Decoder reported damaged media".into());
             }

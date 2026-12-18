@@ -380,7 +380,7 @@ impl App for Desktop {
                 Ok(settings(&c))
             }
             "discover_services" => net::discover(),
-            "plan_dvd_restoration" => crate::queen::local_plan(x),
+            "plan_dvd_restoration" => crate::planner::local_plan(x),
             "probe_worker" => net::Client::load(&home().join("worker.peer"))?.negotiate(),
             "list_upscalers" => Ok(
                 json!({"local":["standard","adaptive"],"dvd_only":["queen"],"paired":home().join("worker.peer").is_file(),"exchange_configured":!c.ai.is_empty()&&c.ai!="@paired","check_availability":"probe_worker"}),

@@ -101,7 +101,7 @@ fn encoder_log(software: bool, timing: bool) -> &'static str {
 fn start_encoder(job: &Path, ff: &Path, software: bool, timing: bool) -> R<Child> {
     // Preserve prior receipts until the reader has committed this title.
     crate::playback::complete_read(job)?;
-    if !timing && crate::queen::pending_audio_check(job) {
+    if !timing && crate::planner::pending_audio_check(job) {
         let mut cmd=dvd_child("--queen-recheck-audio",job,encoder_log(software,timing))?;
         return cmd.arg(job).arg(ff).spawn().msg();
     }
@@ -499,7 +499,7 @@ impl Job {
     }
     fn encode_or_salvage(&mut self,tx:&Sender<Job>,cfg:&Config,job:&Path,ff:&Path)->R<()>{
         match self.encode_read(tx,cfg,job,ff,false){
-            Err(e) if crate::queen::damaged_source(job) || e.starts_with("Damaged DVD picture") => {
+            Err(e) if crate::planner::damaged_source(job) || e.starts_with("Damaged DVD picture") => {
                 self.check()?;
                 let selection=record(&job.join("selection.json"))?;
                 crate::reliability::step(self,"decode_salvage",&e);
@@ -514,7 +514,7 @@ impl Job {
             self.check()?;
             let log = encoder_log(software, timing);
             self.event(tx,"Checking",0.,"Read complete · Checking chapters and picture timing");
-            let recheck=!timing && crate::queen::pending_audio_check(job);
+            let recheck=!timing && crate::planner::pending_audio_check(job);
             if recheck {crate::reliability::step(self,"audio_recheck","");}
             let mut task=Tasks(vec![start_encoder(job,ff,software,timing)?]);
             let mut encoding=false;
@@ -523,11 +523,11 @@ impl Job {
                 if let Some(status) = task.0[0].try_wait().msg()? {
                     if status.success() { return Ok(()); }
                     let error = child_error(job, log);
-                    if recheck && !crate::queen::damaged_source(job) {
+                    if recheck && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"cached_encode_retry",&error);
                         // A stale or incomplete cache may never skip the fresh render.
                         fs::remove_file(job.join("convert.txt")).msg()?;
-                    } else if !timing && timing_retry(&error) && !crate::queen::damaged_source(job) {
+                    } else if !timing && timing_retry(&error) && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"timing_retry",&error);
                         timing = true;
                     } else if !software && job.join("queen.json").is_file() && encoder_retry(&error) {
@@ -568,7 +568,7 @@ impl Job {
         let idx = record(&job.join("selection.json")).ok()?;
         if idx["identity"] != drive.key || drive.key.is_empty()
             || crate::quality::Quality::from_job(&job).ok()? != (cfg.quality, cfg.height)
-            || crate::queen::damaged_source(&job) { return None; }
+            || crate::planner::damaged_source(&job) { return None; }
         if idx["tracks"].as_array().is_some_and(|t|t.len()>1) && idx["reader_audio"]!=128 && idx["multi_audio"]!=true && !job.join("sectors.json").exists(){return None}
         let bytes = crate::playback::complete_read(&job).ok()?;
         let encoded = record(&job.join("encoded.json")).is_ok_and(|report| {
@@ -586,7 +586,7 @@ impl Job {
     fn finish_queen(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, ff: &Path) -> R<()> {
         match self.verify_and_save(tx, cfg, job, ff) {
             Err(e) if timing_retry(&e) && !job.join("timing.log").exists()
-                && !job.join("timing-software.log").exists() && !crate::queen::damaged_source(job) => {
+                && !job.join("timing-software.log").exists() && !crate::planner::damaged_source(job) => {
                 crate::playback::complete_read(job)?;
                 self.event(tx, "Checking", 0., "Rechecking all DVD picture timestamps");
                 crate::reliability::step(self,"timing_retry",&e);
@@ -676,7 +676,7 @@ fn check_pending_navigation(dir:&Path,drive:&Drive)->Option<PathBuf>{
     if drive.key.is_empty() || idx["identity"]!=drive.key || idx["navigation"]!=true {return None}
     let log=fs::read_to_string(play.join("reader.log")).ok()?;
     if !log.contains(" - domain=8") && !log.contains(" - domain=4") {
-        if log.contains("main debug: EOF reached") && !crate::queen::damaged_source(&play) {
+        if log.contains("main debug: EOF reached") && !crate::planner::damaged_source(&play) {
             let _=crate::playback::recover_terminal(&play,&idx);
         }
         return None
@@ -786,7 +786,7 @@ fn last_read_problem(dir: &Path, drive: &Drive) -> Option<String> {
             return Some(reason);
         }
     }
-    crate::queen::damaged_source(&play)
+    crate::planner::damaged_source(&play)
         .then(|| "Damaged DVD picture or sound. Clean the disc and retry.".into())
 }
 #[cfg(test)]
@@ -863,7 +863,7 @@ fn sequential_encode_requires_a_committed_read(){
     for size in ["","1","8"] {
         fs::write(dir.join("complete"),size).unwrap();
         assert!(start_encoder(&dir,Path::new("missing"),false,false).is_err());
-        assert!(crate::queen::render(&dir,Path::new("missing")).unwrap_err().contains("Incomplete DVD read"));
+        assert!(crate::planner::render(&dir,Path::new("missing")).unwrap_err().contains("Incomplete DVD read"));
         assert_eq!(fs::read_to_string(dir.join("convert.txt")).unwrap(),"preserve");
         assert!(!dir.join("analysis.mpg").exists());
     }
@@ -938,14 +938,14 @@ fn recover_last_probe(dir:&Path,drive:&Drive,cfg:&Config)->R<Option<PathBuf>>{
         if record(&prev.join("selection.json"))?!=record(&last.join("repeat.json"))?{return Ok(None)}
         prev
     }else{last};
-    if prev.join("complete").exists()||prev.join("navigation.read").exists()||crate::queen::damaged_source(&prev)
+    if prev.join("complete").exists()||prev.join("navigation.read").exists()||crate::planner::damaged_source(&prev)
         ||crate::quality::Quality::from_job(&prev)?!=(cfg.quality,cfg.height){return Ok(None)}
     let idx=record(&prev.join("selection.json"))?;
     if drive.key.is_empty()||idx["identity"]!=drive.key||idx["auto_feature"]!=true||idx["navigation"]==true{return Ok(None)}
     let old=fs::read_to_string(prev.join("navigation.log")).msg()?;
     let log=fs::read_to_string(prev.join("reader.log")).msg()?;
     if old.lines().last()!=Some("DVD read failed. Check the disc and retry.")||!log.contains("dvdread error: Failed next title, trying another: ")
-        ||!log.contains("-- logger module stopped --")||!crate::queen::confirmed_span(&idx,&log){return Ok(None)}
+        ||!log.contains("-- logger module stopped --")||!crate::planner::confirmed_span(&idx,&log){return Ok(None)}
     crate::playback::check_reader(&prev)?;
     let bytes=file_count(&prev.join("feature.mpg"));
     if bytes==0||bytes/1024<idx["sectors"].as_u64().ok_or("Missing sector count")?{return Ok(None)}

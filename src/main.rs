@@ -13,15 +13,15 @@ mod disc;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
-#[cfg(windows)] mod native;
-#[cfg(target_os="linux")] #[path="linux_native.rs"] mod native;
+#[cfg(windows)] #[path="win_platform.rs"] mod native;
+#[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
 mod net;
 mod paint;
 mod quality;
 mod restoration;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
-mod queen;
+mod planner;
 mod queue;
 mod ui;
 fn main() {

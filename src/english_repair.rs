@@ -157,7 +157,7 @@ impl Job {
             c.args(["-nostdin", "-v", "error", "-xerror", "-y"]);
             c
         };
-        let ms = crate::queen::dolby_duration(&dir.join("english.ac3"))?;
+        let ms = crate::planner::dolby_duration(&dir.join("english.ac3"))?;
         if ms < 1000
             || proof["audio_ms"]
                 .as_u64()
