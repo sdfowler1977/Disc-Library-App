@@ -24,6 +24,7 @@ mod restoration;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
 mod planner;
+mod picture_clock;
 mod queue;
 mod ui;
 fn main() {

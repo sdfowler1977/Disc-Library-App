@@ -488,6 +488,13 @@ impl Job {
             crate::reliability::step(self,"menu_return_confirmed","");
         }
         crate::reliability::step(self,"read_complete","");
+        // Picture/field-clock chapters from the decrypted feature.mpg the read
+        // stage just wrote. On any failure the existing 0.4.41 chapter path in
+        // the planner writes chapters.ffmeta as before.
+        match crate::picture_clock::write_job_picture_clock_chapters(&job) {
+            Ok(()) => crate::reliability::step(self, "picture_clock_chapters", ""),
+            Err(e) => crate::reliability::step(self, "picture_clock_chapters_fallback", &e),
+        }
         let selection = record(&job.join("selection.json"))?;
         if selection["identity"] != drive.key { return Err("Disc changed during Play".into()); }
         self.expected = selection["expected_ms"].as_u64().ok_or("Missing duration")? / 1000;
