@@ -187,3 +187,68 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()
 pub fn target(i: &Info, h: u32) -> R<(u32, u32)> {
     Ok(geometry(i, h)?.0)
 }
+
+/// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).
+#[derive(Default)]
+pub struct PreviewAudio {
+    pub samples: std::sync::atomic::AtomicU64,
+    pub peak: std::sync::atomic::AtomicU32,
+    pub recent_peak: std::sync::atomic::AtomicU32,
+    pub done: std::sync::atomic::AtomicBool,
+}
+impl PreviewAudio {
+    pub fn db(level: u32) -> f32 {
+        if level == 0 { -96.0 } else { 20.0 * (level as f32 / 32768.0).log10() }
+    }
+}
+
+/// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
+pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _s = Session::new()?;
+    let r = C::reader(src)?;
+    r.select(ALL, false)?;
+    r.select(A, true)?;
+    let t = C::ty(AUD, kind(1))?;
+    r.set(A, &t)?;
+    let cur = r.current(A)?;
+    let channels = cur.get(CHANNELS).max(1) as usize;
+    let hz = cur.get(HZ).max(1) as u64;
+    let bits = cur.get(BITS);
+    if bits != 16 {
+        return Err(format!("Preview audio format unavailable ({bits}-bit)"));
+    }
+    let start = std::time::Instant::now();
+    let mut decoded = 0u64;
+    loop {
+        let (sample, _ts, f) = r.read(A)?;
+        if f & 2 != 0 {
+            break;
+        }
+        if sample.is_null() {
+            continue;
+        }
+        let (count, peak) = sample.pixels(|p| {
+            let mut peak = 0u32;
+            for s in p.chunks_exact(2) {
+                let v = i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as u32;
+                peak = peak.max(v);
+            }
+            Ok(((p.len() / 2 / channels) as u64, peak))
+        })?;
+        decoded += count;
+        stats.samples.fetch_add(count * channels as u64, Relaxed);
+        stats.peak.fetch_max(peak, Relaxed);
+        stats.recent_peak.store(peak, Relaxed);
+        let media_ms = decoded * 1000 / hz;
+        if media_ms > 30000 {
+            break;
+        }
+        let elapsed = start.elapsed().as_millis() as u64;
+        if media_ms > elapsed {
+            std::thread::sleep(std::time::Duration::from_millis(media_ms - elapsed));
+        }
+    }
+    stats.done.store(true, Relaxed);
+    Ok(())
+}

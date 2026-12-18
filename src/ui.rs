@@ -60,6 +60,8 @@ struct App {
     paused: bool,
     ms: i64,
     prev_error: String,
+    /// Levels of the audio decoded for the current preview.
+    preview_audio: std::sync::Arc<media::PreviewAudio>,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -110,6 +112,7 @@ impl App {
             paused: false,
             ms: 0,
             prev_error: String::new(),
+            preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp: Default::default(),
@@ -402,6 +405,14 @@ impl App {
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         self.page = Page::Preview;
+        let stats = std::sync::Arc::new(media::PreviewAudio::default());
+        self.preview_audio = stats.clone();
+        let audio_path = path.clone();
+        thread::spawn(move || {
+            if let Err(e) = media::preview_audio(&audio_path, &stats) {
+                eprintln!("Preview audio: {e}");
+            }
+        });
         thread::spawn(move || {
             let mut prev = 0;
             let mut last = Instant::now();

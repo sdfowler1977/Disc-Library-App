@@ -55,13 +55,36 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             }
             if screen == "preview" {
                 a.preview();
-                if let Some(Ok(Ok((buf, ms)))) = a
-                    .stream
-                    .as_ref()
-                    .map(|r| r.recv_timeout(Duration::from_secs(5)))
-                {
-                    a.frame = Some(buf);
-                    a.ms = ms
+                // Films often open on black frames, so keep frames until the preview
+                // clock passes 5 s and capture that picture instead of the first frame.
+                if let Some(rx) = a.stream.as_ref() {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                        match rx.recv_timeout(left) {
+                            Ok(Ok((buf, ms))) => {
+                                a.frame = Some(buf);
+                                a.ms = ms;
+                                if ms >= 5000 {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                if let Some(out) = std::env::var_os("DISC_SNAPSHOT_AUDIO_LOG") {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let s = &a.preview_audio;
+                    let line = format!(
+                        "preview audio: decoded_samples={} peak={} ({:.1} dBFS) recent_peak={} ({:.1} dBFS) frame_ms={}\n",
+                        s.samples.load(Relaxed),
+                        s.peak.load(Relaxed),
+                        media::PreviewAudio::db(s.peak.load(Relaxed)),
+                        s.recent_peak.load(Relaxed),
+                        media::PreviewAudio::db(s.recent_peak.load(Relaxed)),
+                        a.ms
+                    );
+                    let _ = std::fs::write(out, line);
                 }
             }
         }

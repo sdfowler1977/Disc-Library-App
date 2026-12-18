@@ -310,7 +310,11 @@ impl App {
                 x,
                 t + 472,
                 247,
-                &format!("{:.1} s    /    Silent preview", self.ms as f32 / 1000.),
+                &format!(
+                    "{:.1} s    /    Audio {:.1} dBFS",
+                    self.ms as f32 / 1000.,
+                    media::PreviewAudio::db(self.preview_audio.peak.load(std::sync::atomic::Ordering::Relaxed))
+                ),
                 15,
                 false,
                 SOFT,

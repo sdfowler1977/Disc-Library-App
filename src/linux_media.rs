@@ -179,3 +179,20 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()
     }
     Ok(())
 }
+
+/// Decoded preview audio levels (Linux preview decodes video only).
+#[derive(Default)]
+pub struct PreviewAudio {
+    pub samples: std::sync::atomic::AtomicU64,
+    pub peak: std::sync::atomic::AtomicU32,
+    pub recent_peak: std::sync::atomic::AtomicU32,
+    pub done: std::sync::atomic::AtomicBool,
+}
+impl PreviewAudio {
+    pub fn db(level: u32) -> f32 {
+        if level == 0 { -96.0 } else { 20.0 * (level as f32 / 32768.0).log10() }
+    }
+}
+pub fn preview_audio(_src: &Path, _stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    Err("Preview audio decoding is not available on Linux".into())
+}
