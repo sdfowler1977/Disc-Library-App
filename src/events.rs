@@ -4,7 +4,39 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
     let mut c = Canvas::new(1200, 750);
     if let Some(p) = snapshot {
         a.drives = drives();
-        if screen=="library"{
+        if screen == "advanced-main" {
+            a.page = Page::Main;
+            a.adv_open = true;
+        } else if screen == "advanced-connections" {
+            a.page = Page::Connections;
+            a.adv_open = true;
+        } else if screen == "advanced-review" {
+            if let Some(j) = a.jobs.first() {
+                a.selected = j.id.clone();
+                a.title = j.name.clone();
+            }
+            a.page = Page::Details;
+            a.adv_open = true;
+        } else if screen == "tooltip-example" {
+            a.page = Page::Main;
+            a.adv_open = true;
+            // Hover over the "Sequential processing" row (4th row on Windows, 5th on Linux).
+            let top = (750 - if cfg!(target_os = "linux") { 636 } else { 584 }) / 2;
+            let row = if cfg!(target_os = "linux") { 4 } else { 3 };
+            a.hover = (300, top + 66 + row * 52 + 60 + 20);
+        } else if screen == "tooltip-legacy" {
+            a.page = Page::Connections;
+            a.adv_open = true;
+            // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
+            let top = (750 - 636) / 2;
+            a.hover = (300, top + 66 + 20);
+        } else if screen == "advanced-library" {
+            let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
+            a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
+            a.lib.settings = Some(settings);
+            a.page = Page::Library;
+            a.adv_open = true;
+        } else if screen=="library"{
             let settings=Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan=crate::library::scan(&settings,None,false).unwrap_or_default();
             a.lib.settings=Some(settings);

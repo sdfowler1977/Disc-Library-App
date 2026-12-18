@@ -1,4 +1,5 @@
 #[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod overrides;
 #[allow(dead_code)] mod disc;
 #[allow(dead_code)] mod restoration;
 use restoration::Quality;
@@ -52,11 +53,24 @@ struct Node {
     tasks: Mutex<BTreeMap<String, Task>>,
     weights: PathBuf,
 }
+fn load_node_extra() -> overrides::ExtraSettings {
+    let mut ex = overrides::ExtraSettings::default();
+    if let Ok(s) = fs::read_to_string(overrides::default_data_dir().join("settings")) {
+        ex.load_from_lines(s.lines().skip(16));
+    }
+    ex
+}
 fn engine(key:&str,default:&str)->PathBuf {
-    if let Some(p)=env::var_os(key).map(PathBuf::from).filter(|p|p.is_absolute()){return p}
+    let ex = load_node_extra();
+    let r = overrides::resolve_engine(key, &ex);
+    if !r.value.is_empty() {
+        let p = PathBuf::from(&r.value);
+        if p.is_absolute() { return p; }
+    }
     if let Ok(exe)=env::current_exe(){
         if let Ok(data)=fs::read_to_string(exe.with_file_name("DVD engines.txt")){
-            if let Some(p)=data.lines().find_map(|l|l.strip_prefix(&format!("{key}="))).map(|p|PathBuf::from(p.trim())).filter(|p|p.is_absolute()){return p}
+            let lines: Vec<String> = data.lines().map(str::to_owned).collect();
+            if let Some(p)=overrides::engines_alias_value(&lines, key).map(|(_, v)|PathBuf::from(v)).filter(|p|p.is_absolute()){return p}
         }
         if cfg!(windows) {return exe.with_file_name(format!("{default}.exe"))}
     }
@@ -511,7 +525,9 @@ fn worker_roundtrip(){
     }
 }
 fn main() -> R<()> {
-    let root = PathBuf::from(env::var("DISC_NODE_HOME").unwrap_or_else(|_| "state".into()));
+    overrides::apply_env_aliases();
+    let extra = load_node_extra();
+    let root = PathBuf::from(overrides::resolve_node_home(&extra).value);
     fs::create_dir_all(root.join("jobs")).s()?;
     let k = net::secret(&root.join("node.key"))?;
     let mut tasks = BTreeMap::new();
@@ -533,24 +549,45 @@ fn main() -> R<()> {
     let node = Node {
         root,
         tasks: Mutex::new(tasks),
-        weights: env::var_os("DISC_WEIGHTS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| if bundled.is_file() { bundled } else { PathBuf::from("general.safetensors") }),
+        weights: {
+            let w = overrides::resolve_node_weights(&extra);
+            if matches!(w.source, overrides::OverrideSource::Default) && bundled.is_file() {
+                bundled
+            } else {
+                PathBuf::from(w.value)
+            }
+        },
     };
-    let ip = env::var("DISC_NODE_IP")
-        .ok()
-        .map(|s| s.parse())
-        .transpose()
-        .s()?;
+    let ip_str = overrides::resolve_node_ip(&extra).value;
+    let ip = if ip_str.is_empty() { None } else { Some(ip_str.parse().s()?) };
     let _server = net::listen(
         Arc::new(node),
         &k,
         18768,
         ip,
-        env::var_os("DISC_ADVERTISE").is_some(),
+        overrides::resolve_node_advertise(&extra).value,
     )?;
     println!("Disc node listening on loopback and {ip:?}");
     loop {
         thread::park()
+    }
+}
+
+#[cfg(test)]
+mod node_alias_tests {
+    use super::*;
+
+    #[test]
+    fn engines_txt_with_only_neutral_keys_resolves_in_node_fallback() {
+        let lines: Vec<String> = "DISC_VIDEO_ENGINE=C:\\neutral\\enc.exe\nDISC_PLAYBACK_ENGINE=C:\\neutral\\reader.exe\nDISC_MEDIA_PROBE=C:\\neutral\\probe.exe\n"
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFMPEG").map(|(_, v)| v), Some("C:\\neutral\\enc.exe".to_string()));
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_VLC").map(|(_, v)| v), Some("C:\\neutral\\reader.exe".to_string()));
+        assert_eq!(overrides::engines_alias_value(&lines, "DISC_FFPROBE").map(|(_, v)| v), Some("C:\\neutral\\probe.exe".to_string()));
+        // Legacy-only files keep working.
+        let legacy: Vec<String> = vec!["DISC_FFMPEG=C:\\legacy\\enc.exe".into()];
+        assert_eq!(overrides::engines_alias_value(&legacy, "DISC_FFMPEG"), Some(("DISC_FFMPEG", "C:\\legacy\\enc.exe".to_string())));
     }
 }

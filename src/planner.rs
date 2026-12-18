@@ -74,7 +74,15 @@ fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local account")?);
     #[cfg(windows)]
-    let (r,runner)=(home.join("rllm"), home.join("Programs/RLLM/RLLM.exe"));
+    let (r,runner)={
+        let ex = crate::queue::Config::load().extra;
+        let rr = crate::overrides::resolve_planner_runner(&ex).value;
+        let rh = crate::overrides::resolve_planner_home(&ex).value;
+        (
+            if rh.is_empty() { home.join("rllm") } else { PathBuf::from(rh) },
+            if rr.is_empty() { home.join("Programs/RLLM/RLLM.exe") } else { PathBuf::from(rr) },
+        )
+    };
     #[cfg(target_os="linux")]
     let (r,runner)={
         let home=PathBuf::from(std::env::var_os("HOME").ok_or("No Linux home directory")?);
@@ -266,7 +274,13 @@ pub fn local_plan(x:&V)->R<V>{
     Ok(json!({"connection":"Queen","model":model,"settings":settings}))
 }
 fn request_plan(x:&V)->R<(String,V)>{
-    let path=crate::queue::home().join("queen.peer");
+    let ex = crate::queue::Config::load().extra;
+    let resolved_peer = crate::overrides::resolve_planner_peer(&crate::queue::home(), &ex).value;
+    let path = if resolved_peer.is_empty() {
+        crate::queue::home().join("queen.peer")
+    } else {
+        PathBuf::from(resolved_peer)
+    };
     let reply=if path.is_file(){
         let peer=crate::net::Client::load(&path)?;
         let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}))?;
@@ -497,7 +511,8 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
     let elementary=episode_cut(idx) && !job.join("sectors.json").exists();
     let source = File::open(job.join(if elementary{"episode.m2v"}else{"feature.mpg"})).msg()?;
     let (q,height)=Quality::from_job(job)?;
-    let encoder=q.select_encoder(exe,std::env::var_os("DISC_SOFTWARE").is_none(),height*16/9,height,true,fps);
+    let allow_hw = !crate::overrides::resolve_force_software(&crate::queue::Config::load().extra).value;
+    let encoder=q.select_encoder(exe,allow_hw,height*16/9,height,true,fps);
     save(&job.join("encoder.txt"),encoder.name())?;
     let mut proc = ff(exe, &job);
     encoder.input(&mut proc);

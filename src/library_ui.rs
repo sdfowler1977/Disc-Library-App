@@ -703,6 +703,7 @@ impl App {
                 1,
             );
         } else if let Some(s) = self.lib.settings.clone() {
+            self.btn(c, right - 260, t + 17, 104, 34, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
             self.btn(c, right - 147, t + 17, 98, 34, "lib:scan", "Refresh", 0);
             c.txt(
                 x,

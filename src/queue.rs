@@ -12,19 +12,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub fn home() -> PathBuf {
-    std::env::var_os("DISC_LIBRARY_DATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            #[cfg(target_os="linux")]
-            {return std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-                .unwrap_or_else(||PathBuf::from(std::env::var_os("HOME").expect("Set HOME")).join(".local/share")).join("DiscLibrary");}
-            #[cfg(windows)]
-            PathBuf::from(
-                std::env::var_os("LOCALAPPDATA")
-                    .unwrap_or_else(|| std::env::temp_dir().into_os_string()),
-            )
-            .join("DiscLibrary")
-        })
+    let mut ex = crate::overrides::ExtraSettings::default();
+    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(s) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
+            ex.load_from_lines(s.lines().skip(16));
+        }
+    }
+    crate::overrides::resolve_data_dir(&ex).value
 }
 pub fn id() -> String {
     format!(
@@ -61,6 +55,7 @@ pub struct Config {
     pub device: String,
     pub queen: bool,
     pub quality: crate::quality::Quality,
+    pub extra: crate::overrides::ExtraSettings,
 }
 impl Config {
     pub fn load() -> Self {
@@ -92,6 +87,11 @@ impl Config {
             .into(),
             queen: next() == "true",
             quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
+            extra: {
+                let mut ex = crate::overrides::ExtraSettings::default();
+                ex.load_from_lines(l);
+                ex
+            },
         }
     }
     pub fn data(&self) -> String {
@@ -113,7 +113,7 @@ impl Config {
             self.queen,
             self.quality.rate(),
             self.quality.texture()
-        )
+        ) + &self.extra.serialize_lines()
     }
     pub fn validate(&self) -> R<()> {
         if self.queen && (!matches!(self.height, 1080 | 2160) || self.remote || self.detail) {
@@ -138,10 +138,19 @@ impl Config {
     }
 }
 pub fn lookup(label: &str) -> String {
-    let custom = fs::read_to_string(home().join("titles.tsv")).unwrap_or_default();
+    let ex = Config::load().extra;
+    let titles_path = crate::overrides::resolve_titles_tsv(&home(), &ex).value;
+    let custom = fs::read_to_string(titles_path).unwrap_or_default();
+    let cat_override = crate::overrides::resolve_catalog_overrides(&home(), &ex).value;
+    let cat_text = if cat_override.is_empty() {
+        String::new()
+    } else {
+        fs::read_to_string(&cat_override).unwrap_or_default()
+    };
     for row in custom
         .lines()
         .rev()
+        .chain(cat_text.lines())
         .chain(include_str!("../catalog.tsv").lines())
     {
         if let Some((k, v)) = row.split_once('\t') {
@@ -1150,9 +1159,7 @@ mod movie_delivery_tests {
 }
 
 fn sequential_mode() -> bool {
-    std::env::var("DISC_SEQUENTIAL")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false)
+    crate::overrides::resolve_sequential(&Config::load().extra).value
 }
 
 fn parallel_encode_slots() -> usize {
