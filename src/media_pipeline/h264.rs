@@ -1626,7 +1626,11 @@ impl RealH264Encoder {
         let mb_h = h.div_ceil(16);
         let max_refs = config.max_ref_frames.clamp(1, 2);
         config.max_ref_frames = max_refs;
-        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, max_refs);
+        // A picture that waits for a later picture is predicted from the
+        // picture before it and from the picture after it, so the buffer the
+        // sequence declares has to hold both of them.
+        let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
+        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, sps_refs);
         let pps_nal = build_pps_nal(config.use_cabac);
         let rate_ctrl = RateController::with_mode(
             config.bitrate_kbps,
@@ -1791,7 +1795,7 @@ impl RealH264Encoder {
             bw.write_ue(0); // pic_parameter_set_id
             bw.write_bits(0, 4); // frame_num (4 bits)
             bw.write_ue(self.idr_pic_id % 65535); // idr_pic_id
-            bw.write_bits((self.poc_lsb() & 0x0F) as u32, 4); // pic_order_cnt_lsb (4 bits)
+            bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
             bw.write_bit(false); // no_output_of_prior_pics_flag
             bw.write_bit(false); // long_term_reference_flag
             bw.write_se(qp_delta); // slice_qp_delta
@@ -1884,7 +1888,7 @@ impl RealH264Encoder {
             bw.write_ue(5); // slice_type = P (all P)
             bw.write_ue(0); // pic_parameter_set_id
             bw.write_bits(self.frame_num & 0x0F, 4); // frame_num
-            bw.write_bits((self.poc_lsb() & 0x0F) as u32, 4); // pic_order_cnt_lsb
+            bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
             let multi_ref = self.config.use_cabac
                 && self.config.max_ref_frames >= 2
                 && self.has_prev_ref
@@ -1895,10 +1899,11 @@ impl RealH264Encoder {
             } else {
                 bw.write_bit(false); // num_ref_idx_active_override_flag = 0
             }
+            // ITU-T H.264 clause 7.3.3: a picture that is not coded as an
+            // intra picture carries the flag for its reference list whether
+            // it is kept as a reference or not.
+            bw.write_bit(false); // ref_pic_list_modification_flag_l0
             if kind == PictureKind::Anchor {
-                // A picture that is not kept as a reference carries no list
-                // modification and no marking of the pictures in the buffer.
-                bw.write_bit(false); // ref_pic_list_modification_flag_l0
                 bw.write_bit(false); // adaptive_ref_pic_marking_mode_flag
             }
             if self.config.use_cabac {
@@ -1962,7 +1967,7 @@ impl RealH264Encoder {
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
 
                     if can_skip {
-                        cabac.encode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip, true);
+                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, true);
                         st.mark_skip(mbx, mby);
                         copy_mb_from_ref(
                             &self.recon_y, &self.recon_u, &self.recon_v,
@@ -1976,7 +1981,7 @@ impl RealH264Encoder {
                         mb_qps[idx] = cur_qp;
                         skipped_mbs += 1;
                     } else {
-                        cabac.encode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip, false);
+                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, false);
                         // RDO Intra-in-P: evaluate all available I_16x16 modes (V, H, DC, Plane) with SATD
                         let mut best_intra_satd = u32::MAX;
                         for mode in [2u8, 0, 1, 3] {
@@ -2481,11 +2486,15 @@ impl RealH264Encoder {
         bw.write_ue(6); // slice_type = B (all B)
         bw.write_ue(0); // pic_parameter_set_id
         bw.write_bits(self.frame_num & 0x0F, 4); // frame_num
-        bw.write_bits((self.poc_lsb() & 0x0F) as u32, 4); // pic_order_cnt_lsb
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
         bw.write_bit(false); // direct_spatial_mv_pred_flag
         bw.write_bit(true); // num_ref_idx_active_override_flag = 1
         bw.write_ue(0); // num_ref_idx_l0_active_minus1
         bw.write_ue(0); // num_ref_idx_l1_active_minus1
+        // ITU-T H.264 clause 7.3.3: a B picture carries the flag for each of
+        // its two reference lists whether it is kept as a reference or not.
+        bw.write_bit(false); // ref_pic_list_modification_flag_l0
+        bw.write_bit(false); // ref_pic_list_modification_flag_l1
         bw.write_ue(0); // cabac_init_idc = 0
         bw.write_se(qp_delta); // slice_qp_delta
         bw.write_ue(0); // disable_deblocking_filter_idc = 0
@@ -2523,7 +2532,7 @@ impl RealH264Encoder {
 
             let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
             let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-            cabac.encode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip, false);
+            cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip, false);
 
             let (ry_ref, ru_ref, rv_ref) = if list == 0 {
                 (&self.prev_recon_y[..], &self.prev_recon_u[..], &self.prev_recon_v[..])
@@ -2790,14 +2799,18 @@ fn predict_skip_mv(
     predict_mv_16x16(mb_mvs, mb_is_intra, mb_w, mbx, mby)
 }
 
-/// ITU-T H.264 §8.4.1.3.1 ref_idx-aware 16x16 MV prediction (mb_refs: -1 = intra, 0 = ref0, 1 = ref1).
+/// ITU-T H.264 §8.4.1.3.1 median luma motion vector prediction.
+///
+/// A neighbouring macroblock only offers its motion vector to the reference
+/// list it was predicted from, so a macroblock that took the other list
+/// counts as absent for this one.
 fn predict_mv_16x16_ref(
     mb_mvs: &[(i32, i32)],
     mb_refs: &[i8],
     mb_w: usize,
     mbx: usize,
     mby: usize,
-    cur_ref: i8,
+    cur_list: i8,
 ) -> (i32, i32) {
     let avail_a = mbx > 0;
     let avail_b = mby > 0;
@@ -2814,19 +2827,55 @@ fn predict_mv_16x16_ref(
         None
     };
 
-    let mv_a = idx_a.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-    let mv_b = idx_b.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-    let mv_c = idx_c.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-
-    if !avail_b && idx_c.is_none() {
-        return mv_a;
+    // The motion vector and the reference index of a neighbouring partition
+    // that is absent, that is coded as an intra macroblock, or that did not
+    // use this reference list.
+    let mut mv_a = (0i32, 0i32);
+    let mut ref_a = -1i8;
+    let mut mv_b = (0i32, 0i32);
+    let mut ref_b = -1i8;
+    let mut mv_c = (0i32, 0i32);
+    let mut ref_c = -1i8;
+    if let Some(i) = idx_a {
+        if mb_refs[i] == cur_list {
+            mv_a = mb_mvs[i];
+            ref_a = 0;
+        }
     }
-    let match_a = idx_a.is_some_and(|i| mb_refs[i] == cur_ref);
-    let match_b = idx_b.is_some_and(|i| mb_refs[i] == cur_ref);
-    let match_c = idx_c.is_some_and(|i| mb_refs[i] == cur_ref);
-    let count = usize::from(match_a) + usize::from(match_b) + usize::from(match_c);
+    if let Some(i) = idx_b {
+        if mb_refs[i] == cur_list {
+            mv_b = mb_mvs[i];
+            ref_b = 0;
+        }
+    }
+    if let Some(i) = idx_c {
+        if mb_refs[i] == cur_list {
+            mv_c = mb_mvs[i];
+            ref_c = 0;
+        }
+    }
+
+    // When the second and the third neighbour are absent and the first one is
+    // there, the first one stands in for both of them.
+    if !avail_b && idx_c.is_none() && avail_a {
+        mv_b = mv_a;
+        ref_b = ref_a;
+        mv_c = mv_a;
+        ref_c = ref_a;
+    }
+
+    let matches_a = ref_a == 0;
+    let matches_b = ref_b == 0;
+    let matches_c = ref_c == 0;
+    let count = usize::from(matches_a) + usize::from(matches_b) + usize::from(matches_c);
     if count == 1 {
-        if match_a { mv_a } else if match_b { mv_b } else { mv_c }
+        if matches_a {
+            mv_a
+        } else if matches_b {
+            mv_b
+        } else {
+            mv_c
+        }
     } else {
         (median3(mv_a.0, mv_b.0, mv_c.0), median3(mv_a.1, mv_b.1, mv_c.1))
     }
@@ -3523,6 +3572,7 @@ struct CabacSliceState {
     mb_is_intra: Vec<bool>,
     mb_transform_8x8: Vec<bool>,
     mb_mvd: Vec<(i32, i32)>,
+    mb_pred_list: Vec<i8>,
     mb_cbp_luma: Vec<u8>,
     mb_cbp_chroma: Vec<u8>,
     cbf_luma_dc: Vec<u8>,
@@ -3544,6 +3594,7 @@ impl CabacSliceState {
             mb_is_intra: vec![false; total],
             mb_transform_8x8: vec![false; total],
             mb_mvd: vec![(0, 0); total],
+            mb_pred_list: vec![-1; total],
             mb_cbp_luma: vec![0; total],
             mb_cbp_chroma: vec![0; total],
             cbf_luma_dc: vec![0; total],
@@ -3626,10 +3677,16 @@ impl CabacSliceState {
         (ca, cb)
     }
 
-    fn amvd_neighbors(&self, mbx: usize, mby: usize, comp: usize) -> u32 {
+    /// The magnitude of the motion vector difference of the neighbours.
+    ///
+    /// ITU-T H.264 clause 9.3.3.1.1.7 counts the neighbour only when its
+    /// prediction mode is the one of the current macroblock, so a neighbour
+    /// that takes its prediction from the other reference list of a B picture
+    /// does not count.
+    fn amvd_neighbors(&self, mbx: usize, mby: usize, comp: usize, list: i8) -> u32 {
         let left = if mbx > 0 {
             let li = self.mb_idx(mbx - 1, mby);
-            if self.mb_skipped[li] || self.mb_is_intra[li] {
+            if self.mb_skipped[li] || self.mb_is_intra[li] || self.mb_pred_list[li] != list {
                 0
             } else if comp == 0 {
                 self.mb_mvd[li].0.unsigned_abs()
@@ -3641,7 +3698,7 @@ impl CabacSliceState {
         };
         let top = if mby > 0 {
             let ti = self.mb_idx(mbx, mby - 1);
-            if self.mb_skipped[ti] || self.mb_is_intra[ti] {
+            if self.mb_skipped[ti] || self.mb_is_intra[ti] || self.mb_pred_list[ti] != list {
                 0
             } else if comp == 0 {
                 self.mb_mvd[ti].0.unsigned_abs()
@@ -3980,17 +4037,21 @@ fn encode_inter_16x16_mb_cabac(
     let mvd_y = mvy - mvp_y;
 
     if b_slice {
-        cabac.encode_mb_type_b(ctx, list);
+        // ITU-T H.264 clause 9.3.3.1.1.3 counts the neighbouring macroblocks
+        // that are neither skipped nor direct. Every macroblock of this
+        // picture is predicted, so only their presence counts.
+        let inc = usize::from(mbx > 0) + usize::from(mby > 0);
+        cabac.encode_mb_type_b(ctx, inc, list);
     } else {
         cabac.encode_mb_type_p_16x16(ctx);
     }
     if multi_ref {
         cabac.encode_ref_idx_l0(ctx, left_ref_nz, top_ref_nz, ref_idx);
     }
-    let amvd_x = st.amvd_neighbors(mbx, mby, 0);
-    let amvd_y = st.amvd_neighbors(mbx, mby, 1);
-    cabac.encode_mvd(ctx, list, 0, amvd_x, mvd_x);
-    cabac.encode_mvd(ctx, list, 1, amvd_y, mvd_y);
+    let amvd_x = st.amvd_neighbors(mbx, mby, 0, list as i8);
+    let amvd_y = st.amvd_neighbors(mbx, mby, 1, list as i8);
+    cabac.encode_mvd(ctx, 0, amvd_x, mvd_x);
+    cabac.encode_mvd(ctx, 1, amvd_y, mvd_y);
 
     let mut pred16 = [0i32; 256];
     let mut res16 = [0i32; 256];
@@ -4168,6 +4229,7 @@ fn encode_inter_16x16_mb_cabac(
     st.mb_is_intra[idx] = false;
     st.mb_transform_8x8[idx] = use_8x8;
     st.mb_mvd[idx] = (mvd_x, mvd_y);
+    st.mb_pred_list[idx] = list as i8;
     st.mb_cbp_luma[idx] = cbp_luma;
     st.mb_cbp_chroma[idx] = cbp_chroma;
     st.cbf_luma_dc[idx] = 0;
@@ -4746,7 +4808,7 @@ fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32
     }
     bw.write_ue(0); // log2_max_frame_num_minus4 = 0 (4 bits)
     bw.write_ue(0); // pic_order_cnt_type = 0
-    bw.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4 = 0 (4 bits)
+    bw.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
     bw.write_ue(if use_cabac { u32::from(max_ref_frames.clamp(1, 2)) } else { 1 }); // max_num_ref_frames
     bw.write_bit(false); // gaps_in_frame_num_value_allowed_flag
     bw.write_ue((mb_w - 1) as u32);
@@ -5173,7 +5235,7 @@ impl BaselineH264Decoder {
         if is_idr {
             let _idr_pic_id = br.read_ue()?;
         }
-        let _poc_lsb = br.read_bits(4)?;
+        let _poc_lsb = br.read_bits(8)?;
         let mut num_ref_l0_minus1 = 0u32;
         if slice_type == 0 || slice_type == 1 {
             if slice_type == 1 {
@@ -5187,7 +5249,12 @@ impl BaselineH264Decoder {
                 }
             }
         }
-        if nal_ref_idc != 0 && slice_type != 2 {
+        // ITU-T H.264 clause 7.3.3: the flag for the reference list of the
+        // first list is present for every picture that is not coded as an
+        // intra picture, and the flag of the second list is present for a B
+        // picture. Neither of them depends on the picture being kept as a
+        // reference.
+        if slice_type != 2 && slice_type != 4 {
             let rplm = br.read_bit()?;
             if rplm != 0 {
                 return Err("unsupported rplm".to_string());
@@ -5261,7 +5328,7 @@ impl BaselineH264Decoder {
                 if is_p_slice {
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-                    if cabac.decode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip) {
+                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip) {
                         st.mark_skip(mbx, mby);
                         let (sx, sy) = predict_skip_mv_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby);
                         dec_mb_refs[mb_idx] = 0;
@@ -5279,7 +5346,7 @@ impl BaselineH264Decoder {
                 } else if is_b_slice {
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-                    if cabac.decode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip) {
+                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip) {
                         return Err("a skipped macroblock in a B picture is not supported".to_string());
                     }
                 }
@@ -5287,7 +5354,12 @@ impl BaselineH264Decoder {
                 let mb_type = if is_p_slice {
                     cabac.decode_mb_type_p(&mut ctx)?
                 } else if is_b_slice {
-                    u32::from(cabac.decode_mb_type_b(&mut ctx)?)
+                    // ITU-T H.264 clause 9.3.3.1.1.3 counts the neighbouring
+                    // macroblocks that are neither skipped nor direct. Every
+                    // macroblock of this picture is predicted, so only their
+                    // presence counts.
+                    let inc = usize::from(mbx > 0) + usize::from(mby > 0);
+                    u32::from(cabac.decode_mb_type_b(&mut ctx, inc)?)
                 } else {
                     let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
                     let top_not_i4 = mby > 0 && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
@@ -5465,10 +5537,10 @@ impl BaselineH264Decoder {
                     let selected = if is_b_slice { list } else { ref_idx };
                     dec_mb_refs[mb_idx] = selected as i8;
                     let (mvp_x, mvp_y) = predict_mv_16x16_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby, selected as i8);
-                    let amvd_x = st.amvd_neighbors(mbx, mby, 0);
-                    let amvd_y = st.amvd_neighbors(mbx, mby, 1);
-                    let mvd_x = cabac.decode_mvd(&mut ctx, list, 0, amvd_x);
-                    let mvd_y = cabac.decode_mvd(&mut ctx, list, 1, amvd_y);
+                    let amvd_x = st.amvd_neighbors(mbx, mby, 0, list as i8);
+                    let amvd_y = st.amvd_neighbors(mbx, mby, 1, list as i8);
+                    let mvd_x = cabac.decode_mvd(&mut ctx, 0, amvd_x);
+                    let mvd_y = cabac.decode_mvd(&mut ctx, 1, amvd_y);
                     let mvx = mvp_x + mvd_x;
                     let mvy = mvp_y + mvd_y;
                     mb_mvs[mb_idx] = (mvx, mvy);
@@ -5496,6 +5568,7 @@ impl BaselineH264Decoder {
                     st.mb_is_intra[mb_idx] = false;
                     st.mb_transform_8x8[mb_idx] = use_8x8;
                     st.mb_mvd[mb_idx] = (mvd_x, mvd_y);
+                    st.mb_pred_list[mb_idx] = list as i8;
                     st.mb_cbp_luma[mb_idx] = cbp_luma;
                     st.mb_cbp_chroma[mb_idx] = cbp_chroma;
                     st.cbf_luma_dc[mb_idx] = 0;
@@ -6233,6 +6306,34 @@ mod tests {
             sample.extend_from_slice(nal);
         }
         sample
+    }
+
+    #[test]
+    fn a_neighbour_that_uses_the_other_reference_list_does_not_count() {
+        // ITU-T H.264 clause 9.3.3.1.1.7 zeroes the motion vector
+        // difference of a neighbour whose prediction mode is not the one of
+        // the current macroblock, so a neighbour of a B picture that takes
+        // its prediction from the other list does not count.
+        let mut st = CabacSliceState::new(2, 2);
+        let left = st.mb_idx(0, 1);
+        let top = st.mb_idx(1, 0);
+        st.mb_mvd[left] = (5, 9);
+        st.mb_mvd[top] = (7, 2);
+        st.mb_pred_list[left] = 0;
+        st.mb_pred_list[top] = 0;
+
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 12);
+        assert_eq!(st.amvd_neighbors(1, 1, 1, 0), 11);
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 1), 0);
+        assert_eq!(st.amvd_neighbors(1, 1, 1, 1), 0);
+
+        // A neighbour that was skipped or coded as an intra macroblock never
+        // counts either.
+        st.mb_skipped[left] = true;
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 7);
+        st.mb_skipped[left] = false;
+        st.mb_is_intra[top] = true;
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 5);
     }
 
     #[test]

@@ -8,14 +8,25 @@
 
 /// The context index of the first motion vector difference context.
 ///
-/// ITU-T H.264 Table 9-4 gives each reference list and each component its
-/// own group of contexts.
-fn mvd_context_base(list: u8, comp: usize) -> usize {
-    match (list, comp) {
-        (0, 0) => 40,
-        (0, _) => 47,
-        (1, 0) => 104,
-        (_, _) => 111,
+/// ITU-T H.264 Table 9-11 gives the motion vector difference of the first
+/// reference list the contexts 40 to 46 for luma and 47 to 53 for chroma,
+/// and gives the second reference list the same contexts.
+fn mvd_context_base(comp: usize) -> usize {
+    if comp == 0 {
+        40
+    } else {
+        47
+    }
+}
+
+/// The context index offset of the macroblock skip flag.
+///
+/// ITU-T H.264 Table 9-11 gives the skip flag the contexts 11 to 13 in an I,
+/// P or SP slice and the contexts 24 to 26 in a B slice.
+fn mb_skip_flag_offset(slice_type: CabacSliceType) -> usize {
+    match slice_type {
+        CabacSliceType::B => 24,
+        CabacSliceType::I | CabacSliceType::P => 11,
     }
 }
 
@@ -377,12 +388,14 @@ impl CabacEncoder {
     pub fn encode_mb_skip_flag(
         &mut self,
         ctx: &mut [CabacCtx; 460],
+        slice_type: CabacSliceType,
         left_not_skip: bool,
         top_not_skip: bool,
         skip: bool,
     ) {
         let inc = usize::from(left_not_skip) + usize::from(top_not_skip);
-        self.encode_decision(&mut ctx[11 + inc], u8::from(skip));
+        let base = mb_skip_flag_offset(slice_type);
+        self.encode_decision(&mut ctx[base + inc], u8::from(skip));
     }
 
     pub fn encode_mb_type_i_4x4(
@@ -431,11 +444,13 @@ impl CabacEncoder {
 
     /// Code the type of a macroblock in a B picture.
     ///
-    /// The macroblock is predicted either from the picture before it or from
-    /// the picture after it, so the second bin says which of the two is used.
-    pub fn encode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], list: u8) {
-        self.encode_decision(&mut ctx[14], 0);
-        self.encode_decision(&mut ctx[15], u8::from(list == 1));
+    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
+    /// single reference list the bin strings "1 0 0" for the first list and
+    /// "1 0 1" for the second one.
+    pub fn encode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize, list: u8) {
+        self.encode_decision(&mut ctx[27 + inc], 1);
+        self.encode_decision(&mut ctx[30], 0);
+        self.encode_decision(&mut ctx[32], u8::from(list == 1));
     }
 
     pub fn encode_mb_type_p_intra_4x4(&mut self, ctx: &mut [CabacCtx; 460]) {
@@ -492,17 +507,16 @@ impl CabacEncoder {
 
     /// Code a motion vector difference.
     ///
-    /// The two reference lists of a B picture keep their own set of contexts,
-    /// so the list is part of the coding.
+    /// The two reference lists of a B picture share the contexts of the
+    /// motion vector difference, so the list is not part of the coding.
     pub fn encode_mvd(
         &mut self,
         ctx: &mut [CabacCtx; 460],
-        list: u8,
         comp: usize,
         amvd_neighbors: u32,
         mvd: i32,
     ) {
-        let base = mvd_context_base(list, comp);
+        let base = mvd_context_base(comp);
         let inc0 = if amvd_neighbors < 3 {
             0
         } else if amvd_neighbors <= 32 {
@@ -802,11 +816,13 @@ impl<'a> CabacDecoder<'a> {
     pub fn decode_mb_skip_flag(
         &mut self,
         ctx: &mut [CabacCtx; 460],
+        slice_type: CabacSliceType,
         left_not_skip: bool,
         top_not_skip: bool,
     ) -> bool {
         let inc = usize::from(left_not_skip) + usize::from(top_not_skip);
-        self.decode_decision(&mut ctx[11 + inc]) != 0
+        let base = mb_skip_flag_offset(slice_type);
+        self.decode_decision(&mut ctx[base + inc]) != 0
     }
 
     pub fn decode_mb_type_i(
@@ -868,11 +884,18 @@ impl<'a> CabacDecoder<'a> {
 
     /// Read the type of a macroblock in a B picture and return the reference
     /// list it is predicted from.
-    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> Result<u8, String> {
-        if self.decode_decision(&mut ctx[14]) != 0 {
-            return Err("an intra macroblock in a B picture is not supported".to_string());
+    ///
+    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
+    /// single reference list the bin strings "1 0 0" for the first list and
+    /// "1 0 1" for the second one.
+    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
+        if self.decode_decision(&mut ctx[27 + inc]) != 1 {
+            return Err("a direct macroblock in a B picture is not supported".to_string());
         }
-        Ok(self.decode_decision(&mut ctx[15]))
+        if self.decode_decision(&mut ctx[30]) != 0 {
+            return Err("a bi-predicted macroblock in a B picture is not supported".to_string());
+        }
+        Ok(self.decode_decision(&mut ctx[32]))
     }
 
     pub fn decode_intra_chroma_pred_mode(
@@ -897,16 +920,15 @@ impl<'a> CabacDecoder<'a> {
 
     /// Read a motion vector difference.
     ///
-    /// The two reference lists of a B picture keep their own set of contexts,
-    /// so the list is part of the coding.
+    /// The two reference lists of a B picture share the contexts of the
+    /// motion vector difference, so the list is not part of the coding.
     pub fn decode_mvd(
         &mut self,
         ctx: &mut [CabacCtx; 460],
-        list: u8,
         comp: usize,
         amvd_neighbors: u32,
     ) -> i32 {
-        let base = mvd_context_base(list, comp);
+        let base = mvd_context_base(comp);
         let inc0 = if amvd_neighbors < 3 {
             0
         } else if amvd_neighbors <= 32 {
@@ -1208,10 +1230,10 @@ mod tests {
         let mut enc = CabacEncoder::new();
         let mut ectx = init_cabac_contexts(CabacSliceType::P, 22);
 
-        enc.encode_mb_skip_flag(&mut ectx, false, false, false);
+        enc.encode_mb_skip_flag(&mut ectx, CabacSliceType::P, false, false, false);
         enc.encode_mb_type_p_16x16(&mut ectx);
-        enc.encode_mvd(&mut ectx, 0, 0, 5, -17);
-        enc.encode_mvd(&mut ectx, 0, 1, 0, 3);
+        enc.encode_mvd(&mut ectx, 0, 5, -17);
+        enc.encode_mvd(&mut ectx, 1, 0, 3);
         enc.encode_cbp(&mut ectx, 0b1011, 2, [(1, 1); 4], 0, 1);
         enc.encode_mb_qp_delta(&mut ectx, false, -3);
         let blk = [18, -5, 0, 2, -1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -20];
@@ -1219,17 +1241,17 @@ mod tests {
         let cdc = [4, -1, 0, 1];
         assert!(enc.encode_residual_block(&mut ectx, 3, &cdc, 0, 0));
         enc.encode_terminate(0);
-        enc.encode_mb_skip_flag(&mut ectx, true, false, true);
+        enc.encode_mb_skip_flag(&mut ectx, CabacSliceType::P, true, false, true);
         enc.encode_terminate(1);
 
         let bytes = enc.into_bytes();
         let mut dec = CabacDecoder::new(&bytes);
         let mut dctx = init_cabac_contexts(CabacSliceType::P, 22);
 
-        assert!(!dec.decode_mb_skip_flag(&mut dctx, false, false));
+        assert!(!dec.decode_mb_skip_flag(&mut dctx, CabacSliceType::P, false, false));
         assert_eq!(dec.decode_mb_type_p(&mut dctx).unwrap(), 0);
-        assert_eq!(dec.decode_mvd(&mut dctx, 0, 0, 5), -17);
-        assert_eq!(dec.decode_mvd(&mut dctx, 0, 1, 0), 3);
+        assert_eq!(dec.decode_mvd(&mut dctx, 0, 5), -17);
+        assert_eq!(dec.decode_mvd(&mut dctx, 1, 0), 3);
         assert_eq!(dec.decode_cbp(&mut dctx, |_, _| (1, 1), 0, 1), (0b1011, 2));
         assert_eq!(dec.decode_mb_qp_delta(&mut dctx, false), -3);
         let mut out_blk = [0i32; 16];
@@ -1239,7 +1261,39 @@ mod tests {
         assert!(dec.decode_residual_block(&mut dctx, 3, &mut out_cdc, 0, 0));
         assert_eq!(out_cdc, cdc);
         assert_eq!(dec.decode_terminate(), 0);
-        assert!(dec.decode_mb_skip_flag(&mut dctx, true, false));
+        assert!(dec.decode_mb_skip_flag(&mut dctx, CabacSliceType::P, true, false));
         assert_eq!(dec.decode_terminate(), 1);
+    }
+
+    /// ITU-T H.264 Table 9-11 gives the skip flag of a B slice the contexts 24
+    /// to 26, not the contexts 11 to 13 of the other slice types. A stream
+    /// that codes the B slice with the wrong contexts still decodes inside the
+    /// engine, because the encoder and the decoder share the mistake, but it
+    /// is not the bitstream the standard describes.
+    #[test]
+    fn cabac_skip_flag_uses_the_b_slice_contexts() {
+        assert_eq!(mb_skip_flag_offset(CabacSliceType::I), 11);
+        assert_eq!(mb_skip_flag_offset(CabacSliceType::P), 11);
+        assert_eq!(mb_skip_flag_offset(CabacSliceType::B), 24);
+
+        let mut enc = CabacEncoder::new();
+        let mut ectx = init_cabac_contexts(CabacSliceType::B, 22);
+        enc.encode_mb_skip_flag(&mut ectx, CabacSliceType::B, false, false, false);
+        enc.encode_terminate(1);
+        let b_bytes = enc.into_bytes();
+
+        let mut enc = CabacEncoder::new();
+        let mut ectx = init_cabac_contexts(CabacSliceType::B, 22);
+        enc.encode_mb_skip_flag(&mut ectx, CabacSliceType::P, false, false, false);
+        enc.encode_terminate(1);
+        let p_bytes = enc.into_bytes();
+
+        // The two context ranges give different bits, so the choice reaches
+        // the stream.
+        assert_ne!(b_bytes, p_bytes);
+
+        let mut dec = CabacDecoder::new(&b_bytes);
+        let mut dctx = init_cabac_contexts(CabacSliceType::B, 22);
+        assert!(!dec.decode_mb_skip_flag(&mut dctx, CabacSliceType::B, false, false));
     }
 }
