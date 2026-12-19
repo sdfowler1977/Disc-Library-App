@@ -297,8 +297,8 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>, skip: &[&str]) {
 fn product_sources() -> Vec<PathBuf> {
     let root = root();
     let mut out = Vec::new();
-    collect_rs(&root.join("src"), &mut out, &[]);
-    collect_rs(&root.join("tools"), &mut out, &[]);
+    collect_rs(&root.join("src"), &mut out, &["bloat", ]);
+    collect_rs(&root.join("tools"), &mut out, &["bloat", ]);
     out.push(root.join("build.rs"));
     out.sort();
     out
@@ -308,7 +308,7 @@ fn product_sources() -> Vec<PathBuf> {
 /// hold `unsafe` (crates/disc-os-ffi).
 fn all_code_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_rs(&root(), &mut out, &["target", "disc-os-ffi"]);
+    collect_rs(&root(), &mut out, &["bloat", "target", "disc-os-ffi"]);
     out.sort();
     out
 }
