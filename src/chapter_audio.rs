@@ -167,7 +167,7 @@ fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
 }
 #[test]
 fn only_partial_edge_frames_are_removed() {
-    let path = std::env::temp_dir().join(format!("{}.ac3", id()));
+    let path = std::env::temp_dir().join(format!("{}.ac3", crate::queue::id()));
     let mut data = vec![13; 120];
     let mut packet = vec![0; 768];
     packet[..5].copy_from_slice(&[11, 119, 0, 0, 20]);

@@ -1,16 +1,16 @@
 //! DVD restoration planner. Only validated numeric values and predefined choices can
-//! cross the model boundary. RLLM does not receive source files or shell access.
+//! cross the model boundary. No peer receives source files or shell access.
 use crate::quality::Quality;
 use crate::{
     disc::{Io, R},
-    queue::{id, save},
+    queue::save,
 };
 use serde_json::{json, Value as V};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
@@ -38,157 +38,65 @@ fn run(c: &mut Command) -> R<()> {
             .collect())
     }
 }
-fn rpc(
-    out: &mut impl Write,
-    input: &mut impl BufRead,
-    seq: usize,
-    method: &str,
-    params: V,
-) -> R<V> {
-    let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
-    if seq > 0 {
-        msg["id"] = json!(seq)
-    }
-    writeln!(out, "{msg}").msg()?;
-    out.flush().msg()?;
-    if seq == 0 {
-        return Ok(V::Null);
-    }
-    loop {
-        let mut line = String::new();
-        if input.read_line(&mut line).msg()? == 0 {
-            return Err("The configured AI closed its connection".into());
-        }
-        let row: V = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if row["id"] == seq {
-            if !row["error"].is_null() || row["result"]["isError"] == true {
-                return Err("The configured AI could not complete this task".into());
-            }
-            return Ok(row["result"].clone());
+/// The peers that can answer a request, the chosen one first.
+///
+/// The registry decides who answers. No peer program, model or vendor is
+/// named in this file, and an empty registry simply leaves the AI door
+/// closed.
+fn peers(need: crate::ai_providers::Capability) -> R<crate::ai_providers::Plan> {
+    let home = crate::queue::home();
+    let registry = crate::ai_providers::Registry::read(&crate::ai_providers::config_path(&home))?;
+    match registry.select(need) {
+        crate::ai_providers::Selection::Ready(plan) => Ok(plan),
+        crate::ai_providers::Selection::Unavailable { reason, note } => {
+            Err(format!("{} ({})", note, reason.name()))
         }
     }
 }
-fn ask(prompt: &str) -> R<(String, V)> { ask_timeout(prompt,900) }
-pub(crate) fn classify(prompt:&str)->R<V>{ask_timeout(prompt,60).map(|a|a.1)}
-fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
-    #[cfg(windows)]
-    let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("No local account")?);
-    #[cfg(windows)]
-    let (r,runner)={
-        let ex = crate::queue::Config::load().extra;
-        let rr = crate::overrides::resolve_planner_runner(&ex).value;
-        let rh = crate::overrides::resolve_planner_home(&ex).value;
-        (
-            if rh.is_empty() { home.join("rllm") } else { PathBuf::from(rh) },
-            if rr.is_empty() { home.join("Programs/RLLM/RLLM.exe") } else { PathBuf::from(rr) },
-        )
-    };
-    #[cfg(target_os="linux")]
-    let (r,runner)={
-        let home=PathBuf::from(std::env::var_os("HOME").ok_or("No Linux home directory")?);
-        let data=std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(||home.join(".local/share"));
-        let runner=std::env::var_os("DISC_RLLM").map(PathBuf::from).or_else(||
-            [".local/bin/rllm",".local/bin/RLLM","RLLM/RLLM-Desktop-linux-x86_64",".local/bin/RLLM-Desktop-linux-x86_64"].iter().map(|p|home.join(p)).find(|p|p.is_file()))
-            .unwrap_or_else(||PathBuf::from("/usr/local/bin/rllm"));
-        (std::env::var_os("DISC_RLLM_HOME").map(PathBuf::from).unwrap_or_else(||data.join("rllm")),runner)
-    };
-    if !runner.is_file() || !r.join("state.bin").is_file(){return Err("Set up the local AI connection before processing a DVD".into());}
-    let sandbox = r.join(format!("disc-{}", id()));
-    fs::create_dir(&sandbox).msg()?;
-    struct Session(PathBuf);
-    impl Drop for Session {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+
+/// The transport that reaches a peer.
+fn transport_for(provider: &crate::ai_providers::Provider) -> Box<dyn crate::ai_providers::Transport> {
+    match &provider.endpoint {
+        crate::ai_providers::Endpoint::Http { .. } => Box::new(crate::ai_providers::HttpTransport),
+        crate::ai_providers::Endpoint::Stdio { .. } => Box::new(crate::ai_providers::StdioTransport::new()),
+    }
+}
+
+/// Ask the configured peers for a JSON answer.
+///
+/// The peers are asked in the order the registry gives them and the first
+/// answer that carries a JSON object is taken. The peer that answered is
+/// named in the answer. When no peer is configured, or no peer answers, the
+/// caller decides what to do instead.
+fn ask_peers(prompt: &str, need: crate::ai_providers::Capability) -> R<(String, V)> {
+    let plan = peers(need)?;
+    let task = crate::ai_providers::Task::new(prompt);
+    let mut candidates = vec![plan.primary];
+    candidates.extend(plan.fallback);
+    let mut last = "No configured AI answered the request".to_owned();
+    for provider in candidates {
+        let transport = transport_for(&provider);
+        match provider.call(&task, transport.as_ref()) {
+            Ok(reply) => match parse_json_reply(&reply.text) {
+                Ok(value) => return Ok((provider.id.clone(), value)),
+                Err(fault) => last = fault,
+            },
+            Err(fault) => last = fault,
         }
     }
-    let _guard = Session(sandbox.clone());
-    let root = sandbox.join("input");
-    fs::create_dir(&root).msg()?;
-    let state = sandbox.join("state.bin");
-    fs::copy(r.join("state.bin"), &state).msg()?;
-    let mut cmd=Command::new(runner);
-    #[cfg(windows)] cmd.creation_flags(0x08000000);
-    #[cfg(target_os="linux")] cmd.arg("--key").arg(r.join("key"));
-    let mut proc = cmd
-        .arg("--mcp")
-        .arg("--state")
-        .arg(&state)
-        .arg("--root")
-        .arg(&root)
-        .current_dir(&root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .msg()?;
-    let mut out = proc.stdin.take().unwrap();
-    let mut input = BufReader::new(proc.stdout.take().unwrap());
-    let task = prompt.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (|| -> R<(String, V)> {
-            rpc(
-                &mut out,
-                &mut input,
-                1,
-                "initialize",
-                json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}),
-            )?;
-            rpc(
-                &mut out,
-                &mut input,
-                0,
-                "notifications/initialized",
-                json!({}),
-            )?;
-            let list = rpc(
-                &mut out,
-                &mut input,
-                2,
-                "tools/call",
-                json!({"name":"connections","arguments":{}}),
-            )?;
-            let model = list["content"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .find_map(|(_, s)| s.strip_prefix("Queen model "))
-                .filter(|s| s.to_lowercase().contains("qwen"))
-                .ok_or("The configured AI connection must point to a supported model")?
-                .to_string();
-            eprintln!("Connected to the configured AI / {model}");
-            let reply = rpc(
-                &mut out,
-                &mut input,
-                3,
-                "tools/call",
-                json!({"name":"agent_task","arguments":{"name":"Queen","mode":"review","task":task}}),
-            )?;
-            let a = reply["content"][0]["text"]
-                .as_str()
-                .ok_or("No answer from the configured AI")?;
-            let v = parse_plan_reply(a)?;
-            Ok((model, v))
-        })();
-        drop(out);
-        let _ = tx.send(result);
-    });
-    let result = rx.recv_timeout(Duration::from_secs(timeout));
-    if result.is_err() {
-        let _ = proc.kill();
-    }
-    let _ = proc.wait();
-    result.map_err(|_| "The configured AI timed out")?
+    Err(last.into())
 }
-/// Parse the planner reply into the first JSON object that is a restoration plan.
+pub(crate) fn classify(prompt:&str)->R<V>{
+    ask_peers(prompt,crate::ai_providers::Capability::Text).map(|(_,value)|value)
+}
+/// Parse the reply into the first JSON object it carries.
 ///
 /// Models sometimes wrap the object in code fences, add prose before or after it,
 /// leave trailing commas, or use typographic quotes. Each balanced object span is
 /// tried in order, first as written and then after removing trailing commas and
 /// normalising typographic quotes. A truncated object is never guessed: it fails
 /// here and the caller's retry asks again.
-fn parse_plan_reply(a: &str) -> R<V> {
+fn parse_json_reply(a: &str) -> R<V> {
     if !a.contains('{') {
         return Err("Expected a numeric restoration plan".into());
     }
@@ -399,13 +307,54 @@ fn validated_task(x:&V)->R<(String,Quality,bool,u32)>{
     };
     Ok((prompt,quality,wide,height))
 }
+/// The plan the product uses when no peer answers.
+///
+/// The strengths follow the measurements that were taken from the source: a
+/// picture with a wide luma range carries detail a denoiser would take away,
+/// and a picture with a lot of motion gets a gentler temporal filter so the
+/// movement is not smeared. Nothing is sharpened and nothing is guessed.
+fn default_settings(x: &V) -> R<V> {
+    let raw = x["measurements"].as_str().ok_or("Invalid measurements")?;
+    let data: V = serde_json::from_str(raw).map_err(|_| "Invalid measurement JSON")?;
+    let triplet = |key: &str| -> R<(f64, f64, f64)> {
+        let list = data[key].as_array().ok_or("Missing percentiles")?;
+        let mut values = [0.0f64; 3];
+        for (slot, value) in values.iter_mut().zip(list.iter()) {
+            *slot = value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("Invalid percentiles")?;
+        }
+        Ok((values[0], values[1], values[2]))
+    };
+    let (y_low, _, y_high) = triplet("YLOW")?;
+    let (_, y_diff, _) = triplet("YDIF")?;
+    let range = y_high - y_low;
+    let spatial = if range > 120.0 { 0.8 } else { 1.4 };
+    let temporal = if y_diff > 24.0 { 1.6 } else { 2.4 };
+    Ok(json!({
+        "spatial": spatial,
+        "chroma": 1.0,
+        "temporal": temporal,
+        "deband": 0.006,
+        "deblock": true,
+        "resampler": "spline",
+        "sharpness": 0.0,
+        "rationale": "Chosen from the measured picture alone.",
+    }))
+}
 pub fn local_plan(x:&V)->R<V>{
     let (prompt,q,wide,height)=validated_task(x)?;
-    let (model,settings)=ask(&prompt)?;
-    build_filter(&settings,wide,q,height,0)?;
-    Ok(json!({"connection":"Queen","model":model,"settings":settings}))
+    let answered=ask_peers(&prompt,crate::ai_providers::Capability::Plan)
+        .ok()
+        .filter(|(_,settings)|build_filter(settings,wide,q,height,0).is_ok());
+    let (connection,model,settings)=match answered{
+        Some((peer,settings))=>("peer".to_owned(),peer,settings),
+        None=>("local".to_owned(),"local".to_owned(),default_settings(x)?),
+    };
+    Ok(json!({"connection":connection,"model":model,"settings":settings}))
 }
-fn request_plan(x:&V)->R<(String,V)>{
+fn request_plan(x:&V)->R<(String,String,V)>{
     let ex = crate::queue::Config::load().extra;
     let resolved_peer = crate::overrides::resolve_planner_peer(&crate::queue::home(), &ex).value;
     let path = if resolved_peer.is_empty() {
@@ -420,9 +369,9 @@ fn request_plan(x:&V)->R<(String,V)>{
         peer.rpc("notifications/initialized",json!({}))?;
         peer.call("plan_dvd_restoration",x.clone())?
     }else{local_plan(x)?};
-    let model=reply["model"].as_str().filter(|m|m.to_lowercase().contains("qwen")).ok_or("The configured AI must use a supported model")?;
-    if reply["connection"]!="Queen"{return Err("Expected an AI restoration plan".into())}
-    Ok((model.into(),reply["settings"].clone()))
+    let connection=reply["connection"].as_str().filter(|c|!c.trim().is_empty()).ok_or("Expected an AI restoration plan")?;
+    let model=reply["model"].as_str().filter(|m|!m.trim().is_empty()).ok_or("Expected an AI restoration plan")?;
+    Ok((connection.into(),model.into(),reply["settings"].clone()))
 }
 #[test]
 fn planner_only_accepts_numeric_summaries(){
@@ -524,10 +473,10 @@ pub fn plan(job: &Path, exe: &Path) -> R<String> {
     if planfile.exists() {
         let x = read(&planfile)?;
         if x["selection"] != idx
-            || x["connection"] != "Queen"
-            || !x["model"]
+            || x["connection"]
                 .as_str()
-                .is_some_and(|m| m.to_lowercase().contains("qwen"))
+                .map(|c| c.trim().is_empty())
+                .unwrap_or(true)
         {
             return Err("Plan belongs to another title".into());
         }
@@ -550,10 +499,10 @@ pub fn plan(job: &Path, exe: &Path) -> R<String> {
     let (data,block,coverage)=measure_feature(exe,job,quality.cleanup())?;
     let request=json!({"height":height,"wide":wide,"cleanup":quality.texture(),"measurements":data.to_string()});
     for attempt in 0..6 {
-        let answer=request_plan(&request).and_then(|(model,settings)|{
+        let answer=request_plan(&request).and_then(|(connection,model,settings)|{
  let vf=build_filter(&settings,wide,quality,height,block)?;
  run(ff(exe,job).args(["-xerror","-i","analysis.mpg","-map","0:v:0","-vf",&vf,"-frames:v","24","-an","-f","null","-"]))?;
- save(&planfile,&json!({"selection":idx,"connection":"Queen","model":model,"settings":settings,"measurements":data,"coverage":coverage,"filter":vf,"bitrate":quality.rate(),"cleanup":quality.texture(),"height":height,"deblock_level":block,"target_kbps":quality.kbps(height,true)}).to_string())?;
+ save(&planfile,&json!({"selection":idx,"connection":connection,"model":model,"settings":settings,"measurements":data,"coverage":coverage,"filter":vf,"bitrate":quality.rate(),"cleanup":quality.texture(),"height":height,"deblock_level":block,"target_kbps":quality.kbps(height,true)}).to_string())?;
  Ok(vf)
  });
         match answer {
@@ -563,7 +512,7 @@ pub fn plan(job: &Path, exe: &Path) -> R<String> {
             }
             Err(e) => {
                 eprintln!("Planner attempt {}: {e}", attempt + 1);
-                if e.starts_with("Set up RLLM") || e.starts_with("Set up the local AI") || e.starts_with("Unknown tool"){ return Err(e); }
+                if e.starts_with("Unknown tool"){ return Err(e); }
                 sleep(Duration::from_secs(5 + 5 * attempt))
             }
         }
@@ -1329,6 +1278,7 @@ pub fn verify(job: &Path, exe: &Path, name: &str) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     #[test]
     #[ignore="Read-only timeline audit in an isolated DVD fixture"]
     fn audit_feature_clock(){
@@ -1523,12 +1473,72 @@ mod tests {
         assert_eq!(selected(&json!({"audio_id":48513})).unwrap(), "0:i:0x81");
         assert!(selected(&json!({"audio_id":-1})).is_err());
     }
+    /// The measurements the planner is handed for a source.
+    fn measurements(low: f64, mid: f64, high: f64, difference: f64) -> String {
+        let mut m = json!({});
+        for k in ["YLOW", "YAVG", "YHIGH", "UAVG", "VAVG", "SATAVG"] {
+            m[k] = json!([low, mid, high]);
+        }
+        m["YDIF"] = json!([0.0, difference, difference]);
+        m.to_string()
+    }
+    #[test]
+    fn the_plan_is_made_without_any_ai() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("planner-no-ai");
+        let x = json!({
+            "height": 1080,
+            "wide": true,
+            "cleanup": "off",
+            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
+        });
+        let plan = local_plan(&x).expect("plan");
+        assert_eq!(plan["connection"], "local");
+        assert!(build_filter(&plan["settings"], true, Quality::default(), 1080, 0).is_ok());
+    }
+    #[test]
+    fn the_default_plan_follows_the_measurements() {
+        let quiet = json!({
+            "height": 1080,
+            "wide": true,
+            "cleanup": "off",
+            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
+        });
+        let busy = json!({
+            "height": 1080,
+            "wide": true,
+            "cleanup": "off",
+            "measurements": measurements(16.0, 128.0, 235.0, 90.0),
+        });
+        let still = default_settings(&quiet).expect("quiet");
+        let moving = default_settings(&busy).expect("moving");
+        assert!(build_filter(&still, true, Quality::default(), 1080, 0).is_ok());
+        assert!(build_filter(&moving, true, Quality::default(), 1080, 0).is_ok());
+        // A picture with a lot of motion gets a gentler temporal filter.
+        assert!(moving["temporal"].as_f64().unwrap() < still["temporal"].as_f64().unwrap());
+        assert_eq!(still["sharpness"], 0.0);
+    }
+    #[test]
+    fn the_planner_names_no_ai_program_and_no_model() {
+        let source = include_str!("planner.rs");
+        // The production part of the file, which is everything before the
+        // first test-only item.
+        let cut = source.find("#[cfg(test)]").expect("a test marker");
+        let production = &source[..cut];
+        for name in ["RLLM", "rllm", "Queen model", "qwen"] {
+            assert!(
+                !production.contains(name),
+                "the planner still names {name}"
+            );
+        }
+        assert!(production.contains("crate::ai_providers"));
+    }
 }
 
 const PLAN_JSON: &str = r#"{"spatial":2.0,"chroma":2.0,"temporal":3.0,"deblock":true,"deband":0.008,"resampler":"lanczos","sharpness":0.45,"rationale":"Keep grain."}"#;
 #[test]
 fn planner_reply_reads_plain_json() {
-    let v = parse_plan_reply(PLAN_JSON).unwrap();
+    let v = parse_json_reply(PLAN_JSON).unwrap();
     assert_eq!(v["resampler"], "lanczos");
     assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
 }
@@ -1536,14 +1546,14 @@ fn planner_reply_reads_plain_json() {
 fn planner_reply_reads_code_fenced_json() {
     let fence = "\u{60}\u{60}\u{60}";
     let fenced = format!("Here is the plan:\n{fence}json\n{PLAN_JSON}\n{fence}\n");
-    let v = parse_plan_reply(&fenced).unwrap();
+    let v = parse_json_reply(&fenced).unwrap();
     assert_eq!(v["spatial"], 2.0);
     assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
 }
 #[test]
 fn planner_reply_ignores_prose_with_braces_around_json() {
     let prose = format!("Plan {{see below}}: {PLAN_JSON}\nDone. {{note}} Use a 16:9 frame.");
-    let v = parse_plan_reply(&prose).unwrap();
+    let v = parse_json_reply(&prose).unwrap();
     assert_eq!(v["temporal"], 3.0);
     assert!(build_filter(&v, false, Quality::default(), 1080, 1).is_ok());
 }
@@ -1551,7 +1561,7 @@ fn planner_reply_ignores_prose_with_braces_around_json() {
 fn planner_reply_repairs_trailing_commas() {
     let trailing = PLAN_JSON.trim_end_matches('}').to_string() + r#","extra": [1, 2,],}"#;
     assert!(serde_json::from_str::<V>(&trailing).is_err());
-    let v = parse_plan_reply(&trailing).unwrap();
+    let v = parse_json_reply(&trailing).unwrap();
     assert_eq!(v["sharpness"], 0.45);
     assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
 }
@@ -1559,24 +1569,24 @@ fn planner_reply_repairs_trailing_commas() {
 fn planner_reply_normalises_typographic_quotes() {
     let curly = PLAN_JSON.replace('"', "\u{201c}");
     assert!(serde_json::from_str::<V>(&curly).is_err());
-    let v = parse_plan_reply(&curly).unwrap();
+    let v = parse_json_reply(&curly).unwrap();
     assert_eq!(v["deblock"], true);
 }
 #[test]
 fn planner_reply_rejects_truncated_json_with_neutral_message() {
     let cut = &PLAN_JSON[..PLAN_JSON.len() - 25];
-    assert_eq!(parse_plan_reply(cut).unwrap_err(), "Incomplete plan");
-    let e = parse_plan_reply(r#"{"spatial": 2, "chroma": }"#).unwrap_err();
+    assert_eq!(parse_json_reply(cut).unwrap_err(), "Incomplete plan");
+    let e = parse_json_reply(r#"{"spatial": 2, "chroma": }"#).unwrap_err();
     assert_eq!(e, "The configured AI returned an unreadable plan");
     assert!(!e.contains("Queen"));
     assert_eq!(
-        parse_plan_reply("no object here").unwrap_err(),
+        parse_json_reply("no object here").unwrap_err(),
         "Expected a numeric restoration plan"
     );
 }
 #[test]
 fn planner_reply_prefers_plan_object_over_earlier_object() {
     let two = format!("{{\"status\": \"ok\"}}\n{PLAN_JSON}");
-    let v = parse_plan_reply(&two).unwrap();
+    let v = parse_json_reply(&two).unwrap();
     assert_eq!(v["resampler"], "lanczos");
 }
