@@ -649,18 +649,111 @@ mod imp {
         Ok(extents)
     }
 
+    fn mount_and_device_for(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon_s = canon.to_string_lossy().trim_end_matches('/').to_string();
+        let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let mut best: Option<(usize, String, String)> = None;
+        for line in info.lines() {
+            let Some((left, right)) = line.split_once(" - ") else { continue; };
+            let Some(mount) = left.split(' ').nth(4) else { continue; };
+            let mount = mount
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\134", "\\");
+            let m = mount.trim_end_matches('/');
+            let matches = canon_s == m
+                || (m.is_empty() && canon_s.is_empty())
+                || canon_s.starts_with(&format!("{m}/"))
+                || m.is_empty();
+            if !matches { continue; }
+            let Some(source) = right.split(' ').nth(1) else { continue; };
+            if best.as_ref().map_or(true, |(len, _, _)| m.len() >= *len) {
+                best = Some((m.len(), m.to_string(), source.to_string()));
+            }
+        }
+        match best {
+            Some((_, m, source)) if source.starts_with("/dev/") => {
+                Ok((PathBuf::from(if m.is_empty() { "/" } else { &m }), PathBuf::from(source)))
+            }
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, format!("no block mount for {}", root.display()))),
+        }
+    }
+
+    fn iso9660_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (mount_root, dev_path) = mount_and_device_for(&canon)?;
+        let rel = canon.strip_prefix(&mount_root).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path outside mount root")
+        })?;
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty relative path"));
+        }
+        let dev = OpenOptions::new().read(true).open(&dev_path)?;
+        let mut pvd = [0u8; 2048];
+        dev.read_exact_at(&mut pvd, 16 * DVD_SECTOR_SIZE)?;
+        if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not ISO9660 PVD"));
+        }
+        let mut dir_lba = u32::from_le_bytes(pvd[158..162].try_into().unwrap()) as u64;
+        let mut dir_len = u32::from_le_bytes(pvd[166..170].try_into().unwrap()) as usize;
+        for (idx, target) in parts.iter().enumerate() {
+            let mut buf = vec![0u8; dir_len.div_ceil(2048) * 2048];
+            dev.read_exact_at(&mut buf, dir_lba * DVD_SECTOR_SIZE)?;
+            let mut pos = 0usize;
+            let mut found = None;
+            while pos < dir_len && pos + 34 <= buf.len() {
+                let rec_len = buf[pos] as usize;
+                if rec_len == 0 {
+                    pos = ((pos / 2048) + 1) * 2048;
+                    continue;
+                }
+                if pos + rec_len > buf.len() { break; }
+                let name_len = buf[pos + 32] as usize;
+                if 33 + name_len <= rec_len {
+                    let raw_name = String::from_utf8_lossy(&buf[pos + 33..pos + 33 + name_len]);
+                    let clean = raw_name.split(';').next().unwrap_or("").trim_end_matches('.').to_ascii_uppercase();
+                    if clean == *target {
+                        let ext_lba = u32::from_le_bytes(buf[pos + 2..pos + 6].try_into().unwrap()) as u64;
+                        let ext_len = u32::from_le_bytes(buf[pos + 10..pos + 14].try_into().unwrap()) as u64;
+                        found = Some((ext_lba, ext_len));
+                        break;
+                    }
+                }
+                pos += rec_len;
+            }
+            let (lba, len) = found.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("ISO9660 entry not found: {target}"))
+            })?;
+            if idx + 1 == parts.len() {
+                return Ok(vec![(lba, len.div_ceil(DVD_SECTOR_SIZE))]);
+            }
+            dir_lba = lba;
+            dir_len = len as usize;
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "ISO9660 path not resolved"))
+    }
+
     pub fn file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
         let file = File::open(path)?;
-        match fiemap_extents(&file) {
-            Ok(e) if !e.is_empty() => Ok(e),
-            Ok(_) => fibmap_extents(&file),
-            Err(fiemap_err) => fibmap_extents(&file).map_err(|fibmap_err| {
-                io::Error::new(
-                    fibmap_err.kind(),
-                    format!("FIEMAP failed: {fiemap_err}; FIBMAP failed: {fibmap_err}"),
-                )
-            }),
+        if let Ok(e) = fiemap_extents(&file) {
+            if !e.is_empty() {
+                return Ok(e);
+            }
         }
+        if let Ok(e) = fibmap_extents(&file) {
+            if !e.is_empty() {
+                return Ok(e);
+            }
+        }
+        iso9660_file_extents(path)
     }
 
     pub struct DvdDriveIo {
@@ -704,25 +797,37 @@ mod imp {
             let mut buf = [0u8; 16];
             buf[0] = DVD_HOST_SEND_CHALLENGE;
             buf[1] = (agid & 3) as u8;
-            buf[2..12].copy_from_slice(challenge);
+            for i in 0..10 {
+                buf[2 + i] = challenge[9 - i];
+            }
             dvd_auth(&self.file, &mut buf)
         }
 
         pub fn css_read_key1(&self, agid: u32) -> io::Result<[u8; 5]> {
             let buf = auth_call(&self.file, DVD_LU_SEND_KEY1, agid)?;
-            Ok(buf[2..7].try_into().unwrap())
+            let mut key = [0u8; 5];
+            for i in 0..5 {
+                key[i] = buf[2 + 4 - i];
+            }
+            Ok(key)
         }
 
         pub fn css_read_challenge(&self, agid: u32) -> io::Result<[u8; 10]> {
             let buf = auth_call(&self.file, DVD_LU_SEND_CHALLENGE, agid)?;
-            Ok(buf[2..12].try_into().unwrap())
+            let mut chal = [0u8; 10];
+            for i in 0..10 {
+                chal[i] = buf[2 + 9 - i];
+            }
+            Ok(chal)
         }
 
         pub fn css_send_key2(&self, agid: u32, key2: &[u8; 5]) -> io::Result<()> {
             let mut buf = [0u8; 16];
             buf[0] = DVD_HOST_SEND_KEY2;
             buf[1] = (agid & 3) as u8;
-            buf[2..7].copy_from_slice(key2);
+            for i in 0..5 {
+                buf[2 + i] = key2[4 - i];
+            }
             dvd_auth(&self.file, &mut buf)
         }
 
@@ -752,7 +857,7 @@ mod imp {
             buf[1] = (agid & 3) as u8;
             buf[8..12].copy_from_slice(&(lba as i32).to_le_bytes());
             dvd_auth(&self.file, &mut buf)?;
-            Ok((buf[2..7].try_into().unwrap(), buf[7]))
+            Ok((buf[2..7].try_into().unwrap(), buf[12]))
         }
 
         pub fn css_read_copyright(&self) -> io::Result<u8> {
