@@ -46,11 +46,13 @@ pub mod recorder;
 
 use super::ai;
 use super::analysis::AudioChunk;
+use super::basic::{FrameRing, RING_WAIT};
 use super::config::EngineSettings;
 use super::frame::{Frame, R};
 use super::upscale;
 use crate::hw_encoder_tuning::CodecAdjustment;
 use crate::sr_engine::SrModel;
+use std::collections::HashMap;
 
 use compositor::render_scene;
 use encoder::{audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, Packetizer, PacketKind, PacketSink};
@@ -62,6 +64,11 @@ use sources::{ColorSource, SourceKind, SourceRegistry};
 /// The key frame cadence of a session: two seconds, the distance a decoder
 /// should ever be from a resynchronisation point.
 const KEY_INTERVAL_SECONDS: u32 = 2;
+
+/// How many times in a row a source may fail before the session reports the
+/// loss. A source that fails once may have been busy; one that keeps failing
+/// across every attempt has lost its device.
+const SOURCE_LOST_ATTEMPTS: u32 = 5;
 
 /// What one session step produced: the composited canvas, the video packet
 /// kind it scheduled and how many packets reached the sinks.
@@ -88,6 +95,14 @@ pub struct StudioSession {
     model: Option<SrModel>,
     sdi: SdiSurface,
     frames: u64,
+    /// The picture buffers the video packets draw from. The session hands a
+    /// buffer to the packet and takes it back once the sinks have written
+    /// it, so a step does not allocate a fresh full size buffer every time.
+    pictures: FrameRing,
+    /// How many times in a row each source failed to deliver a picture. A
+    /// source that fails once may have been busy; one that keeps failing has
+    /// lost its device.
+    source_failures: HashMap<String, u32>,
 }
 
 /// The encoder geometry: the scene canvas, or the shared upscale plan's
@@ -127,6 +142,8 @@ impl StudioSession {
             model: None,
             sdi,
             frames: 0,
+            pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
+            source_failures: HashMap::new(),
         })
     }
 
@@ -267,13 +284,31 @@ impl StudioSession {
         // Disjoint field borrows: the resolver reads the registry and the
         // camera parameters while the compositor draws the scene.
         let sources = &mut self.registry;
+        let failures = &mut self.source_failures;
         let camera_fx = &self.camera_fx;
         let apply_camera = self.settings.studio.camera_effects;
         let mut resolve = move |spec: &SourceSpec| -> R<Option<Frame>> {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let Some(mut frame) = source.read_frame()? else {
+            // A source that lost its device is skipped, not fatal: the layer
+            // comes back when the device does. A source that keeps failing
+            // across every attempt is gone, and the step says so.
+            let frame = match source.read_frame() {
+                Ok(frame) => {
+                    failures.remove(&spec.id);
+                    frame
+                }
+                Err(fault) => {
+                    let seen = failures.entry(spec.id.clone()).or_insert(0);
+                    *seen += 1;
+                    if *seen > SOURCE_LOST_ATTEMPTS {
+                        return Err(fault);
+                    }
+                    return Ok(None);
+                }
+            };
+            let Some(mut frame) = frame else {
                 return Ok(None);
             };
             if apply_camera && spec.kind == SourceKind::Camera {
@@ -283,15 +318,31 @@ impl StudioSession {
         };
         let canvas = render_scene(scene, pts_ms, &mut resolve)?;
         // The shared upscaling hook: the identical path the Basic mode runs,
-        // so a recording and a stream of one scene agree.
-        let canvas = upscale::upscale_frame(
-            &canvas,
+        // so a recording and a stream of one scene agree. A canvas that
+        // needs no upscale is the canvas itself, so it is handed on as it
+        // stands instead of being copied.
+        let canvas = match upscale::plan_dimensions(
+            canvas.width,
+            canvas.height,
             self.settings.studio.upscale_target,
-            self.model.as_ref(),
-        )?;
+        )? {
+            Some(_) => upscale::upscale_frame(
+                &canvas,
+                self.settings.studio.upscale_target,
+                self.model.as_ref(),
+            )?,
+            None => canvas,
+        };
 
         let kind = self.packetizer.next_video(pts_ms)?;
-        let video = Packet {
+        // The picture bytes come from the ring. The buffer is handed to the
+        // packet and taken back once the sinks have written it, so a step
+        // does not allocate a fresh full size buffer every time.
+        let mut lease = self
+            .pictures
+            .lease_free(RING_WAIT)
+            .ok_or("The picture ring holds no free buffer")?;
+        let mut video = Packet {
             kind,
             pts_ms,
             // The codec's bytes ride here. On platforms with an OS encoder
@@ -302,13 +353,20 @@ impl StudioSession {
             bytes: if kind == PacketKind::Config {
                 Vec::new()
             } else {
-                canvas.bgra.clone()
+                lease.copy_from(canvas.width, canvas.height, canvas.pts_ms, &canvas.bgra);
+                lease.take_bytes().ok_or("The picture buffer is gone")?
             },
         };
         let mut sent = 0;
         for sink in self.sinks.iter_mut() {
             sink.write_packet(&video)?;
             sent += 1;
+        }
+        // The picture buffer goes back into the ring once the sinks have
+        // written the packet, so the next step draws on the same buffer.
+        if kind != PacketKind::Config {
+            let returned = std::mem::take(&mut video.bytes);
+            lease.set_bytes(canvas.width, canvas.height, canvas.pts_ms, returned)?;
         }
 
         let mut audio_scheduled = false;
@@ -659,6 +717,87 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    /// A source that loses its device: it fails for a while and then comes
+    /// back.
+    struct FlakySource {
+        failures: u32,
+        color: [u8; 4],
+    }
+
+    impl sources::FrameSource for FlakySource {
+        fn read_frame(&mut self) -> R<Option<Frame>> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err("The capture device is gone".into());
+            }
+            Ok(Some(Frame::solid(self.color, 64, 64, 0)))
+        }
+    }
+
+    #[test]
+    fn a_source_that_loses_its_device_is_skipped_until_it_comes_back() {
+        let scenes = studio_scene();
+        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(FlakySource {
+                failures: 1,
+                color: [9, 8, 7, 255],
+            }),
+        );
+        // The step skips the layer that lost its device instead of failing.
+        let result = session.step(0, None).unwrap();
+        assert_eq!(result.video_kind, PacketKind::Config);
+        // The source comes back and the layer returns with it.
+        let result = session.step(33, None).unwrap();
+        assert_eq!(result.canvas.pixel(0, 0), [9, 8, 7, 255]);
+    }
+
+    #[test]
+    fn a_source_that_keeps_failing_is_reported() {
+        let scenes = studio_scene();
+        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(FlakySource {
+                failures: 100,
+                color: [9, 8, 7, 255],
+            }),
+        );
+        // The attempts before the last one skip the layer.
+        for step in 0..SOURCE_LOST_ATTEMPTS {
+            assert!(session.step(u64::from(step) * 33, None).is_ok());
+        }
+        // The attempt after that reports the loss.
+        let fault = match session.step(u64::from(SOURCE_LOST_ATTEMPTS) * 33, None) {
+            Ok(_) => panic!("the loss is reported"),
+            Err(fault) => fault,
+        };
+        assert!(fault.contains("device"), "the loss is named: {fault}");
+    }
+
+    #[test]
+    fn the_picture_buffer_goes_back_into_the_ring() {
+        let scenes = studio_scene();
+        let mut session = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
+        session.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([9, 8, 7, 255], 64, 64)),
+        );
+        session.step(0, None).unwrap();
+        session.step(33, None).unwrap();
+        // The buffer the packet carried is back in the ring, so the next
+        // step draws on the same memory instead of a fresh one.
+        let lease = session
+            .pictures
+            .lease_free(std::time::Duration::from_millis(50))
+            .expect("a picture buffer is free");
+        let frame = lease.frame().expect("the buffer carries the last picture");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert_eq!(frame.bgra.len(), 64 * 64 * 4);
+        assert_eq!(frame.pixel(0, 0), [9, 8, 7, 255]);
     }
 
     #[test]

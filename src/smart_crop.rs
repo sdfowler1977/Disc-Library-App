@@ -151,6 +151,15 @@ impl CaptureBounds {
         u64::from(self.width) * u64::from(self.height)
     }
 
+    /// Whether a point lies inside the rectangle.
+    pub fn holds(&self, point: (i32, i32)) -> bool {
+        let (x, y) = point;
+        x >= self.x
+            && y >= self.y
+            && (x - self.x) < self.width as i32
+            && (y - self.y) < self.height as i32
+    }
+
     /// The rectangle as JSON.
     pub fn to_value(&self) -> V {
         json!({"x": self.x, "y": self.y, "width": self.width, "height": self.height})
@@ -173,6 +182,27 @@ pub struct Display {
 }
 
 impl Display {
+    /// The display's rectangle as the desktop reports it, aligned to even
+    /// pixels.
+    ///
+    /// A desktop that reports the pixels of each display needs no scaling:
+    /// measuring it a second time would move it away from where it stands
+    /// and open a hole between two displays of different densities. The
+    /// near edge rounds down and the far edge rounds down as well, so the
+    /// rectangle stays inside the display it measures.
+    pub fn reported(&self) -> CaptureBounds {
+        let left = i64::from(self.x) & !1;
+        let top = i64::from(self.y) & !1;
+        let width = (i64::from(self.width) & !1).max(0) as u32;
+        let height = (i64::from(self.height) & !1).max(0) as u32;
+        CaptureBounds {
+            x: left as i32,
+            y: top as i32,
+            width,
+            height,
+        }
+    }
+
     /// The display's rectangle in physical pixels.
     ///
     /// Each edge is scaled by the display's own density and aligned to
@@ -251,7 +281,7 @@ pub fn display_at(displays: &[Display], x: i32, y: i32) -> Option<usize> {
 }
 
 /// The capture bounds of a layout: the largest rectangle that carries no
-/// black display, measured in physical pixels.
+/// black display, measured in the space the layout is measured in.
 ///
 /// A display that is not active carries no picture, and the rectangle
 /// never covers one: every part of it lies on a display that is active.
@@ -259,24 +289,44 @@ pub fn display_at(displays: &[Display], x: i32, y: i32) -> Option<usize> {
 /// same, the one closest to the top left wins. A layout whose active list
 /// disagrees with the displays, or whose active displays carry no
 /// rectangle at all, is an error.
-pub fn capture_bounds(displays: &[Display], active: &[bool]) -> R<CaptureBounds> {
-    if active.len() != displays.len() {
-        return Err("The layout and the active list disagree".to_owned());
+pub fn capture_bounds(
+    displays: &[Display],
+    space: CoordinateSpace,
+    active: &[bool],
+) -> R<CaptureBounds> {
+    let layout = DisplayLayout::new(displays, space);
+    layout.capture_bounds(active)
+}
+
+/// The space the desktop of this platform reports its bounds in.
+///
+/// A desktop that is per monitor aware hands the bounds of a display out in
+/// the pixels of that display, so they are measured as they stand and a
+/// desktop with two densities has one gapless picture. A desktop that
+/// hands them out in the units of the screen that draws them is measured by
+/// the density of each display.
+pub fn desktop_space() -> CoordinateSpace {
+    if crate::screen_capture::basic::display_bounds_are_physical() {
+        CoordinateSpace::Physical
+    } else {
+        CoordinateSpace::Scaled
     }
-    let mut rects = Vec::new();
-    for (display, on) in displays.iter().zip(active) {
-        if *on {
-            if let Some(rect) = display.physical() {
-                rects.push(rect);
-            }
-        }
-    }
+}
+
+/// The largest rectangle that lies on the given displays and on nothing
+/// else.
+///
+/// The rectangle never covers a display that carries no picture: every part
+/// of it lies on a display that does. The result is the largest such
+/// rectangle; when several measure the same, the one closest to the top
+/// left wins.
+fn bounds_over(rects: &[CaptureBounds]) -> R<CaptureBounds> {
     if rects.is_empty() {
         return Err("No display carries a picture".to_owned());
     }
     let mut xs: Vec<i64> = Vec::new();
     let mut ys: Vec<i64> = Vec::new();
-    for rect in &rects {
+    for rect in rects {
         xs.push(i64::from(rect.x));
         xs.push(i64::from(rect.x) + i64::from(rect.width));
         ys.push(i64::from(rect.y));
@@ -291,7 +341,7 @@ pub fn capture_bounds(displays: &[Display], active: &[bool]) -> R<CaptureBounds>
     // One covered cell for every grid cell that lies inside an active
     // display.
     let mut covered = vec![false; nx * ny];
-    for rect in &rects {
+    for rect in rects {
         let left = i64::from(rect.x);
         let right = left + i64::from(rect.width);
         let top = i64::from(rect.y);
@@ -366,6 +416,150 @@ pub fn capture_bounds(displays: &[Display], active: &[bool]) -> R<CaptureBounds>
         }
     }
     best.ok_or_else(|| "No display carries a picture".to_owned())
+}
+
+/// How the bounds of a layout are measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinateSpace {
+    /// The bounds are the pixels of the display they belong to. A desktop
+    /// that reports the bounds per monitor hands them out this way.
+    Physical,
+    /// The bounds are the units of the screen that draws them, and every
+    /// display scales them by its own density.
+    Scaled,
+}
+
+/// One display of a layout, measured in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalDisplay {
+    /// The display's rectangle in physical pixels, when the display has one.
+    pub bounds: Option<CaptureBounds>,
+    /// The density the display is measured at, as a percentage.
+    pub scale_percent: u32,
+}
+
+/// The desktop layout, locked to physical pixels.
+///
+/// The layout measures every display once. A display whose bounds are the
+/// pixels of the display itself is measured as it stands; a display whose
+/// bounds are the units of the screen that draws them is measured by its own
+/// density. A desktop with two densities has one gapless picture: the
+/// physical one, where the displays sit side by side without a hole between
+/// them and the capture carries no black padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayLayout {
+    displays: Vec<PhysicalDisplay>,
+}
+
+impl DisplayLayout {
+    /// The layout of a desktop, measured in the space its bounds come in.
+    ///
+    /// The physical space needs no scaling: the bounds are the pixels of
+    /// the display they belong to. The scaled space measures every display
+    /// by its own density, which is what a desktop that hands out the units
+    /// of the screen that draws them asks for.
+    pub fn new(displays: &[Display], space: CoordinateSpace) -> DisplayLayout {
+        let measured = displays
+            .iter()
+            .map(|display| PhysicalDisplay {
+                bounds: match space {
+                    CoordinateSpace::Physical => Some(display.reported()),
+                    CoordinateSpace::Scaled => display.physical(),
+                },
+                scale_percent: display.scale_percent,
+            })
+            .collect();
+        DisplayLayout { displays: measured }
+    }
+
+    /// The measured displays, in the order the desktop reports them.
+    pub fn displays(&self) -> &[PhysicalDisplay] {
+        &self.displays
+    }
+
+    /// The capture bounds of the layout: the largest rectangle that carries
+    /// no display without a picture, measured in physical pixels.
+    ///
+    /// A display that is not active carries no picture, and the rectangle
+    /// never covers one: every part of it lies on a display that is active.
+    /// A layout whose active list disagrees with the displays, or whose
+    /// active displays carry no rectangle at all, is an error.
+    pub fn capture_bounds(&self, active: &[bool]) -> R<CaptureBounds> {
+        if active.len() != self.displays.len() {
+            return Err("The layout and the active list disagree".to_owned());
+        }
+        let rects: Vec<CaptureBounds> = self
+            .displays
+            .iter()
+            .zip(active)
+            .filter(|(_, on)| **on)
+            .filter_map(|(display, _)| display.bounds)
+            .collect();
+        bounds_over(&rects)
+    }
+}
+
+/// The energy each display of a layout carries between two pictures.
+///
+/// The energy of a display is the sum of the luma differences between two
+/// pictures inside the display's own rectangle. A display that carries a
+/// playing picture moves and carries energy; one that stands still carries
+/// none. The measurement needs two pictures of the same size to say so.
+pub fn display_energy(
+    layout: &DisplayLayout,
+    current: &Frame<'_>,
+    previous: &Frame<'_>,
+    picture: CaptureBounds,
+) -> R<Vec<u64>> {
+    if current.width() != previous.width() || current.height() != previous.height() {
+        return Err("The two pictures differ in size".to_owned());
+    }
+    let width = current.width() as usize;
+    let height = current.height() as usize;
+    let mut energy = vec![0u64; layout.displays().len()];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let index = row + x;
+            let delta = u64::from(current.luma[index].abs_diff(previous.luma[index]));
+            if delta == 0 {
+                continue;
+            }
+            // The picture is the part of the desktop the capture covers, so
+            // a pixel of the picture names a point of the desktop.
+            let point = (picture.x + x as i32, picture.y + y as i32);
+            for (slot, display) in layout.displays().iter().enumerate() {
+                let Some(bounds) = display.bounds else {
+                    continue;
+                };
+                if bounds.holds(point) {
+                    energy[slot] += delta;
+                }
+            }
+        }
+    }
+    Ok(energy)
+}
+
+/// The share of the picture's energy a display must carry to count as the
+/// display that holds the picture, in percent.
+const MOVING_SHARE_PERCENT: u64 = 1;
+
+/// The displays of a layout that carry a moving picture.
+///
+/// The measurement replaces the hand-written active list: a display that
+/// carries a picture that moves is active, and one that stands still is
+/// not. A picture that stands still as a whole says nothing about where
+/// the picture is, so every display stays active.
+pub fn moving_displays(energy: &[u64]) -> Vec<bool> {
+    let total: u64 = energy.iter().sum();
+    if total == 0 {
+        return vec![true; energy.len()];
+    }
+    energy
+        .iter()
+        .map(|value| value * 100 >= total * MOVING_SHARE_PERCENT)
+        .collect()
 }
 
 /// The measured crop of one picture: the bars it carries and the content
@@ -772,6 +966,8 @@ struct Layout {
     displays: Vec<Display>,
     active: Vec<bool>,
     point: Option<(i32, i32)>,
+    space: Option<CoordinateSpace>,
+    picture: Option<PathBuf>,
 }
 
 /// The layout file, read and checked.
@@ -821,10 +1017,27 @@ fn layout_of(path: &Path) -> R<Layout> {
         Some(_) => return Err("The point needs two numbers".to_owned()),
         None => None,
     };
+    // The space the bounds come in: a desktop that reports the pixels of
+    // each display says so, and its displays are then measured as they
+    // stand. A layout that names no space is measured the way this
+    // platform reports its bounds.
+    let space = match value["space"].as_str() {
+        Some("physical") => Some(CoordinateSpace::Physical),
+        Some("scaled") => Some(CoordinateSpace::Scaled),
+        Some(other) => return Err(format!("The space {other} is not one this engine measures")),
+        None => None,
+    };
+    // The picture the energy is measured on, when the layout names one.
+    let picture = match value["picture"].as_str() {
+        Some(path) => Some(PathBuf::from(path)),
+        None => None,
+    };
     Ok(Layout {
         displays,
         active,
         point,
+        space,
+        picture,
     })
 }
 
@@ -852,16 +1065,27 @@ fn layout_report(a: &[String]) -> String {
         Ok(layout) => layout,
         Err(fault) => return json!({"error": fault}).to_string(),
     };
+    let space = layout.space.unwrap_or_else(desktop_space);
+    let measured = DisplayLayout::new(&layout.displays, space);
     let mut report = json!({
-        "displays": layout
-            .displays
+        "space": match space {
+            CoordinateSpace::Physical => "physical",
+            CoordinateSpace::Scaled => "scaled",
+        },
+        "displays": measured
+            .displays()
             .iter()
-            .map(|display| display.physical().map(|rect| rect.to_value()))
+            .map(|display| display.bounds.map(|rect| rect.to_value()))
             .collect::<Vec<_>>(),
     });
-    match capture_bounds(&layout.displays, &layout.active) {
+    match capture_bounds(&layout.displays, space, &layout.active) {
         Ok(bounds) => report["bounds"] = bounds.to_value(),
         Err(fault) => report["bounds"] = json!({"error": fault}),
+    }
+    // The energy between two pictures of the source says which display
+    // carries the picture.
+    if let Some(picture) = layout.picture.as_ref() {
+        report["energy"] = energy_report(&measured, picture);
     }
     if let Some((x, y)) = layout.point {
         report["focus"] = match display_at(&layout.displays, x, y) {
@@ -870,6 +1094,43 @@ fn layout_report(a: &[String]) -> String {
         };
     }
     report.to_string()
+}
+
+/// The energy each display of a layout carries between the first two
+/// pictures of a source, and the displays that carry a moving picture.
+///
+/// The source carries the whole desktop: a pixel of the first picture names
+/// the point of the desktop the display it belongs to stands on, so the
+/// picture is read as the part of the desktop the capture covers.
+fn energy_report(layout: &DisplayLayout, path: &Path) -> V {
+    let pictures = match pictures_of(path, 2) {
+        Ok(pictures) => pictures,
+        Err(fault) => return json!({"error": fault}),
+    };
+    if pictures.len() < 2 {
+        return json!({"error": "The source carries fewer than two pictures"});
+    }
+    let current = match Frame::of_picture(&pictures[0]) {
+        Ok(frame) => frame,
+        Err(fault) => return json!({"error": fault}),
+    };
+    let previous = match Frame::of_picture(&pictures[1]) {
+        Ok(frame) => frame,
+        Err(fault) => return json!({"error": fault}),
+    };
+    let every = vec![true; layout.displays().len()];
+    let bounds = match layout.capture_bounds(&every) {
+        Ok(bounds) => bounds,
+        Err(fault) => return json!({"error": fault}),
+    };
+    let energy = match display_energy(layout, &current, &previous, bounds) {
+        Ok(energy) => energy,
+        Err(fault) => return json!({"error": fault}),
+    };
+    json!({
+        "energy": energy,
+        "moving": moving_displays(&energy),
+    })
 }
 
 /// The command line entry for the framing pass.
@@ -952,6 +1213,218 @@ mod tests {
 
     fn frame_of(luma: &[u8]) -> Frame<'_> {
         Frame::new(WIDTH, HEIGHT, luma).unwrap()
+    }
+
+    // The physical layout.
+
+    /// Two displays side by side: the first at 100%, the second at 150%.
+    fn mixed_density() -> [Display; 2] {
+        [
+            Display {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+            },
+            Display {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1080,
+                scale_percent: 150,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_physical_layout_measures_a_mixed_density_desktop_without_a_hole() {
+        let displays = mixed_density();
+        let layout = DisplayLayout::new(&displays, CoordinateSpace::Physical);
+        // The bounds of a desktop that reports the pixels of each display
+        // are the pixels of each display: the second one is measured once
+        // and is not scaled a second time.
+        let measured = layout.displays();
+        assert_eq!(measured.len(), 2);
+        assert_eq!(
+            measured[0].bounds,
+            Some(CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert_eq!(
+            measured[1].bounds,
+            Some(CaptureBounds {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1080
+            })
+        );
+        // The capture covers both displays and the hole between them is
+        // not there: the picture carries no black padding.
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        assert_eq!(bounds.x, 0);
+        assert_eq!(bounds.width, 1920 + 2560);
+        assert_eq!(bounds.height, 1080);
+    }
+
+    #[test]
+    fn a_scaled_layout_measures_every_display_by_its_own_density() {
+        let displays = mixed_density();
+        let layout = DisplayLayout::new(&displays, CoordinateSpace::Scaled);
+        // The second display is measured at its own density, which puts it
+        // away from the first one: the scaled picture has a hole between
+        // them, and the capture covers the larger display alone.
+        let measured = layout.displays();
+        assert_eq!(
+            measured[0].bounds,
+            Some(CaptureBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert_eq!(
+            measured[1].bounds,
+            Some(CaptureBounds {
+                x: 2880,
+                y: 0,
+                width: 3840,
+                height: 1620
+            })
+        );
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        assert_eq!(bounds.x, 2880);
+        assert_eq!(bounds.width, 3840);
+        assert_eq!(bounds.height, 1620);
+    }
+
+    #[test]
+    fn a_physical_layout_covers_the_height_two_displays_share() {
+        // The second display stands taller than the first one, so the two
+        // do not share one rectangle. The capture takes the band they both
+        // carry and never opens a strip of pixels that carries no display.
+        let displays = [
+            Display {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+            },
+            Display {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_percent: 150,
+            },
+        ];
+        let layout = DisplayLayout::new(&displays, CoordinateSpace::Physical);
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        assert_eq!(bounds.x, 0);
+        assert_eq!(bounds.width, 1920 + 2560);
+        assert_eq!(bounds.height, 1080);
+    }
+
+    #[test]
+    fn a_layout_refuses_an_active_list_that_disagrees_with_it() {
+        let displays = mixed_density();
+        let layout = DisplayLayout::new(&displays, CoordinateSpace::Physical);
+        assert!(layout.capture_bounds(&[true]).is_err());
+        assert!(layout.capture_bounds(&[false, false]).is_err());
+        assert!(layout.capture_bounds(&[false, true]).is_ok());
+    }
+
+    // The temporal energy.
+
+    /// Two displays side by side, each half of the picture wide.
+    fn two_displays() -> [Display; 2] {
+        [
+            Display {
+                x: 0,
+                y: 0,
+                width: 360,
+                height: 480,
+                scale_percent: 100,
+            },
+            Display {
+                x: 360,
+                y: 0,
+                width: 360,
+                height: 480,
+                scale_percent: 100,
+            },
+        ]
+    }
+
+    /// A luma plane whose right half carries a moving pattern.
+    fn moving_plane(width: u32, height: u32) -> Vec<u8> {
+        let mut luma = vec![128u8; (width * height) as usize];
+        for y in 0..height {
+            for x in (width / 2)..width {
+                luma[y as usize * width as usize + x as usize] = (y % 200) as u8;
+            }
+        }
+        luma
+    }
+
+    #[test]
+    fn the_display_that_moves_carries_the_energy() {
+        let layout = DisplayLayout::new(&two_displays(), CoordinateSpace::Physical);
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        let still = solid(128);
+        let moving = moving_plane(WIDTH, HEIGHT);
+        let previous = frame_of(&still);
+        let current = frame_of(&moving);
+        let energy = display_energy(&layout, &current, &previous, bounds).unwrap();
+        assert_eq!(energy.len(), 2);
+        assert_eq!(energy[0], 0);
+        assert!(energy[1] > 0);
+        assert_eq!(moving_displays(&energy), vec![false, true]);
+    }
+
+    #[test]
+    fn the_energy_follows_the_part_of_the_desktop_the_picture_covers() {
+        let layout = DisplayLayout::new(&two_displays(), CoordinateSpace::Physical);
+        // The picture covers the right display alone, so its pixels name
+        // the points of the desktop that display stands on.
+        let picture = CaptureBounds { x: 360, y: 0, width: 360, height: 480 };
+        let still = vec![128u8; 360 * 480];
+        let moving = moving_plane(360, 480);
+        let previous = Frame::new(360, 480, &still).unwrap();
+        let current = Frame::new(360, 480, &moving).unwrap();
+        let energy = display_energy(&layout, &current, &previous, picture).unwrap();
+        assert_eq!(energy[0], 0);
+        assert!(energy[1] > 0);
+    }
+
+    #[test]
+    fn a_picture_that_stands_still_says_nothing() {
+        let layout = DisplayLayout::new(&two_displays(), CoordinateSpace::Physical);
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        let still = solid(128);
+        let previous = frame_of(&still);
+        let current = frame_of(&still);
+        let energy = display_energy(&layout, &current, &previous, bounds).unwrap();
+        assert_eq!(energy, vec![0, 0]);
+        // Nothing moved, so every display stays in the picture.
+        assert_eq!(moving_displays(&energy), vec![true, true]);
+    }
+
+    #[test]
+    fn two_pictures_of_different_sizes_carry_no_energy() {
+        let layout = DisplayLayout::new(&two_displays(), CoordinateSpace::Physical);
+        let bounds = layout.capture_bounds(&[true, true]).unwrap();
+        let still = solid(128);
+        let previous = frame_of(&still);
+        let smaller = Frame::new(WIDTH, HEIGHT - 1, &still[..(WIDTH * (HEIGHT - 1)) as usize]).unwrap();
+        assert!(display_energy(&layout, &smaller, &previous, bounds).is_err());
     }
 
     // The frame view.
@@ -1214,7 +1687,7 @@ mod tests {
             display(0, 0, 1920, 1080, 100),
             display(1920, 0, 1920, 1080, 100),
         ];
-        let bounds = capture_bounds(&displays, &[true, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
         assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3840, height: 1080 });
     }
 
@@ -1225,7 +1698,7 @@ mod tests {
             display(1000, 0, 1000, 1000, 100),
             display(2000, 0, 1000, 1000, 100),
         ];
-        let bounds = capture_bounds(&displays, &[true, false, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, false, true]).unwrap();
         // The two active arms measure the same; the top left wins.
         assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 1000, height: 1000 });
     }
@@ -1233,38 +1706,59 @@ mod tests {
     #[test]
     fn an_l_shaped_layout_captures_one_arm() {
         let displays = [display(0, 0, 1000, 1000, 100), display(1000, 1000, 1000, 1000, 100)];
-        let bounds = capture_bounds(&displays, &[true, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
         assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 1000, height: 1000 });
     }
 
     #[test]
     fn overlapping_displays_still_cover_their_union() {
         let displays = [display(0, 0, 2000, 1000, 100), display(1000, 0, 2000, 1000, 100)];
-        let bounds = capture_bounds(&displays, &[true, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
         assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3000, height: 1000 });
     }
 
     #[test]
     fn a_mixed_density_gap_is_never_crossed() {
         let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 200)];
-        let bounds = capture_bounds(&displays, &[true, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true]).unwrap();
         // The second display scales to twice its logical size, leaving a
         // gap the bounds never cross; the larger arm wins.
         assert_eq!(bounds, CaptureBounds { x: 3840, y: 0, width: 3840, height: 2160 });
     }
 
     #[test]
+    fn the_desktop_of_this_platform_names_the_space_it_reports() {
+        // A desktop that is per monitor aware hands the bounds of a display
+        // out in the pixels of that display; a desktop that scales hands
+        // them out in the units it draws them in. Each one is measured in
+        // the space it reports.
+        let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 200)];
+        let space = desktop_space();
+        let bounds = capture_bounds(&displays, space, &[true, true]).unwrap();
+        if crate::screen_capture::basic::display_bounds_are_physical() {
+            assert_eq!(space, CoordinateSpace::Physical);
+            // The displays stand side by side: the capture has no hole.
+            assert_eq!(bounds, CaptureBounds { x: 0, y: 0, width: 3840, height: 1080 });
+        } else {
+            assert_eq!(space, CoordinateSpace::Scaled);
+            // The second display scales to twice its logical size, leaving a
+            // gap the bounds never cross; the larger arm wins.
+            assert_eq!(bounds, CaptureBounds { x: 3840, y: 0, width: 3840, height: 2160 });
+        }
+    }
+
+    #[test]
     fn a_layout_with_no_active_display_is_an_error() {
         let displays = [display(0, 0, 1920, 1080, 100)];
-        assert!(capture_bounds(&displays, &[false]).is_err());
-        assert!(capture_bounds(&[], &[]).is_err());
+        assert!(capture_bounds(&displays, CoordinateSpace::Scaled, &[false]).is_err());
+        assert!(capture_bounds(&[], CoordinateSpace::Scaled, &[]).is_err());
     }
 
     #[test]
     fn a_mismatched_active_list_is_an_error() {
         let displays = [display(0, 0, 1920, 1080, 100), display(1920, 0, 1920, 1080, 100)];
-        assert!(capture_bounds(&displays, &[true]).is_err());
-        assert!(capture_bounds(&displays, &[true, true, true]).is_err());
+        assert!(capture_bounds(&displays, CoordinateSpace::Scaled, &[true]).is_err());
+        assert!(capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true, true]).is_err());
     }
 
     #[test]
@@ -1274,7 +1768,7 @@ mod tests {
             display(1920, 0, 1921, 1081, 125),
             display(0, 1080, 1920, 1080, 150),
         ];
-        let bounds = capture_bounds(&displays, &[true, true, true]).unwrap();
+        let bounds = capture_bounds(&displays, CoordinateSpace::Scaled, &[true, true, true]).unwrap();
         assert_eq!(bounds.x % 2, 0);
         assert_eq!(bounds.y % 2, 0);
         assert_eq!(bounds.width % 2, 0);
@@ -1640,6 +2134,7 @@ mod tests {
                 ],
                 "active": [true, true],
                 "point": [2000, 500],
+                "space": "scaled",
             })
             .to_string(),
         )
@@ -1654,11 +2149,48 @@ mod tests {
         let value = serde_json::from_str::<V>(&answer).unwrap();
         // The second display scales to 125 percent, leaving a gap the
         // bounds never cross; the larger arm wins.
+        assert_eq!(value["space"], "scaled");
         assert_eq!(value["bounds"]["x"], 2400);
         assert_eq!(value["bounds"]["width"], 2400);
         assert_eq!(value["bounds"]["height"], 1350);
         assert_eq!(value["focus"], 1);
         assert!(value["displays"][0]["width"] == 1920);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_command_line_reports_a_physical_layout_without_a_hole() {
+        let path = std::env::temp_dir().join(format!("smart-crop-{}-physical.json", std::process::id()));
+        fs::write(
+            &path,
+            json!({
+                "displays": [
+                    {"x": 0, "y": 0, "width": 1920, "height": 1080, "scale_percent": 100},
+                    {"x": 1920, "y": 0, "width": 1920, "height": 1080, "scale_percent": 125},
+                ],
+                "active": [true, true],
+                "space": "physical",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let answer = cli(&[
+            "disc-library".to_owned(),
+            "--smart-crop".to_owned(),
+            "--layout".to_owned(),
+            path.display().to_string(),
+        ])
+        .unwrap();
+        let value = serde_json::from_str::<V>(&answer).unwrap();
+        // The bounds of a desktop that reports the pixels of each display
+        // are the pixels of each display: the two stand side by side and
+        // the picture carries no black padding.
+        assert_eq!(value["space"], "physical");
+        assert_eq!(value["bounds"]["x"], 0);
+        assert_eq!(value["bounds"]["width"], 3840);
+        assert_eq!(value["bounds"]["height"], 1080);
+        assert_eq!(value["displays"][1]["x"], 1920);
+        assert_eq!(value["displays"][1]["width"], 1920);
         fs::remove_file(&path).ok();
     }
 
