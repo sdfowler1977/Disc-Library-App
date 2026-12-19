@@ -259,12 +259,23 @@ impl AutomationController {
         self.state.black_with_audio_frames = 0;
         self.state.recorded_frames = 0;
     }
+
+    /// Start recording immediately, bypassing the content streak; the engine
+    /// calls this when the user explicitly asks to record, including when
+    /// auto-start is switched off.
+    pub fn force_start(&mut self) {
+        self.state.phase = CapturePhase::Recording;
+        self.state.consecutive_content_frames = 0;
+        self.state.silent_frames = 0;
+        self.state.black_with_audio_frames = 0;
+        self.state.recorded_frames = 0;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::analysis::{AUDIO_GATE_DBFS_TENTHS, AudioChunk};
+    use super::super::analysis::AUDIO_GATE_DBFS_TENTHS;
 
     fn policy(fps: u32) -> AutomationPolicy {
         AutomationPolicy {
@@ -466,6 +477,22 @@ mod tests {
         for _ in 0..3 {
             c.feed(&active(), true, None);
         }
+        c.stop();
+        assert_eq!(c.phase(), CapturePhase::Idle);
+        assert_eq!(c.state().recorded_frames, 0);
+        assert_eq!(c.feed(&active(), true, None), AutomationEvent::None);
+    }
+
+    #[test]
+    fn force_start_bypasses_the_streak() {
+        let mut c = AutomationController::new(policy(30));
+        // The user asked to record: the streak requirement is bypassed and
+        // the recording counts from the very first frame.
+        c.force_start();
+        assert_eq!(c.phase(), CapturePhase::Recording);
+        assert_eq!(c.feed(&active(), true, None), AutomationEvent::None);
+        assert_eq!(c.state().recorded_frames, 1);
+        // Manual stop releases it and the streak restarts from scratch.
         c.stop();
         assert_eq!(c.phase(), CapturePhase::Idle);
         assert_eq!(c.state().recorded_frames, 0);
