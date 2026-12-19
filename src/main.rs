@@ -38,6 +38,7 @@ mod series;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)]
 mod delivery_profiles;
+#[allow(dead_code)] mod dazzle_codec_widgets;
 mod detail;
 mod disc;
 mod bdmv_reader;

@@ -730,16 +730,17 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 fn release_gate_neutral_user_facing_labels() {
     for path in product_sources() {
         if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs") { continue; }
-        // The settings and library catalog widget binding names the
-        // declaration format identifiers it reads, and carries the tokens the
+        // The settings, library catalog and codec widget bindings name the
+        // declaration format identifiers they read, and carry the tokens the
         // label rule forbids in user-facing text as the words it looks for in
-        // a declaration label. The rule has to name them to find them; none
-        // of them is drawn. The declarations it reads are checked against the
-        // same rule by the binding itself.
+        // a declaration label or as the label-rule test vectors that prove the
+        // rule finds a forbidden label. The rule has to name them to find
+        // them; none of them is drawn. The declarations the bindings read are
+        // checked against the same rule by the bindings themselves.
         if rel(&path) == "src/dazzle_catalog_widgets.rs" {
             continue;
         }
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_codec_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             let low = lit.to_lowercase();
