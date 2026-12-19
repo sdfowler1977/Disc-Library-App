@@ -60,6 +60,7 @@ mod snapshot_png;
 mod quality;
 mod restoration;
 mod vhs_restore;
+#[allow(dead_code)] mod denoise_grain;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
 #[allow(dead_code)] mod dvd_nav;
