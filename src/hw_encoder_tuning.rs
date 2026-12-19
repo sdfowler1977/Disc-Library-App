@@ -40,6 +40,9 @@ pub enum EncoderPlatform {
     WindowsMediaFoundation,
     /// The video acceleration interface on Linux.
     LinuxVaapi,
+    /// The video acceleration interface on Linux, driven through the graphics
+    /// interface the machine's driver stack publishes.
+    LinuxVulkan,
 }
 
 impl EncoderPlatform {
@@ -57,6 +60,7 @@ impl EncoderPlatform {
         match self {
             Self::WindowsMediaFoundation => "Windows hardware encoder",
             Self::LinuxVaapi => "Linux hardware encoder",
+            Self::LinuxVulkan => "Linux graphics hardware encoder",
         }
     }
 
@@ -283,11 +287,21 @@ impl RateProfile {
     /// product's own encoder settings have always used.
     pub fn for_step(step: RateStep, format: PictureFormat, mode: RateControlMode) -> Self {
         let target = QualityLadder::default().target_bitrate_kbps(step, format);
+        Self::for_bitrate(target, mode)
+    }
+
+    /// The rate settings for a rate the caller names itself.
+    ///
+    /// A caller that holds its own rate - a capture that records at the rate
+    /// the user asked for - gets the same ceiling and buffer the quality
+    /// ladder uses: the encoder may reach half again the target and the
+    /// buffer holds two seconds at the target rate.
+    pub fn for_bitrate(target_bitrate_kbps: u32, mode: RateControlMode) -> Self {
         Self {
             mode,
-            target_bitrate_kbps: target,
-            max_bitrate_kbps: target + target / 2,
-            buffer_size_kbits: target * 2,
+            target_bitrate_kbps,
+            max_bitrate_kbps: target_bitrate_kbps + target_bitrate_kbps / 2,
+            buffer_size_kbits: target_bitrate_kbps * 2,
             min_quantizer: 10,
             max_quantizer: 51,
         }
@@ -649,7 +663,584 @@ impl HardwareCapabilities {
                 min_quantizer: 0,
                 max_quantizer: 51,
             },
+            EncoderPlatform::LinuxVulkan => Self {
+                platform,
+                max_width: 4096,
+                max_height: 2160,
+                max_frames_per_second: 60,
+                rate_control_modes: &[
+                    RateControlMode::ConstantBitrate,
+                    RateControlMode::VariableBitrate,
+                    RateControlMode::ConstantQuality,
+                    RateControlMode::ConstantQuantizer,
+                ],
+                max_b_frames: 2,
+                max_reference_frames: 4,
+                accepts_keyframe_interval: true,
+                accepts_colour_description: true,
+                accepts_full_range: true,
+                min_quantizer: 0,
+                max_quantizer: 51,
+            },
         }
+    }
+}
+
+/// The video codec an encoder is asked to produce.
+///
+/// The three codecs are the ones the product's record understands: the
+/// baseline codec every machine can produce, the high efficiency codec that
+/// carries more of the picture in the same number of bits, and the newest
+/// codec the drivers on the machine may offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    /// The baseline codec.
+    H264,
+    /// The high efficiency codec.
+    Hevc,
+    /// The newest codec.
+    Av1,
+}
+
+impl VideoCodec {
+    /// The name the codec is known by in a record and in a report.
+    pub const fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+
+    /// The name the codec's sample entry carries in a movie file.
+    pub const fn sample_entry(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "avc1",
+            VideoCodec::Hevc => "hvc1",
+            VideoCodec::Av1 => "av01",
+        }
+    }
+
+    /// The depth the codec is used at when nothing deeper is asked for.
+    ///
+    /// The baseline codec is used at eight bits, because that is the depth
+    /// every encoder on every machine takes. The two newer codecs are used at
+    /// ten bits, which is the depth they were made for.
+    pub const fn default_bit_depth(self) -> u32 {
+        match self {
+            VideoCodec::H264 => 8,
+            VideoCodec::Hevc => 10,
+            VideoCodec::Av1 => 10,
+        }
+    }
+}
+
+/// The picture format an encoder is fed.
+///
+/// The two formats are the same four two zero colour layout at two depths:
+/// eight bit samples held one to a byte, and ten bit samples held one to a
+/// sixteen bit word with the value in the top of the word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    /// Eight bit samples, four two zero.
+    Nv12,
+    /// Ten bit samples, four two zero, each sample in a sixteen bit word.
+    P010,
+}
+
+impl PixelFormat {
+    /// The number of bits one sample of each colour plane carries.
+    pub const fn bits_per_sample(self) -> u32 {
+        match self {
+            PixelFormat::Nv12 => 8,
+            PixelFormat::P010 => 10,
+        }
+    }
+
+    /// The name the format is known by in a record and in a report.
+    pub const fn label(self) -> &'static str {
+        match self {
+            PixelFormat::Nv12 => "NV12",
+            PixelFormat::P010 => "P010",
+        }
+    }
+
+    /// The format that carries the given number of bits.
+    pub const fn for_bit_depth(bits: u32) -> PixelFormat {
+        match bits {
+            0..=8 => PixelFormat::Nv12,
+            _ => PixelFormat::P010,
+        }
+    }
+}
+
+/// The number of bytes one picture of the given size takes in the eight bit
+/// four two zero layout.
+///
+/// The luma plane holds one sample for every pixel and the chroma planes hold
+/// one sample for every two pixels in each direction, so the picture takes
+/// one and a half bytes for every pixel.
+pub const fn nv12_bytes(width: u32, height: u32) -> usize {
+    let pixels = width as usize * height as usize;
+    pixels + pixels / 2
+}
+
+/// The number of sixteen bit words one picture of the given size takes in the
+/// ten bit four two zero layout.
+///
+/// The layout holds the same number of samples as the eight bit layout, so
+/// the picture takes the same number of words.
+pub const fn p010_words(width: u32, height: u32) -> usize {
+    nv12_bytes(width, height)
+}
+
+/// Widen an eight bit sample to the ten bit value that holds it exactly.
+///
+/// The sample is moved up by two bits, so the value the eight bit sample
+/// stands for is kept whole and the picture is not rounded on the way.
+pub const fn widen_to_ten_bits(sample: u8) -> u16 {
+    (sample as u16) << 2
+}
+
+/// Narrow a ten bit sample back to the eight bit value that holds it exactly.
+///
+/// This is the inverse of [`widen_to_ten_bits`] for every sample that came
+/// from an eight bit picture, so a widened picture narrows back to the
+/// picture it was made from.
+pub const fn narrow_to_eight_bits(sample: u16) -> u8 {
+    (sample >> 2) as u8
+}
+
+/// Put a ten bit sample into the sixteen bit word the format stores it in.
+///
+/// The value sits in the top ten bits of the word and the six bits below it
+/// are clear, which is the layout the format publishes.
+pub const fn pack_ten_bits(sample: u16) -> u16 {
+    (sample & 0x03ff) << 6
+}
+
+/// Take the ten bit sample out of the sixteen bit word the format stores it
+/// in.
+pub const fn unpack_ten_bits(word: u16) -> u16 {
+    (word >> 6) & 0x03ff
+}
+
+/// Widen an eight bit picture into the ten bit words that carry it.
+///
+/// Every sample keeps its exact value, so the picture that comes back out of
+/// the words is the picture that went in. The result is `None` when the
+/// picture handed over is too short to hold the picture that was asked for.
+pub fn widen_picture(nv12: &[u8], width: u32, height: u32) -> Option<Vec<u16>> {
+    let count = nv12_bytes(width, height);
+    if nv12.len() < count {
+        return None;
+    }
+    Some(
+        nv12[..count]
+            .iter()
+            .map(|&sample| pack_ten_bits(widen_to_ten_bits(sample)))
+            .collect(),
+    )
+}
+
+/// Narrow a ten bit picture back into the eight bit bytes that carry it.
+///
+/// The narrowing keeps the value the eight bit picture was made from, so a
+/// picture that was widened and narrowed again is the picture it started as.
+/// The result is `None` when the words handed over are too few to hold the
+/// picture that was asked for.
+pub fn narrow_picture(p010: &[u16], width: u32, height: u32) -> Option<Vec<u8>> {
+    let count = p010_words(width, height);
+    if p010.len() < count {
+        return None;
+    }
+    Some(
+        p010[..count]
+            .iter()
+            .map(|&word| narrow_to_eight_bits(unpack_ten_bits(word)))
+            .collect(),
+    )
+}
+
+/// What one codec does on the machine.
+///
+/// The entry describes what was measured on the machine, not what the codec
+/// could do in general: the depth the codec was driven at, the rate control
+/// modes it was driven with, and how far it looked ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodecSupport {
+    /// The codec the entry is about.
+    pub codec: VideoCodec,
+    /// The deepest the codec was driven at on the machine.
+    pub max_bit_depth: u32,
+    /// The rate control modes the codec was driven with.
+    pub rate_control_modes: &'static [RateControlMode],
+    /// How far the encoder looked ahead before it spent the rate.
+    pub max_lookahead_frames: u32,
+    /// Whether a hardware encoder did the work.
+    pub hardware: bool,
+}
+
+impl CodecSupport {
+    /// The support every machine has for the baseline codec.
+    ///
+    /// The baseline codec at eight bits is the one path that is always there,
+    /// so the fallback always has somewhere to land.
+    pub const fn baseline() -> Self {
+        Self {
+            codec: VideoCodec::H264,
+            max_bit_depth: 8,
+            rate_control_modes: &[
+                RateControlMode::ConstantBitrate,
+                RateControlMode::VariableBitrate,
+                RateControlMode::ConstantQuality,
+            ],
+            max_lookahead_frames: 0,
+            hardware: false,
+        }
+    }
+}
+
+/// What the caller asks the codec to produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodecProfile {
+    /// The codec that was asked for.
+    pub codec: VideoCodec,
+    /// The number of bits one sample of each colour plane was asked for.
+    pub bit_depth: u32,
+    /// The rate control mode that was asked for.
+    pub rate_control: RateControlMode,
+    /// How far the encoder was asked to look ahead.
+    pub lookahead_frames: u32,
+    /// Whether a hardware encoder was asked for.
+    pub hardware: bool,
+}
+
+/// The most changes one codec negotiation can record.
+///
+/// The negotiation changes the codec, the depth, the rate control mode, the
+/// lookahead, the path the picture is carried by and whether a hardware
+/// encoder took the picture, so six changes are the most one negotiation can
+/// make. A writer that will not take the negotiated profile records one
+/// more, so the list has room for that as well.
+pub const MAX_ADJUSTMENTS: usize = 7;
+
+/// One change the codec negotiation had to make.
+///
+/// Every change the negotiation makes is recorded, so a picture that was not
+/// produced the way it was asked for is never passed off as if it had been.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecAdjustment {
+    /// The codec that was asked for is not on the machine.
+    Codec {
+        /// The codec that was asked for.
+        asked: VideoCodec,
+        /// The codec that will be used instead.
+        allowed: VideoCodec,
+    },
+    /// The depth that was asked for is deeper than the codec goes.
+    BitDepth {
+        /// The depth that was asked for.
+        asked: u32,
+        /// The depth that will be used instead.
+        allowed: u32,
+    },
+    /// The rate control mode is not offered by the codec.
+    RateControl {
+        /// The mode that was asked for.
+        asked: RateControlMode,
+        /// The mode that will be used instead.
+        allowed: RateControlMode,
+    },
+    /// The encoder cannot look ahead as far as was asked.
+    Lookahead {
+        /// The depth that was asked for.
+        asked: u32,
+        /// The depth that will be used instead.
+        allowed: u32,
+    },
+    /// The path that carries the picture cannot take what was asked for.
+    ///
+    /// The machine may well hold the codec that was asked for, but the path
+    /// the picture travels on takes another one, and the picture is carried
+    /// by that path.
+    CarryPath {
+        /// The codec that was asked for.
+        asked: VideoCodec,
+        /// The codec the path carries.
+        allowed: VideoCodec,
+        /// The depth that was asked for.
+        asked_depth: u32,
+        /// The depth the path carries.
+        allowed_depth: u32,
+    },
+    /// The work is done in process rather than by a hardware encoder.
+    SoftwarePath,
+}
+
+impl CodecAdjustment {
+    /// The change in one line, for the receipt the record keeps.
+    pub fn describe(&self) -> String {
+        match self {
+            CodecAdjustment::Codec { asked, allowed } => {
+                format!("{} is not on the machine, {} is used", asked.label(), allowed.label())
+            }
+            CodecAdjustment::BitDepth { asked, allowed } => {
+                format!("{} bit was asked for, {} bit is used", asked, allowed)
+            }
+            CodecAdjustment::RateControl { asked, allowed } => format!(
+                "{} rate control was asked for, {} is used",
+                mode_label(*asked),
+                mode_label(*allowed)
+            ),
+            CodecAdjustment::Lookahead { asked, allowed } => {
+                format!(
+                    "the encoder looks ahead {} pictures, not the {} that were asked for",
+                    allowed, asked
+                )
+            }
+            CodecAdjustment::CarryPath {
+                asked,
+                allowed,
+                asked_depth,
+                allowed_depth,
+            } => format!(
+                "the path that carries the picture takes {} at {} bit, not {} at {} bit",
+                allowed.label(),
+                allowed_depth,
+                asked.label(),
+                asked_depth
+            ),
+            CodecAdjustment::SoftwarePath => {
+                "no hardware encoder took the picture".to_string()
+            }
+        }
+    }
+}
+
+/// The name a rate control mode is known by in a record and in a report.
+pub const fn mode_label(mode: RateControlMode) -> &'static str {
+    match mode {
+        RateControlMode::ConstantBitrate => "constant bitrate",
+        RateControlMode::VariableBitrate => "variable bitrate",
+        RateControlMode::ConstantQuality => "constant quality",
+        RateControlMode::ConstantQuantizer => "constant quantizer",
+    }
+}
+
+/// The codec and the picture format the encoder will produce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedCodec {
+    /// The codec the picture will be coded with.
+    pub codec: VideoCodec,
+    /// The format the picture will be fed to the encoder in.
+    pub pixel_format: PixelFormat,
+    /// The number of bits one sample of each colour plane will carry.
+    pub bit_depth: u32,
+    /// Whether a hardware encoder will do the work.
+    pub hardware: bool,
+    /// How the encoder will hold the rate.
+    pub rate_control: RateControlMode,
+    /// How far the encoder will look ahead.
+    pub lookahead_frames: u32,
+    /// Every change the negotiation had to make.
+    pub adjustments: Vec<CodecAdjustment>,
+}
+
+/// Work out which codec and picture format the machine's encoder will use.
+///
+/// The request is matched against what was measured on the machine, and the
+/// machine's entries are given in the order the caller prefers them. A codec
+/// that is not there is replaced by the one that is: the first entry that
+/// matches the kind of encoder that was asked for. A depth the codec does
+/// not reach is lowered to the depth it does, a rate control mode the codec
+/// does not offer is replaced by one it does, and a lookahead deeper than
+/// the encoder takes is shortened to the depth it takes. Every one of those
+/// changes is recorded, so nothing is quietly given up.
+pub fn negotiate_codec(request: &CodecProfile, support: &[CodecSupport]) -> NegotiatedCodec {
+    let mut adjustments = Vec::new();
+    let mut chosen = support.iter().find(|entry| entry.codec == request.codec);
+
+    if chosen.is_none() {
+        let fallback = support
+            .iter()
+            .find(|entry| entry.hardware == request.hardware)
+            .or_else(|| support.first());
+        let allowed = fallback.map(|entry| entry.codec).unwrap_or(VideoCodec::H264);
+        adjustments.push(CodecAdjustment::Codec {
+            asked: request.codec,
+            allowed,
+        });
+        chosen = support.iter().find(|entry| entry.codec == allowed);
+    }
+
+    let entry = match chosen {
+        Some(entry) => *entry,
+        None => {
+            return NegotiatedCodec {
+                codec: VideoCodec::H264,
+                pixel_format: PixelFormat::Nv12,
+                bit_depth: 8,
+                hardware: false,
+                rate_control: request.rate_control,
+                lookahead_frames: 0,
+                adjustments: {
+                    adjustments.push(CodecAdjustment::SoftwarePath);
+                    adjustments
+                },
+            };
+        }
+    };
+
+    if request.hardware && !entry.hardware {
+        adjustments.push(CodecAdjustment::SoftwarePath);
+    }
+
+    let bit_depth = request.bit_depth.min(entry.max_bit_depth);
+    if bit_depth != request.bit_depth {
+        adjustments.push(CodecAdjustment::BitDepth {
+            asked: request.bit_depth,
+            allowed: bit_depth,
+        });
+    }
+
+    let rate_control = if entry.rate_control_modes.is_empty()
+        || entry.rate_control_modes.contains(&request.rate_control)
+    {
+        request.rate_control
+    } else {
+        let allowed = entry.rate_control_modes[0];
+        adjustments.push(CodecAdjustment::RateControl {
+            asked: request.rate_control,
+            allowed,
+        });
+        allowed
+    };
+
+    let lookahead_frames = request.lookahead_frames.min(entry.max_lookahead_frames);
+    if lookahead_frames != request.lookahead_frames {
+        adjustments.push(CodecAdjustment::Lookahead {
+            asked: request.lookahead_frames,
+            allowed: lookahead_frames,
+        });
+    }
+
+    NegotiatedCodec {
+        codec: entry.codec,
+        pixel_format: PixelFormat::for_bit_depth(bit_depth),
+        bit_depth,
+        hardware: entry.hardware,
+        rate_control,
+        lookahead_frames,
+        adjustments,
+    }
+}
+
+/// The rate settings an encoder is configured with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateControlSettings {
+    /// How the encoder holds the target rate.
+    pub mode: RateControlMode,
+    /// The rate the encoder aims at, in kilobits a second.
+    pub target_bitrate_kbps: u32,
+    /// The highest rate the encoder may reach, in kilobits a second.
+    pub max_bitrate_kbps: u32,
+    /// The lowest rate the encoder may fall to, in kilobits a second.
+    pub min_bitrate_kbps: u32,
+    /// The quantizer the encoder starts from.
+    pub quantizer: u8,
+    /// How many pictures the encoder looks at before it spends the rate.
+    pub lookahead_frames: u32,
+    /// Whether the encoder makes two passes over the picture.
+    pub two_pass: bool,
+}
+
+impl RateControlSettings {
+    /// The settings a negotiated profile and codec work with.
+    ///
+    /// A quality target is met in two passes, because the encoder has to see
+    /// the whole picture before it can work out what the picture costs. A
+    /// rate target is met in one pass.
+    pub fn for_profile(profile: &NegotiatedProfile, codec: &NegotiatedCodec) -> Self {
+        Self::for_rate(&profile.rate, codec)
+    }
+
+    /// The settings a rate and a negotiated codec work with.
+    ///
+    /// The rate the caller asked for is the target, half of it is the floor
+    /// the encoder may fall to, and the quantizer the encoder starts from is
+    /// the one the rate profile allows.
+    pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
+        Self {
+            mode: codec.rate_control,
+            target_bitrate_kbps: rate.target_bitrate_kbps,
+            max_bitrate_kbps: rate.max_bitrate_kbps,
+            min_bitrate_kbps: rate.target_bitrate_kbps / 2,
+            quantizer: rate.max_quantizer,
+            lookahead_frames: codec.lookahead_frames,
+            two_pass: codec.rate_control == RateControlMode::ConstantQuality,
+        }
+    }
+}
+
+/// What an encode produced, kept beside the record of the job.
+///
+/// The receipt names the codec and the picture format that were really used,
+/// so a record never claims a picture was made in a way it was not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeReceipt {
+    /// The family the encoder belonged to.
+    pub platform: EncoderPlatform,
+    /// The codec the picture was coded with.
+    pub codec: VideoCodec,
+    /// The format the picture was fed to the encoder in.
+    pub pixel_format: PixelFormat,
+    /// The number of bits one sample of each colour plane carried.
+    pub bit_depth: u32,
+    /// Whether a hardware encoder did the work.
+    pub hardware: bool,
+    /// The rate the encoder was given, in kilobits a second.
+    pub bitrate_kbps: u32,
+    /// How the encoder held the rate.
+    pub rate_control: RateControlMode,
+    /// How far the encoder looked ahead.
+    pub lookahead_frames: u32,
+    /// Every change the negotiation had to make.
+    pub adjustments: Vec<CodecAdjustment>,
+}
+
+impl EncodeReceipt {
+    /// The receipt in one line, naming the codec and the format that were used.
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "{} / {} ({} bit) at {} kbps, {} rate control",
+            self.codec.label(),
+            self.pixel_format.label(),
+            self.bit_depth,
+            self.bitrate_kbps,
+            mode_label(self.rate_control),
+        );
+        if self.lookahead_frames > 0 {
+            text.push_str(&format!(", {} picture lookahead", self.lookahead_frames));
+        }
+        text.push_str(if self.hardware {
+            ", hardware encoder"
+        } else {
+            ", software encoder"
+        });
+        text.push_str(&format!(", {}", self.platform.label()));
+        text
+    }
+
+    /// The changes the negotiation made, one per line.
+    ///
+    /// The list is empty when the picture was produced the way it was asked
+    /// for.
+    pub fn changes(&self) -> Vec<String> {
+        self.adjustments
+            .iter()
+            .map(|change| change.describe())
+            .collect()
     }
 }
 
@@ -1403,5 +1994,194 @@ mod tests {
             capabilities: &capabilities,
         });
         assert_eq!(plan.bitrate_for(false), preset);
+    }
+
+    #[test]
+    fn the_ten_bit_word_carries_every_ten_bit_value() {
+        for value in 0u16..=1023 {
+            let word = pack_ten_bits(value);
+            assert_eq!(word & 0x003f, 0, "the six bits below the value stay clear");
+            assert_eq!(unpack_ten_bits(word), value);
+        }
+    }
+
+    #[test]
+    fn the_ten_bit_word_holds_the_value_in_its_top_ten_bits() {
+        // The format keeps a ten bit sample in the top of a sixteen bit
+        // word, so the word for the value 64 is 0x1000 and the six bits
+        // below it stay clear.
+        assert_eq!(pack_ten_bits(64), 0x1000);
+        assert_eq!(unpack_ten_bits(0x1000), 64);
+        // An eight bit sample of 16 is the ten bit value 64, so it lands on
+        // the same word.
+        assert_eq!(pack_ten_bits(widen_to_ten_bits(16)), 0x1000);
+    }
+
+    #[test]
+    fn an_eight_bit_sample_keeps_its_value_at_ten_bits() {
+        for sample in 0u8..=255 {
+            let wide = widen_to_ten_bits(sample);
+            assert_eq!(wide, u16::from(sample) << 2);
+            assert_eq!(narrow_to_eight_bits(wide), sample);
+        }
+    }
+
+    #[test]
+    fn a_picture_widened_and_narrowed_again_is_the_same_picture() {
+        let width = 64u32;
+        let height = 32u32;
+        let picture: Vec<u8> = (0..nv12_bytes(width, height))
+            .map(|index| (index % 256) as u8)
+            .collect();
+        let words = widen_picture(&picture, width, height).expect("the picture fits");
+        assert_eq!(words.len(), p010_words(width, height));
+        assert!(
+            words.iter().all(|word| word & 0x003f == 0),
+            "the six bits below the value stay clear"
+        );
+        let back = narrow_picture(&words, width, height).expect("the words fit");
+        assert_eq!(back, picture, "the picture keeps every one of its values");
+    }
+
+    #[test]
+    fn a_picture_that_is_too_short_is_refused() {
+        assert!(widen_picture(&[0u8; 4], 64, 32).is_none());
+        assert!(narrow_picture(&[0u16; 4], 64, 32).is_none());
+    }
+
+    #[test]
+    fn the_negotiation_takes_the_high_efficiency_codec_at_ten_bits() {
+        let support = [
+            CodecSupport {
+                codec: VideoCodec::Hevc,
+                max_bit_depth: 10,
+                rate_control_modes: &[RateControlMode::ConstantBitrate],
+                max_lookahead_frames: 4,
+                hardware: true,
+            },
+            CodecSupport::baseline(),
+        ];
+        let request = CodecProfile {
+            codec: VideoCodec::Hevc,
+            bit_depth: 10,
+            rate_control: RateControlMode::ConstantBitrate,
+            lookahead_frames: 4,
+            hardware: true,
+        };
+        let negotiated = negotiate_codec(&request, &support);
+        assert_eq!(negotiated.codec, VideoCodec::Hevc);
+        assert_eq!(negotiated.pixel_format, PixelFormat::P010);
+        assert_eq!(negotiated.bit_depth, 10);
+        assert!(negotiated.hardware);
+        assert_eq!(negotiated.lookahead_frames, 4);
+        assert!(negotiated.adjustments.is_empty(), "nothing was given up");
+    }
+
+    #[test]
+    fn the_negotiation_falls_back_to_the_baseline_codec_at_eight_bits() {
+        let support = [CodecSupport::baseline()];
+        let request = CodecProfile {
+            codec: VideoCodec::Hevc,
+            bit_depth: 10,
+            rate_control: RateControlMode::VariableBitrate,
+            lookahead_frames: 0,
+            hardware: true,
+        };
+        let negotiated = negotiate_codec(&request, &support);
+        assert_eq!(negotiated.codec, VideoCodec::H264);
+        assert_eq!(negotiated.pixel_format, PixelFormat::Nv12);
+        assert_eq!(negotiated.bit_depth, 8);
+        assert!(!negotiated.hardware);
+        assert!(
+            negotiated
+                .adjustments
+                .contains(&CodecAdjustment::Codec {
+                    asked: VideoCodec::Hevc,
+                    allowed: VideoCodec::H264,
+                }),
+            "the codec that was given up is named"
+        );
+        assert!(
+            negotiated
+                .adjustments
+                .contains(&CodecAdjustment::BitDepth {
+                    asked: 10,
+                    allowed: 8,
+                }),
+            "the depth that was given up is named"
+        );
+        assert!(
+            negotiated.adjustments.contains(&CodecAdjustment::SoftwarePath),
+            "the software path is named"
+        );
+    }
+
+    #[test]
+    fn the_negotiation_shortens_the_lookahead_and_the_rate_control() {
+        let support = [CodecSupport {
+            codec: VideoCodec::H264,
+            max_bit_depth: 8,
+            rate_control_modes: &[RateControlMode::ConstantBitrate],
+            max_lookahead_frames: 2,
+            hardware: true,
+        }];
+        let request = CodecProfile {
+            codec: VideoCodec::H264,
+            bit_depth: 8,
+            rate_control: RateControlMode::ConstantQuality,
+            lookahead_frames: 8,
+            hardware: true,
+        };
+        let negotiated = negotiate_codec(&request, &support);
+        assert_eq!(negotiated.rate_control, RateControlMode::ConstantBitrate);
+        assert_eq!(negotiated.lookahead_frames, 2);
+        assert!(
+            negotiated
+                .adjustments
+                .contains(&CodecAdjustment::RateControl {
+                    asked: RateControlMode::ConstantQuality,
+                    allowed: RateControlMode::ConstantBitrate,
+                }),
+            "the rate control that was given up is named"
+        );
+        assert!(
+            negotiated
+                .adjustments
+                .contains(&CodecAdjustment::Lookahead {
+                    asked: 8,
+                    allowed: 2,
+                }),
+            "the lookahead that was given up is named"
+        );
+    }
+
+    #[test]
+    fn the_rate_settings_of_a_caller_that_names_its_own_rate() {
+        let rate = RateProfile::for_bitrate(8_000, RateControlMode::VariableBitrate);
+        assert_eq!(rate.target_bitrate_kbps, 8_000);
+        assert_eq!(rate.max_bitrate_kbps, 12_000);
+        assert_eq!(rate.buffer_size_kbits, 16_000);
+        assert_eq!(rate.mode, RateControlMode::VariableBitrate);
+    }
+
+    #[test]
+    fn the_rate_control_settings_follow_the_rate_and_the_codec() {
+        let rate = RateProfile::for_bitrate(8_000, RateControlMode::ConstantQuality);
+        let codec = NegotiatedCodec {
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::P010,
+            bit_depth: 10,
+            hardware: true,
+            rate_control: RateControlMode::ConstantQuality,
+            lookahead_frames: 3,
+            adjustments: Vec::new(),
+        };
+        let settings = RateControlSettings::for_rate(&rate, &codec);
+        assert_eq!(settings.mode, RateControlMode::ConstantQuality);
+        assert_eq!(settings.target_bitrate_kbps, 8_000);
+        assert_eq!(settings.max_bitrate_kbps, 12_000);
+        assert_eq!(settings.min_bitrate_kbps, 4_000);
+        assert_eq!(settings.lookahead_frames, 3);
+        assert!(settings.two_pass, "a quality target is met in two passes");
     }
 }

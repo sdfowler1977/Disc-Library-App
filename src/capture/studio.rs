@@ -49,10 +49,11 @@ use super::analysis::AudioChunk;
 use super::config::EngineSettings;
 use super::frame::{Frame, R};
 use super::upscale;
+use crate::hw_encoder_tuning::CodecAdjustment;
 use crate::sr_engine::SrModel;
 
 use compositor::render_scene;
-use encoder::{audio_packet_bytes, EncoderConfig, Packet, Packetizer, PacketKind, PacketSink};
+use encoder::{audio_packet_bytes, EncoderConfig, EncoderProfile, Packet, Packetizer, PacketKind, PacketSink};
 use effects::{apply_camera_effects, apply_mic_effects, CameraEffects, MicEffects};
 use scene::{SceneSet, SourceSpec};
 use sdi::{SdiSurface, Timecode};
@@ -155,6 +156,24 @@ impl StudioSession {
 
     pub fn encoder_config(&self) -> &EncoderConfig {
         &self.encoder
+    }
+
+    /// The profile the platform's writer really took.
+    ///
+    /// A writer that cannot take the negotiated profile falls back to the
+    /// baseline codec at eight bits. The receipt then names the codec and
+    /// the picture format that were really used, and the change is recorded
+    /// so nothing is given up quietly.
+    pub fn set_encoder_profile(
+        &mut self,
+        profile: EncoderProfile,
+        change: Option<CodecAdjustment>,
+    ) -> R<()> {
+        self.encoder.profile = profile;
+        if let Some(change) = change {
+            self.encoder.changes.push(change)?;
+        }
+        Ok(())
     }
 
     /// The probed SDI surface and the device the settings selected.

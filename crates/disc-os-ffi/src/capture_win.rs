@@ -20,6 +20,8 @@ pub struct CaptureSummary { pub output: PathBuf, pub frames: u64, pub duration_m
 
 use std::ffi::c_void;
 
+use crate::media_mf::{PixelFormat, VideoCodec};
+
 pub(crate) type H = isize;
 pub(crate) type P = *mut c_void;
 const fn nil() -> P {
@@ -57,8 +59,6 @@ const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
 const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 const VID: G = kind(0x73646976);
 const AUD: G = kind(0x73647561);
-const NV12: G = kind(u32::from_le_bytes(*b"NV12"));
-const H264: G = kind(u32::from_le_bytes(*b"H264"));
 const PCM: G = kind(1);
 const AAC: G = kind(0x1610);
 
@@ -759,11 +759,22 @@ impl Mp4SinkWriter {
         ck(unsafe { MFCreateMediaType(&mut t.0) }, ctx)?;
         Ok(t)
     }
-    /// Add the H.264 output stream and set the NV12 input type.
-    pub fn configure_video(&mut self, w: usize, h: usize, fps: u32) -> R<()> {
+    /// Add the video output stream and set the picture type the encoder is fed.
+    ///
+    /// The codec and the picture format are the ones the product negotiated:
+    /// the encoder is asked for the compressed type of that codec and it is
+    /// fed pictures in the format that the negotiated depth names.
+    pub fn configure_video(
+        &mut self,
+        w: usize,
+        h: usize,
+        fps: u32,
+        codec: VideoCodec,
+        format: PixelFormat,
+    ) -> R<()> {
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
-        set_guid(&v_out, SUB, H264)?;
+        set_guid(&v_out, SUB, kind(codec.fourcc()))?;
         set_u32(&v_out, BPS, 8_000_000)?;
         set_u32(&v_out, INT, 2)?;
         set_pair(&v_out, SIZE, w as u32, h as u32)?;
@@ -774,7 +785,7 @@ impl Mp4SinkWriter {
         self.v_stream = v_stream;
         let v_in = Self::media_type("MFCreateMediaType v_in")?;
         set_guid(&v_in, MAJOR, VID)?;
-        set_guid(&v_in, SUB, NV12)?;
+        set_guid(&v_in, SUB, kind(format.fourcc()))?;
         set_u32(&v_in, INT, 2)?;
         set_pair(&v_in, SIZE, w as u32, h as u32)?;
         set_pair(&v_in, RATE, fps, 1)?;
@@ -825,8 +836,12 @@ impl Mp4SinkWriter {
         ck(vcall!(sample, 38, i64 => dur), &format!("SetSampleDuration {tag}"))?;
         Ok(sample)
     }
-    pub fn write_video(&self, nv12: &[u8], ts: i64, dur: i64) -> R<()> {
-        let sample = Self::sample_from_bytes(nv12, ts, dur, "v")?;
+    /// Write one picture to the video stream.
+    ///
+    /// The bytes are the picture in the format the input type was set to, so
+    /// a ten bit stream carries one sixteen bit word per sample.
+    pub fn write_video(&self, picture: &[u8], ts: i64, dur: i64) -> R<()> {
+        let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
         ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
     }
     pub fn write_audio(&self, pcm: &[u8], ts: i64, dur: i64) -> R<()> {

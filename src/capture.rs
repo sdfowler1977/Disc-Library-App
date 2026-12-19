@@ -258,7 +258,13 @@ pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<Captur
         sink.open_url(&out_c)?;
 
         // Output video stream (H.264) and input video stream (NV12)
-        sink.configure_video(w, h, fps)?;
+        sink.configure_video(
+            w,
+            h,
+            fps,
+            disc_os_ffi::media_mf::VideoCodec::H264,
+            disc_os_ffi::media_mf::PixelFormat::Nv12,
+        )?;
         // Output audio stream (AAC 48kHz stereo 192kbps) and input audio stream (PCM 48kHz 16-bit stereo)
         sink.configure_audio()?;
         sink.begin_writing()?;

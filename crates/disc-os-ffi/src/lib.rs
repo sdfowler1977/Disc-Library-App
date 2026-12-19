@@ -15,5 +15,7 @@ pub mod platform_linux;
 
 #[cfg(windows)]
 pub mod media_mf;
+#[cfg(target_os = "linux")]
+pub mod media_linux;
 #[cfg(windows)]
 pub mod capture_win;
