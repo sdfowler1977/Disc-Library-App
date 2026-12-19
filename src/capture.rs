@@ -51,6 +51,73 @@ impl CaptureHandle {
     }
 }
 
+/// The capture modes the product offers on the capture page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    /// The direct capture of the selected source.
+    Window,
+    /// The hands-free recording mode of the capture engine.
+    Automatic,
+    /// The studio session mode of the capture engine.
+    Studio,
+}
+
+impl CaptureMode {
+    /// The label the mode row shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Window => "Window",
+            CaptureMode::Automatic => "Automatic",
+            CaptureMode::Studio => "Studio",
+        }
+    }
+
+    /// Every mode, in the order the mode row shows them.
+    pub fn all() -> [CaptureMode; 3] {
+        [
+            CaptureMode::Window,
+            CaptureMode::Automatic,
+            CaptureMode::Studio,
+        ]
+    }
+
+    /// The capture engine mode this product mode runs, when it runs one.
+    pub fn engine_mode(self) -> Option<crate::screen_capture::engine::EngineMode> {
+        match self {
+            CaptureMode::Window => None,
+            CaptureMode::Automatic => Some(crate::screen_capture::engine::EngineMode::Basic),
+            CaptureMode::Studio => Some(crate::screen_capture::engine::EngineMode::Studio),
+        }
+    }
+}
+
+/// A capture the product is running: the direct capture of a source or one
+/// of the capture engine's modes.
+pub enum ActiveCapture {
+    /// The direct capture of the selected source.
+    Window(CaptureHandle),
+    /// One of the capture engine's modes.
+    Engine(crate::screen_capture::engine::CaptureHandle),
+}
+
+impl ActiveCapture {
+    /// The number of frames captured so far.
+    pub fn frames(&self) -> u64 {
+        match self {
+            ActiveCapture::Window(handle) => handle.frames(),
+            ActiveCapture::Engine(handle) => handle.frames(),
+        }
+    }
+
+    /// How long the capture has been running.
+    pub fn elapsed(&self) -> Duration {
+        match self {
+            ActiveCapture::Window(handle) => handle.elapsed(),
+            ActiveCapture::Engine(handle) => handle.elapsed(),
+        }
+    }
+}
+
 /// Convert BGRA8888 (top-down, w*h*4) to NV12 (Y plane w*h + interleaved UV plane w*h/2).
 pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut [u8]) {
     let y_len = w * h;

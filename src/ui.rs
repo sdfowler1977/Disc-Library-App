@@ -70,11 +70,12 @@ struct App {
     notice_tx: Sender<String>,
     notice_rx: Receiver<String>,
     search: String,
-    capture: Option<crate::capture::CaptureHandle>,
+    capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
     cap_is_tv: bool,
+    cap_mode: crate::capture::CaptureMode,
     adv_open: bool,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
@@ -133,6 +134,7 @@ impl App {
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
             cap_is_tv: false,
+            cap_mode: crate::capture::CaptureMode::Window,
             adv_open: false,
             serve: None,
         };

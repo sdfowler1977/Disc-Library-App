@@ -1,4 +1,19 @@
 impl App {
+    /// What the selected capture mode records, in one line.
+    fn mode_hint(&self) -> &'static str {
+        match self.cap_mode {
+            crate::capture::CaptureMode::Window => {
+                "Ready. Uses DXGI Desktop Duplication + WASAPI + Media Foundation H.264/AAC."
+            }
+            crate::capture::CaptureMode::Automatic => {
+                "Ready. The engine follows the picture on the focused monitor and stops itself when it ends."
+            }
+            crate::capture::CaptureMode::Studio => {
+                "Ready. The studio composites its scene on the primary display and records the picture."
+            }
+        }
+    }
+
     fn overlay(&mut self, c: &mut Canvas, w: i32, h: i32) {
         self.hits.clear();
         for p in c.data() {
@@ -10,6 +25,8 @@ impl App {
             654
         } else if self.page == Page::Preview {
             548
+        } else if self.page == Page::Capture {
+            540
         } else {
             504
         };
@@ -62,6 +79,20 @@ impl App {
             self.btn(c, x + 112, t + 302, 130, 32, "cap_cat:movie", "Movies", if !self.cap_is_tv { 2 } else { 0 });
             self.btn(c, x + 252, t + 302, 130, 32, "cap_cat:tv", "TV Shows", if self.cap_is_tv { 2 } else { 0 });
 
+            c.txt(x, t + 350, 110, "Mode:", 14, true, WHITE);
+            for (i, mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
+                self.btn(
+                    c,
+                    x + 112 + i as i32 * 130,
+                    t + 344,
+                    124,
+                    32,
+                    &format!("cap_mode:{}", mode.label().to_lowercase()),
+                    mode.label(),
+                    if self.cap_mode == mode { 2 } else { 0 },
+                );
+            }
+
             let target_dir = if !self.cfg.dest.is_empty() {
                 let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
                 if self.cap_is_tv { lib.tv } else { lib.movies }
@@ -69,26 +100,26 @@ impl App {
                 home()
             };
             let dest_label = format!("Destination: {}", target_dir.display());
-            c.txt(x, t + 346, s, &dest_label, 13, false, SOFT);
+            c.txt(x, t + 390, s, &dest_label, 13, false, SOFT);
 
             if let Some(ref cap) = self.capture {
                 let secs = cap.elapsed().as_secs();
                 let frames = cap.frames();
                 c.txt(
                     x,
-                    t + 378,
+                    t + 422,
                     s,
                     &format!("Recording {:02}:{:02}   ({frames} frames)", secs / 60, secs % 60),
                     16,
                     true,
                     CYAN,
                 );
-                self.btn(c, x, t + 422, 180, 42, "capture_toggle", "Stop capture", 1);
+                self.btn(c, x, t + 458, 180, 42, "capture_toggle", "Stop capture", 1);
             } else {
-                c.txt(x, t + 378, s, "Ready. Uses DXGI Desktop Duplication + WASAPI + Media Foundation H.264/AAC.", 13, false, SOFT);
-                self.btn(c, x, t + 422, 180, 42, "capture_toggle", "Start capture", 1);
+                c.txt(x, t + 422, s, self.mode_hint(), 13, false, SOFT);
+                self.btn(c, x, t + 458, 180, 42, "capture_toggle", "Start capture", 1);
             }
-            self.btn(c, x + s - 125, t + 422, 125, 42, "close", "Close", 0);
+            self.btn(c, x + s - 125, t + 458, 125, 42, "close", "Close", 0);
             return;
         }
         if self.page == Page::Quality {
@@ -675,32 +706,49 @@ impl App {
             "cap_cat:tv" => {
                 self.cap_is_tv = true;
             }
+            "cap_mode:window" => {
+                self.cap_mode = crate::capture::CaptureMode::Window;
+            }
+            "cap_mode:automatic" => {
+                self.cap_mode = crate::capture::CaptureMode::Automatic;
+            }
+            "cap_mode:studio" => {
+                self.cap_mode = crate::capture::CaptureMode::Studio;
+            }
             "capture_toggle" => {
                 if let Some(handle) = self.capture.take() {
-                    match handle.stop() {
-                        Ok(summary) => {
+                    let finished = match handle {
+                        crate::capture::ActiveCapture::Window(handle) => {
+                            handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                        }
+                        crate::capture::ActiveCapture::Engine(handle) => {
+                            handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                        }
+                    };
+                    match finished {
+                        Ok((output, frames, duration_ms, backend)) => {
                             let title = {
                                 let t = self.cap_title.trim();
                                 if t.is_empty() { "Stream Capture".to_string() } else { t.to_string() }
                             };
-                            let mut j = Job::new(summary.output.clone(), None);
+                            let mut j = Job::new(output.clone(), None);
                             j.name = title;
                             j.phase = "Saved".into();
                             j.pct = 1.0;
-                            j.saved = summary.output.clone();
+                            j.saved = output.clone();
                             j.note = format!(
                                 "Stream capture ({} frames, {:.1}s, {})",
-                                summary.frames,
-                                summary.duration_ms as f64 / 1000.0,
-                                summary.backend
+                                frames,
+                                duration_ms as f64 / 1000.0,
+                                backend
                             );
                             let _ = j.persist();
                             self.jobs.insert(0, j);
                             self.status = format!(
                                 "Saved capture {} ({} frames, {:.1}s)",
-                                summary.output.display(),
-                                summary.frames,
-                                summary.duration_ms as f64 / 1000.0
+                                output.display(),
+                                frames,
+                                duration_ms as f64 / 1000.0
                             );
                         }
                         Err(e) => {
@@ -718,23 +766,50 @@ impl App {
                     let raw_title = self.cap_title.trim();
                     let safe_title = clean(if raw_title.is_empty() { "Stream Capture" } else { raw_title });
                     let base_name = if safe_title.is_empty() { "Stream Capture".to_string() } else { safe_title };
-                    let candidate = out_dir.join(format!("{base_name}.mp4"));
-                    let out_file = if candidate.exists() {
-                        out_dir.join(format!("{base_name}-{}.mp4", id()))
-                    } else {
-                        candidate
-                    };
-                    let src = self
-                        .cap_sources
-                        .get(self.cap_idx)
-                        .cloned()
-                        .unwrap_or(crate::capture::CaptureSource {
-                            id: "monitor:0".into(),
-                            label: "Primary Display — DXGI".into(),
-                            hwnd: 0,
-                        });
-                    self.capture = Some(crate::capture::start_capture(&src, out_file, 30)?);
-                    self.status = format!("Capturing {} [{}]...", src.label, src.id);
+                    match self.cap_mode {
+                        crate::capture::CaptureMode::Window => {
+                            let candidate = out_dir.join(format!("{base_name}.mp4"));
+                            let out_file = if candidate.exists() {
+                                out_dir.join(format!("{base_name}-{}.mp4", id()))
+                            } else {
+                                candidate
+                            };
+                            let src = self
+                                .cap_sources
+                                .get(self.cap_idx)
+                                .cloned()
+                                .unwrap_or(crate::capture::CaptureSource {
+                                    id: "monitor:0".into(),
+                                    label: "Primary Display — DXGI".into(),
+                                    hwnd: 0,
+                                });
+                            let handle = crate::capture::start_capture(&src, out_file, 30)?;
+                            self.capture = Some(crate::capture::ActiveCapture::Window(handle));
+                            self.status = format!("Capturing {} [{}]...", src.label, src.id);
+                        }
+                        mode => {
+                            let engine_mode = mode.engine_mode().ok_or("This capture mode has no engine mode")?;
+                            let settings = crate::screen_capture::config::EngineSettings::load();
+                            let settings_path = crate::screen_capture::config::EngineSettings::settings_path();
+                            // The first capture writes the settings file so the
+                            // studio choices have a home the user can edit.
+                            if !settings_path.exists() {
+                                let _ = settings.save();
+                            }
+                            let handle = crate::screen_capture::engine::start_capture(
+                                engine_mode,
+                                &settings,
+                                &out_dir,
+                                &base_name,
+                            )?;
+                            self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
+                            self.status = format!(
+                                "{} capture running. Studio settings: {}",
+                                mode.label(),
+                                settings_path.display()
+                            );
+                        }
+                    }
                 }
             }
             k if k.starts_with("cap_src:") => {
