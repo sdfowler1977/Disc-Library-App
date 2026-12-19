@@ -20,8 +20,8 @@ pub struct CaptureSummary { pub output: PathBuf, pub frames: u64, pub duration_m
 
 use std::ffi::c_void;
 
-type H = isize;
-type P = *mut c_void;
+pub(crate) type H = isize;
+pub(crate) type P = *mut c_void;
 const fn nil() -> P {
     std::ptr::null_mut()
 }
@@ -78,26 +78,26 @@ const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Rect {
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
+pub(crate) struct Rect {
+    pub(crate) l: i32,
+    pub(crate) t: i32,
+    pub(crate) r: i32,
+    pub(crate) b: i32,
 }
 
 #[repr(C)]
-struct BitmapInfoHeader {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bit_count: u16,
-    compression: u32,
-    size_image: u32,
-    x_ppm: i32,
-    y_ppm: i32,
-    clr_used: u32,
-    clr_important: u32,
+pub(crate) struct BitmapInfoHeader {
+    pub(crate) size: u32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) planes: u16,
+    pub(crate) bit_count: u16,
+    pub(crate) compression: u32,
+    pub(crate) size_image: u32,
+    pub(crate) x_ppm: i32,
+    pub(crate) y_ppm: i32,
+    pub(crate) clr_used: u32,
+    pub(crate) clr_important: u32,
 }
 
 #[repr(C)]

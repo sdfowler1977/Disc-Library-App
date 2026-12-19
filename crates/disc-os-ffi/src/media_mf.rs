@@ -88,7 +88,7 @@ impl Drop for Session {
     }
 }
 #[derive(Default)]
-pub struct C(P);
+pub struct C(pub(crate) P);
 macro_rules! invoke {($o:expr,$i:expr $(,$t:ty => $v:expr)*)=>{{
 let ptr=$o.0;
 let f:unsafe extern "system" fn(P,$($t),*)->i32=unsafe{std::mem::transmute(*(*(ptr as *const *const P)).add($i))};
