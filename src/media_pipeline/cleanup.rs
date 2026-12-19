@@ -14,6 +14,12 @@
 //!
 //! Every threshold is a fraction of the full sample range, so a setting of
 //! zero leaves the picture untouched.
+//!
+//! When the codec side data of the picture is available, the deblocking
+//! strength is modulated per block: a block the encoder quantized coarsely
+//! takes a stronger deblocker, and a block that moves takes a weaker one.
+
+use super::h264_deblock::CodecSideData;
 
 /// How much clean-up to apply to the decoded pictures.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,6 +116,131 @@ impl Cleaned {
     }
 }
 
+/// The per-block deblock strength modulation that the codec side data
+/// produces.
+///
+/// The map holds one strength per coded block of the picture. The strength
+/// scales the thresholds of every deblock boundary the block covers: above
+/// one the deblocker runs stronger on that block, below one it runs weaker.
+pub struct StrengthMap {
+    across: usize,
+    down: usize,
+    block_w: usize,
+    block_h: usize,
+    scale: Vec<f64>,
+}
+
+impl StrengthMap {
+    /// The strength that applies to the coded block at (bx, by). Blocks past
+    /// the grid take the strength of the nearest block.
+    pub fn block_scale(&self, bx: usize, by: usize) -> f64 {
+        if self.scale.is_empty() {
+            return 1.0;
+        }
+        let bx = bx.min(self.across - 1);
+        let by = by.min(self.down - 1);
+        self.scale[by * self.across + bx]
+    }
+}
+
+/// The strength gained or lost per quantizer step away from the picture's
+/// median quantizer.
+const QP_STRENGTH_STEP: f64 = 0.05;
+/// The quantizer deviation, in steps, at which the strength reaches its
+/// bounds.
+const QP_DEVIATION_MIN: f64 = 10.0;
+const QP_DEVIATION_MAX: f64 = 15.0;
+/// The motion, in samples per frame, beyond which the deblocker is
+/// attenuated.
+const MOTION_ATTENUATION_START: f64 = 2.0;
+/// The strength lost per sample of motion beyond the start.
+const MOTION_ATTENUATION_STEP: f64 = 0.1;
+/// The bounds of the per-block strength: no block is left completely
+/// unfiltered, and no block is pushed past the strongest level's own
+/// thresholds.
+const STRENGTH_FLOOR: f64 = 0.5;
+const STRENGTH_CEILING: f64 = 1.75;
+
+/// Build the per-block strength modulation from the codec side data.
+///
+/// The quantization map says how coarsely the encoder coded each block. A
+/// block quantized more coarsely than the picture's median quantizer carries
+/// more blocking and ringing, so it takes a stronger deblocker; a block
+/// quantized more finely takes a weaker one. The motion vector field says
+/// which blocks move: the deblocker would smear motion across an edge, so a
+/// block that moves takes a weaker deblocker. An intra block carries no
+/// motion to smear, so its strength follows the quantizer map alone.
+pub fn strength_map(side: &CodecSideData) -> StrengthMap {
+    let mut quantizers: Vec<f64> = side.qp.iter().map(|&qp| qp as f64).collect();
+    let baseline = middle(&mut quantizers).round() as i32;
+    let count = side.across * side.down;
+    let mut scale = Vec::with_capacity(count);
+    for index in 0..count {
+        let deviation = i32::from(side.qp[index]) - baseline;
+        let mut strength =
+            1.0 + QP_STRENGTH_STEP * (deviation as f64).clamp(-QP_DEVIATION_MIN, QP_DEVIATION_MAX);
+        if !side.intra[index] {
+            let (dx, dy) = side.mv[index];
+            let motion = i32::from(dx).abs().max(i32::from(dy).abs()) as f64 / 4.0;
+            if motion > MOTION_ATTENUATION_START {
+                strength *= (1.0 - MOTION_ATTENUATION_STEP * (motion - MOTION_ATTENUATION_START))
+                    .max(STRENGTH_FLOOR);
+            }
+        }
+        scale.push(strength.clamp(STRENGTH_FLOOR, STRENGTH_CEILING));
+    }
+    StrengthMap {
+        across: side.across,
+        down: side.down,
+        block_w: side.block_w.max(1),
+        block_h: side.block_h.max(1),
+        scale,
+    }
+}
+
+/// The strength that applies to the boundary between two neighbouring
+/// samples: the average of the strengths of the coded blocks that cover the
+/// two sides. A chroma sample covers two luma samples in each direction, so
+/// a chroma boundary is taken at twice its coordinates.
+fn boundary_scale(
+    map: &StrengthMap,
+    p_x: usize,
+    p_y: usize,
+    q_x: usize,
+    q_y: usize,
+    chroma: bool,
+) -> f64 {
+    let step = if chroma { 2 } else { 1 };
+    let p = map.block_scale(p_x * step / map.block_w, p_y * step / map.block_h);
+    let q = map.block_scale(q_x * step / map.block_w, q_y * step / map.block_h);
+    (p + q) / 2.0
+}
+
+/// The deblock thresholds of one boundary, modulated by the strength of the
+/// coded blocks that cover the two samples either side of it.
+fn boundary_thresholds(
+    map: Option<&StrengthMap>,
+    level: (f64, f64, f64, f64),
+    p_x: usize,
+    p_y: usize,
+    q_x: usize,
+    q_y: usize,
+    chroma: bool,
+) -> (i32, i32, i32, i32) {
+    let scale = match map {
+        Some(map) => boundary_scale(map, p_x, p_y, q_x, q_y, chroma),
+        None => 1.0,
+    };
+    // A strength of one reproduces the plain level exactly, so a picture
+    // without side data is filtered the way it always was.
+    (
+        (level.0 * 255.0 * scale).round() as i32,
+        (level.1 * 255.0 * scale).round() as i32,
+        (level.2 * 255.0 * scale).round() as i32,
+        (level.3 * 255.0 * scale).round() as i32,
+    )
+}
+
 /// Run the clean-up over one picture.
 ///
 /// The temporal state carries the previous picture so the denoiser can look
@@ -123,12 +254,41 @@ pub fn clean(
     height: usize,
     state: &mut TemporalState,
 ) -> Cleaned {
+    clean_with_side_data(cleanup, luma, cb, cr, width, height, state, None)
+}
+
+/// Run the clean-up over one picture with the codec side data modulating
+/// the deblocking pass.
+///
+/// The codec side data says how the encoder coded each block of the picture:
+/// the quantizer it used and the motion its blocks carry. The deblocking
+/// pass runs stronger on the blocks the encoder quantized coarsely and
+/// weaker on the blocks that move. The denoise, deband and sharpen stages
+/// keep the picture-wide strengths. Passing no side data leaves the
+/// deblocking pass at its picture-wide strength.
+pub fn clean_with_side_data(
+    cleanup: &Cleanup,
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    state: &mut TemporalState,
+    side: Option<&CodecSideData>,
+) -> Cleaned {
     if cleanup.is_empty() {
         return Cleaned::from_planes(luma, cb, cr);
     }
+    let map = side.map(strength_map);
     let mut out = Cleaned::from_planes(luma, cb, cr);
     if cleanup.block > 0 {
-        deblock_weak(&mut out, width, height, BLOCK_LEVELS[cleanup.block]);
+        deblock_weak(
+            &mut out,
+            width,
+            height,
+            BLOCK_LEVELS[cleanup.block],
+            map.as_ref(),
+        );
     }
     if cleanup.denoise_luma > 0.0 || cleanup.denoise_temporal > 0.0 {
         denoise(cleanup, &mut out, width, height, state);
@@ -148,17 +308,18 @@ pub fn clean(
 /// where the blocks meet. Only the pixels either side of the boundary are
 /// touched, and only when the step across it is small enough to be an
 /// artefact rather than a real edge.
-fn deblock_weak(out: &mut Cleaned, width: usize, height: usize, level: (f64, f64, f64, f64)) {
-    let (alpha_f, beta_f, gamma_f, delta_f) = level;
+fn deblock_weak(
+    out: &mut Cleaned,
+    width: usize,
+    height: usize,
+    level: (f64, f64, f64, f64),
+    map: Option<&StrengthMap>,
+) {
+    let (alpha_f, _, _, _) = level;
     let alpha = (alpha_f * 255.0).round() as i32;
-    let beta = (beta_f * 255.0).round() as i32;
-    let gamma = (gamma_f * 255.0).round() as i32;
-    let delta = (delta_f * 255.0).round() as i32;
     if alpha <= 0 {
         return;
     }
-    let chroma_alpha = alpha / 2;
-    let chroma_beta = beta / 2;
 
     // The vertical boundaries.
     for edge in (8..width).step_by(8) {
@@ -174,6 +335,8 @@ fn deblock_weak(out: &mut Cleaned, width: usize, height: usize, level: (f64, f64
                 i32::from(out.luma[i + 1]),
                 i32::from(out.luma[i + 2]),
             );
+            let (alpha, beta, gamma, delta) =
+                boundary_thresholds(map, level, edge - 1, row, edge, row, false);
             if let Some((new_p0, new_q0, new_p1, new_q1)) =
                 weak_edge(p0, q0, p1, q1, p2, q2, alpha, beta, gamma, delta)
             {
@@ -199,6 +362,8 @@ fn deblock_weak(out: &mut Cleaned, width: usize, height: usize, level: (f64, f64
                 i32::from(out.luma[i + width]),
                 i32::from(out.luma[i + 2 * width]),
             );
+            let (alpha, beta, gamma, delta) =
+                boundary_thresholds(map, level, col, edge - 1, col, edge, false);
             if let Some((new_p0, new_q0, new_p1, new_q1)) =
                 weak_edge(p0, q0, p1, q1, p2, q2, alpha, beta, gamma, delta)
             {
@@ -224,6 +389,13 @@ fn deblock_weak(out: &mut Cleaned, width: usize, height: usize, level: (f64, f64
                 let q0 = i32::from(chroma_at(&out, plane, i + 1));
                 let p1 = i32::from(chroma_at(&out, plane, i.saturating_sub(2)));
                 let q1 = i32::from(chroma_at(&out, plane, i + 2));
+                // The chroma thresholds are half the modulated luma
+                // thresholds, which is what keeps a picture without side
+                // data at the thresholds it has always been filtered with.
+                let (alpha, beta, _, _) =
+                    boundary_thresholds(map, level, edge - 1, row, edge, row, true);
+                let chroma_alpha = alpha / 2;
+                let chroma_beta = beta / 2;
                 if (p0 - q0).abs() >= chroma_alpha
                     || (p1 - p0).abs() >= chroma_beta
                     || (q1 - q0).abs() >= chroma_beta
@@ -253,7 +425,7 @@ pub fn deblock_levels(luma: &[u8], width: usize, height: usize) -> Vec<u8> {
             cb: Vec::new(),
             cr: Vec::new(),
         };
-        deblock_weak(&mut picture, width, height, level);
+        deblock_weak(&mut picture, width, height, level, None);
         planes.push(picture.luma);
     }
     let mut out = vec![0u8; width * height * planes.len()];
@@ -1011,6 +1183,7 @@ fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::h264_deblock::{extract_side_data, MbDeblockInfo};
 
     fn plane(width: usize, height: usize, value: u8) -> Vec<u8> {
         vec![value; width * height]
@@ -1103,7 +1276,7 @@ mod tests {
         let (w, h) = (64, 64);
         let mut out = picture(w, h);
         let before = out.luma.clone();
-        deblock_weak(&mut out, w, h, BLOCK_LEVELS[1]);
+        deblock_weak(&mut out, w, h, BLOCK_LEVELS[1], None);
         assert_eq!(out.luma, before);
     }
 
@@ -1116,7 +1289,7 @@ mod tests {
                 out.luma[row * w + col] = 104;
             }
         }
-        deblock_weak(&mut out, w, h, BLOCK_LEVELS[1]);
+        deblock_weak(&mut out, w, h, BLOCK_LEVELS[1], None);
         let step = i32::from(out.luma[32]) - i32::from(out.luma[31]);
         assert!(step < 4, "the step across the boundary should be smaller: {step}");
         assert!(step >= 0, "the step should not be reversed: {step}");
@@ -1134,7 +1307,7 @@ mod tests {
                 out.luma[row * w + col] = 220;
             }
         }
-        deblock_weak(&mut out, w, h, BLOCK_LEVELS[3]);
+        deblock_weak(&mut out, w, h, BLOCK_LEVELS[3], None);
         assert_eq!(out.luma[31], 30);
         assert_eq!(out.luma[32], 220);
     }
@@ -1554,6 +1727,124 @@ mod tests {
         assert_eq!(balanced.block, 0);
         assert_eq!(balanced.denoise_luma, 1.25);
         assert_eq!(balanced.sharpen, 0.12);
+    }
+
+    #[test]
+    fn the_side_data_strength_follows_the_quantizer_map() {
+        let blocks = vec![
+            MbDeblockInfo { is_intra: false, qp: 20, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 40, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() },
+        ];
+        let side = extract_side_data(32, 32, 16, 16, &blocks);
+        let map = strength_map(&side);
+        // The median quantizer of the picture is 30, so the coarsely coded
+        // block takes the strongest deblocker of the three and the finely
+        // coded block the weakest, and every strength stays inside the
+        // bounds.
+        let fine = map.block_scale(0, 0);
+        let median = map.block_scale(1, 0);
+        let coarse = map.block_scale(0, 1);
+        assert!(fine < median, "a finely coded block must take a weaker deblocker");
+        assert!(median < coarse, "a coarsely coded block must take a stronger deblocker");
+        assert!((STRENGTH_FLOOR..=STRENGTH_CEILING).contains(&fine));
+        assert!((STRENGTH_FLOOR..=STRENGTH_CEILING).contains(&coarse));
+    }
+
+    #[test]
+    fn the_motion_of_a_block_attenuates_its_strength() {
+        let still = MbDeblockInfo { is_intra: false, qp: 30, ..MbDeblockInfo::default() };
+        let moving = MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (24, 0), ..MbDeblockInfo::default() };
+        let far = MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (200, 200), ..MbDeblockInfo::default() };
+        let side = extract_side_data(48, 16, 16, 16, &[still, moving, far]);
+        let map = strength_map(&side);
+        // All three blocks carry the same quantizer, so the quantizer map
+        // gives them the same strength; the one that moves takes a weaker
+        // deblocker, and the attenuation reaches the floor and no further.
+        let base = map.block_scale(0, 0);
+        let moved = map.block_scale(1, 0);
+        let far_moved = map.block_scale(2, 0);
+        assert!(moved < base, "a moving block must take a weaker deblocker");
+        assert!(moved > STRENGTH_FLOOR, "six samples of motion must not reach the floor");
+        assert_eq!(far_moved, STRENGTH_FLOOR, "the attenuation must stop at the floor");
+        // An intra block carries no motion to smear, so its strength follows
+        // the quantizer map alone even when a stale vector sits in the field.
+        let intra = MbDeblockInfo { is_intra: true, qp: 30, mv_l0: (24, 0), ..MbDeblockInfo::default() };
+        let side = extract_side_data(32, 16, 16, 16, &[still, intra]);
+        let map = strength_map(&side);
+        assert_eq!(map.block_scale(1, 0), map.block_scale(0, 0));
+    }
+
+    #[test]
+    fn the_modulated_deblock_is_stronger_where_the_quantizer_is_coarse() {
+        let (w, h) = (64, 64);
+        // A picture with a four-code-value step at every sixteen samples,
+        // the blocking the deblocker exists to take out.
+        let mut luma = plane(w, h, 100);
+        for row in 0..h {
+            for col in 0..w {
+                luma[row * w + col] = if col % 16 < 8 { 100 } else { 104 };
+            }
+        }
+        let chroma = plane(w / 2, h / 2, 128);
+        // The quantizer map makes the first column of blocks finely coded,
+        // the middle columns median and the last column coarsely coded.
+        let mut blocks = Vec::new();
+        for _by in 0..4 {
+            for bx in 0..4 {
+                let qp = match bx {
+                    0 => 20,
+                    1 | 2 => 35,
+                    _ => 50,
+                };
+                blocks.push(MbDeblockInfo { is_intra: false, qp, ..MbDeblockInfo::default() });
+            }
+        }
+        let side = extract_side_data(w, h, 16, 16, &blocks);
+        let cleanup = Cleanup {
+            block: 2,
+            ..Cleanup::default()
+        };
+        let mut state = TemporalState::default();
+        let out =
+            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut state, Some(&side));
+
+        // The step inside the finely coded block is left alone: its weakened
+        // deblocker no longer reaches it.
+        assert_eq!(out.luma[7], 100);
+        assert_eq!(out.luma[8], 104);
+        // The step inside the coarsely coded block is taken out.
+        assert_eq!(i32::from(out.luma[55]) - i32::from(out.luma[56]), 0);
+        // Without the side data the finely coded block is filtered too.
+        let mut plain_state = TemporalState::default();
+        let plain =
+            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut plain_state, None);
+        assert_eq!(plain.luma[7], 102);
+        assert_eq!(plain.luma[8], 102);
+    }
+
+    #[test]
+    fn the_clean_without_side_data_is_the_clean_that_was() {
+        let (w, h) = (64, 32);
+        let cleanup = Cleanup {
+            block: 2,
+            denoise_luma: 1.0,
+            denoise_temporal: 2.0,
+            deband: 0.006,
+            sharpen: 0.12,
+            ..Cleanup::default()
+        };
+        let luma = still(w, h, 7);
+        let chroma = plane(w / 2, h / 2, 128);
+        let mut plain_state = TemporalState::default();
+        let mut none_state = TemporalState::default();
+        let plain = clean(&cleanup, &luma, &chroma, &chroma, w, h, &mut plain_state);
+        let with_none =
+            clean_with_side_data(&cleanup, &luma, &chroma, &chroma, w, h, &mut none_state, None);
+        assert_eq!(plain.luma, with_none.luma);
+        assert_eq!(plain.cb, with_none.cb);
+        assert_eq!(plain.cr, with_none.cr);
     }
 }
 
