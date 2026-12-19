@@ -221,11 +221,19 @@ pub fn resample(frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
     let xt = build_axis(plan.sw, plan.ow, kernel);
     let yt = build_axis(plan.sh, plan.oh, kernel);
     let mut out = vec![0u8; plan.out_bytes()];
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(plan.oh);
+    // The worker count follows the cores the machine has and the resident
+    // memory the policy allows, measured against the working set of one
+    // band: the band it writes and the source rows it keeps resampled.
+    let topology = sr_engine::SrTopology::discover();
+    let taps = (0..plan.oh)
+        .map(|j| yt.range(j).1 - yt.range(j).0)
+        .max()
+        .unwrap_or(1);
+    let rows = plan.oh.div_ceil(topology.cores.min(plan.oh).max(1));
+    let bytes_per_worker = rows * plan.ow * 3
+        + (rows * taps + taps) * plan.ow * 3 * std::mem::size_of::<f32>()
+        + plan.ow * 3 * std::mem::size_of::<f32>();
+    let workers = topology.workers(plan.oh, bytes_per_worker).min(plan.oh);
     if workers <= 1 {
         render_band(frame, plan, &xt, &yt, 0, plan.oh, &mut out);
         return Ok(out);
@@ -325,11 +333,12 @@ fn horizontal_row(src: &[u8], sw: usize, row: usize, xt: &Axis, dw: usize) -> Ve
 /// enlargement. Borders clamp, so no edge handling is invented.
 pub fn denoise(frame: &[u8], w: usize, h: usize) -> R<Vec<u8>> {
     let mut out = vec![0u8; frame.len()];
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(h);
+    // The worker count follows the cores the machine has and the resident
+    // memory the policy allows, measured against the band one worker holds.
+    let topology = sr_engine::SrTopology::discover();
+    let rows = h.div_ceil(topology.cores.min(h).max(1));
+    let bytes_per_worker = rows * w * 3;
+    let workers = topology.workers(h, bytes_per_worker).min(h);
     if workers <= 1 || h <= 2 {
         denoise_band(frame, w, h, 0, h, &mut out);
         return Ok(out);
@@ -402,11 +411,14 @@ pub fn sharpen(frame: &mut [u8], w: usize, h: usize) -> R<()> {
 /// The per-pixel luma detail: luminance minus its 3x3 binomial blur. Bands
 /// are computed with a one-row halo, so band seams carry no visible step.
 fn detail_planes(frame: &[u8], w: usize, h: usize) -> R<Vec<f32>> {
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(h);
+    // The worker count follows the cores the machine has and the resident
+    // memory the policy allows: no fixed ceiling stands between the frame
+    // and the machine, and the rows one worker holds are measured against
+    // the memory ceiling.
+    let topology = sr_engine::SrTopology::discover();
+    let rows = h.div_ceil(topology.cores.min(h).max(1));
+    let bytes_per_worker = 3 * (rows + 2) * w * std::mem::size_of::<f32>();
+    let workers = topology.workers(h, bytes_per_worker).min(h);
     if workers <= 1 || h <= 2 {
         return Ok(band_detail(frame, w, h, 0, h));
     }
@@ -636,6 +648,14 @@ pub enum Route {
     Software,
 }
 
+/// The difference, in levels, the integer path may differ from the float
+/// path before the engine prefers the float path.
+const INTEGER_BUDGET: f32 = 1.0;
+
+/// How strongly the temporal accumulator trusts the frame it carried
+/// forward where nothing in the new frame moves.
+const TEMPORAL_STRENGTH: f32 = 0.75;
+
 /// The upscale engine: one plan, one frame contract, three possible paths.
 /// The configured route runs first; when it fails the next route takes the
 /// frame and `describe` says so truthfully.
@@ -649,6 +669,13 @@ pub struct Engine {
     failures: u32,
     note: String,
     os_accel: String,
+    /// The memory of the frames the engine has already seen. It takes the
+    /// flicker a single frame cannot see out of the sequence.
+    temporal: sr_engine::TemporalAccumulator,
+    /// How the built-in model runs.
+    execution: sr_engine::Execution,
+    /// The difference the measured execution paths showed on the probe.
+    deviation: f32,
 }
 
 impl Engine {
@@ -679,6 +706,10 @@ impl Engine {
         } else {
             Route::Software
         };
+        let (execution, deviation) = match &model {
+            Some(model) => measure_execution(model),
+            None => (sr_engine::Execution::Float, 0.0),
+        };
         Ok(Self {
             plan,
             backend,
@@ -689,6 +720,9 @@ impl Engine {
             failures: 0,
             note: String::new(),
             os_accel: disc_os_ffi::accel::summary(),
+            temporal: sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH),
+            execution,
+            deviation,
         })
     }
 
@@ -702,7 +736,7 @@ impl Engine {
         self.plan
     }
 
-    /// One frame through the full chain: denoise, upscale, sharpen.
+    /// One frame through the full chain: denoise, upscale, stabilise, sharpen.
     pub fn upscale_frame(&mut self, rgb: &[u8]) -> R<Vec<u8>> {
         if rgb.len() != self.plan.frame_bytes() {
             return Err(format!(
@@ -717,6 +751,12 @@ impl Engine {
             rgb.to_vec()
         };
         let mut out = self.upscale_raw(&frame)?;
+        // The temporal accumulator folds the frame into the one it carried
+        // forward, so the flicker of a sequence is taken out while the
+        // detail of this frame is kept.
+        out = self
+            .temporal
+            .accumulate(&out, self.plan.ow, self.plan.oh);
         if self.sharpen {
             sharpen(&mut out, self.plan.ow, self.plan.oh)?;
         }
@@ -742,13 +782,23 @@ impl Engine {
             }
         }
         if let Some(model) = &self.model {
-            match model.upscale_rgb24(
-                frame,
-                self.plan.sw,
-                self.plan.sh,
-                self.plan.ow,
-                self.plan.oh,
-            ) {
+            let scaled = match self.execution {
+                sr_engine::Execution::Float => model.upscale_rgb24(
+                    frame,
+                    self.plan.sw,
+                    self.plan.sh,
+                    self.plan.ow,
+                    self.plan.oh,
+                ),
+                sr_engine::Execution::Integer => model.upscale_rgb24_int8(
+                    frame,
+                    self.plan.sw,
+                    self.plan.sh,
+                    self.plan.ow,
+                    self.plan.oh,
+                ),
+            };
+            match scaled {
                 Ok(out) => {
                     if self.route == Route::Model {
                         self.note.clear();
@@ -789,12 +839,122 @@ impl Engine {
         if self.sharpen {
             filters.push("sharpening on");
         }
+        filters.push("temporal stabilisation on");
         if !filters.is_empty() {
             text.push_str(&format!(" · {}", filters.join(", ")));
+        }
+        if let Some(model) = &self.model {
+            let plan = model.kernel_plan();
+            let weights = match self.execution {
+                sr_engine::Execution::Float => "float weights",
+                sr_engine::Execution::Integer => "integer weights",
+            };
+            text.push_str(&format!(
+                " · {weights} (measured difference {0:.2} levels)",
+                self.deviation
+            ));
+            let layout = match plan.layers.first().map(|layer| layer.weight_layout) {
+                Some(sr_engine::WeightLayout::SignedBytesChannels) => {
+                    "byte weights per output channel"
+                }
+                None => "no layers",
+            };
+            let bits = plan
+                .layers
+                .first()
+                .map(|layer| layer.activation_bits)
+                .unwrap_or(0);
+            let count = plan.layers.len();
+            let layers = if count == 1 { "layer" } else { "layers" };
+            text.push_str(&format!(
+                " · {count} {layers}, {} to {} channels, {layout}, {bits}-bit activations",
+                plan.in_channels, plan.out_channels
+            ));
         }
         text.push_str(&format!(" · {}", self.os_accel));
         text
     }
+}
+
+/// Check the integer plan of a model before the engine trusts the integer
+/// path: the weight scales must be there and sound, and the plan must
+/// describe the model the engine holds.
+fn plan_is_sound(model: &sr_engine::SrModel, plan: &sr_engine::KernelPlan) -> bool {
+    if plan.scale != model.scale || plan.in_channels != model._in_channels {
+        return false;
+    }
+    if plan.layers.is_empty() {
+        return false;
+    }
+    // The layers must form one chain: every layer reads what the layer
+    // before it wrote.
+    let mut previous = plan.in_channels;
+    for layer in &plan.layers {
+        if layer.in_channels != previous {
+            return false;
+        }
+        previous = layer.out_channels;
+        if layer.weight_layout != sr_engine::WeightLayout::SignedBytesChannels {
+            return false;
+        }
+        if layer.activation_bits != 8 {
+            return false;
+        }
+        if layer.weight_scales.len() != layer.out_channels {
+            return false;
+        }
+        if layer
+            .weight_scales
+            .iter()
+            .any(|scale| !scale.is_finite() || *scale <= 0.0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Measure the two execution paths of a model against each other on a
+/// probe frame, and pick the path that stays inside the budget. The
+/// measurement is reported, never assumed.
+fn measure_execution(model: &sr_engine::SrModel) -> (sr_engine::Execution, f32) {
+    let plan = model.kernel_plan();
+    if !plan_is_sound(model, &plan) {
+        return (sr_engine::Execution::Float, 0.0);
+    }
+    let (w, h) = (16usize, 16usize);
+    let probe = probe_frame(w, h);
+    let (ow, oh) = (w * model.scale, h * model.scale);
+    let (Ok(float), Ok(integer)) = (
+        model.upscale_rgb24(&probe, w, h, ow, oh),
+        model.upscale_rgb24_int8(&probe, w, h, ow, oh),
+    ) else {
+        return (sr_engine::Execution::Float, 0.0);
+    };
+    let mut worst = 0.0f32;
+    for (a, b) in float.iter().zip(integer.iter()) {
+        worst = worst.max((*a as f32 - *b as f32).abs());
+    }
+    if worst <= INTEGER_BUDGET {
+        (sr_engine::Execution::Integer, worst)
+    } else {
+        (sr_engine::Execution::Float, worst)
+    }
+}
+
+/// A probe frame that covers the whole range of levels, so the measurement
+/// of the two execution paths sees a representative spread.
+fn probe_frame(w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let base = (y * w + x) * 3;
+            out[base] = ((x * 255) / w.max(1)) as u8;
+            out[base + 1] = ((y * 255) / h.max(1)) as u8;
+            out[base + 2] = (((x + y) * 255) / (w + h).max(1)) as u8;
+        }
+    }
+    out
 }
 
 /// One-shot file job: read one or more raw RGB24 frames, upscale them through
