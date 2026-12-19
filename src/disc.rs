@@ -387,44 +387,71 @@ fn small(path: &Path) -> Option<Vec<u8>> {
     f.take(16_777_216).read_to_end(&mut b).ok()?;
     Some(b)
 }
-fn playlist(p: &Path, root: &Path) -> Option<Title> {
-    let b = small(p)?;
-    if !b.starts_with(b"MPLS") {
+/// The Blu-ray title of one playlist of a disc.
+fn blu_ray_title(path: &Path, bdmv: &crate::bdmv_reader::BdmvRoot) -> Option<Title> {
+    let bytes = small(path)?;
+    let movie = crate::bdmv_reader::parse_playlist(&bytes).ok()?;
+    if movie.play_items.is_empty() {
         return None;
     }
-    let start = take(&b, 8, 4)?;
-    let count = take(&b, start + 6, 2)?;
-    if count == 0 || count > 512 {
-        return None;
+    let mut parts = Vec::new();
+    for clip in movie.clip_ids() {
+        let stream = bdmv.stream_dir().join(format!("{clip}.m2ts"));
+        let span = whole(stream.clone()).or_else(|| whole(stream.with_extension("M2TS")))?;
+        parts.push(span);
     }
-    let mut o = start + 10;
-    let mut parts = vec![];
-    let mut dur = 0;
-    for _ in 0..count {
-        let n = take(&b, o, 2)?;
-        o += 2;
-        let clip = std::str::from_utf8(b.get(o..o + 5)?).ok()?;
-        if !clip.bytes().all(|c| c.is_ascii_digit()) || b.get(o + 5..o + 9)? != b"M2TS" {
-            return None;
-        }
-        let a = take(&b, o + 12, 4)?;
-        let z = take(&b, o + 16, 4)?;
-        if z <= a {
-            return None;
-        }
-        dur += z - a;
-        let s = root.join("BDMV/STREAM").join(format!("{clip}.m2ts"));
-        parts.push(whole(s.clone()).or_else(|| whole(s.with_extension("M2TS")))?);
-        o += n;
-    }
+    let chapters = movie.chapter_positions_ms();
+    let edition = if chapters.is_empty() {
+        None
+    } else {
+        Some(Edition {
+            wide: movie.is_widescreen(),
+            duration_ms: movie.duration_ms(),
+            chapters,
+        })
+    };
     Some(Title {
-        label: format!("Playlist {}", p.file_stem()?.to_str()?),
-        edition: None,
-        secs: (dur / 45000) as u64,
+        label: format!("Playlist {}", path.file_stem()?.to_str()?),
+        edition,
+        secs: movie.duration_seconds(),
         manual: parts.len() != 1,
         parts,
         ext: "m2ts".into(),
     })
+}
+
+/// The playlists a disc names as its titles, in the order of the disc.
+fn named_playlists(bdmv: &crate::bdmv_reader::BdmvRoot) -> Vec<PathBuf> {
+    let Ok(Some(index)) = bdmv.index() else {
+        return Vec::new();
+    };
+    let mut numbers = Vec::new();
+    if let Some(first) = index.first_play.as_ref() {
+        numbers.push(first.playlist_ref);
+    }
+    numbers.extend(index.titles.iter().map(|title| title.playlist_ref));
+    let mut out = Vec::new();
+    for number in numbers {
+        let path = bdmv.playlist_dir().join(format!("{number:05}.mpls"));
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The length of a clip of a disc, as the clip information file names it.
+fn clip_seconds(bdmv: &crate::bdmv_reader::BdmvRoot, clip: &Path) -> u64 {
+    let Some(id) = clip.file_stem().and_then(|name| name.to_str()) else {
+        return 0;
+    };
+    let path = bdmv.clip_info_dir().join(format!("{id}.clpi"));
+    let Some(bytes) = small(&path) else {
+        return 0;
+    };
+    crate::bdmv_reader::parse_clip_info(&bytes)
+        .map(|info| info.duration_seconds())
+        .unwrap_or(0)
 }
 pub fn scan(root: &Path) -> R<Vec<Title>> {
     if root.is_file() {
@@ -488,34 +515,48 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             }
         }
     } else if root.join("BDMV").is_dir() {
-        if let Ok(entries) = fs::read_dir(root.join("BDMV/PLAYLIST")) {
-            for p in entries.flatten().take(4096) {
-                if let Some(t) = playlist(&p.path(), root) {
+        if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
+            // the titles the disc names, in the order the disc plays them
+            for p in named_playlists(&bdmv) {
+                if let Some(t) = blu_ray_title(&p, &bdmv) {
                     if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
                         list.push(t)
                     }
                 }
             }
+            if list.is_empty() {
+                // a disc without a title index still carries its playlists
+                for p in bdmv.playlists().unwrap_or_default() {
+                    if let Some(t) = blu_ray_title(&p, &bdmv) {
+                        if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                            list.push(t)
+                        }
+                    }
+                }
+            }
         }
         if list.is_empty() {
-            for p in fs::read_dir(root.join("BDMV/STREAM"))
-                .msg()?
-                .flatten()
-                .take(4096)
-            {
-                if p.path()
-                    .extension()
-                    .is_some_and(|x| x.eq_ignore_ascii_case("m2ts"))
-                {
-                    if let Some(s) = whole(p.path()) {
-                        list.push(Title {
-                            edition: None,
-                            label: format!("Clip {}", p.file_name().to_string_lossy()),
-                            secs: 0,
-                            parts: vec![s],
-                            ext: "m2ts".into(),
-                            manual: true,
-                        })
+            if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
+                // the clips of the disc, with the length the clip information gives
+                for p in bdmv.streams().unwrap_or_default() {
+                    if p.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("m2ts"))
+                    {
+                        if let Some(s) = whole(p.clone()) {
+                            list.push(Title {
+                                edition: None,
+                                label: format!(
+                                    "Clip {}",
+                                    p.file_name()
+                                        .map(|name| name.to_string_lossy())
+                                        .unwrap_or_default()
+                                ),
+                                secs: clip_seconds(&bdmv, &p),
+                                parts: vec![s],
+                                ext: "m2ts".into(),
+                                manual: true,
+                            })
+                        }
                     }
                 }
             }
