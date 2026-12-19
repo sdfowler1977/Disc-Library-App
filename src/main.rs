@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
 mod capture;
+#[allow(dead_code)]
+mod screen_capture;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
