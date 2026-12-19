@@ -22,6 +22,7 @@ mod command;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod drive_health;
+#[allow(dead_code)] mod legacy_intake;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
@@ -106,6 +107,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--intake") {
         println!("{}", file_intake::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--legacy-intake") {
+        println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {
