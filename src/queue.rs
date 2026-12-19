@@ -70,7 +70,10 @@ impl Config {
                 _ => 1080,
             },
             auto: next() == "true",
-            eject: next() == "true",
+            // A data folder without a settings file (for example a fresh
+            // DISC_LIBRARY_DATA for a headless run) keeps auto-eject on. A saved
+            // choice of false is kept as written.
+            eject: next() != "false",
             hw: next() != "false",
             detail: next() == "true",
             watch: next(),
@@ -1203,4 +1206,98 @@ fn parallel_encode_permit_allows_bounded_concurrency() {
     let slots = parallel_encode_slots();
     assert!(slots >= 1 && slots <= 2);
     drop(p1);
+}
+
+#[cfg(test)]
+mod eject_path_tests {
+    use super::*;
+
+    fn settings_with_eject(dir: &Path, eject: &str) {
+        fs::write(
+            dir.join("settings"),
+            format!("movies\n1080\ntrue\n{eject}\ntrue\nfalse\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn missing_settings_keep_auto_eject_on() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("eject-default");
+        assert!(!dir.path.join("settings").exists());
+        assert!(Config::load().eject, "a fresh data folder must still eject");
+        settings_with_eject(&dir.path, "false");
+        assert!(!Config::load().eject, "an explicit saved choice is kept");
+        settings_with_eject(&dir.path, "true");
+        assert!(Config::load().eject);
+    }
+
+    fn source(name: &str) -> String {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+        fs::read_to_string(p).unwrap().replace("\r\n", "\n")
+    }
+
+    /// Text between two markers.
+    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+        let start = src.find(from).unwrap_or_else(|| panic!("missing {from}"));
+        let rest = &src[start..];
+        let end = rest.find(to).unwrap_or_else(|| panic!("missing {to}"));
+        &rest[..end]
+    }
+
+    /// Text of a function body starting at the given signature.
+    fn body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+        let rest = &src[start..];
+        let end = rest[sig.len()..]
+            .find("\n}\n")
+            .or_else(|| rest[sig.len()..].find("\n },\n"))
+            .map(|e| e + sig.len() + 1)
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn headless_queen_dvd_path_keeps_auto_eject_unless_no_eject() {
+        let cmd = source("command.rs");
+        let arm = between(&cmd, "\"--queen-dvd\"=>{", "\"--drives\"=>");
+        assert!(arm.contains("Config::load()"));
+        assert!(arm.contains("j.spawn(tx,cfg,false)"));
+        assert!(arm.contains("if a.iter().any(|s|s==\"--no-eject\"){cfg.eject=false;}"));
+        assert_eq!(arm.matches("cfg.eject=false").count(), 1);
+        let retry = between(&cmd, "\"--retry-disc\"=>{", "\"--library-scan\"=>");
+        assert!(retry.contains("Config::load()"));
+        assert!(!retry.contains("eject=false"));
+    }
+
+    #[test]
+    fn gui_worker_and_mcp_paths_use_saved_config_without_disabling_eject() {
+        let bridge = source("bridge.rs");
+        assert!(bridge.contains("job.spawn(tx, c, approved)"));
+        assert!(!bridge.contains("c.eject=false") && !bridge.contains("c.eject = false"));
+        let ui = source("ui.rs");
+        assert!(!ui.contains("cfg.eject=false") && !ui.contains("cfg.eject = false"));
+        for f in ["dvd_queue.rs", "queue.rs"] {
+            let s = source(f);
+            let s = s.split("mod eject_path_tests").next().unwrap().to_string();
+            assert!(!s.contains("cfg.eject=false") && !s.contains("cfg.eject = false"), "{f}");
+        }
+    }
+
+    #[test]
+    fn completed_save_runs_the_eject_step_for_every_disc_job() {
+        let q = source("queue.rs");
+        let deliver = body(&q, "fn deliver_once(");
+        assert!(deliver.contains("if let Some(d)=self.drive.clone().filter(|_|cfg.eject) {"));
+        assert!(deliver.contains("Movie verified · Ejecting the original disc"));
+        assert!(deliver.contains("let result=release_disc(&d);"));
+        let batch = source("batch.rs");
+        assert!(batch.contains("if cfg.eject {"));
+        assert!(batch.contains("All programs verified · Ejecting disc"));
+        // Every completed DVD save path goes through deliver.
+        let dvd = source("dvd_queue.rs");
+        assert!(dvd.contains("self.deliver("));
+        let preserve = source("preserve.rs");
+        assert!(preserve.contains("self.deliver(tx, cfg, output, &label)"));
+    }
 }
