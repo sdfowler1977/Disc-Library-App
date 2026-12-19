@@ -21,6 +21,8 @@ mod series;
 #[allow(dead_code)] mod sr_engine;
 mod detail;
 mod disc;
+#[allow(dead_code)]
+mod disc_identity;
 mod file_intake;
 mod hw_encoder_tuning;
 mod reliability;
