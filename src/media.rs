@@ -146,7 +146,7 @@ pub fn encode(
     ))
 }
 
-pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()> {
+pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
     let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
@@ -189,7 +189,7 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()
             }
             Ok(())
         })?;
-        if !frame(buf, ms) {
+        if !frame(buf, (640, 360), ms) {
             break;
         }
     }

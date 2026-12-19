@@ -641,6 +641,23 @@ fn plan_encoder(request: &Request, plan: &DeliveryPlan) -> String {
     text
 }
 
+/// The picture settings a source carries.
+///
+/// The settings are the ones the delivery path uses for the same source, so
+/// the preview of a picture and the delivery of that picture agree on the
+/// colour it carries. A source that states no colour carries none.
+pub fn source_picture_settings(source: &Profile) -> Option<PictureSettings> {
+    let space = source_space(source)?;
+    let transfer = source_transfer(source)?;
+    Some(PictureSettings {
+        space,
+        transfer,
+        content_peak: peak_of(transfer),
+        display_peak: peak_of(transfer),
+        white: white_of(transfer),
+    })
+}
+
 /// The colour the source is read in and the colour the delivery carries.
 ///
 /// The answer is None when the two agree, so a picture that already carries

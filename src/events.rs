@@ -61,8 +61,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(Ok((buf, ms))) => {
-                                a.frame = Some(buf);
+                            Ok(Ok((buf, size, ms))) => {
+                                a.viewport.publish_program(
+                                    buf,
+                                    crate::preview_viewport::Size::new(size.0, size.1),
+                                    ms,
+                                );
                                 a.ms = ms;
                                 if ms >= 5000 {
                                     break;

@@ -158,20 +158,52 @@ impl Canvas {
             }
         }
     }
-    pub fn video(&mut self, x: i32, y: i32, frame: &[u32]) {
-        let (x0, y0, w, h) = (self.px(x), self.px(y), self.px(640), self.px(360));
-        let width = self.w;
-        let height = self.h;
-        let p = self.data();
+    /// Draw a decoded picture into the surface.
+    ///
+    /// The picture is scaled into the rectangle it is given and the nearest
+    /// source pixel is read, so a picture that carries a ratio other than the
+    /// rectangle's keeps the ratio it arrived with.
+    ///
+    /// The reader is given the index of a pixel in the picture's own buffer,
+    /// which is `width` pixels wide and `height` pixels high.
+    pub fn video<F>(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        width: u32,
+        height: u32,
+        mut read: F,
+    ) where
+        F: FnMut(usize) -> u32,
+    {
+        if w <= 0 || h <= 0 || width == 0 || height == 0 {
+            return;
+        }
+        let (x0, y0, w, h) = (self.px(x), self.px(y), self.px(w), self.px(h));
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let surface_width = self.w;
+        let surface_height = self.h;
+        let source_width = width as usize;
+        let source_height = height as usize;
+        let data = self.data();
         for j in 0..h {
-            if y0 + j < 0 || y0 + j >= height {
+            let y = y0 + j;
+            if y < 0 || y >= surface_height {
                 continue;
             }
+            let source_row = j as usize * source_height / h as usize;
             for i in 0..w {
-                if x0 + i >= 0 && x0 + i < width {
-                    p[((y0 + j) * width + x0 + i) as usize] =
-                        frame[(j * 360 / h * 640 + i * 640 / w) as usize]
+                let x = x0 + i;
+                if x < 0 || x >= surface_width {
+                    continue;
                 }
+                let source_column = i as usize * source_width / w as usize;
+                data[(y * surface_width + x) as usize] =
+                    read(source_row * source_width + source_column);
             }
         }
     }

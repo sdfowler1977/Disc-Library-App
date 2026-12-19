@@ -124,6 +124,8 @@ pub struct ModeProof {
     pub auto_stop: Option<StopReason>,
     /// The picture crop the mode applied.
     pub crop: Option<Rect>,
+    /// The crop the viewport bridge measured for the picture the mode took.
+    pub presented: Option<Rect>,
     /// The overlay the mode reconstructed.
     pub overlay: Option<Rect>,
     /// The route the shared upscaling hook took.
@@ -150,6 +152,7 @@ impl Default for ModeProof {
             auto_start: None,
             auto_stop: None,
             crop: None,
+            presented: None,
             overlay: None,
             upscale: UpscalePlan::Keep,
             upscale_target: None,
@@ -249,6 +252,7 @@ fn mode_json(proof: &ModeProof) -> serde_json::Value {
         "auto_start": proof.auto_start,
         "auto_stop": proof.auto_stop.map(|reason| format!("{reason:?}")),
         "crop": proof.crop.map(rect_json),
+        "presented": proof.presented.map(rect_json),
         "overlay": proof.overlay.map(rect_json),
         "upscale": format!("{:?}", proof.upscale).to_lowercase(),
         "upscale_target": proof.upscale_target,
@@ -356,6 +360,17 @@ fn build_checks(basic: &ModeProof, studio: &ModeProof) -> Vec<Check> {
                     rect.width, rect.height, rect.x, rect.y
                 ),
                 None => "no picture crop was applied".to_string(),
+            },
+        },
+        Check {
+            name: "basic_presented_crop",
+            passed: basic.presented.is_some(),
+            detail: match basic.presented {
+                Some(rect) => format!(
+                    "the presented picture carries a crop of {}x{} at {},{}",
+                    rect.width, rect.height, rect.x, rect.y
+                ),
+                None => "the presented picture carries no crop".to_string(),
             },
         },
         Check {
@@ -482,6 +497,14 @@ fn run_basic(
         index += 1;
     }
 
+    // The picture the capture took is presented through the viewport bridge,
+    // so the crop the surface draws over it is measured on the real picture
+    // and not on the source the picture was read from.
+    let mut bridge = crate::dazzle_viewport::ViewportBridge::new();
+    if let Some(frame) = held.as_ref() {
+        bridge.publish_capture(frame.clone());
+    }
+
     // The tail: the capture device keeps showing the last picture of the
     // source and hears silence, so the last picture is held for the length
     // of the silence window the hands-free stop waits for.
@@ -500,6 +523,14 @@ fn run_basic(
     }
     let mut proof = run.proof;
     proof.source_frames = read;
+    if let Some(overlay) = bridge.measure_crop() {
+        proof.presented = Some(Rect::new(
+            overlay.rect.x as i32,
+            overlay.rect.y as i32,
+            overlay.rect.width,
+            overlay.rect.height,
+        ));
+    }
     if let Some(file) = run.recorder.finish(&target_file)? {
         proof.output = Some(file);
     }
@@ -1413,7 +1444,7 @@ mod tests {
         assert_eq!(json["source"]["height"], 48);
         assert!(json["basic"]["auto_start"].is_number());
         assert!(json["studio"]["output"]["metadata_clean"].as_bool() == Some(true));
-        assert!(json["checks"].as_array().map(|c| c.len()) == Some(9));
+        assert!(json["checks"].as_array().map(|c| c.len()) == Some(10));
         let text = receipt.to_text();
         assert!(text.contains("\"result\""), "the receipt must be printed as text");
         let _ = std::fs::remove_dir_all(&dir);

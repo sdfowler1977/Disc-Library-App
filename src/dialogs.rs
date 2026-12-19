@@ -319,9 +319,11 @@ impl App {
         let j = self.jobs[i].clone();
         if self.page == Page::Preview {
             c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
-            if let Some(frame) = &self.frame {
-                c.video(x, t + 84, frame)
-            } else {
+            let presented = self.viewport.present(
+                c,
+                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
+            );
+            if !presented.picture {
                 c.center(
                     x + 10,
                     t + 231,
@@ -350,6 +352,47 @@ impl App {
                 false,
                 SOFT,
             );
+            // What the surface shows of the picture: the frames that
+            // arrived, the tone map they were shown with and the displays the
+            // picture is placed on.
+            let stats = self.viewport.stats();
+            let placements = self.viewport.placements();
+            let display = if placements.is_empty() {
+                "No display".to_owned()
+            } else {
+                placements
+                    .iter()
+                    .map(|place| {
+                        format!(
+                            "Display {}  {}x{} @ {}%",
+                            place.display + 1,
+                            place.rect.width,
+                            place.rect.height,
+                            place.density
+                        )
+                    })
+                    .collect::<Vec<String>>()
+                    .join("   /   ")
+            };
+            c.txt(
+                x,
+                t + 496,
+                247,
+                &format!("Frames {}    Dropped {}", stats.published, stats.dropped),
+                13,
+                false,
+                MUTED,
+            );
+            c.txt(
+                x,
+                t + 520,
+                247,
+                &self.viewport.tone().label(),
+                13,
+                false,
+                MUTED,
+            );
+            c.txt(x + 274, t + 520, 366, &display, 13, false, MUTED);
             self.btn(
                 c,
                 x + 274,

@@ -1109,10 +1109,16 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
 
 /// Decode the pictures of a source and hand them out one at a time.
 ///
-/// The pictures are scaled to fit a 640 by 360 frame and padded, which is the
-/// shape the preview surface expects. The callback is given the picture and
-/// the time it appears at, and returns false to stop the preview.
-pub fn preview_stream(source: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()> {
+/// The pictures are scaled to fit a 640 by 360 frame, which is the shape the
+/// preview surface expects. The callback is given the picture, the size the
+/// picture carries and the time it appears at, and returns false to stop the
+/// preview. The size travels with the picture because a picture that keeps a
+/// ratio other than the frame's is smaller than the frame, and a surface that
+/// does not know the size would read past the end of the picture.
+pub fn preview_stream(
+    source: &Path,
+    mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
+) -> R<()> {
     let es = read_video(source)?;
     let fps = frame_rate(source::probe(source)?.fps).max(1);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -1143,7 +1149,7 @@ pub fn preview_stream(source: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> boo
             };
             let pixels = to_rgba(&y, &u, &v, dw, dh);
             let at = index * 1000 / i64::from(fps);
-            if !frame(pixels, at) {
+            if !frame(pixels, (dw as u32, dh as u32), at) {
                 return Ok(());
             }
             index += 1;
