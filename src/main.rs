@@ -23,6 +23,7 @@ mod scene_qc;
 mod series;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
+#[allow(dead_code)] mod dazzle_library_widgets;
 mod detail;
 mod disc;
 mod file_intake;
