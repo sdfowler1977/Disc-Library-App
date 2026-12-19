@@ -4,6 +4,108 @@ pub use disc_os_ffi::media_mf::{probe, Info};
 use std::path::Path;
 type R<T> = Result<T, String>;
 
+use crate::hw_encoder_tuning::{
+    self, CodecAdjustment, CodecProfile, CodecSupport, EncodeReceipt, NegotiatedCodec,
+    RateControlMode,
+};
+
+/// The rate control modes the platform's encoders offer.
+const MODES: [RateControlMode; 3] = [
+    RateControlMode::ConstantBitrate,
+    RateControlMode::VariableBitrate,
+    RateControlMode::ConstantQuality,
+];
+
+/// The encoder families the machine offers, in the order the product prefers
+/// them.
+///
+/// The high efficiency codec comes first, then the newest codec, then the
+/// baseline codec every machine has. The software path is always at the end
+/// of the list, so there is always somewhere for the negotiation to land.
+pub fn encoder_families() -> Vec<CodecSupport> {
+    let mut support: Vec<CodecSupport> = disc_os_ffi::media_mf::encoder_families()
+        .into_iter()
+        .map(|family| CodecSupport {
+            codec: match family.codec {
+                VideoCodec::H264 => hw_encoder_tuning::VideoCodec::H264,
+                VideoCodec::Hevc => hw_encoder_tuning::VideoCodec::Hevc,
+                VideoCodec::Av1 => hw_encoder_tuning::VideoCodec::Av1,
+            },
+            max_bit_depth: family.pixel_format.bits(),
+            rate_control_modes: &MODES,
+            max_lookahead_frames: 0,
+            hardware: family.hardware,
+        })
+        .collect();
+    support.push(CodecSupport::baseline());
+    support
+}
+
+/// The codec and the picture format the machine's encoder will use.
+///
+/// The high efficiency codec at ten bits is asked for first. The negotiation
+/// falls back through the machine's own list, records every change it makes
+/// and always lands somewhere.
+pub fn negotiate(request: &CodecProfile, families: &[CodecSupport]) -> NegotiatedCodec {
+    hw_encoder_tuning::negotiate_codec(request, families)
+}
+
+/// The four character code the platform writes for a codec.
+fn fourcc(codec: hw_encoder_tuning::VideoCodec) -> u32 {
+    match codec {
+        hw_encoder_tuning::VideoCodec::H264 => u32::from_le_bytes(*b"H264"),
+        hw_encoder_tuning::VideoCodec::Hevc => u32::from_le_bytes(*b"H265"),
+        hw_encoder_tuning::VideoCodec::Av1 => u32::from_le_bytes(*b"AV01"),
+    }
+}
+
+/// The codec a finished file really holds.
+fn codec_of(code: u32) -> Option<hw_encoder_tuning::VideoCodec> {
+    [
+        hw_encoder_tuning::VideoCodec::H264,
+        hw_encoder_tuning::VideoCodec::Hevc,
+        hw_encoder_tuning::VideoCodec::Av1,
+    ]
+    .into_iter()
+    .find(|codec| fourcc(*codec) == code)
+}
+
+/// The platform's codec for a negotiated codec.
+pub fn platform_codec(codec: hw_encoder_tuning::VideoCodec) -> VideoCodec {
+    match codec {
+        hw_encoder_tuning::VideoCodec::H264 => VideoCodec::H264,
+        hw_encoder_tuning::VideoCodec::Hevc => VideoCodec::Hevc,
+        hw_encoder_tuning::VideoCodec::Av1 => VideoCodec::Av1,
+    }
+}
+
+/// The platform's picture format for a negotiated depth.
+pub fn platform_format(pixel_format: hw_encoder_tuning::PixelFormat) -> PixelFormat {
+    match pixel_format {
+        hw_encoder_tuning::PixelFormat::P010 => PixelFormat::P010,
+        hw_encoder_tuning::PixelFormat::Nv12 => PixelFormat::Nv12,
+    }
+}
+
+/// The negotiated format the platform's picture format stands for.
+pub fn tuned_format(format: PixelFormat) -> hw_encoder_tuning::PixelFormat {
+    match format {
+        PixelFormat::P010 => hw_encoder_tuning::PixelFormat::P010,
+        PixelFormat::Nv12 => hw_encoder_tuning::PixelFormat::Nv12,
+    }
+}
+
+/// The platform's rate control mode for a negotiated mode.
+fn platform_mode(mode: RateControlMode) -> RateControl {
+    match mode {
+        RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
+        RateControlMode::VariableBitrate | RateControlMode::ConstantQuality => {
+            RateControl::VariableBitrate
+        }
+        RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
+    }
+}
+
 fn geometry(i: &Info, height: u32) -> R<((u32, u32), (u32, u32), (u32, u32))> {
     let (w, h) = i.size;
     if w < 16 || h < 16 || w > 8192 || h > 4320 {
@@ -49,10 +151,6 @@ pub fn encode(
     let i = r.info()?;
     let (size, par, fps) = geometry(&i, height)?;
     r.decode()?;
-    let raw = C::ty(VID, NV)?;
-    raw.geometry(size, par, fps)?;
-    r.set(V, &raw)?;
-    let w = C::writer(out, hw)?;
     let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
         platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
         format: crate::hw_encoder_tuning::PictureFormat::from_rational(size.0, size.1, fps.0, fps.1),
@@ -64,10 +162,52 @@ pub fn encode(
         ),
     });
     let bitrate = plan.bitrate_for(hw);
-    let t = C::ty(VID, kind(u32::from_le_bytes(*b"H264")))?;
+    // The codec and the picture depth the machine's encoder will use. The
+    // high efficiency codec at ten bits is asked for first; the negotiation
+    // falls back through the machine's own list and records every change.
+    let request = CodecProfile {
+        codec: hw_encoder_tuning::VideoCodec::Hevc,
+        bit_depth: 10,
+        rate_control: plan.profile().rate.mode,
+        lookahead_frames: 0,
+        hardware: hw,
+    };
+    let negotiated = negotiate(&request, &encoder_families());
+    let mut adjustments = negotiated.adjustments.clone();
+    // The picture the decoder hands over. A source that cannot be decoded at
+    // the negotiated depth is fed at eight bits instead, and the change is
+    // recorded rather than hidden. The encoder is fed the picture the
+    // decoder really produces, so the two never disagree about the depth.
+    let mut format = platform_format(negotiated.pixel_format);
+    match C::video_input_type(format, size, par, fps) {
+        Ok(t) => {
+            if let Err(_) = r.set(V, &t) {
+                adjustments.push(CodecAdjustment::BitDepth {
+                    asked: negotiated.bit_depth,
+                    allowed: 8,
+                });
+                format = PixelFormat::Nv12;
+                let t = C::video_input_type(PixelFormat::Nv12, size, par, fps)?;
+                r.set(V, &t)?;
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let w = C::writer(out, hw)?;
+    let t = C::video_output_type(platform_codec(negotiated.codec))?;
     t.geometry(size, par, fps)?;
     t.u(g(0xad76a80b2d5c4e0bb37564e520137036), 100)?;
-    t.u(BPS, bitrate * 1000)?;
+    apply_encoder_settings(
+        &t,
+        &VideoEncoderSettings {
+            codec: platform_codec(negotiated.codec),
+            pixel_format: format,
+            bit_depth: format.bits(),
+            bitrate_bps: bitrate * 1000,
+            rate_control: platform_mode(negotiated.rate_control),
+            keyframe_distance: plan.profile().gop.keyframe_interval_frames,
+        },
+    )?;
     let v = w.stream(&t, &r.current(V)?)?;
     let t = C::ty(AUD, kind(0x1610))?;
     t.u(CHANNELS, 2)?;
@@ -110,7 +250,30 @@ pub fn encode(
         last[n] = ts;
         count[n] += 1;
         if detail && n == 0 {
-            sample.pixels(|p| model.process(p, size.0 as usize, size.1 as usize))?;
+            // The cleanup filter works on eight bit samples. A picture that
+            // came out of the decoder at ten bits is narrowed for the
+            // filter and widened again afterwards, so the picture the
+            // encoder is fed is the one the filter worked on and it keeps
+            // the depth it was decoded at.
+            sample.pixels(|p| {
+                if format == PixelFormat::P010 {
+                    let words: Vec<u16> = p
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    let mut eight = hw_encoder_tuning::narrow_picture(&words, size.0, size.1)
+                        .ok_or("The decoded picture is too short for the frame")?;
+                    model.process(&mut eight, size.0 as usize, size.1 as usize)?;
+                    let widened = hw_encoder_tuning::widen_picture(&eight, size.0, size.1)
+                        .ok_or("The cleaned picture is too short for the frame")?;
+                    for (slot, word) in p.chunks_exact_mut(2).zip(widened) {
+                        slot.copy_from_slice(&word.to_le_bytes());
+                    }
+                    Ok(())
+                } else {
+                    model.process(p, size.0 as usize, size.1 as usize)
+                }
+            })?;
         }
         sample.set_sample_time(adj)?;
         w.write_sample([v, a][n], &sample)?;
@@ -130,18 +293,37 @@ pub fn encode(
     let check = C::reader(out)?;
     let result = check.info()?;
     check.decode()?;
+    // The file must really hold the codec that was negotiated. A file that
+    // holds another codec is refused rather than passed off.
+    let actual = codec_of(result.video);
     if result.size != size
         || result.audio != 0x1610
-        || result.video != 0x34363248
+        || actual != Some(negotiated.codec)
         || (result.ticks as f64 / 1e7 - d).abs() > 2.0
     {
         return Err(format!("MP4 verification failed {result:?}"));
     }
+    let receipt = EncodeReceipt {
+        platform: hw_encoder_tuning::EncoderPlatform::host(),
+        codec: negotiated.codec,
+        // The receipt names the codec and the picture format the file really
+        // holds, so a record of the job never claims a picture was made in a
+        // way it was not.
+        pixel_format: tuned_format(format),
+        bit_depth: format.bits(),
+        hardware: negotiated.hardware,
+        bitrate_kbps: bitrate,
+        rate_control: negotiated.rate_control,
+        lookahead_frames: negotiated.lookahead_frames,
+        adjustments,
+    };
     Ok(format!(
-        "{} × {}   ·   {:.1} s   ·   H.264 / AAC   ·   {} Mbps target",
+        "{} × {}   ·   {:.1} s   ·   {} / {}   ·   {} Mbps target",
         size.0,
         size.1,
         result.ticks as f64 / 1e7,
+        receipt.codec.label(),
+        receipt.pixel_format.label(),
         bitrate as f32 / 1000.
     ))
 }

@@ -36,13 +36,29 @@ pub const AUD: G = kind(0x73647561);
 pub const V: u32 = 0xfffffffc;
 pub const A: u32 = 0xfffffffd;
 pub const ALL: u32 = 0xfffffffe;
+/// The media types a media foundation factory is asked for.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RegisterType {
+    /// The kind of the media, video or audio.
+    pub major: G,
+    /// The subtype of the media, the four character code of the format.
+    pub subtype: G,
+}
 #[link(name = "mfplat")]
 extern "system" {
     fn MFStartup(ver: u32, flags: u32) -> i32;
     fn MFShutdown() -> i32;
     fn MFCreateAttributes(p: *mut P, n: u32) -> i32;
     fn MFCreateMediaType(p: *mut P) -> i32;
-
+    fn MFTEnumEx(
+        category: *const G,
+        flags: u32,
+        input: *const RegisterType,
+        output: *const RegisterType,
+        activates: *mut *mut P,
+        count: *mut u32,
+    ) -> i32;
 }
 #[link(name = "mfreadwrite")]
 extern "system" {
@@ -53,6 +69,9 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
+    // The allocator frees a block of memory the platform gave out; the
+    // pointer it takes is the block itself, whatever the block holds.
+    fn CoTaskMemFree(p: *mut u16);
 }
 pub fn ck(h: i32, ctx: &str) -> R<()> {
     if h < 0 {
@@ -325,4 +344,308 @@ impl C {
         // SAFETY: self.0 is a valid IMFSinkWriter COM interface pointer; vtable slot 11 is Finalize.
         ck(invoke!(self, 11), "Finalize MP4")
     }
+}
+
+/// The codec a media foundation encoder produces.
+///
+/// The three codecs are the ones the platform ships an encoder for: the
+/// baseline codec every machine can produce, the high efficiency codec that
+/// carries more of the picture in the same number of bits, and the newest
+/// codec the drivers on the machine may offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    /// The baseline codec.
+    H264,
+    /// The high efficiency codec.
+    Hevc,
+    /// The newest codec.
+    Av1,
+}
+
+impl VideoCodec {
+    /// The four character code the platform names the codec by.
+    pub const fn fourcc(self) -> u32 {
+        match self {
+            Self::H264 => u32::from_le_bytes(*b"H264"),
+            Self::Hevc => u32::from_le_bytes(*b"H265"),
+            Self::Av1 => u32::from_le_bytes(*b"AV01"),
+        }
+    }
+
+    /// The name the codec is known by in a report.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    /// Every codec, in the order the product prefers them.
+    pub const ALL: [Self; 3] = [Self::Hevc, Self::Av1, Self::H264];
+}
+
+/// The picture format an encoder is fed.
+///
+/// The two formats are the same four two zero colour layout at two depths:
+/// eight bit samples held one to a byte, and ten bit samples held one to a
+/// sixteen bit word with the value in the top of the word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Eight bit samples, four two zero.
+    Nv12,
+    /// Ten bit samples, four two zero, each sample in a sixteen bit word.
+    P010,
+}
+
+impl PixelFormat {
+    /// The four character code the platform names the format by.
+    pub const fn fourcc(self) -> u32 {
+        match self {
+            Self::Nv12 => u32::from_le_bytes(*b"NV12"),
+            Self::P010 => u32::from_le_bytes(*b"P010"),
+        }
+    }
+
+    /// The name the format is known by in a report.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::P010 => "P010",
+        }
+    }
+
+    /// The number of bits one sample of each colour plane carries.
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Nv12 => 8,
+            Self::P010 => 10,
+        }
+    }
+
+    /// The number of bytes one picture of the given size takes.
+    pub const fn bytes(self, width: u32, height: u32) -> usize {
+        let pixels = width as usize * height as usize;
+        match self {
+            Self::Nv12 => pixels + pixels / 2,
+            Self::P010 => (pixels + pixels / 2) * 2,
+        }
+    }
+
+    /// Every format, in the order the product prefers them.
+    pub const ALL: [Self; 2] = [Self::P010, Self::Nv12];
+}
+
+/// How the encoder holds the rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateControl {
+    /// Every picture gets the same number of bits.
+    ConstantBitrate,
+    /// The pictures that need more bits get more bits.
+    VariableBitrate,
+    /// The pictures are judged by their quality and the rate follows.
+    ConstantQuality,
+}
+
+impl RateControl {
+    /// The name the mode is known by in a report.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ConstantBitrate => "constant bitrate",
+            Self::VariableBitrate => "variable bitrate",
+            Self::ConstantQuality => "constant quality",
+        }
+    }
+}
+
+/// The encoder settings the product negotiates and the platform applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoEncoderSettings {
+    /// The codec the encoder produces.
+    pub codec: VideoCodec,
+    /// The format the picture is fed to the encoder in.
+    pub pixel_format: PixelFormat,
+    /// The number of bits one sample of each colour plane carries.
+    pub bit_depth: u32,
+    /// The rate the encoder aims at, in bits a second.
+    pub bitrate_bps: u32,
+    /// How the encoder holds the rate.
+    pub rate_control: RateControl,
+    /// The most pictures between two key pictures.
+    pub keyframe_distance: u32,
+}
+
+/// The category the platform files its video encoders under.
+pub const VIDEO_ENCODER: G = g(0xf79eac7de5454387bdeed647d7bde42a);
+/// The flag that asks the platform for the hardware encoders only.
+const HARDWARE_ONLY: u32 = 0x00000004;
+/// The average bitrate of a stream, in bits a second.
+pub const AVERAGE_BITRATE: G = BPS;
+/// The most pictures between two key pictures.
+pub const KEYFRAME_SPACING: G = g(0xc16eb52b73a1476f8d62839d6a020652);
+/// The rate control modes the H.264 encoder may use.
+pub const H264_RATE_CONTROL_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
+/// The rate control modes the encoder may use: variable bitrate.
+pub const RATE_CONTROL_VARIABLE: u32 = 0x01;
+/// The rate control modes the encoder may use: constant bitrate.
+pub const RATE_CONTROL_CONSTANT: u32 = 0x02;
+/// Whether every picture of the stream is the same size.
+const FIXED_SIZE_SAMPLES: G = g(0xb8ebefafb7184e04b0a9116775e3321b);
+/// The size of one picture of the stream, in bytes.
+const SAMPLE_SIZE: G = g(0xdad3ab781990408bbce2eba673dacc10);
+
+impl C {
+    /// The compressed type the encoder produces for a codec.
+    pub fn video_output_type(codec: VideoCodec) -> R<Self> {
+        Self::ty(VID, kind(codec.fourcc()))
+    }
+
+    /// The picture type an encoder is fed.
+    ///
+    /// The sample size is the size of one picture in the format, so the
+    /// platform knows how much a picture takes before it is fed one.
+    pub fn video_input_type(
+        format: PixelFormat,
+        size: (u32, u32),
+        par: (u32, u32),
+        fps: (u32, u32),
+    ) -> R<Self> {
+        let t = Self::ty(VID, kind(format.fourcc()))?;
+        t.geometry(size, par, fps)?;
+        t.u(FIXED_SIZE_SAMPLES, 1)?;
+        t.u(SAMPLE_SIZE, format.bytes(size.0, size.1) as u32)?;
+        Ok(t)
+    }
+}
+
+/// Put the negotiated settings on the compressed type.
+///
+/// The rate and the key picture distance are the two settings every encoder
+/// on the platform reads from the type it is given. The H.264 encoder also
+/// reads the rate control mode from there; the newer encoders take their
+/// mode from their own settings interface, which the writer does not expose,
+/// so for them the rate is what the platform gets.
+pub fn apply_encoder_settings(t: &C, settings: &VideoEncoderSettings) -> R<()> {
+    t.u(AVERAGE_BITRATE, settings.bitrate_bps)?;
+    if settings.keyframe_distance > 0 {
+        t.u(KEYFRAME_SPACING, settings.keyframe_distance)?;
+    }
+    if settings.codec == VideoCodec::H264 {
+        let modes = match settings.rate_control {
+            RateControl::ConstantBitrate => RATE_CONTROL_CONSTANT,
+            RateControl::VariableBitrate | RateControl::ConstantQuality => RATE_CONTROL_VARIABLE,
+        };
+        t.u(H264_RATE_CONTROL_MODES, modes)?;
+    }
+    Ok(())
+}
+
+/// One encoder family the machine offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderFamily {
+    /// The codec the family produces.
+    pub codec: VideoCodec,
+    /// The picture format the family is fed.
+    pub pixel_format: PixelFormat,
+    /// Whether the family is a hardware encoder.
+    pub hardware: bool,
+}
+
+/// Whether the machine has a hardware encoder for a codec and a picture format.
+///
+/// The platform is asked for its hardware encoders that take the picture in
+/// one format and give the other codec back. The platform must be started
+/// before this is asked.
+pub fn hardware_encoder_available(codec: VideoCodec, format: PixelFormat) -> bool {
+    !enumerate(VIDEO_ENCODER, HARDWARE_ONLY, codec, format).is_empty()
+}
+
+/// The encoder families the machine offers.
+///
+/// Every codec is asked for at every picture format, so the answer names the
+/// codecs the machine really has rather than the ones it was asked for. A
+/// codec is reported once, at the deepest picture format it is offered at,
+/// and a hardware encoder is preferred over a software one. The platform
+/// must be started before this is asked.
+pub fn encoder_families() -> Vec<EncoderFamily> {
+    let mut families = Vec::new();
+    for codec in VideoCodec::ALL {
+        let mut best: Option<EncoderFamily> = None;
+        for format in PixelFormat::ALL {
+            if count(VIDEO_ENCODER, HARDWARE_ONLY, codec, format) > 0 {
+                best = Some(EncoderFamily {
+                    codec,
+                    pixel_format: format,
+                    hardware: true,
+                });
+                break;
+            }
+            if best.is_none() && count(VIDEO_ENCODER, 0, codec, format) > 0 {
+                best = Some(EncoderFamily {
+                    codec,
+                    pixel_format: format,
+                    hardware: false,
+                });
+            }
+        }
+        if let Some(family) = best {
+            families.push(family);
+        }
+    }
+    families
+}
+
+/// How many encoders the platform holds for one codec and one picture format.
+fn count(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) -> usize {
+    enumerate(category, flags, codec, format).len()
+}
+
+/// The encoders the platform holds for one codec and one picture format.
+fn enumerate(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) -> Vec<P> {
+    let input = RegisterType {
+        major: VID,
+        subtype: kind(format.fourcc()),
+    };
+    let output = RegisterType {
+        major: VID,
+        subtype: kind(codec.fourcc()),
+    };
+    let mut activates: *mut P = nil();
+    let mut count: u32 = 0;
+    // SAFETY: the category, the two type descriptions and the two output
+    // pointers are all live for the call, and the platform fills the array
+    // and the count it was given.
+    let hr = unsafe {
+        MFTEnumEx(
+            &category,
+            flags,
+            &input,
+            &output,
+            &mut activates,
+            &mut count,
+        )
+    };
+    if hr < 0 {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for index in 0..count as usize {
+        // SAFETY: the platform wrote count entries into the array it was
+        // given, so every entry up to the count is a live interface pointer.
+        let activate = unsafe { *activates.add(index) };
+        if !activate.is_null() {
+            found.push(activate);
+        }
+    }
+    if !activates.is_null() {
+        // SAFETY: the platform gave the array back with the memory it
+        // allocated for it, which is released the way it was allocated.
+        unsafe { CoTaskMemFree(activates as *mut u16) };
+    }
+    for activate in &found {
+        // SAFETY: every entry is a live interface pointer with one
+        // reference the platform handed over.
+        invoke!(C { 0: *activate }, 2);
+    }
+    found
 }

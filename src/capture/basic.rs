@@ -857,7 +857,13 @@ fn open_basic_recorder(
     }
     let out = plan_output_path(out_dir, episode_title, SystemTime::now());
     writer.open_url(&out)?;
-    writer.configure_video(geometry.0, geometry.1, fps)?;
+    writer.configure_video(
+        geometry.0,
+        geometry.1,
+        fps,
+        disc_os_ffi::media_mf::VideoCodec::H264,
+        disc_os_ffi::media_mf::PixelFormat::Nv12,
+    )?;
     writer.configure_audio()?;
     writer.begin_writing()?;
     Ok(BasicRecorder {

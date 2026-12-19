@@ -213,7 +213,7 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file.
-    let recording = open_recording(&session, &out_dir, name)?;
+    let recording = open_recording(&mut session, &out_dir, name)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     session.add_sink(recording.sink);
@@ -373,10 +373,12 @@ impl AudioSource {
 #[cfg(windows)]
 struct Mp4Sink {
     writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+    profile: super::encoder::EncoderProfile,
     width: usize,
     height: usize,
     frame_dur_hns: i64,
     nv12: Vec<u8>,
+    picture: Vec<u8>,
     audio_samples: u64,
 }
 
@@ -384,16 +386,19 @@ struct Mp4Sink {
 impl Mp4Sink {
     fn new(
         writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+        profile: super::encoder::EncoderProfile,
         width: usize,
         height: usize,
         fps: u32,
     ) -> Self {
         Self {
             writer,
+            profile,
             width,
             height,
             frame_dur_hns: 10_000_000 / fps.max(1) as i64,
             nv12: vec![0u8; width * height * 3 / 2],
+            picture: Vec::new(),
             audio_samples: 0,
         }
     }
@@ -416,8 +421,16 @@ impl PacketSink for Mp4Sink {
                     ));
                 }
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
-                self.writer.write_video(
+                // The picture is handed over in the format the profile
+                // names, so a ten bit encoder is fed ten bit samples.
+                self.profile.prepare_picture(
                     &self.nv12,
+                    self.width as u32,
+                    self.height as u32,
+                    &mut self.picture,
+                )?;
+                self.writer.write_video(
+                    &self.picture,
                     video_timing(packet.pts_ms),
                     self.frame_dur_hns,
                 )
@@ -443,14 +456,102 @@ impl PacketSink for Mp4Sink {
 
 /// Open the recording: the platform's own encoder writes the composited
 /// picture into a real media file.
+///
+/// The writer is given the codec the negotiation settled on and the picture
+/// in the format that depth names. A writer that will not take that
+/// combination falls back to the baseline codec at eight bits, and the
+/// change is recorded so the receipt keeps naming what was really used.
 #[cfg(windows)]
-fn open_recording(session: &StudioSession, out_dir: &Path, name: &str) -> R<Recording> {
+fn open_recording(session: &mut StudioSession, out_dir: &Path, name: &str) -> R<Recording> {
     use std::time::SystemTime;
 
-    let config = session.encoder_config();
+    use crate::hw_encoder_tuning::{CodecAdjustment, PixelFormat, VideoCodec};
+
+    let config = *session.encoder_config();
     let output = super::super::basic::plan_output_path(out_dir, Some(name), SystemTime::now());
+    let (writer, profile, change) = match open_writer(
+        &output,
+        config.preference,
+        config.profile.codec,
+        config.profile.pixel_format,
+        config.width as usize,
+        config.height as usize,
+        config.fps,
+    ) {
+        Ok(writer) => (writer, config.profile, None),
+        Err(first) => {
+            // The writer that refused already holds a stream it cannot use,
+            // so a fresh one takes the baseline codec at eight bits.
+            let fallback = super::encoder::EncoderProfile {
+                codec: VideoCodec::H264,
+                pixel_format: PixelFormat::Nv12,
+                bit_depth: 8,
+                // The baseline encoder is asked for no looking ahead, so the
+                // rate control spends the rate on the picture it has.
+                lookahead_frames: 0,
+                ..config.profile
+            };
+            let writer = open_writer(
+                &output,
+                config.preference,
+                fallback.codec,
+                fallback.pixel_format,
+                config.width as usize,
+                config.height as usize,
+                config.fps,
+            )
+            .map_err(|_| first)?;
+            (
+                writer,
+                fallback,
+                Some(CodecAdjustment::CarryPath {
+                    asked: config.profile.codec,
+                    allowed: VideoCodec::H264,
+                    asked_depth: config.profile.bit_depth,
+                    allowed_depth: 8,
+                }),
+            )
+        }
+    };
+    // The receipt names the codec and the picture format the writer really
+    // took, so the record of the session never claims a picture was made in
+    // a way it was not.
+    session.set_encoder_profile(profile, change)?;
+    let backend = format!(
+        "Studio session: display grab, scene compositor, Media Foundation {}/{} bit {}/AAC",
+        profile.codec.label(),
+        profile.bit_depth,
+        profile.pixel_format.label(),
+    );
+    Ok(Recording {
+        sink: Box::new(Mp4Sink::new(
+            writer,
+            profile,
+            config.width as usize,
+            config.height as usize,
+            config.fps,
+        )),
+        output,
+        backend,
+    })
+}
+
+/// A writer that is ready to take the picture and the sound.
+///
+/// The writer is asked for the codec and the picture format the product
+/// negotiated, and it refuses the ones the platform will not carry.
+#[cfg(windows)]
+fn open_writer(
+    output: &Path,
+    preference: super::super::config::EncoderPreference,
+    codec: crate::hw_encoder_tuning::VideoCodec,
+    format: crate::hw_encoder_tuning::PixelFormat,
+    width: usize,
+    height: usize,
+    fps: u32,
+) -> R<disc_os_ffi::capture_win::Mp4SinkWriter> {
     let mut writer = disc_os_ffi::capture_win::Mp4SinkWriter::create()?;
-    match config.preference {
+    match preference {
         super::super::config::EncoderPreference::Hardware => writer.enable_hardware_transforms()?,
         // Auto prefers the hardware encoder and falls back to software on its
         // own; Software simply never requests the hardware transform.
@@ -459,27 +560,23 @@ fn open_recording(session: &StudioSession, out_dir: &Path, name: &str) -> R<Reco
             let _ = writer.enable_hardware_transforms();
         }
     }
-    writer.open_url(&output)?;
-    writer.configure_video(config.width as usize, config.height as usize, config.fps)?;
+    writer.open_url(output)?;
+    writer.configure_video(
+        width,
+        height,
+        fps,
+        crate::media::platform_codec(codec),
+        crate::media::platform_format(format),
+    )?;
     writer.configure_audio()?;
     writer.begin_writing()?;
-    Ok(Recording {
-        sink: Box::new(Mp4Sink::new(
-            writer,
-            config.width as usize,
-            config.height as usize,
-            config.fps,
-        )),
-        output,
-        backend: "Studio session: display grab, scene compositor, Media Foundation H.264/AAC"
-            .to_string(),
-    })
+    Ok(writer)
 }
 
 /// Open the recording: without a platform video encoder there is no way to
 /// write a media file, and the studio says so instead of pretending.
 #[cfg(not(windows))]
-fn open_recording(_session: &StudioSession, _out_dir: &Path, _name: &str) -> R<Recording> {
+fn open_recording(_session: &mut StudioSession, _out_dir: &Path, _name: &str) -> R<Recording> {
     Err("Studio capture recording needs the Windows capture path (display region grab, WASAPI \
          loopback and the Media Foundation MP4 writer); this platform has no video encoder yet"
         .into())

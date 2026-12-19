@@ -7,6 +7,14 @@
 //! codec itself is the operating system's (Media Foundation on Windows, the
 //! driver encoder when the user forces hardware), and the bytes it produces
 //! ride inside the packets scheduled here.
+//!
+//! The profile the picture is coded with is worked out from what the
+//! machine's own encoders offer: the high efficiency codec at ten bits is
+//! asked for first, the newest codec is the next place the negotiation can
+//! land, and the baseline codec at eight bits is the last. Every change the
+//! negotiation makes is recorded and the receipt names the codec and the
+//! picture format that will really be used, so a studio session never claims
+//! a picture was made in a way it was not.
 
 use std::fs::File;
 use std::io::Write;
@@ -16,18 +24,142 @@ use super::super::analysis::AudioChunk;
 use super::super::config::{StudioSettings, EncoderPreference};
 use super::super::frame::R;
 
-/// The video codec the Studio mode schedules. H.264 is the one every RTMP
-/// endpoint, every SDI encoder and Media Foundation agree on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Codec {
-    #[default]
-    H264,
+use crate::hw_encoder_tuning::{
+    self, CodecAdjustment, CodecProfile, CodecSupport, EncodeReceipt, GopProfile, PictureFormat,
+    PixelFormat, RateControlMode, RateControlSettings, RateProfile, VideoCodec,
+};
+
+/// The codecs the studio's own picture paths carry into a file.
+///
+/// The recording path hands the composited picture to the platform's media
+/// writer, which codes the codec the negotiation settled on and takes the
+/// picture in the format that codec's depth names. The streaming path
+/// carries the sound only, so it does not narrow the picture. The studio
+/// asks the machine for the best profile its writer can take and hands the
+/// picture over in the format that profile names, which is what keeps the
+/// receipt true.
+const PATH_CODECS: &[VideoCodec] =
+    &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+
+/// The depth the studio's own picture paths carry.
+const PATH_DEPTH: u32 = 10;
+
+/// The profile the studio records with.
+///
+/// The profile names the codec the picture is coded with, the format the
+/// picture is fed to the encoder in, the depth of that format, the rate
+/// settings the encoder is given and the cadence of the key pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderProfile {
+    /// The codec the picture is coded with.
+    pub codec: VideoCodec,
+    /// The format the picture is fed to the encoder in.
+    pub pixel_format: PixelFormat,
+    /// The number of bits one sample of each colour plane carries.
+    pub bit_depth: u32,
+    /// The rate settings the encoder is given.
+    pub rate: RateProfile,
+    /// How far the encoder looks ahead.
+    pub lookahead_frames: u32,
+    /// Whether a hardware encoder does the work.
+    pub hardware: bool,
+    /// The number of pictures between two key pictures.
+    pub keyframe_interval_frames: u32,
+}
+
+impl EncoderProfile {
+    /// The picture the encoder is fed for a composited frame.
+    ///
+    /// The composited frame arrives as eight bit four two zero. A profile
+    /// that names the ten bit format gets the picture widened: every sample
+    /// keeps its exact value and is placed in the top of a sixteen bit word,
+    /// which is where the format keeps a ten bit sample. A profile that
+    /// names eight bits gets the picture as it is.
+    ///
+    /// The bytes are appended to the buffer the caller owns, so a live
+    /// capture reuses one buffer for every frame.
+    pub fn prepare_picture(
+        &self,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        into: &mut Vec<u8>,
+    ) -> R<()> {
+        into.clear();
+        if self.bit_depth >= 10 {
+            let words = hw_encoder_tuning::widen_picture(nv12, width, height)
+                .ok_or("The composited picture is too short for the canvas")?;
+            into.reserve(words.len() * 2);
+            for word in words {
+                into.extend_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            into.extend_from_slice(nv12);
+        }
+        Ok(())
+    }
+}
+
+/// Every change the studio's negotiation had to make.
+///
+/// The configuration is copied around the session, so the changes are kept in
+/// a form that travels with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileChanges {
+    items: [Option<CodecAdjustment>; hw_encoder_tuning::MAX_ADJUSTMENTS],
+    count: usize,
+}
+
+impl ProfileChanges {
+    /// The changes the negotiation made.
+    pub fn from_adjustments(changes: &[CodecAdjustment]) -> Self {
+        let mut items = [None; hw_encoder_tuning::MAX_ADJUSTMENTS];
+        let count = changes.len().min(items.len());
+        for (slot, change) in items.iter_mut().zip(changes.iter()) {
+            *slot = Some(*change);
+        }
+        Self { items, count }
+    }
+
+    /// Record one more change.
+    ///
+    /// The list of changes is bounded, so a change that does not fit is
+    /// refused rather than dropped: a change that is not recorded is a
+    /// change nobody can see.
+    pub fn push(&mut self, change: CodecAdjustment) -> R<()> {
+        if self.count >= self.items.len() {
+            return Err("The negotiation already recorded every change it can hold".into());
+        }
+        self.items[self.count] = Some(change);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// The changes as the list the receipt carries.
+    pub fn adjustments(&self) -> Vec<CodecAdjustment> {
+        self.items[..self.count]
+            .iter()
+            .filter_map(|change| *change)
+            .collect()
+    }
+
+    /// Whether the negotiation had to change anything.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The changes, one line each.
+    pub fn describe(&self) -> Vec<String> {
+        self.adjustments()
+            .iter()
+            .map(|change| change.describe())
+            .collect()
+    }
 }
 
 /// Everything the encoder needs to know about one output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderConfig {
-    pub codec: Codec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -36,12 +168,20 @@ pub struct EncoderConfig {
     pub audio_sample_rate: u32,
     pub audio_channels: u16,
     pub preference: EncoderPreference,
+    /// The profile the picture is coded with.
+    pub profile: EncoderProfile,
+    /// Every change the negotiation had to make.
+    pub changes: ProfileChanges,
 }
 
 impl EncoderConfig {
     /// Build the output configuration from the persisted Studio settings
     /// and the composited canvas size. The audio side follows the WASAPI
     /// loopback the Basic mode already standardised on: 48 kHz stereo.
+    ///
+    /// The profile is worked out from what the machine's own encoders offer,
+    /// so the configuration always says what the picture will really be
+    /// coded with.
     pub fn from_settings(studio: &StudioSettings, width: u32, height: u32) -> R<Self> {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             return Err(format!(
@@ -57,8 +197,15 @@ impl EncoderConfig {
         if !(32..=512).contains(&studio.audio_bitrate_kbps) {
             return Err("The audio bitrate must be between 32 and 512 kbps".into());
         }
+        let (profile, changes) = negotiate_profile(
+            width,
+            height,
+            studio.fps,
+            studio.video_bitrate_kbps,
+            studio.encoder,
+            &crate::media::encoder_families(),
+        );
         Ok(Self {
-            codec: Codec::H264,
             width,
             height,
             fps: studio.fps,
@@ -67,8 +214,185 @@ impl EncoderConfig {
             audio_sample_rate: 48_000,
             audio_channels: 2,
             preference: studio.encoder,
+            profile,
+            changes,
         })
     }
+
+    /// The receipt for the picture the studio records.
+    ///
+    /// The receipt names the codec and the picture format that will really be
+    /// used, together with every change the negotiation had to make.
+    pub fn receipt(&self) -> EncodeReceipt {
+        EncodeReceipt {
+            platform: hw_encoder_tuning::EncoderPlatform::host(),
+            codec: self.profile.codec,
+            pixel_format: self.profile.pixel_format,
+            bit_depth: self.profile.bit_depth,
+            hardware: self.profile.hardware,
+            bitrate_kbps: self.profile.rate.target_bitrate_kbps,
+            rate_control: self.profile.rate.mode,
+            lookahead_frames: self.profile.lookahead_frames,
+            adjustments: self.changes.adjustments(),
+        }
+    }
+
+    /// The announcement a recording file carries.
+    ///
+    /// The file states the codec and the picture format it holds, so what is
+    /// inside a recording never has to be guessed at.
+    pub fn announcement(&self) -> String {
+        let receipt = self.receipt();
+        let mut text = format!(
+            "codec={} format={} depth={} rate={} hardware={} bitrate={} lookahead={} \
+             keyframes={}",
+            receipt.codec.label(),
+            receipt.pixel_format.label(),
+            receipt.bit_depth,
+            hw_encoder_tuning::mode_label(receipt.rate_control),
+            receipt.hardware,
+            receipt.bitrate_kbps,
+            receipt.lookahead_frames,
+            self.profile.keyframe_interval_frames,
+        );
+        for change in receipt.changes() {
+            text.push_str(" | ");
+            text.push_str(&change);
+        }
+        text
+    }
+}
+
+/// The profile the studio records with, worked out from what the machine's
+/// own encoders offer.
+///
+/// The high efficiency codec at ten bits is asked for first and the newest
+/// codec is the next place the negotiation can land; the baseline codec at
+/// eight bits is the last. Whatever the machine offers, the picture has to be
+/// one the studio's own writers can take, so the result is bounded by the
+/// codecs those writers carry. Every change the negotiation makes is
+/// recorded, so nothing is given up quietly.
+fn negotiate_profile(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    preference: EncoderPreference,
+    families: &[CodecSupport],
+) -> (EncoderProfile, ProfileChanges) {
+    negotiate_profile_for_paths(
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        preference,
+        families,
+        PATH_CODECS,
+        PATH_DEPTH,
+    )
+}
+
+/// The profile the studio records with, for writers that carry the given
+/// codecs at the given depth.
+///
+/// The paths the picture travels on decide what the picture may be: a codec
+/// a writer cannot take would be a quiet downgrade, so the picture is
+/// carried by the codec the writer takes.
+fn negotiate_profile_for_paths(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    preference: EncoderPreference,
+    families: &[CodecSupport],
+    path_codecs: &[VideoCodec],
+    path_depth: u32,
+) -> (EncoderProfile, ProfileChanges) {
+    // The user may ask for the software path, or leave the choice to the
+    // machine, which prefers the hardware encoder and falls back to the
+    // software one on its own.
+    let hardware = !matches!(preference, EncoderPreference::Software);
+    let request = CodecProfile {
+        codec: VideoCodec::Hevc,
+        bit_depth: 10,
+        rate_control: RateControlMode::VariableBitrate,
+        // A live capture wants the encoder to see a few pictures ahead, so
+        // the rate control knows what the picture is going to cost before
+        // it spends the rate on it. A machine whose encoder does its own
+        // looking ahead takes none of these, and says so.
+        lookahead_frames: 4,
+        hardware,
+    };
+    let mut codec = crate::media::negotiate(&request, families);
+    let mut changes = codec.adjustments.clone();
+
+    // The studio's own writers decide what the picture may be.
+    if !path_codecs.contains(&codec.codec) {
+        let allowed = path_codecs[0];
+        changes.push(CodecAdjustment::CarryPath {
+            asked: codec.codec,
+            allowed,
+            asked_depth: codec.bit_depth,
+            allowed_depth: path_depth,
+        });
+        codec.codec = allowed;
+        codec.bit_depth = codec.bit_depth.min(path_depth);
+        codec.pixel_format = PixelFormat::for_bit_depth(codec.bit_depth);
+    }
+
+    // The entry that describes the codec the studio will use: the one that
+    // agrees with the machine about the encoder that takes the picture.
+    let entry = families
+        .iter()
+        .find(|entry| entry.codec == codec.codec && entry.hardware == codec.hardware)
+        .or_else(|| families.iter().find(|entry| entry.codec == codec.codec));
+    match entry {
+        Some(entry) => {
+            if entry.hardware != codec.hardware {
+                changes.push(CodecAdjustment::SoftwarePath);
+                codec.hardware = entry.hardware;
+            }
+            if !entry.rate_control_modes.is_empty()
+                && !entry.rate_control_modes.contains(&codec.rate_control)
+            {
+                let allowed = entry.rate_control_modes[0];
+                changes.push(CodecAdjustment::RateControl {
+                    asked: codec.rate_control,
+                    allowed,
+                });
+                codec.rate_control = allowed;
+            }
+            if codec.bit_depth > entry.max_bit_depth {
+                changes.push(CodecAdjustment::BitDepth {
+                    asked: codec.bit_depth,
+                    allowed: entry.max_bit_depth,
+                });
+                codec.bit_depth = entry.max_bit_depth;
+                codec.pixel_format = PixelFormat::for_bit_depth(codec.bit_depth);
+            }
+        }
+        None => {
+            codec.hardware = false;
+            changes.push(CodecAdjustment::SoftwarePath);
+        }
+    }
+    codec.adjustments = changes.clone();
+
+    let rate = RateProfile::for_bitrate(bitrate_kbps, codec.rate_control);
+    let settings = RateControlSettings::for_rate(&rate, &codec);
+    let gop = GopProfile::for_format(PictureFormat::new(width, height, fps));
+    (
+        EncoderProfile {
+            codec: codec.codec,
+            pixel_format: codec.pixel_format,
+            bit_depth: codec.bit_depth,
+            rate,
+            lookahead_frames: settings.lookahead_frames,
+            hardware: codec.hardware,
+            keyframe_interval_frames: gop.keyframe_interval_frames,
+        },
+        ProfileChanges::from_adjustments(&changes),
+    )
 }
 
 /// The kinds of packet the stream carries.
@@ -148,11 +472,17 @@ impl Packetizer {
         if !(1..=10).contains(&key_interval_seconds) {
             return Err("The key frame interval must be between 1 and 10 seconds".into());
         }
+        // The cadence of the key pictures comes from the profile the
+        // negotiation worked out, and the caller's interval bounds it: a
+        // decoder is never further from a resynchronisation point than the
+        // caller allows.
+        let bound = key_interval_seconds.saturating_mul(config.fps);
+        let key_interval_frames = config.profile.keyframe_interval_frames.min(bound).max(1);
         Ok(Self {
             config,
-            key_interval_frames: key_interval_seconds.saturating_mul(config.fps),
+            key_interval_frames,
             // Seeded to the interval so the first media packet is a key frame.
-            frames_since_key: key_interval_seconds.saturating_mul(config.fps),
+            frames_since_key: key_interval_frames,
             config_emitted: false,
             video_started: false,
             audio_started: false,
@@ -229,9 +559,10 @@ pub trait PacketSink {
     fn finish(&mut self) -> R<()>;
 }
 
-/// The recording file output: an eight-byte magic header followed by
-/// length-prefixed packets - the same stream a streaming sink sends over the
-/// wire, so a recording can be replayed through the streaming path unchanged.
+/// The recording file output: an eight-byte magic header, the announcement of
+/// the profile the recording was made with, then length-prefixed packets -
+/// the same stream a streaming sink sends over the wire, so a recording can
+/// be replayed through the streaming path unchanged.
 pub struct PacketFileSink {
     path: PathBuf,
     file: Option<File>,
@@ -242,7 +573,7 @@ pub struct PacketFileSink {
 const PACKET_FILE_MAGIC: &[u8; 8] = b"DSCPkt\x01\x00";
 
 impl PacketFileSink {
-    pub fn create(path: PathBuf) -> R<Self> {
+    pub fn create(path: PathBuf, config: &EncoderConfig) -> R<Self> {
         let file = File::create(&path)
             .map_err(|e| format!("Could not create the packet file {}: {e}", path.display()))?;
         let mut sink = Self {
@@ -254,6 +585,14 @@ impl PacketFileSink {
         let file = sink.file.as_mut().ok_or("The packet file is closed")?;
         file.write_all(PACKET_FILE_MAGIC)
             .map_err(|e| format!("Could not write the packet file header: {e}"))?;
+        // The recording states the codec and the picture format it holds.
+        let announcement = config.announcement();
+        let length = u32::try_from(announcement.len())
+            .map_err(|_| "The announcement of the recording is too long".to_string())?;
+        file.write_all(&length.to_le_bytes())
+            .map_err(|e| format!("Could not write the recording announcement: {e}"))?;
+        file.write_all(announcement.as_bytes())
+            .map_err(|e| format!("Could not write the recording announcement: {e}"))?;
         Ok(sink)
     }
 
@@ -291,15 +630,36 @@ impl PacketSink for PacketFileSink {
     }
 }
 
+/// A recording file read back: the announcement it carried and the packets
+/// it held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PacketFile {
+    /// The announcement of the profile the recording was made with.
+    pub announcement: String,
+    /// The packets the recording held.
+    pub packets: Vec<Packet>,
+}
+
 /// Read a packet file back, the round-trip half of [`PacketFileSink`].
-pub fn read_packet_file(path: &Path) -> R<Vec<Packet>> {
+pub fn read_packet_file(path: &Path) -> R<PacketFile> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("Could not read the packet file: {e}"))?;
     if bytes.len() < PACKET_FILE_MAGIC.len() || &bytes[..PACKET_FILE_MAGIC.len()] != PACKET_FILE_MAGIC {
         return Err("The file is not a capture packet file".into());
     }
-    let mut out = Vec::new();
     let mut index = PACKET_FILE_MAGIC.len();
+    if index + 4 > bytes.len() {
+        return Err("The packet file holds no announcement".into());
+    }
+    let length = u32::from_le_bytes(bytes[index..index + 4].try_into().unwrap()) as usize;
+    index += 4;
+    if index + length > bytes.len() {
+        return Err("The packet file holds a truncated announcement".into());
+    }
+    let announcement = String::from_utf8(bytes[index..index + length].to_vec())
+        .map_err(|_| "The packet file holds an announcement that is not text".to_string())?;
+    index += length;
+    let mut packets = Vec::new();
     while index < bytes.len() {
         if index + 13 > bytes.len() {
             return Err("The packet file holds a truncated packet header".into());
@@ -311,14 +671,17 @@ pub fn read_packet_file(path: &Path) -> R<Vec<Packet>> {
         if index + 13 + len > bytes.len() {
             return Err("The packet file holds a truncated packet payload".into());
         }
-        out.push(Packet {
+        packets.push(Packet {
             kind,
             pts_ms,
             bytes: bytes[index + 13..index + 13 + len].to_vec(),
         });
         index += 13 + len;
     }
-    Ok(out)
+    Ok(PacketFile {
+        announcement,
+        packets,
+    })
 }
 
 /// A sink that keeps every packet in memory: the test seam for the whole
@@ -350,6 +713,39 @@ mod tests {
         EncoderConfig::from_settings(&StudioSettings::default(), 1_920, 1_080).unwrap()
     }
 
+    /// A machine whose encoders offer the high efficiency codec at ten bits.
+    fn ten_bit_machine() -> Vec<CodecSupport> {
+        vec![
+            CodecSupport {
+                codec: VideoCodec::Hevc,
+                max_bit_depth: 10,
+                rate_control_modes: &[
+                    RateControlMode::ConstantBitrate,
+                    RateControlMode::VariableBitrate,
+                    RateControlMode::ConstantQuality,
+                ],
+                max_lookahead_frames: 4,
+                hardware: true,
+            },
+            CodecSupport::baseline(),
+        ]
+    }
+
+    /// The profile a ten bit machine settles on.
+    fn ten_bit_machine_profile() -> EncoderProfile {
+        negotiate_profile_for_paths(
+            1_920,
+            1_080,
+            30,
+            8_000,
+            EncoderPreference::Hardware,
+            &ten_bit_machine(),
+            PATH_CODECS,
+            PATH_DEPTH,
+        )
+        .0
+    }
+
     #[test]
     fn encoder_config_comes_from_the_settings() {
         let studio = StudioSettings {
@@ -360,7 +756,6 @@ mod tests {
             ..StudioSettings::default()
         };
         let config = EncoderConfig::from_settings(&studio, 1_280, 720).unwrap();
-        assert_eq!(config.codec, Codec::H264);
         assert_eq!((config.width, config.height), (1_280, 720));
         assert_eq!(config.fps, 60);
         assert_eq!(config.video_bitrate_kbps, 12_000);
@@ -368,6 +763,204 @@ mod tests {
         assert_eq!(config.audio_sample_rate, 48_000);
         assert_eq!(config.audio_channels, 2);
         assert_eq!(config.preference, EncoderPreference::Hardware);
+        // The rate the encoder is given is the rate the user asked for.
+        assert_eq!(config.profile.rate.target_bitrate_kbps, 12_000);
+        assert_eq!(config.profile.rate.max_bitrate_kbps, 18_000);
+    }
+
+    #[test]
+    fn the_receipt_names_the_codec_and_the_picture_format() {
+        let config = config();
+        let receipt = config.receipt();
+        assert_eq!(receipt.codec, config.profile.codec);
+        assert_eq!(receipt.pixel_format, config.profile.pixel_format);
+        assert_eq!(receipt.bit_depth, config.profile.bit_depth);
+        assert_eq!(receipt.bitrate_kbps, config.profile.rate.target_bitrate_kbps);
+        assert_eq!(receipt.rate_control, config.profile.rate.mode);
+        // The recording states what it holds.
+        let announcement = config.announcement();
+        assert!(
+            announcement.contains(&format!("codec={}", receipt.codec.label())),
+            "{announcement}"
+        );
+        assert!(
+            announcement.contains(&format!("format={}", receipt.pixel_format.label())),
+            "{announcement}"
+        );
+    }
+
+    #[test]
+    fn a_machine_without_a_deeper_codec_falls_back_to_the_baseline() {
+        let (profile, changes) = negotiate_profile_for_paths(
+            1_920,
+            1_080,
+            30,
+            8_000,
+            EncoderPreference::Hardware,
+            &[CodecSupport::baseline()],
+            PATH_CODECS,
+            PATH_DEPTH,
+        );
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.pixel_format, PixelFormat::Nv12);
+        assert_eq!(profile.bit_depth, 8);
+        assert!(!profile.hardware);
+        // Every change the negotiation made is named.
+        assert!(!changes.is_empty());
+        let changes = changes.describe();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("HEVC is not on the machine")),
+            "{changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("10 bit was asked for, 8 bit is used")),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_machine_with_ten_bit_hevc_is_offered_the_ten_bit_picture() {
+        let (profile, changes) = negotiate_profile_for_paths(
+            1_920,
+            1_080,
+            30,
+            8_000,
+            EncoderPreference::Hardware,
+            &ten_bit_machine(),
+            &[VideoCodec::Hevc],
+            10,
+        );
+        assert_eq!(profile.codec, VideoCodec::Hevc);
+        assert_eq!(profile.pixel_format, PixelFormat::P010);
+        assert_eq!(profile.bit_depth, 10);
+        assert!(profile.hardware);
+        assert_eq!(profile.lookahead_frames, 4);
+        assert!(changes.is_empty(), "{:?}", changes.describe());
+    }
+
+    #[test]
+    fn a_path_that_cannot_carry_the_codec_is_named_in_the_receipt() {
+        let (profile, changes) = negotiate_profile_for_paths(
+            1_920,
+            1_080,
+            30,
+            8_000,
+            EncoderPreference::Hardware,
+            &ten_bit_machine(),
+            &[VideoCodec::H264],
+            8,
+        );
+        assert_eq!(profile.codec, VideoCodec::H264);
+        assert_eq!(profile.pixel_format, PixelFormat::Nv12);
+        assert_eq!(profile.bit_depth, 8);
+        let changes = changes.describe();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("the path that carries the picture")),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn the_studio_path_carries_the_ten_bit_picture() {
+        let (profile, changes) = negotiate_profile_for_paths(
+            1_920,
+            1_080,
+            30,
+            8_000,
+            EncoderPreference::Hardware,
+            &ten_bit_machine(),
+            PATH_CODECS,
+            PATH_DEPTH,
+        );
+        assert_eq!(profile.codec, VideoCodec::Hevc);
+        assert_eq!(profile.pixel_format, PixelFormat::P010);
+        assert_eq!(profile.bit_depth, 10);
+        assert!(changes.is_empty(), "{:?}", changes.describe());
+    }
+
+    #[test]
+    fn a_ten_bit_profile_hands_the_writer_a_ten_bit_picture() {
+        let profile = ten_bit_machine_profile();
+        assert_eq!(profile.bit_depth, 10);
+        // Four luma samples and one chroma pair, four two zero.
+        let nv12 = vec![0u8, 16, 64, 128, 32, 32];
+        let mut picture = Vec::new();
+        profile
+            .prepare_picture(&nv12, 2, 2, &mut picture)
+            .unwrap();
+        // Every sample keeps its value and is placed in the top of a
+        // sixteen bit word, which is where the format keeps it.
+        let words: Vec<u16> = picture
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                hw_encoder_tuning::pack_ten_bits(0),
+                hw_encoder_tuning::pack_ten_bits(64),
+                hw_encoder_tuning::pack_ten_bits(256),
+                hw_encoder_tuning::pack_ten_bits(512),
+                hw_encoder_tuning::pack_ten_bits(128),
+                hw_encoder_tuning::pack_ten_bits(128),
+            ]
+        );
+        assert_eq!(hw_encoder_tuning::unpack_ten_bits(words[0]), 0);
+        assert_eq!(hw_encoder_tuning::unpack_ten_bits(words[3]), 512);
+    }
+
+    #[test]
+    fn an_eight_bit_profile_hands_the_writer_the_picture_it_has() {
+        let mut profile = ten_bit_machine_profile();
+        profile.bit_depth = 8;
+        let nv12 = vec![0u8, 16, 64, 128, 32, 32];
+        let mut picture = Vec::new();
+        profile
+            .prepare_picture(&nv12, 2, 2, &mut picture)
+            .unwrap();
+        assert_eq!(picture, nv12);
+    }
+
+    #[test]
+    fn the_key_cadence_follows_the_profile_and_the_callers_bound() {
+        let config = config();
+        // The profile places a key picture every two seconds, so a group is
+        // sixty pictures long at thirty a second.
+        assert_eq!(config.profile.keyframe_interval_frames, 60);
+        let mut packetizer = Packetizer::new(config, 10).unwrap();
+        assert_eq!(packetizer.next_video(0).unwrap(), PacketKind::Config);
+        assert_eq!(packetizer.next_video(33).unwrap(), PacketKind::KeyFrame);
+        for index in 0..59 {
+            assert_eq!(
+                packetizer.next_video(66 + index * 33).unwrap(),
+                PacketKind::DeltaFrame,
+                "frame {index}"
+            );
+        }
+        assert_eq!(packetizer.next_video(66 + 59 * 33).unwrap(), PacketKind::KeyFrame);
+    }
+
+    #[test]
+    fn a_short_bound_keeps_the_decoder_close_to_a_key_picture() {
+        let mut packetizer = Packetizer::new(config(), 1).unwrap();
+        assert_eq!(packetizer.next_video(0).unwrap(), PacketKind::Config);
+        assert_eq!(packetizer.next_video(33).unwrap(), PacketKind::KeyFrame);
+        // Thirty pictures later the group ends again, even though the
+        // profile asks for sixty.
+        for index in 0..29 {
+            assert_eq!(
+                packetizer.next_video(66 + index * 33).unwrap(),
+                PacketKind::DeltaFrame,
+                "frame {index}"
+            );
+        }
+        assert_eq!(packetizer.next_video(66 + 29 * 33).unwrap(), PacketKind::KeyFrame);
     }
 
     #[test]
@@ -466,7 +1059,8 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let mut sink = PacketFileSink::create(path.clone()).unwrap();
+        let config = config();
+        let mut sink = PacketFileSink::create(path.clone(), &config).unwrap();
         let packets = vec![
             Packet {
                 kind: PacketKind::Config,
@@ -493,7 +1087,14 @@ mod tests {
         sink.finish().unwrap();
 
         let restored = read_packet_file(&path).unwrap();
-        assert_eq!(restored, packets);
+        assert_eq!(restored.packets, packets);
+        // The recording states the codec and the picture format it holds.
+        assert_eq!(restored.announcement, config.announcement());
+        assert!(
+            restored.announcement.contains("format=NV12"),
+            "{}",
+            restored.announcement
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -512,6 +1113,7 @@ mod tests {
         assert!(read_packet_file(&path).unwrap_err().contains("not a capture packet file"));
         // A valid header with a truncated payload is caught.
         let mut bytes = PACKET_FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.push(PacketKind::KeyFrame.code());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(&10u32.to_le_bytes());
