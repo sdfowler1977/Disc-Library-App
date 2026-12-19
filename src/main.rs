@@ -2,6 +2,7 @@
 mod upscale_rust;
 mod ai_providers;
 mod autopilot;
+#[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
 mod command;
