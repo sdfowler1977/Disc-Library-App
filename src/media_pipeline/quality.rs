@@ -440,15 +440,27 @@ pub fn encode_scene_to_mp4(
         let frame = scene(width, height, index);
         source.push(frame.y.clone());
         let pts = (index as u64 * 1_000_000) / u64::from(fps);
-        let (compressed, _) = encoder.encode_yuv420p(
+        for (compressed, _) in encoder.encode_picture(
             &topology,
             &frame.y,
             &frame.u,
             &frame.v,
             pts,
             index == 0,
-        );
-        writer.write_video_sample(&compressed.avcc_sample, compressed.keyframe)?;
+        ) {
+            writer.write_video_sample_at(
+                &compressed.avcc_sample,
+                compressed.keyframe,
+                compressed.composition_offset_frames,
+            )?;
+        }
+    }
+    for (compressed, _) in encoder.flush_pictures(&topology) {
+        writer.write_video_sample_at(
+            &compressed.avcc_sample,
+            compressed.keyframe,
+            compressed.composition_offset_frames,
+        )?;
     }
     writer.finish()?;
 
@@ -459,12 +471,24 @@ pub fn encode_scene_to_mp4(
         .ok_or("The finished file holds no picture track")?;
     let mut file = File::open(target).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut decoder = BaselineH264Decoder::from_avcc(&encoder.avcc_record())?;
-    let mut decoded = Vec::with_capacity(track.sizes.len());
-    for index in 0..track.sizes.len() {
+    let count = track.sizes.len();
+    let mut in_decode_order = Vec::with_capacity(count);
+    for index in 0..count {
         let sample = super::mp4::read_sample(&mut file, track, index)?;
         let picture = decoder.decode_avcc_sample(&sample)?;
-        decoded.push(picture.y);
+        in_decode_order.push(picture.y);
     }
+    // A file that shows its pictures in another order says when each one is
+    // shown, so the pictures are put back into the order they are seen in.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|index| {
+        *index as i64 * track.sample_delta as i64
+            + track.composition_offsets.get(*index).copied().unwrap_or(0) as i64
+    });
+    let decoded: Vec<Vec<u8>> = order
+        .iter()
+        .map(|index| in_decode_order[*index].clone())
+        .collect();
     let report = measure_sequence(&source, &decoded, width, height);
     Ok(SceneRun {
         source,
@@ -603,4 +627,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_file_with_pictures_that_wait_clears_the_quality_gate() {
+        let dir = std::env::temp_dir().join("disc-quality-busy-waiting");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let target = dir.join("busy-waiting.mp4");
+        let mut config = H264EncoderConfig::new(160, 128, 25, 600);
+        config.b_frames = 1;
+        let run = encode_scene_to_mp4(&busy_scene, 12, 160, 128, config, &target).expect("run");
+        assert_eq!(run.decoded.len(), 12);
+        eprintln!(
+            "BUSY-WAITING mean_psnr={:.2} p01_psnr={:.2} mean_ssim={:.4} p01_ssim={:.4} blocking_growth={:.3} grain={:.3}",
+            run.report.mean_psnr_db,
+            run.report.psnr_p01_db,
+            run.report.mean_ssim,
+            run.report.ssim_p01,
+            run.report.blocking_growth,
+            run.report.grain_retention
+        );
+        busy_gate().check(&run.report, "busy with pictures that wait").expect("busy gate");
+
+        // The file says when each picture is shown, so the pictures come back
+        // in the order they were meant to be seen.
+        let bytes = std::fs::read(&target).expect("read");
+        assert!(
+            bytes.windows(4).any(|w| w == b"ctts"),
+            "a file with pictures that wait must say when they are shown"
+        );
+        let tracks = crate::media_pipeline::mp4::read_tracks(&target).expect("tracks");
+        let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
+        assert_eq!(video.composition_offsets.len(), 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

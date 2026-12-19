@@ -6,6 +6,19 @@
 // stay quiet rather than hiding the ones that matter.
 #![allow(dead_code)]
 
+/// The context index of the first motion vector difference context.
+///
+/// ITU-T H.264 Table 9-4 gives each reference list and each component its
+/// own group of contexts.
+fn mvd_context_base(list: u8, comp: usize) -> usize {
+    match (list, comp) {
+        (0, 0) => 40,
+        (0, _) => 47,
+        (1, 0) => 104,
+        (_, _) => 111,
+    }
+}
+
 /// ITU-T H.264 Table 9-44: rangeTabLPS[pStateIdx][qCodIRangeIdx]
 pub const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240], [128, 167, 197, 227], [128, 158, 187, 216], [123, 150, 178, 205],
@@ -416,6 +429,15 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[16], 0);
     }
 
+    /// Code the type of a macroblock in a B picture.
+    ///
+    /// The macroblock is predicted either from the picture before it or from
+    /// the picture after it, so the second bin says which of the two is used.
+    pub fn encode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], list: u8) {
+        self.encode_decision(&mut ctx[14], 0);
+        self.encode_decision(&mut ctx[15], u8::from(list == 1));
+    }
+
     pub fn encode_mb_type_p_intra_4x4(&mut self, ctx: &mut [CabacCtx; 460]) {
         self.encode_decision(&mut ctx[14], 1);
         self.encode_decision(&mut ctx[17], 0);
@@ -468,14 +490,19 @@ impl CabacEncoder {
         }
     }
 
+    /// Code a motion vector difference.
+    ///
+    /// The two reference lists of a B picture keep their own set of contexts,
+    /// so the list is part of the coding.
     pub fn encode_mvd(
         &mut self,
         ctx: &mut [CabacCtx; 460],
+        list: u8,
         comp: usize,
         amvd_neighbors: u32,
         mvd: i32,
     ) {
-        let base = if comp == 0 { 40 } else { 47 };
+        let base = mvd_context_base(list, comp);
         let inc0 = if amvd_neighbors < 3 {
             0
         } else if amvd_neighbors <= 32 {
@@ -839,6 +866,15 @@ impl<'a> CabacDecoder<'a> {
         Ok(5 + 1 + pred_mode + 4 * cbp_chroma + 12 * cbp_luma)
     }
 
+    /// Read the type of a macroblock in a B picture and return the reference
+    /// list it is predicted from.
+    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> Result<u8, String> {
+        if self.decode_decision(&mut ctx[14]) != 0 {
+            return Err("an intra macroblock in a B picture is not supported".to_string());
+        }
+        Ok(self.decode_decision(&mut ctx[15]))
+    }
+
     pub fn decode_intra_chroma_pred_mode(
         &mut self,
         ctx: &mut [CabacCtx; 460],
@@ -859,13 +895,18 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
+    /// Read a motion vector difference.
+    ///
+    /// The two reference lists of a B picture keep their own set of contexts,
+    /// so the list is part of the coding.
     pub fn decode_mvd(
         &mut self,
         ctx: &mut [CabacCtx; 460],
+        list: u8,
         comp: usize,
         amvd_neighbors: u32,
     ) -> i32 {
-        let base = if comp == 0 { 40 } else { 47 };
+        let base = mvd_context_base(list, comp);
         let inc0 = if amvd_neighbors < 3 {
             0
         } else if amvd_neighbors <= 32 {
@@ -1169,8 +1210,8 @@ mod tests {
 
         enc.encode_mb_skip_flag(&mut ectx, false, false, false);
         enc.encode_mb_type_p_16x16(&mut ectx);
-        enc.encode_mvd(&mut ectx, 0, 5, -17);
-        enc.encode_mvd(&mut ectx, 1, 0, 3);
+        enc.encode_mvd(&mut ectx, 0, 0, 5, -17);
+        enc.encode_mvd(&mut ectx, 0, 1, 0, 3);
         enc.encode_cbp(&mut ectx, 0b1011, 2, [(1, 1); 4], 0, 1);
         enc.encode_mb_qp_delta(&mut ectx, false, -3);
         let blk = [18, -5, 0, 2, -1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -20];
@@ -1187,8 +1228,8 @@ mod tests {
 
         assert!(!dec.decode_mb_skip_flag(&mut dctx, false, false));
         assert_eq!(dec.decode_mb_type_p(&mut dctx).unwrap(), 0);
-        assert_eq!(dec.decode_mvd(&mut dctx, 0, 5), -17);
-        assert_eq!(dec.decode_mvd(&mut dctx, 1, 0), 3);
+        assert_eq!(dec.decode_mvd(&mut dctx, 0, 0, 5), -17);
+        assert_eq!(dec.decode_mvd(&mut dctx, 0, 1, 0), 3);
         assert_eq!(dec.decode_cbp(&mut dctx, |_, _| (1, 1), 0, 1), (0b1011, 2));
         assert_eq!(dec.decode_mb_qp_delta(&mut dctx, false), -3);
         let mut out_blk = [0i32; 16];
