@@ -31,6 +31,7 @@ mod paint;
 mod snapshot_png;
 mod quality;
 mod restoration;
+mod vhs_restore;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
 mod planner;
@@ -82,6 +83,14 @@ fn main() {
         );
     } else if a.len() == 3 && a[1] == "--skip-disc" {
         ui::run(Some(&a[2]), None, "")
+    } else if a.len() > 1 && a[1] == "--vhs-restore" {
+        match vhs_restore::run(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
     } else if a.len() > 1 {
         match command::cli(&a) {
             Ok(s) => println!("{s}"),
