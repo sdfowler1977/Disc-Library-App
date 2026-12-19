@@ -619,6 +619,7 @@ fn selected(idx: &V) -> R<String> {
 }
 include!("dvd_audio.rs");
 include!("chapter_audio.rs");
+include!("audio_loudness.rs");
 pub fn render(job: &Path, exe: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let bytes=crate::playback::complete_read(&job)?;
@@ -629,6 +630,47 @@ pub fn render(job: &Path, exe: &Path) -> R<String> {
     save(&job.join("timeline.checked"), &bytes.to_string())?;
     let vf=plan(&job,exe)?;
     encode_pictures(&job,exe,&idx,&vf,source.cadence)
+}
+
+// The delivery loudness target and the true-peak ceiling the processed
+// soundtrack is held under. The ceiling sits below the encoder's safety
+// limiter so the processed samples arrive already inside it.
+const LOUDNESS_TARGET: f64 = -23.0;
+const DELIVERY_CEILING: f64 = -1.5;
+
+// The soundtrack is measured and processed in this process before the
+// encoder sees it: brought to the delivery target, the dialogue lifted and
+// the true peak held under the ceiling. The processed samples are written as
+// raw sixteen-bit input for the encoder and the run reports what it measured
+// and applied. A soundtrack that cannot be decoded or processed reads None,
+// and the encode keeps its standing chain.
+fn process_soundtrack(exe: &Path, job: &Path, audio: &str, cut: bool, elementary: bool) -> Option<NormalizationReport> {
+    let mut proc = ff(exe, job);
+    if cut {
+        proc.args(["-f","ac3","-i","program.ac3","-map","0:a:0"]);
+    } else if elementary {
+        proc.args(["-f","mpegvideo","-i","episode.m2v","-map",audio]);
+    } else {
+        proc.args(["-f","mpeg","-i","feature.mpg","-map",audio]);
+    }
+    proc.args(["-ac","2","-ar","48000","-acodec","pcm_s16le","-f","s16le","pipe:1"]);
+    let result = proc.output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    let stdout = result.stdout;
+    let samples = from_pcm16(&stdout).ok()?;
+    drop(stdout);
+    let settings = NormalizationSettings {
+        target_lufs: LOUDNESS_TARGET,
+        ceiling_db: DELIVERY_CEILING,
+        dialogue: Some(CompressionSettings::legacy_dialogue()),
+    };
+    let (processed, report) = normalize_soundtrack(&samples, 2, 48000, &settings).ok()?;
+    let bytes = to_pcm16(&processed);
+    drop(processed);
+    fs::write(job.join("processed.pcm"), &bytes).ok()?;
+    Some(report)
 }
 
 fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String> {
@@ -656,11 +698,35 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
         "pipe:0",
     ]);
     if cut{proc.args(["-f","ac3","-i","program.ac3"]);}
+    // The processed soundtrack enters the encoder as a raw sample input; its
+    // timestamps are rebuilt and the safety limiter stays in the chain. A
+    // soundtrack that could not be processed keeps the standing chain.
+    let processed = process_soundtrack(exe, job, &audio, cut, elementary);
+    if let Some(report) = &processed {
+        save(&job.join("audio-loudness.json"), &json!({
+            "measured_lufs": report.measured_lufs,
+            "target_lufs": report.target_lufs,
+            "applied_gain_db": report.applied_gain_db,
+            "true_peak_before": report.true_peak_before,
+            "true_peak_after": report.true_peak_after,
+            "compressed": report.compressed,
+        }).to_string())?;
+    }
+    let processed_input = processed.is_some();
+    let (sound_map, af) = if processed_input {
+        let index = if cut { "2:a:0" } else { "1:a:0" };
+        (index.to_string(), "asetpts=N/SR/TB,aformat=channel_layouts=stereo,alimiter=limit=0.87:attack=5:release=140:level=0:latency=1".to_string())
+    } else {
+        (audio.clone(), "asetpts=N/SR/TB,aformat=channel_layouts=stereo,volume=9dB,alimiter=limit=0.87:attack=5:release=140:level=0:latency=1".to_string())
+    };
+    if processed_input {
+        proc.args(["-f","s16le","-ar","48000","-ac","2","-i","processed.pcm"]);
+    }
     proc.args([
         "-map",
         "0:v:0",
         "-map",
-        &audio,
+        &sound_map,
         "-vf",
         &format!("{time},{vf}{}",encoder.upload()),
         "-fps_mode",
@@ -669,7 +735,7 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
         fps,
     ]);
     q.apply_encoder(&mut proc,encoder,height,true);
-    proc.args(["-g","48","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-af","asetpts=N/SR/TB,aformat=channel_layouts=stereo,volume=9dB,alimiter=limit=0.87:attack=5:release=140:level=0:latency=1","-c:a","aac","-ar","48000","-b:a","224k","encoded.mp4","-map",&audio,"-c:a","copy","-bsf:a","setts=pts=N*2880:dts=N*2880:duration=2880","-f","ac3","original.ac3"]);
+    proc.args(["-g","48","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-af",&af,"-c:a","aac","-ar","48000","-b:a","224k","encoded.mp4","-map",&audio,"-c:a","copy","-bsf:a","setts=pts=N*2880:dts=N*2880:duration=2880","-f","ac3","original.ac3"]);
     // The committed local recording is immutable during this pass.
     // A file handle supplies the same MPEG input without a growing-file pipe.
     let status=proc.stdin(Stdio::from(source))
@@ -680,6 +746,9 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
     }
     if !status.success() {
         return Err("Encoder did not complete".into());
+    }
+    if processed_input {
+        let _ = fs::remove_file(job.join("processed.pcm"));
     }
     if cut || decode_log(job)==DecodeStatus::AudioCheck {
         validate_dolby(job,exe,idx)?;
