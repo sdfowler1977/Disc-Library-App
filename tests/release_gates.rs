@@ -719,6 +719,15 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     "upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b",
     "Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.",
     "Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.",
+    // The studio widget binding names the universal host identifier its
+    // declarations carry, holds its own forbidden-label table as data that
+    // the label checker reads and never draws, and its label-rule test injects
+    // a product-named label to prove the rule finds one. The rule has to name
+    // them to find them; none of them is drawn.
+    "host.dazzle.universal",
+    "alibaba",
+    "copilot",
+    "Dazzle Studio Scenes",
 ];
 
 /// State and design file name suffixes: a literal ending in one of these is a
