@@ -649,10 +649,25 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// worker and planner program names and paths, the upload state file, a control
 /// id, an encoder technology value in the internal receipt, a scene search URL
 /// template, a test output directory name, planner peer setup wording, the peer
-/// connections tool output format, and the MCP tool descriptions that carry the
-/// protocol engine vocabulary.
+/// connections tool output format, the MCP tool descriptions that carry the
+/// protocol engine vocabulary, and the design widget module's own forbidden
+/// label table entries and checker test inputs (data the label checker reads,
+/// never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    // design_widgets.rs carries the forbidden-label table as data and feeds
+    // its checker test inputs; the entries are read by forbidden_label, drawn nowhere.
+    "dazzle",
+    "gpt",
+    "claude",
+    "gemini",
+    "llama",
+    "openai",
+    "anthropic",
+    "google",
+    "deepseek",
+    "grok",
+    "Dazzle viewport",
     "queen",
     "Queen",
     "qwen",

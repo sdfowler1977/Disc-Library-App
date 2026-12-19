@@ -36,6 +36,7 @@ mod reliability;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
 #[allow(dead_code)] mod memory_budget;
 mod net;
+#[allow(dead_code)] mod network_delivery;
 mod paint;
 mod snapshot_png;
 mod quality;
