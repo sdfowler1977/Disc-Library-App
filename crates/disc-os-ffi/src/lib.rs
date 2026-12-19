@@ -6,6 +6,7 @@ pub mod capture_devices;
 pub mod drives;
 pub mod dvd_css_io;
 pub mod fs;
+pub mod tls_http;
 pub mod umask;
 #[cfg(windows)]
 pub mod platform_win;

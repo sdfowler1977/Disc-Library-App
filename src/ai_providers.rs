@@ -36,6 +36,8 @@ use std::{
 const MAX_REPLY: usize = 16 * 1024 * 1024;
 /// Peer answer deadline.
 const PEER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Peer connection deadline.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capabilities a peer can offer. A capability is a product-side need; the
 /// peer decides whether it can serve it.
@@ -337,13 +339,16 @@ impl Provider {
         }
     }
 
-    /// Whether this build can open the transport the peer needs. Encrypted
-    /// endpoints need a transport the product does not ship, and saying so
-    /// is better than failing at call time.
+    /// Whether this build can open the transport the peer needs. A plain
+    /// endpoint always can. An encrypted endpoint needs the operating system
+    /// transport, and saying so is better than failing at call time.
     pub fn transport_ready(&self) -> bool {
         match &self.endpoint {
             Endpoint::Stdio { .. } => true,
-            Endpoint::Http { url, .. } => !url.trim_start().to_ascii_lowercase().starts_with("https://"),
+            Endpoint::Http { url, .. } => {
+                let url = url.trim_start().to_ascii_lowercase();
+                !url.starts_with("https://") || disc_os_ffi::tls_http::available()
+            }
         }
     }
 
@@ -774,8 +779,9 @@ fn split_url(url: &str) -> R<(String, String, u16, String)> {
     Ok((scheme, host, port, path))
 }
 
-/// Plain HTTP transport. Encrypted endpoints are refused with a plain
-/// message instead of a silent failure.
+/// HTTP transport. A plain endpoint is served by the product's own client and
+/// an encrypted endpoint by the operating system transport, so both are
+/// reached the same way and report the same way.
 pub struct HttpTransport;
 
 impl Transport for HttpTransport {
@@ -786,16 +792,42 @@ impl Transport for HttpTransport {
                 return Err("This peer is reached through a local program".into())
             }
         };
-        if scheme == "https" {
-            return Err("Encrypted transport is not available in this build".into());
-        }
         let mut path = base;
         if !path.ends_with('/') && !request.path.is_empty() {
             path.push('/');
         }
         path.push_str(request.path.trim_start_matches('/'));
+        if scheme == "https" {
+            return encrypted_call(&host, port, &path, request);
+        }
         http_call(&host, port, &path, request)
     }
+}
+
+/// One request over the operating system encrypted transport. The peer
+/// certificate is verified by the operating system, and the connection and
+/// answer are bounded exactly as the plain transport bounds them.
+fn encrypted_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
+    let headers: Vec<(&str, &str)> = request
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
+        verb: &request.verb,
+        host,
+        port,
+        path,
+        headers: &headers,
+        body: &request.body,
+        connect_timeout: CONNECT_TIMEOUT,
+        timeout: PEER_TIMEOUT,
+        max_reply: MAX_REPLY,
+    })?;
+    if !(200..300).contains(&reply.code) {
+        return Err(format!("The peer answered with HTTP {}", reply.code));
+    }
+    Ok(reply.body)
 }
 
 fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
@@ -806,7 +838,7 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
         .into_iter()
         .next()
         .ok_or("The endpoint has no address")?;
-    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(10))
+    let mut socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
     socket
         .set_read_timeout(Some(PEER_TIMEOUT))
@@ -1581,6 +1613,7 @@ pub fn config_path(app: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Shutdown, TcpListener};
 
     fn provider(id: &str, kind: ProviderKind, url: &str, caps: &[Capability]) -> Provider {
         Provider {
@@ -1724,22 +1757,147 @@ mod tests {
         }
     }
 
+    /// A local peer that answers every connection in the clear, and the port
+    /// it listens on. Each request is read whole before the answer is written,
+    /// so an answer is never lost to a reset on a half-read request.
+    fn answers_in_the_clear(count: usize) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..count {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // A short wait: an encrypted caller that never completes its
+                // conversation must not hold the peer for the whole answer
+                // deadline.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut asked_for = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => asked_for.extend_from_slice(&chunk[..n]),
+                    }
+                    if let Some(head_end) = asked_for.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&asked_for[..head_end]).into_owned();
+                        let mut want = 0usize;
+                        for line in head.lines() {
+                            if let Some((key, value)) = line.split_once(':') {
+                                if key.trim().eq_ignore_ascii_case("content-length") {
+                                    want = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if asked_for.len() >= head_end + 4 + want {
+                            break;
+                        }
+                    }
+                }
+                let answer =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                let _ = stream.write_all(answer);
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+        (port, handle)
+    }
+
+    /// One peer that answers in the clear is asked the same question twice,
+    /// once as a plain endpoint and once as an encrypted one. The plain
+    /// endpoint must be answered and the encrypted one must not, which pins
+    /// the choice of transport to the endpoint scheme rather than to whether
+    /// the peer is alive.
     #[test]
-    fn an_encrypted_endpoint_is_reported_instead_of_chosen_silently() {
+    fn an_encrypted_endpoint_is_chosen_and_served_encrypted() {
+        let (port, clear) = answers_in_the_clear(2);
+        let request = Request {
+            verb: "POST".to_owned(),
+            path: "/v1/chat".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: b"{}".to_vec(),
+            envelope: None,
+        };
+        // The control leg: the same request to the same peer over a plain
+        // endpoint must come back answered.
+        let plain_peer = provider(
+            "clear",
+            ProviderKind::Chat,
+            &format!("http://127.0.0.1:{port}"),
+            &[Capability::Text],
+        );
+        assert_eq!(
+            HttpTransport
+                .send(&plain_peer, &request)
+                .expect("a plain endpoint must be answered"),
+            b"hello".to_vec()
+        );
+        let registry = registry(vec![provider(
+            "secure",
+            ProviderKind::Chat,
+            &format!("https://127.0.0.1:{port}"),
+            &[Capability::Text],
+        )]);
+        let peer = match registry.select(Capability::Text) {
+            Selection::Ready(plan) => plan.primary.clone(),
+            Selection::Unavailable { reason, note } => {
+                panic!("an encrypted peer must be chosen, got {reason:?}: {note}")
+            }
+        };
+        assert_eq!(registry.status().usable, 1);
+        // The encrypted leg: a peer that answers in the clear cannot complete
+        // an encrypted conversation, so the encrypted endpoint must report a
+        // failure instead of being answered by the plain transport.
+        let error = HttpTransport
+            .send(&peer, &request)
+            .expect_err("an encrypted endpoint must not be answered in the clear");
+        assert!(!error.is_empty(), "the encrypted transport must report why");
+        clear.join().unwrap();
+    }
+
+    /// The endpoint split is already covered for a plain endpoint. This adds
+    /// the forms an encrypted endpoint arrives in: with a path, with an
+    /// uppercase scheme and an explicit port, and with a bracketed address.
+    #[test]
+    fn an_encrypted_endpoint_is_split_into_its_parts() {
+        let (scheme, host, port, path) = split_url("https://peer.example/v1/chat").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "peer.example");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/v1/chat");
+        let (scheme, host, port, path) = split_url("HTTPS://Peer.Example:9000").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "Peer.Example");
+        assert_eq!(port, 9000);
+        assert_eq!(path, "");
+        let (scheme, host, port, path) = split_url("https://[::1]:9000/v1").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "::1");
+        assert_eq!(port, 9000);
+        assert_eq!(path, "/v1");
+    }
+
+    #[test]
+    fn an_encrypted_peer_stays_closed_when_ai_is_off() {
         let registry = registry(vec![provider(
             "secure",
             ProviderKind::Chat,
             "https://peer.example:9000",
             &[Capability::Text],
         )]);
-        match registry.select(Capability::Text) {
-            Selection::Unavailable { reason, note } => {
-                assert_eq!(reason, Reason::TransportUnavailable);
-                assert!(note.contains("transport"));
-            }
-            Selection::Ready(_) => panic!("an unreachable transport must not be chosen"),
+        assert!(registry.select(Capability::Text).is_ready());
+        let mut off = registry;
+        off.enabled = false;
+        match off.select(Capability::Text) {
+            Selection::Unavailable { reason, .. } => assert_eq!(reason, Reason::Disabled),
+            Selection::Ready(_) => panic!("a switched off registry must not select"),
         }
-        assert_eq!(registry.status().usable, 0);
+        let empty = Registry::empty();
+        match empty.select(Capability::Text) {
+            Selection::Unavailable { reason, .. } => assert_eq!(reason, Reason::Disabled),
+            Selection::Ready(_) => panic!("an empty registry must not select"),
+        }
     }
 
     #[test]
