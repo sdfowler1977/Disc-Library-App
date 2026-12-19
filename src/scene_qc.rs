@@ -2509,7 +2509,7 @@ mod tests {
 
 /// The pictures of a source, up to a bound. The pictures are decoded with
 /// the in-process pipeline; no external program is started.
-fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
+pub(crate) fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
     let stream = read_video_stream(path)?;
     let mut reader = Mpeg2Reader::new();
     reader.push(&stream);
@@ -2570,7 +2570,7 @@ fn read_video_stream(path: &Path) -> R<Vec<u8>> {
 }
 
 /// The name a dropped file gives the review.
-fn label_of(path: &Path) -> String {
+pub(crate) fn label_of(path: &Path) -> String {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
