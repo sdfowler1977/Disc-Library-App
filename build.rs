@@ -3,7 +3,7 @@ fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let dir = root.join("design");
     println!("cargo:rerun-if-changed=design");
-    println!("cargo:rustc-env=DISC_INTERNAL_BUILD=0.4.41-int.6");
+    println!("cargo:rustc-env=DISC_INTERNAL_BUILD=0.4.41-int.7");
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
     }
