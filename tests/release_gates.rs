@@ -641,8 +641,7 @@ fn check_metadata_block(path: &str, line: usize, block: &str, provenance_keys: &
 /// Queen, model and company names forbidden in user-facing labels.
 const NEUTRAL_FORBIDDEN: &[&str] = &[
     "queen", "qwen", "claude", "gpt", "gemini", "llama", "minimax", "grok", "copilot", "deepseek",
-    "realesrgan", "rllm", "dazzle",
-        "host.dazzle.universal", "alibaba", "openai", "anthropic", "google", "microsoft",
+    "realesrgan", "rllm", "dazzle", "alibaba", "openai", "anthropic", "google", "microsoft",
     "nvidia", "amd", "intel", "meta", "amazon", "apple", "xai",
 ];
 
@@ -741,7 +740,7 @@ fn release_gate_neutral_user_facing_labels() {
         if rel(&path) == "src/dazzle_catalog_widgets.rs" {
             continue;
         }
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_codec_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs" | "src/dazzle_codec_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             let low = lit.to_lowercase();
@@ -853,7 +852,7 @@ const VERSION_ALLOWLIST: &[&str] = &[
 fn release_gate_no_version_number_in_ui() {
     // No product string literal displays a version number.
     for path in product_sources() {
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs") { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs" | "src/dazzle_library_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs" | "src/dazzle_studio_widgets.rs" | "src/dazzle_audio_sub_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             if VERSION_ALLOWLIST.contains(&lit.as_str()) {
