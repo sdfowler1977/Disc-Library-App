@@ -1,6 +1,7 @@
 //! Thin safe wrappers over OS FFI calls. All unsafe blocks in this repository
 //! are isolated in this crate with explicit SAFETY invariants.
 
+pub mod accel;
 pub mod drives;
 pub mod dvd_css_io;
 pub mod fs;

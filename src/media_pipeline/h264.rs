@@ -12,6 +12,7 @@ use super::h264_deblock::{deblock_frame_yuv420p, MbDeblockInfo};
 use super::h264_cabac::{init_cabac_contexts, CabacCtx, CabacDecoder, CabacEncoder, CabacSliceType};
 use super::compute::{parallel_map, ComputeTopology};
 use super::types::ExecReceipt;
+use std::collections::VecDeque;
 use std::time::Instant;
 
 const ZIGZAG_4X4: [usize; 16] = [
@@ -26,6 +27,140 @@ const LUMA_4X4_ZORDER: [(usize, usize); 16] = [
     (0, 2), (1, 2), (0, 3), (1, 3),
     (2, 2), (3, 2), (2, 3), (3, 3),
 ];
+
+/// The NAL unit types a production sample may carry.
+///
+/// A sample holds parameter sets, slices, the access unit delimiter and the
+/// supplementary enhancement information that a player may need. Anything else
+/// names the tool that produced the stream.
+const PRODUCTION_NAL_TYPES: &[u8] = &[1, 5, 6, 7, 8, 9];
+
+/// The SEI payload types a player needs in order to play the picture.
+///
+/// Buffering period, picture timing, film grain and recovery point describe
+/// the picture itself. Every other message, including the
+/// `user_data_unregistered` message an encoder uses to sign its own work, is
+/// provenance and never reaches a file.
+const PLAYBACK_SEI_PAYLOAD_TYPES: &[u8] = &[0, 1, 3, 4];
+
+/// Split an AVCC sample into the NAL units it carries.
+fn avcc_nal_units(sample: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > sample.len() {
+            break;
+        }
+        out.push(&sample[pos..pos + len]);
+        pos += len;
+    }
+    out
+}
+
+/// The payload types of the SEI messages inside one SEI NAL unit.
+///
+/// A message that cannot be read ends the list, so a malformed tail is never
+/// mistaken for another message.
+fn sei_payload_types(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 1usize; // the NAL header byte
+    while pos < nal.len() {
+        let mut payload_type = 0u32;
+        while pos < nal.len() && nal[pos] == 0xFF {
+            payload_type += 255;
+            pos += 1;
+        }
+        if pos >= nal.len() {
+            break;
+        }
+        payload_type += u32::from(nal[pos]);
+        pos += 1;
+        let mut payload_size = 0usize;
+        while pos < nal.len() && nal[pos] == 0xFF {
+            payload_size += 255;
+            pos += 1;
+        }
+        if pos >= nal.len() {
+            break;
+        }
+        payload_size += usize::from(nal[pos]);
+        pos += 1;
+        if payload_size == 0 || pos + payload_size > nal.len() {
+            break;
+        }
+        out.push(payload_type as u8);
+        pos += payload_size;
+    }
+    out
+}
+
+/// Remove the supplementary enhancement information a player does not need.
+///
+/// A production sample keeps only the messages that describe the picture, so
+/// an encoder's own `user_data_unregistered` signature, a statistics block or
+/// any other tool metadata never reaches the file.
+pub fn strip_non_playback_sei(sample: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len());
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        if len == 0 || pos + 4 + len > sample.len() {
+            break;
+        }
+        let nal = &sample[pos + 4..pos + 4 + len];
+        let nal_type = nal[0] & 0x1F;
+        let keep = nal_type != 6
+            || sei_payload_types(nal)
+                .iter()
+                .all(|t| PLAYBACK_SEI_PAYLOAD_TYPES.contains(t));
+        if keep {
+            out.extend_from_slice(&sample[pos..pos + 4 + len]);
+        }
+        pos += 4 + len;
+    }
+    out
+}
+
+/// Refuse a production sample that carries anything but playback information.
+///
+/// The check runs on every sample that is written, so a stream that arrived
+/// from elsewhere cannot smuggle an encoder signature into a finished file.
+pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
+    let nals = avcc_nal_units(sample);
+    if nals.is_empty() {
+        return Err("the video sample carries no NAL unit".to_string());
+    }
+    for nal in nals {
+        let nal_type = nal[0] & 0x1F;
+        if !PRODUCTION_NAL_TYPES.contains(&nal_type) {
+            return Err(format!(
+                "forbidden NAL unit type {nal_type} in a production sample"
+            ));
+        }
+        if nal_type == 6 {
+            for payload_type in sei_payload_types(nal) {
+                if !PLAYBACK_SEI_PAYLOAD_TYPES.contains(&payload_type) {
+                    return Err(format!(
+                        "forbidden supplemental payload type {payload_type} in a production sample"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// ITU-T H.264 Table 8-15: mapping qPI (0..=51) to Chroma QP (qPC).
 const QPC_TABLE: [u8; 52] = [
@@ -318,6 +453,12 @@ pub struct H264EncoderConfig {
     pub use_cabac: bool,
     /// Maximum active L0 reference frames (1 = default single-ref for best speed/RD; 2 = 2-ref DPB).
     pub max_ref_frames: u8,
+    /// How many pictures between two anchors wait for a later picture.
+    ///
+    /// A picture that waits is predicted from the picture before it and from
+    /// the picture after it, which is what a B picture does. Zero codes every
+    /// picture straight away.
+    pub b_frames: u8,
 }
 
 impl H264EncoderConfig {
@@ -338,6 +479,7 @@ impl H264EncoderConfig {
             encoder_preference: EncoderPreference::PreferHardware,
             use_cabac: true,
             max_ref_frames: 1,
+            b_frames: 0,
         }
     }
 
@@ -1411,6 +1553,12 @@ pub struct CompressedFrame {
     pub intra_macroblocks: usize,
     pub inter_macroblocks: usize,
     pub raw_yuv_bytes: usize,
+    /// How many frames after the moment it is decoded the picture is shown.
+    ///
+    /// A picture that waited for a later picture is shown after it was
+    /// decoded, so the number is negative for the pictures that come first
+    /// in the order they are shown.
+    pub composition_offset_frames: i32,
 }
 
 /// Owned H.264/AVC Baseline Profile encoder with real Intra/Inter prediction,
@@ -1439,6 +1587,27 @@ pub struct RealH264Encoder {
     prev_recon_v: Vec<u8>,
     has_ref: bool,
     has_prev_ref: bool,
+    /// The source pictures that wait for a later picture.
+    pending_pictures: VecDeque<PendingPicture>,
+    /// How many source pictures have been handed to the encoder.
+    pictures_seen: u64,
+    /// How many pictures have been coded, in the order they are coded.
+    pictures_coded: u64,
+    /// The order in which the picture that is being coded is shown.
+    display_index: u64,
+    /// The order in which the picture before the last instant refresh was
+    /// shown. The order count of a picture starts again at every refresh.
+    poc_base: u64,
+}
+
+/// A source picture that waits for a later picture before it can be coded.
+struct PendingPicture {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    pts_us: u64,
+    /// The order in which the picture is shown.
+    display_index: u64,
 }
 
 impl RealH264Encoder {
@@ -1457,7 +1626,11 @@ impl RealH264Encoder {
         let mb_h = h.div_ceil(16);
         let max_refs = config.max_ref_frames.clamp(1, 2);
         config.max_ref_frames = max_refs;
-        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, max_refs);
+        // A picture that waits for a later picture is predicted from the
+        // picture before it and from the picture after it, so the buffer the
+        // sequence declares has to hold both of them.
+        let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
+        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, sps_refs);
         let pps_nal = build_pps_nal(config.use_cabac);
         let rate_ctrl = RateController::with_mode(
             config.bitrate_kbps,
@@ -1491,6 +1664,11 @@ impl RealH264Encoder {
             prev_recon_v: vec![128u8; (w / 2) * (h / 2)],
             has_ref: false,
             has_prev_ref: false,
+            pending_pictures: VecDeque::new(),
+            pictures_seen: 0,
+            pictures_coded: 0,
+            display_index: 0,
+            poc_base: 0,
         }
     }
 
@@ -1553,13 +1731,35 @@ impl RealH264Encoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> (CompressedFrame, ExecReceipt) {
-        let start = Instant::now();
+        let is_idr = self.picture_is_idr(y, force_keyframe);
+        self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
+    }
+
+    /// True when the picture that is about to be coded starts a new sequence.
+    fn picture_is_idr(&self, y: &[u8], force_keyframe: bool) -> bool {
         let temporal_mad = self.compute_temporal_mad(y);
         let scene_cut = self.has_ref && self.frames_since_idr >= 12 && temporal_mad > 45.0;
-        let is_idr = force_keyframe
+        force_keyframe
             || !self.has_ref
             || scene_cut
-            || (self.frames_since_idr >= self.keyframe_interval);
+            || (self.frames_since_idr >= self.keyframe_interval)
+    }
+
+    /// Code one picture.
+    ///
+    /// The kind of the picture says what it is predicted from and whether it
+    /// is kept as a reference for the pictures that follow it.
+    fn encode_picture_slice(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        kind: PictureKind,
+        is_idr: bool,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
         let qp = self.rate_ctrl.select_qp(is_idr);
         let qp_delta = i32::from(qp) - 26;
         let raw_yuv_bytes = y.len() + u.len() + v.len();
@@ -1595,7 +1795,7 @@ impl RealH264Encoder {
             bw.write_ue(0); // pic_parameter_set_id
             bw.write_bits(0, 4); // frame_num (4 bits)
             bw.write_ue(self.idr_pic_id % 65535); // idr_pic_id
-            bw.write_bits(0, 4); // pic_order_cnt_lsb (4 bits)
+            bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
             bw.write_bit(false); // no_output_of_prior_pics_flag
             bw.write_bit(false); // long_term_reference_flag
             bw.write_se(qp_delta); // slice_qp_delta
@@ -1688,16 +1888,24 @@ impl RealH264Encoder {
             bw.write_ue(5); // slice_type = P (all P)
             bw.write_ue(0); // pic_parameter_set_id
             bw.write_bits(self.frame_num & 0x0F, 4); // frame_num
-            bw.write_bits((self.frame_num * 2) & 0x0F, 4); // pic_order_cnt_lsb
-            let multi_ref = self.config.use_cabac && self.config.max_ref_frames >= 2 && self.has_prev_ref;
+            bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+            let multi_ref = self.config.use_cabac
+                && self.config.max_ref_frames >= 2
+                && self.has_prev_ref
+                && kind == PictureKind::Anchor;
             if multi_ref {
                 bw.write_bit(true); // num_ref_idx_active_override_flag = 1
                 bw.write_ue(1);     // num_ref_idx_l0_active_minus1 = 1 (2 active L0 refs)
             } else {
                 bw.write_bit(false); // num_ref_idx_active_override_flag = 0
             }
+            // ITU-T H.264 clause 7.3.3: a picture that is not coded as an
+            // intra picture carries the flag for its reference list whether
+            // it is kept as a reference or not.
             bw.write_bit(false); // ref_pic_list_modification_flag_l0
-            bw.write_bit(false); // adaptive_ref_pic_marking_mode_flag
+            if kind == PictureKind::Anchor {
+                bw.write_bit(false); // adaptive_ref_pic_marking_mode_flag
+            }
             if self.config.use_cabac {
                 bw.write_ue(0); // cabac_init_idc = 0
             }
@@ -1759,7 +1967,7 @@ impl RealH264Encoder {
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
 
                     if can_skip {
-                        cabac.encode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip, true);
+                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, true);
                         st.mark_skip(mbx, mby);
                         copy_mb_from_ref(
                             &self.recon_y, &self.recon_u, &self.recon_v,
@@ -1773,7 +1981,7 @@ impl RealH264Encoder {
                         mb_qps[idx] = cur_qp;
                         skipped_mbs += 1;
                     } else {
-                        cabac.encode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip, false);
+                        cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip, false);
                         // RDO Intra-in-P: evaluate all available I_16x16 modes (V, H, DC, Plane) with SATD
                         let mut best_intra_satd = u32::MAX;
                         for mode in [2u8, 0, 1, 3] {
@@ -1845,6 +2053,7 @@ impl RealH264Encoder {
                                 self.width, self.height, self.mb_w, mbx, mby,
                                 c_mvx, c_mvy, c_mvpx, c_mvpy, target_qp, &mut cur_qp,
                                 multi_ref, chosen_ref, left_ref_nz, top_ref_nz,
+                                false, 0,
                             );
                             mb_refs[idx] = chosen_ref as i8;
                             mb_qps[idx] = cur_qp;
@@ -2027,23 +2236,34 @@ impl RealH264Encoder {
             0,
             0,
         );
-        if is_idr {
-            self.has_prev_ref = false;
-        } else if self.has_ref {
-            std::mem::swap(&mut self.prev_recon_y, &mut self.recon_y);
-            std::mem::swap(&mut self.prev_recon_u, &mut self.recon_u);
-            std::mem::swap(&mut self.prev_recon_v, &mut self.recon_v);
-            self.has_prev_ref = true;
+        if kind == PictureKind::Anchor {
+            if is_idr {
+                self.has_prev_ref = false;
+            } else if self.has_ref {
+                std::mem::swap(&mut self.prev_recon_y, &mut self.recon_y);
+                std::mem::swap(&mut self.prev_recon_u, &mut self.recon_u);
+                std::mem::swap(&mut self.prev_recon_v, &mut self.recon_v);
+                self.has_prev_ref = true;
+            }
+            self.recon_y = next_recon_y;
+            self.recon_u = next_recon_u;
+            self.recon_v = next_recon_v;
+            self.has_ref = true;
+            self.frame_num = (self.frame_num + 1) & 0x0F;
+            if is_idr {
+                self.poc_base = self.display_index;
+            }
         }
-        self.recon_y = next_recon_y;
-        self.recon_u = next_recon_u;
-        self.recon_v = next_recon_v;
-        self.has_ref = true;
-        self.frame_num = (self.frame_num + 1) & 0x0F;
         self.frame_count = self.frame_count.wrapping_add(1);
         self.frames_since_idr = if is_idr { 1 } else { self.frames_since_idr + 1 };
 
-        let nal_header = if is_idr { 0x65 } else { 0x41 };
+        let nal_header = if is_idr {
+            0x65
+        } else if kind == PictureKind::Anchor {
+            0x41
+        } else {
+            0x01
+        };
         let nal = rbsp_to_ebsp(nal_header, &bw.into_bytes());
         let mut avcc_sample = Vec::with_capacity(4 + nal.len());
         avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -2063,6 +2283,9 @@ impl RealH264Encoder {
             elapsed_us: start.elapsed().as_micros() as u64,
         };
 
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
         (
             CompressedFrame {
                 avcc_sample,
@@ -2073,10 +2296,395 @@ impl RealH264Encoder {
                 intra_macroblocks: intra_mbs,
                 inter_macroblocks: inter_mbs,
                 raw_yuv_bytes,
+                composition_offset_frames,
             },
             receipt,
         )
     }
+
+    /// The order count of the picture that is being coded.
+    ///
+    /// The count starts again at every instant decoder refresh, because a
+    /// refresh starts a new sequence of pictures.
+    fn poc_lsb(&self) -> u64 {
+        self.display_index.saturating_sub(self.poc_base)
+    }
+
+    /// How many frames after the moment it is decoded the picture is shown.
+    fn composition_offset(&self) -> i32 {
+        (self.display_index as i64 - self.pictures_coded as i64) as i32
+    }
+
+    /// How many pictures between two anchors wait for a later picture.
+    fn b_frames(&self) -> u8 {
+        if self.config.use_cabac {
+            self.config.b_frames
+        } else {
+            0
+        }
+    }
+
+    /// Code one source picture and hand back the pictures that are ready.
+    ///
+    /// A picture that waits for a later picture cannot be coded until that
+    /// later picture has been coded, so a call can hand back nothing at all.
+    /// The pictures come back in the order they are written to the file.
+    pub fn encode_picture(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+        let display_index = self.pictures_seen;
+        self.pictures_seen = self.pictures_seen.wrapping_add(1);
+        let waiting = self.b_frames();
+        let period = u64::from(waiting) + 1;
+        if waiting == 0 || display_index % period == 0 {
+            self.code_anchor(topo, y, u, v, pts_us, force_keyframe, display_index)
+        } else {
+            self.pending_pictures.push_back(PendingPicture {
+                y: y.to_vec(),
+                u: u.to_vec(),
+                v: v.to_vec(),
+                pts_us,
+                display_index,
+            });
+            Vec::new()
+        }
+    }
+
+    /// Code the pictures that are still waiting for a later picture.
+    ///
+    /// There is no later picture to wait for any more, so they are predicted
+    /// from the picture before them.
+    pub fn flush_pictures(
+        &mut self,
+        topo: &ComputeTopology,
+    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+        let mut out = Vec::new();
+        while let Some(picture) = self.pending_pictures.pop_back() {
+            out.push(self.code_waiting_picture(topo, picture));
+        }
+        out
+    }
+
+    /// Code an ordinary picture and the pictures that wait for it.
+    fn code_anchor(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+        display_index: u64,
+    ) -> Vec<(CompressedFrame, ExecReceipt)> {
+        let is_idr = self.picture_is_idr(y, force_keyframe);
+        let mut out = Vec::new();
+        if is_idr {
+            // The pictures that wait for this one are shown before it, so
+            // they are coded first and are predicted from the picture before
+            // them.
+            while let Some(picture) = self.pending_pictures.pop_back() {
+                out.push(self.code_waiting_picture(topo, picture));
+            }
+        }
+        self.display_index = display_index;
+        let (frame, receipt) =
+            self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
+        out.push((frame, receipt));
+        if !is_idr {
+            // The pictures that wait for this one are predicted from this one
+            // and from the picture before it.
+            while let Some(picture) = self.pending_pictures.pop_back() {
+                out.push(self.code_b_picture(topo, picture));
+            }
+        }
+        out
+    }
+
+    /// Code a picture that waits for a later picture that is not there.
+    ///
+    /// The picture is predicted from the picture before it and it is not kept
+    /// as a reference.
+    fn code_waiting_picture(
+        &mut self,
+        topo: &ComputeTopology,
+        picture: PendingPicture,
+    ) -> (CompressedFrame, ExecReceipt) {
+        self.display_index = picture.display_index;
+        self.encode_picture_slice(
+            topo,
+            &picture.y,
+            &picture.u,
+            &picture.v,
+            picture.pts_us,
+            PictureKind::Waiting,
+            false,
+        )
+    }
+
+    /// Code a picture that waits for a later picture.
+    ///
+    /// The picture is predicted from the picture before it and from the later
+    /// picture, which is what a B picture does. Every macroblock takes the
+    /// picture that predicts it best.
+    fn code_b_picture(
+        &mut self,
+        topo: &ComputeTopology,
+        picture: PendingPicture,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
+        self.display_index = picture.display_index;
+        let qp = self.rate_ctrl.select_qp(false);
+        let qp_delta = i32::from(qp) - 26;
+        let raw_yuv_bytes = picture.y.len() + picture.u.len() + picture.v.len();
+        let w = self.width;
+        let h = self.height;
+
+        let mut bw = BitWriter::new();
+        let mut next_recon_y = vec![128u8; w * h];
+        let mut next_recon_u = vec![128u8; (w / 2) * (h / 2)];
+        let mut next_recon_v = vec![128u8; (w / 2) * (h / 2)];
+        let w4 = self.mb_w * 4;
+        let mut nz_luma = vec![0u8; w4 * self.mb_h * 4];
+        let mut mb_qps = vec![qp; self.mb_w * self.mb_h];
+        let mut mb_is_intra = vec![false; self.mb_w * self.mb_h];
+        let mut mb_is_8x8 = vec![false; self.mb_w * self.mb_h];
+        let mut mb_refs = vec![0i8; self.mb_w * self.mb_h];
+        let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
+        let frame_vaq_qps = compute_frame_vaq_qps(
+            &picture.y,
+            w,
+            h,
+            self.mb_w,
+            self.mb_h,
+            qp,
+            self.rate_ctrl.qp_min,
+        );
+
+        // The picture before it is the first reference list and the picture
+        // after it is the second one.
+        let mb_coords: Vec<(usize, usize)> = (0..self.mb_h)
+            .flat_map(|mby| (0..self.mb_w).map(move |mbx| (mbx, mby)))
+            .collect();
+        let hpel_l0 = HpelRef::build(&self.prev_recon_y, w, h);
+        let hpel_l1 = HpelRef::build(&self.recon_y, w, h);
+        let (mvs_l0, me_receipt) =
+            parallel_map(topo, "h264_motion_search", &mb_coords, |&(mbx, mby)| {
+                diamond_motion_search(&picture.y, &hpel_l0, w, h, mbx, mby)
+            });
+        let used_threads = me_receipt.threads;
+        let (mvs_l1, _) = parallel_map(topo, "h264_motion_search", &mb_coords, |&(mbx, mby)| {
+            diamond_motion_search(&picture.y, &hpel_l1, w, h, mbx, mby)
+        });
+
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(6); // slice_type = B (all B)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(self.frame_num & 0x0F, 4); // frame_num
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // direct_spatial_mv_pred_flag
+        bw.write_bit(true); // num_ref_idx_active_override_flag = 1
+        bw.write_ue(0); // num_ref_idx_l0_active_minus1
+        bw.write_ue(0); // num_ref_idx_l1_active_minus1
+        // ITU-T H.264 clause 7.3.3: a B picture carries the flag for each of
+        // its two reference lists whether it is kept as a reference or not.
+        bw.write_bit(false); // ref_pic_list_modification_flag_l0
+        bw.write_bit(false); // ref_pic_list_modification_flag_l1
+        bw.write_ue(0); // cabac_init_idc = 0
+        bw.write_se(qp_delta); // slice_qp_delta
+        bw.write_ue(0); // disable_deblocking_filter_idc = 0
+        bw.write_se(0); // slice_alpha_c0_offset_div2
+        bw.write_se(0); // slice_beta_offset_div2
+
+        bw.write_cabac_align_one_bits();
+        let mut cabac = CabacEncoder::new();
+        let mut ctx = init_cabac_contexts(CabacSliceType::B, qp);
+        let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
+        let mut cur_qp = qp;
+        let total_mbs = self.mb_w * self.mb_h;
+        let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
+        let lambda = (0.85_f64 * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0)).max(1.0) as u64;
+
+        for idx in 0..total_mbs {
+            let mbx = idx % self.mb_w;
+            let mby = idx / self.mb_w;
+            let (mv_l0x, mv_l0y, sad_l0) = mvs_l0[idx];
+            let (mv_l1x, mv_l1y, sad_l1) = mvs_l1[idx];
+            let (mvp_l0x, mvp_l0y) =
+                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0);
+            let (mvp_l1x, mvp_l1y) =
+                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1);
+            let cost_l0 = u64::from(sad_l0)
+                + lambda * mvd_bits(mv_l0x - mvp_l0x, mv_l0y - mvp_l0y);
+            let cost_l1 = u64::from(sad_l1)
+                + lambda * mvd_bits(mv_l1x - mvp_l1x, mv_l1y - mvp_l1y);
+            let list = u8::from(cost_l1 < cost_l0);
+            let (mvx, mvy, mvp_x, mvp_y) = if list == 0 {
+                (mv_l0x, mv_l0y, mvp_l0x, mvp_l0y)
+            } else {
+                (mv_l1x, mv_l1y, mvp_l1x, mvp_l1y)
+            };
+
+            let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
+            let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
+            cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip, false);
+
+            let (ry_ref, ru_ref, rv_ref) = if list == 0 {
+                (&self.prev_recon_y[..], &self.prev_recon_u[..], &self.prev_recon_v[..])
+            } else {
+                (&self.recon_y[..], &self.recon_u[..], &self.recon_v[..])
+            };
+            let target_qp = frame_vaq_qps[mby * self.mb_w + mbx];
+            let used_8x8 = encode_inter_16x16_mb_cabac(
+                &mut cabac,
+                &mut ctx,
+                &mut st,
+                &picture.y,
+                &picture.u,
+                &picture.v,
+                ry_ref,
+                ru_ref,
+                rv_ref,
+                &mut next_recon_y,
+                &mut next_recon_u,
+                &mut next_recon_v,
+                &mut nz_luma,
+                w,
+                h,
+                self.mb_w,
+                mbx,
+                mby,
+                mvx,
+                mvy,
+                mvp_x,
+                mvp_y,
+                target_qp,
+                &mut cur_qp,
+                false,
+                0,
+                false,
+                false,
+                true,
+                list,
+            );
+            mb_refs[idx] = list as i8;
+            mb_qps[idx] = cur_qp;
+            mb_is_8x8[idx] = used_8x8;
+            mb_mvs[idx] = (mvx, mvy);
+            frame_mvs[idx] = (mvx, mvy);
+            cabac.encode_terminate(u8::from(idx + 1 == total_mbs));
+        }
+        for byte in cabac.into_bytes() {
+            bw.write_bits(u32::from(byte), 8);
+        }
+
+        // Apply ITU-T H.264 §8.7 in-loop deblocking filter so the picture
+        // matches the one a compliant decoder builds.
+        let mut deblock_info = Vec::with_capacity(self.mb_w * self.mb_h);
+        for mby in 0..self.mb_h {
+            for mbx in 0..self.mb_w {
+                let mut nz_mask = 0u16;
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        if nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] != 0 {
+                            nz_mask |= 1 << (dy * 4 + dx);
+                        }
+                    }
+                }
+                let mbi = mby * self.mb_w + mbx;
+                deblock_info.push(MbDeblockInfo {
+                    is_intra: mb_is_intra[mbi],
+                    qp: mb_qps[mbi],
+                    nz_luma_mask: nz_mask,
+                    mv_l0: (frame_mvs[mbi].0 as i16, frame_mvs[mbi].1 as i16),
+                    ref_l0: mb_refs[mbi],
+                    mv_l1: (0, 0),
+                    ref_l1: -1,
+                    transform_8x8: mb_is_8x8[mbi],
+                });
+            }
+        }
+        deblock_frame_yuv420p(
+            &mut next_recon_y,
+            &mut next_recon_u,
+            &mut next_recon_v,
+            w,
+            h,
+            &deblock_info,
+            0,
+            0,
+        );
+
+        // The picture is not kept as a reference, so the pictures that follow
+        // it are still predicted from the picture before it.
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr += 1;
+
+        let nal = rbsp_to_ebsp(0x01, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + nal.len());
+        avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&nal);
+        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
+        let receipt = ExecReceipt {
+            operation: "h264_real_compress_frame".to_string(),
+            device_id: "cpu:0".to_string(),
+            engine: "owned-h264-dct-cavlc".to_string(),
+            threads: used_threads,
+            bytes_processed: raw_yuv_bytes as u64,
+            host_device_transfers: 0,
+            fallback_used: false,
+            fallback_reason: None,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        };
+
+        (
+            CompressedFrame {
+                avcc_sample,
+                keyframe: false,
+                qp_used: qp,
+                pts_us: picture.pts_us,
+                skipped_macroblocks: 0,
+                intra_macroblocks: 0,
+                inter_macroblocks: total_mbs,
+                raw_yuv_bytes,
+                composition_offset_frames,
+            },
+            receipt,
+        )
+    }
+}
+
+/// The number of bits a motion vector difference takes.
+fn mvd_bits(mvd_x: i32, mvd_y: i32) -> u64 {
+    let cost = |value: i32| -> u64 {
+        let magnitude = value.unsigned_abs();
+        if magnitude == 0 {
+            1
+        } else {
+            2 * u64::from(32 - magnitude.leading_zeros()) + 3
+        }
+    };
+    cost(mvd_x) + cost(mvd_y)
+}
+
+/// The kind of picture that is being coded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureKind {
+    /// An ordinary picture. It is predicted from the picture before it and
+    /// it is kept as a reference for the pictures that follow it.
+    Anchor,
+    /// A picture that waits for a later picture. It is predicted from the
+    /// picture before it and it is not kept as a reference.
+    Waiting,
 }
 
 fn clear_mb_nz(
@@ -2191,14 +2799,18 @@ fn predict_skip_mv(
     predict_mv_16x16(mb_mvs, mb_is_intra, mb_w, mbx, mby)
 }
 
-/// ITU-T H.264 §8.4.1.3.1 ref_idx-aware 16x16 MV prediction (mb_refs: -1 = intra, 0 = ref0, 1 = ref1).
+/// ITU-T H.264 §8.4.1.3.1 median luma motion vector prediction.
+///
+/// A neighbouring macroblock only offers its motion vector to the reference
+/// list it was predicted from, so a macroblock that took the other list
+/// counts as absent for this one.
 fn predict_mv_16x16_ref(
     mb_mvs: &[(i32, i32)],
     mb_refs: &[i8],
     mb_w: usize,
     mbx: usize,
     mby: usize,
-    cur_ref: i8,
+    cur_list: i8,
 ) -> (i32, i32) {
     let avail_a = mbx > 0;
     let avail_b = mby > 0;
@@ -2215,19 +2827,55 @@ fn predict_mv_16x16_ref(
         None
     };
 
-    let mv_a = idx_a.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-    let mv_b = idx_b.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-    let mv_c = idx_c.map_or((0, 0), |i| if mb_refs[i] >= 0 { mb_mvs[i] } else { (0, 0) });
-
-    if !avail_b && idx_c.is_none() {
-        return mv_a;
+    // The motion vector and the reference index of a neighbouring partition
+    // that is absent, that is coded as an intra macroblock, or that did not
+    // use this reference list.
+    let mut mv_a = (0i32, 0i32);
+    let mut ref_a = -1i8;
+    let mut mv_b = (0i32, 0i32);
+    let mut ref_b = -1i8;
+    let mut mv_c = (0i32, 0i32);
+    let mut ref_c = -1i8;
+    if let Some(i) = idx_a {
+        if mb_refs[i] == cur_list {
+            mv_a = mb_mvs[i];
+            ref_a = 0;
+        }
     }
-    let match_a = idx_a.is_some_and(|i| mb_refs[i] == cur_ref);
-    let match_b = idx_b.is_some_and(|i| mb_refs[i] == cur_ref);
-    let match_c = idx_c.is_some_and(|i| mb_refs[i] == cur_ref);
-    let count = usize::from(match_a) + usize::from(match_b) + usize::from(match_c);
+    if let Some(i) = idx_b {
+        if mb_refs[i] == cur_list {
+            mv_b = mb_mvs[i];
+            ref_b = 0;
+        }
+    }
+    if let Some(i) = idx_c {
+        if mb_refs[i] == cur_list {
+            mv_c = mb_mvs[i];
+            ref_c = 0;
+        }
+    }
+
+    // When the second and the third neighbour are absent and the first one is
+    // there, the first one stands in for both of them.
+    if !avail_b && idx_c.is_none() && avail_a {
+        mv_b = mv_a;
+        ref_b = ref_a;
+        mv_c = mv_a;
+        ref_c = ref_a;
+    }
+
+    let matches_a = ref_a == 0;
+    let matches_b = ref_b == 0;
+    let matches_c = ref_c == 0;
+    let count = usize::from(matches_a) + usize::from(matches_b) + usize::from(matches_c);
     if count == 1 {
-        if match_a { mv_a } else if match_b { mv_b } else { mv_c }
+        if matches_a {
+            mv_a
+        } else if matches_b {
+            mv_b
+        } else {
+            mv_c
+        }
     } else {
         (median3(mv_a.0, mv_b.0, mv_c.0), median3(mv_a.1, mv_b.1, mv_c.1))
     }
@@ -2924,6 +3572,7 @@ struct CabacSliceState {
     mb_is_intra: Vec<bool>,
     mb_transform_8x8: Vec<bool>,
     mb_mvd: Vec<(i32, i32)>,
+    mb_pred_list: Vec<i8>,
     mb_cbp_luma: Vec<u8>,
     mb_cbp_chroma: Vec<u8>,
     cbf_luma_dc: Vec<u8>,
@@ -2945,6 +3594,7 @@ impl CabacSliceState {
             mb_is_intra: vec![false; total],
             mb_transform_8x8: vec![false; total],
             mb_mvd: vec![(0, 0); total],
+            mb_pred_list: vec![-1; total],
             mb_cbp_luma: vec![0; total],
             mb_cbp_chroma: vec![0; total],
             cbf_luma_dc: vec![0; total],
@@ -3027,10 +3677,16 @@ impl CabacSliceState {
         (ca, cb)
     }
 
-    fn amvd_neighbors(&self, mbx: usize, mby: usize, comp: usize) -> u32 {
+    /// The magnitude of the motion vector difference of the neighbours.
+    ///
+    /// ITU-T H.264 clause 9.3.3.1.1.7 counts the neighbour only when its
+    /// prediction mode is the one of the current macroblock, so a neighbour
+    /// that takes its prediction from the other reference list of a B picture
+    /// does not count.
+    fn amvd_neighbors(&self, mbx: usize, mby: usize, comp: usize, list: i8) -> u32 {
         let left = if mbx > 0 {
             let li = self.mb_idx(mbx - 1, mby);
-            if self.mb_skipped[li] || self.mb_is_intra[li] {
+            if self.mb_skipped[li] || self.mb_is_intra[li] || self.mb_pred_list[li] != list {
                 0
             } else if comp == 0 {
                 self.mb_mvd[li].0.unsigned_abs()
@@ -3042,7 +3698,7 @@ impl CabacSliceState {
         };
         let top = if mby > 0 {
             let ti = self.mb_idx(mbx, mby - 1);
-            if self.mb_skipped[ti] || self.mb_is_intra[ti] {
+            if self.mb_skipped[ti] || self.mb_is_intra[ti] || self.mb_pred_list[ti] != list {
                 0
             } else if comp == 0 {
                 self.mb_mvd[ti].0.unsigned_abs()
@@ -3372,18 +4028,28 @@ fn encode_inter_16x16_mb_cabac(
     ref_idx: u8,
     left_ref_nz: bool,
     top_ref_nz: bool,
+    b_slice: bool,
+    list: u8,
 ) -> bool {
     let bx = mbx * 16;
     let by = mby * 16;
     let mvd_x = mvx - mvp_x;
     let mvd_y = mvy - mvp_y;
 
-    cabac.encode_mb_type_p_16x16(ctx);
+    if b_slice {
+        // ITU-T H.264 clause 9.3.3.1.1.3 counts the neighbouring macroblocks
+        // that are neither skipped nor direct. Every macroblock of this
+        // picture is predicted, so only their presence counts.
+        let inc = usize::from(mbx > 0) + usize::from(mby > 0);
+        cabac.encode_mb_type_b(ctx, inc, list);
+    } else {
+        cabac.encode_mb_type_p_16x16(ctx);
+    }
     if multi_ref {
         cabac.encode_ref_idx_l0(ctx, left_ref_nz, top_ref_nz, ref_idx);
     }
-    let amvd_x = st.amvd_neighbors(mbx, mby, 0);
-    let amvd_y = st.amvd_neighbors(mbx, mby, 1);
+    let amvd_x = st.amvd_neighbors(mbx, mby, 0, list as i8);
+    let amvd_y = st.amvd_neighbors(mbx, mby, 1, list as i8);
     cabac.encode_mvd(ctx, 0, amvd_x, mvd_x);
     cabac.encode_mvd(ctx, 1, amvd_y, mvd_y);
 
@@ -3563,6 +4229,7 @@ fn encode_inter_16x16_mb_cabac(
     st.mb_is_intra[idx] = false;
     st.mb_transform_8x8[idx] = use_8x8;
     st.mb_mvd[idx] = (mvd_x, mvd_y);
+    st.mb_pred_list[idx] = list as i8;
     st.mb_cbp_luma[idx] = cbp_luma;
     st.mb_cbp_chroma[idx] = cbp_chroma;
     st.cbf_luma_dc[idx] = 0;
@@ -4141,7 +4808,7 @@ fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32
     }
     bw.write_ue(0); // log2_max_frame_num_minus4 = 0 (4 bits)
     bw.write_ue(0); // pic_order_cnt_type = 0
-    bw.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4 = 0 (4 bits)
+    bw.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
     bw.write_ue(if use_cabac { u32::from(max_ref_frames.clamp(1, 2)) } else { 1 }); // max_num_ref_frames
     bw.write_bit(false); // gaps_in_frame_num_value_allowed_flag
     bw.write_ue((mb_w - 1) as u32);
@@ -4557,6 +5224,7 @@ impl BaselineH264Decoder {
         }
         let nal = slice_nal.ok_or_else(|| "no slice NAL in avcc sample".to_string())?;
         let is_idr = (nal[0] & 0x1F) == 5;
+        let nal_ref_idc = nal[0] >> 5;
         let rbsp = ebsp_to_rbsp(nal);
         let mut br = BitReader::new(&rbsp);
 
@@ -4567,22 +5235,41 @@ impl BaselineH264Decoder {
         if is_idr {
             let _idr_pic_id = br.read_ue()?;
         }
-        let _poc_lsb = br.read_bits(4)?;
+        let _poc_lsb = br.read_bits(8)?;
         let mut num_ref_l0_minus1 = 0u32;
-        if slice_type == 0 {
+        if slice_type == 0 || slice_type == 1 {
+            if slice_type == 1 {
+                let _direct_spatial = br.read_bit()?;
+            }
             let num_ref_override = br.read_bit()?;
             if num_ref_override != 0 {
                 num_ref_l0_minus1 = br.read_ue()?;
+                if slice_type == 1 {
+                    let _num_ref_l1_minus1 = br.read_ue()?;
+                }
             }
+        }
+        // ITU-T H.264 clause 7.3.3: the flag for the reference list of the
+        // first list is present for every picture that is not coded as an
+        // intra picture, and the flag of the second list is present for a B
+        // picture. Neither of them depends on the picture being kept as a
+        // reference.
+        if slice_type != 2 && slice_type != 4 {
             let rplm = br.read_bit()?;
             if rplm != 0 {
                 return Err("unsupported rplm".to_string());
+            }
+            if slice_type == 1 {
+                let rplm_l1 = br.read_bit()?;
+                if rplm_l1 != 0 {
+                    return Err("unsupported rplm".to_string());
+                }
             }
         }
         if is_idr {
             let _no_out = br.read_bit()?;
             let _lt = br.read_bit()?;
-        } else {
+        } else if nal_ref_idc != 0 {
             let adaptive = br.read_bit()?;
             if adaptive != 0 {
                 return Err("unsupported adaptive marking".to_string());
@@ -4622,7 +5309,11 @@ impl BaselineH264Decoder {
             let byte_pos = (br.bit_pos + 7) / 8;
             let cabac_bytes = if byte_pos <= rbsp.len() { &rbsp[byte_pos..] } else { &[] };
             let mut cabac = CabacDecoder::new(cabac_bytes);
-            let stype = if slice_type == 2 { CabacSliceType::I } else { CabacSliceType::P };
+            let stype = match slice_type {
+                2 => CabacSliceType::I,
+                1 => CabacSliceType::B,
+                _ => CabacSliceType::P,
+            };
             let mut ctx = init_cabac_contexts(stype, slice_qp);
             let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
             let total_mbs = self.mb_w * self.mb_h;
@@ -4632,11 +5323,12 @@ impl BaselineH264Decoder {
                 let mbx = mb_idx % self.mb_w;
                 let mby = mb_idx / self.mb_w;
                 let is_p_slice = slice_type == 0;
+                let is_b_slice = slice_type == 1;
 
                 if is_p_slice {
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-                    if cabac.decode_mb_skip_flag(&mut ctx, left_not_skip, top_not_skip) {
+                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip) {
                         st.mark_skip(mbx, mby);
                         let (sx, sy) = predict_skip_mv_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby);
                         dec_mb_refs[mb_idx] = 0;
@@ -4651,17 +5343,36 @@ impl BaselineH264Decoder {
                         let _eos = cabac.decode_terminate();
                         continue;
                     }
+                } else if is_b_slice {
+                    let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
+                    let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
+                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip) {
+                        return Err("a skipped macroblock in a B picture is not supported".to_string());
+                    }
                 }
 
                 let mb_type = if is_p_slice {
                     cabac.decode_mb_type_p(&mut ctx)?
+                } else if is_b_slice {
+                    // ITU-T H.264 clause 9.3.3.1.1.3 counts the neighbouring
+                    // macroblocks that are neither skipped nor direct. Every
+                    // macroblock of this picture is predicted, so only their
+                    // presence counts.
+                    let inc = usize::from(mbx > 0) + usize::from(mby > 0);
+                    u32::from(cabac.decode_mb_type_b(&mut ctx, inc)?)
                 } else {
                     let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
                     let top_not_i4 = mby > 0 && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
                     cabac.decode_mb_type_i(&mut ctx, left_not_i4, top_not_i4)
                 };
 
-                let is_i16 = if is_p_slice { (6..=29).contains(&mb_type) } else { (1..=24).contains(&mb_type) };
+                let is_i16 = if is_p_slice {
+                    (6..=29).contains(&mb_type)
+                } else if is_b_slice {
+                    false
+                } else {
+                    (1..=24).contains(&mb_type)
+                };
                 if is_i16 {
                     let t = if is_p_slice { mb_type - 6 } else { mb_type - 1 };
                     let pred_mode = t % 4;
@@ -4811,7 +5522,7 @@ impl BaselineH264Decoder {
                             }
                         }
                     }
-                } else if is_p_slice && mb_type == 0 {
+                } else if (is_p_slice && mb_type == 0) || is_b_slice {
                     let ref_idx = if num_ref_l0_minus1 > 0 {
                         let left_ref_nz = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && dec_mb_refs[mby * self.mb_w + mbx - 1] > 0;
                         let top_ref_nz = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && dec_mb_refs[(mby - 1) * self.mb_w + mbx] > 0;
@@ -4819,10 +5530,15 @@ impl BaselineH264Decoder {
                     } else {
                         0
                     };
-                    dec_mb_refs[mb_idx] = ref_idx as i8;
-                    let (mvp_x, mvp_y) = predict_mv_16x16_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby, ref_idx as i8);
-                    let amvd_x = st.amvd_neighbors(mbx, mby, 0);
-                    let amvd_y = st.amvd_neighbors(mbx, mby, 1);
+                    // A B picture takes its prediction from the picture before
+                    // it or from the picture after it, and the macroblock type
+                    // says which one it is.
+                    let list = if is_b_slice { mb_type as u8 } else { 0 };
+                    let selected = if is_b_slice { list } else { ref_idx };
+                    dec_mb_refs[mb_idx] = selected as i8;
+                    let (mvp_x, mvp_y) = predict_mv_16x16_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby, selected as i8);
+                    let amvd_x = st.amvd_neighbors(mbx, mby, 0, list as i8);
+                    let amvd_y = st.amvd_neighbors(mbx, mby, 1, list as i8);
                     let mvd_x = cabac.decode_mvd(&mut ctx, 0, amvd_x);
                     let mvd_y = cabac.decode_mvd(&mut ctx, 1, amvd_y);
                     let mvx = mvp_x + mvd_x;
@@ -4852,6 +5568,7 @@ impl BaselineH264Decoder {
                     st.mb_is_intra[mb_idx] = false;
                     st.mb_transform_8x8[mb_idx] = use_8x8;
                     st.mb_mvd[mb_idx] = (mvd_x, mvd_y);
+                    st.mb_pred_list[mb_idx] = list as i8;
                     st.mb_cbp_luma[mb_idx] = cbp_luma;
                     st.mb_cbp_chroma[mb_idx] = cbp_chroma;
                     st.cbf_luma_dc[mb_idx] = 0;
@@ -4916,7 +5633,15 @@ impl BaselineH264Decoder {
                         }
                     }
 
-                    let (ry_ref, ru_ref, rv_ref) = if ref_idx == 1 {
+                    let (ry_ref, ru_ref, rv_ref) = if is_b_slice {
+                        // The first list is the picture before this one and the
+                        // second list is the picture after it.
+                        if list == 0 {
+                            (&self.prev_ref_y[..], &self.prev_ref_u[..], &self.prev_ref_v[..])
+                        } else {
+                            (&self.ref_y[..], &self.ref_u[..], &self.ref_v[..])
+                        }
+                    } else if ref_idx == 1 {
                         (&self.prev_ref_y[..], &self.prev_ref_u[..], &self.prev_ref_v[..])
                     } else {
                         (&self.ref_y[..], &self.ref_u[..], &self.ref_v[..])
@@ -5376,14 +6101,18 @@ impl BaselineH264Decoder {
             }
             deblock_frame_yuv420p(&mut out_y, &mut out_u, &mut out_v, w, h, &dinfo, alpha_off, beta_off);
         }
-        if !is_idr {
-            std::mem::swap(&mut self.prev_ref_y, &mut self.ref_y);
-            std::mem::swap(&mut self.prev_ref_u, &mut self.ref_u);
-            std::mem::swap(&mut self.prev_ref_v, &mut self.ref_v);
+        if nal_ref_idc != 0 {
+            // A picture that is not a reference is not kept, so the pictures
+            // that follow it are still predicted from the picture before it.
+            if !is_idr {
+                std::mem::swap(&mut self.prev_ref_y, &mut self.ref_y);
+                std::mem::swap(&mut self.prev_ref_u, &mut self.ref_u);
+                std::mem::swap(&mut self.prev_ref_v, &mut self.ref_v);
+            }
+            self.ref_y.clone_from(&out_y);
+            self.ref_u.clone_from(&out_u);
+            self.ref_v.clone_from(&out_v);
         }
-        self.ref_y.clone_from(&out_y);
-        self.ref_u.clone_from(&out_u);
-        self.ref_v.clone_from(&out_v);
         Ok(DecodedYuvFrame {
             width: w,
             height: h,
@@ -5558,6 +6287,214 @@ pub fn compute_psnr_db(orig: &[u8], recon: &[u8]) -> f64 {
 mod tests {
     use super::*;
     use crate::media_pipeline::types::MemoryPolicy;
+
+    /// Build one SEI NAL unit that carries a single message.
+    fn build_sei_nal(payload_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut rbsp = Vec::new();
+        rbsp.push(payload_type);
+        rbsp.push(payload.len() as u8);
+        rbsp.extend_from_slice(payload);
+        rbsp.push(0x80); // the rbsp trailing bits
+        rbsp_to_ebsp(0x06, &rbsp)
+    }
+
+    /// Build an AVCC sample that holds the given NAL units.
+    fn build_avcc_sample(nals: &[Vec<u8>]) -> Vec<u8> {
+        let mut sample = Vec::new();
+        for nal in nals {
+            sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            sample.extend_from_slice(nal);
+        }
+        sample
+    }
+
+    #[test]
+    fn a_neighbour_that_uses_the_other_reference_list_does_not_count() {
+        // ITU-T H.264 clause 9.3.3.1.1.7 zeroes the motion vector
+        // difference of a neighbour whose prediction mode is not the one of
+        // the current macroblock, so a neighbour of a B picture that takes
+        // its prediction from the other list does not count.
+        let mut st = CabacSliceState::new(2, 2);
+        let left = st.mb_idx(0, 1);
+        let top = st.mb_idx(1, 0);
+        st.mb_mvd[left] = (5, 9);
+        st.mb_mvd[top] = (7, 2);
+        st.mb_pred_list[left] = 0;
+        st.mb_pred_list[top] = 0;
+
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 12);
+        assert_eq!(st.amvd_neighbors(1, 1, 1, 0), 11);
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 1), 0);
+        assert_eq!(st.amvd_neighbors(1, 1, 1, 1), 0);
+
+        // A neighbour that was skipped or coded as an intra macroblock never
+        // counts either.
+        st.mb_skipped[left] = true;
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 7);
+        st.mb_skipped[left] = false;
+        st.mb_is_intra[top] = true;
+        assert_eq!(st.amvd_neighbors(1, 1, 0, 0), 5);
+    }
+
+    #[test]
+    fn an_encoder_signature_never_reaches_a_production_sample() {
+        let idr = rbsp_to_ebsp(0x65, &[0x80]);
+        let signature = build_sei_nal(5, b"DISCLIB-STATS-01\x01\x02");
+        let timing = build_sei_nal(1, &[0x11, 0x22]);
+        let sample = build_avcc_sample(&[idr, signature, timing]);
+
+        let err = verify_avcc_sample_clean(&sample).unwrap_err();
+        assert!(err.contains("supplemental"), "{err}");
+
+        let clean = strip_non_playback_sei(&sample);
+        verify_avcc_sample_clean(&clean).expect("the stripped sample is clean");
+        assert!(
+            !clean.windows(15).any(|w| w == b"DISCLIB-STATS-01"),
+            "the encoder signature survived"
+        );
+        assert!(
+            clean.windows(2).any(|w| w == &[0x11u8, 0x22]),
+            "the picture timing message was dropped"
+        );
+    }
+
+    #[test]
+    fn a_nal_unit_that_is_not_playback_information_is_refused() {
+        let filler = rbsp_to_ebsp(0x0C, &[0x80]); // filler data
+        let sample = build_avcc_sample(&[filler]);
+        let err = verify_avcc_sample_clean(&sample).unwrap_err();
+        assert!(err.contains("NAL"), "{err}");
+    }
+
+    /// Build one source picture of a pattern that moves across the frame.
+    fn moving_picture(w: usize, h: usize, step: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; (w / 2) * (h / 2)];
+        let mut v = vec![0u8; (w / 2) * (h / 2)];
+        for py in 0..h {
+            for px in 0..w {
+                let sx = (px + step * 4) % w;
+                let sy = (py + step * 2) % h;
+                let base = 40 + ((sx * 140) / w) + ((sy * 50) / h);
+                let patch = if (40..72).contains(&sx) && (32..64).contains(&sy) {
+                    ((sx * 7 + sy * 5) & 63) as usize
+                } else {
+                    0
+                };
+                y[py * w + px] = (base + patch).min(240) as u8;
+            }
+        }
+        for py in 0..h / 2 {
+            for px in 0..w / 2 {
+                u[py * (w / 2) + px] = (100 + ((px * 3 + step * 4) % 60)) as u8;
+                v[py * (w / 2) + px] = (150 - ((py * 2 + step * 3) % 50)) as u8;
+            }
+        }
+        (y, u, v)
+    }
+
+    #[test]
+    fn a_picture_that_waits_for_a_later_one_is_coded_and_shown_in_the_right_order() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (160usize, 128usize);
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::Cqp { qp: 24 },
+            b_frames: 1,
+            ..H264EncoderConfig::new(w, h, 25, 4_000)
+        };
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).expect("parse avcc");
+
+        let count = 7usize;
+        let sources: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> =
+            (0..count).map(|f| moving_picture(w, h, f)).collect();
+
+        let mut coded: Vec<CompressedFrame> = Vec::new();
+        for (index, (y, u, v)) in sources.iter().enumerate() {
+            let frames = enc.encode_picture(
+                &topo,
+                y,
+                u,
+                v,
+                index as u64 * 40_000,
+                index == 0,
+            );
+            for (frame, _) in frames {
+                coded.push(frame);
+            }
+        }
+        for (frame, _) in enc.flush_pictures(&topo) {
+            coded.push(frame);
+        }
+
+        assert_eq!(coded.len(), count, "every picture must be coded once");
+        assert!(coded[0].keyframe, "the first picture starts the sequence");
+        assert!(
+            !coded[1].keyframe,
+            "a picture that waits is not a key picture"
+        );
+
+        // The pictures are coded in the order 0, 2, 1, 4, 3, 6, 5 and the
+        // offset says how many frames after the moment it is decoded each one
+        // is shown.
+        let offsets: Vec<i32> = coded.iter().map(|f| f.composition_offset_frames).collect();
+        assert_eq!(offsets, vec![0, 1, -1, 1, -1, 1, -1]);
+
+        let mut shown: Vec<usize> = (0..count).collect();
+        shown.sort_by_key(|i| *i as i64 + offsets[*i] as i64);
+        assert_eq!(shown, vec![0, 2, 1, 4, 3, 6, 5]);
+
+        // Every coded picture must decode to the picture it was coded from.
+        for (index, frame) in coded.iter().enumerate() {
+            let decoded = dec
+                .decode_avcc_sample(&frame.avcc_sample)
+                .expect("the picture decodes");
+            let source = &sources[shown[index]];
+            let psnr = compute_psnr_db(&source.0, &decoded.y);
+            assert!(psnr > 28.0, "picture {index} is only {psnr:.1} dB");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_waits_is_not_kept_as_a_reference() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::Cqp { qp: 26 },
+            b_frames: 1,
+            ..H264EncoderConfig::new(w, h, 25, 4_000)
+        };
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut coded: Vec<CompressedFrame> = Vec::new();
+        for index in 0..5usize {
+            let (y, u, v) = moving_picture(w, h, index);
+            for (frame, _) in enc.encode_picture(&topo, &y, &u, &v, index as u64 * 40_000, index == 0) {
+                coded.push(frame);
+            }
+        }
+        for (frame, _) in enc.flush_pictures(&topo) {
+            coded.push(frame);
+        }
+        // The pictures that wait carry a header that says they are not a
+        // reference, so the buffer of the player keeps the pictures that are.
+        let waiting: Vec<&CompressedFrame> = coded
+            .iter()
+            .filter(|f| f.composition_offset_frames < 0)
+            .collect();
+        assert_eq!(waiting.len(), 2);
+        for frame in waiting {
+            let length = u32::from_be_bytes([
+                frame.avcc_sample[0],
+                frame.avcc_sample[1],
+                frame.avcc_sample[2],
+                frame.avcc_sample[3],
+            ]) as usize;
+            let header = frame.avcc_sample[4];
+            assert_eq!(header >> 5, 0, "the picture that waits must not be a reference");
+            assert_eq!(header & 0x1F, 1, "the picture must be a plain slice");
+            assert!(4 + length <= frame.avcc_sample.len());
+        }
+    }
 
     #[test]
     fn h264_encode_decode_roundtrip_and_psnr_above_30db() {

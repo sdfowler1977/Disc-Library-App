@@ -1,36 +1,50 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod restore_presets;
+mod upscale_rust;
 mod ai_providers;
 mod autopilot;
+#[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
+#[allow(dead_code)] mod dazzle_capture_widgets;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
+#[allow(dead_code)] mod layout_scaling;
 mod library;
+#[allow(dead_code)] mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
+mod scene_qc;
 mod series;
 #[allow(dead_code)] mod sr_engine;
+#[allow(dead_code)] mod dazzle_scaling_widgets;
 mod detail;
 mod disc;
 mod file_intake;
+mod hw_encoder_tuning;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
+#[allow(dead_code)] mod memory_budget;
 mod net;
 mod paint;
 mod snapshot_png;
 mod quality;
 mod restoration;
+mod vhs_restore;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
 mod planner;
 mod picture_clock;
+#[allow(dead_code)] mod design_widgets;
+#[allow(dead_code)] mod preview_viewport;
 mod queue;
+#[allow(dead_code)] mod serve_controls;
 mod ui;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
@@ -61,6 +75,10 @@ fn main() {
         println!("{}", autopilot::cli(&a).unwrap_or_default());
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--scene-qc") {
+        println!("{}", scene_qc::cli(&a).unwrap_or_default());
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
         for arg in a.iter().skip(4) {
             if let Some(spec) = arg.strip_prefix("--cli-override=") {
@@ -77,6 +95,14 @@ fn main() {
         );
     } else if a.len() == 3 && a[1] == "--skip-disc" {
         ui::run(Some(&a[2]), None, "")
+    } else if a.len() > 1 && a[1] == "--vhs-restore" {
+        match vhs_restore::run(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
     } else if a.len() > 1 {
         match command::cli(&a) {
             Ok(s) => println!("{s}"),

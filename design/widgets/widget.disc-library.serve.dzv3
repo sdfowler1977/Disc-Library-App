@@ -1,0 +1,698 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Every endpoint carries a neutral label and a plain description.",
+        "Switching an endpoint starts or stops the listener."
+      ],
+      "id": "acceptance.widget.serve.endpoint_switches",
+      "statement": "Each endpoint is switched on its own row."
+    },
+    {
+      "expected": [
+        "The choice list offers only the addresses this machine has.",
+        "The listener binds the address the choice names."
+      ],
+      "id": "acceptance.widget.serve.binding_choice",
+      "statement": "The reachable-from choice follows the machine's addresses."
+    },
+    {
+      "expected": [
+        "A scan reports the peers it found or the reason it found none.",
+        "Announcing needs an address to announce."
+      ],
+      "id": "acceptance.widget.serve.discovery",
+      "statement": "Discovery finds serving peers on the local network."
+    },
+    {
+      "expected": [
+        "The port steps within the declared range.",
+        "A port outside the range is refused with a scoped reason."
+      ],
+      "id": "acceptance.widget.serve.port_stepper",
+      "statement": "The port is stepped and checked before it is applied."
+    },
+    {
+      "expected": [
+        "A line reports every endpoint that is on with the address it has.",
+        "A line reports every endpoint that is off as off."
+      ],
+      "id": "acceptance.widget.serve.honest_status",
+      "statement": "The status never claims an address the surface lacks."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "serve.endpoints"
+  ],
+  "content_digest": "sha256:8a6a4db975b8a11655f3428c86dc058a9a388a3d5d514afb83aff5900c007f48",
+  "data_contracts": [
+    "serve.endpoints"
+  ],
+  "declaration_kind": "widget",
+  "description": "The endpoints this machine serves, where they are reachable from and how they are found.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.serve"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.serve",
+  "input_contract": {
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.serve.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 260,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "label_offset_dip": 2,
+          "port_field_width_dip": 140,
+          "row_gap_dip": 8,
+          "row_height_dip": 34,
+          "stepper_height_dip": 26,
+          "stepper_width_dip": 36,
+          "summary_offset_dip": 20,
+          "switch_height_dip": 24,
+          "switch_width_dip": 54
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the serve controls sit in.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "decoration",
+        "stable_id": "3752878c-76fa-5430-9ea5-25ab50269a45",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.endpoint_mcp",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "switch",
+          "endpoint": "mcp",
+          "label": "MCP",
+          "summary": "Tool and library access for agents.",
+          "title": "MCP"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Tool and library access for agents.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "MCP",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "switch",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "e6ca29fe-116e-55e2-87e4-4832fde23f87",
+        "type": "component.v3.control.switch",
+        "widget_class": "switch"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.endpoint_acp",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "switch",
+          "endpoint": "acp",
+          "label": "ACP",
+          "summary": "Session control for a connected agent host.",
+          "title": "ACP"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Session control for a connected agent host.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "ACP",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "switch",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "91d909c3-a46e-595d-bb9e-ee7f29df84dd",
+        "type": "component.v3.control.switch",
+        "widget_class": "switch"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.endpoint_a2a",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "switch",
+          "endpoint": "a2a",
+          "label": "A2A",
+          "summary": "Task exchange with another instance.",
+          "title": "A2A"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Task exchange with another instance.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "A2A",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "switch",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "fa56d2aa-f5a6-51cc-9cbf-5cf78bc8c0b3",
+        "type": "component.v3.control.switch",
+        "widget_class": "switch"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.binding",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "choice_gap_dip": 4,
+          "choice_height_dip": 16,
+          "control": "choice_list",
+          "forms": [
+            "This machine",
+            "Private network",
+            "Local network"
+          ],
+          "label": "Reachable from",
+          "title": "Reachable from"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Where the served endpoints are reached.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Reachable from",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "radiogroup",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "c58dbf5d-21d7-5805-93d9-d09631e29130",
+        "type": "component.v3.control.choice_list",
+        "widget_class": "choice_list"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.discovery",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "switch",
+          "label": "Discover on the local network",
+          "off_state": "Not announced",
+          "on_state": "Announced to peers on this network",
+          "summary": "Announce this machine to serving peers.",
+          "title": "Discover on the local network"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Announce this machine to serving peers.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Discover on the local network",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "switch",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "960dcead-8663-5b83-b234-652472533115",
+        "type": "component.v3.control.switch",
+        "widget_class": "switch"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.serve.port",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "stepper",
+          "field": "port",
+          "label": "Port",
+          "maximum": 65535,
+          "minimum": 1024,
+          "title": "Port"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The port the endpoints listen on.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Port",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "spinbutton",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "388a6f87-467a-5ad2-afbd-ceb7b4c62fdb",
+        "type": "component.v3.control.stepper",
+        "widget_class": "stepper"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.serve.summary",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "fields": [
+            "endpoint",
+            "address"
+          ],
+          "label": "Serve status",
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "What this machine is serving.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Serve status",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "31dba13f-4a51-526c-879e-a4f71b5ae283",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "status"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.serve.scan",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 96,
+          "order": 8,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "scan",
+          "icon": "queue",
+          "label": "Scan now"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Look for serving peers on this network.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Scan now",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "066114ac-06c7-5ba2-a5c1-b7b685aeb406",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.serve.port_lower",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 36,
+          "order": 9,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "port_lower",
+          "glyph": "-",
+          "label": "Lower port"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Use the port below the one shown.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Lower port",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "6e2c8259-06e0-5322-a484-3a64e8fa3916",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.serve.port_raise",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 36,
+          "order": 10,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "port_raise",
+          "glyph": "+",
+          "label": "Raise port"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Use the port above the one shown.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Raise port",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "16a86a61-e3f6-5d80-bef1-211cbcb13e8e",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.serve",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 260,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Serve",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The endpoints this machine serves.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Serve",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "3ca5aeff-43f6-5265-9458-560e16f2e99a",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "3ca5aeff-43f6-5265-9458-560e16f2e99a",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "ready",
+    "running",
+    "stopped",
+    "starting",
+    "warning",
+    "error",
+    "disabled"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "off": "line",
+    "on": "accent",
+    "panel": "surface"
+  },
+  "title": "Serve"
+}

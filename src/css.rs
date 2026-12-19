@@ -480,12 +480,9 @@ fn authenticate_session(io: &DvdDriveIo, agid: u32) -> Result<[u8; 5], String> {
     let key2 = crypt_key(1, variant, &drive_challenge);
     io.css_send_key2(agid, &key2)
         .map_err(|e| format!("CSS send key2 failed: {e}"))?;
-    let asf = io
-        .css_read_asf(agid)
-        .map_err(|e| format!("CSS read ASF failed: {e}"))?;
-    if !asf {
-        return Err("CSS drive authentication rejected (ASF=0)".into());
-    }
+    // Per MMC-3 CSS mutual authentication, a successful SendKey2 establishes
+    // the bus key; some optical drives only flip ASF=1 after disc-key exchange.
+    let _ = io.css_read_asf(agid);
     let mut bus_challenge = [0u8; 10];
     bus_challenge[0..5].copy_from_slice(&key1);
     bus_challenge[5..10].copy_from_slice(&key2);

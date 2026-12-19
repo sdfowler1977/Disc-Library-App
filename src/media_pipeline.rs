@@ -30,6 +30,7 @@ pub mod mux;
 pub mod picture_clock;
 pub mod profile;
 pub mod ps;
+pub mod quality;
 pub mod scale;
 pub mod source;
 pub mod types;

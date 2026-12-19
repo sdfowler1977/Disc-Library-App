@@ -7,6 +7,9 @@ mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
 #[allow(dead_code)] mod media_pipeline;
+#[allow(dead_code)] mod upscale_rust;
+#[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
+#[cfg(windows)] use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};
 use serde_json::{json, Value as V};
@@ -57,6 +60,14 @@ fn load_node_extra() -> overrides::ExtraSettings {
     }
     ex
 }
+/// True when the user configured an AI backend command for upscaling.
+fn ai_backend_configured() -> bool {
+    !overrides::resolve_upscale_ai_backend(&load_node_extra())
+        .value
+        .trim()
+        .is_empty()
+}
+
 /// Read what an uploaded movie holds.
 ///
 /// The container and the elementary stream headers are read directly, so no
@@ -141,15 +152,28 @@ fn process(
     };
     let cleanup = quality.cleanup_for(1.25, 1.1, 1.8, 0.007, block, 0.12, true);
 
-    // The neural engine raises the picture before it is encoded.
-    let mut model = if neural {
-        Some(sr_engine::SrModel::load(weights)?)
-    } else {
-        None
-    };
+    // The neural engine raises the picture before it is encoded. The engine
+    // takes the configured AI backend first, the built-in weights next and
+    // the software baseline last, so the picture is raised either way.
+    let mut model: Option<upscale_rust::Engine> = None;
+    let mut model_plan: Option<upscale_rust::Plan> = None;
     let mut raise = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
+        // The plan follows the picture that was decoded, because a picture
+        // that was cropped is not the size that was probed.
+        let plan = upscale_rust::Plan::validate(sw as u64, sh as u64, tw as u64, th as u64)?;
+        if model_plan != Some(plan) {
+            let ex = load_node_extra();
+            model = Some(upscale_rust::Engine::open(
+                &overrides::resolve_upscale_ai_backend(&ex).value,
+                Some(weights),
+                plan,
+                overrides::resolve_upscale_denoise(&ex).value,
+                overrides::resolve_upscale_sharpen(&ex).value,
+            )?);
+            model_plan = Some(plan);
+        }
         match model.as_mut() {
-            Some(model) => model.upscale_rgb24(rgb, sw, sh, tw, th),
+            Some(model) => model.upscale_frame(rgb),
             None => Ok(rgb.to_vec()),
         }
     };
@@ -221,8 +245,10 @@ impl Node {
         let mode = field(x, "engine")?;
         let quality=quality_request(x)?;
         if !matches!(mode,"standard"|"adaptive"|"realesrgan"){return Err("Unknown engine".into())}
-        if mode == "realesrgan" && !self.neural() {
-            return Err("Install general.safetensors beside disc-node first".into());
+        if mode == "realesrgan" && !self.neural() && !ai_backend_configured() {
+            return Err(
+                "Install general.safetensors beside disc-node or configure an AI backend".into(),
+            );
         }
         for k in ["width", "height"] {
             let v = number(x, k)?;
@@ -321,9 +347,12 @@ impl App for Node {
         match k {
             "get_movie_info" => probe(&net::input(&self.root, field(x, "upload_id")?)?),
             "validate_output" => probe(&self.output(field(x, "job_id")?)?),
-            "list_upscalers" | "get_configuration" => Ok(
-                json!({"engines":if self.neural(){vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","optional_devices":["cuda:0","cuda:1"],"gpu_status":"Only accessed for explicitly requested GPU jobs","neural_input_pixel_limit":2304000}),
-            ),
+            "list_upscalers" | "get_configuration" => {
+                let neural = self.neural() || ai_backend_configured();
+                Ok(
+                    json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","optional_devices":["cuda:0","cuda:1"],"gpu_status":"Only accessed for explicitly requested GPU jobs","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
+                )
+            }
             "request_upscale" => self.begin(x),
             "start_conversion" => {
                 let mut q = x.clone();

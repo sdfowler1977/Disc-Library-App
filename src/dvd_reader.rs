@@ -306,6 +306,7 @@ struct VobFileSource {
     disc_key: Option<[u8; 5]>,
     disc_key_attempted: bool,
     auth_error: Option<String>,
+    raw_read_error_logged: bool,
 }
 
 impl VobFileSource {
@@ -360,6 +361,7 @@ impl VobFileSource {
             disc_key: None,
             disc_key_attempted: false,
             auth_error: None,
+            raw_read_error_logged: false,
         })
     }
 
@@ -394,6 +396,12 @@ impl SectorSource for VobFileSource {
                 format!("VOB sector {logical_sector} beyond available VOB files"),
             ));
         };
+        // Pre-authenticate the optical drive for this VOB before reading raw sectors:
+        // Windows refuses ReadFile on CSS-encrypted sectors until CSS authentication succeeds.
+        if self.drive_io.is_some() && self.vobs[vob_idx].cached_title_key.is_none() {
+            let _ = self.drive_title_key(logical_sector);
+        }
+
         let vob = &mut self.vobs[vob_idx];
         let avail_in_vob = (vob.sector_count - file_sec) as usize;
         let to_read = count.min(avail_in_vob).min(buf.len() / SECTOR_SIZE);
@@ -405,10 +413,14 @@ impl SectorSource for VobFileSource {
         if let Some(ref io_dev) = self.drive_io {
             if let Some((lba, contig)) = Self::physical_lba(&vob.physical_extents, file_sec) {
                 let raw_count = to_read.min(contig as usize);
-                if let Ok(n) = io_dev.read_raw_sectors(lba, &mut buf[..raw_count * SECTOR_SIZE]) {
-                    if n >= SECTOR_SIZE {
-                        return Ok(n / SECTOR_SIZE);
+                match io_dev.read_raw_sectors(lba, &mut buf[..raw_count * SECTOR_SIZE]) {
+                    Ok(n) if n >= SECTOR_SIZE => return Ok(n / SECTOR_SIZE),
+                    Ok(_) => {}
+                    Err(e) if !self.raw_read_error_logged => {
+                        self.raw_read_error_logged = true;
+                        eprintln!("DVD raw sector read failed at LBA {lba} ({raw_count} sectors): {e}");
                     }
+                    Err(_) => {}
                 }
             }
         }

@@ -1,4 +1,4 @@
-//! Native muxing of a delivery file.
+//! Container muxing of a delivery file.
 //!
 //! The picture track of an encoded title is joined with its sound tracks and
 //! its chapters into one file. Every sample is copied as it stands, so the

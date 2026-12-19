@@ -1,0 +1,1250 @@
+//! Pure-Rust upscaling: the subsystem that replaces the Python frame adapter.
+//!
+//! Three paths, one contract. An optional user-configured AI backend runs
+//! first when one is set; the built-in weights beside the worker run next;
+//! and the pure-software baseline always runs last, so an upscale completes
+//! with zero AI anywhere. The software baseline is a separable polyphase
+//! resample — a Lanczos-3 window for enlargements, a compact cubic for
+//! reductions — with an optional median denoise before the resize and a
+//! luma-restricted unsharp mask after it.
+//!
+//! The frame currency is headerless RGB24, three bytes per pixel, row-major,
+//! exactly the currency the Python adapter used. A backend is any program the
+//! user configures: it receives the plan's four dimensions as arguments and
+//! copies frames in and out over stdin and stdout. No provider, model or
+//! company is hard-coded anywhere in this module.
+//!
+//! Geometry is validated up to 8192 pixels per side, so 480p to 1080p and
+//! 4K, 1080p to 4K and 8K-sized plans all pass. Multicore work is split into
+//! horizontal bands assembled in a fixed order, so a job is deterministic.
+
+use std::{
+    io::{Read, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+};
+
+use crate::net::R;
+use crate::sr_engine;
+
+/// The largest dimension the pipeline accepts. 8192 covers 8K plans.
+pub const MAX_DIM: usize = 8192;
+
+/// The sharpening strength of the post-resize unsharp mask. Fixed and modest:
+/// it restores edge clarity without halos on ordinary material.
+const SHARPEN_AMOUNT: f32 = 0.5;
+
+/// Consecutive backend failures after which the engine stops retrying it and
+/// keeps reporting the fallback instead.
+const BACKEND_GIVE_UP: u32 = 3;
+
+/// A validated upscale plan: source and destination geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub sw: usize,
+    pub sh: usize,
+    pub ow: usize,
+    pub oh: usize,
+}
+
+impl Plan {
+    /// Validate four dimensions. Anything zero or larger than MAX_DIM is
+    /// refused here, before a frame is allocated.
+    pub fn validate(sw: u64, sh: u64, ow: u64, oh: u64) -> R<Self> {
+        fn dim(v: u64, name: &str) -> R<usize> {
+            if v == 0 {
+                return Err(format!("The {name} is zero"));
+            }
+            if v > MAX_DIM as u64 {
+                return Err(format!("The {name} exceeds the {MAX_DIM}-pixel limit"));
+            }
+            Ok(v as usize)
+        }
+        Ok(Self {
+            sw: dim(sw, "source width")?,
+            sh: dim(sh, "source height")?,
+            ow: dim(ow, "output width")?,
+            oh: dim(oh, "output height")?,
+        })
+    }
+
+    /// Bytes of one source RGB24 frame.
+    pub fn frame_bytes(&self) -> usize {
+        self.sw * self.sh * 3
+    }
+
+    /// Bytes of one destination RGB24 frame.
+    pub fn out_bytes(&self) -> usize {
+        self.ow * self.oh * 3
+    }
+}
+
+/// Parse a "WxH" dimension pair from the command line.
+pub fn parse_size(text: &str) -> R<(u64, u64)> {
+    let (w, h) = text
+        .split_once('x')
+        .ok_or_else(|| format!("'{text}' is not a WxH size"))?;
+    let number = |v: &str, name: &str| -> R<u64> {
+        v.trim()
+            .parse::<u64>()
+            .map_err(|_| format!("The {name} in '{text}' is not a number"))
+    };
+    Ok((number(w, "width")?, number(h, "height")?))
+}
+
+/// The resampling kernel for one axis direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kernel {
+    /// A wide sinc window for enlargements: sharp detail with mild ringing.
+    Lanczos3,
+    /// A compact cubic for reductions and identity: antialiased, no ringing.
+    Bicubic,
+}
+
+impl Kernel {
+    /// Enlargements get the wide window; reductions and identity get the
+    /// compact cubic, which antialiases without ringing.
+    pub fn for_resize(plan: &Plan) -> Kernel {
+        if plan.ow > plan.sw || plan.oh > plan.sh {
+            Kernel::Lanczos3
+        } else {
+            Kernel::Bicubic
+        }
+    }
+
+    fn support(self) -> f64 {
+        match self {
+            Kernel::Lanczos3 => 3.0,
+            Kernel::Bicubic => 2.0,
+        }
+    }
+
+    /// The kernel value at a signed distance from a sample centre. The cubic
+    /// matches the one the built-in model engine already uses.
+    fn weight(self, x: f64) -> f64 {
+        let x = x.abs();
+        match self {
+            Kernel::Lanczos3 => {
+                if x < 1e-12 {
+                    1.0
+                } else if x >= 3.0 {
+                    0.0
+                } else {
+                    let p = std::f64::consts::PI * x;
+                    (p.sin() / p) * ((p / 3.0).sin() / (p / 3.0))
+                }
+            }
+            Kernel::Bicubic => {
+                if x < 1.0 {
+                    (1.5 * x - 2.5) * x * x + 1.0
+                } else if x < 2.0 {
+                    ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Precomputed source taps for one destination axis. Destination pixel j
+/// reads taps idx[starts[j]..starts[j+1]] with the weights wts in the same
+/// range; every axis row's weights sum to one.
+struct Axis {
+    starts: Vec<u32>,
+    idx: Vec<u32>,
+    wts: Vec<f32>,
+}
+
+impl Axis {
+    fn range(&self, j: usize) -> (usize, usize) {
+        (self.starts[j] as usize, self.starts[j + 1] as usize)
+    }
+}
+
+/// Build the tap table for one axis. Pixel centres align the way the built-in
+/// engine aligns them; the window widens with the reduction ratio so a
+/// reduction antialiases. Taps that fall past an edge clamp onto the border
+/// pixel and keep their weight, so the border neither darkens nor fringes.
+fn build_axis(src: usize, dst: usize, kernel: Kernel) -> Axis {
+    let ratio = src as f64 / dst as f64;
+    let radius = kernel.support() * ratio.max(1.0);
+    let mut axis = Axis {
+        starts: Vec::with_capacity(dst + 1),
+        idx: Vec::new(),
+        wts: Vec::new(),
+    };
+    for j in 0..dst {
+        let centre = (j as f64 + 0.5) * ratio - 0.5;
+        let first = (centre - radius).ceil() as i64;
+        let last = (centre + radius).floor() as i64;
+        axis.starts.push(axis.idx.len() as u32);
+        let mut taps: Vec<(u32, f64)> = Vec::new();
+        let mut sum = 0.0f64;
+        for k in first..=last {
+            let px = k.clamp(0, src as i64 - 1) as usize;
+            let w = kernel.weight(centre - k as f64);
+            if w != 0.0 {
+                taps.push((px as u32, w));
+                sum += w;
+            }
+        }
+        if taps.is_empty() || sum <= 0.0 {
+            // Unreachable for sane geometry; keep every axis row total.
+            let px = centre.round().clamp(0.0, src as f64 - 1.0) as u32;
+            taps.push((px, 1.0));
+            sum = 1.0;
+        }
+        for (px, w) in taps {
+            axis.idx.push(px);
+            axis.wts.push((w / sum) as f32);
+        }
+    }
+    axis.starts.push(axis.idx.len() as u32);
+    axis
+}
+
+/// Resample one RGB24 frame to the plan's destination geometry. This is the
+/// pure-software baseline: no AI runs anywhere.
+pub fn resample(frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
+    if frame.len() != plan.frame_bytes() {
+        return Err(format!(
+            "The frame is {} bytes; a {}x{} RGB24 frame needs {}",
+            frame.len(),
+            plan.sw,
+            plan.sh,
+            plan.frame_bytes()
+        ));
+    }
+    let kernel = Kernel::for_resize(plan);
+    let xt = build_axis(plan.sw, plan.ow, kernel);
+    let yt = build_axis(plan.sh, plan.oh, kernel);
+    let mut out = vec![0u8; plan.out_bytes()];
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(plan.oh);
+    if workers <= 1 {
+        render_band(frame, plan, &xt, &yt, 0, plan.oh, &mut out);
+        return Ok(out);
+    }
+    let chunk = plan.oh.div_ceil(workers);
+    let xt_ref = &xt;
+    let yt_ref = &yt;
+    let joined: R<()> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut y = 0;
+        while y < plan.oh {
+            let y1 = (y + chunk).min(plan.oh);
+            handles.push(scope.spawn(move || {
+                let mut buf = vec![0u8; (y1 - y) * plan.ow * 3];
+                render_band(frame, plan, xt_ref, yt_ref, y, y1, &mut buf);
+                buf
+            }));
+            y = y1;
+        }
+        let mut pos = 0usize;
+        for handle in handles {
+            let buf = handle
+                .join()
+                .map_err(|_| "An upscale worker stopped".to_string())?;
+            out[pos..pos + buf.len()].copy_from_slice(&buf);
+            pos += buf.len();
+        }
+        Ok(())
+    });
+    joined?;
+    Ok(out)
+}
+
+/// Render destination rows [y0, y1) of one frame into `out`. Each band keeps
+/// a cache of the horizontally resampled source rows it reads, so every
+/// source row is resampled once per band that touches it.
+fn render_band(
+    src: &[u8],
+    plan: &Plan,
+    xt: &Axis,
+    yt: &Axis,
+    y0: usize,
+    y1: usize,
+    out: &mut [u8],
+) {
+    let dw = plan.ow;
+    // Vertical taps are monotonic in the destination row, so the first tap of
+    // the first row and the last tap of the last row bound every source row
+    // this band reads.
+    let (v_first, _) = yt.range(y0);
+    let (_, v_last) = yt.range(y1 - 1);
+    let r0 = yt.idx[v_first] as usize;
+    let r1 = yt.idx[v_last - 1] as usize;
+    let mut cache: Vec<Option<Vec<f32>>> = vec![None; r1 - r0 + 1];
+    for y in y0..y1 {
+        let row = &mut out[(y - y0) * dw * 3..(y - y0 + 1) * dw * 3];
+        let (vs, ve) = yt.range(y);
+        let mut acc = vec![0f32; dw * 3];
+        for t in vs..ve {
+            let r = yt.idx[t] as usize;
+            let wv = yt.wts[t];
+            let slot = r - r0;
+            let hrow = match cache[slot].take() {
+                Some(v) => v,
+                None => horizontal_row(src, plan.sw, r, xt, dw),
+            };
+            for (a, b) in acc.iter_mut().zip(hrow.iter()) {
+                *a += *b * wv;
+            }
+            cache[slot] = Some(hrow);
+        }
+        for (o, a) in row.iter_mut().zip(acc.iter()) {
+            *o = a.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Horizontally resample one source row into f32 samples in the 0..255 range.
+fn horizontal_row(src: &[u8], sw: usize, row: usize, xt: &Axis, dw: usize) -> Vec<f32> {
+    let base = row * sw * 3;
+    let mut out = vec![0f32; dw * 3];
+    for j in 0..dw {
+        let (s, e) = xt.range(j);
+        for c in 0..3 {
+            let mut acc = 0f32;
+            for t in s..e {
+                acc += src[base + xt.idx[t] as usize * 3 + c] as f32 * xt.wts[t];
+            }
+            out[j * 3 + c] = acc;
+        }
+    }
+    out
+}
+
+/// Mild noise reduction: a 3x3 median per channel. A median removes isolated
+/// specks while keeping edges sharp, which a blur would soften before an
+/// enlargement. Borders clamp, so no edge handling is invented.
+pub fn denoise(frame: &[u8], w: usize, h: usize) -> R<Vec<u8>> {
+    let mut out = vec![0u8; frame.len()];
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(h);
+    if workers <= 1 || h <= 2 {
+        denoise_band(frame, w, h, 0, h, &mut out);
+        return Ok(out);
+    }
+    let chunk = h.div_ceil(workers);
+    let joined: R<()> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut y = 0;
+        while y < h {
+            let y1 = (y + chunk).min(h);
+            handles.push(scope.spawn(move || {
+                let mut buf = vec![0u8; (y1 - y) * w * 3];
+                denoise_band(frame, w, h, y, y1, &mut buf);
+                buf
+            }));
+            y = y1;
+        }
+        let mut pos = 0usize;
+        for handle in handles {
+            let buf = handle
+                .join()
+                .map_err(|_| "A denoise worker stopped".to_string())?;
+            out[pos..pos + buf.len()].copy_from_slice(&buf);
+            pos += buf.len();
+        }
+        Ok(())
+    });
+    joined?;
+    Ok(out)
+}
+
+fn denoise_band(src: &[u8], w: usize, h: usize, y0: usize, y1: usize, out: &mut [u8]) {
+    for y in y0..y1 {
+        for x in 0..w {
+            for c in 0..3 {
+                let mut window = [0u8; 9];
+                let mut i = 0;
+                for dy in 0..3i64 {
+                    let sy = (y as i64 + dy - 1).clamp(0, h as i64 - 1) as usize;
+                    for dx in 0..3i64 {
+                        let sx = (x as i64 + dx - 1).clamp(0, w as i64 - 1) as usize;
+                        window[i] = src[(sy * w + sx) * 3 + c];
+                        i += 1;
+                    }
+                }
+                window.sort_unstable();
+                out[((y - y0) * w + x) * 3 + c] = window[4];
+            }
+        }
+    }
+}
+
+/// Unsharp mask restricted to luminance: the detail signal comes from
+/// luminance only and is added to all three channels equally, so edges gain
+/// clarity without colour fringing.
+pub fn sharpen(frame: &mut [u8], w: usize, h: usize) -> R<()> {
+    let detail = detail_planes(frame, w, h)?;
+    for i in 0..w * h {
+        let d = detail[i] * SHARPEN_AMOUNT;
+        if d != 0.0 {
+            for c in 0..3 {
+                let v = frame[i * 3 + c] as f32 + d;
+                frame[i * 3 + c] = v.clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The per-pixel luma detail: luminance minus its 3x3 binomial blur. Bands
+/// are computed with a one-row halo, so band seams carry no visible step.
+fn detail_planes(frame: &[u8], w: usize, h: usize) -> R<Vec<f32>> {
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(h);
+    if workers <= 1 || h <= 2 {
+        return Ok(band_detail(frame, w, h, 0, h));
+    }
+    let chunk = h.div_ceil(workers);
+    let mut detail = vec![0f32; w * h];
+    let joined: R<()> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut y = 0;
+        while y < h {
+            let y1 = (y + chunk).min(h);
+            spans.push((y, y1));
+            handles.push(scope.spawn(move || band_detail(frame, w, h, y, y1)));
+            y = y1;
+        }
+        for (handle, (y0, y1)) in handles.into_iter().zip(spans) {
+            let band = handle
+                .join()
+                .map_err(|_| "A sharpen worker stopped".to_string())?;
+            detail[y0 * w..y1 * w].copy_from_slice(&band);
+        }
+        Ok(())
+    });
+    joined?;
+    Ok(detail)
+}
+
+/// Luma detail for rows [y0, y1), reading a one-row halo. The halo window's
+/// own borders clamp, which is exact at the frame edges and invisible inside.
+fn band_detail(frame: &[u8], w: usize, h: usize, y0: usize, y1: usize) -> Vec<f32> {
+    let ha0 = y0.saturating_sub(1);
+    let ha1 = (y1 + 1).min(h);
+    let rows = ha1 - ha0;
+    let mut luma = vec![0f32; rows * w];
+    for y in ha0..ha1 {
+        for x in 0..w {
+            let base = (y * w + x) * 3;
+            luma[(y - ha0) * w + x] = 0.299 * frame[base] as f32
+                + 0.587 * frame[base + 1] as f32
+                + 0.114 * frame[base + 2] as f32;
+        }
+    }
+    // Separable binomial blur [1,2,1] x [1,2,1] / 16.
+    let mut tmp = vec![0f32; rows * w];
+    for y in 0..rows {
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            tmp[y * w + x] =
+                (luma[y * w + xm] + 2.0 * luma[y * w + x] + luma[y * w + xp]) / 4.0;
+        }
+    }
+    let mut detail = vec![0f32; (y1 - y0) * w];
+    for y in y0..y1 {
+        let r = y - ha0;
+        let rm = r.saturating_sub(1);
+        let rp = (r + 1).min(rows - 1);
+        for x in 0..w {
+            let blurred = (tmp[rm * w + x] + 2.0 * tmp[r * w + x] + tmp[rp * w + x]) / 4.0;
+            detail[(y - y0) * w + x] = luma[r * w + x] - blurred;
+        }
+    }
+    detail
+}
+
+/// Split a user command into arguments. Double quotes group arguments that
+/// contain spaces; no other shell behaviour is promised.
+pub fn split_command_line(command: &str) -> R<Vec<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    for c in command.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("The AI backend command has an unbalanced double quote".into());
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+/// A user-configured AI backend: any program that speaks the frame contract
+/// the Python adapter this module replaces used. The program receives the
+/// plan's four dimensions as arguments — `program w h ow oh` — then reads
+/// headerless RGB24 frames from stdin and writes enlarged RGB24 frames to
+/// stdout. The command is whatever the user configures; nothing about a
+/// provider, a model or a company is hard-coded here.
+pub struct AiBackend {
+    tokens: Vec<String>,
+    running: Option<Running>,
+}
+
+/// One live backend process and its two pipes.
+struct Running {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    plan: Plan,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl AiBackend {
+    /// Validate a user command. Nothing is spawned until the first frame.
+    pub fn from_command(command: &str) -> R<Self> {
+        let tokens = split_command_line(command)?;
+        if tokens.is_empty() {
+            return Err("The AI backend command is empty".into());
+        }
+        Ok(Self {
+            tokens,
+            running: None,
+        })
+    }
+
+    fn ensure(&mut self, plan: &Plan) -> R<()> {
+        if let Some(running) = self.running.as_mut() {
+            if running.plan == *plan {
+                match running.child.try_wait() {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(status)) => {
+                        self.running = None;
+                        return Err(format!("The AI backend exited before the frame ({status})"));
+                    }
+                    Err(e) => {
+                        self.running = None;
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            // The plan changed: a fresh backend follows the new geometry.
+            self.running = None;
+        }
+        let mut command = Command::new(&self.tokens[0]);
+        command.args(&self.tokens[1..]);
+        command.args([
+            plan.sw.to_string(),
+            plan.sh.to_string(),
+            plan.ow.to_string(),
+            plan.oh.to_string(),
+        ]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("The AI backend did not start: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "The AI backend has no stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "The AI backend has no stdout".to_string())?;
+        self.running = Some(Running {
+            child,
+            stdin,
+            stdout,
+            plan: *plan,
+        });
+        Ok(())
+    }
+
+    /// Send one frame and read the enlarged frame the backend writes back.
+    pub fn upscale_frame(&mut self, frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
+        self.ensure(plan)?;
+        let result = self.exchange(frame, plan);
+        if result.is_err() {
+            // A dead or wedged backend is replaced on the next frame.
+            self.running = None;
+        }
+        result
+    }
+
+    fn exchange(&mut self, frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| "The AI backend is not running".to_string())?;
+        running
+            .stdin
+            .write_all(frame)
+            .and_then(|()| running.stdin.flush())
+            .map_err(|e| format!("Writing the frame to the AI backend failed: {e}"))?;
+        let mut buf = vec![0u8; plan.out_bytes()];
+        running.stdout.read_exact(&mut buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                "The AI backend closed the frame stream".to_string()
+            } else {
+                format!("Reading the frame from the AI backend failed: {e}")
+            }
+        })?;
+        Ok(buf)
+    }
+}
+
+/// Which path is configured to produce frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// The user-configured AI backend program.
+    AiBackend,
+    /// The built-in weights beside the worker.
+    Model,
+    /// The pure-software baseline. No AI runs anywhere.
+    Software,
+}
+
+/// The upscale engine: one plan, one frame contract, three possible paths.
+/// The configured route runs first; when it fails the next route takes the
+/// frame and `describe` says so truthfully.
+pub struct Engine {
+    plan: Plan,
+    backend: Option<AiBackend>,
+    model: Option<sr_engine::SrModel>,
+    denoise: bool,
+    sharpen: bool,
+    route: Route,
+    failures: u32,
+    note: String,
+    os_accel: String,
+}
+
+impl Engine {
+    /// Build the engine for one plan. A non-empty backend command selects
+    /// the AI backend route; otherwise existing weights select the model
+    /// route; otherwise the software baseline. Discovery of the OS
+    /// accelerators is recorded once, for honest reporting only.
+    pub fn open(
+        backend_command: &str,
+        weights: Option<&Path>,
+        plan: Plan,
+        denoise: bool,
+        sharpen: bool,
+    ) -> R<Self> {
+        let backend = if backend_command.trim().is_empty() {
+            None
+        } else {
+            Some(AiBackend::from_command(backend_command)?)
+        };
+        let model = match weights {
+            Some(path) if path.is_file() => Some(sr_engine::SrModel::load(path)?),
+            _ => None,
+        };
+        let route = if backend.is_some() {
+            Route::AiBackend
+        } else if model.is_some() {
+            Route::Model
+        } else {
+            Route::Software
+        };
+        Ok(Self {
+            plan,
+            backend,
+            model,
+            denoise,
+            sharpen,
+            route,
+            failures: 0,
+            note: String::new(),
+            os_accel: disc_os_ffi::accel::summary(),
+        })
+    }
+
+    /// The configured route.
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
+    /// The plan the engine was built for.
+    pub fn plan(&self) -> Plan {
+        self.plan
+    }
+
+    /// One frame through the full chain: denoise, upscale, sharpen.
+    pub fn upscale_frame(&mut self, rgb: &[u8]) -> R<Vec<u8>> {
+        if rgb.len() != self.plan.frame_bytes() {
+            return Err(format!(
+                "The frame is {} bytes; the plan expects {}",
+                rgb.len(),
+                self.plan.frame_bytes()
+            ));
+        }
+        let frame = if self.denoise {
+            denoise(rgb, self.plan.sw, self.plan.sh)?
+        } else {
+            rgb.to_vec()
+        };
+        let mut out = self.upscale_raw(&frame)?;
+        if self.sharpen {
+            sharpen(&mut out, self.plan.ow, self.plan.oh)?;
+        }
+        Ok(out)
+    }
+
+    /// The configured route, then the fallbacks, in order. Every failure is
+    /// recorded so describe reports what actually happened.
+    fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
+        if self.route == Route::AiBackend && self.failures < BACKEND_GIVE_UP {
+            if let Some(backend) = &mut self.backend {
+                match backend.upscale_frame(frame, &self.plan) {
+                    Ok(out) => {
+                        self.note.clear();
+                        return Ok(out);
+                    }
+                    Err(e) => {
+                        self.failures += 1;
+                        self.note =
+                            format!("AI backend failed: {e}; the next route took the frame");
+                    }
+                }
+            }
+        }
+        if let Some(model) = &self.model {
+            match model.upscale_rgb24(
+                frame,
+                self.plan.sw,
+                self.plan.sh,
+                self.plan.ow,
+                self.plan.oh,
+            ) {
+                Ok(out) => {
+                    if self.route == Route::Model {
+                        self.note.clear();
+                    }
+                    return Ok(out);
+                }
+                Err(e) => {
+                    if self.route == Route::Model {
+                        self.note = format!(
+                            "The built-in model failed: {e}; the software baseline took the frame"
+                        );
+                    }
+                }
+            }
+        }
+        resample(frame, &self.plan)
+    }
+
+    /// A one-line truthful report of the plan, the route, any fallback that
+    /// happened, the optional filters and what the OS exposes.
+    pub fn describe(&self) -> String {
+        let route = match self.route {
+            Route::AiBackend => "AI backend",
+            Route::Model => "built-in model",
+            Route::Software => "software baseline",
+        };
+        let mut text = format!(
+            "Upscale {}x{} -> {}x{} via {}",
+            self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, route
+        );
+        if !self.note.is_empty() {
+            text.push_str(&format!(" — {}", self.note));
+        }
+        let mut filters = Vec::new();
+        if self.denoise {
+            filters.push("noise reduction on");
+        }
+        if self.sharpen {
+            filters.push("sharpening on");
+        }
+        if !filters.is_empty() {
+            text.push_str(&format!(" · {}", filters.join(", ")));
+        }
+        text.push_str(&format!(" · {}", self.os_accel));
+        text
+    }
+}
+
+/// One-shot file job: read one or more raw RGB24 frames, upscale them through
+/// the same engine the worker uses, and write the result. The input must hold
+/// a whole number of sw*sh*3-byte frames. Returns the engine's report.
+pub fn run_file(
+    input: &Path,
+    output: &Path,
+    plan: Plan,
+    backend_command: &str,
+    weights: Option<&Path>,
+    denoise: bool,
+    sharpen: bool,
+) -> R<String> {
+    let frame =
+        std::fs::read(input).map_err(|e| format!("Cannot read {}: {e}", input.display()))?;
+    let size = plan.frame_bytes();
+    if frame.is_empty() || frame.len() % size != 0 {
+        return Err(format!(
+            "{} holds {} bytes; each {}x{} RGB24 frame needs {}",
+            input.display(),
+            frame.len(),
+            plan.sw,
+            plan.sh,
+            size
+        ));
+    }
+    let mut engine = Engine::open(backend_command, weights, plan, denoise, sharpen)?;
+    let mut out = Vec::with_capacity(frame.len() / size * plan.out_bytes());
+    for chunk in frame.chunks_exact(size) {
+        out.extend_from_slice(&engine.upscale_frame(chunk)?);
+    }
+    std::fs::write(output, &out).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
+    Ok(engine.describe())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A deterministic synthetic frame: a solid left half and a gradient
+    /// right half, so geometry errors cannot hide behind uniformity.
+    fn synthetic(w: usize, h: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                if x < w / 2 {
+                    frame[i] = 40;
+                    frame[i + 1] = 120;
+                    frame[i + 2] = 200;
+                } else {
+                    frame[i] = (x * 7 + y * 3) as u8;
+                    frame[i + 1] = (x * 3 + y * 5) as u8;
+                    frame[i + 2] = (x * 11 + y) as u8;
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn plan_validation_covers_the_ladder_and_the_8k_limit() {
+        // 480p to 1080p and 4K, 1080p to 4K, and 8K-sized plans.
+        for (sw, sh, ow, oh) in [
+            (720u64, 480, 1920, 1080),
+            (1920, 1080, 3840, 2160),
+            (3840, 2160, 7680, 4320),
+            (7680, 4320, 8192, 4608),
+            (720, 480, 720, 480),
+        ] {
+            let plan = Plan::validate(sw, sh, ow, oh).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(plan.frame_bytes(), sw as usize * sh as usize * 3);
+            assert_eq!(plan.out_bytes(), ow as usize * oh as usize * 3);
+        }
+        // Zero, over the limit and absurd values are refused.
+        assert!(Plan::validate(0, 480, 1920, 1080).is_err());
+        assert!(Plan::validate(720, 0, 1920, 1080).is_err());
+        assert!(Plan::validate(720, 480, 8193, 1080).is_err());
+        assert!(Plan::validate(720, 480, 1920, u64::MAX).is_err());
+        // parse_size mirrors the command line.
+        assert_eq!(parse_size("1920x1080").unwrap(), (1920, 1080));
+        assert!(parse_size("1920").is_err());
+        assert!(parse_size("axb").is_err());
+        assert!(parse_size("1920x").is_err());
+    }
+
+    #[test]
+    fn kernel_follows_the_resize_direction() {
+        let up = Plan { sw: 720, sh: 480, ow: 1920, oh: 1080 };
+        assert_eq!(Kernel::for_resize(&up), Kernel::Lanczos3);
+        let down = Plan { sw: 1920, sh: 1080, ow: 960, oh: 540 };
+        assert_eq!(Kernel::for_resize(&down), Kernel::Bicubic);
+        let hold = Plan { sw: 720, sh: 480, ow: 720, oh: 480 };
+        assert_eq!(Kernel::for_resize(&hold), Kernel::Bicubic);
+    }
+
+    #[test]
+    fn kernel_weights_have_the_expected_shape() {
+        let l = Kernel::Lanczos3;
+        assert!((l.weight(0.0) - 1.0).abs() < 1e-9);
+        assert!(l.weight(3.0).abs() < 1e-9);
+        assert!((l.weight(-1.5) - l.weight(1.5)).abs() < 1e-12);
+        assert!(l.weight(1.5) < 0.0); // the ringing lobe is real
+        let b = Kernel::Bicubic;
+        assert!((b.weight(0.0) - 1.0).abs() < 1e-9);
+        assert!(b.weight(1.0).abs() < 1e-9);
+        assert!(b.weight(2.0).abs() < 1e-9);
+        // The existing engine's cubic: (1.5x-2.5)x^2+1 at 0.5, tail at 1.5.
+        assert!((b.weight(0.5) - 0.5625).abs() < 1e-9);
+        assert!((b.weight(1.5) + 0.0625).abs() < 1e-9);
+    }
+
+    #[test]
+    fn axis_taps_stay_in_range_and_sum_to_one() {
+        for (src, dst, kernel) in [
+            (720, 1920, Kernel::Lanczos3),
+            (1920, 720, Kernel::Bicubic),
+            (37, 23, Kernel::Bicubic),
+            (23, 37, Kernel::Lanczos3),
+        ] {
+            let axis = build_axis(src, dst, kernel);
+            assert_eq!(axis.starts.len(), dst + 1);
+            for j in 0..dst {
+                let (s, e) = axis.range(j);
+                assert!(e > s, "pixel {j} has no taps");
+                let mut sum = 0.0f64;
+                for t in s..e {
+                    assert!((axis.idx[t] as usize) < src);
+                    sum += axis.wts[t] as f64;
+                }
+                assert!((sum - 1.0).abs() < 1e-4, "pixel {j} sums to {sum}");
+            }
+        }
+    }
+
+    #[test]
+    fn identity_resize_returns_the_same_bytes() {
+        // An odd size exercises the border clamps on every side.
+        let frame = synthetic(37, 23);
+        let plan = Plan { sw: 37, sh: 23, ow: 37, oh: 23 };
+        let out = resample(&frame, &plan).unwrap();
+        assert_eq!(out, frame);
+    }
+
+    #[test]
+    fn solid_colour_survives_enlargement_and_reduction() {
+        let mut frame = Vec::new();
+        for _ in 0..24 * 16 {
+            frame.extend_from_slice(&[90, 140, 220]);
+        }
+        let up = Plan { sw: 24, sh: 16, ow: 48, oh: 32 };
+        let out = resample(&frame, &up).unwrap();
+        assert_eq!(out.len(), 48 * 32 * 3);
+        for pixel in out.chunks_exact(3) {
+            assert_eq!(pixel, &[90, 140, 220]);
+        }
+        let down = Plan { sw: 24, sh: 16, ow: 12, oh: 8 };
+        let out = resample(&frame, &down).unwrap();
+        for pixel in out.chunks_exact(3) {
+            assert_eq!(pixel, &[90, 140, 220]);
+        }
+    }
+
+    #[test]
+    fn the_480p_to_1080p_ladder_step_completes() {
+        let frame = synthetic(720, 480);
+        let plan = Plan { sw: 720, sh: 480, ow: 1920, oh: 1080 };
+        let out = resample(&frame, &plan).unwrap();
+        assert_eq!(out.len(), plan.out_bytes());
+        // The solid left half of the source must stay solid after the
+        // enlargement: a geometry or weight bug would smear it. Destination
+        // x 250..290 maps to source x ~94..109, well inside the solid half.
+        let y = 540;
+        for x in 250..290 {
+            let i = (y * 1920 + x) * 3;
+            assert_eq!(
+                (out[i], out[i + 1], out[i + 2]),
+                (40, 120, 200),
+                "pixel ({x},{y}) drifted"
+            );
+        }
+    }
+
+    #[test]
+    fn resample_is_deterministic() {
+        let frame = synthetic(64, 48);
+        let plan = Plan { sw: 64, sh: 48, ow: 128, oh: 96 };
+        let a = resample(&frame, &plan).unwrap();
+        let b = resample(&frame, &plan).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn denoise_removes_an_isolated_speck_and_keeps_flat_fields() {
+        let mut frame = vec![100u8; 21 * 15 * 3];
+        // One isolated speck at (10, 7).
+        let i = (7 * 21 + 10) * 3;
+        frame[i] = 255;
+        frame[i + 1] = 255;
+        frame[i + 2] = 255;
+        let out = denoise(&frame, 21, 15).unwrap();
+        assert_eq!(out, vec![100u8; 21 * 15 * 3]);
+        // A flat field passes through byte-identical.
+        let flat = vec![77u8; 9 * 9 * 3];
+        assert_eq!(denoise(&flat, 9, 9).unwrap(), flat);
+    }
+
+    #[test]
+    fn denoise_keeps_a_step_edge() {
+        // Left 80, right 200: the median must hold the edge exactly.
+        let mut frame = vec![80u8; 20 * 12 * 3];
+        for y in 0..12 {
+            for x in 10..20 {
+                let i = (y * 20 + x) * 3;
+                frame[i] = 200;
+                frame[i + 1] = 200;
+                frame[i + 2] = 200;
+            }
+        }
+        let out = denoise(&frame, 20, 12).unwrap();
+        for y in 0..12 {
+            let left = out[(y * 20 + 9) * 3];
+            let right = out[(y * 20 + 10) * 3];
+            assert_eq!(left, 80, "row {y} left of the edge");
+            assert_eq!(right, 200, "row {y} right of the edge");
+        }
+    }
+
+    #[test]
+    fn sharpen_adds_edge_contrast_and_leaves_flat_fields() {
+        let mut frame = vec![80u8; 24 * 16 * 3];
+        for y in 0..16 {
+            for x in 12..24 {
+                let i = (y * 24 + x) * 3;
+                frame[i] = 200;
+                frame[i + 1] = 200;
+                frame[i + 2] = 200;
+            }
+        }
+        let mut work = frame.clone();
+        sharpen(&mut work, 24, 16).unwrap();
+        // The edge overshoots on the bright side and undershoots on the dark.
+        let mut max = 0u8;
+        let mut min = 255u8;
+        for pixel in work.chunks_exact(3) {
+            max = max.max(pixel[0]);
+            min = min.min(pixel[0]);
+        }
+        assert!(max > 205, "no bright overshoot: {max}");
+        assert!(min < 75, "no dark undershoot: {min}");
+        // Flat fields far from the edge are untouched.
+        assert_eq!(work[(4 * 24 + 3) * 3], 80);
+        assert_eq!(work[(4 * 24 + 20) * 3], 200);
+    }
+
+    #[test]
+    fn split_command_line_respects_double_quotes() {
+        assert_eq!(
+            split_command_line("prog --flag").unwrap(),
+            vec!["prog".to_string(), "--flag".to_string()]
+        );
+        assert_eq!(
+            split_command_line("\"my prog\" arg2").unwrap(),
+            vec!["my prog".to_string(), "arg2".to_string()]
+        );
+        assert!(split_command_line("prog \"unclosed").is_err());
+        assert_eq!(split_command_line("   ").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            split_command_line("  spaced   out  ").unwrap(),
+            vec!["spaced".to_string(), "out".to_string()]
+        );
+    }
+
+    /// Build the minimal safetensors model the sr_engine tests use: a
+    /// zero-weight conv with a zero bias leaves the nearest-neighbour skip
+    /// connection, so every 2x2 block equals its source pixel.
+    fn mini_model(dir: &Path) -> PathBuf {
+        let w_bytes = vec![0u8; 12 * 3 * 3 * 3 * 4];
+        let b_bytes = vec![0u8; 12 * 4];
+        let hdr = serde_json::json!({
+            "body.0.weight": { "dtype": "F32", "shape": [12, 3, 3, 3], "data_offsets": [0, w_bytes.len()] },
+            "body.0.bias": { "dtype": "F32", "shape": [12], "data_offsets": [w_bytes.len(), w_bytes.len() + b_bytes.len()] }
+        })
+        .to_string();
+        let path = dir.join("mini.safetensors");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        blob.extend_from_slice(hdr.as_bytes());
+        blob.extend_from_slice(&w_bytes);
+        blob.extend_from_slice(&b_bytes);
+        fs::write(&path, blob).unwrap();
+        path
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "disc_upscale_test-{tag}-{}-{nonce}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_built_in_model_takes_frames_when_weights_exist() {
+        let dir = temp_dir("model");
+        let path = mini_model(&dir);
+        let frame = vec![
+            10u8, 20, 30, 40, 50, 60,
+            70, 80, 90, 100, 110, 120,
+        ];
+        let plan = Plan { sw: 2, sh: 2, ow: 4, oh: 4 };
+        let mut engine = Engine::open("", Some(&path), plan, false, false).unwrap();
+        assert_eq!(engine.route(), Route::Model);
+        let out = engine.upscale_frame(&frame).unwrap();
+        assert_eq!(out.len(), 4 * 4 * 3);
+        // The top-left 2x2 block must match pixel (0,0) = (10,20,30).
+        assert_eq!(&out[0..3], &[10, 20, 30]);
+        assert_eq!(&out[3..6], &[10, 20, 30]);
+        assert!(engine.describe().contains("built-in model"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_nothing_configured_the_software_baseline_runs() {
+        let frame = synthetic(16, 12);
+        let plan = Plan { sw: 16, sh: 12, ow: 32, oh: 24 };
+        let mut engine = Engine::open("", None, plan, false, false).unwrap();
+        assert_eq!(engine.route(), Route::Software);
+        assert_eq!(engine.plan(), plan);
+        let out = engine.upscale_frame(&frame).unwrap();
+        assert_eq!(out.len(), plan.out_bytes());
+        let text = engine.describe();
+        assert!(text.contains("software baseline"), "{text}");
+        assert!(text.contains("16x12 -> 32x24"), "{text}");
+        // The OS accelerator discovery is part of the honest report.
+        assert!(text.contains(&disc_os_ffi::accel::summary()), "{text}");
+    }
+
+    #[test]
+    fn a_wrong_sized_frame_is_refused() {
+        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+        let mut engine = Engine::open("", None, plan, false, false).unwrap();
+        assert!(engine.upscale_frame(&vec![0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn the_denoise_flag_removes_a_speck_before_upscaling() {
+        let mut frame = vec![100u8; 12 * 9 * 3];
+        let i = (4 * 12 + 6) * 3;
+        frame[i] = 255;
+        frame[i + 1] = 255;
+        frame[i + 2] = 255;
+        let plan = Plan { sw: 12, sh: 9, ow: 24, oh: 18 };
+        let mut plain = Engine::open("", None, plan, false, false).unwrap();
+        let mut clean = Engine::open("", None, plan, true, false).unwrap();
+        let hot = plain.upscale_frame(&frame).unwrap();
+        let cooled = clean.upscale_frame(&frame).unwrap();
+        let plain_max = hot.iter().copied().max().unwrap();
+        let cooled_max = cooled.iter().copied().max().unwrap();
+        assert!(plain_max > 150, "the speck did not survive: {plain_max}");
+        assert!(cooled_max <= 105, "the denoise left residue: {cooled_max}");
+    }
+
+    #[test]
+    fn run_file_upscales_whole_files_and_validates_the_input() {
+        let dir = temp_dir("file");
+        let input = dir.join("in.rgb");
+        let output = dir.join("out.rgb");
+        let mut frame = Vec::new();
+        for _ in 0..8 * 6 {
+            frame.extend_from_slice(&[200, 100, 50]);
+        }
+        // Two frames in, two frames out.
+        let mut blob = frame.clone();
+        blob.extend_from_slice(&frame);
+        fs::write(&input, &blob).unwrap();
+        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+        let report = run_file(&input, &output, plan, "", None, false, false).unwrap();
+        assert!(report.contains("software baseline"), "{report}");
+        let out = fs::read(&output).unwrap();
+        assert_eq!(out.len(), 2 * 16 * 12 * 3);
+        for pixel in out.chunks_exact(3) {
+            assert_eq!(pixel, &[200, 100, 50]);
+        }
+        // A file that is not a whole number of frames is refused.
+        let bad = dir.join("bad.rgb");
+        fs::write(&bad, &blob[..blob.len() - 5]).unwrap();
+        assert!(run_file(&bad, &output, plan, "", None, false, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Write an executable script into a directory.
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_program_can_drive_a_frame() {
+        // The contract the Python adapter used: four size arguments, then
+        // headerless RGB24 frames in and out. `cat` is the simplest program
+        // that speaks it, for an identity plan.
+        let dir = temp_dir("backend");
+        let echo = script(
+            &dir,
+            "echo-backend",
+            "#!/bin/sh\n# Ignore the four size arguments; copy frames through.\ncat\n",
+        );
+        let frame = synthetic(8, 6);
+        let plan = Plan { sw: 8, sh: 6, ow: 8, oh: 6 };
+        let mut engine =
+            Engine::open(echo.to_str().unwrap(), None, plan, false, false).unwrap();
+        assert_eq!(engine.route(), Route::AiBackend);
+        let out = engine.upscale_frame(&frame).unwrap();
+        assert_eq!(out, frame);
+        assert!(engine.describe().contains("AI backend"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_backend_falls_back_and_says_so() {
+        let dir = temp_dir("fallback");
+        let dying = script(&dir, "dying-backend", "#!/bin/sh\nexit 7\n");
+        let frame = synthetic(8, 6);
+        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+        let mut engine =
+            Engine::open(dying.to_str().unwrap(), None, plan, false, false).unwrap();
+        let out = engine.upscale_frame(&frame).unwrap();
+        // The software baseline took the frame: same geometry, same pixels
+        // as a direct resample.
+        assert_eq!(out, resample(&frame, &plan).unwrap());
+        let text = engine.describe();
+        assert!(text.contains("AI backend"), "{text}");
+        assert!(text.contains("the next route took the frame"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

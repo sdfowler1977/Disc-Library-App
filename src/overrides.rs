@@ -1,4 +1,4 @@
-//! Resolvers and settings storage for the 18 environment/config/CLI settings (DL-103).
+//! Resolvers and settings storage for the 21 environment/config/CLI settings (DL-103).
 //! Precedence is strictly: CLI > env > config file > GUI > default.
 //! Persisted as appended adv.<key>=<value> lines in the existing settings file.
 use std::{
@@ -84,6 +84,9 @@ pub const LBL_SERVE_PORT: &str = "Headless server port";
 pub const LBL_IMPORT: &str = "Import folder/file";
 pub const LBL_GUIDED_DVD: &str = "Guided DVD conversion";
 pub const LBL_LIBRARY_SCAN: &str = "Library scan planner suggestions";
+pub const LBL_UPSCALE_AI_BACKEND: &str = "Upscale AI backend command";
+pub const LBL_UPSCALE_DENOISE: &str = "Noise reduction before upscaling";
+pub const LBL_UPSCALE_SHARPEN: &str = "Sharpening after upscaling";
 
 /// Every Advanced label that this build can show.
 pub fn advanced_labels() -> Vec<&'static str> {
@@ -110,6 +113,9 @@ pub fn advanced_labels() -> Vec<&'static str> {
         LBL_IMPORT,
         LBL_GUIDED_DVD,
         LBL_LIBRARY_SCAN,
+        LBL_UPSCALE_AI_BACKEND,
+        LBL_UPSCALE_DENOISE,
+        LBL_UPSCALE_SHARPEN,
     ];
     #[cfg(target_os = "linux")]
     let labels = {
@@ -130,7 +136,7 @@ pub fn tooltip_lines(sources: &str, source: &OverrideSource) -> Vec<String> {
     lines
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtraSettings {
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
     pub data_dir: String,
@@ -173,6 +179,45 @@ pub struct ExtraSettings {
     pub queen_dvd_source: String,
     // Row 67: Library scan planner toggle (--library-scan [--queen])
     pub library_scan_queen: bool,
+    // Row 68: Optional AI backend command for upscaling (DISC_UPSCALE_AI_BACKEND)
+    pub upscale_ai_backend: String,
+    // Row 69: Median pre-filter before the upscale (DISC_UPSCALE_DENOISE)
+    pub upscale_denoise: bool,
+    // Row 70: Detail boost after the upscale (DISC_UPSCALE_SHARPEN); on by default
+    pub upscale_sharpen: bool,
+}
+
+impl Default for ExtraSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: String::new(),
+            ffmpeg_path: String::new(),
+            vlc_path: String::new(),
+            ffprobe_path: String::new(),
+            planner_runner: String::new(),
+            planner_home: String::new(),
+            planner_peer: String::new(),
+            sequential: false,
+            force_software: false,
+            play_up: None,
+            mount_roots: String::new(),
+            search_peer: String::new(),
+            titles_tsv: String::new(),
+            catalog_overrides: String::new(),
+            specials_overrides: String::new(),
+            node_home: String::new(),
+            node_weights: String::new(),
+            node_ip: String::new(),
+            node_advertise: false,
+            serve_port: None,
+            import_source: String::new(),
+            queen_dvd_source: String::new(),
+            library_scan_queen: false,
+            upscale_ai_backend: String::new(),
+            upscale_denoise: false,
+            upscale_sharpen: true,
+        }
+    }
 }
 
 impl ExtraSettings {
@@ -206,6 +251,9 @@ impl ExtraSettings {
                 "adv.import_source" => self.import_source = v.to_owned(),
                 "adv.queen_dvd_source" => self.queen_dvd_source = v.to_owned(),
                 "adv.library_scan_queen" => self.library_scan_queen = parse_truthy(v),
+                "adv.upscale_ai_backend" => self.upscale_ai_backend = v.to_owned(),
+                "adv.upscale_denoise" => self.upscale_denoise = parse_truthy(v),
+                "adv.upscale_sharpen" => self.upscale_sharpen = parse_truthy(v),
                 _ => {}
             }
         }
@@ -252,6 +300,13 @@ impl ExtraSettings {
         push_str(&mut out, "adv.queen_dvd_source", &self.queen_dvd_source);
         if self.library_scan_queen {
             out.push_str("adv.library_scan_queen=true\n");
+        }
+        push_str(&mut out, "adv.upscale_ai_backend", &self.upscale_ai_backend);
+        if self.upscale_denoise {
+            out.push_str("adv.upscale_denoise=true\n");
+        }
+        if !self.upscale_sharpen {
+            out.push_str("adv.upscale_sharpen=false\n");
         }
         out
     }
@@ -823,6 +878,44 @@ pub fn resolve_library_scan_queen(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// The optional user-configured AI backend command for upscaling. An empty command
+/// leaves the built-in model or the pure-software baseline in charge.
+pub fn resolve_upscale_ai_backend(extra: &ExtraSettings) -> Resolved<String> {
+    let cli = get_cli_override("upscale_ai_backend");
+    let env_val = env::var("DISC_UPSCALE_AI_BACKEND").ok();
+    resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some(("DISC_UPSCALE_AI_BACKEND", env_val)),
+        None,
+        &extra.upscale_ai_backend,
+        "",
+    )
+}
+
+/// Median noise reduction applied before upscaling. Off by default.
+pub fn resolve_upscale_denoise(extra: &ExtraSettings) -> Resolved<bool> {
+    let cli = get_cli_override("upscale_denoise").map(|(f, v)| (f, parse_truthy(&v)));
+    let env_val = env::var("DISC_UPSCALE_DENOISE").ok();
+    resolve_bool(
+        cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
+        Some(("DISC_UPSCALE_DENOISE", env_val)),
+        extra.upscale_denoise,
+        false,
+    )
+}
+
+/// Detail sharpening applied after upscaling. On by default.
+pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
+    let cli = get_cli_override("upscale_sharpen").map(|(f, v)| (f, parse_truthy(&v)));
+    let env_val = env::var("DISC_UPSCALE_SHARPEN").ok();
+    resolve_bool(
+        cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
+        Some(("DISC_UPSCALE_SHARPEN", env_val)),
+        extra.upscale_sharpen,
+        true,
+    )
+}
+
 /// Environment variables and the CLI override store are process-wide; every test that
 /// reads or changes them holds this lock.
 #[cfg(test)]
@@ -903,6 +996,9 @@ mod tests {
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
+            upscale_ai_backend: "C:\\gui\\backend --model large".into(),
+            upscale_denoise: true,
+            upscale_sharpen: false,
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -994,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn all_18_hidden_settings_resolvers_respect_gui_and_cli_overrides() {
+    fn all_21_hidden_settings_resolvers_respect_gui_and_cli_overrides() {
         let _env_lock = env_read_lock();
         clear_cli_overrides();
         let tmp = env::temp_dir().join("dl103_test_home");
@@ -1022,6 +1118,9 @@ mod tests {
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
+            upscale_ai_backend: "C:\\gui\\backend".into(),
+            upscale_denoise: true,
+            upscale_sharpen: false,
         };
 
         // CLI overrides win over GUI & env for every key
@@ -1048,6 +1147,9 @@ mod tests {
         set_cli_override("import_source", "--import", "F:\\");
         set_cli_override("queen_dvd_source", "--queen-dvd", "G:\\");
         set_cli_override("library_scan_queen", "--library-scan --queen", "false");
+        set_cli_override("upscale_ai_backend", "--upscale-ai-backend", "C:\\cli\\backend");
+        set_cli_override("upscale_denoise", "--upscale-denoise", "false");
+        set_cli_override("upscale_sharpen", "--upscale-sharpen", "true");
 
         assert_eq!(resolve_data_dir(&extra).value, PathBuf::from("C:\\cli_data"));
         assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "C:\\cli\\enc.exe");
@@ -1072,6 +1174,9 @@ mod tests {
         assert_eq!(resolve_import_source(&extra).value, "F:\\");
         assert_eq!(resolve_queen_dvd_source(&extra).value, "G:\\");
         assert!(!resolve_library_scan_queen(&extra).value);
+        assert_eq!(resolve_upscale_ai_backend(&extra).value, "C:\\cli\\backend");
+        assert!(!resolve_upscale_denoise(&extra).value);
+        assert!(resolve_upscale_sharpen(&extra).value);
 
         clear_cli_overrides();
     }

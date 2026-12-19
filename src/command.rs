@@ -90,6 +90,21 @@ pub fn cli(a: &[String]) -> R<String> {
          probe.has_moov, probe.has_mdat, probe.tracks.len()))
  },
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Library scan: --library-scan ROOT [--guided] (alias --queen).".into())
+ "--upscale"=>{
+     let cfg=Config::load();let ex=&cfg.extra;
+     let input=std::path::absolute(arg(2)?).msg()?;
+     let output=std::path::absolute(arg(3)?).msg()?;
+     let(sw,sh)=crate::upscale_rust::parse_size(arg(4)?)?;
+     let(ow,oh)=crate::upscale_rust::parse_size(arg(5)?)?;
+     let plan=crate::upscale_rust::Plan::validate(sw,sh,ow,oh)?;
+     let mut backend=crate::overrides::resolve_upscale_ai_backend(ex).value;
+     let mut denoise=crate::overrides::resolve_upscale_denoise(ex).value;
+     let mut sharpen=crate::overrides::resolve_upscale_sharpen(ex).value;
+     if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
+     for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
+     let weights=std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value);
+     crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
+ },
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen].".into())
  }
 }

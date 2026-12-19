@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
 use super::metadata::verify_clean_metadata;
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
@@ -99,7 +100,18 @@ struct VideoState {
     /// time of every picture here, so the file plays at the speed the disc
     /// was recorded at.
     durations: Vec<u32>,
+    /// The composition offset of every sample, in frames, in decode order.
+    ///
+    /// A negative offset means the picture is shown before the sample that
+    /// carries it is decoded, which is what a B picture does.
+    composition_offsets: Vec<i32>,
 }
+
+/// The length of one video sample in the media timescale.
+///
+/// The timescale of the video track is the frame rate times a thousand, so
+/// every sample lasts exactly this many ticks.
+const VIDEO_SAMPLE_DELTA: u32 = 1000;
 
 /// Writes an MP4 file sample by sample.
 ///
@@ -156,6 +168,7 @@ impl Mp4Writer {
                 sizes: Vec::new(),
                 keyframes: Vec::new(),
                 durations: Vec::new(),
+                composition_offsets: Vec::new(),
             },
             audio: Vec::new(),
             tags: tags.clone(),
@@ -217,16 +230,39 @@ impl Mp4Writer {
     }
 
     /// Append one encoded video sample.
+    ///
+    /// The sample is stripped of the metadata a player does not need and is
+    /// then held against the playback-only rule, so an encoder signature that
+    /// arrived from elsewhere cannot reach the finished file.
     pub fn write_video_sample(&mut self, sample: &[u8], keyframe: bool) -> R<()> {
+        self.write_video_sample_at(sample, keyframe, 0)
+    }
+
+    /// Append one encoded video sample that is shown a number of frames away
+    /// from the moment it is decoded.
+    ///
+    /// The offset is in frames: a positive value means the picture is shown
+    /// later than it is decoded, which is what a picture that waits for a
+    /// future reference does. The file records the offsets in the `ctts` box,
+    /// so a player shows the pictures in the order they were meant to be seen.
+    pub fn write_video_sample_at(
+        &mut self,
+        sample: &[u8],
+        keyframe: bool,
+        composition_offset_frames: i32,
+    ) -> R<()> {
+        let sample = strip_non_playback_sei(sample);
+        verify_avcc_sample_clean(&sample)?;
         self.video_file
             .as_mut()
             .ok_or_else(|| "The writer is already closed".to_string())?
-            .write_all(sample)
+            .write_all(&sample)
             .map_err(|e| format!("Cannot write the video sample: {e}"))?;
         if keyframe {
             self.video.keyframes.push(self.video.sizes.len() as u32 + 1);
         }
         self.video.sizes.push(sample.len() as u32);
+        self.video.composition_offsets.push(composition_offset_frames);
         Ok(())
     }
 
@@ -477,10 +513,41 @@ impl Mp4Writer {
         box_wrap(b"moov", &moov_body)
     }
 
+    /// Build the composition offset box that tells a player when each sample
+    /// is shown.
+    ///
+    /// The offsets are stored as they are, except that the whole set is moved
+    /// forward until the earliest offset is zero. A box of the unsigned kind
+    /// cannot hold a negative offset, and moving every picture by the same
+    /// amount keeps the order they are shown in.
+    fn build_ctts(&self) -> Option<Vec<u8>> {
+        let offsets = &self.video.composition_offsets;
+        if offsets.is_empty() || offsets.iter().all(|o| *o == 0) {
+            return None;
+        }
+        let earliest = offsets.iter().copied().min().unwrap_or(0);
+        let shift = if earliest < 0 { -earliest } else { 0 };
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for offset in offsets {
+            let ticks = (offset + shift) as u32 * VIDEO_SAMPLE_DELTA;
+            match runs.last_mut() {
+                Some(last) if last.1 == ticks => last.0 += 1,
+                _ => runs.push((1, ticks)),
+            }
+        }
+        let mut body = Vec::with_capacity(4 + runs.len() * 8);
+        body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for (count, offset) in runs {
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(&offset.to_be_bytes());
+        }
+        Some(full_box(b"ctts", 0, 0, &body))
+    }
+
     fn build_video_trak(&self, movie_dur_ms: u32, chunk_offset: u64, use_co64: bool) -> Vec<u8> {
         let fps = self.fps.max(1);
         let timescale = fps * 1000;
-        let sample_delta = 1000u32;
+        let sample_delta = VIDEO_SAMPLE_DELTA;
         let sample_count = self.video.sizes.len() as u32;
         // The time each picture lasts is written as runs, so a title whose
         // clock changes a few times does not need a table per picture.
@@ -567,6 +634,8 @@ impl Mp4Writer {
         stsd_body.extend_from_slice(&avc1);
         let stsd = full_box(b"stsd", 0, 0, &stsd_body);
 
+        let ctts = self.build_ctts();
+
         let mut stss_body = Vec::with_capacity(4 + self.video.keyframes.len() * 4);
         stss_body.extend_from_slice(&(self.video.keyframes.len() as u32).to_be_bytes());
         for kf in &self.video.keyframes {
@@ -581,6 +650,9 @@ impl Mp4Writer {
         let mut stbl_body = Vec::new();
         stbl_body.extend_from_slice(&stsd);
         stbl_body.extend_from_slice(&stts);
+        if let Some(ctts) = &ctts {
+            stbl_body.extend_from_slice(ctts);
+        }
         if !self.video.keyframes.is_empty() {
             stbl_body.extend_from_slice(&stss);
         }
@@ -1071,12 +1143,27 @@ pub struct Mp4Track {
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
     pub sync_samples: Vec<u32>,
+    /// The composition offset of every sample, in frames, in decode order.
+    ///
+    /// The list is empty when the track shows its samples in the order they
+    /// are decoded.
+    pub composition_offsets: Vec<i32>,
 }
 
 impl Mp4Track {
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
+    }
+
+    /// The composition offset of one sample in frames.
+    ///
+    /// The file holds the offset in the ticks of the media timescale, the same
+    /// unit as the length of a sample, so the offset in frames is the offset
+    /// in ticks over the length of one sample.
+    pub fn composition_offset_frames(&self, index: usize) -> i32 {
+        let delta = self.sample_delta.max(1) as i32;
+        self.composition_offsets.get(index).copied().unwrap_or(0) / delta
     }
 }
 
@@ -1285,6 +1372,41 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             ]));
         }
     }
+    let mut composition_offsets = Vec::new();
+    if let Some(ctts) = find_box(stbl, b"ctts") {
+        let version = ctts[0];
+        let count = u32::from_be_bytes([ctts[4], ctts[5], ctts[6], ctts[7]]) as usize;
+        for i in 0..count {
+            let at = 8 + i * 8;
+            if at + 8 > ctts.len() {
+                break;
+            }
+            let samples = u32::from_be_bytes([
+                ctts[at],
+                ctts[at + 1],
+                ctts[at + 2],
+                ctts[at + 3],
+            ]);
+            let offset = if version == 1 {
+                i32::from_be_bytes([
+                    ctts[at + 4],
+                    ctts[at + 5],
+                    ctts[at + 6],
+                    ctts[at + 7],
+                ])
+            } else {
+                u32::from_be_bytes([
+                    ctts[at + 4],
+                    ctts[at + 5],
+                    ctts[at + 6],
+                    ctts[at + 7],
+                ]) as i32
+            };
+            for _ in 0..samples {
+                composition_offsets.push(offset);
+            }
+        }
+    }
     Some(Mp4Track {
         handler,
         codec,
@@ -1301,6 +1423,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sizes,
         offsets,
         sync_samples,
+        composition_offsets,
     })
 }
 
@@ -1467,7 +1590,7 @@ mod tests {
     use crate::media_pipeline::types::MemoryPolicy;
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-mp4-{tag}"));
+        let dir = std::env::temp_dir().join(format!("disc-mp4-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -1552,6 +1675,101 @@ mod tests {
             !scratch_path(&target, "video").exists(),
             "the scratch file must be removed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reordered_track_records_when_each_picture_is_shown() {
+        let dir = scratch_dir("ctts");
+        let target = dir.join("out.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+
+        // The pictures are coded in the order 0, 3, 2, 1 and shown in the
+        // order 0, 1, 2, 3, which is what a B picture does to a track.
+        let coded_order = [0usize, 3, 2, 1];
+        let offsets = [0i32, 2, 0, -2];
+        for (index, frame) in coded_order.iter().enumerate() {
+            let y = vec![100u8 + *frame as u8; w * h];
+            let u = vec![120u8; (w / 2) * (h / 2)];
+            let v = vec![140u8; (w / 2) * (h / 2)];
+            let (sample, _) =
+                encoder.encode_yuv420p(&topo, &y, &u, &v, *frame as u64 * 40_000, *frame == 0);
+            writer
+                .write_video_sample_at(&sample.avcc_sample, sample.keyframe, offsets[index])
+                .expect("video");
+        }
+        writer.finish().expect("finish");
+
+        let bytes = std::fs::read(&target).expect("read");
+        assert!(
+            bytes.windows(4).any(|w| w == b"ctts"),
+            "a reordered track must carry a composition offset box"
+        );
+        verify_clean_metadata(&bytes).expect("clean metadata");
+
+        let tracks = read_tracks(&target).expect("tracks");
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .expect("a video track");
+        assert_eq!(video.composition_offsets.len(), 4);
+        // The stored offsets are moved forward so the earliest one is zero.
+        assert_eq!(video.composition_offsets, vec![2000, 4000, 2000, 0]);
+        assert_eq!(
+            (0..4)
+                .map(|i| video.composition_offset_frames(i))
+                .collect::<Vec<i32>>(),
+            vec![2, 4, 2, 0]
+        );
+        // The picture that is shown two frames after it is decoded is the
+        // second one, and the picture that is shown before it is decoded is
+        // the last one.
+        assert_eq!(video.composition_offset_frames(1), 4);
+        assert_eq!(video.composition_offset_frames(3), 0);
+        let mut shown: Vec<usize> = (0..4).collect();
+        shown.sort_by_key(|i| {
+            *i as i64 * video.sample_delta as i64 + video.composition_offsets[*i] as i64
+        });
+        assert_eq!(shown, vec![0, 3, 2, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_track_that_is_not_reordered_carries_no_composition_offset_box() {
+        let dir = scratch_dir("no-ctts");
+        let target = dir.join("out.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        for frame in 0..3usize {
+            let y = vec![100u8; w * h];
+            let u = vec![120u8; (w / 2) * (h / 2)];
+            let v = vec![140u8; (w / 2) * (h / 2)];
+            let (sample, _) =
+                encoder.encode_yuv420p(&topo, &y, &u, &v, frame as u64 * 40_000, frame == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+        }
+        writer.finish().expect("finish");
+        let bytes = std::fs::read(&target).expect("read");
+        assert!(
+            !bytes.windows(4).any(|w| w == b"ctts"),
+            "a track shown in decode order must carry no composition offset box"
+        );
+        let tracks = read_tracks(&target).expect("tracks");
+        let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
+        assert!(video.composition_offsets.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
