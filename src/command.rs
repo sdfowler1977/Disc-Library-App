@@ -90,6 +90,19 @@ pub fn cli(a: &[String]) -> R<String> {
          summary.output.display(), summary.frames, summary.duration_ms, summary.backend,
          probe.has_moov, probe.has_mdat, probe.tracks.len()))
  },
+ "--capture-e2e-proof"=>{
+     let input=std::path::absolute(arg(2)?).msg()?;
+     let out=std::path::absolute(arg(3)?).msg()?;
+     let mut options=crate::screen_capture::e2e::ProofOptions::default();
+     if let Some(i)=a.iter().position(|s|s=="--capture-e2e-max-frames"){
+         options.max_frames=arg(i+1)?.parse().map_err(|_|"Invalid picture count")?;
+     }
+     if let Some(i)=a.iter().position(|s|s=="--capture-e2e-upscale"){
+         options.upscale_target=Some(arg(i+1)?.parse().map_err(|_|"Invalid upscale target")?);
+     }
+     let receipt=crate::screen_capture::e2e::run_proof(&input,&out,&options)?;
+     Ok(receipt.to_text())
+ },
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
  "--upscale"=>{
      let cfg=Config::load();let ex=&cfg.extra;
@@ -106,6 +119,6 @@ pub fn cli(a: &[String]) -> R<String> {
      let weights=std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value);
      crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
  },
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen].".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT].".into())
  }
 }

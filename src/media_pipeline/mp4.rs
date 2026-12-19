@@ -1214,6 +1214,53 @@ fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
         .map(|(_, (start, end))| &data[start..end])
 }
 
+/// The fixed part of a picture sample entry, before its own boxes begin.
+const PICTURE_ENTRY_BYTES: usize = 78;
+/// The fixed part of a sound sample entry, before its own boxes begin.
+const SOUND_ENTRY_BYTES: usize = 28;
+
+/// Find a box that sits inside a sample entry.
+///
+/// The fixed part of a sample entry holds plain fields rather than box
+/// headers, so the scan starts where the entry's own boxes begin.
+fn find_entry_box<'a>(body: &'a [u8], fixed: usize, fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut pos = fixed;
+    while pos + 8 <= body.len() {
+        let size =
+            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
+        let (header, end) = match size {
+            0 => (8, body.len()),
+            1 => {
+                if pos + 16 > body.len() {
+                    break;
+                }
+                let large = u64::from_be_bytes([
+                    body[pos + 8],
+                    body[pos + 9],
+                    body[pos + 10],
+                    body[pos + 11],
+                    body[pos + 12],
+                    body[pos + 13],
+                    body[pos + 14],
+                    body[pos + 15],
+                ]) as usize;
+                (16, pos.saturating_add(large).min(body.len()))
+            }
+            _ => (8, pos.saturating_add(size).min(body.len())),
+        };
+        if end <= pos + header {
+            break;
+        }
+        let mut code = [0u8; 4];
+        code.copy_from_slice(&body[pos + 4..pos + 8]);
+        if &code == fourcc {
+            return Some(&body[pos + header..end]);
+        }
+        pos = end;
+    }
+    None
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
@@ -1489,14 +1536,14 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     if &code == b"avc1" || &code == b"avc3" {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if let Some(avcc) = find_box(body, b"avcC") {
+        if let Some(avcc) = find_entry_box(body, PICTURE_ENTRY_BYTES, b"avcC") {
             avcc_record = avcc.to_vec();
         }
     } else if &code == b"mp4a" || &code == b"ac-3" {
         is_ac3 = &code == b"ac-3";
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_box(body, b"esds") {
+        if let Some(esds) = find_entry_box(body, SOUND_ENTRY_BYTES, b"esds") {
             if let Some(asc) = find_audio_specific_config(esds) {
                 audio_specific_config = asc;
             }
@@ -1586,7 +1633,7 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
 mod tests {
     use super::*;
     use crate::media_pipeline::compute::ComputeTopology;
-    use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+    use crate::media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
     use crate::media_pipeline::types::MemoryPolicy;
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -1651,6 +1698,59 @@ mod tests {
         assert!(moov < mdat, "moov must come before mdat for faststart");
         assert!(bytes.windows(4).any(|w| w == b"chpl"), "chapters must be present");
         verify_clean_metadata(&bytes).expect("clean metadata");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_written_file_is_read_back_with_its_decoder_record() {
+        let dir = scratch_dir("readback");
+        let target = dir.join("out.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer = Mp4Writer::create(
+            &target,
+            w as u32,
+            h as u32,
+            25,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        for f in 0..4usize {
+            let y = vec![100u8; w * h];
+            let u = vec![120u8; (w / 2) * (h / 2)];
+            let v = vec![140u8; (w / 2) * (h / 2)];
+            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, f as u64 * 40_000, f == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+        }
+        writer.finish().expect("finish");
+
+        let tracks = read_tracks(&target).expect("read tracks");
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .expect("a picture track");
+        assert_eq!(video.codec, "avc1");
+        assert_eq!(video.width, w as u32);
+        assert_eq!(video.height, h as u32);
+        assert!(
+            !video.avcc_record.is_empty(),
+            "the picture track must carry its decoder record"
+        );
+        assert_eq!(video.avcc_record, encoder.avcc_record());
+
+        let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).expect("decoder");
+        let mut file = std::fs::File::open(&target).expect("open");
+        for index in 0..video.sizes.len() {
+            let sample = read_sample(&mut file, video, index).expect("sample");
+            let frame = decoder.decode_avcc_sample(&sample).expect("decode");
+            assert_eq!(frame.width, w);
+            assert_eq!(frame.height, h);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

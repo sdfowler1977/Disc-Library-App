@@ -335,16 +335,18 @@ fn d15_decode(code: u32) -> [i32; 3] {
     [(code / 25) as i32 - 2, ((code % 25) / 5) as i32 - 2, (code % 5) as i32 - 2]
 }
 
-fn channel_exponents(role: Ac3Role, ch: usize, blk: usize, frame: usize) -> Vec<u8> {
+fn channel_exponents(ch: usize, blk: usize, frame: usize) -> Vec<u8> {
     let end = end_mant_for(CHBWCOD);
     let mut e = vec![0u8; end];
     for (bin, v) in e.iter_mut().enumerate() {
-        let base = 12 + (bin / 32) as i32 + (ch as i32 % 2);
+        // The exponent holds the size of a line, and the decoder divides the
+        // line by it, so a low exponent is a loud line. The level is kept
+        // low enough for the sound the fixture carries to be heard.
+        let base = 3 + (bin / 32) as i32 + (ch as i32 % 2);
         let wobble = (((bin / 8) + blk / 3 + frame) % 3) as i32 - 1;
-        let role_off = if role == Ac3Role::Commentary { 1 } else { 0 };
         // The exponents move with the frame, so a track that is playing
         // writes frames that differ from one another.
-        *v = (base + wobble + role_off).clamp(0, 15) as u8;
+        *v = (base + wobble).clamp(0, 15) as u8;
     }
     e[0] = e[0].min(15);
     // keep D15 deltas within range: smooth by construction? enforce adjacency
@@ -514,7 +516,7 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
             } else {
                 bw.put(0, 2); // chexpstr = reuse
             }
-            exps_all.push(channel_exponents(role, ch, 0, frame_idx));
+            exps_all.push(channel_exponents(ch, 0, frame_idx));
         }
         // A/52 5.3.3: every channel bandwidth code precedes every channel exponent set
         if blk == 0 {

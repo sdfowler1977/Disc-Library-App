@@ -35,3 +35,5 @@ pub mod basic;
 pub mod studio;
 #[path = "capture/engine.rs"]
 pub mod engine;
+#[path = "capture/e2e.rs"]
+pub mod e2e;
