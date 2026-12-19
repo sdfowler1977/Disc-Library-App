@@ -33,6 +33,7 @@ mod scene_chapters;
 mod scene_qc;
 mod smart_crop;
 mod series;
+mod subtitles_chapters;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
@@ -115,6 +116,14 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {
         println!("{}", smart_crop::cli(&a).unwrap_or_default());
+    if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {
+        match subtitles_chapters::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
