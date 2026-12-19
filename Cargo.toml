@@ -3,6 +3,7 @@ name="disc-library"
 version="0.4.41"
 edition="2021"
 default-run="disc-library"
+license-file = "LICENSE"
 [profile.release]
 strip=true
 opt-level=3
