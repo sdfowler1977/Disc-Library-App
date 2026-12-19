@@ -33,6 +33,8 @@ mod series;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
+#[allow(dead_code)]
+mod delivery_profiles;
 mod detail;
 mod disc;
 mod bdmv_reader;
