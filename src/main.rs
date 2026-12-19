@@ -29,6 +29,8 @@ mod series;
 mod detail;
 mod disc;
 mod bdmv_reader;
+#[allow(dead_code)]
+mod disc_identity;
 mod file_intake;
 mod hw_encoder_tuning;
 mod reliability;
