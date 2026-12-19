@@ -12,6 +12,7 @@
 //! end of this file.
 
 use crate::disc::{Io, R};
+use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
 use serde_json::Value;
 use std::{path::Path, thread};
 
@@ -1064,12 +1065,16 @@ fn denoise_chroma(src: &[u8], width: usize, height: usize, strength: f64, out: &
     }
 }
 
-/// Running estimate used by the temporal stage. It follows still pictures and
-/// holds still where the picture moves.
+/// Running picture used by the temporal stage. The stage measures how every
+/// block of the current picture moved from the picture before it and averages
+/// each block with the place it moved from, so the grain that changes from
+/// picture to picture falls away while detail that stays put is kept. A block
+/// that did not match is left out of the average, and inside a block a part
+/// that moved is left out on its own, so a moving edge is never smeared.
 struct TemporalDenoise {
     width: usize,
     height: usize,
-    estimate: Vec<f32>,
+    previous: Vec<u8>,
     primed: bool,
 }
 
@@ -1078,60 +1083,179 @@ impl TemporalDenoise {
         Self {
             width,
             height,
-            estimate: vec![0.0; width * height],
+            previous: vec![0u8; width * height],
             primed: false,
         }
     }
 
-    /// How far one picture moved away from the running estimate, measured
-    /// against the picture's own grain. Noise lifts both numbers together, so
-    /// the ratio separates a still noisy picture from one that really moved.
-    fn movement(&self, src: &[u8]) -> f64 {
-        let mut grain = 0f64;
-        let mut drift = 0f64;
-        let mut count = 0f64;
-        for y in 1..self.height - 1 {
-            for x in 1..self.width - 1 {
-                let i = y * self.width + x;
-                let mut sum = 0f64;
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        let row = (y as i32 + dy) as usize;
-                        let column = (x as i32 + dx) as usize;
-                        sum += src[row * self.width + column] as f64;
-                    }
-                }
-                grain += (src[i] as f64 - sum / 9.0).abs();
-                drift += (src[i] as f64 - self.estimate[i] as f64).abs();
-                count += 1.0;
-            }
-        }
-        let (grain, drift) = (grain / count.max(1.0), drift / count.max(1.0));
-        ((drift / (grain * 1.5 + 1e-6)) - 1.0).clamp(0.0, 1.0)
-    }
-
+    /// Fold one picture into the picture before it. The strength decides how
+    /// much of the match is kept. The first picture is kept as recorded, so a
+    /// capture never opens on a half averaged frame.
     fn apply(&mut self, src: &[u8], strength: f64, out: &mut [u8]) {
         if !self.primed {
-            self.estimate
-                .iter_mut()
-                .zip(src)
-                .for_each(|(slot, &value)| *slot = value as f32);
+            self.previous.copy_from_slice(src);
             self.primed = true;
             out.copy_from_slice(src);
             return;
         }
-        let strength = strength.clamp(0.0, 1.0) as f32;
-        let base = strength * 0.5;
-        // A picture that moved away from the running estimate is held at the
-        // current frame instead of being pulled back towards the estimate.
-        let gate = 1.0 - self.movement(src) as f32;
-        for (index, slot) in self.estimate.iter_mut().enumerate() {
-            *slot += base * (src[index] as f32 - *slot);
+        let strength = strength.clamp(0.0, 1.0);
+        let weight = strength / (1.0 + strength);
+        let field = measure_motion(
+            src,
+            &self.previous,
+            self.width,
+            self.height,
+            MOTION_BLOCK,
+            MOTION_RANGE,
+        );
+        compensate(
+            src,
+            &self.previous,
+            &field,
+            self.width,
+            self.height,
+            weight,
+            out,
+        );
+        self.previous.copy_from_slice(out);
+    }
+}
+
+// ---------------------------------------------------------------- dropouts
+
+/// How long a run of off picture samples may be and still be a dropout. A
+/// dropout is a brief loss of signal from the tape; a dark or bright region of
+/// the picture is longer than this.
+const DROPOUT_RUN: usize = 24;
+
+/// How far a sample must sit from the lines around it, in code values, for the
+/// sample to count as having left the picture.
+const DROPOUT_STEP: f64 = 64.0;
+
+/// How far the two ends of a run may disagree for the run to be an interruption
+/// of a continuous picture rather than a change of scene.
+const DROPOUT_JOIN: f64 = 32.0;
+
+/// One run of samples on one line that left the picture.
+#[derive(Clone, Copy, Debug)]
+struct Dropout {
+    /// The line the run sits on.
+    line: usize,
+    /// The first sample of the run.
+    start: usize,
+    /// How many samples the run holds.
+    length: usize,
+}
+
+/// Whether one sample sits away from the picture on the lines around it. A
+/// sample is off the picture when it disagrees with the line above it and the
+/// line below it at the same column, because the picture carries through both
+/// of them. On the top and bottom lines only one neighbour exists, so the
+/// sample is judged against that one.
+fn off_picture(plane: &[u8], width: usize, height: usize, x: usize, y: usize) -> bool {
+    let above = y.saturating_sub(1);
+    let below = (y + 1).min(height - 1);
+    let value = plane[y * width + x] as f64;
+    let top = plane[above * width + x] as f64;
+    let bottom = plane[below * width + x] as f64;
+    if above == y {
+        (value - bottom).abs() > DROPOUT_STEP
+    } else if below == y {
+        (value - top).abs() > DROPOUT_STEP
+    } else {
+        (value - top).abs() > DROPOUT_STEP && (value - bottom).abs() > DROPOUT_STEP
+    }
+}
+
+/// Whether the picture is continuous across a run, so the run interrupts it
+/// rather than being a change of scene. The samples on either side of the run
+/// are compared; when they agree, the run is a gap in one picture.
+fn interrupts_picture(plane: &[u8], width: usize, dropout: &Dropout) -> bool {
+    let before = dropout
+        .start
+        .checked_sub(1)
+        .map(|index| plane[dropout.line * width + index] as f64);
+    let after = (dropout.start + dropout.length < width)
+        .then(|| plane[dropout.line * width + dropout.start + dropout.length] as f64);
+    match (before, after) {
+        (Some(left), Some(right)) => (left - right).abs() <= DROPOUT_JOIN,
+        // At the edge of the picture there is only one side to compare, and a
+        // run that reaches the edge is still a dropout.
+        _ => true,
+    }
+}
+
+/// Find every dropout on one plane.
+///
+/// A dropout is a short run of samples that each sit away from the lines above
+/// and below them, and whose two ends agree, so the run is a gap in one
+/// continuous picture. Scene content is either longer than a dropout or
+/// continuous with a neighbouring line, so it is left alone.
+fn find_dropouts(plane: &[u8], width: usize, height: usize) -> Vec<Dropout> {
+    let mut found = Vec::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            if !off_picture(plane, width, height, x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width && off_picture(plane, width, height, x, y) {
+                x += 1;
+            }
+            let dropout = Dropout {
+                line: y,
+                start,
+                length: x - start,
+            };
+            if dropout.length <= DROPOUT_RUN && interrupts_picture(plane, width, &dropout) {
+                found.push(dropout);
+            }
         }
-        let blend = strength * gate;
-        for (index, slot) in out.iter_mut().enumerate() {
-            let value = src[index] as f32 + blend * (self.estimate[index] - src[index] as f32);
-            *slot = value.round().clamp(0.0, 255.0) as u8;
+    }
+    found
+}
+
+/// Fill every dropout from the picture around it. Each lost sample is replaced
+/// by the picture before this one at the same place when that picture did not
+/// lose signal there too, together with the samples at the same column on the
+/// lines above and below, which carry the picture the dropout interrupted.
+fn conceal_dropouts(
+    plane: &mut [u8],
+    width: usize,
+    height: usize,
+    dropouts: &[Dropout],
+    previous: Option<&[u8]>,
+) {
+    for dropout in dropouts {
+        let above = dropout.line.saturating_sub(1);
+        let below = (dropout.line + 1).min(height - 1);
+        for offset in 0..dropout.length {
+            let x = dropout.start + offset;
+            if x >= width {
+                break;
+            }
+            let mut sum = 0f64;
+            let mut count = 0f64;
+            // The picture before this one holds the true sample at this place,
+            // so it is used when it did not lose signal here too.
+            if let Some(previous) = previous {
+                if !off_picture(previous, width, height, x, dropout.line) {
+                    sum += previous[dropout.line * width + x] as f64;
+                    count += 1.0;
+                }
+            }
+            if above != dropout.line {
+                sum += plane[above * width + x] as f64;
+                count += 1.0;
+            }
+            if below != dropout.line {
+                sum += plane[below * width + x] as f64;
+                count += 1.0;
+            }
+            plane[dropout.line * width + x] =
+                (sum / count.max(1.0)).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -1894,11 +2018,25 @@ pub fn restore(
     let mut before = Totals::default();
     let mut after = Totals::default();
     let mut temporal = TemporalDenoise::new(w, h);
+    let mut previous_luma: Option<Vec<u8>> = None;
     for frame in frames.iter_mut() {
         before.add(&picture_metrics(frame));
         deinterlace(frame, &settings.picture, bands);
         let mut stabilization = Stabilization::default();
         stabilize(frame, &settings.picture, &mut stabilization);
+        // The dropouts the tape left are concealed before anything averages
+        // them, so no stage can smear a lost line into the pictures around it.
+        let dropouts = find_dropouts(&frame.luma, w, h);
+        if !dropouts.is_empty() {
+            conceal_dropouts(
+                &mut frame.luma,
+                w,
+                h,
+                &dropouts,
+                previous_luma.as_deref(),
+            );
+        }
+        previous_luma = Some(frame.luma.clone());
         if settings.picture.luma_denoise > 0.0 {
             let mut plane = vec![0u8; w * h];
             denoise_luma(&frame.luma, w, h, settings.picture.luma_denoise, bands, &mut plane);
@@ -2628,6 +2766,148 @@ mod tests {
         assert!(
             psnr(&scene, &quiet) > psnr(&scene, &frames[frames.len() - 1]),
             "The stage must move the picture towards the scene, not away"
+        );
+    }
+
+    #[test]
+    fn line_dropouts_are_found_and_concealed() {
+        let (w, h) = (64, 32);
+        // A flat picture at a mid level with a short black run and a short
+        // white run on two different lines. These are the two faces of a tape
+        // dropout: the signal was lost and the line came up black or white.
+        let mut plane = vec![128u8; w * h];
+        for x in 20..36 {
+            plane[10 * w + x] = 8;
+        }
+        for x in 40..52 {
+            plane[20 * w + x] = 247;
+        }
+        let dropouts = find_dropouts(&plane, w, h);
+        assert_eq!(dropouts.len(), 2, "both runs must be found: {dropouts:?}");
+        assert!(dropouts
+            .iter()
+            .any(|d| d.line == 10 && d.start == 20 && d.length == 16));
+        assert!(dropouts
+            .iter()
+            .any(|d| d.line == 20 && d.start == 40 && d.length == 12));
+
+        conceal_dropouts(&mut plane, w, h, &dropouts, None);
+        for x in 20..36 {
+            let value = plane[10 * w + x];
+            assert!(
+                value > 100,
+                "the black dropout at {x} must be concealed, got {value}"
+            );
+        }
+        for x in 40..52 {
+            let value = plane[20 * w + x];
+            assert!(
+                value < 200,
+                "the white dropout at {x} must be concealed, got {value}"
+            );
+        }
+        // And the picture away from the dropouts is untouched.
+        assert_eq!(plane[10 * w], 128);
+        assert_eq!(plane[20 * w], 128);
+        assert_eq!(plane[5 * w + 5], 128);
+    }
+
+    #[test]
+    fn a_dark_region_longer_than_a_dropout_is_left_alone() {
+        let (w, h) = (64, 32);
+        let mut plane = vec![128u8; w * h];
+        // A dark region wider than a dropout. It is part of the picture, not a
+        // loss of signal, so it must be left alone.
+        for x in 10..50 {
+            plane[10 * w + x] = 20;
+        }
+        let dropouts = find_dropouts(&plane, w, h);
+        assert!(
+            dropouts.iter().all(|d| d.line != 10),
+            "a long dark region must not be called a dropout: {dropouts:?}"
+        );
+        conceal_dropouts(&mut plane, w, h, &dropouts, None);
+        for x in 10..50 {
+            assert_eq!(
+                plane[10 * w + x], 20,
+                "the dark region at {x} must be kept as recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_sample_is_taken_from_the_picture_before_it() {
+        let (w, h) = (64, 32);
+        let mut plane = vec![128u8; w * h];
+        for x in 20..36 {
+            plane[10 * w + x] = 8;
+        }
+        let dropouts = find_dropouts(&plane, w, h);
+        assert_eq!(dropouts.len(), 1, "one run must be found: {dropouts:?}");
+        // The picture before this one carries a level of its own at those
+        // places, so it is the only source that can lift the lost samples off
+        // the level the current picture's own lines would pull them to.
+        let previous = vec![250u8; w * h];
+        conceal_dropouts(&mut plane, w, h, &dropouts, Some(&previous));
+        for x in 20..36 {
+            let value = plane[10 * w + x];
+            assert!(
+                value > 140,
+                "the lost sample at {x} must lean on the picture before it, got {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_denoise_follows_a_moving_block() {
+        let (w, h) = (64, 32);
+        // A texture that repeats every eight samples, so a shift of one block
+        // is a perfect match, and a bright block that moves one block to the
+        // right between the two moments.
+        let texture = |x: usize, y: usize| (((x % 8) * 37 + y * 91) % 61) as u8 + 60;
+        let mut first = vec![0u8; w * h];
+        let mut second = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                first[y * w + x] = texture(x, y);
+                second[y * w + x] = texture(x, y);
+            }
+            for x in 24..32 {
+                first[y * w + x] = 230;
+            }
+            for x in 32..40 {
+                second[y * w + x] = 230;
+            }
+        }
+        let mut temporal = TemporalDenoise::new(w, h);
+        let mut quiet = vec![0u8; w * h];
+        temporal.apply(&first, 1.0, &mut quiet);
+        temporal.apply(&second, 1.0, &mut quiet);
+        // The block must stay where the second picture put it.
+        let mut kept = 0;
+        for y in 0..h {
+            for x in 32..40 {
+                if quiet[y * w + x] > 200 {
+                    kept += 1;
+                }
+            }
+        }
+        assert!(
+            kept > 8 * h / 2,
+            "the moved block must stay bright, only {kept} samples kept"
+        );
+        // And it must not be smeared back to where the first picture held it.
+        let mut ghost = 0;
+        for y in 0..h {
+            for x in 24..32 {
+                if quiet[y * w + x] > 150 {
+                    ghost += 1;
+                }
+            }
+        }
+        assert!(
+            ghost < 8 * h / 4,
+            "the old position must not carry a ghost, {ghost} samples"
         );
     }
 
