@@ -16,10 +16,15 @@
 //!   all three back.
 //!
 //! The peer side is provider-agnostic. The autopilot asks the product's
-//! provider registry for a peer that can answer, sends it a compact typed
-//! summary of the source with no local path in it, and keeps only the
-//! choices that pass the schema bounds. A peer that is absent, unreachable,
-//! slow or wrong changes nothing except the plan the autopilot already had.
+//! provider registry which peers can answer, routes the request by what
+//! each peer offers and what the request carries, and keeps the measure of
+//! every answer: a peer that has been slow or missing ranks behind the ones
+//! that answer. The request reaches the best-ranked peer first and the rest
+//! behind it, as a compact typed summary of the source with no local path in
+//! it, and only the choices that pass the schema bounds are kept. A peer
+//! that is absent, unreachable, slow or wrong changes nothing except the
+//! plan the autopilot already had, and with the door closed the plan stands
+//! as the decision tree measured it.
 
 use crate::disc::R;
 use crate::{ai_providers, file_intake, queue};
@@ -27,6 +32,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// How a source reached the product.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -464,6 +471,64 @@ impl<'a> AiRouter<'a> {
     pub fn is_ready(&self) -> bool {
         choose(self.registry).is_ok()
     }
+
+    /// The peers that can answer one request, best first. A peer is a
+    /// candidate when it offers one of the capabilities the request asks
+    /// for and its wire shape carries what the request carries. The first
+    /// capability with candidates is the pool the request is routed on.
+    /// Peers the product has measured as missing answers in a row rank
+    /// behind the peers that answer, and among the peers that answer the
+    /// faster one ranks first. The order is deterministic: the same
+    /// registry, the same request and the same standings give the same
+    /// peers in the same order.
+    pub fn route(&self, task: &ai_providers::Task) -> Vec<ai_providers::Provider> {
+        if !self.registry.enabled {
+            return Vec::new();
+        }
+        let mut chosen: Vec<ai_providers::Provider> = Vec::new();
+        for need in needs(task) {
+            let pool: Vec<ai_providers::Provider> = self
+                .registry
+                .candidates(need)
+                .into_iter()
+                .filter(|peer| fits(peer, task))
+                .cloned()
+                .collect();
+            if !pool.is_empty() {
+                chosen = pool;
+                break;
+            }
+        }
+        let now = Instant::now();
+        let book = ledger();
+        chosen.sort_by(|left, right| {
+            standing(left, &book, now).cmp(&standing(right, &book, now))
+        });
+        chosen
+    }
+
+    /// Ask one peer and keep the measure of the answer. The product records
+    /// how long the peer took and whether it answered, so a request that
+    /// comes after this one routes around a peer that has been slow or
+    /// missing.
+    pub fn ask(
+        &self,
+        task: &ai_providers::Task,
+        peer: &ai_providers::Provider,
+    ) -> R<ai_providers::Reply> {
+        let started = Instant::now();
+        let answer = peer.call(task, self.transport);
+        let elapsed = started.elapsed();
+        let key = peer_key(peer);
+        let mut book = ledger();
+        let entry = book.entries.entry(key).or_default();
+        if answer.is_ok() {
+            entry.note_answer(elapsed);
+        } else {
+            entry.note_miss(REST);
+        }
+        answer
+    }
 }
 
 /// The capabilities the autopilot asks a peer for, in order of preference.
@@ -485,6 +550,138 @@ fn choose(
         }
     }
     Err(last)
+}
+
+/// The capabilities one request asks for, in order of preference. The first
+/// capability a peer offers is the pool the request is routed on. A request
+/// that carries a tool name asks for the tool capability first and a request
+/// that carries a picture asks for the vision capability first, so a peer
+/// that offers what the request carries is asked before a peer that only
+/// answers with text. The plan and text asks come behind them, the same
+/// preference the registry has always followed.
+fn needs(task: &ai_providers::Task) -> Vec<ai_providers::Capability> {
+    let mut asks = Vec::new();
+    if task.tool.is_some() {
+        asks.push(ai_providers::Capability::ToolUse);
+    }
+    if task.image.is_some() {
+        asks.push(ai_providers::Capability::Vision);
+    }
+    asks.push(ai_providers::Capability::Plan);
+    asks.push(ai_providers::Capability::Text);
+    asks
+}
+
+/// Whether the peer's wire shape carries what the request carries. A tool
+/// peer is asked only for a request that names a tool, a session peer only
+/// for a request that carries a session, and a graph peer only for a request
+/// that carries a graph. The peer's own request builder would refuse the
+/// request without them; the router refuses it first, so the request reaches
+/// a peer that can carry it.
+fn fits(peer: &ai_providers::Provider, task: &ai_providers::Task) -> bool {
+    match peer.kind {
+        ai_providers::ProviderKind::Mcp => task.tool.is_some(),
+        ai_providers::ProviderKind::Acp => task.session.is_some(),
+        ai_providers::ProviderKind::Workflow => task.arguments.is_object(),
+        _ => true,
+    }
+}
+
+/// The standing of one peer: how many answers it has missed in a row, how
+/// long its answers take and until when it is set aside. A peer that misses
+/// twice in a row is set aside for a while so the next request reaches a
+/// peer that answers; one answer puts it back.
+#[derive(Clone, Debug, Default)]
+struct PeerStanding {
+    streak: u32,
+    latency_ns: u64,
+    resting_until: Option<Instant>,
+}
+
+impl PeerStanding {
+    /// Record an answer and the time it took. A peer that answers is no
+    /// longer missing and no longer set aside.
+    fn note_answer(&mut self, latency: Duration) {
+        self.streak = 0;
+        self.resting_until = None;
+        self.latency_ns = blend(self.latency_ns, latency.as_nanos() as u64);
+    }
+
+    /// Record a miss. A peer that misses enough times in a row is set aside
+    /// until the rest has passed.
+    fn note_miss(&mut self, rest: Duration) {
+        self.streak += 1;
+        if self.streak >= MISSES_BEFORE_REST {
+            self.resting_until = Some(Instant::now() + rest);
+        }
+    }
+
+    /// Whether the peer is set aside right now.
+    fn resting(&self, now: Instant) -> bool {
+        self.resting_until.is_some_and(|until| now < until)
+    }
+}
+
+/// The standing of every peer the product has asked. The book is kept for
+/// the whole run, so a request that comes after an earlier one starts from
+/// what the peers have already shown.
+#[derive(Default)]
+struct StandingBook {
+    entries: BTreeMap<String, PeerStanding>,
+}
+
+/// The standing book of the whole run.
+static LEDGER: Mutex<StandingBook> = Mutex::new(StandingBook {
+    entries: BTreeMap::new(),
+});
+
+/// How many misses in a row set a peer aside.
+const MISSES_BEFORE_REST: u32 = 2;
+
+/// How long a set-aside peer stays set aside.
+const REST: Duration = Duration::from_secs(30);
+
+/// The standing book, locked. A poisoned book is still a book: the entries
+/// stand and the run goes on.
+fn ledger() -> MutexGuard<'static, StandingBook> {
+    LEDGER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The key the standing of one peer is kept under: the peer's own name, the
+/// way it is reached and the model it names. Two peers that differ in any of
+/// those keep separate standings.
+fn peer_key(peer: &ai_providers::Provider) -> String {
+    let endpoint = match &peer.endpoint {
+        ai_providers::Endpoint::Http { url, path } => format!("http {url} {path}"),
+        ai_providers::Endpoint::Stdio { program, args } => {
+            format!("stdio {program} {}", args.join(" "))
+        }
+    };
+    format!("{} {} {}", peer.id, endpoint, peer.model.as_deref().unwrap_or(""))
+}
+
+/// A running average of the answer times: the first measure stands as it is
+/// and every measure after it moves the average by a quarter.
+fn blend(current_ns: u64, sample_ns: u64) -> u64 {
+    if current_ns == 0 {
+        sample_ns
+    } else {
+        (current_ns.saturating_mul(3) + sample_ns) / 4
+    }
+}
+
+/// Where one peer ranks: set-aside peers rank last, and among the peers
+/// that are not set aside the unmeasured rank ahead of the measured and the
+/// faster answer ranks ahead of the slower one.
+fn standing(
+    peer: &ai_providers::Provider,
+    book: &StandingBook,
+    now: Instant,
+) -> (bool, u64) {
+    match book.entries.get(&peer_key(peer)) {
+        Some(entry) => (entry.resting(now), entry.latency_ns),
+        None => (false, 0),
+    }
 }
 
 /// The advisor the autopilot runs on.
@@ -512,16 +709,14 @@ impl Advisor<Observation, Plan> for AutopilotAdvisor {
         baseline: Plan,
         ai: &AiRouter<'_>,
     ) -> VerifiedProposal<Plan> {
-        let peers = match choose(ai.registry()) {
-            Ok(peers) => peers,
-            Err((_, note)) => return keep(baseline, note),
-        };
         let task = ai_providers::Task::new(GOAL).with_context(&context(obs, &baseline));
+        let peers = ai.route(&task);
+        if peers.is_empty() {
+            return keep(baseline, closed_note(ai.registry()));
+        }
         let mut reason = "The peer gave no answer".to_owned();
-        let mut candidates = vec![peers.primary];
-        candidates.extend(peers.fallback);
-        for peer in candidates {
-            match peer.call(&task, ai.transport()) {
+        for peer in &peers {
+            match ai.ask(&task, peer) {
                 Ok(reply) => match refine(&baseline, &reply.text) {
                     Ok(plan) => {
                         return VerifiedProposal {
@@ -546,6 +741,22 @@ fn keep(baseline: Plan, reason: String) -> VerifiedProposal<Plan> {
         source: DecisionSource::Deterministic,
         fallback: Some(reason),
     }
+}
+
+/// Why the door stayed closed when no peer could answer the request. The
+/// registry says why in its own words when it can; when peers are there but
+/// none of them fits the request, the router says so.
+fn closed_note(registry: &ai_providers::Registry) -> String {
+    let mut note: Option<String> = None;
+    for need in [ai_providers::Capability::Plan, ai_providers::Capability::Text] {
+        match registry.select(need) {
+            ai_providers::Selection::Ready(_) => {
+                return "No configured peer answers this request".to_owned()
+            }
+            ai_providers::Selection::Unavailable { note: why, .. } => note = Some(why),
+        }
+    }
+    note.unwrap_or_else(|| "No configured peer answers this request".to_owned())
 }
 
 /// What the autopilot asks a peer for.
@@ -1748,5 +1959,247 @@ mod tests {
         let (peer, _seen) = Peer::new(&chat("{}"));
         let ai = AiRouter::new(&registry, &peer);
         assert!(ai.is_ready());
+    }
+
+    // The multi-peer router.
+
+    /// A peer with the given name, shape and capabilities.
+    fn peer_named(id: &str, kind: ProviderKind, capabilities: &[Capability]) -> Provider {
+        Provider {
+            id: id.to_owned(),
+            kind,
+            endpoint: Endpoint::Http {
+                url: format!("http://127.0.0.1:9/{id}"),
+                path: "/v1/chat/completions".to_owned(),
+            },
+            auth: Auth::None,
+            model: None,
+            capabilities: capabilities.to_vec(),
+            priority: 0,
+            enabled: true,
+            protocols: Vec::new(),
+            oauth: Default::default(),
+        }
+    }
+
+    /// A registry over the given peers.
+    fn registry_of(providers: Vec<Provider>) -> Registry {
+        Registry {
+            enabled: true,
+            providers,
+        }
+    }
+
+    /// A peer that is down.
+    struct Down;
+
+    impl Transport for Down {
+        fn send(&self, _provider: &Provider, _request: &Request) -> R<Vec<u8>> {
+            Err("the peer is down".to_owned())
+        }
+    }
+
+    fn ids(peers: &[Provider]) -> Vec<&str> {
+        peers.iter().map(|peer| peer.id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_request_only_reaches_peers_that_offer_what_it_carries() {
+        let plain_chat = peer_named(
+            "chat-plain",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text],
+        );
+        let tools = peer_named(
+            "tools",
+            ProviderKind::Mcp,
+            &[Capability::Plan, Capability::Text, Capability::ToolUse],
+        );
+        let registry = registry_of(vec![plain_chat, tools]);
+        let (peer, _seen) = Peer::new(&chat("{}"));
+        let ai = AiRouter::new(&registry, &peer);
+
+        let task = ai_providers::Task::new("name the chapter")
+            .with_tool("name_chapter", json!({}));
+        assert_eq!(ids(&ai.route(&task)), vec!["tools"]);
+
+        let plain = ai_providers::Task::new("answer this");
+        assert_eq!(ids(&ai.route(&plain)), vec!["chat-plain"]);
+    }
+
+    #[test]
+    fn a_picture_request_prefers_a_peer_that_takes_pictures() {
+        let plain = peer_named(
+            "plain",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text],
+        );
+        let viewer = peer_named(
+            "viewer",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text, Capability::Vision],
+        );
+        let registry = registry_of(vec![plain, viewer]);
+        let (peer, _seen) = Peer::new(&chat("{}"));
+        let ai = AiRouter::new(&registry, &peer);
+
+        let mut picture = ai_providers::Task::new("describe the frame");
+        picture.image = Some("data:image/png;base64,AAAA".to_owned());
+        assert_eq!(ids(&ai.route(&picture)), vec!["viewer"]);
+
+        let plain_task = ai_providers::Task::new("answer this");
+        assert_eq!(ids(&ai.route(&plain_task)), vec!["plain", "viewer"]);
+    }
+
+    #[test]
+    fn the_faster_answer_ranks_first() {
+        // The registry prefers the slow peer; the measurement puts the
+        // quick one first.
+        let slow = Provider {
+            priority: 0,
+            ..peer_named("slow", ProviderKind::Chat, &[Capability::Plan, Capability::Text])
+        };
+        let quick = Provider {
+            priority: 1,
+            ..peer_named("quick", ProviderKind::Chat, &[Capability::Plan, Capability::Text])
+        };
+        let slow_key = peer_key(&slow);
+        let quick_key = peer_key(&quick);
+        let registry = registry_of(vec![slow, quick]);
+        let (peer, _seen) = Peer::new(&chat("{}"));
+        let ai = AiRouter::new(&registry, &peer);
+        {
+            let mut book = ledger();
+            book.entries
+                .entry(slow_key)
+                .or_default()
+                .note_answer(Duration::from_millis(80));
+            book.entries
+                .entry(quick_key)
+                .or_default()
+                .note_answer(Duration::from_millis(10));
+        }
+        let plain = ai_providers::Task::new("answer this");
+        assert_eq!(ids(&ai.route(&plain)), vec!["quick", "slow"]);
+    }
+
+    #[test]
+    fn a_peer_that_misses_twice_ranks_last_until_it_answers() {
+        let sick = peer_named(
+            "sick",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text],
+        );
+        let well = peer_named(
+            "well",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text],
+        );
+        let sick_key = peer_key(&sick);
+        let registry = registry_of(vec![sick, well]);
+        let (peer, _seen) = Peer::new(&chat("{}"));
+        let ai = AiRouter::new(&registry, &peer);
+        {
+            let mut book = ledger();
+            book.entries
+                .entry(sick_key.clone())
+                .or_default()
+                .note_miss(REST);
+            book.entries
+                .entry(sick_key.clone())
+                .or_default()
+                .note_miss(REST);
+        }
+        let plain = ai_providers::Task::new("answer this");
+        assert_eq!(ids(&ai.route(&plain)), vec!["well", "sick"]);
+        // The door stays open: a set-aside peer can still answer.
+        assert!(ai.is_ready());
+
+        {
+            let mut book = ledger();
+            book.entries
+                .entry(sick_key.clone())
+                .or_default()
+                .note_answer(Duration::from_millis(5));
+        }
+        let resting = {
+            let book = ledger();
+            let entry = book.entries.get(&sick_key).expect("the standing is kept");
+            entry.resting(Instant::now())
+        };
+        assert!(!resting);
+        // The recovered peer is back in the running, behind the unmeasured
+        // one until it is measured itself.
+        assert_eq!(ids(&ai.route(&plain)), vec!["well", "sick"]);
+    }
+
+    #[test]
+    fn the_standing_is_kept_under_a_key_that_names_the_peer() {
+        let first = peer_named("same", ProviderKind::Chat, &[Capability::Text]);
+        let again = peer_named("same", ProviderKind::Chat, &[Capability::Text]);
+        let other = peer_named("other", ProviderKind::Chat, &[Capability::Text]);
+        assert_eq!(peer_key(&first), peer_key(&again));
+        assert_ne!(peer_key(&first), peer_key(&other));
+    }
+
+    #[test]
+    fn a_closed_door_is_named_in_the_answer() {
+        let (peer, _seen) = Peer::new(&chat("{}"));
+        let empty = Registry::empty();
+        let ai = AiRouter::new(&empty, &peer);
+        let obs = tape();
+        let baseline = AutopilotAdvisor::propose_deterministic(&obs);
+        let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline.clone(), &ai);
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert_eq!(verified.proposal, baseline);
+        assert_eq!(verified.fallback.as_deref(), Some("AI is switched off"));
+
+        let offered = peer_named("no-use", ProviderKind::Chat, &[Capability::Agent]);
+        let registry = registry_of(vec![offered]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline, &ai);
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert!(verified
+            .fallback
+            .expect("the reason is kept")
+            .contains("text"));
+    }
+
+    #[test]
+    fn a_missed_peer_is_remembered_and_a_later_request_still_reaches_it() {
+        let remembered = peer_named(
+            "remembered",
+            ProviderKind::Chat,
+            &[Capability::Plan, Capability::Text],
+        );
+        let remembered_key = peer_key(&remembered);
+        let registry = registry_of(vec![remembered]);
+        let down = Down;
+        let ai = AiRouter::new(&registry, &down);
+        let obs = tape();
+        let baseline = AutopilotAdvisor::propose_deterministic(&obs);
+        let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline.clone(), &ai);
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert_eq!(verified.fallback.as_deref(), Some("the peer is down"));
+        let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline.clone(), &ai);
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        {
+            let book = ledger();
+            let entry = book
+                .entries
+                .get(&remembered_key)
+                .expect("the miss is kept");
+            assert_eq!(entry.streak, 2);
+            assert!(entry.resting(Instant::now()));
+        }
+        // A new router over the same registry: the standing survives, and a
+        // peer that is the only candidate is never left out.
+        let (peer, _seen) = Peer::new(&chat(
+            "{\"source_class\":\"tape\",\"tier\":\"faithful\",\"target\":\"1080p\"}",
+        ));
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline, &ai);
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert!(verified.fallback.is_none());
     }
 }
