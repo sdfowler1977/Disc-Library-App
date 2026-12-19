@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
 use super::metadata::verify_clean_metadata;
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
@@ -192,11 +193,17 @@ impl Mp4Writer {
     }
 
     /// Append one encoded video sample.
+    ///
+    /// The sample is stripped of the metadata a player does not need and is
+    /// then held against the playback-only rule, so an encoder signature that
+    /// arrived from elsewhere cannot reach the finished file.
     pub fn write_video_sample(&mut self, sample: &[u8], keyframe: bool) -> R<()> {
+        let sample = strip_non_playback_sei(sample);
+        verify_avcc_sample_clean(&sample)?;
         self.video_file
             .as_mut()
             .ok_or_else(|| "The writer is already closed".to_string())?
-            .write_all(sample)
+            .write_all(&sample)
             .map_err(|e| format!("Cannot write the video sample: {e}"))?;
         if keyframe {
             self.video.keyframes.push(self.video.sizes.len() as u32 + 1);

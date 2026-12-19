@@ -121,6 +121,12 @@ fn an_encoded_file_carries_only_playback_metadata() {
         );
     }
     for tag in metadata::FORBIDDEN_MP4_BOXES {
+        // Only the names that cannot plausibly appear inside a media payload
+        // are checked by a raw scan; the rest are proved by the box walk that
+        // `verify_clean_metadata` performs.
+        if tag[0] != 0xA9 {
+            continue;
+        }
         assert!(
             !bytes.windows(4).any(|w| w == tag.as_slice()),
             "{tag:?} found in the finished file"

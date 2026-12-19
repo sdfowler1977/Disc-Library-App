@@ -25,6 +25,7 @@ pub mod mpeg2;
 pub mod mux;
 pub mod picture_clock;
 pub mod ps;
+pub mod quality;
 pub mod scale;
 pub mod source;
 pub mod types;

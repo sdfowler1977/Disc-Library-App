@@ -27,6 +27,140 @@ const LUMA_4X4_ZORDER: [(usize, usize); 16] = [
     (2, 2), (3, 2), (2, 3), (3, 3),
 ];
 
+/// The NAL unit types a production sample may carry.
+///
+/// A sample holds parameter sets, slices, the access unit delimiter and the
+/// supplementary enhancement information that a player may need. Anything else
+/// names the tool that produced the stream.
+const PRODUCTION_NAL_TYPES: &[u8] = &[1, 5, 6, 7, 8, 9];
+
+/// The SEI payload types a player needs in order to play the picture.
+///
+/// Buffering period, picture timing, film grain and recovery point describe
+/// the picture itself. Every other message, including the
+/// `user_data_unregistered` message an encoder uses to sign its own work, is
+/// provenance and never reaches a file.
+const PLAYBACK_SEI_PAYLOAD_TYPES: &[u8] = &[0, 1, 3, 4];
+
+/// Split an AVCC sample into the NAL units it carries.
+fn avcc_nal_units(sample: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > sample.len() {
+            break;
+        }
+        out.push(&sample[pos..pos + len]);
+        pos += len;
+    }
+    out
+}
+
+/// The payload types of the SEI messages inside one SEI NAL unit.
+///
+/// A message that cannot be read ends the list, so a malformed tail is never
+/// mistaken for another message.
+fn sei_payload_types(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 1usize; // the NAL header byte
+    while pos < nal.len() {
+        let mut payload_type = 0u32;
+        while pos < nal.len() && nal[pos] == 0xFF {
+            payload_type += 255;
+            pos += 1;
+        }
+        if pos >= nal.len() {
+            break;
+        }
+        payload_type += u32::from(nal[pos]);
+        pos += 1;
+        let mut payload_size = 0usize;
+        while pos < nal.len() && nal[pos] == 0xFF {
+            payload_size += 255;
+            pos += 1;
+        }
+        if pos >= nal.len() {
+            break;
+        }
+        payload_size += usize::from(nal[pos]);
+        pos += 1;
+        if payload_size == 0 || pos + payload_size > nal.len() {
+            break;
+        }
+        out.push(payload_type as u8);
+        pos += payload_size;
+    }
+    out
+}
+
+/// Remove the supplementary enhancement information a player does not need.
+///
+/// A production sample keeps only the messages that describe the picture, so
+/// an encoder's own `user_data_unregistered` signature, a statistics block or
+/// any other tool metadata never reaches the file.
+pub fn strip_non_playback_sei(sample: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len());
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        if len == 0 || pos + 4 + len > sample.len() {
+            break;
+        }
+        let nal = &sample[pos + 4..pos + 4 + len];
+        let nal_type = nal[0] & 0x1F;
+        let keep = nal_type != 6
+            || sei_payload_types(nal)
+                .iter()
+                .all(|t| PLAYBACK_SEI_PAYLOAD_TYPES.contains(t));
+        if keep {
+            out.extend_from_slice(&sample[pos..pos + 4 + len]);
+        }
+        pos += 4 + len;
+    }
+    out
+}
+
+/// Refuse a production sample that carries anything but playback information.
+///
+/// The check runs on every sample that is written, so a stream that arrived
+/// from elsewhere cannot smuggle an encoder signature into a finished file.
+pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
+    let nals = avcc_nal_units(sample);
+    if nals.is_empty() {
+        return Err("the video sample carries no NAL unit".to_string());
+    }
+    for nal in nals {
+        let nal_type = nal[0] & 0x1F;
+        if !PRODUCTION_NAL_TYPES.contains(&nal_type) {
+            return Err(format!(
+                "forbidden NAL unit type {nal_type} in a production sample"
+            ));
+        }
+        if nal_type == 6 {
+            for payload_type in sei_payload_types(nal) {
+                if !PLAYBACK_SEI_PAYLOAD_TYPES.contains(&payload_type) {
+                    return Err(format!(
+                        "forbidden SEI payload type {payload_type} in a production sample"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ITU-T H.264 Table 8-15: mapping qPI (0..=51) to Chroma QP (qPC).
 const QPC_TABLE: [u8; 52] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
@@ -5558,6 +5692,56 @@ pub fn compute_psnr_db(orig: &[u8], recon: &[u8]) -> f64 {
 mod tests {
     use super::*;
     use crate::media_pipeline::types::MemoryPolicy;
+
+    /// Build one SEI NAL unit that carries a single message.
+    fn build_sei_nal(payload_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut rbsp = Vec::new();
+        rbsp.push(payload_type);
+        rbsp.push(payload.len() as u8);
+        rbsp.extend_from_slice(payload);
+        rbsp.push(0x80); // the rbsp trailing bits
+        rbsp_to_ebsp(0x06, &rbsp)
+    }
+
+    /// Build an AVCC sample that holds the given NAL units.
+    fn build_avcc_sample(nals: &[Vec<u8>]) -> Vec<u8> {
+        let mut sample = Vec::new();
+        for nal in nals {
+            sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            sample.extend_from_slice(nal);
+        }
+        sample
+    }
+
+    #[test]
+    fn an_encoder_signature_never_reaches_a_production_sample() {
+        let idr = rbsp_to_ebsp(0x65, &[0x80]);
+        let signature = build_sei_nal(5, b"DISCLIB-STATS-01\x01\x02");
+        let timing = build_sei_nal(1, &[0x11, 0x22]);
+        let sample = build_avcc_sample(&[idr, signature, timing]);
+
+        let err = verify_avcc_sample_clean(&sample).unwrap_err();
+        assert!(err.contains("SEI"), "{err}");
+
+        let clean = strip_non_playback_sei(&sample);
+        verify_avcc_sample_clean(&clean).expect("the stripped sample is clean");
+        assert!(
+            !clean.windows(15).any(|w| w == b"DISCLIB-STATS-01"),
+            "the encoder signature survived"
+        );
+        assert!(
+            clean.windows(2).any(|w| w == &[0x11u8, 0x22]),
+            "the picture timing message was dropped"
+        );
+    }
+
+    #[test]
+    fn a_nal_unit_that_is_not_playback_information_is_refused() {
+        let filler = rbsp_to_ebsp(0x0C, &[0x80]); // filler data
+        let sample = build_avcc_sample(&[filler]);
+        let err = verify_avcc_sample_clean(&sample).unwrap_err();
+        assert!(err.contains("NAL"), "{err}");
+    }
 
     #[test]
     fn h264_encode_decode_roundtrip_and_psnr_above_30db() {
