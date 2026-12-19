@@ -1,4 +1,10 @@
 //! Thin safe Win32 DXGI/WASAPI/GDI/MF capture wrappers. Capture orchestration lives in src/capture.rs.
+//!
+//! Display sources are enumerated across every DXGI adapter and output. A source hwnd of
+//! 0 selects the default (primary) display; a negative hwnd `-i` selects display `i` in
+//! `enumerate_displays()` order. Windows Graphics Capture (WGC) sessions expose zero-copy
+//! `WgcFrameLease` D3D11 texture handles with QPC monotonic timestamps so hardware encoders
+//! can consume GPU textures directly instead of forcing a GPU-to-CPU staging readback.
 use std::{
     path::PathBuf,
     sync::{atomic::{AtomicBool, AtomicU64}, Arc},
@@ -62,19 +68,41 @@ const H264: G = kind(u32::from_le_bytes(*b"H264"));
 const PCM: G = kind(1);
 const AAC: G = kind(0x1610);
 
-// DXGI / D3D11 / WASAPI GUIDs
+// DXGI / D3D11 / WASAPI / WinRT GUIDs
 const IID_IDXGIDEVICE: G = g(0x54ec77fa137744e68c3288fd5f44c84c);
 const IID_IDXGI_OUTPUT1: G = g(0x00cddea8939b4b83a340a685226666cc);
+const IID_IDXGIFACTORY1: G = g(0x770aae78f26f4dbaa829253c83d1b387);
 const IID_ID3D11_TEXTURE2D: G = g(0x6f15aaf2d2084e899ab4489535d34f9c);
 const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+// Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
+// *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
+const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
+const IID_IGRAPHICS_CAPTURE_ITEM: G = g(0x79c3f95b31f74ec2a464632ef5d30760);
+const IID_ID3D11_CAPTURE_FRAME_POOL: G = g(0x24eb6d221975422e82e7780dbd8ddf24);
+const IID_ID3D11_CAPTURE_FRAME_POOL_STATICS: G = g(0x7784056a67aa4d53ae541088d5a8ca21);
+const IID_GRAPHICS_CAPTURE_SESSION2: G = g(0x2c39ae407d2e5044804e8b6799d4cf9e);
+const IID_GRAPHICS_CAPTURE_SESSION_STATICS: G = g(0x2224a540597449aab2320882536f4cb5);
+const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
 
 const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
+const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
+const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32 as i32;
+// WinRT runtime class names used with RoGetActivationFactory.
+const WGC_ITEM_CLASS: &str = "Windows.Graphics.Capture.GraphicsCaptureItem";
+const WGC_POOL_CLASS: &str = "Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+const WGC_SESSION_CLASS: &str = "Windows.Graphics.Capture.GraphicsCaptureSession";
+// DirectXPixelFormat::B8G8R8A8UIntNormalized matches the BGRA8888 pipeline everywhere else here.
+const WGC_PIXEL_FORMAT_BGRA: i32 = 87;
+// Frame pool depth: enough slack for a hardware encoder to lag one frame behind.
+const WGC_POOL_BUFFERS: i32 = 3;
+// MONITOR_DPI_TYPE::MDT_EFFECTIVE_DPI
+const MDT_EFFECTIVE_DPI: i32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -149,6 +177,62 @@ struct DxgiOutduplFrameInfo {
     pointer_shape_buffer_size: u32,
 }
 
+// DXGI_OUTPUT_DESC: 32 WCHARs of device name, the virtual-screen RECT, attached flag,
+// rotation, and the HMONITOR handle (WGC CreateForMonitor and per-monitor DPI need it).
+#[repr(C)]
+#[derive(Default)]
+struct DxgiOutputDesc {
+    device_name: [u16; 32],
+    desktop: Rect,
+    attached: i32,
+    rotation: i32,
+    monitor: H,
+}
+
+// DXGI_ADAPTER_DESC1: description first, then ids, memory sizes, LUID and adapter flags
+// (DXGI_ADAPTER_FLAG: REMOVED = 1, SOFTWARE = 2, ARRAY = 4). Manual Default because
+// std only implements Default for arrays up to 32 elements.
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    subsys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    luid_low: u32,
+    luid_high: i32,
+    flags: u32,
+}
+
+impl Default for DxgiAdapterDesc1 {
+    fn default() -> Self {
+        Self {
+            description: [0u16; 128],
+            vendor_id: 0,
+            device_id: 0,
+            subsys_id: 0,
+            revision: 0,
+            dedicated_video_memory: 0,
+            dedicated_system_memory: 0,
+            shared_system_memory: 0,
+            luid_low: 0,
+            luid_high: 0,
+            flags: 0,
+        }
+    }
+}
+
+// WinRT SizeInt32, passed by value to frame pool Create and returned by get_Size/get_ContentSize.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SizeI32 {
+    width: i32,
+    height: i32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
@@ -190,6 +274,20 @@ extern "system" {
         ctx: *mut P,
     ) -> i32;
 }
+#[link(name = "dxgi")]
+extern "system" {
+    fn CreateDXGIFactory1(riid: *const u8, factory: *mut P) -> i32;
+}
+#[link(name = "runtimeobject")]
+extern "system" {
+    fn RoGetActivationFactory(class: P, iid: *const u8, factory: *mut P) -> i32;
+    fn WindowsCreateString(source: *const u16, length: u32, out: *mut P) -> i32;
+    fn WindowsDeleteString(s: P) -> i32;
+}
+#[link(name = "shcore")]
+extern "system" {
+    fn GetDpiForMonitor(monitor: H, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+}
 #[link(name = "ole32")]
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
@@ -213,11 +311,13 @@ extern "system" {
 
 pub fn qpc_freq() -> i64 {
     let mut f = 0i64;
+    // SAFETY: f is a valid writable i64 for the QPC frequency output.
     unsafe { QueryPerformanceFrequency(&mut f) };
     f.max(1)
 }
 pub fn qpc_now() -> i64 {
     let mut c = 0i64;
+    // SAFETY: c is a valid writable i64 for the QPC counter output.
     unsafe { QueryPerformanceCounter(&mut c) };
     c
 }
@@ -231,6 +331,8 @@ impl Default for Com {
 impl Drop for Com {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: self.0 points to a live COM object whose vtable slot 2 is Release;
+            // this drops exactly one reference acquired by the owning AddRef.
             unsafe {
                 let vtbl = *(self.0 as *const *const P);
                 let rel: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*vtbl.add(2));
@@ -243,6 +345,9 @@ impl Drop for Com {
 macro_rules! vcall {
     ($obj:expr, $idx:expr $(, $ty:ty => $arg:expr)*) => {
         unsafe {
+            // SAFETY: the caller guarantees $obj.0 is a live COM object and $idx is a
+            // valid vtable slot for the interface it points to; arguments match the slot's
+            // signature, and the HRESULT return is checked by ck() or compared by the caller.
             let vtbl = *($obj.0 as *const *const P);
             let f: unsafe extern "system" fn(P $(, $ty)*) -> i32 = std::mem::transmute(*vtbl.add($idx));
             f($obj.0 $(, $arg)*)
@@ -253,11 +358,22 @@ macro_rules! vcall {
 macro_rules! vcall_void {
     ($obj:expr, $idx:expr $(, $ty:ty => $arg:expr)*) => {
         unsafe {
+            // SAFETY: the caller guarantees $obj.0 is a live COM object and $idx is a
+            // valid vtable slot for the interface it points to; arguments match the slot's
+            // signature and the void return needs no checking.
             let vtbl = *($obj.0 as *const *const P);
             let f: unsafe extern "system" fn(P $(, $ty)*) = std::mem::transmute(*vtbl.add($idx));
             f($obj.0 $(, $arg)*)
         }
     };
+}
+
+/// AddRef a COM pointer and wrap it in a second owning Com.
+fn com_addref(c: &Com) -> Com {
+    // SAFETY: c points to a live COM object; vtable slot 1 is AddRef, which increments
+    // the refcount so the returned Com can release exactly once on drop.
+    let _ = vcall!(c, 1);
+    Com(c.0)
 }
 
 fn ck(hr: i32, ctx: &str) -> R<()> {
@@ -269,6 +385,8 @@ fn ck(hr: i32, ctx: &str) -> R<()> {
 }
 
 unsafe extern "system" fn enum_win_cb(hwnd: H, lparam: isize) -> i32 {
+    // SAFETY: EnumWindows invokes this callback with a valid HWND and the lparam we passed
+    // to EnumWindows; IsWindowVisible and GetWindowTextW take scalar/pointer arguments only.
     if IsWindowVisible(hwnd) == 0 {
         return 1;
     }
@@ -294,18 +412,283 @@ unsafe extern "system" fn enum_win_cb(hwnd: H, lparam: isize) -> i32 {
     1
 }
 
+/// Decode a source hwnd into a display index: 0 means the default (primary) display,
+/// a negative hwnd `-i` means display `i` in enumerate_displays() order. Positive hwnds
+/// are window handles and map to no display.
+fn display_index_for_hwnd(hwnd: H) -> Option<usize> {
+    if hwnd == 0 {
+        Some(0)
+    } else if hwnd < 0 {
+        Some((-hwnd) as usize)
+    } else {
+        None
+    }
+}
+
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Effective desktop scale for a monitor as a percentage (100 = 96 DPI); 100 when unknown.
+fn monitor_scale_percent(monitor: H) -> u32 {
+    if monitor == 0 {
+        return 100;
+    }
+    let mut dx = 0u32;
+    let mut dy = 0u32;
+    // SAFETY: monitor is a live HMONITOR from DXGI_OUTPUT_DESC; dx and dy are valid
+    // writable u32 out pointers and MDT_EFFECTIVE_DPI is a valid MONITOR_DPI_TYPE.
+    let hr = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+    if hr >= 0 && dx > 0 {
+        (((dx as u64) * 100 + 48) / 96) as u32
+    } else {
+        100
+    }
+}
+
+fn create_dxgi_factory() -> R<Com> {
+    let mut factory = Com::default();
+    // SAFETY: factory.0 is a valid out pointer for the new factory object and the IID
+    // points at a live GUID.
+    ck(
+        unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1 as *const G as *const u8, &mut factory.0) },
+        "CreateDXGIFactory1",
+    )?;
+    Ok(factory)
+}
+
+/// RoGetActivationFactory for a WinRT runtime class, requesting `iid` directly. This is
+/// the canonical raw-C dispatch for both *Statics interfaces and IGraphicsCaptureItemInterop:
+/// the activation factory is QI'd for the requested interface. Requires a COM apartment on
+/// the calling thread (MfSession::start provides one); initialises one if absent.
+fn winrt_factory(class: &str, iid: &G) -> R<Com> {
+    let wide: Vec<u16> = class.encode_utf16().chain(std::iter::once(0u16)).collect();
+    let mut hstring: P = nil();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer, length excludes the NUL, and
+    // hstring.0 is a valid out pointer for the new HSTRING handle.
+    ck(unsafe { WindowsCreateString(wide.as_ptr(), class.len() as u32, &mut hstring) }, "WindowsCreateString")?;
+    let mut factory = Com::default();
+    // SAFETY: hstring is a live HSTRING, iid points at a live GUID and factory.0 is a
+    // valid out pointer for the activation factory interface.
+    let mut hr = unsafe { RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0) };
+    if hr == CO_E_NOTINITIALIZED {
+        // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) are valid CoInitializeEx
+        // arguments; the call only initialises the current thread's apartment.
+        unsafe { CoInitializeEx(nil(), 0) };
+        // SAFETY: identical arguments to the attempt above, retried after the apartment exists.
+        hr = unsafe { RoGetActivationFactory(hstring, iid as *const G as *const u8, &mut factory.0) };
+    }
+    // SAFETY: hstring was created by WindowsCreateString and is not referenced afterwards.
+    unsafe { WindowsDeleteString(hstring) };
+    ck(hr, "RoGetActivationFactory")?;
+    Ok(factory)
+}
+
+/// One enumerated display with the COM pointers needed to re-open it.
+struct RawDisplay {
+    adapter: Com,
+    output: Com,
+    info: DisplayInfo,
+}
+
+/// A display (one DXGI output attached to the desktop) in physical pixels.
+#[derive(Clone, Debug)]
+pub struct DisplayInfo {
+    /// The Win32 device name, e.g. `\\.\DISPLAY2`.
+    pub device_name: String,
+    /// The GPU adapter description the output is attached to.
+    pub adapter_description: String,
+    /// HMONITOR handle for WGC CreateForMonitor and per-monitor DPI queries.
+    pub monitor: H,
+    /// Desktop bounds in virtual-screen physical pixels.
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    /// True for the default capture target (the display containing the virtual-screen origin).
+    pub primary: bool,
+    /// DXGI_MODE_ROTATION of the output.
+    pub rotation: i32,
+    /// Effective desktop scale as a percentage (100 = 96 DPI).
+    pub scale_percent: u32,
+    /// Adapter position in IDXGIFactory1::EnumAdapters1 order.
+    pub adapter_index: u32,
+    /// Output position in IDXGIAdapter::EnumOutputs order.
+    pub output_index: u32,
+}
+
+impl DisplayInfo {
+    /// Width in physical pixels.
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+    /// Height in physical pixels.
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+}
+
+/// Enumerate every attached output across every DXGI adapter, primary display first.
+/// This replaces the old primary-monitor-only EnumOutputs(0) capture: callers select a
+/// display by index, and the negative-hwnd source encoding maps onto this order.
+pub fn enumerate_displays() -> R<Vec<DisplayInfo>> {
+    Ok(enum_displays_raw()?.into_iter().map(|rd| rd.info).collect())
+}
+
+/// The display at `index` in enumerate_displays() order (0 = primary).
+pub fn display_at(index: usize) -> Option<DisplayInfo> {
+    enum_displays_raw().ok()?.into_iter().nth(index).map(|rd| rd.info)
+}
+
+fn enum_displays_raw() -> R<Vec<RawDisplay>> {
+    let factory = create_dxgi_factory()?;
+    let mut out: Vec<RawDisplay> = Vec::new();
+    let mut adapter_idx = 0u32;
+    loop {
+        let mut adapter = Com::default();
+        // IDXGIFactory1 inherits IDXGIFactory (which inherits IDXGIObject: 7 slots), and
+        // adds EnumAdapters1 at vtable slot 12.
+        let hr = vcall!(factory, 12, u32 => adapter_idx, *mut P => &mut adapter.0);
+        if hr == DXGI_ERROR_NOT_FOUND {
+            break;
+        }
+        ck(hr, "IDXGIFactory1::EnumAdapters1")?;
+        let my_adapter_idx = adapter_idx;
+        adapter_idx += 1;
+        // IDXGIAdapter1 adds GetDesc1 at vtable slot 10 (after EnumOutputs=7, GetDesc=8,
+        // CheckInterfaceSupport=9 on IDXGIAdapter).
+        let mut adesc = DxgiAdapterDesc1::default();
+        let adesc_hr = vcall!(adapter, 10, *mut DxgiAdapterDesc1 => &mut adesc);
+        if adesc_hr >= 0 && (adesc.flags & 0b11) != 0 {
+            // Removed or software-only adapters (e.g. the basic render driver) carry no
+            // capturable outputs; skip them.
+            continue;
+        }
+        let adapter_name = if adesc_hr >= 0 {
+            wide_to_string(&adesc.description)
+        } else {
+            format!("adapter {my_adapter_idx}")
+        };
+        let mut output_idx = 0u32;
+        loop {
+            let mut output = Com::default();
+            // IDXGIAdapter::EnumOutputs is vtable slot 7; IDXGIOutput::GetDesc is slot 7
+            // (IDXGIOutput inherits IDXGIObject: 7 slots).
+            let hr = vcall!(adapter, 7, u32 => output_idx, *mut P => &mut output.0);
+            if hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            ck(hr, "IDXGIAdapter::EnumOutputs")?;
+            let my_output_idx = output_idx;
+            output_idx += 1;
+            let mut odesc = DxgiOutputDesc::default();
+            ck(vcall!(output, 7, *mut DxgiOutputDesc => &mut odesc), "IDXGIOutput::GetDesc")?;
+            if odesc.attached == 0 {
+                continue;
+            }
+            out.push(RawDisplay {
+                adapter: com_addref(&adapter),
+                output: com_addref(&output),
+                info: DisplayInfo {
+                    device_name: wide_to_string(&odesc.device_name),
+                    adapter_description: adapter_name.clone(),
+                    monitor: odesc.monitor,
+                    left: odesc.desktop.l,
+                    top: odesc.desktop.t,
+                    right: odesc.desktop.r,
+                    bottom: odesc.desktop.b,
+                    primary: false,
+                    rotation: odesc.rotation,
+                    scale_percent: monitor_scale_percent(odesc.monitor),
+                    adapter_index: my_adapter_idx,
+                    output_index: my_output_idx,
+                },
+            });
+        }
+    }
+    // The default capture target — the display whose desktop coordinates contain the
+    // virtual-screen origin, else the first attached output — sorts first. list_sources
+    // and the negative-hwnd display encoding both key off this order.
+    let primary_pos = out
+        .iter()
+        .position(|rd| rd.info.left <= 0 && 0 < rd.info.right && rd.info.top <= 0 && 0 < rd.info.bottom);
+    let target = primary_pos.unwrap_or(0);
+    if target > 0 {
+        let d = out.remove(target);
+        out.insert(0, d);
+    }
+    if let Some(first) = out.first_mut() {
+        first.info.primary = true;
+    }
+    Ok(out)
+}
+
 pub fn list_sources() -> Vec<CaptureSource> {
-    let w = unsafe { GetSystemMetrics(0) };
-    let h = unsafe { GetSystemMetrics(1) };
-    let mut list = vec![CaptureSource {
-        id: "monitor:0".into(),
-        label: format!("Primary Display ({w}x{h}) — DXGI"),
-        hwnd: 0,
-    }];
+    let mut list: Vec<CaptureSource> = Vec::new();
+    if let Ok(displays) = enumerate_displays() {
+        for (i, d) in displays.iter().enumerate() {
+            // Index 0 keeps the legacy hwnd 0 (DXGI desktop duplication) encoding; every
+            // other display is addressed by the negative index encoding.
+            let hwnd: H = if i == 0 { 0 } else { -(i as H) };
+            let label = if i == 0 {
+                format!("Primary Display ({}x{}) — DXGI", d.width(), d.height())
+            } else {
+                format!("Display {} ({}x{}) — DXGI", i + 1, d.width(), d.height())
+            };
+            list.push(CaptureSource { id: format!("monitor:{i}"), label, hwnd });
+        }
+    }
+    if list.is_empty() {
+        // Enumeration unavailable: keep the legacy single primary entry shape.
+        // SAFETY: GetSystemMetrics takes a scalar index and no pointers.
+        let w = unsafe { GetSystemMetrics(0) };
+        let h = unsafe { GetSystemMetrics(1) };
+        list.push(CaptureSource {
+            id: "monitor:0".into(),
+            label: format!("Primary Display ({w}x{h}) — DXGI"),
+            hwnd: 0,
+        });
+    }
+    // SAFETY: lparam points at a live Vec<CaptureSource> that outlives the enumeration,
+    // and EnumWindows invokes enum_win_cb once per top-level window on this thread.
     unsafe {
         EnumWindows(enum_win_cb, (&mut list as *mut Vec<CaptureSource>) as isize);
     }
     list
+}
+
+/// Create a D3D11 device and immediate context, optionally pinned to a specific
+/// IDXGIAdapter so desktop duplication targets the adapter that drives the display.
+fn create_device(adapter: Option<&Com>) -> R<(Com, Com)> {
+    let mut dev = Com::default();
+    let mut ctx = Com::default();
+    let mut fl = 0u32;
+    let adapter_ptr = match adapter {
+        Some(a) => a.0,
+        None => nil(),
+    };
+    // SAFETY: D3D11CreateDevice takes a nullable IDXGIAdapter pointer, scalar driver type
+    // and flag arguments, a null feature-level array, and valid out pointers for the new
+    // device and context objects.
+    ck(
+        unsafe {
+            D3D11CreateDevice(
+                adapter_ptr,
+                1, // D3D_DRIVER_TYPE_HARDWARE
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                7, // D3D11_SDK_VERSION
+                &mut dev.0,
+                &mut fl,
+                &mut ctx.0,
+            )
+        },
+        "D3D11CreateDevice",
+    )?;
+    Ok((dev, ctx))
 }
 
 /// Real DXGI Desktop Duplication session kept alive across the capture loop.
@@ -319,48 +702,61 @@ pub struct DxgiDuplicator {
 }
 
 impl DxgiDuplicator {
+    /// Open the default capture target: the primary display via full DXGI enumeration,
+    /// falling back to the legacy default-adapter path when enumeration or per-adapter
+    /// device creation fails.
     pub fn open() -> R<Self> {
-        let mut dev = Com::default();
-        let mut ctx = Com::default();
-        let mut fl = 0u32;
-        ck(
-            unsafe {
-                D3D11CreateDevice(
-                    nil(),
-                    1, // D3D_DRIVER_TYPE_HARDWARE
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    7, // D3D11_SDK_VERSION
-                    &mut dev.0,
-                    &mut fl,
-                    &mut ctx.0,
-                )
-            },
-            "D3D11CreateDevice",
-        )?;
+        match Self::open_at(0) {
+            Ok(d) => Ok(d),
+            Err(_) => Self::open_default_adapter(),
+        }
+    }
+
+    /// Open the display at `index` in enumerate_displays() order (0 = primary).
+    pub fn open_at(index: usize) -> R<Self> {
+        let displays = enum_displays_raw()?;
+        let RawDisplay { adapter, output, .. } = displays
+            .into_iter()
+            .nth(index)
+            .ok_or_else(|| format!("display index {index} out of range"))?;
+        let (dev, ctx) = create_device(Some(&adapter))?;
+        Self::duplicate(dev, ctx, &output)
+    }
+
+    /// Legacy path: default D3D11 adapter, its first output. Preserved verbatim so the
+    /// DXGI capture keeps working on systems where per-adapter enumeration fails.
+    fn open_default_adapter() -> R<Self> {
+        let (dev, ctx) = create_device(None)?;
         let mut dxgi_dev = Com::default();
+        // IDXGIDevice inherits IDXGIObject (7 slots), so QI is slot 0.
         ck(
             vcall!(dev, 0, *const G => &IID_IDXGIDEVICE, *mut P => &mut dxgi_dev.0),
             "QI IDXGIDevice",
         )?;
         let mut adapter = Com::default();
+        // IDXGIDevice::GetAdapter is vtable slot 7 (after the 7-slot IDXGIObject base).
         ck(
             vcall!(dxgi_dev, 7, *mut P => &mut adapter.0),
             "IDXGIDevice::GetAdapter",
         )?;
         let mut output = Com::default();
+        // IDXGIAdapter::EnumOutputs is vtable slot 7.
         ck(
             vcall!(adapter, 7, u32 => 0, *mut P => &mut output.0),
             "IDXGIAdapter::EnumOutputs(0)",
         )?;
+        Self::duplicate(dev, ctx, &output)
+    }
+
+    fn duplicate(dev: Com, ctx: Com, output: &Com) -> R<Self> {
         let mut output1 = Com::default();
         ck(
             vcall!(output, 0, *const G => &IID_IDXGI_OUTPUT1, *mut P => &mut output1.0),
             "QI IDXGIOutput1",
         )?;
         let mut dup = Com::default();
+        // IDXGIOutput1::DuplicateOutput is vtable slot 22 (after the 19-slot IDXGIOutput
+        // base plus GetDisplayModeList1=19, FindDisplayModeList1=20, GetDisplaySurfaceData1=21).
         ck(
             vcall!(output1, 22, P => dev.0, *mut P => &mut dup.0),
             "IDXGIOutput1::DuplicateOutput",
@@ -380,6 +776,7 @@ impl DxgiDuplicator {
     pub fn acquire_bgra(&mut self, timeout_ms: u32, dst_w: usize, dst_h: usize, bgra_out: &mut [u8]) -> R<bool> {
         let mut info = DxgiOutduplFrameInfo::default();
         let mut res = Com::default();
+        // IDXGIOutputDuplication::AcquireNextFrame is vtable slot 8.
         let hr = vcall!(
             self.dup,
             8,
@@ -403,6 +800,9 @@ impl DxgiDuplicator {
         }
 
         let mut desc = D3D11Texture2DDesc::default();
+        // ID3D11Texture2D::GetDesc is vtable slot 10 (ID3D11DeviceChild base: QI=0,
+        // AddRef=1, Release=2, GetDevice=3, GetPrivateData=4, SetPrivateData=5,
+        // SetPrivateDataInterface=6; GetDesc=10 on the texture's own vtable).
         vcall_void!(tex, 10, *mut D3D11Texture2DDesc => &mut desc);
         let tw = desc.width as usize;
         let th = desc.height as usize;
@@ -418,6 +818,8 @@ impl DxgiDuplicator {
             sdesc.cpu_access_flags = 0x20000; // D3D11_CPU_ACCESS_READ
             sdesc.misc_flags = 0;
             let mut st = Com::default();
+            // ID3D11Device::CreateTexture2D is vtable slot 5 (ID3D11Device inherits IUnknown:
+            // CreateBuffer=3, CreateTexture1D=4, CreateTexture2D=5).
             let chr = vcall!(
                 self.dev,
                 5,
@@ -460,6 +862,9 @@ impl DxgiDuplicator {
         let copy_w = dst_w.min(tw);
         let copy_h = dst_h.min(th);
         let pitch = mapped.row_pitch as usize;
+        // SAFETY: Map returned a readable staging surface of at least copy_h rows with
+        // row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
+        // each row copies copy_w * 4 non-overlapping bytes.
         unsafe {
             for y in 0..copy_h {
                 let src_row = mapped.p_data.add(y * pitch);
@@ -475,6 +880,317 @@ impl DxgiDuplicator {
     }
 }
 
+/// A leased WGC frame. The pool buffer stays alive — and GPU-resident — for as long as
+/// this handle is held, so a hardware encoder can consume `texture_raw()` directly and
+/// the GPU-to-CPU staging readback is bypassed entirely.
+pub struct WgcFrameLease {
+    /// Held only for its lifetime: the frame reference keeps the pool buffer (and its
+    /// texture) valid for hardware encoding; nothing reads it directly.
+    #[allow(dead_code)]
+    frame: Com,
+    texture: Com,
+    /// Captured content width in pixels (may be smaller than the texture while a window resizes).
+    pub content_width: u32,
+    /// Captured content height in pixels.
+    pub content_height: u32,
+    /// The frame's SystemRelativeTime in 100 ns ticks (WinRT TimeSpan).
+    pub system_time_100ns: i64,
+    /// QueryPerformanceCounter stamp taken when the frame was acquired (monotonic).
+    pub qpc: i64,
+}
+
+impl WgcFrameLease {
+    /// Raw ID3D11Texture2D pointer — the zero-copy handle for hardware encoding. Valid
+    /// while this lease is held; the frame pool recycles the buffer afterwards.
+    pub fn texture_raw(&self) -> P {
+        self.texture.0
+    }
+}
+
+/// Windows Graphics Capture session: a D3D11 frame pool plus a capture session over one
+/// window or one display, started on open. Frames arrive as zero-copy `WgcFrameLease`
+/// handles; `next_bgra` provides the CPU-readback mirror of the DXGI path. Requires a COM
+/// apartment on the calling thread (MfSession::start provides one).
+pub struct WgcSession {
+    dev: Com,
+    ctx: Com,
+    pool: Com,
+    session: Com,
+    /// Held only for its lifetime: the capture item keeps the capture region pinned for
+    /// the session; nothing reads it directly.
+    #[allow(dead_code)]
+    item: Com,
+    staging: Com,
+    width: usize,
+    height: usize,
+}
+
+/// True when the OS supports Windows Graphics Capture.
+impl WgcSession {
+    pub fn is_supported() -> bool {
+        let statics = match winrt_factory(WGC_SESSION_CLASS, &IID_GRAPHICS_CAPTURE_SESSION_STATICS) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let mut ok = false;
+        // IGraphicsCaptureSessionStatics inherits IInspectable (6 slots), so IsSupported
+        // sits at vtable slot 6 and writes a WinRT boolean.
+        let hr = vcall!(statics, 6, *mut bool => &mut ok);
+        hr >= 0 && ok
+    }
+}
+
+impl WgcSession {
+    /// Open a capture session: a window when `hwnd > 0`, otherwise the display selected
+    /// by the source encoding (0 = primary, negative `-i` = display index `i`).
+    pub fn open(hwnd: H) -> R<Self> {
+        if !Self::is_supported() {
+            return Err("Windows Graphics Capture unavailable".into());
+        }
+        let interop = winrt_factory(WGC_ITEM_CLASS, &IID_IGRAPHICS_CAPTURE_ITEM_INTEROP)?;
+        let mut item = Com::default();
+        let mut adapter: Option<Com> = None;
+        match display_index_for_hwnd(hwnd) {
+            None => {
+                // IGraphicsCaptureItemInterop inherits IUnknown (3 slots), so
+                // CreateForWindow sits at vtable slot 3 and the item IID goes out-parameter.
+                ck(
+                    vcall!(interop, 3, H => hwnd, *const G => &IID_IGRAPHICS_CAPTURE_ITEM, *mut P => &mut item.0),
+                    "IGraphicsCaptureItemInterop::CreateForWindow",
+                )?;
+            }
+            Some(idx) => {
+                let displays = enum_displays_raw()?;
+                let RawDisplay { adapter: adp, output: _out, info } = displays
+                    .into_iter()
+                    .nth(idx)
+                    .ok_or_else(|| format!("display index {idx} out of range"))?;
+                // CreateForMonitor sits at vtable slot 4 and takes the HMONITOR handle.
+                ck(
+                    vcall!(interop, 4, H => info.monitor, *const G => &IID_IGRAPHICS_CAPTURE_ITEM, *mut P => &mut item.0),
+                    "IGraphicsCaptureItemInterop::CreateForMonitor",
+                )?;
+                adapter = Some(adp);
+            }
+        }
+        // IGraphicsCaptureItem inherits IInspectable (6 slots), so get_Size sits at slot 7
+        // and returns a WinRT SizeInt32 describing the capture region in physical pixels.
+        let mut size = SizeI32::default();
+        ck(vcall!(item, 7, *mut SizeI32 => &mut size), "IGraphicsCaptureItem::get_Size")?;
+        let pw = ((size.width.max(2) as usize) + 1) & !1;
+        let ph = ((size.height.max(2) as usize) + 1) & !1;
+        let (dev, ctx) = match adapter {
+            Some(adp) => create_device(Some(&adp))?,
+            None => create_device(None)?,
+        };
+        let pool_statics = winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS)?;
+        let mut pool = Com::default();
+        // IDirect3D11CaptureFramePoolStatics inherits IInspectable (6 slots), so Create
+        // sits at slot 6 with (ID3D11Device, DirectXPixelFormat, numberOfBuffers, SizeInt32).
+        let pool_size = SizeI32 { width: pw as i32, height: ph as i32 };
+        ck(
+            vcall!(
+                pool_statics,
+                6,
+                P => dev.0,
+                i32 => WGC_PIXEL_FORMAT_BGRA,
+                i32 => WGC_POOL_BUFFERS,
+                SizeI32 => pool_size,
+                *mut P => &mut pool.0
+            ),
+            "Direct3D11CaptureFramePoolStatics::Create",
+        )?;
+        // Defensive QI: confirm the statics handout really is a frame pool (same IID, so
+        // this always succeeds and only costs an AddRef).
+        let mut pool_qi = Com::default();
+        ck(
+            vcall!(pool, 0, *const G => &IID_ID3D11_CAPTURE_FRAME_POOL, *mut P => &mut pool_qi.0),
+            "QI Direct3D11CaptureFramePool",
+        )?;
+        let mut session = Com::default();
+        // Direct3D11CaptureFramePool inherits IInspectable (6 slots) and adds Recreate=6,
+        // TryGetNextFrame=7, FrameArrived=8, RemoveFrameArrived=9, CreateCaptureSession=10.
+        ck(
+            vcall!(pool, 10, P => item.0, *mut P => &mut session.0),
+            "Direct3D11CaptureFramePool::CreateCaptureSession",
+        )?;
+        // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
+        ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
+        // Match desktop-duplication cursor semantics where the OS allows it (best effort).
+        // IGraphicsCaptureSession2 inherits IInspectable (6 slots): get_IsCursorCaptureEnabled=6,
+        // put_IsCursorCaptureEnabled=7 on its own QI'd vtable.
+        let mut session2 = Com::default();
+        if vcall!(session, 0, *const G => &IID_GRAPHICS_CAPTURE_SESSION2, *mut P => &mut session2.0) >= 0
+            && !session2.0.is_null()
+        {
+            let _ = vcall!(session2, 7, bool => true);
+        }
+        Ok(Self {
+            dev,
+            ctx,
+            pool,
+            session,
+            item,
+            staging: Com::default(),
+            width: pw,
+            height: ph,
+        })
+    }
+
+    /// Capture region width in physical pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    /// Capture region height in physical pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    /// Raw ID3D11Device pointer backing the frame pool (for encoder interop).
+    pub fn device_raw(&self) -> P {
+        self.dev.0
+    }
+    /// Raw ID3D11DeviceContext pointer (for encoder interop).
+    pub fn context_raw(&self) -> P {
+        self.ctx.0
+    }
+
+    /// The next captured frame as a zero-copy lease, or Ok(None) when no new frame has
+    /// arrived. Holding the lease keeps the pool buffer GPU-resident and valid.
+    pub fn try_next_frame(&mut self) -> R<Option<WgcFrameLease>> {
+        let mut frame_ptr: P = nil();
+        let hr = vcall!(self.pool, 7, *mut P => &mut frame_ptr);
+        if hr < 0 {
+            return ck(hr, "Direct3D11CaptureFramePool::TryGetNextFrame").map(|_| None);
+        }
+        if frame_ptr.is_null() {
+            return Ok(None);
+        }
+        let frame = Com(frame_ptr);
+        let mut surface = Com::default();
+        // IDirect3D11CaptureFrame inherits IInspectable (6 slots): get_Surface=6,
+        // get_SystemRelativeTime=7, get_ContentSize=8. The surface is statically
+        // IDirect3DSurface; the concrete object is an ID3D11Texture2D.
+        ck(vcall!(frame, 6, *mut P => &mut surface.0), "Direct3D11CaptureFrame::get_Surface")?;
+        let mut texture = Com::default();
+        ck(
+            vcall!(surface, 0, *const G => &IID_ID3D11_TEXTURE2D, *mut P => &mut texture.0),
+            "QI ID3D11Texture2D",
+        )?;
+        let mut system_time = 0i64;
+        let _ = vcall!(frame, 7, *mut i64 => &mut system_time);
+        let mut content = SizeI32::default();
+        let _ = vcall!(frame, 8, *mut SizeI32 => &mut content);
+        let mut tdesc = D3D11Texture2DDesc::default();
+        vcall_void!(texture, 10, *mut D3D11Texture2DDesc => &mut tdesc);
+        let content_width = if content.width > 0 { content.width as u32 } else { tdesc.width };
+        let content_height = if content.height > 0 { content.height as u32 } else { tdesc.height };
+        Ok(Some(WgcFrameLease {
+            frame,
+            texture,
+            content_width,
+            content_height,
+            system_time_100ns: system_time,
+            qpc: qpc_now(),
+        }))
+    }
+
+    /// CPU-readback mirror of DxgiDuplicator::acquire_bgra: Ok(true) when a new frame was
+    /// copied into bgra_out, Ok(false) when no new frame has arrived. Callers that only
+    /// need GPU-side pixels should use try_next_frame and skip this readback entirely.
+    pub fn next_bgra(&mut self, dst_w: usize, dst_h: usize, bgra_out: &mut [u8]) -> R<bool> {
+        let lease = match self.try_next_frame()? {
+            Some(l) => l,
+            None => return Ok(false),
+        };
+        let mut desc = D3D11Texture2DDesc::default();
+        vcall_void!(lease.texture, 10, *mut D3D11Texture2DDesc => &mut desc);
+        let tw = desc.width as usize;
+        let th = desc.height as usize;
+
+        if self.staging.0.is_null() || self.width != tw || self.height != th {
+            let mut sdesc = desc;
+            sdesc.mip_levels = 1;
+            sdesc.array_size = 1;
+            sdesc.sample_count = 1;
+            sdesc.sample_quality = 0;
+            sdesc.usage = 3; // D3D11_USAGE_STAGING
+            sdesc.bind_flags = 0;
+            sdesc.cpu_access_flags = 0x20000; // D3D11_CPU_ACCESS_READ
+            sdesc.misc_flags = 0;
+            let mut st = Com::default();
+            let chr = vcall!(
+                self.dev,
+                5,
+                *const D3D11Texture2DDesc => &sdesc,
+                P => nil(),
+                *mut P => &mut st.0
+            );
+            if chr < 0 {
+                return ck(chr, "ID3D11Device::CreateTexture2D(staging)").map(|_| false);
+            }
+            self.staging = st;
+            self.width = tw;
+            self.height = th;
+        }
+
+        vcall_void!(self.ctx, 47, P => self.staging.0, P => lease.texture.0);
+
+        let mut mapped = D3D11MappedSubresource {
+            p_data: std::ptr::null(),
+            row_pitch: 0,
+            depth_pitch: 0,
+        };
+        let mhr = vcall!(
+            self.ctx,
+            14,
+            P => self.staging.0,
+            u32 => 0,
+            u32 => 1,
+            u32 => 0,
+            *mut D3D11MappedSubresource => &mut mapped
+        );
+        if mhr < 0 || mapped.p_data.is_null() {
+            return ck(mhr, "ID3D11DeviceContext::Map").map(|_| false);
+        }
+
+        let copy_w = dst_w.min(tw);
+        let copy_h = dst_h.min(th);
+        let pitch = mapped.row_pitch as usize;
+        // SAFETY: Map returned a readable staging surface of at least copy_h rows with
+        // row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
+        // each row copies copy_w * 4 non-overlapping bytes.
+        unsafe {
+            for y in 0..copy_h {
+                let src_row = mapped.p_data.add(y * pitch);
+                let dst_row = bgra_out.as_mut_ptr().add(y * dst_w * 4);
+                std::ptr::copy_nonoverlapping(src_row, dst_row, copy_w * 4);
+            }
+        }
+        vcall_void!(self.ctx, 15, P => self.staging.0, u32 => 0);
+        drop(lease);
+        Ok(true)
+    }
+}
+
+impl Drop for WgcSession {
+    fn drop(&mut self) {
+        // Deterministic shutdown: close the session and the frame pool via IClosable.
+        // IClosable inherits IInspectable (6 slots), so Close sits at vtable slot 6.
+        close_iclosable(&self.session);
+        close_iclosable(&self.pool);
+    }
+}
+
+fn close_iclosable(c: &Com) {
+    if c.0.is_null() {
+        return;
+    }
+    let mut closable = Com::default();
+    if vcall!(c, 0, *const G => &IID_ICLOSABLE, *mut P => &mut closable.0) >= 0 && !closable.0.is_null() {
+        let _ = vcall!(closable, 6);
+    }
+}
+
 pub struct WasapiLoopback {
     client: Com,
     capture: Com,
@@ -487,6 +1203,8 @@ pub struct WasapiLoopback {
 impl WasapiLoopback {
     pub fn open() -> Option<Self> {
         let mut enumerator = Com::default();
+        // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
+        // an interface GUID and an out pointer for the new object.
         let hr = unsafe {
             CoCreateInstance(
                 &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
@@ -511,6 +1229,8 @@ impl WasapiLoopback {
         if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
             return None;
         }
+        // SAFETY: fmt_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX that outlives this read
+        // (it is freed below after the format fields are copied out).
         let (channels, sample_rate, bits, is_float) = unsafe {
             let w = &*(fmt_ptr as *const WaveFormatEx);
             let is_f = w.format_tag == 3 || (w.format_tag == 0xFFFE && w.bits_per_sample == 32);
@@ -526,6 +1246,8 @@ impl WasapiLoopback {
             P => fmt_ptr,
             P => nil()
         );
+        // SAFETY: fmt_ptr was allocated by the audio client via CoTaskMemAlloc and is freed
+        // exactly once here.
         unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
         if init_hr < 0 {
             return None;
@@ -577,6 +1299,8 @@ impl WasapiLoopback {
             if silent {
                 stereo_src.resize(stereo_src.len() + num_frames as usize * 2, 0i16);
             } else if self.is_float && self.bits == 32 {
+                // SAFETY: data_ptr points at num_frames * ch contiguous f32 samples owned by
+                // the capture client for the duration of this packet read.
                 let floats = unsafe {
                     std::slice::from_raw_parts(data_ptr as *const f32, num_frames as usize * ch)
                 };
@@ -587,6 +1311,8 @@ impl WasapiLoopback {
                     stereo_src.push(r);
                 }
             } else if self.bits == 16 {
+                // SAFETY: data_ptr points at num_frames * ch contiguous i16 samples owned by
+                // the capture client for the duration of this packet read.
                 let samples = unsafe {
                     std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize * ch)
                 };
@@ -630,22 +1356,54 @@ fn set_guid(t: &Com, k: G, v: G) -> R<()> {
     ck(vcall!(t, 24, *const G => &k, *const G => &v), "MF SetGUID")
 }
 
+/// Capture frame size: the window rect for a window source, otherwise the selected
+/// display's physical bounds (hwnd 0 = primary display, negative hwnd = display index).
+/// Returning the display's own bounds — not the whole virtual screen — is what keeps
+/// secondary-monitor captures free of black gaps.
+pub fn source_dimensions(hwnd: H) -> (i32, i32) {
+    if let Some(idx) = display_index_for_hwnd(hwnd) {
+        if let Some(d) = display_at(idx) {
+            return ((d.right - d.left).max(64), (d.bottom - d.top).max(64));
+        }
+        // Enumeration unavailable: fall back to the legacy virtual-screen metrics.
+        // SAFETY: GetSystemMetrics takes a scalar index and no pointers.
+        unsafe { (GetSystemMetrics(0).max(64), GetSystemMetrics(1).max(64)) }
+    } else {
+        let mut r = Rect::default();
+        // SAFETY: r is a valid writable Rect; an invalid HWND makes GetWindowRect return 0 without writing out of bounds.
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        ((r.r - r.l).max(64), (r.b - r.t).max(64))
+    }
+}
+
+/// Grab `w` x `h` BGRA pixels for a source: PrintWindow for a window (hwnd > 0), or a
+/// BitBlt of the selected display's own region from the virtual-screen DC for display
+/// sources (hwnd == 0 primary, hwnd < 0 display index).
 pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()> {
+    let (dc_target, sx, sy) = match display_index_for_hwnd(hwnd) {
+        Some(idx) => {
+            let (l, t) = display_at(idx).map(|d| (d.left, d.top)).unwrap_or((0, 0));
+            (0, l, t)
+        }
+        None => (hwnd, 0, 0),
+    };
+    // SAFETY: GetDC/CreateCompatibleDC/CreateCompatibleBitmap/SelectObject/BitBlt/GetDIBits
+    // take scalar handle arguments; out_bgra holds at least w * h * 4 bytes for the DIB read.
     unsafe {
-        let src_dc = GetDC(hwnd);
+        let src_dc = GetDC(dc_target);
         if src_dc == 0 {
             return Err("GetDC failed".into());
         }
         let mem_dc = CreateCompatibleDC(src_dc);
         let bmp = CreateCompatibleBitmap(src_dc, w, h);
         let old = SelectObject(mem_dc, bmp);
-        if hwnd != 0 {
+        if hwnd > 0 {
             let ok = PrintWindow(hwnd, mem_dc, 2);
             if ok == 0 {
                 BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, 0x00CC0020);
             }
         } else {
-            BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, 0x00CC0020);
+            BitBlt(mem_dc, 0, 0, w, h, src_dc, sx, sy, 0x00CC0020);
         }
         let mut bmi = BitmapInfoHeader {
             size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -672,7 +1430,7 @@ pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()
         SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
-        ReleaseDC(hwnd, src_dc);
+        ReleaseDC(dc_target, src_dc);
     }
     Ok(())
 }
@@ -682,19 +1440,6 @@ pub fn join_worker(worker: Option<std::thread::JoinHandle<R<CaptureSummary>>>) -
     match worker {
         Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
         None => Err("Capture already stopped".into()),
-    }
-}
-
-/// Capture frame size: the window rect for a window source, otherwise the primary display.
-pub fn source_dimensions(hwnd: H) -> (i32, i32) {
-    if hwnd != 0 {
-        let mut r = Rect::default();
-        // SAFETY: r is a valid writable Rect; an invalid HWND makes GetWindowRect return 0 without writing out of bounds.
-        unsafe { GetWindowRect(hwnd, &mut r) };
-        ((r.r - r.l).max(64), (r.b - r.t).max(64))
-    } else {
-        // SAFETY: GetSystemMetrics takes a scalar index and no pointers.
-        unsafe { (GetSystemMetrics(0).max(64), GetSystemMetrics(1).max(64)) }
     }
 }
 
@@ -732,7 +1477,7 @@ pub struct Mp4SinkWriter {
 fn wide_path(out: &std::path::Path) -> Vec<u16> {
     let mut wide: Vec<u16> = out.to_string_lossy().encode_utf16().collect();
     wide.push(0);
-    wide
+    return wide;
 }
 
 impl Mp4SinkWriter {
@@ -835,5 +1580,59 @@ impl Mp4SinkWriter {
     }
     pub fn finalize(&self) -> R<()> {
         ck(vcall!(self.writer, 11), "Finalize capture MP4")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_hwnd_encoding_maps_displays_and_windows() {
+        assert_eq!(display_index_for_hwnd(0), Some(0));
+        assert_eq!(display_index_for_hwnd(-1), Some(1));
+        assert_eq!(display_index_for_hwnd(-12), Some(12));
+        assert_eq!(display_index_for_hwnd(1), None);
+        assert_eq!(display_index_for_hwnd(0x000B_0000), None);
+    }
+
+    #[test]
+    fn display_info_size_matches_bounds() {
+        let d = DisplayInfo {
+            device_name: "\\\\.\\DISPLAY2".into(),
+            adapter_description: "GPU".into(),
+            monitor: 0,
+            left: 1920,
+            top: -200,
+            right: 4480,
+            bottom: 760,
+            primary: false,
+            rotation: 0,
+            scale_percent: 100,
+            adapter_index: 0,
+            output_index: 1,
+        };
+        assert_eq!(d.width(), 2560);
+        assert_eq!(d.height(), 960);
+    }
+
+    #[test]
+    fn wgc_iids_match_the_documented_guid_layouts() {
+        assert_eq!(IID_IDXGIFACTORY1.0, 0x770aae78);
+        assert_eq!(IID_IGRAPHICS_CAPTURE_ITEM_INTEROP.0, 0x3628e81b);
+        assert_eq!(IID_IGRAPHICS_CAPTURE_ITEM.0, 0x79c3f95b);
+        assert_eq!(IID_ID3D11_CAPTURE_FRAME_POOL.0, 0x24eb6d22);
+        assert_eq!(IID_ID3D11_CAPTURE_FRAME_POOL_STATICS.0, 0x7784056a);
+        assert_eq!(IID_GRAPHICS_CAPTURE_SESSION2.0, 0x2c39ae40);
+        assert_eq!(IID_GRAPHICS_CAPTURE_SESSION_STATICS.0, 0x2224a540);
+        assert_eq!(IID_ICLOSABLE.0, 0x30d5a829);
+    }
+
+    #[test]
+    fn pool_size_rounds_up_to_even_pixels() {
+        let round = |v: i32| ((v.max(2) as usize) + 1) & !1;
+        assert_eq!(round(1919), 1920);
+        assert_eq!(round(1920), 1920);
+        assert_eq!(round(1), 2);
     }
 }
