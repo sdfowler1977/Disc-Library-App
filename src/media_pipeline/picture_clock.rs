@@ -149,12 +149,7 @@ mod tests {
 
     #[test]
     fn a_program_stream_is_measured_without_an_external_tool() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-picture-clock-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = crate::media_pipeline::scratch_dir("disc-picture-clock", "test");
         let path = dir.join("feature.mpg");
         let mut stream = Vec::new();
         // One pack header followed by a video packet that holds two

@@ -43,6 +43,22 @@ use types::MemoryPolicy;
 
 use std::path::Path;
 
+/// A scratch directory for a test, emptied before the test uses it.
+///
+/// The name carries a stamp, so two test runs on the same machine never share
+/// a directory and one run cannot pull the ground from under another.
+#[cfg(test)]
+pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
 use compute::ComputeTopology;
 use h264::{H264EncoderConfig, RealH264Encoder};
 use mp4::{AudioTrackSpec, Mp4Writer};

@@ -334,13 +334,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-legacy-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        crate::media_pipeline::scratch_dir("disc-legacy", tag)
     }
 
     fn put(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
