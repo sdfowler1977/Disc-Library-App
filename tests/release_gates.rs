@@ -652,6 +652,7 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// connections tool output format, and the MCP tool descriptions that carry the
 /// protocol engine vocabulary.
 const NEUTRAL_ALLOWLIST: &[&str] = &[
+    "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
     "queen",
     "Queen",
     "qwen",
