@@ -1,0 +1,736 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The encoder family the platform drives is named.",
+        "Whether the hardware encoder takes the picture is reported.",
+        "A plan with no hardware attempt is reported as having no hardware attempt."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.encoder_is_reported",
+      "statement": "The widget reports the encoder the platform drives."
+    },
+    {
+      "expected": [
+        "The rate control mode, the target and maximum rates, the buffer and the quantizer range are listed.",
+        "The settings are the ones the negotiation settled on."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.rate_settings_are_reported",
+      "statement": "The widget reports the rate settings the encoder will run with."
+    },
+    {
+      "expected": [
+        "The number of bi-directional pictures, the reference pictures and the key picture interval are listed.",
+        "An interval the family does not take is reported as not stated."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.group_settings_are_reported",
+      "statement": "The widget reports the group of pictures settings."
+    },
+    {
+      "expected": [
+        "Every change the negotiation made is listed.",
+        "A negotiation that changed nothing is reported as changing nothing."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.negotiation_changes_are_reported",
+      "statement": "The widget reports the changes the negotiation had to make."
+    },
+    {
+      "expected": [
+        "The quantizer the rate control settled at is reported after a run.",
+        "Before a run the quantizer is reported as not measured."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.measured_rate_is_reported",
+      "statement": "The widget reports the measured rate control state."
+    },
+    {
+      "expected": [
+        "Every control of the widget is reachable by keyboard.",
+        "The focus order is the order the controls appear in the declaration.",
+        "No control traps the keyboard."
+      ],
+      "id": "acceptance.widget.encoder-telemetry.keyboard_focus_order",
+      "statement": "Every control of the widget is reachable by keyboard."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.encoder-telemetry"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "data_contracts": [
+      "codec.telemetry.encoder",
+      "codec.telemetry.rate",
+      "codec.telemetry.groups",
+      "codec.telemetry.adjustments",
+      "codec.telemetry.measured"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "remote_web": {
+      "authorized_projection": "prohibited"
+    },
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "content_digest": "sha256:1108e40c6d8c0aab4b418c40e7ffe3469e217881d09767a1b591646eb25d26ce",
+  "declaration_kind": "widget",
+  "description": "What the encoder was asked to do, what it will do and the rate it measured.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.encoder-telemetry"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.encoder-telemetry",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false,
+    "web_policy": "policy_required"
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.encoder-telemetry.content.encoder",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.telemetry.encoder",
+              "enabled": true,
+              "label": "Encoder",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Encoder",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The encoder family the platform drives and whether it takes the picture.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Encoder",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6b291b9f-a8d1-4dd6-b7ca-815e4536e7df",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.encoder-telemetry.content.rate",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.telemetry.rate",
+              "enabled": true,
+              "label": "Rate Settings",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Rate Settings",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The rate control mode, the target and maximum rates, the buffer and the quantizer range.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Rate Settings",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "dcebef6d-4c4c-46e4-98f5-b3c4b8ef9194",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.encoder-telemetry.content.groups",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.telemetry.groups",
+              "enabled": true,
+              "label": "Picture Groups",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Picture Groups",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The group of pictures settings the encoder will run with.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Picture Groups",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "28bd472f-5829-4d98-8b42-76a54da43c8f",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.encoder-telemetry.content.adjustments",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "bounded_collection": true,
+              "control": "bounded_collection",
+              "data_contract": "codec.telemetry.adjustments",
+              "empty_state": "The negotiation changed nothing.",
+              "enabled": true,
+              "ordering": "stated_order",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Negotiation Changes",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The changes the negotiation had to make, in the order they were made.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Negotiation Changes",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a04c0c94-07ee-43c6-a70e-f3e7bd7d7b35",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.encoder-telemetry.content.measured_rate",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "codec.telemetry.measured",
+              "enabled": true,
+              "label": "Measured Rate",
+              "precision_policy": "preserve_source_precision",
+              "provenance": "required_for_displayed_values",
+              "state_source": "authoritative_host_binding",
+              "title": "Measured Rate",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The quantizer the rate control settled at and the target rate it aims at.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Measured Rate",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "1a6be291-920e-458f-9248-8ed29895ab40",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          }
+        ],
+        "id": "widget.disc-library.encoder-telemetry.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Telemetry",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The encoder, its rate settings, its group settings, the negotiation changes and the measured rate.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Telemetry",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "e991eec2-95a6-4dca-b9ba-d5f2d3b88c15",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.encoder-telemetry.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "bounded_collection": true,
+          "data_contract": "codec.telemetry.encoder",
+          "empty_state": "No encoder plan is bound to the widget.",
+          "enabled": true,
+          "error_state": "The encoder could not be read.",
+          "offline_state": "The encoder is not reachable.",
+          "precision_policy": "preserve_source_precision",
+          "provenance": "required_for_displayed_values",
+          "state_source": "authoritative_host_binding",
+          "title": "Encoder State",
+          "unmeasured_state": "The encoder has not run.",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The state of the telemetry: unmeasured, measured, adjusted or rejected.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Encoder State",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "c2dacd81-551c-490c-a2c5-711efebc0669",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.encoder-telemetry.actions.renegotiate",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "renegotiate_encoder",
+          "icon": "controls",
+          "label": "Re-negotiate"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Works the encoder negotiation out again against the hardware.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Re-negotiate",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "44a4b4ea-dd75-4985-994d-a82ec63a3bb6",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.encoder-telemetry",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 200,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Encoder Telemetry",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "What the encoder was asked to do, what it will do and the rate it measured.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Encoder Telemetry",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "206a8ade-7093-4cc8-bcea-1c16e385350e",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "schema_version": 2,
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "206a8ade-7093-4cc8-bcea-1c16e385350e",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "unmeasured",
+    "measured",
+    "adjusted",
+    "rejected"
+  ],
+  "surface_class": "widget",
+  "surface_identity": "Disc Library",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "backdrop": "0x03070c",
+    "inactive": "line",
+    "selected": "foreground",
+    "status": "foreground"
+  },
+  "title": "Encoder Telemetry"
+}
