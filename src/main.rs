@@ -35,6 +35,8 @@ mod disc_identity;
 mod file_intake;
 #[allow(dead_code)]
 mod hevc_av1;
+#[allow(dead_code)]
+mod hdr_color;
 mod hw_encoder_tuning;
 mod reliability;
 #[cfg(windows)] mod media;
