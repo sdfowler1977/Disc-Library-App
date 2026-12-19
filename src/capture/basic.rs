@@ -29,11 +29,12 @@
 //! a display.
 
 use std::{
+    collections::VecDeque,
     env, fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Condvar, Mutex, MutexGuard,
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
@@ -120,6 +121,18 @@ pub fn resolve_capture_region(
             ))
         }
     }
+}
+
+/// Whether the bounds the desktop reports are the pixels of the display
+/// they belong to.
+///
+/// A desktop that is per monitor aware hands the bounds of a display out in
+/// the pixels of that display, so a layout of two densities has one gapless
+/// picture and a capture of it carries no black padding. A desktop that
+/// hands them out in the units of the screen that draws them is measured by
+/// the density of each display.
+pub fn display_bounds_are_physical() -> bool {
+    crate::native::display_bounds_are_physical()
 }
 
 /// Physical capture size of one monitor.
@@ -266,6 +279,260 @@ pub fn find_overlay_region(
     ))
 }
 
+/// The number of picture buffers one capture ring holds.
+///
+/// The ring is bounded on purpose: a recording that runs for hours must not
+/// grow a queue of pictures. Three buffers let the grab run a picture ahead
+/// of the picture that is being analysed and encoded without ever holding
+/// more than three full size frames.
+pub const CAPTURE_RING_SLOTS: usize = 3;
+
+/// How long one lease waits for a buffer before it gives the wait up. The
+/// wait is short so a stopping recording is noticed without a delay.
+pub const RING_WAIT: Duration = Duration::from_millis(100);
+
+/// A bounded ring of capture frames.
+///
+/// The ring owns a fixed number of picture buffers. The producer leases a
+/// free buffer, fills it and publishes it; the consumer leases a published
+/// picture and hands the buffer back when the picture is done. The picture
+/// travels through the ring by ownership, so the grab hands its buffer
+/// straight to the analysis and the encoder instead of copying the picture
+/// from one stage to the next, and the number of live buffers never grows
+/// with the length of the recording.
+pub struct FrameRing {
+    state: Arc<Mutex<RingState>>,
+    signal: Arc<Condvar>,
+}
+
+/// The books of one ring.
+struct RingState {
+    /// The buffer of every slot. A slot holds its buffer while it is free
+    /// or published; a slot on lease holds nothing.
+    slots: Vec<Option<Frame>>,
+    /// The slots that are ready to be filled.
+    free: Vec<usize>,
+    /// The published pictures, oldest first.
+    published: VecDeque<usize>,
+}
+
+impl FrameRing {
+    /// A ring with `capacity` picture buffers. A capacity below one is
+    /// raised to one, so the ring always holds a buffer to fill.
+    pub fn new(capacity: usize) -> FrameRing {
+        let capacity = capacity.max(1);
+        let mut slots = Vec::with_capacity(capacity);
+        let mut free = Vec::with_capacity(capacity);
+        for slot in 0..capacity {
+            slots.push(None);
+            free.push(slot);
+        }
+        FrameRing {
+            state: Arc::new(Mutex::new(RingState {
+                slots,
+                free,
+                published: VecDeque::new(),
+            })),
+            signal: Arc::new(Condvar::new()),
+        }
+    }
+
+    /// The number of buffers the ring holds.
+    pub fn capacity(&self) -> usize {
+        self.lock().slots.len()
+    }
+
+    /// The number of published pictures waiting to be leased.
+    pub fn ready(&self) -> usize {
+        self.lock().published.len()
+    }
+
+    /// The number of buffers ready to be filled.
+    pub fn free(&self) -> usize {
+        self.lock().free.len()
+    }
+
+    /// Lease a free buffer, waiting up to `timeout` for one to come back.
+    ///
+    /// None means every buffer was taken for the whole wait: each one is
+    /// either being filled or waiting to be consumed.
+    pub fn lease_free(&self, timeout: Duration) -> Option<FrameLease> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if let Some(slot) = state.free.pop() {
+                let frame = state.slots[slot].take();
+                return Some(self.lease(slot, frame));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            state = self.wait(state, deadline - now);
+        }
+    }
+
+    /// Lease the oldest published picture, waiting up to `timeout` for one.
+    pub fn lease_ready(&self, timeout: Duration) -> Option<FrameLease> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if let Some(slot) = state.published.pop_front() {
+                let frame = state.slots[slot].take();
+                return Some(self.lease(slot, frame));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            state = self.wait(state, deadline - now);
+        }
+    }
+
+    /// Publish a filled buffer so that a consumer can lease it.
+    ///
+    /// The lease gives its picture to the ring; the ring hands the same
+    /// buffer back to the producer that takes it again.
+    pub fn publish(&self, mut lease: FrameLease) -> bool {
+        let Some(frame) = lease.frame.take() else {
+            return false;
+        };
+        lease.handed_over = true;
+        let mut state = self.lock();
+        state.slots[lease.slot] = Some(frame);
+        state.published.push_back(lease.slot);
+        self.signal.notify_all();
+        true
+    }
+
+    /// Drop the oldest published pictures and keep the newest `keep`.
+    ///
+    /// A live capture that falls behind prefers the freshest picture over
+    /// the oldest one it still holds.
+    pub fn discard_stale(&self, keep: usize) -> usize {
+        let mut state = self.lock();
+        let mut dropped = 0;
+        while state.published.len() > keep {
+            let Some(slot) = state.published.pop_front() else {
+                break;
+            };
+            state.slots[slot] = None;
+            state.free.push(slot);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.signal.notify_all();
+        }
+        dropped
+    }
+
+    fn lease(&self, slot: usize, frame: Option<Frame>) -> FrameLease {
+        FrameLease {
+            state: self.state.clone(),
+            signal: self.signal.clone(),
+            slot,
+            frame,
+            handed_over: false,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RingState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait<'a>(
+        &self,
+        state: MutexGuard<'a, RingState>,
+        timeout: Duration,
+    ) -> MutexGuard<'a, RingState> {
+        match self.signal.wait_timeout(state, timeout) {
+            Ok((guard, _)) => guard,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
+}
+
+/// A lease on one buffer of a capture ring.
+///
+/// The lease owns the buffer it holds. The producer fills it and publishes
+/// it back into the ring; the consumer reads it and hands it back when the
+/// picture is done. Either way the buffer travels by ownership, so the
+/// picture is never copied between the grab and the encoder.
+pub struct FrameLease {
+    state: Arc<Mutex<RingState>>,
+    signal: Arc<Condvar>,
+    slot: usize,
+    frame: Option<Frame>,
+    handed_over: bool,
+}
+
+impl FrameLease {
+    /// The picture the lease holds.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
+    }
+
+    /// The picture the lease holds, for the producer that fills it.
+    pub fn frame_mut(&mut self) -> Option<&mut Frame> {
+        self.frame.as_mut()
+    }
+
+    /// Put a picture into the lease, replacing the one it holds.
+    pub fn set_frame(&mut self, frame: Frame) {
+        self.frame = Some(frame);
+    }
+
+    /// Take the picture out of the lease, leaving the buffer empty.
+    pub fn take_frame(&mut self) -> Option<Frame> {
+        self.frame.take()
+    }
+
+    /// The bytes of the leased picture, handed over to another owner.
+    ///
+    /// The lease keeps the picture's size so that the buffer can come back
+    /// into the ring in the same shape it left it.
+    pub fn take_bytes(&mut self) -> Option<Vec<u8>> {
+        self.frame.as_mut().map(|frame| std::mem::take(&mut frame.bgra))
+    }
+
+    /// Put bytes back into the lease as a picture of the given size.
+    pub fn set_bytes(&mut self, width: u32, height: u32, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        self.frame = Some(Frame::from_bgra(width, height, pts_ms, bytes)?);
+        Ok(())
+    }
+
+    /// Copy a picture's bytes into the lease's buffer.
+    ///
+    /// The buffer is reused when it already holds a picture of the same
+    /// size, so a picture that is handed over every step does not allocate
+    /// a fresh buffer every step.
+    pub fn copy_from(&mut self, width: u32, height: u32, pts_ms: u64, bytes: &[u8]) {
+        let mut frame = match self.frame.take() {
+            Some(frame) if frame.width == width && frame.height == height => frame,
+            _ => Frame::new(width, height, pts_ms),
+        };
+        if frame.bgra.len() != bytes.len() {
+            frame = Frame::new(width, height, pts_ms);
+        }
+        frame.bgra.copy_from_slice(bytes);
+        frame.pts_ms = pts_ms;
+        self.frame = Some(frame);
+    }
+}
+
+impl Drop for FrameLease {
+    fn drop(&mut self) {
+        if self.handed_over {
+            return;
+        }
+        let frame = self.frame.take();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.slots[self.slot] = frame;
+        state.free.push(self.slot);
+        self.signal.notify_all();
+    }
+}
+
 /// What one pipeline step produced: the automation decision, the frame
 /// measurements, the located picture, and the frame prepared for the recorder
 /// (present only while a recording is running).
@@ -371,6 +638,21 @@ impl BasicSession {
         audio: Option<&AudioChunk>,
         episode_title: Option<&str>,
     ) -> R<BasicStepResult> {
+        self.step_owned(frame.clone(), audio, episode_title)
+    }
+
+    /// Run one captured frame through the whole pipeline, taking the picture
+    /// by ownership.
+    ///
+    /// The session keeps the raw picture as its history and hands the
+    /// recorded picture out of it, so the picture is copied once on the way
+    /// to the encoder instead of twice.
+    pub fn step_owned(
+        &mut self,
+        frame: Frame,
+        audio: Option<&AudioChunk>,
+        episode_title: Option<&str>,
+    ) -> R<BasicStepResult> {
         // Threshold changes requested mid-recording land as soon as the
         // controller is idle again; detection parameters already applied.
         if let Some(pending) = self.pending_settings.take() {
@@ -383,10 +665,10 @@ impl BasicSession {
         }
 
         let prev = self.prev.take();
-        let analysis = analyze_frame(frame, prev.as_ref(), audio);
+        let analysis = analyze_frame(&frame, prev.as_ref(), audio);
         let content = match prev.as_ref() {
             Some(previous) => find_playing_content(
-                frame,
+                &frame,
                 previous,
                 self.settings.motion_threshold,
                 1,
@@ -418,13 +700,14 @@ impl BasicSession {
                     }
                 }
             }
-            let mut out = frame.clone();
+            // The recorded picture is cut out of the picture the session
+            // owns, so the raw picture stays whole for the next step's
+            // history and only the crop region is copied.
             let crop = self.crop.and_then(|c| c.clamp_to(&frame_rect));
-            if let Some(crop) = crop {
-                if self.settings.auto_crop {
-                    out = out.crop(crop)?;
-                }
-            }
+            let mut out = match crop {
+                Some(crop) if self.settings.auto_crop => frame.crop(crop)?,
+                _ => frame.clone(),
+            };
             if self.settings.inpaint_overlays {
                 if let Some(previous) = prev.as_ref() {
                     // With auto-crop the overlay search runs inside the
@@ -439,7 +722,7 @@ impl BasicSession {
                     };
                     if let Some(region) = scan {
                         if let Some(band) = find_overlay_region(
-                            frame,
+                            &frame,
                             previous,
                             region,
                             self.settings.motion_threshold,
@@ -461,16 +744,25 @@ impl BasicSession {
             }
             // The shared upscaling hook: both modes run frames through the
             // same plan, so a recording and a stream of one scene agree.
-            output = Some(upscale::upscale_frame(
-                &out,
-                self.settings.upscale_target,
-                self.model.as_ref(),
-            )?);
+            // A picture that needs no upscale is the recorded picture, so
+            // it is handed on as it stands instead of being copied.
+            output = Some(
+                match upscale::plan_dimensions(out.width, out.height, self.settings.upscale_target)? {
+                    Some(_) => upscale::upscale_frame(
+                        &out,
+                        self.settings.upscale_target,
+                        self.model.as_ref(),
+                    )?,
+                    None => out,
+                },
+            );
         } else {
             self.crop = None;
             self.overlay = None;
         }
-        self.prev = Some(frame.clone());
+        // The raw picture becomes the history of the next step; it travels
+        // by ownership, so nothing copies it on the way.
+        self.prev = Some(frame);
         Ok(BasicStepResult {
             action,
             analysis,
@@ -674,6 +966,102 @@ struct BasicRecorder {
     nv12: Vec<u8>,
 }
 
+/// How many times the capture device is opened again before the recording
+/// gives up on it. A device that stays lost across every attempt is gone.
+const DEVICE_LOST_ATTEMPTS: u32 = 5;
+
+/// How long the recording waits between two attempts to open a lost device.
+const DEVICE_LOST_BACKOFF: Duration = Duration::from_millis(250);
+
+/// What a failed grab means for the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceLostAction {
+    /// Open the device again and try the grab once more.
+    Reopen,
+    /// The device is gone: the recording ends with the reason.
+    GiveUp,
+}
+
+/// The decision a failed grab makes.
+///
+/// A device that fails once may have been busy, and one that fails while
+/// the desktop reports no monitor at all is gone. A device that keeps
+/// failing across every attempt is gone as well, so the recording ends with
+/// the reason instead of grabbing into nothing.
+pub fn device_lost_action(consecutive_failures: u32) -> DeviceLostAction {
+    if consecutive_failures > DEVICE_LOST_ATTEMPTS {
+        DeviceLostAction::GiveUp
+    } else {
+        DeviceLostAction::Reopen
+    }
+}
+
+/// Sets the stop flag of a recording when the worker ends and joins the
+/// grab thread, so the grab leaves with the worker instead of grabbing into
+/// a recording that is already gone.
+#[cfg(windows)]
+struct StopOnDrop {
+    flag: Arc<AtomicBool>,
+    grabber: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Some(grabber) = self.grabber.take() {
+            // The grab waits at most one ring wait before it notices the
+            // flag, so the join ends quickly.
+            let _ = grabber.join();
+        }
+    }
+}
+
+/// The capture device the Basic mode grabs from: the part of the desktop
+/// the recording follows, and the way back to it when the device is lost.
+#[cfg(windows)]
+struct CaptureDevice {
+    focus: MonitorFocus,
+    region: CaptureRect,
+}
+
+#[cfg(windows)]
+impl CaptureDevice {
+    /// Open the device: enumerate the desktop and resolve the focus into the
+    /// region to grab.
+    fn open(focus: &MonitorFocus) -> R<Self> {
+        use disc_os_ffi::capture_devices as cd;
+        let monitors = cd::enumerate_monitors();
+        let region = resolve_capture_region(focus, &monitors)?;
+        Ok(Self {
+            focus: *focus,
+            region,
+        })
+    }
+
+    /// Open the device again after it was lost.
+    ///
+    /// A desktop that lost a monitor reports a different layout, so the
+    /// region is resolved again from the fresh enumeration. False means the
+    /// desktop reports no monitor at all: the device is gone.
+    fn reopen(&mut self) -> R<bool> {
+        use disc_os_ffi::capture_devices as cd;
+        let monitors = cd::enumerate_monitors();
+        if monitors.is_empty() {
+            return Ok(false);
+        }
+        let region = resolve_capture_region(&self.focus, &monitors)?;
+        self.region = region;
+        Ok(true)
+    }
+
+    /// Grab the part of the desktop the device follows.
+    fn grab(&self) -> R<(usize, usize, Vec<u8>)> {
+        use disc_os_ffi::capture_devices as cd;
+        cd::capture_region_bgra(self.region)
+    }
+}
+
 /// Start a Basic mode recording session. The settings are validated first,
 /// the focused capture area resolved and its physical size computed once;
 /// from then on the worker thread owns the whole loop.
@@ -717,16 +1105,118 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         let mut recorder: Option<BasicRecorder> = None;
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
-        let session_started = Instant::now();
+        let session_started = Arc::new(Instant::now());
         let freq = win::qpc_freq();
         let qpc_start = win::qpc_now();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
 
+        // The grab runs on its own thread and hands its pictures to the
+        // worker through the ring. The grab and the analysis of the picture
+        // before it then overlap instead of following one another, and the
+        // ring bounds how far the grab may run ahead of the worker.
+        let ring = Arc::new(FrameRing::new(CAPTURE_RING_SLOTS));
+        let (fault_tx, fault_rx) = std::sync::mpsc::channel::<String>();
+        let grab_stop = stop_c.clone();
+        let grab_clock = session_started.clone();
+        let grab_focus = settings.basic.focus.clone();
+        let grab_ring = ring.clone();
+        let grabber = std::thread::spawn(move || {
+            // Every fault the grab meets travels to the worker as the
+            // reason the recording ends, so nothing fails silently.
+            let mut device = match CaptureDevice::open(&grab_focus) {
+                Ok(device) => device,
+                Err(fault) => {
+                    let _ = fault_tx.send(fault);
+                    return;
+                }
+            };
+            let mut lost = 0u32;
+            loop {
+                if grab_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let tick = Instant::now();
+                let (cw, ch, bgra) = match device.grab() {
+                    Ok(grabbed) => {
+                        lost = 0;
+                        grabbed
+                    }
+                    Err(fault) => {
+                        // The device was lost: open it again and try once
+                        // more. A device that stays lost across every
+                        // attempt is gone and ends the recording.
+                        lost += 1;
+                        if device_lost_action(lost) == DeviceLostAction::GiveUp {
+                            let _ = fault_tx.send(fault);
+                            return;
+                        }
+                        match device.reopen() {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _ = fault_tx.send(fault);
+                                return;
+                            }
+                            Err(reason) => {
+                                let _ = fault_tx.send(reason);
+                                return;
+                            }
+                        }
+                        std::thread::sleep(DEVICE_LOST_BACKOFF);
+                        continue;
+                    }
+                };
+                let pts_ms = grab_clock.elapsed().as_millis() as u64;
+                let frame = match Frame::from_bgra(cw as u32, ch as u32, pts_ms, bgra) {
+                    Ok(frame) => frame,
+                    Err(fault) => {
+                        let _ = fault_tx.send(fault);
+                        return;
+                    }
+                };
+                // The picture joins the ring by ownership: the buffer the
+                // grab filled is the buffer the analysis reads.
+                let mut lease = match grab_ring.lease_free(RING_WAIT) {
+                    Some(lease) => lease,
+                    None => continue,
+                };
+                lease.set_frame(frame);
+                grab_ring.publish(lease);
+                // The grab paces itself to the frame rate of the recording.
+                let spent = tick.elapsed();
+                if spent < frame_interval {
+                    std::thread::sleep(frame_interval - spent);
+                }
+            }
+        });
+        // The recording ends when the worker ends: the guard sets the stop
+        // flag and joins the grab, so the grab leaves with the worker
+        // instead of grabbing into a recording that is already gone.
+        let stop_guard = StopOnDrop {
+            flag: stop_c.clone(),
+            grabber: Some(grabber),
+        };
+
         while !stop_c.load(Ordering::Relaxed) {
-            let tick = Instant::now();
-            let (cw, ch, bgra) = cd::capture_region_bgra(region)?;
-            let pts_ms = session_started.elapsed().as_millis() as u64;
-            let frame = Frame::from_bgra(cw as u32, ch as u32, pts_ms, bgra)?;
+            // A worker that falls behind prefers the freshest picture: the
+            // pictures that wait longer than the newest one are dropped and
+            // their buffers go back to the grab.
+            ring.discard_stale(1);
+            // The picture comes from the ring by lease. It travels from the
+            // grab to the analysis without a copy.
+            let mut lease = match ring.lease_ready(RING_WAIT) {
+                Some(lease) => lease,
+                None => {
+                    // No picture in time: the grab may have lost the device.
+                    if let Ok(fault) = fault_rx.try_recv() {
+                        return Err(fault);
+                    }
+                    continue;
+                }
+            };
+            let frame = match lease.take_frame() {
+                Some(frame) => frame,
+                None => continue,
+            };
 
             let mut pcm = match wasapi.as_ref() {
                 Some(wa) => wa.read_stereo_48k_pcm(crate::capture::resample_stereo_i16),
@@ -744,7 +1234,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                         .collect(),
                 })
             };
-            let result = session.step(&frame, audio.as_ref(), None)?;
+            let result = session.step_owned(frame, audio.as_ref(), None)?;
 
             let mut open_new = false;
             match result.action {
@@ -804,11 +1294,11 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                 frames_c.store(rec.v_idx, Ordering::Relaxed);
             }
 
-            let spent = tick.elapsed();
-            if spent < frame_interval {
-                std::thread::sleep(frame_interval - spent);
-            }
         }
+
+        // The recording ends: the guard stops the grab and joins it, so no
+        // grab is left behind writing into a ring nobody reads.
+        drop(stop_guard);
 
         keep_last_output(&mut last_output, recorder.take())?;
         if keep_awake {
@@ -919,8 +1409,15 @@ fn tag_captured_mp4(path: &Path) {
 #[cfg(windows)]
 fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, freq: i64) -> R<()> {
     use disc_os_ffi::capture_win as win;
-    let fitted = fit_to_encoder(frame, rec.width as u32, rec.height as u32)?;
-    crate::capture::bgra_to_nv12(&fitted.bgra, rec.width, rec.height, &mut rec.nv12);
+    // A picture that already carries the encoder geometry is converted where
+    // it stands; only a picture that has to be fitted to the geometry is
+    // copied.
+    if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
+        crate::capture::bgra_to_nv12(&frame.bgra, rec.width, rec.height, &mut rec.nv12);
+    } else {
+        let fitted = fit_to_encoder(frame, rec.width as u32, rec.height as u32)?;
+        crate::capture::bgra_to_nv12(&fitted.bgra, rec.width, rec.height, &mut rec.nv12);
+    }
     let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
     let v_ts = if rec.v_idx == 0 {
         0
@@ -947,6 +1444,118 @@ pub fn start_basic_capture(_settings: &EngineSettings, _out_dir: PathBuf) -> R<B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The capture ring.
+
+    /// A picture of one colour, for the ring to carry.
+    fn picture(value: u8, pts_ms: u64) -> Frame {
+        Frame::solid([value, value, value, 255], 4, 4, pts_ms)
+    }
+
+    #[test]
+    fn a_ring_holds_a_bounded_number_of_buffers() {
+        let ring = FrameRing::new(2);
+        assert_eq!(ring.capacity(), 2);
+        assert_eq!(ring.free(), 2);
+        let first = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+        let second = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+        // Every buffer is taken: the ring hands out no more than it holds.
+        assert!(ring.lease_free(Duration::from_millis(1)).is_none());
+        assert_eq!(ring.free(), 0);
+        drop(first);
+        assert_eq!(ring.free(), 1);
+        assert!(ring.lease_free(Duration::from_millis(1)).is_some());
+        drop(second);
+        assert_eq!(ring.free(), 2);
+    }
+
+    #[test]
+    fn a_picture_travels_through_the_ring_by_ownership() {
+        let ring = FrameRing::new(1);
+        let mut lease = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+        lease.set_frame(picture(7, 11));
+        assert!(ring.publish(lease));
+        assert_eq!(ring.ready(), 1);
+        let lease = ring.lease_ready(Duration::from_millis(1)).expect("a published picture");
+        let held = lease.frame().expect("the picture");
+        assert_eq!(held.width, 4);
+        assert_eq!(held.height, 4);
+        assert_eq!(held.pts_ms, 11);
+        assert_eq!(held.bgra[0], 7);
+    }
+
+    #[test]
+    fn a_buffer_comes_back_when_its_lease_ends() {
+        let ring = FrameRing::new(1);
+        let mut lease = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+        lease.set_frame(picture(3, 0));
+        ring.publish(lease);
+        let lease = ring.lease_ready(Duration::from_millis(1)).expect("a published picture");
+        assert_eq!(ring.free(), 0);
+        drop(lease);
+        assert_eq!(ring.free(), 1);
+        assert_eq!(ring.ready(), 0);
+    }
+
+    #[test]
+    fn a_buffer_comes_back_when_a_filled_lease_is_dropped() {
+        let ring = FrameRing::new(1);
+        let mut lease = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+        lease.set_frame(picture(5, 0));
+        // A lease that is never published hands its buffer back as well.
+        drop(lease);
+        assert_eq!(ring.free(), 1);
+        assert_eq!(ring.ready(), 0);
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_pictures_when_it_is_asked_to() {
+        let ring = FrameRing::new(3);
+        for pts_ms in 0..3u64 {
+            let mut lease = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+            lease.set_frame(picture(pts_ms as u8, pts_ms));
+            ring.publish(lease);
+        }
+        assert_eq!(ring.ready(), 3);
+        assert_eq!(ring.discard_stale(1), 2);
+        assert_eq!(ring.ready(), 1);
+        let lease = ring.lease_ready(Duration::from_millis(1)).expect("the newest picture");
+        assert_eq!(lease.frame().expect("the picture").pts_ms, 2);
+    }
+
+    #[test]
+    fn the_pictures_of_a_ring_keep_their_order() {
+        let ring = FrameRing::new(3);
+        for pts_ms in 0..3u64 {
+            let mut lease = ring.lease_free(Duration::from_millis(1)).expect("a free buffer");
+            lease.set_frame(picture(pts_ms as u8, pts_ms));
+            ring.publish(lease);
+        }
+        for pts_ms in 0..3u64 {
+            let lease = ring.lease_ready(Duration::from_millis(1)).expect("a published picture");
+            assert_eq!(lease.frame().expect("the picture").pts_ms, pts_ms);
+        }
+        assert!(ring.lease_ready(Duration::from_millis(1)).is_none());
+    }
+
+    // The device lost policy.
+
+    #[test]
+    fn a_device_that_fails_once_is_opened_again() {
+        assert_eq!(device_lost_action(1), DeviceLostAction::Reopen);
+        assert_eq!(
+            device_lost_action(DEVICE_LOST_ATTEMPTS),
+            DeviceLostAction::Reopen
+        );
+    }
+
+    #[test]
+    fn a_device_that_keeps_failing_ends_the_recording() {
+        assert_eq!(
+            device_lost_action(DEVICE_LOST_ATTEMPTS + 1),
+            DeviceLostAction::GiveUp
+        );
+    }
 
     fn monitor(index: usize, x: i32, y: i32, w: u32, h: u32, primary: bool, scale: u32) -> MonitorInfo {
         MonitorInfo {
