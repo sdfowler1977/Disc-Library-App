@@ -634,8 +634,41 @@ pub fn detect_field_order(frames: &[Clip]) -> FieldOrder {
 
 // ---------------------------------------------------------------- deinterlace
 
+/// The edge-directed spatial estimate for one pixel of a rebuilt line, to
+/// BWDIF grade.
+///
+/// `up` and `down` are the byte offsets of the two first-field lines that
+/// bracket the line in the output. They are weighted by the local edge
+/// direction: the line that is smoother across the pixel column lies along
+/// the edge and carries more of the estimate, so a moving edge keeps its
+/// shape instead of being blurred across the field boundary.
+fn edge_directed_spatial(src: &[u8], up: usize, down: usize, x: usize, width: usize) -> i32 {
+    let u = src[up + x] as i32;
+    let d = src[down + x] as i32;
+    let left = x.saturating_sub(1);
+    let right = (x + 1).min(width - 1);
+    let gu = (src[up + left] as i32 - src[up + right] as i32).abs().min(7);
+    let gd = (src[down + left] as i32 - src[down + right] as i32).abs().min(7);
+    let wu = (8 - gu).max(1);
+    let wd = (8 - gd).max(1);
+    let sum = wu + wd;
+    (wu * u + wd * d + sum / 2) / sum
+}
+
 /// Rebuild one plane from its two fields. The plane may be a luma plane or a
 /// chroma plane; both carry their fields with the same line parity.
+///
+/// The output puts the first field back on the even lines and the second
+/// field on the odd lines, whatever order was recorded. Where the two
+/// readings of a line agree, within the motion threshold, the scene is static
+/// and the recorded lines are kept exactly, so the second field is never
+/// thrown away. Where they disagree the picture moved and the motion branch
+/// has the right polarity: the line of the second field is rebuilt from the
+/// readings around it, weighted by the edge direction, and steadied by the
+/// recorded line, while the first field is kept as it was recorded. Bob keeps
+/// the first field and rebuilds every line of the second by edge-directed
+/// vertical interpolation, without waiting for agreement; blend averages the
+/// two readings everywhere.
 fn deinterlace_plane(
     src: &[u8],
     width: usize,
@@ -661,6 +694,8 @@ fn deinterlace_plane(
             let k = y / 2;
             let top = field_line(order, 0, k) * width;
             let bottom = field_line(order, 1, k) * width;
+            // The first-field line one output line below, which brackets the
+            // line of the second field from beneath.
             let next = field_line(order, 0, (k + 1).min(lines - 1)) * width;
             let row = (y - base) * width;
             for x in 0..width {
@@ -669,10 +704,25 @@ fn deinterlace_plane(
                 let value = match mode {
                     DeinterlaceMode::Blend => (a + b) * 0.5,
                     DeinterlaceMode::Bob if y % 2 == 0 => a,
-                    DeinterlaceMode::Bob | DeinterlaceMode::Adaptive
-                        if y % 2 == 1 && (a - b).abs() > threshold =>
-                    {
-                        (a + src[next + x] as f64) * 0.5
+                    DeinterlaceMode::Bob | DeinterlaceMode::Adaptive if y % 2 == 1 => {
+                        if mode == DeinterlaceMode::Adaptive && (a - b).abs() <= threshold {
+                            // The two readings agree: the scene is static and
+                            // the recorded line stands.
+                            b
+                        } else if mode == DeinterlaceMode::Bob {
+                            // Bob rebuilds every line of the second field by
+                            // edge-directed vertical interpolation between the
+                            // two first-field lines around it.
+                            edge_directed_spatial(src, top, next, x, width).clamp(0, 255) as f64
+                        } else {
+                            // The picture moved: take the edge-directed
+                            // spatial estimate and steady it with the recorded
+                            // line, so the second field is read into the
+                            // result instead of being discarded.
+                            let spatial = edge_directed_spatial(src, top, next, x, width);
+                            (((3 * spatial + src[bottom + x] as i32 + 2) / 4).clamp(0, 255))
+                                as f64
+                        }
                     }
                     _ => {
                         if y % 2 == 0 {
@@ -2618,6 +2668,47 @@ mod tests {
             after < before,
             "Rebuilding the moving lines must reduce combing, {before} to {after}"
         );
+    }
+
+    #[test]
+    fn adaptive_deinterlace_rebuilds_a_moving_edge_along_its_direction() {
+        // A picture whose second field was moved sideways, so every line of
+        // the second field disagrees with the first and must be rebuilt. The
+        // upper first-field line carries a hard step at column two while the
+        // lower one is smooth, so a correct branch weights the smooth side
+        // and an inverted or non-edge-directed one does not.
+        let (w, h) = (4, 4);
+        let rows = [
+            [0u8, 0, 200, 200],   // first field, line above: a step at column two
+            [50, 50, 50, 50],     // second field, recorded: moved, disagrees
+            [100, 100, 100, 100], // first field, line below: smooth
+            [50, 50, 50, 50],     // second field, recorded
+        ];
+        let mut luma = vec![0u8; w * h];
+        for (line, values) in rows.iter().enumerate() {
+            for column in 0..w {
+                luma[line * w + column] = values[column];
+            }
+        }
+        let mut clip = flat_clip(w, h, luma, FieldOrder::TopFieldFirst);
+        let settings = PictureSettings {
+            deinterlace: DeinterlaceMode::Adaptive,
+            motion_threshold: 30.0,
+            ..Default::default()
+        };
+        deinterlace(&mut clip, &settings, 1);
+        // The first field is kept on the even lines, exactly as recorded.
+        for column in 0..w {
+            assert_eq!(clip.luma[column], rows[0][column]);
+            assert_eq!(clip.luma[2 * w + column], rows[2][column]);
+        }
+        // The odd lines were rebuilt. At column two the upper line carries
+        // the step (weight one) and the lower line is smooth (weight eight),
+        // so the estimate follows the edge to the smooth side: (1*200 +
+        // 8*100 + 4) / 9 = 111, steadied by the recorded line to (3*111 + 50
+        // + 2) / 4 = 96. The naive vertical average would be 150 and the
+        // recorded side 50; neither is what the fixed branch returns.
+        assert_eq!(clip.luma[1 * w + 2], 96);
     }
 
     #[test]
