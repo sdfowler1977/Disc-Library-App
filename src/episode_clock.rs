@@ -7,7 +7,7 @@ fn episode_cut(idx: &V) -> bool {
         && idx["episode_sectors"] == idx["sectors"]
         && idx["pal"] == false
 }
-fn prepare_episode(exe: &Path, job: &Path, idx: &V) -> R<()> {
+fn prepare_episode(job: &Path, idx: &V) -> R<()> {
     let log = fs::read_to_string(job.join("reader.log")).msg()?;
     if !confirmed_span(idx, &log) {
         return Err("Unconfirmed episode span".into());
@@ -239,10 +239,9 @@ fn shared_episode_clock_live() {
     for name in ["feature.mpg", "reader.log", "selection.json", "complete"] {
         fs::copy(input.join(name), job.join(name)).unwrap();
     }
-    let exe = std::path::PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
     let idx = read(&job.join("selection.json")).unwrap();
     assert!(episode_cut(&idx));
-    let (frames, ms) = audit_program(&exe, &job, &idx).unwrap();
+    let (frames, ms) = audit_program(&job, &idx).unwrap();
     eprintln!("episode audit {frames} pictures {ms} ms");
     assert!(frames > 0 && ms > 0);
     fs::remove_dir_all(job).unwrap();

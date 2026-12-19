@@ -244,9 +244,9 @@ impl Job {
             child.event(tx, "Checking", 0., "Checking verified programs");
             child.persist()?;
             match child.queen_read_stage(tx, &options, Some(&item["selection"])) {
-                Ok(Some((job_dir, encoded, ff))) => {
+                Ok(Some((job_dir, encoded))) => {
                     if sequential {
-                        let res = child.queen_finish_stage(tx, &options, &job_dir, encoded, &ff);
+                        let res = child.queen_finish_stage(tx, &options, &job_dir, encoded);
                         if res.is_err() || program_saved(&child.local(), item).is_none() {
                             self.check()?;
                             let e = res.err().unwrap_or_else(|| "No verified file".into());
@@ -267,7 +267,7 @@ impl Job {
                         let item_w = item.clone();
                         let name_w = child.name.clone();
                         let handle = thread::spawn(move || {
-                            let res = child.queen_finish_stage(&tx_w, &opts_w, &job_dir, encoded, &ff);
+                            let res = child.queen_finish_stage(&tx_w, &opts_w, &job_dir, encoded);
                             if res.is_ok() && program_saved(&child.local(), &item_w).is_some() {
                                 None
                             } else {

@@ -465,7 +465,7 @@ fn shots_are_distributed_and_aligned(){
     assert!(offsets.windows(2).all(|p|p[1]>p[0] && p[1]%2048==0));
     assert!(offsets[9]>5_000_000_000);
 }
-pub fn plan(job: &Path, _exe: &Path) -> R<String> {
+pub fn plan(job: &Path) -> R<String> {
     crate::playback::complete_read(job)?;
     let (quality, height) = Quality::from_job(job)?;
     let idx = read(&job.join("selection.json"))?;
@@ -561,16 +561,16 @@ fn selected(idx: &V) -> R<String> {
 }
 include!("dvd_audio.rs");
 include!("chapter_audio.rs");
-pub fn render(job: &Path, exe: &Path) -> R<String> {
+pub fn render(job: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let bytes=crate::playback::complete_read(&job)?;
     crate::queue::verify_sector_bytes(&job)?;
     let idx=read(&job.join("selection.json"))?;
-    let source=inspect_source(exe,&job,&idx,None)?;
+    let source=inspect_source(&job,&idx,None)?;
     if crate::playback::complete_read(&job)?!=bytes { return Err("DVD size changed during inspection".into()); }
     save(&job.join("timeline.checked"), &bytes.to_string())?;
-    let vf=plan(&job,exe)?;
-    encode_pictures(&job,exe,&idx,&vf,source.cadence)
+    let vf=plan(&job)?;
+    encode_pictures(&job,&idx,&vf,source.cadence)
 }
 
 /// The restoration plan of the job, as it was saved when the plan was made.
@@ -590,7 +590,7 @@ fn cadence_rate(cadence: Cadence) -> (u32, u32) {
     }
 }
 
-fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String> {
+fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String> {
     let (_, fps, frame_ms) = cadence.timing();
     let cut=idx["batch"]==true && !idx["range_start"].is_null();
     let bytes=crate::playback::complete_read(job)?;
@@ -649,7 +649,7 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
     if millis.abs_diff(expected) > tol {
         // A video-rate introduction can precede a film-rate feature.
         // Accept only a complete, independently verified field timeline.
-        let check=inspect_source(exe,job,idx,Some((frames,millis)))?;
+        let check=inspect_source(job,idx,Some((frames,millis)))?;
         if check.cadence!=cadence || check.timing.is_empty() {
             return Err("Frame cadence changed".into());
         }
@@ -663,15 +663,15 @@ fn encode_pictures(job: &Path, exe: &Path, idx: &V, vf: &str, cadence: Cadence) 
 
 // A clock chosen during the first seconds of playback may be wrong.
 // Recover once from the finished read, never from an unverified partial file.
-pub fn recover_timing(job: &Path, exe: &Path) -> R<String> {
+pub fn recover_timing(job: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let bytes = crate::playback::complete_read(&job)?;
     if damaged_source(&job) { return Err("Damaged DVD picture or sound".into()); }
     let idx = read(&job.join("selection.json"))?;
-    let source = inspect_source(exe, &job, &idx, None)?;
+    let source = inspect_source(&job, &idx, None)?;
     save(&job.join("timeline.checked"), &bytes.to_string())?;
-    let vf = plan(&job, exe)?;
-    let result = encode_pictures(&job, exe, &idx, &vf, source.cadence)?;
+    let vf = plan(&job)?;
+    let result = encode_pictures(&job, &idx, &vf, source.cadence)?;
     let report: V = serde_json::from_str(&result).map_err(|e| e.to_string())?;
     if report["frames"] != source.frames || report["source_bytes"] != bytes {
         let _ = fs::remove_file(job.join("encoded.json"));
@@ -779,18 +779,18 @@ struct SourceInspection {
 }
 pub(crate) fn confirmed_span(idx:&V,log:&str)->bool{direct_clock(idx,log).is_some_and(|v|v.confirmed)}
 #[cfg(test)]
-pub(crate) fn audit_program(exe:&Path,job:&Path,idx:&V)->R<(u64,u64)>{
-    let src=inspect_source(exe,job,idx,None)?;
+pub(crate) fn audit_program(job:&Path,idx:&V)->R<(u64,u64)>{
+    let src=inspect_source(job,idx,None)?;
     Ok((src.frames,src.duration))
 }
-fn inspect_source(exe: &Path, job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceInspection> {
+fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceInspection> {
     let played=crate::playback::played_index(job,idx)?;
     let idx=&played;
     // Read the actual picture headers. VLC can emit repeated timestamps on a DVD,
     // so a container duration alone cannot prove no images were lost or doubled.
     let episode=episode_cut(idx) && !job.join("sectors.json").exists();
     let (pics,fields,gops)=if episode {
-        prepare_episode(exe,job,idx)?;
+        prepare_episode(job,idx)?;
         let timeline=crate::media_pipeline::picture_clock::scan_elementary(&fs::read(job.join("episode.m2v")).msg()?);
         (timeline.pictures,timeline.fields,timeline.gops)
     }else{
@@ -919,7 +919,7 @@ fn inspect_source(exe: &Path, job: &Path, idx: &V, encoded: Option<(u64,u64)>) -
     if episode {
         let sound=dolby_duration(&job.join("program.ac3"))?;
         if duration.abs_diff(sound)>400 {return Err("Episode soundtrack does not match the measured picture clock".into())}
-    } else if idx["batch"]==true && !idx["range_start"].is_null(){chapter_audio(exe,job,idx)?}
+    } else if idx["batch"]==true && !idx["range_start"].is_null(){chapter_audio(job,idx)?}
     let hash = fs::read_to_string(job.join("source.sha")).msg()?;
     if !hash.starts_with("SHA256=") || hash.trim().len() != 71 {
         return Err("Missing source audio hash".into());
@@ -968,7 +968,7 @@ fn tail_window(gap:u64,audio_longer:bool)->u64 {
 // Audio can end one AC-3 packet before it. Verify both the DVD pictures
 // and the rendered pictures and retain the complete original audio.
 include!("exit_chapter.rs");
-fn ending(exe: &Path, job: &Path, video: u64, audio: u64, cadence:Cadence, fixed_clock:bool) -> R<bool> {
+fn ending(job: &Path, video: u64, audio: u64, cadence:Cadence, fixed_clock:bool) -> R<bool> {
     if video.abs_diff(audio) <= 100 {
         return Ok(false);
     }
@@ -1011,7 +1011,7 @@ fn ending(exe: &Path, job: &Path, video: u64, audio: u64, cadence:Cadence, fixed
 }
 // Shift both tracks together only for a verified, picture-only black leader.
 // Check every picture in that leader, including mixed video/film openings.
-fn verified_leader(exe:&Path,job:&Path,leader:Option<(u64,u64)>,duration:u64,audio_ms:u64)->R<u64>{
+fn verified_leader(job:&Path,leader:Option<(u64,u64)>,duration:u64,audio_ms:u64)->R<u64>{
     let Some((pictures,ms))=leader else{return Ok(0)};
     if pictures==0 || pictures>62 || ms==0 || ms>2035 || duration.saturating_sub(audio_ms)+75<ms {
         return Ok(0);
@@ -1027,7 +1027,7 @@ fn verified_leader(exe:&Path,job:&Path,leader:Option<(u64,u64)>,duration:u64,aud
     };
     Ok(if black.len()==pictures as usize*64*36 && black.iter().all(|&v|v<=12){ms}else{0})
 }
-pub fn verify(job: &Path, exe: &Path, name: &str) -> R<String> {
+pub fn verify(job: &Path, name: &str) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let report = read(&job.join("encoded.json"))?;
     let idx = read(&job.join("selection.json"))?;
@@ -1048,7 +1048,7 @@ pub fn verify(job: &Path, exe: &Path, name: &str) -> R<String> {
     }
     crate::queue::verify_sector_bytes(&job)?;
     let SourceInspection { hash, frames, chapters: count, duration, timing, cadence, leader, marks } =
-        inspect_source(exe, &job, &idx, Some((frames, duration)))?;
+        inspect_source(&job, &idx, Some((frames, duration)))?;
     if damaged_source(&job) {return Err("Damaged DVD picture or sound".into())}
     if decode_log(&job)==DecodeStatus::AudioCheck {
         let check=read(&job.join("audio-check.json")).unwrap_or_default();
@@ -1060,8 +1060,8 @@ pub fn verify(job: &Path, exe: &Path, name: &str) -> R<String> {
     if report["frame_rate"] != cadence.timing().1 {
         return Err("Frame cadence changed".into());
     }
-    let delay=verified_leader(exe,&job,leader,duration,audio_ms)?;
-    let postroll = ending(exe, &job, duration, audio_ms+delay, cadence,timing.is_empty() && delay==0)?;
+    let delay=verified_leader(&job,leader,duration,audio_ms)?;
+    let postroll = ending(&job, duration, audio_ms+delay, cadence,timing.is_empty() && delay==0)?;
     if postroll || !timing.is_empty() {
         crate::playback::check_reader(&job)?;
         if damaged_source(&job) {
@@ -1197,14 +1197,13 @@ mod tests {
     #[ignore="Read-only timeline audit in an isolated DVD fixture"]
     fn audit_feature_clock(){
         let path=PathBuf::from(std::env::var_os("DISC_CLOCK_TEST").unwrap());
-        let ff=PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
         let idx=read(&path.join("selection.json")).unwrap();
         crate::playback::complete_read(&path).unwrap();
-        let source=inspect_source(&ff,&path,&idx,None).unwrap();
+        let source=inspect_source(&path,&idx,None).unwrap();
         eprintln!("Video {} ms, {} frames, {} chapters, {} timing anchors",source.duration,source.frames,source.chapters,source.timing.len());
         if let Some(expected)=std::env::var_os("DISC_CLOCK_AUDIO_MS"){
             let audio=expected.to_str().unwrap().parse::<u64>().unwrap();
-            let delay=verified_leader(&ff,&path,source.leader,source.duration,audio).unwrap();
+            let delay=verified_leader(&path,source.leader,source.duration,audio).unwrap();
             eprintln!("Opening {:?}, delay {} ms",source.leader,delay);
             assert!(source.duration.abs_diff(audio+delay)<=100);
         }
@@ -1233,7 +1232,6 @@ mod tests {
     #[ignore = "Requires an isolated DVD excerpt and saved restoration plan in DISC_MATRIX"]
     fn dvd_settings_matrix() {
         let root=PathBuf::from(std::env::var_os("DISC_MATRIX").unwrap());
-        let exe=PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
         let original=read(&root.join("queen.json")).unwrap();
         let source=root.join("short.mpg");
         let out=root.join("queen-matrix");
@@ -1271,7 +1269,7 @@ mod tests {
                             let bytes=fs::copy(&source,dir.join("feature.mpg")).unwrap();
                             fs::write(dir.join("complete"),bytes.to_string()).unwrap();
                             if hw {std::env::remove_var("DISC_SOFTWARE")}else{std::env::set_var("DISC_SOFTWARE","1")}
-                            let result=render(&dir,&exe).and_then(|_|verify(&dir,&exe,&case));
+                            let result=render(&dir).and_then(|_|verify(&dir,&case));
                             let row=match result {
                                 Ok(_) => {
                                     let proof=read(&dir.join("verified.json")).unwrap();
@@ -1346,9 +1344,9 @@ mod tests {
         assert!(!silent_fade(true, &pixels));
         assert!(!silent_fade(true, &[]));
         let p = Path::new(".");
-        assert_eq!(ending(p, p, 1000, 980,Cadence::Ntsc,true), Ok(false));
-        assert!(ending(p, p, 1000, 749,Cadence::Ntsc,true).is_err());
-        assert!(ending(p, p, 800, 1000,Cadence::Ntsc,true).is_err());
+        assert_eq!(ending(p, 1000, 980,Cadence::Ntsc,true), Ok(false));
+        assert!(ending(p, 1000, 749,Cadence::Ntsc,true).is_err());
+        assert!(ending(p, 800, 1000,Cadence::Ntsc,true).is_err());
     }
     #[test]
     fn control_grain_and_4k() {

@@ -86,7 +86,7 @@ fn first_pts(path: &Path, stream: u8) -> R<Option<i64>> {
     }
     Ok(None)
 }
-fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
+fn chapter_audio(dir: &Path, idx: &V) -> R<()> {
     use std::io::{Seek, SeekFrom};
     let raw = dir.join("program-raw.ac3");
     let path = dir.join("program.ac3");

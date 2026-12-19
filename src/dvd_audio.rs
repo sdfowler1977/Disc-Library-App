@@ -93,7 +93,7 @@ pub(crate) fn pending_audio_check(job: &Path) -> bool {
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
         })
 }
-pub(crate) fn recheck_audio(job: &Path, exe: &Path) -> R<String> {
+pub(crate) fn recheck_audio(job: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     if !pending_audio_check(&job) {
         return Err("No finished encode to recheck".into());
@@ -101,7 +101,7 @@ pub(crate) fn recheck_audio(job: &Path, exe: &Path) -> R<String> {
     let bytes = crate::playback::complete_read(&job)?;
     crate::queue::verify_sector_bytes(&job)?;
     let idx = read(&job.join("selection.json"))?;
-    let vf = plan(&job, exe)?;
+    let vf = plan(&job)?;
     let frames = crate::media_pipeline::analysis::count_pictures(&job.join("encoded.mp4"))?;
     if fs::read_to_string(job.join("timeline.checked"))
         .msg()?
@@ -110,7 +110,7 @@ pub(crate) fn recheck_audio(job: &Path, exe: &Path) -> R<String> {
     {
         return Err("Cached encode counters do not match".into());
     }
-    let source = inspect_source(exe, &job, &idx, None)?;
+    let source = inspect_source(&job, &idx, None)?;
     if source.frames != frames {
         return Err("Cached encode has a different frame count".into());
     }

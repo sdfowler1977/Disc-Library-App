@@ -249,8 +249,7 @@ fn series_library_dvd_reader_ranges() {
             crate::queue::verify_sector_bytes(&dir).unwrap();
             fs::write(dir.join("complete"), bytes.to_string()).unwrap();
             assert_eq!(complete_read(&dir).unwrap(), bytes);
-            let ff = std::path::PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
-            let (frames, duration) = crate::planner::audit_program(&ff, &dir, &selected).unwrap();
+            let (frames, duration) = crate::planner::audit_program(&dir, &selected).unwrap();
             eprintln!(
                 "DVD program {title} chapters {a}–{b}, measured {duration} ms, {frames} pictures"
             );
