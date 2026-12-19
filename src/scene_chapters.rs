@@ -216,7 +216,7 @@ impl TrimReason {
 /// chapter list then stands on the pictures alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioReading {
-    /// The energy of every decoded audio frame, in micro-energy units. Silence
+    /// The energy of every decoded audio frame, in pico-energy units. Silence
     /// is exactly zero; a frame that carries sound measures far above it.
     pub levels: Vec<u32>,
     /// Why no audio was decoded, when there is none.
@@ -689,9 +689,15 @@ fn average_blocks(blocks: &[Vec<u32>], first: usize, last: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The energy of every decoded audio frame, in micro-energy units. A silent
+/// The energy of every decoded audio frame, in pico-energy units. A silent
 /// frame measures exactly zero; a frame that carries sound measures far above
 /// it.
+///
+/// The decoded coefficients carry the recording scale the exponent stream
+/// restores them to, so a frame of real sound holds energies far below one.
+/// The scale factor lifts that energy above the silence threshold the chapter
+/// detector reads; a frame that carries sound measures far above the zero a
+/// silent frame measures.
 pub fn audio_levels(frames: &[DecodedAc3Frame]) -> Vec<u32> {
     frames
         .iter()
@@ -704,7 +710,7 @@ pub fn audio_levels(frames: &[DecodedAc3Frame]) -> Vec<u32> {
                     }
                 }
             }
-            (energy * 1_000_000.0).min(u64::from(u32::MAX) as f64) as u32
+            (energy * 1_000_000_000_000.0).min(u64::from(u32::MAX) as f64) as u32
         })
         .collect()
 }
