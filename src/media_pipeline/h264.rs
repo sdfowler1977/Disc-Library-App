@@ -6344,7 +6344,7 @@ mod tests {
         let sample = build_avcc_sample(&[idr, signature, timing]);
 
         let err = verify_avcc_sample_clean(&sample).unwrap_err();
-        assert!(err.contains("SEI"), "{err}");
+        assert!(err.contains("supplemental"), "{err}");
 
         let clean = strip_non_playback_sei(&sample);
         verify_avcc_sample_clean(&clean).expect("the stripped sample is clean");
