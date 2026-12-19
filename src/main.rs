@@ -10,6 +10,7 @@ mod bridge;
 mod capture;
 #[allow(dead_code)] mod dazzle_capture_widgets;
 mod command;
+#[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
 mod css;
