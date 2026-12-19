@@ -57,12 +57,12 @@ fn rpc(
     loop {
         let mut line = String::new();
         if input.read_line(&mut line).msg()? == 0 {
-            return Err("RLLM closed its connection".into());
+            return Err("The configured AI closed its connection".into());
         }
         let row: V = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if row["id"] == seq {
             if !row["error"].is_null() || row["result"]["isError"] == true {
-                return Err("RLLM could not complete this task".into());
+                return Err("The configured AI could not complete this task".into());
             }
             return Ok(row["result"].clone());
         }
@@ -92,7 +92,7 @@ fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
             .unwrap_or_else(||PathBuf::from("/usr/local/bin/rllm"));
         (std::env::var_os("DISC_RLLM_HOME").map(PathBuf::from).unwrap_or_else(||data.join("rllm")),runner)
     };
-    if !runner.is_file() || !r.join("state.bin").is_file(){return Err("Set up RLLM and its Queen connection before processing a DVD".into());}
+    if !runner.is_file() || !r.join("state.bin").is_file(){return Err("Set up the local AI connection before processing a DVD".into());}
     let sandbox = r.join(format!("disc-{}", id()));
     fs::create_dir(&sandbox).msg()?;
     struct Session(PathBuf);
@@ -155,9 +155,9 @@ fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
                 .filter_map(|l| l.split_once(' '))
                 .find_map(|(_, s)| s.strip_prefix("Queen model "))
                 .filter(|s| s.to_lowercase().contains("qwen"))
-                .ok_or("RLLM Queen must point to Qwen")?
+                .ok_or("The configured AI connection must point to a supported model")?
                 .to_string();
-            eprintln!("RLLM connected to Queen / {model}");
+            eprintln!("Connected to the configured AI / {model}");
             let reply = rpc(
                 &mut out,
                 &mut input,
@@ -167,11 +167,8 @@ fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
             )?;
             let a = reply["content"][0]["text"]
                 .as_str()
-                .ok_or("No answer from Queen")?;
-            let o = a.find('{').ok_or("Expected a numeric restoration plan")?;
-            let e = a.rfind('}').ok_or("Incomplete plan")?;
-            let v = serde_json::from_str(a.get(o..=e).ok_or("Invalid JSON")?)
-                .map_err(|_| "Queen returned invalid JSON")?;
+                .ok_or("No answer from the configured AI")?;
+            let v = parse_plan_reply(a)?;
             Ok((model, v))
         })();
         drop(out);
@@ -182,7 +179,142 @@ fn ask_timeout(prompt: &str,timeout:u64) -> R<(String, V)> {
         let _ = proc.kill();
     }
     let _ = proc.wait();
-    result.map_err(|_| "Queen timed out")?
+    result.map_err(|_| "The configured AI timed out")?
+}
+/// Parse the planner reply into the first JSON object that is a restoration plan.
+///
+/// Models sometimes wrap the object in code fences, add prose before or after it,
+/// leave trailing commas, or use typographic quotes. Each balanced object span is
+/// tried in order, first as written and then after removing trailing commas and
+/// normalising typographic quotes. A truncated object is never guessed: it fails
+/// here and the caller's retry asks again.
+fn parse_plan_reply(a: &str) -> R<V> {
+    if !a.contains('{') {
+        return Err("Expected a numeric restoration plan".into());
+    }
+    let spans = json_object_spans(a);
+    if spans.is_empty() {
+        return Err("Incomplete plan".into());
+    }
+    let mut fallback: Option<V> = None;
+    for (o, e) in spans {
+        let raw = &a[o..e];
+        let repaired = repair_json_text(raw);
+        for c in [raw, repaired.as_str()] {
+            if let Ok(v) = serde_json::from_str::<V>(c) {
+                if v.is_object() {
+                    if looks_like_plan(&v) {
+                        return Ok(v);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    // No span carried the plan fields; hand the first object to schema validation,
+    // which reports the specific missing or out-of-range field.
+    fallback.ok_or_else(|| "The configured AI returned an unreadable plan".to_string())
+}
+fn looks_like_plan(v: &V) -> bool {
+    [
+        "spatial",
+        "chroma",
+        "temporal",
+        "deband",
+        "sharpness",
+        "resampler",
+        "deblock",
+    ]
+    .iter()
+    .any(|k| v.get(*k).is_some())
+}
+/// Byte ranges of every balanced top-level object span, in order, as (start, end).
+fn json_object_spans(a: &str) -> Vec<(usize, usize)> {
+    let b = a.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end = None;
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i + 1);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        match end {
+            Some(e) => {
+                spans.push((start, e));
+                i = e;
+            }
+            None => break,
+        }
+    }
+    spans
+}
+/// Remove trailing commas before a closing brace or bracket and turn typographic
+/// double quotes into straight quotes, leaving other characters untouched.
+fn repair_json_text(raw: &str) -> String {
+    let normalised: String = raw
+        .chars()
+        .map(|c| match c {
+            '\u{201c}' | '\u{201d}' | '\u{201e}' => '"',
+            _ => c,
+        })
+        .collect();
+    let chars: Vec<char> = normalised.chars().collect();
+    let mut out = String::with_capacity(normalised.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        } else if c == ',' {
+            let next = chars[i + 1..].iter().find(|n| !n.is_whitespace());
+            if matches!(next, Some('}') | Some(']')) {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 fn num(v: &V, k: &str, a: f64, b: f64) -> R<f64> {
     v[k].as_f64()
@@ -284,12 +416,12 @@ fn request_plan(x:&V)->R<(String,V)>{
     let reply=if path.is_file(){
         let peer=crate::net::Client::load(&path)?;
         let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}))?;
-        if hello["capabilities"]["tools"].is_null(){return Err("Queen peer has no MCP tools".into())}
+        if hello["capabilities"]["tools"].is_null(){return Err("The configured AI peer has no MCP tools".into())}
         peer.rpc("notifications/initialized",json!({}))?;
         peer.call("plan_dvd_restoration",x.clone())?
     }else{local_plan(x)?};
-    let model=reply["model"].as_str().filter(|m|m.to_lowercase().contains("qwen")).ok_or("Queen must use Qwen")?;
-    if reply["connection"]!="Queen"{return Err("Expected a Queen restoration plan".into())}
+    let model=reply["model"].as_str().filter(|m|m.to_lowercase().contains("qwen")).ok_or("The configured AI must use a supported model")?;
+    if reply["connection"]!="Queen"{return Err("Expected an AI restoration plan".into())}
     Ok((model.into(),reply["settings"].clone()))
 }
 #[test]
@@ -431,12 +563,12 @@ pub fn plan(job: &Path, exe: &Path) -> R<String> {
             }
             Err(e) => {
                 eprintln!("Planner attempt {}: {e}", attempt + 1);
-                if e.starts_with("Set up RLLM") || e.starts_with("Unknown tool"){ return Err(e); }
+                if e.starts_with("Set up RLLM") || e.starts_with("Set up the local AI") || e.starts_with("Unknown tool"){ return Err(e); }
                 sleep(Duration::from_secs(5 + 5 * attempt))
             }
         }
     }
-    Err("RLLM plan unavailable".into())
+    Err("The configured AI plan is unavailable".into())
 }
 
 fn progress(p: &Path, key: &str) -> R<u64> {
@@ -1439,4 +1571,60 @@ mod tests {
         assert_eq!(selected(&json!({"audio_id":48513})).unwrap(), "0:i:0x81");
         assert!(selected(&json!({"audio_id":-1})).is_err());
     }
+}
+
+const PLAN_JSON: &str = r#"{"spatial":2.0,"chroma":2.0,"temporal":3.0,"deblock":true,"deband":0.008,"resampler":"lanczos","sharpness":0.45,"rationale":"Keep grain."}"#;
+#[test]
+fn planner_reply_reads_plain_json() {
+    let v = parse_plan_reply(PLAN_JSON).unwrap();
+    assert_eq!(v["resampler"], "lanczos");
+    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
+}
+#[test]
+fn planner_reply_reads_code_fenced_json() {
+    let fence = "\u{60}\u{60}\u{60}";
+    let fenced = format!("Here is the plan:\n{fence}json\n{PLAN_JSON}\n{fence}\n");
+    let v = parse_plan_reply(&fenced).unwrap();
+    assert_eq!(v["spatial"], 2.0);
+    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
+}
+#[test]
+fn planner_reply_ignores_prose_with_braces_around_json() {
+    let prose = format!("Plan {{see below}}: {PLAN_JSON}\nDone. {{note}} Use a 16:9 frame.");
+    let v = parse_plan_reply(&prose).unwrap();
+    assert_eq!(v["temporal"], 3.0);
+    assert!(build_filter(&v, false, Quality::default(), 1080, 1).is_ok());
+}
+#[test]
+fn planner_reply_repairs_trailing_commas() {
+    let trailing = PLAN_JSON.trim_end_matches('}').to_string() + r#","extra": [1, 2,],}"#;
+    assert!(serde_json::from_str::<V>(&trailing).is_err());
+    let v = parse_plan_reply(&trailing).unwrap();
+    assert_eq!(v["sharpness"], 0.45);
+    assert!(build_filter(&v, true, Quality::default(), 1080, 1).is_ok());
+}
+#[test]
+fn planner_reply_normalises_typographic_quotes() {
+    let curly = PLAN_JSON.replace('"', "\u{201c}");
+    assert!(serde_json::from_str::<V>(&curly).is_err());
+    let v = parse_plan_reply(&curly).unwrap();
+    assert_eq!(v["deblock"], true);
+}
+#[test]
+fn planner_reply_rejects_truncated_json_with_neutral_message() {
+    let cut = &PLAN_JSON[..PLAN_JSON.len() - 25];
+    assert_eq!(parse_plan_reply(cut).unwrap_err(), "Incomplete plan");
+    let e = parse_plan_reply(r#"{"spatial": 2, "chroma": }"#).unwrap_err();
+    assert_eq!(e, "The configured AI returned an unreadable plan");
+    assert!(!e.contains("Queen"));
+    assert_eq!(
+        parse_plan_reply("no object here").unwrap_err(),
+        "Expected a numeric restoration plan"
+    );
+}
+#[test]
+fn planner_reply_prefers_plan_object_over_earlier_object() {
+    let two = format!("{{\"status\": \"ok\"}}\n{PLAN_JSON}");
+    let v = parse_plan_reply(&two).unwrap();
+    assert_eq!(v["resampler"], "lanczos");
 }
