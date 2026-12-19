@@ -59,6 +59,7 @@ pub fn cli(a: &[String]) -> R<String> {
  let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
  },
  "--drives"=>Ok(drives().iter().map(|d|format!("{} {} {}",d.root.display(),d.kind,lookup(&d.label))).collect::<Vec<_>>().join("\n")),
+ "--watch-drives"=>watch_drives(a),
  "--probe"=>{
      let path=Path::new(arg(2)?);
      match media::probe(path){
@@ -144,6 +145,108 @@ pub fn cli(a: &[String]) -> R<String> {
          "metadata_clean":report.metadata_clean,
      }).to_string())
  },
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum].".into())
+ _=>Err("Use --drives, --watch-drives [SECONDS], --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum].".into())
  }
+}
+
+// The headless disc watch: scan the optical drives, confirm insertions
+// and removals, schedule confirmed discs onto the ingest queue, run the
+// queue and apply the tray policy after each job. Auto-eject Off holds
+// the tray whatever else is true.
+fn watch_drives(a: &[String]) -> R<String> {
+    use crate::drive_watcher::{
+        classify_destination, scan_drives, DriveWatcher, IngestPolicy, TrayDecision, TrayPolicy,
+        WatchPolicy, CHECKPOINT_FILE, DEFAULT_MAX_ATTEMPTS,
+    };
+    use crate::network_delivery::DestinationKind;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let cfg = Config::load();
+    cfg.validate()?;
+    let bounded = a.get(2).and_then(|s| s.parse::<u64>().ok());
+    let deadline = bounded.map(|secs| Instant::now() + Duration::from_secs(secs));
+    let checkpoint = home().join(CHECKPOINT_FILE);
+    let watch = WatchPolicy::default();
+    let tray = TrayPolicy { auto_eject: cfg.eject };
+    let ingest = IngestPolicy::new(cfg.dest.clone(), cfg.auto, DEFAULT_MAX_ATTEMPTS)?;
+    let mut watcher = match DriveWatcher::restore(&checkpoint, watch, tray, ingest.clone()) {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            eprintln!("{e}");
+            eprintln!("Starting a fresh watch state.");
+            DriveWatcher::new(watch, tray, ingest)
+        }
+    };
+    let kind = classify_destination(Path::new(&cfg.dest));
+    eprintln!(
+        "Watching drives. Auto-ingest {} · destination {} ({})",
+        if cfg.auto { "on" } else { "off" },
+        cfg.dest,
+        if kind == DestinationKind::Network {
+            "network storage"
+        } else {
+            "local folder"
+        }
+    );
+    loop {
+        for event in watcher.observe(&scan_drives()) {
+            eprintln!("{}", event.summary());
+        }
+        if let Err(e) = watcher.checkpoint(&checkpoint) {
+            eprintln!("{e}");
+        }
+        while let Some(id) = watcher.queue().next_id() {
+            let job = watcher.queue().get(id).expect("the queue listed it").clone();
+            let drive = Drive {
+                root: job.root.clone(),
+                label: job.label.clone(),
+                key: job.drive.clone(),
+                kind: job.kind.clone(),
+            };
+            watcher.queue_mut().start(id)?;
+            eprintln!("Ingesting {} from {}", job.label, job.drive);
+            let (tx, rx) = mpsc::channel();
+            let mut j = Job::new(job.root.clone(), Some(drive.clone()));
+            j.trigger = "auto";
+            j.spawn(tx, cfg.clone(), false);
+            let mut last = None;
+            for x in rx {
+                eprintln!("{} {:.0}% {}", x.phase, x.pct * 100., x.note);
+                last = Some(x);
+            }
+            let outcome = last
+                .as_ref()
+                .map(|x| x.phase.clone())
+                .unwrap_or_else(|| "Interrupted".into());
+            let max_attempts = watcher.ingest_policy().max_attempts;
+            if outcome == "Saved" {
+                watcher.queue_mut().deliver(id)?;
+            } else {
+                watcher.queue_mut().fail(id, max_attempts, &outcome)?;
+            }
+            // Re-observe so the tray decision reads the drive as it is
+            // now, then apply the tray policy.
+            for event in watcher.observe(&scan_drives()) {
+                eprintln!("{}", event.summary());
+            }
+            if watcher.tray_decision(&job.drive, false) == TrayDecision::Eject {
+                match crate::disc::eject(&drive) {
+                    Ok(()) => eprintln!("Tray ejected"),
+                    Err(e) => eprintln!("Tray held: {e}"),
+                }
+            }
+            if let Err(e) = watcher.checkpoint(&checkpoint) {
+                eprintln!("{e}");
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok("Watch stopped".into());
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok("Watch stopped".into());
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
 }
