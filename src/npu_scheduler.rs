@@ -18,10 +18,21 @@
 //! names one, and CPU execution is bounded multicore with results assembled
 //! in input order.
 //!
-//! Pure policy, arithmetic and owned-buffer computation: no rendering, no
-//! clock, no entropy, no external program and no unsafe code.
+//! The device profiles come from the operating system's accelerator report:
+//! the adapters it names, the memory it measures, the compute preference it
+//! ranks them under, and the machine-learning operator dispatch targets it
+//! publishes. The report is read through the operating-system bindings, so
+//! an accelerator the system does not report is absent and routing falls
+//! through to the CPU baseline.
+//!
+//! Pure policy, arithmetic and owned-buffer computation over that report:
+//! no rendering, no clock, no entropy, no external program and no unsafe
+//! code.
 
 use crate::memory_budget::BudgetPolicy;
+use disc_os_ffi::accel::{
+    Accelerator as OsAccelerator, ComputePreference as OsPreference, Kind as OsKind,
+};
 
 /// The module result alias.
 pub type R<T> = Result<T, String>;
@@ -933,6 +944,89 @@ impl DeviceProfile {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The operating system's accelerator report
+// ---------------------------------------------------------------------------
+
+/// The accelerators the operating system reports.
+///
+/// The report is read through the operating-system bindings: it names the
+/// devices, the memory the system measures, the compute preference it ranks
+/// them under, and the machine-learning operator dispatch targets it
+/// publishes. A machine that reports no accelerator still gets the CPU
+/// baseline.
+pub fn os_accelerators() -> Vec<OsAccelerator> {
+    disc_os_ffi::accel::accelerators()
+}
+
+/// The engine an operating-system accelerator drives, when the product has
+/// one for it.
+///
+/// A neural-processor device makes the quantized neural path available. A
+/// graphics device the system exposes for compute work makes the
+/// graphics-compute path available. A graphics device the system does not
+/// expose for compute work makes no engine: the report is never stretched
+/// to claim a path the system does not offer.
+pub fn engine_for(accelerator: &OsAccelerator) -> Option<Engine> {
+    match accelerator.device.kind {
+        OsKind::Npu => Some(Engine::HexagonNpu),
+        OsKind::Gpu if accelerator.compute => Some(graphics_engine()),
+        OsKind::Gpu => None,
+    }
+}
+
+/// The graphics-compute engine the platform provides.
+fn graphics_engine() -> Engine {
+    #[cfg(windows)]
+    {
+        Engine::DirectMl
+    }
+    #[cfg(not(windows))]
+    {
+        Engine::Vulkan
+    }
+}
+
+/// The formats an engine carries.
+fn formats_for(engine: Engine) -> u8 {
+    match engine {
+        // The neural path executes quantized graphs.
+        Engine::HexagonNpu => FORMAT_INT8,
+        // The graphics-compute paths carry half-precision and quantized
+        // tensors.
+        _ => FORMAT_ALL,
+    }
+}
+
+/// The router's device profiles, built from the operating system's
+/// accelerator report.
+///
+/// The system's compute preference sets the order: the adapter it ranks
+/// first for compute work comes first, so a discrete graphics adapter
+/// governs the graphics-compute engine ahead of an integrated one. The
+/// first profile reported for an engine governs that engine, so the order
+/// of the report is the order of the profiles.
+pub fn device_profiles(report: &[OsAccelerator]) -> Vec<DeviceProfile> {
+    let mut ordered: Vec<&OsAccelerator> = report.iter().collect();
+    ordered.sort_by_key(|accelerator| match accelerator.preference {
+        OsPreference::HighPerformance => 0,
+        OsPreference::Unspecified => 1,
+        OsPreference::MinimumPower => 2,
+    });
+    ordered
+        .into_iter()
+        .filter_map(|accelerator| {
+            let engine = engine_for(accelerator)?;
+            Some(DeviceProfile::accelerator(
+                engine,
+                formats_for(engine),
+                accelerator.device_bytes,
+                accelerator.unified,
+            ))
+        })
+        .collect()
+}
+
 /// One job the scheduler must route and size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputeRequest {
@@ -1143,6 +1237,11 @@ impl ComputeRouter {
     /// that engine; later duplicates are ignored.
     pub fn new(devices: Vec<DeviceProfile>, policy: BudgetPolicy) -> Self {
         Self { devices, policy }
+    }
+
+    /// Build a router over the accelerators the operating system reports.
+    pub fn from_os_report(report: &[OsAccelerator], policy: BudgetPolicy) -> Self {
+        Self::new(device_profiles(report), policy)
     }
 
     /// The device profiles.
@@ -1429,6 +1528,21 @@ impl Scheduler {
         }
     }
 
+    /// Build a scheduler over the accelerators the operating system reports.
+    pub fn from_os_report(
+        report: &[OsAccelerator],
+        policy: BudgetPolicy,
+        tile: TileShape,
+        halo: u32,
+    ) -> Self {
+        Self::new(ComputeRouter::from_os_report(report, policy), tile, halo)
+    }
+
+    /// Build a scheduler over the accelerators this machine reports.
+    pub fn from_operating_system(policy: BudgetPolicy, tile: TileShape, halo: u32) -> Self {
+        Self::from_os_report(&os_accelerators(), policy, tile, halo)
+    }
+
     /// The router the scheduler plans with.
     pub fn router(&self) -> &ComputeRouter {
         &self.router
@@ -1599,6 +1713,7 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+    use disc_os_ffi::accel::Device as OsDevice;
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -1667,6 +1782,123 @@ mod tests {
             output,
             max_batch: 8,
             preferred: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The operating system's accelerator report
+    // -----------------------------------------------------------------------
+
+    /// One accelerator as the operating system reports it.
+    fn os_accelerator(
+        kind: OsKind,
+        preference: OsPreference,
+        compute: bool,
+        device_bytes: u64,
+    ) -> OsAccelerator {
+        OsAccelerator {
+            device: OsDevice {
+                kind,
+                name: "adapter".to_string(),
+                path: "node".to_string(),
+            },
+            vendor_id: 0,
+            device_id: 0,
+            device_bytes,
+            shared_bytes: 0,
+            unified: false,
+            compute,
+            preference,
+            ml: None,
+        }
+    }
+
+    #[test]
+    fn the_report_maps_onto_the_product_engines() {
+        let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
+        assert_eq!(engine_for(&npu), Some(Engine::HexagonNpu));
+        let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        assert_eq!(engine_for(&gpu), Some(graphics_engine()));
+        // A graphics device the system does not expose for compute work
+        // makes no engine.
+        let idle = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, false, 8u64 << 30);
+        assert_eq!(engine_for(&idle), None);
+    }
+
+    #[test]
+    fn the_neural_path_carries_quantized_tensors_only() {
+        let npu = os_accelerator(OsKind::Npu, OsPreference::Unspecified, false, 8u64 << 30);
+        let gpu = os_accelerator(OsKind::Gpu, OsPreference::Unspecified, true, 8u64 << 30);
+        let profiles = device_profiles(&[npu, gpu]);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].engine, Engine::HexagonNpu);
+        assert_eq!(profiles[0].format_mask, FORMAT_INT8);
+        assert_eq!(profiles[1].engine, graphics_engine());
+        assert_eq!(profiles[1].format_mask, FORMAT_ALL);
+    }
+
+    #[test]
+    fn the_compute_preference_decides_which_adapter_governs_the_engine() {
+        let integrated = os_accelerator(OsKind::Gpu, OsPreference::MinimumPower, true, 1u64 << 30);
+        let discrete = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        // The report lists the integrated adapter first; the system's
+        // compute preference puts the discrete adapter ahead of it, and the
+        // first profile reported for an engine governs that engine.
+        let profiles = device_profiles(&[integrated, discrete]);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].device_bytes, 8u64 << 30);
+        let router = ComputeRouter::new(profiles, standard_policy());
+        let decision = router
+            .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
+            .unwrap();
+        // The accelerator ceiling is half of the measured 8GB.
+        assert_eq!(decision.budget_bytes, 4u64 << 30);
+    }
+
+    #[test]
+    fn the_router_routes_over_the_operating_system_report() {
+        let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
+        let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        let router = ComputeRouter::from_os_report(&[npu, gpu], standard_policy());
+        // The neural path carries quantized tensors only, so a
+        // half-precision output falls through to the graphics-compute path.
+        let half = router
+            .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
+            .unwrap();
+        assert_eq!(half.engine, graphics_engine());
+        let quantized = router
+            .route(&request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
+            .unwrap();
+        assert_eq!(quantized.engine, Engine::HexagonNpu);
+    }
+
+    #[test]
+    fn a_machine_without_accelerators_keeps_the_cpu_baseline() {
+        let router = ComputeRouter::from_os_report(&[], standard_policy());
+        let decision = router
+            .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
+            .unwrap();
+        assert_eq!(decision.engine, Engine::Cpu);
+        assert!(decision.skipped.iter().any(|skipped| {
+            skipped.engine == Engine::HexagonNpu && skipped.reason == SkipReason::NotPresent
+        }));
+    }
+
+    #[test]
+    fn a_shared_memory_pool_is_counted_once() {
+        let mut npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 0);
+        npu.unified = true;
+        let profiles = device_profiles(&[npu]);
+        assert_eq!(profiles[0].pool, MemoryPool::Unified);
+        assert_eq!(profiles[0].device_bytes, 0);
+    }
+
+    #[test]
+    fn the_operating_system_report_reads_without_failing() {
+        let report = os_accelerators();
+        for accelerator in &report {
+            // Every reported accelerator names a device and a class.
+            assert!(!accelerator.device.path.is_empty());
         }
     }
 
@@ -2937,9 +3169,14 @@ mod tests {
         for line in product.lines() {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("use ") {
+                // The operating system's accelerator report is read through
+                // the product's own operating-system crate, which lives in
+                // this repository. No crate from outside it may be named.
                 assert!(
-                    rest.starts_with("std::") || rest.starts_with("crate::"),
-                    "the import {rest:?} must come from std or the crate itself"
+                    rest.starts_with("std::")
+                        || rest.starts_with("crate::")
+                        || rest.starts_with("disc_os_ffi::"),
+                    "the import {rest:?} must come from std, the crate itself or the product's operating-system crate"
                 );
             }
         }
