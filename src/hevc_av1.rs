@@ -1,0 +1,3085 @@
+//! HEVC and AV1 bitstream headers: parameter sets, configuration records and
+//! colour signalling.
+//!
+//! Two families of picture coder are described here, both read from bytes held
+//! in memory:
+//!
+//! - HEVC, whose parameter sets travel as network abstraction layer units and
+//!   are framed for a container by a decoder configuration record;
+//! - AV1, whose parameter set travels as an open bitstream unit and is framed
+//!   for a container by a codec configuration record.
+//!
+//! The module also checks an encoded stream against the picture settings it was
+//! asked for, which is what an encoder's output needs before it is kept.
+
+use std::fmt;
+
+// ---------------------------------------------------------------------------
+// Reading bit packed fields
+// ---------------------------------------------------------------------------
+
+/// A cursor over the bit packed fields of a header.
+struct Bits<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Bits { data, position: 0 }
+    }
+
+    /// Read `count` bits, most significant first.
+    fn u(&mut self, count: usize) -> Result<u32, String> {
+        if count > 32 {
+            return Err(format!("a field of {count} bits is too wide to read"));
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *self
+                .data
+                .get(self.position / 8)
+                .ok_or_else(|| "the header ends inside a field".to_string())?;
+            let bit = (byte >> (7 - self.position % 8)) & 1;
+            value = (value << 1) | u32::from(bit);
+            self.position += 1;
+        }
+        Ok(value)
+    }
+
+    /// Read `count` bits into a wide field, most significant first.
+    fn wide(&mut self, count: usize) -> Result<u64, String> {
+        if count > 64 {
+            return Err(format!("a field of {count} bits is too wide to read"));
+        }
+        let mut value = 0u64;
+        for _ in 0..count {
+            let byte = *self
+                .data
+                .get(self.position / 8)
+                .ok_or_else(|| "the header ends inside a field".to_string())?;
+            let bit = (byte >> (7 - self.position % 8)) & 1;
+            value = (value << 1) | u64::from(bit);
+            self.position += 1;
+        }
+        Ok(value)
+    }
+
+    /// Read an exponential code.
+    fn ue(&mut self) -> Result<u32, String> {        let mut zeros = 0usize;
+        loop {
+            if self.u(1)? == 1 {
+                break;
+            }
+            zeros += 1;
+            if zeros >= 32 {
+                return Err("the exponential code is longer than its field allows".to_string());
+            }
+        }
+        if zeros == 0 {
+            return Ok(0);
+        }
+        let rest = self.u(zeros)?;
+        Ok((1u32 << zeros) - 1 + rest)
+    }
+
+    /// Read a signed exponential code.
+    fn se(&mut self) -> Result<i32, String> {
+        let code = self.ue()?;
+        let magnitude = ((code + 1) / 2) as i32;
+        if code % 2 == 1 {
+            Ok(magnitude)
+        } else {
+            Ok(-magnitude)
+        }
+    }
+
+    /// Whether any payload bit follows the current position.
+    fn more_rbsp_data(&self) -> bool {
+        let last = self.data.len() * 8;
+        if self.position >= last {
+            return false;
+        }
+        let mut end = last;
+        while end > 0 {
+            end -= 1;
+            if (self.data[end / 8] >> (7 - end % 8)) & 1 == 1 {
+                break;
+            }
+        }
+        self.position < end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload framing
+// ---------------------------------------------------------------------------
+
+/// Remove the bytes that keep a start code from appearing inside a payload.
+pub fn remove_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0usize;
+    for &byte in data {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// Insert the bytes that keep a start code from appearing inside a payload.
+pub fn insert_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 32 + 3);
+    let mut zeros = 0usize;
+    for &byte in data {
+        if zeros >= 2 && byte <= 0x03 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// The number of payload bytes that precede the trailing bits of a payload.
+fn rbsp_payload_length(data: &[u8]) -> usize {
+    for index in (0..data.len()).rev() {
+        if data[index] != 0 {
+            let lowest = data[index].trailing_zeros() as usize;
+            return (index * 8 + 14 - lowest) / 8;
+        }
+    }
+    data.len()
+}
+
+/// Read a variable length unsigned number.
+fn read_leb128(data: &[u8]) -> Result<(u64, usize), String> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for (index, &byte) in data.iter().enumerate() {
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err("the size field is longer than its field allows".to_string());
+        }
+    }
+    Err("the size field ends without a value".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// HEVC
+// ---------------------------------------------------------------------------
+
+/// The unit type of a video parameter set.
+pub const VIDEO_PARAMETER_SET: u8 = 32;
+/// The unit type of a sequence parameter set.
+pub const SEQUENCE_PARAMETER_SET: u8 = 33;
+/// The unit type of a picture parameter set.
+pub const PICTURE_PARAMETER_SET: u8 = 34;
+/// The unit type of a unit that carries supplemental information before a picture.
+pub const PREFIX_SUPPLEMENTAL_INFORMATION: u8 = 39;
+/// The unit type of a unit that carries supplemental information after a picture.
+pub const SUFFIX_SUPPLEMENTAL_INFORMATION: u8 = 40;
+
+/// The payload type that carries the mastering display colour volume.
+pub const PAYLOAD_MASTERING_DISPLAY: u8 = 137;
+/// The payload type that carries the content light level.
+pub const PAYLOAD_CONTENT_LIGHT_LEVEL: u8 = 144;
+
+/// The header that opens every HEVC network abstraction layer unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NalHeader {
+    /// The type of the unit.
+    pub unit_type: u8,
+    /// The layer the unit belongs to.
+    pub layer_id: u8,
+    /// The temporal identifier of the unit.
+    pub temporal_id: u8,
+}
+
+/// Read the header of a network abstraction layer unit.
+pub fn parse_nal_header(bytes: &[u8]) -> Result<NalHeader, String> {
+    if bytes.len() < 2 {
+        return Err("a unit header needs two bytes".to_string());
+    }
+    if bytes[0] & 0x80 != 0 {
+        return Err("the forbidden bit of the unit header is set".to_string());
+    }
+    let unit_type = (bytes[0] >> 1) & 0x3f;
+    let layer_id = ((bytes[0] & 0x01) << 5) | (bytes[1] >> 3);
+    let temporal_id = (bytes[1] & 0x07)
+        .checked_sub(1)
+        .ok_or_else(|| "the temporal identifier of the unit is zero".to_string())?;
+    Ok(NalHeader { unit_type, layer_id, temporal_id })
+}
+
+/// The profile, tier and level a parameter set carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileTierLevel {
+    /// The space the profile is defined in.
+    pub profile_space: u8,
+    /// The tier of the level.
+    pub tier_flag: u8,
+    /// The identifier of the profile.
+    pub profile_idc: u8,
+    /// The profiles the picture is compatible with.
+    pub compatibility_flags: u32,
+    /// The constraints the profile imposes.
+    pub constraint_flags: u64,
+    /// The identifier of the level.
+    pub level_idc: u8,
+}
+
+impl ProfileTierLevel {
+    /// The name of the profile.
+    pub fn profile_name(&self) -> &'static str {
+        match self.profile_idc {
+            1 => "main",
+            2 => "main-10",
+            3 => "main-still-picture",
+            4 => "range-extensions",
+            5 => "high-throughput-screen-picture",
+            6 => "multiview",
+            7 => "scalable",
+            8 => "three-dimensional",
+            _ => "unregistered",
+        }
+    }
+
+    /// The name of the level, such as "5.1".
+    pub fn level_name(&self) -> String {
+        let major = self.level_idc / 30;
+        let minor = (self.level_idc % 30) / 3;
+        format!("{major}.{minor}")
+    }
+}
+
+/// The colour description a picture carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourDescription {
+    /// The colour primaries of the picture.
+    pub primaries: u8,
+    /// The transfer characteristics of the picture.
+    pub transfer_characteristics: u8,
+    /// The matrix coefficients of the picture.
+    pub matrix_coefficients: u8,
+    /// Whether the picture covers the full range of its signal.
+    pub full_range: bool,
+}
+
+impl Default for ColourDescription {
+    /// A picture that says nothing about its colour carries the values the
+    /// standards set aside for an unspecified description.
+    fn default() -> Self {
+        ColourDescription {
+            primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            full_range: false,
+        }
+    }
+}
+
+impl ColourDescription {
+    /// The name of the primaries.
+    pub fn primaries_name(&self) -> &'static str {
+        match self.primaries {
+            1 => "bt709",
+            4 => "bt470m",
+            5 => "bt470bg",
+            6 => "bt601",
+            9 => "bt2020",
+            10 => "bt2020-constant",
+            11 => "smpte-431",
+            12 => "smpte-432",
+            22 => "jedec-p22",
+            _ => "unspecified",
+        }
+    }
+
+    /// The name of the transfer characteristics.
+    pub fn transfer_name(&self) -> &'static str {
+        match self.transfer_characteristics {
+            1 => "bt709",
+            8 => "linear",
+            13 => "srgb",
+            14 => "bt2020-10",
+            15 => "bt2020-12",
+            16 => "st2084",
+            17 => "st428",
+            18 => "hlg",
+            19 => "bt2100-pq",
+            20 => "bt2100-hlg",
+            21 => "bt2100-linear",
+            _ => "unspecified",
+        }
+    }
+
+    /// The name of the matrix coefficients.
+    pub fn matrix_name(&self) -> &'static str {
+        match self.matrix_coefficients {
+            0 => "identity",
+            1 => "bt709",
+            5 => "bt601",
+            6 => "bt601",
+            8 => "ycgco",
+            9 => "bt2020",
+            10 => "bt2020-constant",
+            _ => "unspecified",
+        }
+    }
+
+    /// Whether the picture is described in the wide colour space.
+    pub fn is_bt2020(&self) -> bool {
+        self.primaries == 9 || self.matrix_coefficients == 9 || self.matrix_coefficients == 10
+    }
+
+    /// Whether the picture is described with a high dynamic range transfer.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        matches!(self.transfer_characteristics, 16 | 18 | 19 | 20)
+    }
+}
+
+/// The window a sequence parameter set crops from its picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConformanceWindow {
+    /// The columns removed from the left of the picture.
+    pub left: u32,
+    /// The columns removed from the right of the picture.
+    pub right: u32,
+    /// The rows removed from the top of the picture.
+    pub top: u32,
+    /// The rows removed from the bottom of the picture.
+    pub bottom: u32,
+}
+
+impl ConformanceWindow {
+    /// The size of the picture once the window is applied.
+    pub fn cropped_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let horizontal = self.left.saturating_add(self.right);
+        let vertical = self.top.saturating_add(self.bottom);
+        (width.saturating_sub(horizontal), height.saturating_sub(vertical))
+    }
+}
+
+/// The fields of a video parameter set that describe a layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoParameterSet {
+    /// The identifier of the set.
+    pub id: u32,
+    /// The number of layers the picture has.
+    pub max_layers: u32,
+    /// The number of temporal layers the picture has.
+    pub max_sub_layers: u32,
+    /// Whether the temporal identifiers of the layers are nested.
+    pub temporal_id_nesting: bool,
+    /// The profile, tier and level of the picture.
+    pub profile_tier_level: ProfileTierLevel,
+    /// The highest layer identifier the picture uses.
+    pub max_layer_id: u32,
+    /// The number of layer sets the picture describes.
+    pub layer_sets: u32,
+}
+
+/// The fields of a sequence parameter set that describe the picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceParameterSet {
+    /// The identifier of the set.
+    pub id: u32,
+    /// The profile, tier and level of the picture.
+    pub profile_tier_level: ProfileTierLevel,
+    /// The chroma format of the picture: 0 for monochrome, 1 for 4:2:0, 2 for
+    /// 4:2:2 and 3 for 4:4:4.
+    pub chroma_format_idc: u32,
+    /// Whether the picture keeps its colour planes apart.
+    pub separate_colour_plane: bool,
+    /// The width of the picture in luma samples.
+    pub width: u32,
+    /// The height of the picture in luma samples.
+    pub height: u32,
+    /// The window cropped from the picture.
+    pub conformance_window: Option<ConformanceWindow>,
+    /// The bit depth of the luma samples.
+    pub bit_depth_luma: u32,
+    /// The bit depth of the chroma samples.
+    pub bit_depth_chroma: u32,
+    /// The colour description of the picture.
+    pub colour: Option<ColourDescription>,
+}
+
+impl SequenceParameterSet {
+    /// The size of the picture once the conformance window is applied.
+    pub fn display_size(&self) -> (u32, u32) {
+        match &self.conformance_window {
+            Some(window) => window.cropped_size(self.width, self.height),
+            None => (self.width, self.height),
+        }
+    }
+
+    /// Whether the picture is a high dynamic range picture in the wide colour
+    /// space.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        self.bit_depth_luma >= 10
+            && self.colour.map(|colour| colour.is_high_dynamic_range()).unwrap_or(false)
+    }
+}
+
+/// The fields of a picture parameter set that describe a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureParameterSet {
+    /// The identifier of the set.
+    pub id: u32,
+    /// The identifier of the sequence parameter set the picture uses.
+    pub sequence_parameter_set_id: u32,
+    /// Whether the picture depends on the segment of the picture before it.
+    pub dependent_slice_segments_enabled: bool,
+    /// Whether the picture output flag is present in its slice headers.
+    pub output_flag_present: bool,
+    /// The number of extra bits its slice headers carry.
+    pub extra_slice_header_bits: u32,
+    /// Whether the sign of the residual samples is hidden.
+    pub sign_data_hiding_enabled: bool,
+    /// Whether the picture carries the initialisation values of its contexts.
+    pub cabac_init_present: bool,
+    /// The number of reference pictures of the first list that are used by default.
+    pub num_ref_idx_l0_default_active_minus1: u32,
+    /// The number of reference pictures of the second list that are used by default.
+    pub num_ref_idx_l1_default_active_minus1: u32,
+    /// The initial quantisation offset of the picture.
+    pub init_qp_minus26: i32,
+    /// Whether the picture is constrained to intra prediction.
+    pub constrained_intra_pred: bool,
+    /// Whether the transform skip mode is available.
+    pub transform_skip_enabled: bool,
+    /// Whether the quantisation offset of a coding unit may vary.
+    pub cu_qp_delta_enabled: bool,
+    /// The depth the quantisation offset of a coding unit varies at.
+    pub diff_cu_qp_delta_depth: u32,
+    /// The offset applied to the quantisation offset of the blue chroma samples.
+    pub cb_qp_offset: i32,
+    /// The offset applied to the quantisation offset of the red chroma samples.
+    pub cr_qp_offset: i32,
+}
+
+/// The mastering display and light levels of a high dynamic range picture.
+///
+/// The display coordinates and the luminances are counted in units of one ten
+/// thousandth, as the carrying payload sets out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdrMetadata {
+    /// The display primaries of the mastering display, as (x, y) pairs.
+    pub display_primaries: [(u16, u16); 3],
+    /// The white point of the mastering display.
+    pub white_point: (u16, u16),
+    /// The highest luminance the mastering display reaches.
+    pub max_display_mastering_luminance: u32,
+    /// The lowest luminance the mastering display reaches.
+    pub min_display_mastering_luminance: u32,
+    /// The highest content light level of the picture.
+    pub max_content_light_level: u32,
+    /// The highest average content light level of the picture.
+    pub max_frame_average_light_level: u32,
+}
+
+impl HdrMetadata {
+    /// The highest content light level of the picture, in the units the
+    /// carrying payload counts them in.
+    pub fn max_content_light_level_in_nits(&self) -> u32 {
+        self.max_content_light_level / 10_000
+    }
+}
+
+/// Read the profile, tier and level of a parameter set.
+fn parse_profile_tier_level(
+    bits: &mut Bits,
+    max_sub_layers_minus1: u8,
+    profile_present: bool,
+) -> Result<ProfileTierLevel, String> {
+    let mut profile_tier_level = ProfileTierLevel::default();
+    if profile_present {
+        profile_tier_level.profile_space = bits.u(2)? as u8;
+        profile_tier_level.tier_flag = bits.u(1)? as u8;
+        profile_tier_level.profile_idc = bits.u(5)? as u8;
+        profile_tier_level.compatibility_flags = bits.u(32)?;
+        profile_tier_level.constraint_flags = bits.wide(48)?;
+    }
+    profile_tier_level.level_idc = bits.u(8)? as u8;
+
+    let mut sub_layer_profile_present = [false; 8];
+    let mut sub_layer_level_present = [false; 8];
+    for index in 0..max_sub_layers_minus1 as usize {
+        sub_layer_profile_present[index] = bits.u(1)? == 1;
+        sub_layer_level_present[index] = bits.u(1)? == 1;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in 0..(8 - max_sub_layers_minus1 as usize) {
+            bits.u(2)?;
+        }
+    }
+    for index in 0..max_sub_layers_minus1 as usize {
+        if sub_layer_profile_present[index] {
+            bits.u(8)?;
+            bits.u(32)?;
+            bits.u(48)?;
+        }
+        if sub_layer_level_present[index] {
+            bits.u(8)?;
+        }
+    }
+    Ok(profile_tier_level)
+}
+
+/// Read the scaling list data of a sequence parameter set.
+fn skip_scaling_list_data(bits: &mut Bits) -> Result<(), String> {
+    for size_id in 0..4usize {
+        let step = if size_id == 3 { 3 } else { 1 };
+        let mut matrix_id = 0usize;
+        while matrix_id < 6 {
+            if bits.u(1)? == 0 {
+                bits.ue()?;
+            } else {
+                if size_id > 1 {
+                    bits.se()?;
+                }
+                let count = std::cmp::min(64usize, 1usize << (4 + (size_id << 1)));
+                for _ in 0..count {
+                    bits.se()?;
+                }
+            }
+            matrix_id += step;
+        }
+    }
+    Ok(())
+}
+
+/// Read the short term reference picture sets of a sequence parameter set.
+fn skip_short_term_reference_sets(bits: &mut Bits, count: u32) -> Result<(), String> {
+    let mut negative_counts: Vec<u32> = Vec::new();
+    let mut positive_counts: Vec<u32> = Vec::new();
+    for index in 0..count {
+        let predicted = index != 0 && bits.u(1)? == 1;
+        if predicted {
+            let reference = (index - 1) as usize;
+            let total = match negative_counts.get(reference) {
+                Some(negative) => negative + positive_counts[reference],
+                None => return Err("the predicted reference set is not known".to_string()),
+            };
+            bits.u(1)?;
+            bits.ue()?;
+            for _ in 0..=total {
+                if bits.u(1)? == 0 {
+                    bits.u(1)?;
+                }
+            }
+            negative_counts.push(0);
+            positive_counts.push(0);
+        } else {
+            let negative = bits.ue()?;
+            let positive = bits.ue()?;
+            for _ in 0..negative {
+                bits.ue()?;
+                bits.u(1)?;
+            }
+            for _ in 0..positive {
+                bits.ue()?;
+                bits.u(1)?;
+            }
+            negative_counts.push(negative);
+            positive_counts.push(positive);
+        }
+    }
+    Ok(())
+}
+
+/// Read the video information of a sequence parameter set.
+fn parse_video_information(bits: &mut Bits) -> Result<Option<ColourDescription>, String> {
+    let aspect_ratio_present = bits.u(1)? == 1;
+    if aspect_ratio_present {
+        let aspect_ratio_idc = bits.u(8)?;
+        if aspect_ratio_idc == 255 {
+            bits.u(16)?;
+            bits.u(16)?;
+        }
+    }
+    if bits.u(1)? == 1 {
+        bits.u(1)?;
+    }
+    if bits.u(1)? == 1 {
+        bits.u(3)?;
+        let full_range = bits.u(1)? == 1;
+        if bits.u(1)? == 1 {
+            let primaries = bits.u(8)? as u8;
+            let transfer_characteristics = bits.u(8)? as u8;
+            let matrix_coefficients = bits.u(8)? as u8;
+            return Ok(Some(ColourDescription {
+                primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                full_range,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Read a video parameter set, up to the layer sets it describes.
+pub fn parse_video_parameter_set(nal: &[u8]) -> Result<VideoParameterSet, String> {
+    let header = parse_nal_header(nal)?;
+    if header.unit_type != VIDEO_PARAMETER_SET {
+        return Err("the unit is not a video parameter set".to_string());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = Bits::new(&rbsp);
+
+    let id = bits.u(4)?;
+    let _base_layer_internal = bits.u(1)?;
+    let _base_layer_available = bits.u(1)?;
+    let max_layers = bits.u(6)? + 1;
+    let max_sub_layers = bits.u(3)? + 1;
+    let temporal_id_nesting = bits.u(1)? == 1;
+    bits.u(16)?;
+    let profile_tier_level =
+        parse_profile_tier_level(&mut bits, (max_sub_layers - 1) as u8, true)?;
+
+    let ordering_present = bits.u(1)? == 1;
+    let start = if ordering_present { 0 } else { max_sub_layers - 1 };
+    for _ in start..max_sub_layers {
+        bits.ue()?;
+        bits.ue()?;
+        bits.ue()?;
+    }
+    let max_layer_id = bits.u(6)?;
+    let layer_sets = bits.ue()? + 1;
+    for _ in 1..layer_sets {
+        bits.u(1)?;
+        for _ in 0..=max_layer_id {
+            bits.u(1)?;
+        }
+    }
+
+    Ok(VideoParameterSet {
+        id,
+        max_layers,
+        max_sub_layers,
+        temporal_id_nesting,
+        profile_tier_level,
+        max_layer_id,
+        layer_sets,
+    })
+}
+
+/// Read a sequence parameter set.
+pub fn parse_sequence_parameter_set(nal: &[u8]) -> Result<SequenceParameterSet, String> {
+    let header = parse_nal_header(nal)?;
+    if header.unit_type != SEQUENCE_PARAMETER_SET {
+        return Err("the unit is not a sequence parameter set".to_string());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = Bits::new(&rbsp);
+
+    let _video_parameter_set_id = bits.u(4)?;
+    let max_sub_layers_minus1 = bits.u(3)? as u8;
+    let _temporal_id_nesting = bits.u(1)?;
+    let profile_tier_level = parse_profile_tier_level(&mut bits, max_sub_layers_minus1, true)?;
+
+    let id = bits.ue()?;
+    let chroma_format_idc = bits.ue()?;
+    let separate_colour_plane = if chroma_format_idc == 3 { bits.u(1)? == 1 } else { false };
+    let width = bits.ue()?;
+    let height = bits.ue()?;
+    let conformance_window = if bits.u(1)? == 1 {
+        Some(ConformanceWindow {
+            left: bits.ue()?,
+            right: bits.ue()?,
+            top: bits.ue()?,
+            bottom: bits.ue()?,
+        })
+    } else {
+        None
+    };
+    let bit_depth_luma = bits.ue()? + 8;
+    let bit_depth_chroma = bits.ue()? + 8;
+
+    let log2_max_pic_order_cnt_lsb = bits.ue()? + 4;
+    let ordering_present = bits.u(1)? == 1;
+    let start = if ordering_present { 0 } else { max_sub_layers_minus1 };
+    for _ in start..=max_sub_layers_minus1 {
+        bits.ue()?;
+        bits.ue()?;
+        bits.ue()?;
+    }
+
+    bits.ue()?;
+    bits.ue()?;
+    bits.ue()?;
+    bits.ue()?;
+    bits.ue()?;
+    bits.ue()?;
+
+    if bits.u(1)? == 1 && bits.u(1)? == 1 {
+        skip_scaling_list_data(&mut bits)?;
+    }
+    let _asymmetric_motion = bits.u(1)?;
+    let _sample_adaptive_offset = bits.u(1)?;
+    if bits.u(1)? == 1 {
+        bits.u(4)?;
+        bits.u(4)?;
+        bits.ue()?;
+        bits.ue()?;
+        bits.u(1)?;
+    }
+    let short_term_sets = bits.ue()?;
+    skip_short_term_reference_sets(&mut bits, short_term_sets)?;
+
+    if bits.u(1)? == 1 {
+        let long_term_pictures = bits.ue()?;
+        for _ in 0..long_term_pictures {
+            bits.u(log2_max_pic_order_cnt_lsb as usize)?;
+            bits.u(1)?;
+        }
+    }
+    let _temporal_mvp = bits.u(1)?;
+    let _strong_intra_smoothing = bits.u(1)?;
+    let colour = if bits.u(1)? == 1 {
+        parse_video_information(&mut bits)?
+    } else {
+        None
+    };
+
+    Ok(SequenceParameterSet {
+        id,
+        profile_tier_level,
+        chroma_format_idc,
+        separate_colour_plane,
+        width,
+        height,
+        conformance_window,
+        bit_depth_luma,
+        bit_depth_chroma,
+        colour,
+    })
+}
+
+/// Read the header of a picture parameter set, up to the quantisation offsets
+/// it carries.
+pub fn parse_picture_parameter_set(nal: &[u8]) -> Result<PictureParameterSet, String> {
+    let header = parse_nal_header(nal)?;
+    if header.unit_type != PICTURE_PARAMETER_SET {
+        return Err("the unit is not a picture parameter set".to_string());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = Bits::new(&rbsp);
+
+    let id = bits.ue()?;
+    let sequence_parameter_set_id = bits.ue()?;
+    let dependent_slice_segments_enabled = bits.u(1)? == 1;
+    let output_flag_present = bits.u(1)? == 1;
+    let extra_slice_header_bits = bits.u(3)?;
+    let sign_data_hiding_enabled = bits.u(1)? == 1;
+    let cabac_init_present = bits.u(1)? == 1;
+    let num_ref_idx_l0_default_active_minus1 = bits.ue()?;
+    let num_ref_idx_l1_default_active_minus1 = bits.ue()?;
+    let init_qp_minus26 = bits.se()?;
+    let constrained_intra_pred = bits.u(1)? == 1;
+    let transform_skip_enabled = bits.u(1)? == 1;
+    let cu_qp_delta_enabled = bits.u(1)? == 1;
+    let diff_cu_qp_delta_depth = if cu_qp_delta_enabled { bits.ue()? } else { 0 };
+    let cb_qp_offset = bits.se()?;
+    let cr_qp_offset = bits.se()?;
+
+    Ok(PictureParameterSet {
+        id,
+        sequence_parameter_set_id,
+        dependent_slice_segments_enabled,
+        output_flag_present,
+        extra_slice_header_bits,
+        sign_data_hiding_enabled,
+        cabac_init_present,
+        num_ref_idx_l0_default_active_minus1,
+        num_ref_idx_l1_default_active_minus1,
+        init_qp_minus26,
+        constrained_intra_pred,
+        transform_skip_enabled,
+        cu_qp_delta_enabled,
+        diff_cu_qp_delta_depth,
+        cb_qp_offset,
+        cr_qp_offset,
+    })
+}
+
+/// Read the high dynamic range information a supplemental unit carries.
+pub fn parse_supplemental_information(nal: &[u8]) -> Result<HdrMetadata, String> {
+    let header = parse_nal_header(nal)?;
+    if header.unit_type != PREFIX_SUPPLEMENTAL_INFORMATION
+        && header.unit_type != SUFFIX_SUPPLEMENTAL_INFORMATION
+    {
+        return Err("the unit does not carry supplemental information".to_string());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let payload_area = rbsp_payload_length(&rbsp);
+
+    let mut metadata = HdrMetadata::default();
+    let mut found = false;
+    let mut offset = 0usize;
+    while offset < payload_area {
+        let payload_type = rbsp[offset];
+        offset += 1;
+        let payload_size = if payload_type == 0 {
+            0
+        } else if payload_type < 128 {
+            if offset + 2 > payload_area {
+                return Err("the supplemental unit ends inside a payload size".to_string());
+            }
+            let size = u16::from_be_bytes([rbsp[offset], rbsp[offset + 1]]) as usize;
+            offset += 2;
+            size
+        } else {
+            if offset + 4 > payload_area {
+                return Err("the supplemental unit ends inside a payload size".to_string());
+            }
+            let size = u32::from_be_bytes([
+                rbsp[offset],
+                rbsp[offset + 1],
+                rbsp[offset + 2],
+                rbsp[offset + 3],
+            ]) as usize;
+            offset += 4;
+            size
+        };
+        if offset + payload_size > payload_area {
+            return Err("the supplemental unit ends inside a payload".to_string());
+        }
+        let payload = &rbsp[offset..offset + payload_size];
+        offset += payload_size;
+
+        match payload_type {
+            PAYLOAD_MASTERING_DISPLAY => {
+                if payload.len() < 24 {
+                    return Err("the mastering display payload is too short".to_string());
+                }
+                for index in 0..3 {
+                    let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
+                    let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
+                    metadata.display_primaries[index] = (x, y);
+                }
+                metadata.white_point = (
+                    u16::from_be_bytes([payload[12], payload[13]]),
+                    u16::from_be_bytes([payload[14], payload[15]]),
+                );
+                metadata.max_display_mastering_luminance = u32::from_be_bytes([
+                    payload[16],
+                    payload[17],
+                    payload[18],
+                    payload[19],
+                ]);
+                metadata.min_display_mastering_luminance = u32::from_be_bytes([
+                    payload[20],
+                    payload[21],
+                    payload[22],
+                    payload[23],
+                ]);
+                found = true;
+            }
+            PAYLOAD_CONTENT_LIGHT_LEVEL => {
+                if payload.len() < 8 {
+                    return Err("the content light level payload is too short".to_string());
+                }
+                metadata.max_content_light_level =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                metadata.max_frame_average_light_level =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return Err("the supplemental unit carries no high dynamic range information".to_string());
+    }
+    Ok(metadata)
+}
+
+// ---------------------------------------------------------------------------
+// HEVC configuration records
+// ---------------------------------------------------------------------------
+
+/// One array of parameter sets inside a decoder configuration record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NalArray {
+    /// The type of the units the array holds.
+    pub unit_type: u8,
+    /// Whether the array holds every unit of that type.
+    pub complete: bool,
+    /// The units themselves.
+    pub units: Vec<Vec<u8>>,
+}
+
+/// A decoder configuration record for an HEVC stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HevcConfiguration {
+    /// The profile, tier and level of the picture.
+    pub profile_tier_level: ProfileTierLevel,
+    /// The smallest number of spatial segments a picture is split into.
+    pub min_spatial_segmentation_idc: u16,
+    /// The parallelism the picture was coded with.
+    pub parallelism_type: u8,
+    /// The chroma format of the picture.
+    pub chroma_format: u8,
+    /// The bit depth of the luma samples.
+    pub bit_depth_luma: u8,
+    /// The bit depth of the chroma samples.
+    pub bit_depth_chroma: u8,
+    /// The average frame rate of the picture.
+    pub average_frame_rate: u16,
+    /// Whether the frame rate of the picture is constant.
+    pub constant_frame_rate: u8,
+    /// The number of temporal layers of the picture.
+    pub temporal_layers: u8,
+    /// Whether the temporal identifiers of the layers are nested.
+    pub temporal_id_nested: bool,
+    /// The size of the length field in front of each unit, in bytes.
+    pub nal_length_size: u8,
+    /// The parameter sets the record carries.
+    pub arrays: Vec<NalArray>,
+}
+
+/// A writer over the bit packed fields of a record.
+struct RecordBits {
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+impl RecordBits {
+    fn new() -> Self {
+        RecordBits { bytes: Vec::new(), position: 0 }
+    }
+
+    fn u(&mut self, count: usize, value: u64) {
+        for index in (0..count).rev() {
+            let bit = ((value >> index) & 1) as u8;
+            if self.position % 8 == 0 {
+                self.bytes.push(0);
+            }
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= bit << (7 - self.position % 8);
+            self.position += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Build the bytes of a decoder configuration record.
+pub fn build_hvcc(configuration: &HevcConfiguration) -> Vec<u8> {
+    let mut bits = RecordBits::new();
+    bits.u(8, 1);
+    bits.u(2, u64::from(configuration.profile_tier_level.profile_space));
+    bits.u(1, u64::from(configuration.profile_tier_level.tier_flag));
+    bits.u(5, u64::from(configuration.profile_tier_level.profile_idc));
+    bits.u(32, u64::from(configuration.profile_tier_level.compatibility_flags));
+    bits.u(48, configuration.profile_tier_level.constraint_flags);
+    bits.u(8, u64::from(configuration.profile_tier_level.level_idc));
+    bits.u(4, 0b1111);
+    bits.u(12, u64::from(configuration.min_spatial_segmentation_idc));
+    bits.u(6, 0b111111);
+    bits.u(2, u64::from(configuration.parallelism_type));
+    bits.u(6, 0b111111);
+    bits.u(8, u64::from(configuration.chroma_format));
+    bits.u(3, 0b111);
+    bits.u(5, u64::from(configuration.bit_depth_luma));
+    bits.u(3, 0b111);
+    bits.u(5, u64::from(configuration.bit_depth_chroma));
+    bits.u(2, 0b11);
+    bits.u(16, u64::from(configuration.average_frame_rate));
+    bits.u(2, u64::from(configuration.constant_frame_rate));
+    bits.u(3, u64::from(configuration.temporal_layers));
+    bits.u(1, u64::from(configuration.temporal_id_nested));
+    bits.u(2, u64::from(configuration.nal_length_size.saturating_sub(1)));
+    bits.u(8, configuration.arrays.len() as u64);
+
+    let mut bytes = bits.finish();
+    for array in &configuration.arrays {
+        let mut header = RecordBits::new();
+        header.u(1, u64::from(array.complete));
+        header.u(1, 0);
+        header.u(6, u64::from(array.unit_type));
+        header.u(16, array.units.len() as u64);
+        bytes.extend_from_slice(&header.finish());
+        for unit in &array.units {
+            let mut length = RecordBits::new();
+            length.u(16, unit.len() as u64);
+            bytes.extend_from_slice(&length.finish());
+            bytes.extend_from_slice(unit);
+        }
+    }
+    bytes
+}
+
+/// Read a decoder configuration record.
+pub fn parse_hvcc(bytes: &[u8]) -> Result<HevcConfiguration, String> {
+    if bytes.len() < 24 {
+        return Err("the decoder configuration record is too short".to_string());
+    }
+    let mut bits = Bits::new(bytes);
+    let version = bits.u(8)?;
+    if version != 1 {
+        return Err(format!("the decoder configuration record has version {version}"));
+    }
+    let profile_space = bits.u(2)? as u8;
+    let tier_flag = bits.u(1)? as u8;
+    let profile_idc = bits.u(5)? as u8;
+    let compatibility_flags = bits.u(32)?;
+    let constraint_flags = bits.wide(48)?;
+    let level_idc = bits.u(8)? as u8;
+    bits.u(4)?;
+    let min_spatial_segmentation_idc = bits.u(12)? as u16;
+    bits.u(6)?;
+    let parallelism_type = bits.u(2)? as u8;
+    bits.u(6)?;
+    let chroma_format = bits.u(8)? as u8;
+    bits.u(3)?;
+    let bit_depth_luma = bits.u(5)? as u8;
+    bits.u(3)?;
+    let bit_depth_chroma = bits.u(5)? as u8;
+    bits.u(2)?;
+    let average_frame_rate = bits.u(16)? as u16;
+    let constant_frame_rate = bits.u(2)? as u8;
+    let temporal_layers = bits.u(3)? as u8;
+    let temporal_id_nested = bits.u(1)? == 1;
+    let nal_length_size = bits.u(2)? as u8 + 1;
+    let array_count = bits.u(8)? as usize;
+
+    let mut arrays = Vec::with_capacity(array_count);
+    for _ in 0..array_count {
+        let complete = bits.u(1)? == 1;
+        bits.u(1)?;
+        let unit_type = bits.u(6)? as u8;
+        let unit_count = bits.u(16)? as usize;
+        let mut units = Vec::with_capacity(unit_count);
+        for _ in 0..unit_count {
+            let length = bits.u(16)? as usize;
+            let mut unit = vec![0u8; length];
+            for byte in unit.iter_mut() {
+                *byte = bits.u(8)? as u8;
+            }
+            units.push(unit);
+        }
+        arrays.push(NalArray { unit_type, complete, units });
+    }
+
+    Ok(HevcConfiguration {
+        profile_tier_level: ProfileTierLevel {
+            profile_space,
+            tier_flag,
+            profile_idc,
+            compatibility_flags,
+            constraint_flags,
+            level_idc,
+        },
+        min_spatial_segmentation_idc,
+        parallelism_type,
+        chroma_format,
+        bit_depth_luma,
+        bit_depth_chroma,
+        average_frame_rate,
+        constant_frame_rate,
+        temporal_layers,
+        temporal_id_nested,
+        nal_length_size,
+        arrays,
+    })
+}
+
+/// Build a decoder configuration record from the parameter sets of a picture.
+pub fn build_hvcc_from_parameter_sets(
+    video_parameter_set: &[u8],
+    sequence_parameter_set: &[u8],
+    picture_parameter_set: &[u8],
+    nal_length_size: u8,
+) -> Result<Vec<u8>, String> {
+    let sequence = parse_sequence_parameter_set(sequence_parameter_set)?;
+    let video = parse_video_parameter_set(video_parameter_set)?;
+    let mut arrays = Vec::new();
+    for (unit_type, unit) in [
+        (VIDEO_PARAMETER_SET, video_parameter_set),
+        (SEQUENCE_PARAMETER_SET, sequence_parameter_set),
+        (PICTURE_PARAMETER_SET, picture_parameter_set),
+    ] {
+        if unit.is_empty() {
+            continue;
+        }
+        arrays.push(NalArray { unit_type, complete: true, units: vec![unit.to_vec()] });
+    }
+    let configuration = HevcConfiguration {
+        profile_tier_level: sequence.profile_tier_level,
+        min_spatial_segmentation_idc: 0,
+        parallelism_type: 0,
+        chroma_format: sequence.chroma_format_idc as u8,
+        bit_depth_luma: sequence.bit_depth_luma as u8,
+        bit_depth_chroma: sequence.bit_depth_chroma as u8,
+        average_frame_rate: 0,
+        constant_frame_rate: 0,
+        temporal_layers: video.max_sub_layers as u8,
+        temporal_id_nested: video.temporal_id_nesting,
+        nal_length_size: nal_length_size.clamp(1, 4),
+        arrays,
+    };
+    Ok(build_hvcc(&configuration))
+}
+
+// ---------------------------------------------------------------------------
+// AV1
+// ---------------------------------------------------------------------------
+
+/// The type of a sequence header unit.
+pub const OBU_SEQUENCE_HEADER: u8 = 1;
+/// The type of a unit that carries metadata.
+pub const OBU_METADATA: u8 = 5;
+
+/// The metadata type that carries the content light level.
+pub const METADATA_TYPE_CONTENT_LIGHT_LEVEL: u64 = 1;
+/// The metadata type that carries the mastering display colour volume.
+pub const METADATA_TYPE_MASTERING_DISPLAY: u64 = 2;
+
+/// The header that opens every AV1 open bitstream unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObuHeader {
+    /// The type of the unit.
+    pub unit_type: u8,
+    /// Whether the unit carries an extension header.
+    pub extension: bool,
+    /// Whether the unit carries a size field.
+    pub has_size_field: bool,
+}
+
+/// Read the header of an open bitstream unit.
+pub fn parse_obu_header(bytes: &[u8]) -> Result<ObuHeader, String> {
+    if bytes.is_empty() {
+        return Err("an open bitstream unit needs a header byte".to_string());
+    }
+    let byte = bytes[0];
+    if byte & 0x80 != 0 {
+        return Err("the forbidden bit of the unit header is set".to_string());
+    }
+    Ok(ObuHeader {
+        unit_type: (byte >> 3) & 0x0f,
+        extension: byte & 0x04 != 0,
+        has_size_field: byte & 0x02 != 0,
+    })
+}
+
+/// The parts of an open bitstream unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Obu<'a> {
+    /// The header of the unit.
+    pub header: ObuHeader,
+    /// The payload of the unit.
+    pub payload: &'a [u8],
+    /// The number of bytes the unit occupies.
+    pub length: usize,
+}
+
+/// Split an open bitstream unit into its header and its payload.
+pub fn split_obu(bytes: &[u8]) -> Result<Obu<'_>, String> {
+    let header = parse_obu_header(bytes)?;
+    let mut offset = 1usize;
+    if header.extension {
+        offset += 1;
+    }
+    if header.has_size_field {
+        let (size, used) = read_leb128(&bytes[offset..])?;
+        offset += used;
+        let size = usize::try_from(size).map_err(|_| "the unit size does not fit".to_string())?;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| "the unit size does not fit".to_string())?;
+        if end > bytes.len() {
+            return Err("the unit is shorter than its size field says".to_string());
+        }
+        return Ok(Obu { header, payload: &bytes[offset..end], length: end });
+    }
+    Ok(Obu { header, payload: &bytes[offset..], length: bytes.len() })
+}
+
+/// The fields of an AV1 sequence header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceHeader {
+    /// The profile of the picture: 0 for main, 1 for high and 2 for professional.
+    pub profile: u8,
+    /// The level index of the picture.
+    pub level_index: u8,
+    /// The tier of the level.
+    pub tier: u8,
+    /// The bit depth of the picture.
+    pub bit_depth: u8,
+    /// Whether the picture has no colour channels beyond luma.
+    pub monochrome: bool,
+    /// Whether the chroma samples are subsampled horizontally.
+    pub chroma_subsampling_x: bool,
+    /// Whether the chroma samples are subsampled vertically.
+    pub chroma_subsampling_y: bool,
+    /// The position of the chroma samples.
+    pub chroma_sample_position: u8,
+    /// The colour description of the picture.
+    pub colour: Option<ColourDescription>,
+    /// The width of the picture in pixels.
+    pub width: u32,
+    /// The height of the picture in pixels.
+    pub height: u32,
+    /// The frame rate of the picture, when the unit carries timing information.
+    pub frame_rate: Option<(u32, u32)>,
+    /// Whether the picture carries film grain parameters.
+    pub film_grain_params_present: bool,
+}
+
+impl SequenceHeader {
+    /// The name of the profile.
+    pub fn profile_name(&self) -> &'static str {
+        match self.profile {
+            0 => "main",
+            1 => "high",
+            2 => "professional",
+            _ => "unregistered",
+        }
+    }
+
+    /// The name of the level, such as "5.1".
+    pub fn level_name(&self) -> String {
+        let major = self.level_index / 4 + 2;
+        let minor = self.level_index % 4;
+        format!("{major}.{minor}")
+    }
+
+    /// Whether the picture is a high dynamic range picture in the wide colour
+    /// space.
+    pub fn is_high_dynamic_range(&self) -> bool {
+        self.bit_depth >= 10
+            && self.colour.map(|colour| colour.is_high_dynamic_range()).unwrap_or(false)
+    }
+}
+
+/// Read a variable length unsigned number of bits.
+fn read_uvlc(bits: &mut Bits) -> Result<u64, String> {
+    let mut zeros = 0usize;
+    while bits.u(1)? == 0 {
+        zeros += 1;
+        if zeros >= 32 {
+            return Err("the number is longer than its field allows".to_string());
+        }
+    }
+    if zeros == 0 {
+        return Ok(0);
+    }
+    let rest = bits.u(zeros)?;
+    Ok((1u64 << zeros) - 1 + u64::from(rest))
+}
+
+/// Read the colour configuration of an AV1 sequence header.
+fn parse_colour_config(bits: &mut Bits, profile: u8) -> Result<(ColourDescription, u8, bool, bool, bool, u8), String> {
+    let high_bitdepth = bits.u(1)? == 1;
+    let bit_depth = if profile == 2 && high_bitdepth {
+        if bits.u(1)? == 1 {
+            12
+        } else {
+            10
+        }
+    } else if profile <= 2 {
+        if high_bitdepth {
+            10
+        } else {
+            8
+        }
+    } else {
+        8
+    };
+
+    let monochrome = if profile == 1 { false } else { bits.u(1)? == 1 };
+    let description_present = bits.u(1)? == 1;
+    let (primaries, transfer_characteristics, matrix_coefficients) = if description_present {
+        (bits.u(8)? as u8, bits.u(8)? as u8, bits.u(8)? as u8)
+    } else {
+        (2, 2, 2)
+    };
+
+    let (full_range, subsampling_x, subsampling_y, chroma_sample_position) = if monochrome {
+        // The monochrome branch leaves the picture before the delta flag is read.
+        let full_range = bits.u(1)? == 1;
+        (full_range, true, true, 0u8)
+    } else if primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
+        let _separate_uv_delta_q = bits.u(1)?;
+        (true, false, false, 0u8)
+    } else {
+        let full_range = bits.u(1)? == 1;
+        let (subsampling_x, subsampling_y) = if profile == 0 {
+            (true, true)
+        } else if profile == 1 {
+            (false, false)
+        } else if bit_depth == 12 {
+            let subsampling_x = bits.u(1)? == 1;
+            let subsampling_y = if subsampling_x { bits.u(1)? == 1 } else { false };
+            (subsampling_x, subsampling_y)
+        } else {
+            (true, false)
+        };
+        let chroma_sample_position = if subsampling_x && subsampling_y {
+            bits.u(2)? as u8
+        } else {
+            0u8
+        };
+        let _separate_uv_delta_q = bits.u(1)?;
+        (full_range, subsampling_x, subsampling_y, chroma_sample_position)
+    };
+
+    let colour = ColourDescription {
+        primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    };
+    Ok((
+        colour,
+        bit_depth,
+        monochrome,
+        subsampling_x,
+        subsampling_y,
+        chroma_sample_position,
+    ))
+}
+
+/// Read an AV1 sequence header.
+pub fn parse_sequence_header(obu: &[u8]) -> Result<SequenceHeader, String> {
+    let unit = split_obu(obu)?;
+    if unit.header.unit_type != OBU_SEQUENCE_HEADER {
+        return Err("the unit is not a sequence header".to_string());
+    }
+    let mut bits = Bits::new(unit.payload);
+
+    let profile = bits.u(3)? as u8;
+    let _still_picture = bits.u(1)?;
+    let reduced_still_picture_header = bits.u(1)? == 1;
+
+    let mut frame_rate = None;
+    let mut level_index = 0u8;
+    let mut tier = 0u8;
+    if reduced_still_picture_header {
+        level_index = bits.u(5)? as u8;
+    } else {
+        let timing_present = bits.u(1)? == 1;
+        if timing_present {
+            let num_units_in_display_tick = bits.u(32)?;
+            let time_scale = bits.u(32)?;
+            let equal_picture_interval = bits.u(1)? == 1;
+            let ticks_per_picture = if equal_picture_interval {
+                read_uvlc(&mut bits)? + 1
+            } else {
+                1
+            };
+            if time_scale > 0 && num_units_in_display_tick > 0 {
+                frame_rate = Some((
+                    time_scale as u32,
+                    (num_units_in_display_tick as u64 * ticks_per_picture) as u32,
+                ));
+            }
+        }
+        let decoder_model_present = bits.u(1)? == 1;
+        let mut buffer_removal_time_length = 0usize;
+        if decoder_model_present {
+            bits.u(5)?;
+            bits.u(32)?;
+            buffer_removal_time_length = bits.u(5)? as usize + 1;
+            bits.u(5)?;
+        }
+        let initial_display_delay_present = bits.u(1)? == 1;
+        let operating_points = bits.u(5)?;
+        for index in 0..=operating_points {
+            bits.u(12)?;
+            let seq_level_idx = bits.u(5)? as u8;
+            if index == 0 {
+                level_index = seq_level_idx;
+            }
+            if seq_level_idx > 7 {
+                let seq_tier = bits.u(1)? as u8;
+                if index == 0 {
+                    tier = seq_tier;
+                }
+            }
+            if decoder_model_present && bits.u(1)? == 1 {
+                bits.u(buffer_removal_time_length)?;
+                bits.u(buffer_removal_time_length)?;
+                bits.u(1)?;
+            }
+            if initial_display_delay_present {
+                bits.u(4)?;
+            }
+        }
+    }
+
+    let frame_width_bits = bits.u(4)? as usize + 1;
+    let frame_height_bits = bits.u(4)? as usize + 1;
+    let width = bits.u(frame_width_bits)? + 1;
+    let height = bits.u(frame_height_bits)? + 1;
+
+    let frame_id_numbers_present = if reduced_still_picture_header {
+        false
+    } else {
+        bits.u(1)? == 1
+    };
+    if frame_id_numbers_present {
+        bits.u(4)?;
+        bits.u(3)?;
+    }
+
+    bits.u(1)?;
+    bits.u(1)?;
+    bits.u(1)?;
+
+    if !reduced_still_picture_header {
+        bits.u(1)?;
+        bits.u(1)?;
+        bits.u(1)?;
+        bits.u(1)?;
+        let enable_order_hint = bits.u(1)? == 1;
+        if enable_order_hint {
+            bits.u(1)?;
+            bits.u(1)?;
+        }
+        let choose_screen_content_tools = bits.u(1)? == 1;
+        let force_screen_content_tools = if choose_screen_content_tools {
+            2
+        } else {
+            bits.u(1)? as u8
+        };
+        if force_screen_content_tools > 0 {
+            if bits.u(1)? == 0 {
+                bits.u(1)?;
+            }
+        }
+        if enable_order_hint {
+            bits.u(3)?;
+        }
+    }
+
+    bits.u(1)?;
+    bits.u(1)?;
+    bits.u(1)?;
+
+    let (colour, bit_depth, monochrome, subsampling_x, subsampling_y, chroma_sample_position) =
+        parse_colour_config(&mut bits, profile)?;
+    let film_grain_params_present = bits.u(1)? == 1;
+
+    Ok(SequenceHeader {
+        profile,
+        level_index,
+        tier,
+        bit_depth,
+        monochrome,
+        chroma_subsampling_x: subsampling_x,
+        chroma_subsampling_y: subsampling_y,
+        chroma_sample_position,
+        colour: Some(colour),
+        width,
+        height,
+        frame_rate,
+        film_grain_params_present,
+    })
+}
+
+/// A codec configuration record for an AV1 stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1Configuration {
+    /// The profile of the picture.
+    pub profile: u8,
+    /// The level index of the picture.
+    pub level_index: u8,
+    /// The tier of the level.
+    pub tier: u8,
+    /// The bit depth of the picture.
+    pub bit_depth: u8,
+    /// Whether the picture has no colour channels beyond luma.
+    pub monochrome: bool,
+    /// Whether the chroma samples are subsampled horizontally.
+    pub chroma_subsampling_x: bool,
+    /// Whether the chroma samples are subsampled vertically.
+    pub chroma_subsampling_y: bool,
+    /// The position of the chroma samples.
+    pub chroma_sample_position: u8,
+    /// The delay before the first picture is shown, in units of the display tick.
+    pub initial_presentation_delay: Option<u32>,
+    /// The units the record carries.
+    pub config_obus: Vec<u8>,
+}
+
+/// Build the bytes of a codec configuration record.
+pub fn build_av1c(configuration: &Av1Configuration) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(4 + configuration.config_obus.len());
+    bytes.push(0x81);
+    bytes.push((configuration.profile & 0x07) << 5 | (configuration.level_index & 0x1f));
+    let mut third = 0u8;
+    third |= (configuration.tier & 0x01) << 7;
+    third |= u8::from(configuration.bit_depth >= 10) << 6;
+    third |= u8::from(configuration.bit_depth >= 12) << 5;
+    third |= u8::from(configuration.monochrome) << 4;
+    third |= u8::from(configuration.chroma_subsampling_x) << 3;
+    third |= u8::from(configuration.chroma_subsampling_y) << 2;
+    third |= configuration.chroma_sample_position & 0x03;
+    bytes.push(third);
+    let mut fourth = 0u8;
+    if let Some(delay) = configuration.initial_presentation_delay {
+        fourth |= 0x10;
+        fourth |= (delay.saturating_sub(1).min(15)) as u8;
+    }
+    bytes.push(fourth);
+    bytes.extend_from_slice(&configuration.config_obus);
+    bytes
+}
+
+/// Read a codec configuration record.
+pub fn parse_av1c(bytes: &[u8]) -> Result<Av1Configuration, String> {
+    if bytes.len() < 4 {
+        return Err("the codec configuration record is too short".to_string());
+    }
+    if bytes[0] & 0x80 == 0 || bytes[0] & 0x7f != 1 {
+        return Err("the codec configuration record does not carry its marker".to_string());
+    }
+    let profile = bytes[1] >> 5;
+    let level_index = bytes[1] & 0x1f;
+    let tier = bytes[2] >> 7;
+    let high_bitdepth = (bytes[2] >> 6) & 0x01;
+    let twelve_bit = (bytes[2] >> 5) & 0x01;
+    let monochrome = (bytes[2] >> 4) & 0x01;
+    let chroma_subsampling_x = (bytes[2] >> 3) & 0x01;
+    let chroma_subsampling_y = (bytes[2] >> 2) & 0x01;
+    let chroma_sample_position = bytes[2] & 0x03;
+    let initial_presentation_delay_present = (bytes[3] >> 4) & 0x01;
+    let initial_presentation_delay = if initial_presentation_delay_present == 1 {
+        Some(u32::from(bytes[3] & 0x0f) + 1)
+    } else {
+        None
+    };
+    let bit_depth = if twelve_bit == 1 {
+        12
+    } else if high_bitdepth == 1 {
+        10
+    } else {
+        8
+    };
+
+    Ok(Av1Configuration {
+        profile,
+        level_index,
+        tier,
+        bit_depth,
+        monochrome: monochrome != 0,
+        chroma_subsampling_x: chroma_subsampling_x != 0,
+        chroma_subsampling_y: chroma_subsampling_y != 0,
+        chroma_sample_position,
+        initial_presentation_delay,
+        config_obus: bytes[4..].to_vec(),
+    })
+}
+
+/// Build a codec configuration record from a sequence header unit.
+pub fn build_av1c_from_sequence_header(obu: &[u8]) -> Result<Vec<u8>, String> {
+    let header = parse_sequence_header(obu)?;
+    let configuration = Av1Configuration {
+        profile: header.profile,
+        level_index: header.level_index,
+        tier: header.tier,
+        bit_depth: header.bit_depth,
+        monochrome: header.monochrome,
+        chroma_subsampling_x: header.chroma_subsampling_x,
+        chroma_subsampling_y: header.chroma_subsampling_y,
+        chroma_sample_position: header.chroma_sample_position,
+        initial_presentation_delay: None,
+        config_obus: obu.to_vec(),
+    };
+    Ok(build_av1c(&configuration))
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// One unit of an HEVC stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NalUnit {
+    /// The type of the unit.
+    pub unit_type: u8,
+    /// The bytes of the unit.
+    pub bytes: Vec<u8>,
+}
+
+/// What an HEVC stream carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HevcStream {
+    /// The units the stream holds, in the order they appear.
+    pub units: Vec<NalUnit>,
+    /// The video parameter set of the stream.
+    pub video_parameter_set: Option<VideoParameterSet>,
+    /// The sequence parameter set of the stream.
+    pub sequence_parameter_set: Option<SequenceParameterSet>,
+    /// The picture parameter set of the stream.
+    pub picture_parameter_set: Option<PictureParameterSet>,
+    /// The high dynamic range information of the stream.
+    pub hdr: Option<HdrMetadata>,
+}
+
+/// Split a stream that carries its units behind start codes.
+fn split_start_code_stream(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut index = 0usize;
+    while index + 2 < data.len() {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
+            let one = index + 2;
+            let mut begin = one;
+            while begin > 0 && data[begin - 1] == 0 {
+                begin -= 1;
+            }
+            starts.push((one, begin));
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut units = Vec::with_capacity(starts.len());
+    for (position, &(one, _begin)) in starts.iter().enumerate() {
+        let end = match starts.get(position + 1) {
+            Some(&(_, next_begin)) => next_begin,
+            None => data.len(),
+        };
+        let mut unit = &data[one + 1..end.max(one + 1)];
+        while unit.last() == Some(&0) {
+            unit = &unit[..unit.len() - 1];
+        }
+        units.push(unit.to_vec());
+    }
+    units
+}
+
+/// Read an HEVC stream that carries its units behind start codes.
+pub fn parse_hevc_stream(data: &[u8]) -> Result<HevcStream, String> {
+    let mut stream = HevcStream::default();
+    for bytes in split_start_code_stream(data) {
+        if bytes.len() < 2 {
+            continue;
+        }
+        let header = parse_nal_header(&bytes)?;
+        stream.units.push(NalUnit { unit_type: header.unit_type, bytes: bytes.clone() });
+        match header.unit_type {
+            VIDEO_PARAMETER_SET => {
+                if stream.video_parameter_set.is_none() {
+                    stream.video_parameter_set = Some(parse_video_parameter_set(&bytes)?);
+                }
+            }
+            SEQUENCE_PARAMETER_SET => {
+                if stream.sequence_parameter_set.is_none() {
+                    stream.sequence_parameter_set = Some(parse_sequence_parameter_set(&bytes)?);
+                }
+            }
+            PICTURE_PARAMETER_SET => {
+                if stream.picture_parameter_set.is_none() {
+                    stream.picture_parameter_set = Some(parse_picture_parameter_set(&bytes)?);
+                }
+            }
+            PREFIX_SUPPLEMENTAL_INFORMATION | SUFFIX_SUPPLEMENTAL_INFORMATION => {
+                if stream.hdr.is_none() {
+                    if let Ok(metadata) = parse_supplemental_information(&bytes) {
+                        stream.hdr = Some(metadata);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(stream)
+}
+
+/// One unit of an AV1 stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObuUnit {
+    /// The type of the unit.
+    pub unit_type: u8,
+    /// The bytes of the unit.
+    pub bytes: Vec<u8>,
+}
+
+/// What an AV1 stream carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1Stream {
+    /// The units the stream holds, in the order they appear.
+    pub units: Vec<ObuUnit>,
+    /// The sequence header of the stream.
+    pub sequence_header: Option<SequenceHeader>,
+    /// The high dynamic range information of the stream.
+    pub hdr: Option<HdrMetadata>,
+}
+
+/// Read an AV1 stream that carries its units one behind another.
+pub fn parse_av1_stream(data: &[u8]) -> Result<Av1Stream, String> {
+    let mut stream = Av1Stream::default();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let unit = split_obu(&data[offset..])?;
+        let unit_type = unit.header.unit_type;
+        let bytes = data[offset..offset + unit.length].to_vec();
+        stream.units.push(ObuUnit { unit_type, bytes: bytes.clone() });
+        match unit_type {
+            OBU_SEQUENCE_HEADER => {
+                if stream.sequence_header.is_none() {
+                    stream.sequence_header = Some(parse_sequence_header(&bytes)?);
+                }
+            }
+            OBU_METADATA => {
+                if stream.hdr.is_none() {
+                    if let Ok(metadata) = parse_av1_metadata(&bytes) {
+                        stream.hdr = Some(metadata);
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset += unit.length;
+    }
+    Ok(stream)
+}
+
+/// Read the high dynamic range information an AV1 metadata unit carries.
+pub fn parse_av1_metadata(obu: &[u8]) -> Result<HdrMetadata, String> {
+    let unit = split_obu(obu)?;
+    if unit.header.unit_type != OBU_METADATA {
+        return Err("the unit is not a metadata unit".to_string());
+    }
+    let (metadata_type, used) = read_leb128(unit.payload)?;
+    let payload = &unit.payload[used..];
+    let mut metadata = HdrMetadata::default();
+    match metadata_type {
+        METADATA_TYPE_CONTENT_LIGHT_LEVEL => {
+            if payload.len() < 8 {
+                return Err("the content light level payload is too short".to_string());
+            }
+            metadata.max_content_light_level = u32::from_be_bytes([
+                payload[0],
+                payload[1],
+                payload[2],
+                payload[3],
+            ]);
+            metadata.max_frame_average_light_level = u32::from_be_bytes([
+                payload[4],
+                payload[5],
+                payload[6],
+                payload[7],
+            ]);
+        }
+        METADATA_TYPE_MASTERING_DISPLAY => {
+            if payload.len() < 24 {
+                return Err("the mastering display payload is too short".to_string());
+            }
+            for index in 0..3 {
+                let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
+                let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
+                metadata.display_primaries[index] = (x, y);
+            }
+            metadata.white_point = (
+                u16::from_be_bytes([payload[12], payload[13]]),
+                u16::from_be_bytes([payload[14], payload[15]]),
+            );
+            metadata.max_display_mastering_luminance = u32::from_be_bytes([
+                payload[16],
+                payload[17],
+                payload[18],
+                payload[19],
+            ]);
+            metadata.min_display_mastering_luminance = u32::from_be_bytes([
+                payload[20],
+                payload[21],
+                payload[22],
+                payload[23],
+            ]);
+        }
+        _ => return Err("the metadata unit carries no high dynamic range information".to_string()),
+    }
+    Ok(metadata)
+}
+
+// ---------------------------------------------------------------------------
+// Checking an encoded stream
+// ---------------------------------------------------------------------------
+
+/// The picture settings an encoded stream is expected to carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpectedPicture {
+    /// The profile the encoder was asked for.
+    pub profile: Option<String>,
+    /// The level the encoder was asked for.
+    pub level: Option<String>,
+    /// The width the encoder was asked for.
+    pub width: Option<u32>,
+    /// The height the encoder was asked for.
+    pub height: Option<u32>,
+    /// The bit depth the encoder was asked for.
+    pub bit_depth: Option<u8>,
+    /// The primaries the encoder was asked for.
+    pub primaries: Option<u8>,
+    /// The transfer characteristics the encoder was asked for.
+    pub transfer_characteristics: Option<u8>,
+    /// The matrix coefficients the encoder was asked for.
+    pub matrix_coefficients: Option<u8>,
+}
+
+/// One difference between what was asked for and what the stream carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Difference {
+    /// The field that differs.
+    pub field: &'static str,
+    /// The value that was asked for.
+    pub expected: String,
+    /// The value the stream carries.
+    pub measured: String,
+}
+
+impl fmt::Display for Difference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} is {}, the stream carries {}", self.field, self.expected, self.measured)
+    }
+}
+
+/// The result of checking an encoded stream against the settings it was asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Check {
+    /// The differences that were found.
+    pub differences: Vec<Difference>,
+}
+
+impl Check {
+    /// Whether the stream carries the settings it was asked for.
+    pub fn is_clean(&self) -> bool {
+        self.differences.is_empty()
+    }
+}
+
+fn compare(
+    differences: &mut Vec<Difference>,
+    field: &'static str,
+    expected: Option<String>,
+    measured: Option<String>,
+) {
+    let (Some(expected), Some(measured)) = (expected, measured) else {
+        return;
+    };
+    if expected != measured {
+        differences.push(Difference { field, expected, measured });
+    }
+}
+
+/// Check an HEVC stream against the picture settings it was asked for.
+pub fn check_hevc_stream(data: &[u8], expected: &ExpectedPicture) -> Result<Check, String> {
+    let stream = parse_hevc_stream(data)?;
+    let sequence = stream
+        .sequence_parameter_set
+        .as_ref()
+        .ok_or_else(|| "the stream carries no sequence parameter set".to_string())?;
+    let mut differences = Vec::new();
+    compare(
+        &mut differences,
+        "profile",
+        expected.profile.clone(),
+        Some(sequence.profile_tier_level.profile_name().to_string()),
+    );
+    compare(
+        &mut differences,
+        "level",
+        expected.level.clone(),
+        Some(sequence.profile_tier_level.level_name()),
+    );
+    let (width, height) = sequence.display_size();
+    compare(&mut differences, "width", expected.width.map(|v| v.to_string()), Some(width.to_string()));
+    compare(&mut differences, "height", expected.height.map(|v| v.to_string()), Some(height.to_string()));
+    compare(
+        &mut differences,
+        "bit depth",
+        expected.bit_depth.map(|v| v.to_string()),
+        Some(sequence.bit_depth_luma.to_string()),
+    );
+    if let Some(colour) = sequence.colour {
+        compare(
+            &mut differences,
+            "primaries",
+            expected.primaries.map(|v| v.to_string()),
+            Some(colour.primaries.to_string()),
+        );
+        compare(
+            &mut differences,
+            "transfer characteristics",
+            expected.transfer_characteristics.map(|v| v.to_string()),
+            Some(colour.transfer_characteristics.to_string()),
+        );
+        compare(
+            &mut differences,
+            "matrix coefficients",
+            expected.matrix_coefficients.map(|v| v.to_string()),
+            Some(colour.matrix_coefficients.to_string()),
+        );
+    }
+    Ok(Check { differences })
+}
+
+/// Check an AV1 stream against the picture settings it was asked for.
+pub fn check_av1_stream(data: &[u8], expected: &ExpectedPicture) -> Result<Check, String> {
+    let stream = parse_av1_stream(data)?;
+    let header = stream
+        .sequence_header
+        .as_ref()
+        .ok_or_else(|| "the stream carries no sequence header".to_string())?;
+    let mut differences = Vec::new();
+    compare(
+        &mut differences,
+        "profile",
+        expected.profile.clone(),
+        Some(header.profile_name().to_string()),
+    );
+    compare(&mut differences, "level", expected.level.clone(), Some(header.level_name()));
+    compare(
+        &mut differences,
+        "width",
+        expected.width.map(|v| v.to_string()),
+        Some(header.width.to_string()),
+    );
+    compare(
+        &mut differences,
+        "height",
+        expected.height.map(|v| v.to_string()),
+        Some(header.height.to_string()),
+    );
+    compare(
+        &mut differences,
+        "bit depth",
+        expected.bit_depth.map(|v| v.to_string()),
+        Some(header.bit_depth.to_string()),
+    );
+    if let Some(colour) = header.colour {
+        compare(
+            &mut differences,
+            "primaries",
+            expected.primaries.map(|v| v.to_string()),
+            Some(colour.primaries.to_string()),
+        );
+        compare(
+            &mut differences,
+            "transfer characteristics",
+            expected.transfer_characteristics.map(|v| v.to_string()),
+            Some(colour.transfer_characteristics.to_string()),
+        );
+        compare(
+            &mut differences,
+            "matrix coefficients",
+            expected.matrix_coefficients.map(|v| v.to_string()),
+            Some(colour.matrix_coefficients.to_string()),
+        );
+    }
+    Ok(Check { differences })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer over the bit packed fields of a header, built for the tests.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        position: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter { bytes: Vec::new(), position: 0 }
+        }
+
+        fn u(&mut self, count: usize, value: u64) -> &mut Self {
+            for index in (0..count).rev() {
+                let bit = ((value >> index) & 1) as u8;
+                if self.position % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= bit << (7 - self.position % 8);
+                self.position += 1;
+            }
+            self
+        }
+
+        fn ue(&mut self, value: u32) -> &mut Self {
+            let code = value + 1;
+            let zeros = 32 - code.leading_zeros() as usize - 1;
+            for _ in 0..zeros {
+                self.u(1, 0);
+            }
+            self.u(1, 1);
+            if zeros > 0 {
+                self.u(zeros, u64::from(code) - (1u64 << zeros));
+            }
+            self
+        }
+
+        fn se(&mut self, value: i32) -> &mut Self {
+            let code = if value > 0 {
+                2 * value as u32 - 1
+            } else if value < 0 {
+                (-2 * value) as u32
+            } else {
+                0
+            };
+            self.ue(code)
+        }
+
+        fn uvlc(&mut self, value: u64) -> &mut Self {
+            let leading = 64 - (value + 1).leading_zeros() as usize - 1;
+            for _ in 0..leading {
+                self.u(1, 0);
+            }
+            self.u(1, 1);
+            if leading > 0 {
+                self.u(leading, value + 1 - (1u64 << leading));
+            }
+            self
+        }
+
+        /// Close the payload with the stop bit and its padding.
+        fn stop(&mut self) -> &mut Self {
+            let remainder = self.position % 8;
+            if remainder == 0 {
+                self.bytes.push(0x80);
+            } else {
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= 0x80 >> remainder;
+            }
+            self.position += 1;
+            self
+        }
+
+        fn finish(self) -> Vec<u8> {
+            self.bytes
+        }
+    }
+
+    /// Frame a payload as a network abstraction layer unit.
+    fn nal(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut unit = vec![unit_type << 1, 0x01];
+        unit.extend_from_slice(payload);
+        unit
+    }
+
+    /// Frame a payload as an open bitstream unit that carries its size.
+    fn obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut unit = vec![(unit_type << 3) | 0x02];
+        unit.extend_from_slice(&leb128(payload.len() as u64));
+        unit.extend_from_slice(payload);
+        unit
+    }
+
+    /// Write a number the way an open bitstream unit carries its sizes.
+    fn leb128(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Put units behind start codes, the way an elementary stream carries them.
+    fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units {
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(unit);
+        }
+        out
+    }
+
+    /// The picture the sequence parameter set describes: 1920 by 1080, ten
+    /// bits deep, in the wide colour space with a perceptual quantiser.
+        fn sequence_parameter_set() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        // The parameter set and the temporal layers it holds.
+        bits.u(4, 0);
+        bits.u(3, 0);
+        bits.u(1, 1);
+        // The profile, tier and level: the ten bit main profile at level 5.1.
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(5, 2);
+        bits.u(32, 0x6000_0000);
+        bits.u(48, 0);
+        bits.u(8, 153);
+        // The set itself and the shape of the picture.
+        bits.ue(0);
+        bits.ue(1);
+        bits.ue(1920);
+        bits.ue(1080);
+        bits.u(1, 0);
+        // The depth of the samples and the order of the pictures.
+        bits.ue(2);
+        bits.ue(2);
+        bits.ue(4);
+        bits.u(1, 1);
+        bits.ue(4);
+        bits.ue(2);
+        bits.ue(0);
+        // The blocks the picture is coded with.
+        bits.ue(3);
+        bits.ue(2);
+        bits.ue(2);
+        bits.ue(1);
+        bits.ue(2);
+        bits.ue(2);
+        // The tools the picture was coded with.
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.ue(0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        // The colour of the picture.
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(3, 5);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(8, 9);
+        bits.u(8, 16);
+        bits.u(8, 9);
+        bits.stop();
+        nal(SEQUENCE_PARAMETER_SET, &bits.finish())
+    }
+
+    /// The same picture with a window that crops its edges.
+        fn cropped_sequence_parameter_set() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        // The parameter set and the temporal layers it holds.
+        bits.u(4, 0);
+        bits.u(3, 0);
+        bits.u(1, 1);
+        // The profile, tier and level: the ten bit main profile at level 5.1.
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(5, 2);
+        bits.u(32, 0x6000_0000);
+        bits.u(48, 0);
+        bits.u(8, 153);
+        // The set itself and the shape of the picture.
+        bits.ue(0);
+        bits.ue(1);
+        bits.ue(1920);
+        bits.ue(1088);
+        bits.u(1, 1);
+        // The window that crops the top of the picture.
+        bits.ue(0);
+        bits.ue(0);
+        bits.ue(4);
+        bits.ue(0);
+        // The depth of the samples and the order of the pictures.
+        bits.ue(2);
+        bits.ue(2);
+        bits.ue(4);
+        bits.u(1, 1);
+        bits.ue(4);
+        bits.ue(2);
+        bits.ue(0);
+        // The blocks the picture is coded with.
+        bits.ue(3);
+        bits.ue(2);
+        bits.ue(2);
+        bits.ue(1);
+        bits.ue(2);
+        bits.ue(2);
+        // The tools the picture was coded with.
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.ue(0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        // The colour of the picture.
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(3, 5);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(8, 9);
+        bits.u(8, 16);
+        bits.u(8, 9);
+        bits.stop();
+        nal(SEQUENCE_PARAMETER_SET, &bits.finish())
+    }
+
+    /// The video parameter set of the picture above.
+    fn video_parameter_set() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        bits.u(4, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(6, 0);
+        bits.u(3, 0);
+        bits.u(1, 1);
+        bits.u(16, 0xffff);
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(5, 2);
+        bits.u(32, 0x6000_0000);
+        bits.u(48, 0);
+        bits.u(8, 153);
+        bits.u(1, 1);
+        bits.ue(4);
+        bits.ue(2);
+        bits.ue(0);
+        bits.u(6, 0);
+        bits.ue(0);
+        bits.stop();
+        nal(VIDEO_PARAMETER_SET, &bits.finish())
+    }
+
+    /// The picture parameter set of the picture above.
+    fn picture_parameter_set() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        bits.ue(0);
+        bits.ue(0);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(3, 2);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.ue(0);
+        bits.ue(0);
+        bits.se(-5);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.ue(2);
+        bits.se(0);
+        bits.se(-3);
+        bits.stop();
+        nal(PICTURE_PARAMETER_SET, &bits.finish())
+    }
+
+    /// A unit that carries the mastering display and the content light level.
+    fn supplemental_information() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(PAYLOAD_MASTERING_DISPLAY);
+        payload.extend_from_slice(&24u32.to_be_bytes());
+        for (x, y) in [(13250u16, 34500u16), (7500, 3000), (34000, 16000)] {
+            payload.extend_from_slice(&x.to_be_bytes());
+            payload.extend_from_slice(&y.to_be_bytes());
+        }
+        payload.extend_from_slice(&15635u16.to_be_bytes());
+        payload.extend_from_slice(&16450u16.to_be_bytes());
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.push(PAYLOAD_CONTENT_LIGHT_LEVEL);
+        payload.extend_from_slice(&8u32.to_be_bytes());
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        payload.extend_from_slice(&400u32.to_be_bytes());
+        let mut unit = insert_emulation_prevention(&payload);
+        unit.push(0x80);
+        nal(PREFIX_SUPPLEMENTAL_INFORMATION, &unit)
+    }
+
+    /// A main profile sequence header: 1920 by 1080, ten bits deep, in the wide
+    /// colour space with a perceptual quantiser.
+        fn av1_sequence_header() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        // The profile of the picture and the shape of its header.
+        bits.u(3, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        // The timing of the picture: sixty thousand units of time scale over a
+        // thousand and one units of display tick, two ticks to a picture.
+        bits.u(1, 1);
+        bits.u(32, 1001);
+        bits.u(32, 60000);
+        bits.u(1, 1);
+        bits.uvlc(1);
+        // The operating point of the picture: level 4.0.
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(5, 0);
+        bits.u(12, 0);
+        bits.u(5, 8);
+        bits.u(1, 0);
+        // The shape of the picture.
+        bits.u(4, 10);
+        bits.u(4, 10);
+        bits.u(11, 1919);
+        bits.u(11, 1079);
+        bits.u(1, 0);
+        // The tools the picture was coded with.
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(3, 6);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        // The colour of the picture.
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(8, 9);
+        bits.u(8, 16);
+        bits.u(8, 9);
+        bits.u(1, 0);
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        obu(OBU_SEQUENCE_HEADER, &bits.finish())
+    }
+
+    /// A professional profile sequence header: 3840 by 2160, twelve bits deep.
+        fn av1_professional_sequence_header() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        // The profile of the picture and the shape of its header.
+        bits.u(3, 2);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        // The picture carries no timing, no decoder model and no display delay.
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        // The operating point of the picture: level 3.0.
+        bits.u(5, 0);
+        bits.u(12, 0);
+        bits.u(5, 4);
+        // The shape of the picture.
+        bits.u(4, 11);
+        bits.u(4, 11);
+        bits.u(12, 3839);
+        bits.u(12, 2159);
+        bits.u(1, 0);
+        // The tools the picture was coded with.
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        // The colour of the picture: twelve bits deep.
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(8, 9);
+        bits.u(8, 16);
+        bits.u(8, 9);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        obu(OBU_SEQUENCE_HEADER, &bits.finish())
+    }
+
+    /// A reduced still picture sequence header.
+        fn av1_still_sequence_header() -> Vec<u8> {
+        let mut bits = BitWriter::new();
+        // The profile of the picture and the shape of its header.
+        bits.u(3, 0);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        // The level of the picture: 3.1.
+        bits.u(5, 5);
+        // The shape of the picture.
+        bits.u(4, 10);
+        bits.u(4, 10);
+        bits.u(11, 1919);
+        bits.u(11, 1079);
+        // The tools the picture was coded with.
+        bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        // The colour of the picture.
+        bits.u(1, 0);
+        bits.u(1, 0);
+        bits.u(1, 1);
+        bits.u(8, 9);
+        bits.u(8, 16);
+        bits.u(8, 9);
+        bits.u(1, 0);
+        bits.u(2, 0);
+        bits.u(1, 0);
+        bits.u(1, 0);
+        obu(OBU_SEQUENCE_HEADER, &bits.finish())
+    }
+
+    /// A metadata unit that carries the content light level of a high dynamic
+    /// range picture.
+    fn av1_metadata() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&leb128(METADATA_TYPE_CONTENT_LIGHT_LEVEL));
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        payload.extend_from_slice(&400u32.to_be_bytes());
+        obu(OBU_METADATA, &payload)
+    }
+
+    #[test]
+    fn the_emulation_prevention_byte_is_removed() {
+        assert_eq!(
+            remove_emulation_prevention(&[0x00, 0x00, 0x03, 0x01]),
+            vec![0x00, 0x00, 0x01]
+        );
+        assert_eq!(
+            remove_emulation_prevention(&[0x00, 0x00, 0x00, 0x03, 0x02]),
+            vec![0x00, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(remove_emulation_prevention(&[0x01, 0x03, 0x03]), vec![0x01, 0x03, 0x03]);
+    }
+
+    #[test]
+    fn the_emulation_prevention_byte_is_inserted() {
+        assert_eq!(
+            insert_emulation_prevention(&[0x00, 0x00, 0x01]),
+            vec![0x00, 0x00, 0x03, 0x01]
+        );
+        assert_eq!(
+            insert_emulation_prevention(&[0x00, 0x00, 0x00]),
+            vec![0x00, 0x00, 0x03, 0x00]
+        );
+    }
+
+    #[test]
+    fn the_emulation_prevention_bytes_round_trip() {
+        for payload in [
+            vec![0x00u8, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03],
+            vec![0xffu8; 16],
+            vec![0x00u8; 8],
+            vec![0x00u8, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            let framed = insert_emulation_prevention(&payload);
+            assert_eq!(remove_emulation_prevention(&framed), payload);
+        }
+    }
+
+    #[test]
+    fn the_unit_header_names_the_unit() {
+        let header = parse_nal_header(&[0x42, 0x01]).expect("the unit header reads");
+        assert_eq!(header.unit_type, SEQUENCE_PARAMETER_SET);
+        assert_eq!(header.layer_id, 0);
+        assert_eq!(header.temporal_id, 0);
+
+        let header = parse_nal_header(&[0x40, 0x0b]).expect("the unit header reads");
+        assert_eq!(header.unit_type, VIDEO_PARAMETER_SET);
+        assert_eq!(header.layer_id, 1);
+        assert_eq!(header.temporal_id, 2);
+    }
+
+    #[test]
+    fn the_unit_header_refuses_a_forbidden_bit() {
+        assert!(parse_nal_header(&[0xc2, 0x01]).is_err());
+        assert!(parse_nal_header(&[0x42]).is_err());
+        assert!(parse_nal_header(&[0x42, 0x00]).is_err());
+    }
+
+    #[test]
+    fn the_sequence_parameter_set_describes_the_picture() {
+        let parsed = parse_sequence_parameter_set(&sequence_parameter_set()).expect("the set reads");
+        assert_eq!(parsed.id, 0);
+        assert_eq!(parsed.profile_tier_level.profile_name(), "main-10");
+        assert_eq!(parsed.profile_tier_level.level_name(), "5.1");
+        assert_eq!(parsed.chroma_format_idc, 1);
+        assert!(!parsed.separate_colour_plane);
+        assert_eq!(parsed.width, 1920);
+        assert_eq!(parsed.height, 1080);
+        assert_eq!(parsed.bit_depth_luma, 10);
+        assert_eq!(parsed.bit_depth_chroma, 10);
+        assert_eq!(parsed.display_size(), (1920, 1080));
+        let colour = parsed.colour.expect("the set carries a colour description");
+        assert_eq!(colour.primaries, 9);
+        assert_eq!(colour.transfer_characteristics, 16);
+        assert_eq!(colour.matrix_coefficients, 9);
+        assert!(!colour.full_range);
+        assert!(colour.is_bt2020());
+        assert!(colour.is_high_dynamic_range());
+        assert!(parsed.is_high_dynamic_range());
+    }
+
+    #[test]
+    fn the_conformance_window_crops_the_picture() {
+        let parsed = parse_sequence_parameter_set(&cropped_sequence_parameter_set())
+            .expect("the set reads");
+        let window = parsed.conformance_window.expect("the set carries a window");
+        assert_eq!(window.top, 4);
+        assert_eq!(window.bottom, 0);
+        assert_eq!(parsed.height, 1088);
+        assert_eq!(parsed.display_size(), (1920, 1084));
+    }
+
+    #[test]
+    fn the_video_parameter_set_describes_the_layers() {
+        let parsed = parse_video_parameter_set(&video_parameter_set()).expect("the set reads");
+        assert_eq!(parsed.id, 0);
+        assert_eq!(parsed.max_layers, 1);
+        assert_eq!(parsed.max_sub_layers, 1);
+        assert!(parsed.temporal_id_nesting);
+        assert_eq!(parsed.profile_tier_level.profile_name(), "main-10");
+        assert_eq!(parsed.profile_tier_level.level_name(), "5.1");
+        assert_eq!(parsed.max_layer_id, 0);
+        assert_eq!(parsed.layer_sets, 1);
+    }
+
+    #[test]
+    fn the_picture_parameter_set_describes_the_picture() {
+        let parsed = parse_picture_parameter_set(&picture_parameter_set()).expect("the set reads");
+        assert_eq!(parsed.id, 0);
+        assert_eq!(parsed.sequence_parameter_set_id, 0);
+        assert!(parsed.dependent_slice_segments_enabled);
+        assert!(!parsed.output_flag_present);
+        assert_eq!(parsed.extra_slice_header_bits, 2);
+        assert!(parsed.sign_data_hiding_enabled);
+        assert!(parsed.cabac_init_present);
+        assert_eq!(parsed.num_ref_idx_l0_default_active_minus1, 0);
+        assert_eq!(parsed.num_ref_idx_l1_default_active_minus1, 0);
+        assert_eq!(parsed.init_qp_minus26, -5);
+        assert!(parsed.constrained_intra_pred);
+        assert!(parsed.transform_skip_enabled);
+        assert!(parsed.cu_qp_delta_enabled);
+        assert_eq!(parsed.diff_cu_qp_delta_depth, 2);
+        assert_eq!(parsed.cb_qp_offset, 0);
+        assert_eq!(parsed.cr_qp_offset, -3);
+    }
+
+    #[test]
+    fn a_parameter_set_of_the_wrong_type_is_refused() {
+        assert!(parse_sequence_parameter_set(&picture_parameter_set()).is_err());
+        assert!(parse_video_parameter_set(&sequence_parameter_set()).is_err());
+        assert!(parse_picture_parameter_set(&sequence_parameter_set()).is_err());
+    }
+
+    #[test]
+    fn a_truncated_parameter_set_is_refused() {
+        let full = sequence_parameter_set();
+        let cut = &full[..full.len() - 3];
+        assert!(parse_sequence_parameter_set(cut).is_err());
+    }
+
+    #[test]
+    fn the_supplemental_unit_carries_the_high_dynamic_range_levels() {
+        let metadata = parse_supplemental_information(&supplemental_information())
+            .expect("the unit reads");
+        assert_eq!(metadata.display_primaries[0], (13250, 34500));
+        assert_eq!(metadata.display_primaries[1], (7500, 3000));
+        assert_eq!(metadata.display_primaries[2], (34000, 16000));
+        assert_eq!(metadata.white_point, (15635, 16450));
+        assert_eq!(metadata.max_display_mastering_luminance, 1000);
+        assert_eq!(metadata.min_display_mastering_luminance, 1);
+        assert_eq!(metadata.max_content_light_level, 1000);
+        assert_eq!(metadata.max_frame_average_light_level, 400);
+        assert_eq!(metadata.max_content_light_level_in_nits(), 0);
+    }
+
+    #[test]
+    fn a_supplemental_unit_without_a_payload_is_refused() {
+        let empty = nal(PREFIX_SUPPLEMENTAL_INFORMATION, &[0x80]);
+        assert!(parse_supplemental_information(&empty).is_err());
+        let other = nal(SEQUENCE_PARAMETER_SET, &[0x80]);
+        assert!(parse_supplemental_information(&other).is_err());
+    }
+
+    #[test]
+    fn the_decoder_configuration_record_round_trips() {
+        let configuration = HevcConfiguration {
+            profile_tier_level: ProfileTierLevel {
+                profile_space: 0,
+                tier_flag: 0,
+                profile_idc: 2,
+                compatibility_flags: 0x6000_0000,
+                constraint_flags: 0,
+                level_idc: 153,
+            },
+            min_spatial_segmentation_idc: 0,
+            parallelism_type: 0,
+            chroma_format: 1,
+            bit_depth_luma: 10,
+            bit_depth_chroma: 10,
+            average_frame_rate: 0,
+            constant_frame_rate: 0,
+            temporal_layers: 1,
+            temporal_id_nested: true,
+            nal_length_size: 4,
+            arrays: vec![NalArray {
+                unit_type: SEQUENCE_PARAMETER_SET,
+                complete: true,
+                units: vec![sequence_parameter_set()],
+            }],
+        };
+        let bytes = build_hvcc(&configuration);
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1], 0b0000_0010);
+        assert_eq!(bytes[12], 153);
+        let parsed = parse_hvcc(&bytes).expect("the record reads");
+        assert_eq!(parsed, configuration);
+    }
+
+    #[test]
+    fn the_decoder_configuration_record_refuses_a_short_buffer() {
+        assert!(parse_hvcc(&[0x01; 10]).is_err());
+        let mut bytes = build_hvcc(&HevcConfiguration {
+            profile_tier_level: ProfileTierLevel {
+                profile_idc: 1,
+                level_idc: 30,
+                ..Default::default()
+            },
+            min_spatial_segmentation_idc: 0,
+            parallelism_type: 0,
+            chroma_format: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            average_frame_rate: 0,
+            constant_frame_rate: 0,
+            temporal_layers: 1,
+            temporal_id_nested: false,
+            nal_length_size: 4,
+            arrays: Vec::new(),
+        });
+        bytes[0] = 2;
+        assert!(parse_hvcc(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_decoder_configuration_record_carries_the_parameter_sets() {
+        let bytes = build_hvcc_from_parameter_sets(
+            &video_parameter_set(),
+            &sequence_parameter_set(),
+            &picture_parameter_set(),
+            4,
+        )
+        .expect("the record builds");
+        let parsed = parse_hvcc(&bytes).expect("the record reads");
+        assert_eq!(parsed.profile_tier_level.profile_name(), "main-10");
+        assert_eq!(parsed.profile_tier_level.level_name(), "5.1");
+        assert_eq!(parsed.chroma_format, 1);
+        assert_eq!(parsed.bit_depth_luma, 10);
+        assert_eq!(parsed.bit_depth_chroma, 10);
+        assert_eq!(parsed.temporal_layers, 1);
+        assert!(parsed.temporal_id_nested);
+        assert_eq!(parsed.nal_length_size, 4);
+        assert_eq!(parsed.arrays.len(), 3);
+        assert_eq!(parsed.arrays[0].unit_type, VIDEO_PARAMETER_SET);
+        assert_eq!(parsed.arrays[1].unit_type, SEQUENCE_PARAMETER_SET);
+        assert_eq!(parsed.arrays[2].unit_type, PICTURE_PARAMETER_SET);
+        assert_eq!(parsed.arrays[1].units[0], sequence_parameter_set());
+    }
+
+    #[test]
+    fn the_unit_header_of_an_open_bitstream_unit_names_the_unit() {
+        let header = parse_obu_header(&[0x0a]).expect("the unit header reads");
+        assert_eq!(header.unit_type, OBU_SEQUENCE_HEADER);
+        assert!(header.has_size_field);
+        assert!(!header.extension);
+
+        let header = parse_obu_header(&[0x28]).expect("the unit header reads");
+        assert_eq!(header.unit_type, OBU_METADATA);
+        assert!(!header.has_size_field);
+        assert!(!header.extension);
+    }
+
+    #[test]
+    fn an_open_bitstream_unit_header_refuses_a_forbidden_bit() {
+        assert!(parse_obu_header(&[0x8a]).is_err());
+        assert!(parse_obu_header(&[]).is_err());
+    }
+
+    #[test]
+    fn the_sequence_header_describes_the_picture() {
+        let parsed = parse_sequence_header(&av1_sequence_header()).expect("the header reads");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.profile_name(), "main");
+        assert_eq!(parsed.level_index, 8);
+        assert_eq!(parsed.level_name(), "4.0");
+        assert_eq!(parsed.tier, 0);
+        assert_eq!(parsed.bit_depth, 10);
+        assert!(!parsed.monochrome);
+        assert!(parsed.chroma_subsampling_x);
+        assert!(parsed.chroma_subsampling_y);
+        assert_eq!(parsed.chroma_sample_position, 0);
+        assert_eq!(parsed.width, 1920);
+        assert_eq!(parsed.height, 1080);
+        assert_eq!(parsed.frame_rate, Some((60000, 2002)));
+        assert!(!parsed.film_grain_params_present);
+        let colour = parsed.colour.expect("the header carries a colour description");
+        assert_eq!(colour.primaries, 9);
+        assert_eq!(colour.transfer_characteristics, 16);
+        assert_eq!(colour.matrix_coefficients, 9);
+        assert!(!colour.full_range);
+        assert!(parsed.is_high_dynamic_range());
+    }
+
+    #[test]
+    fn a_professional_profile_header_describes_the_picture() {
+        let parsed =
+            parse_sequence_header(&av1_professional_sequence_header()).expect("the header reads");
+        assert_eq!(parsed.profile, 2);
+        assert_eq!(parsed.profile_name(), "professional");
+        assert_eq!(parsed.level_name(), "3.0");
+        assert_eq!(parsed.bit_depth, 12);
+        assert_eq!(parsed.width, 3840);
+        assert_eq!(parsed.height, 2160);
+        assert_eq!(parsed.frame_rate, None);
+        assert!(parsed.chroma_subsampling_x);
+        assert!(parsed.chroma_subsampling_y);
+    }
+
+    #[test]
+    fn a_still_picture_header_describes_the_picture() {
+        let parsed = parse_sequence_header(&av1_still_sequence_header()).expect("the header reads");
+        assert_eq!(parsed.level_index, 5);
+        assert_eq!(parsed.level_name(), "3.1");
+        assert_eq!(parsed.width, 1920);
+        assert_eq!(parsed.height, 1080);
+        assert_eq!(parsed.frame_rate, None);
+    }
+
+    #[test]
+    fn a_unit_of_the_wrong_type_is_refused() {
+        assert!(parse_sequence_header(&obu(OBU_METADATA, &[0x00])).is_err());
+        assert!(parse_sequence_header(&[]).is_err());
+    }
+
+    #[test]
+    fn the_codec_configuration_record_round_trips() {
+        let configuration = Av1Configuration {
+            profile: 0,
+            level_index: 8,
+            tier: 0,
+            bit_depth: 10,
+            monochrome: false,
+            chroma_subsampling_x: true,
+            chroma_subsampling_y: true,
+            chroma_sample_position: 0,
+            initial_presentation_delay: Some(4),
+            config_obus: av1_sequence_header(),
+        };
+        let bytes = build_av1c(&configuration);
+        assert_eq!(bytes[0], 0x81);
+        assert_eq!(bytes[1], 0b0000_1000);
+        assert_eq!(bytes[2], 0b0100_1100);
+        assert_eq!(bytes[3], 0b0001_0011);
+        let parsed = parse_av1c(&bytes).expect("the record reads");
+        assert_eq!(parsed, configuration);
+    }
+
+    #[test]
+    fn the_codec_configuration_record_refuses_a_short_buffer() {
+        assert!(parse_av1c(&[0x81, 0x00]).is_err());
+        assert!(parse_av1c(&[0x00, 0x00, 0x00, 0x00]).is_err());
+    }
+
+    #[test]
+    fn the_codec_configuration_record_carries_the_sequence_header() {
+        let bytes =
+            build_av1c_from_sequence_header(&av1_sequence_header()).expect("the record builds");
+        let parsed = parse_av1c(&bytes).expect("the record reads");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.level_index, 8);
+        assert_eq!(parsed.bit_depth, 10);
+        assert_eq!(parsed.config_obus, av1_sequence_header());
+        let header = parse_sequence_header(&parsed.config_obus).expect("the header reads");
+        assert_eq!(header.width, 1920);
+    }
+
+    #[test]
+    fn the_hevc_stream_carries_its_parameter_sets() {
+        let stream_data = annex_b(&[
+            video_parameter_set(),
+            sequence_parameter_set(),
+            picture_parameter_set(),
+            supplemental_information(),
+        ]);
+        let stream = parse_hevc_stream(&stream_data).expect("the stream reads");
+        assert_eq!(stream.units.len(), 4);
+        assert_eq!(stream.units[0].unit_type, VIDEO_PARAMETER_SET);
+        assert_eq!(stream.units[3].unit_type, PREFIX_SUPPLEMENTAL_INFORMATION);
+        let sequence = stream.sequence_parameter_set.expect("the stream carries a set");
+        assert_eq!(sequence.width, 1920);
+        let video = stream.video_parameter_set.expect("the stream carries a set");
+        assert_eq!(video.max_sub_layers, 1);
+        let picture = stream.picture_parameter_set.expect("the stream carries a set");
+        assert_eq!(picture.init_qp_minus26, -5);
+        let hdr = stream.hdr.expect("the stream carries the levels");
+        assert_eq!(hdr.max_content_light_level, 1000);
+    }
+
+    #[test]
+    fn the_av1_stream_carries_its_sequence_header() {
+        let mut stream_data = av1_sequence_header();
+        stream_data.extend_from_slice(&av1_metadata());
+        let stream = parse_av1_stream(&stream_data).expect("the stream reads");
+        assert_eq!(stream.units.len(), 2);
+        assert_eq!(stream.units[0].unit_type, OBU_SEQUENCE_HEADER);
+        assert_eq!(stream.units[1].unit_type, OBU_METADATA);
+        let header = stream.sequence_header.expect("the stream carries a header");
+        assert_eq!(header.width, 1920);
+        let hdr = stream.hdr.expect("the stream carries the levels");
+        assert_eq!(hdr.max_content_light_level, 1000);
+        assert_eq!(hdr.max_frame_average_light_level, 400);
+    }
+
+    #[test]
+    fn an_encoded_stream_is_checked_against_the_settings_it_was_asked_for() {
+        let stream_data = annex_b(&[sequence_parameter_set()]);
+        let expected = ExpectedPicture {
+            profile: Some("main-10".to_string()),
+            level: Some("5.1".to_string()),
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(10),
+            primaries: Some(9),
+            transfer_characteristics: Some(16),
+            matrix_coefficients: Some(9),
+        };
+        let check = check_hevc_stream(&stream_data, &expected).expect("the stream checks");
+        assert!(check.is_clean(), "the stream matches: {check:?}");
+    }
+
+    #[test]
+    fn a_stream_that_differs_is_reported() {
+        let stream_data = annex_b(&[sequence_parameter_set()]);
+        let expected = ExpectedPicture {
+            profile: Some("main".to_string()),
+            level: Some("5.1".to_string()),
+            width: Some(1280),
+            height: Some(720),
+            bit_depth: Some(8),
+            primaries: Some(1),
+            transfer_characteristics: Some(1),
+            matrix_coefficients: Some(1),
+        };
+        let check = check_hevc_stream(&stream_data, &expected).expect("the stream checks");
+        assert!(!check.is_clean());
+        let fields: Vec<&str> = check.differences.iter().map(|item| item.field).collect();
+        assert!(fields.contains(&"profile"), "the profile differs: {fields:?}");
+        assert!(fields.contains(&"width"), "the width differs: {fields:?}");
+        assert!(fields.contains(&"bit depth"), "the bit depth differs: {fields:?}");
+        assert!(fields.contains(&"primaries"), "the primaries differ: {fields:?}");
+        assert!(fields.contains(&"transfer characteristics"), "the transfer differs: {fields:?}");
+        assert!(fields.contains(&"matrix coefficients"), "the matrix differs: {fields:?}");
+        assert!(!fields.contains(&"level"), "the level matches: {fields:?}");
+        let difference = &check.differences[0];
+        assert_eq!(difference.expected, "main");
+        assert_eq!(difference.measured, "main-10");
+        assert!(difference.to_string().contains("main-10"));
+    }
+
+    #[test]
+    fn an_av1_stream_is_checked_against_the_settings_it_was_asked_for() {
+        let expected = ExpectedPicture {
+            profile: Some("main".to_string()),
+            level: Some("4.0".to_string()),
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(10),
+            primaries: Some(9),
+            transfer_characteristics: Some(16),
+            matrix_coefficients: Some(9),
+        };
+        let check = check_av1_stream(&av1_sequence_header(), &expected).expect("the stream checks");
+        assert!(check.is_clean(), "the stream matches: {check:?}");
+
+        let wrong = ExpectedPicture { width: Some(1280), ..expected };
+        let check = check_av1_stream(&av1_sequence_header(), &wrong).expect("the stream checks");
+        assert!(!check.is_clean());
+        assert_eq!(check.differences.len(), 1);
+        assert_eq!(check.differences[0].field, "width");
+        assert_eq!(check.differences[0].expected, "1280");
+        assert_eq!(check.differences[0].measured, "1920");
+    }
+
+    #[test]
+    fn a_stream_without_a_parameter_set_is_refused() {
+        assert!(check_hevc_stream(&[0x00, 0x00, 0x00, 0x01, 0x00], &ExpectedPicture::default())
+            .is_err());
+        assert!(check_av1_stream(&[0x00], &ExpectedPicture::default()).is_err());
+    }
+
+    #[test]
+    fn the_level_names_follow_the_level_table() {
+        for (level_idc, name) in [
+            (30u8, "1.0"),
+            (60, "2.0"),
+            (63, "2.1"),
+            (93, "3.1"),
+            (120, "4.0"),
+            (153, "5.1"),
+            (186, "6.2"),
+            (255, "8.5"),
+        ] {
+            let profile_tier_level = ProfileTierLevel { level_idc, ..Default::default() };
+            assert_eq!(profile_tier_level.level_name(), name, "level {level_idc}");
+        }
+    }
+
+    #[test]
+    fn the_profile_names_follow_the_profile_table() {
+        for (profile_idc, name) in [
+            (1u8, "main"),
+            (2, "main-10"),
+            (3, "main-still-picture"),
+            (4, "range-extensions"),
+            (6, "multiview"),
+            (7, "scalable"),
+            (8, "three-dimensional"),
+            (99, "unregistered"),
+        ] {
+            let profile_tier_level = ProfileTierLevel { profile_idc, ..Default::default() };
+            assert_eq!(profile_tier_level.profile_name(), name, "profile {profile_idc}");
+        }
+    }
+
+    #[test]
+    fn the_colour_names_follow_the_standard() {
+        let colour = ColourDescription {
+            primaries: 9,
+            transfer_characteristics: 16,
+            matrix_coefficients: 9,
+            full_range: false,
+        };
+        assert_eq!(colour.primaries_name(), "bt2020");
+        assert_eq!(colour.transfer_name(), "st2084");
+        assert_eq!(colour.matrix_name(), "bt2020");
+        assert!(colour.is_bt2020());
+        assert!(colour.is_high_dynamic_range());
+
+        let narrow = ColourDescription {
+            primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            full_range: true,
+        };
+        assert_eq!(narrow.primaries_name(), "bt709");
+        assert_eq!(narrow.transfer_name(), "bt709");
+        assert_eq!(narrow.matrix_name(), "bt709");
+        assert!(!narrow.is_bt2020());
+        assert!(!narrow.is_high_dynamic_range());
+
+        let unspecified = ColourDescription::default();
+        assert_eq!(unspecified.primaries_name(), "unspecified");
+        assert_eq!(unspecified.transfer_name(), "unspecified");
+        assert_eq!(unspecified.matrix_name(), "unspecified");
+    }
+
+    #[test]
+    fn the_metadata_unit_carries_the_content_light_level() {
+        let metadata = parse_av1_metadata(&av1_metadata()).expect("the metadata reads");
+        assert_eq!(metadata.max_content_light_level, 1000);
+        assert_eq!(metadata.max_frame_average_light_level, 400);
+    }
+
+    #[test]
+    fn the_metadata_unit_carries_the_mastering_display() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&leb128(METADATA_TYPE_MASTERING_DISPLAY));
+        for (x, y) in [(13250u16, 34500u16), (7500, 3000), (34000, 16000)] {
+            payload.extend_from_slice(&x.to_be_bytes());
+            payload.extend_from_slice(&y.to_be_bytes());
+        }
+        payload.extend_from_slice(&15635u16.to_be_bytes());
+        payload.extend_from_slice(&16450u16.to_be_bytes());
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        let metadata =
+            parse_av1_metadata(&obu(OBU_METADATA, &payload)).expect("the metadata reads");
+        assert_eq!(metadata.display_primaries[0], (13250, 34500));
+        assert_eq!(metadata.display_primaries[1], (7500, 3000));
+        assert_eq!(metadata.display_primaries[2], (34000, 16000));
+        assert_eq!(metadata.white_point, (15635, 16450));
+        assert_eq!(metadata.max_display_mastering_luminance, 1000);
+        assert_eq!(metadata.min_display_mastering_luminance, 1);
+    }
+
+    #[test]
+    fn a_metadata_unit_of_the_wrong_type_is_refused() {
+        assert!(parse_av1_metadata(&av1_sequence_header()).is_err());
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&leb128(METADATA_TYPE_CONTENT_LIGHT_LEVEL));
+        payload.extend_from_slice(&1000u32.to_be_bytes());
+        assert!(parse_av1_metadata(&obu(OBU_METADATA, &payload)).is_err());
+    }
+
+    #[test]
+    fn an_open_bitstream_unit_splits_into_its_parts() {
+        let unit = obu(OBU_SEQUENCE_HEADER, &[1, 2, 3]);
+        let split = split_obu(&unit).expect("the unit splits");
+        assert_eq!(split.header.unit_type, OBU_SEQUENCE_HEADER);
+        assert!(split.header.has_size_field);
+        assert!(!split.header.extension);
+        assert_eq!(split.payload, &[1, 2, 3]);
+        assert_eq!(split.length, unit.len());
+        assert!(split_obu(&unit[..unit.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn an_open_bitstream_unit_with_an_extension_is_split() {
+        let mut unit = vec![(OBU_SEQUENCE_HEADER << 3) | 0x06];
+        unit.push(0xaa);
+        unit.extend_from_slice(&leb128(2));
+        unit.extend_from_slice(&[7, 8]);
+        let split = split_obu(&unit).expect("the unit splits");
+        assert!(split.header.extension);
+        assert!(split.header.has_size_field);
+        assert_eq!(split.payload, &[7, 8]);
+        assert_eq!(split.length, unit.len());
+    }
+
+    #[test]
+    fn a_truncated_sequence_header_is_refused() {
+        let full = av1_sequence_header();
+        assert!(parse_sequence_header(&full[..full.len() - 2]).is_err());
+    }
+}

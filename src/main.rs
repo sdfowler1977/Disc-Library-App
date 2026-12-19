@@ -32,6 +32,8 @@ mod bdmv_reader;
 #[allow(dead_code)]
 mod disc_identity;
 mod file_intake;
+#[allow(dead_code)]
+mod hevc_av1;
 mod hw_encoder_tuning;
 mod reliability;
 #[cfg(windows)] mod media;
