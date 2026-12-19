@@ -335,16 +335,27 @@ fn d15_decode(code: u32) -> [i32; 3] {
     [(code / 25) as i32 - 2, ((code % 25) / 5) as i32 - 2, (code % 5) as i32 - 2]
 }
 
+/// The exponent the generated coefficients start from.
+///
+/// The exponent carries the size of a coefficient, so it sets the level of
+/// the sound the stream decodes to. This base puts a playing track at a
+/// programme level: the coefficients come out large enough for the sound to
+/// be heard and measured, and small enough that the samples the transform
+/// produces stay clear of the limit of the format.
+const EXPONENT_BASE: i32 = 3;
+
 fn channel_exponents(role: Ac3Role, ch: usize, blk: usize, frame: usize) -> Vec<u8> {
     let end = end_mant_for(CHBWCOD);
     let mut e = vec![0u8; end];
+    let role_off = if role == Ac3Role::Commentary { 1 } else { 0 };
     for (bin, v) in e.iter_mut().enumerate() {
-        let base = 12 + (bin / 32) as i32 + (ch as i32 % 2);
-        let wobble = (((bin / 8) + blk / 3 + frame) % 3) as i32 - 1;
-        let role_off = if role == Ac3Role::Commentary { 1 } else { 0 };
-        // The exponents move with the frame, so a track that is playing
-        // writes frames that differ from one another.
-        *v = (base + wobble + role_off).clamp(0, 15) as u8;
+        let base = EXPONENT_BASE + (bin / 32) as i32 + (ch as i32 % 2);
+        let wobble = (((bin / 8) + blk / 3 + frame + role_off) % 3) as i32 - 1;
+        // The exponents move with the frame and with the role, so a track
+        // that is playing writes frames that differ from one another. The
+        // role moves the wobble and not the base, so every track of the disc
+        // sits at the same level.
+        *v = (base + wobble).clamp(0, 15) as u8;
     }
     e[0] = e[0].min(15);
     // keep D15 deltas within range: smooth by construction? enforce adjacency
@@ -1171,6 +1182,34 @@ mod tests {
                     file.write_all(&sample.to_le_bytes()).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_generated_track_carries_sound_at_a_programme_level() {
+        for role in [Ac3Role::Main, Ac3Role::Commentary] {
+            let stream = generate_ac3_stream(8, role);
+            let pcm = decode_pcm(&stream).expect("the generated stream decodes");
+            let peak = pcm
+                .planes
+                .iter()
+                .map(|plane| {
+                    plane
+                        .iter()
+                        .map(|sample| i32::from(*sample).abs())
+                        .max()
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                peak > 1_000,
+                "a playing track must be audible, {role:?} measured a peak of {peak}"
+            );
+            assert!(
+                peak < 32_000,
+                "a playing track must stay clear of the limit of the format, {role:?} measured a peak of {peak}"
+            );
         }
     }
 
