@@ -85,6 +85,32 @@ pub const VIDEO_VC1: u32 = 0x3156_4357; // 'WVC1'
 pub const VIDEO_CINEPAK: u32 = 0x6469_7663; // 'cvid'
 pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
 
+/// The name a codec is known by.
+///
+/// A codec the pipeline does not know has no name, so a source is never
+/// described by a name that was guessed.
+pub fn codec_name(code: u32) -> &'static str {
+    match code {
+        VIDEO_H264 => "h264",
+        VIDEO_MPEG2 => "mpeg2video",
+        VIDEO_MPEG1 => "mpeg1video",
+        VIDEO_BINK => "bink",
+        VIDEO_SMACKER => "smacker",
+        VIDEO_DV => "dv",
+        VIDEO_FLV => "flv",
+        VIDEO_H263 => "h263",
+        VIDEO_VP6 => "vp6",
+        VIDEO_MJPEG => "mjpeg",
+        VIDEO_MPEG4 => "mpeg4",
+        VIDEO_VC1 => "vc1",
+        VIDEO_CINEPAK => "cvid",
+        VIDEO_INDEO => "iv32",
+        AUDIO_AAC => "aac",
+        AUDIO_AC3 => "ac3",
+        _ => "",
+    }
+}
+
 /// Read the first bytes of a file so the container can be recognised.
 fn head(path: &Path, count: usize) -> R<Vec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;

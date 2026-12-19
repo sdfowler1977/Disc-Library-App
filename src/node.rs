@@ -6,23 +6,20 @@ use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
-#[cfg(windows)] #[allow(dead_code)] mod media;
-#[cfg(windows)] use restoration as quality;
+#[allow(dead_code)] mod media_pipeline;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};
 use serde_json::{json, Value as V};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 #[derive(Clone, Default)]
 struct Task {
@@ -60,86 +57,40 @@ fn load_node_extra() -> overrides::ExtraSettings {
     }
     ex
 }
-fn engine(key:&str,default:&str)->PathBuf {
-    let ex = load_node_extra();
-    let r = overrides::resolve_engine(key, &ex);
-    if !r.value.is_empty() {
-        let p = PathBuf::from(&r.value);
-        if p.is_absolute() { return p; }
-    }
-    if let Ok(exe)=env::current_exe(){
-        if let Ok(data)=fs::read_to_string(exe.with_file_name("DVD engines.txt")){
-            let lines: Vec<String> = data.lines().map(str::to_owned).collect();
-            if let Some(p)=overrides::engines_alias_value(&lines, key).map(|(_, v)|PathBuf::from(v)).filter(|p|p.is_absolute()){return p}
-        }
-        if cfg!(windows) {return exe.with_file_name(format!("{default}.exe"))}
-    }
-    PathBuf::from("/usr/bin").join(default)
-}
-fn codec(path:&Path)->Command{
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        let mut cmd=Command::new(path);
-        cmd.creation_flags(0x08000000);
-        cmd
-    }
-    #[cfg(not(windows))] { Command::new(path) }
-}
+/// Read what an uploaded movie holds.
+///
+/// The container and the elementary stream headers are read directly, so no
+/// external program is started and no format is refused by name. Every
+/// container the library holds is recognised, the older ones included.
 fn probe(p: &Path) -> R<V> {
-    let tool=engine("DISC_FFPROBE","ffprobe");
-    #[cfg(windows)]
-    if !tool.is_file(){
-        let i=media::probe(p)?;
-        let duration=i.ticks as f64/1e7;
-        if duration<=0. || duration>86400. || i.fps.1==0{return Err("Invalid media clock".into())}
-        let mut x=i.size.0 as u64*i.par.0 as u64;
-        let mut y=i.size.1 as u64*i.par.1 as u64;
-        let (mut a,mut b)=(x,y);
-        while b!=0{(a,b)=(b,a%b)}
-        x/=a.max(1);y/=a.max(1);
-        return Ok(json!({"width":i.size.0,"height":i.size.1,"duration":duration,
-            "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}"),
-            "video":if i.video==0x34363248{"h264".to_owned()}else{format!("{:08x}",i.video)},
-            "audio":if i.audio==0x1610{"aac".to_owned()}else{format!("{:04x}",i.audio)}}))
+    let i = crate::media_pipeline::probe(p)?;
+    if i.video == 0 {
+        return Err("No video".into());
     }
-    let r = codec(&tool)
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-format_whitelist",
-            "mov,matroska,webm,mpeg,mpegts,avi,asf",
-            "-show_streams",
-            "-show_format",
-            "-of",
-            "json",
-        ])
-        .arg(p)
-        .output()
-        .s()?;
-    if !r.status.success() {
-        return Err("Cannot probe uploaded movie".into());
+    if i.audio == 0 {
+        return Err("No audio".into());
     }
-    let v: V = serde_json::from_slice(&r.stdout).s()?;
-    let streams = v["streams"].as_array().ok_or("Missing streams")?;
-    let find = |k: &str| streams.iter().find(|v| v["codec_type"] == k);
-    let video = find("video").ok_or("No video")?;
-    let audio = find("audio").ok_or("No audio")?;
-    let dur = field(&v["format"], "duration")?.parse::<f64>().s()?;
-    if !dur.is_finite() || dur <= 0. || dur > 86400. {
+    let duration = i.ticks as f64 / 1e7;
+    if !duration.is_finite() || duration <= 0. || duration > 86400. {
         return Err("Invalid duration".into());
     }
-    Ok(
-        json!({"width":video["width"],"height":video["height"],"video":video["codec_name"],"audio":audio["codec_name"],"duration":dur,"frame_rate":video["avg_frame_rate"],"aspect":video["display_aspect_ratio"]}),
-    )
-}
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+    let mut x = i.par.0 as u64;
+    let mut y = i.par.1 as u64;
+    let (mut a, mut b) = (x, y);
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
+    x /= a.max(1);
+    y /= a.max(1);
+    let video = crate::media_pipeline::source::codec_name(i.video);
+    let audio = crate::media_pipeline::source::codec_name(i.audio);
+    if video.is_empty() || audio.is_empty() {
+        return Err("Unsupported source format".into());
+    }
+    Ok(
+        json!({"width":i.size.0,"height":i.size.1,"video":video,"audio":audio,"duration":duration,
+            "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}")}),
+    )
 }
 static LANES: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
 fn process(
@@ -150,7 +101,7 @@ fn process(
     weights: &Path,
 ) -> R<()> {
     let mode = field(params, "engine")?;
-    let quality=quality_request(params)?;
+    let quality = quality_request(params)?;
     let device = field(params, "device")?;
     let lane = match device {
         "cuda:0" => 1,
@@ -164,187 +115,86 @@ fn process(
         }
         thread::sleep(Duration::from_millis(250))
     };
-    let ffmpeg=engine("DISC_FFMPEG","ffmpeg");
-    if !ffmpeg.is_file(){return Err("Configure DISC_FFMPEG on the worker".into())}
-    let i = probe(input)?;
-    let w = number(&i, "width")?;
-    let h = number(&i, "height")?;
-    let ow = number(params, "width")?;
-    let oh = number(params, "height")?;
+    let info = crate::media_pipeline::probe(input)?;
+    let w = info.size.0;
+    let h = info.size.1;
+    let ow = number(params, "width")? as u32;
+    let oh = number(params, "height")? as u32;
     let neural = mode == "realesrgan";
     if w * h > if neural { 2304000 } else { 9000000 } {
         return Err("Input exceeds this engine's memory limit".into());
     }
-    let fps = field(&i, "frame_rate")?;
-    let (n, d) = fps.split_once('/').ok_or("Frame rate")?;
-    let rate = n.parse::<f64>().s()? / d.parse::<f64>().s()?;
+    let rate = f64::from(info.fps.0) / f64::from(info.fps.1.max(1));
     if !(1.0..=120.0).contains(&rate) {
         return Err("Unsupported frame rate".into());
     }
-    let duration = i["duration"].as_f64().unwrap();
+    let duration = info.ticks as f64 / 1e7;
     let dest = dir.join("pending.mp4");
-    let log = fs::File::create_new(dir.join("engine.log")).s()?;
-    let pix = if neural { "rgb24" } else { "yuv420p" };
-    let mut vf = format!("fps={fps}");
-    if quality.cleanup() {
-        let block=if w>=320 && h>=240 {restoration::calibrate(&ffmpeg,input,24)?}else{0};
+
+    // The strength of the deblocker is measured on the source itself, so the
+    // clean-up matches the picture it is applied to.
+    let block = if quality.cleanup() && w >= 320 && h >= 240 {
         task.check()?;
-        vf=format!("bwdif=mode=send_frame:parity=auto:deint=interlaced,{}{vf}",quality.prefilter(1.25,1.1,1.8,0.007,block));
-    }
-    if !neural{
-        let kernel=if quality.cleanup(){quality.kernel()}else{"lanczos"};
-        vf+=&format!(",scale={ow}:{oh}:flags={kernel},setsar=1");
-        if mode=="adaptive" && quality.cleanup() && !quality.grain(){vf+=",cas=strength=0.12:planes=1";}
-    }
-    let mut dec = codec(&ffmpeg);
-    dec.arg("-xerror");
-    dec.args([
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-threads",
-        "3",
-        "-filter_threads",
-        "3",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-format_whitelist",
-        "mov,matroska,webm,mpeg,mpegts,avi,asf",
-        "-i",
-    ])
-    .arg(input)
-    .args([
-        "-map",
-        "0:v:0",
-        "-an",
-        "-vf",
-        &vf,
-        "-threads",
-        "2",
-        "-pix_fmt",
-        pix,
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ]);
-    let mut decoder = Process(
-        dec.stdin(Stdio::null())
-            .stderr(log.try_clone().s()?)
-            .stdout(Stdio::piped())
-            .spawn()
-            .s()?,
-    );
-    let sr_model = if neural {
+        crate::media_pipeline::calibrate_block(input)?
+    } else {
+        0
+    };
+    let cleanup = quality.cleanup_for(1.25, 1.1, 1.8, 0.007, block, 0.12, true);
+
+    // The neural engine raises the picture before it is encoded.
+    let mut model = if neural {
         Some(sr_engine::SrModel::load(weights)?)
     } else {
         None
     };
-    let mut frame_in = decoder.0.stdout.take().unwrap();
-    let mut enc = codec(&ffmpeg);
-    enc.args([
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-filter_threads",
-        "3",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        pix,
-        "-s",
-        &format!("{ow}x{oh}"),
-        "-r",
-        fps,
-        "-i",
-        "pipe:0",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-format_whitelist",
-        "mov,matroska,webm,mpeg,mpegts,avi,asf",
-        "-i",
-    ])
-    .arg(input)
-    .args(["-map", "0:v:0", "-map", "1:a:0", "-pix_fmt", "yuv420p"]);
-    if params.get("bitrate").is_some(){
-        quality.apply_encoder(&mut enc,restoration::Encoder::Cpu,oh as u32,false);
-    }else{enc.args(["-c:v","libx264","-preset","fast","-crf","17"]);}
-    enc.args([
-        "-threads",
-        "4",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        "-n",
-    ])
-    .arg(&dest);
-    let mut encoder = Process(
-        enc.stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .s()?,
-    );
-    let mut pipe = encoder.0.stdin.take().unwrap();
-    let mut buf = vec![0u8; if neural { (w * h * 3) as usize } else { (ow * oh * 3 / 2) as usize }];
-    let mut f = detail::Filter::default();
-    let mut count = 0usize;
-    let mut last = Instant::now();
-    task.update("Converting", 0., mode);
-    loop {
+    let mut raise = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
+        match model.as_mut() {
+            Some(model) => model.upscale_rgb24(rgb, sw, sh, tw, th),
+            None => Ok(rgb.to_vec()),
+        }
+    };
+    let mut progress = |fraction: f32| -> R<()> {
         task.check()?;
-        let n = frame_in.read(&mut buf).s()?;
-        if n == 0 {
-            break;
-        }
-        frame_in.read_exact(&mut buf[n..]).s()?;
-        if let Some(ref model) = sr_model {
-            let upscaled = model.upscale_rgb24(&buf, w as usize, h as usize, ow as usize, oh as usize)?;
-            pipe.write_all(&upscaled).s()?;
-        } else {
-            if mode == "adaptive" && !quality.cleanup() {
-                f.process(&mut buf, ow as usize, oh as usize)?
-            }
-            pipe.write_all(&buf).s()?;
-        }
-        count += 1;
-        if last.elapsed().as_millis() > 200 {
-            task.update("Converting", count as f64 / (duration * rate), mode);
-            last = Instant::now()
-        }
-    }
-    drop(pipe);
-    drop(frame_in);
-    if !decoder.0.wait().s()?.success() || !encoder.0.wait().s()?.success() || count == 0 {
-        return Err("Check the job's engine.log. Video pipeline failed.".into());
-    }
+        task.update("Converting", (fraction as f64 * 0.98).min(0.98), mode);
+        Ok(())
+    };
+    let mut request = crate::media_pipeline::EncodeRequest {
+        source: input,
+        output: &dest,
+        height: 0,
+        bitrate_kbps: quality.kbps(oh as u32, false),
+        tags: crate::media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup,
+        deinterlace: Some(crate::media_pipeline::deinterlace::Parity::Auto),
+        resampler: quality.kernel(),
+        frame_rate: Some((info.fps.0.max(1), info.fps.1.max(1))),
+        target: Some((ow, oh)),
+        detail: mode == "adaptive" && !quality.cleanup(),
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
+        neural: if neural { Some(&mut raise) } else { None },
+        progress: &mut progress,
+    };
+    task.update("Converting", 0., mode);
+    crate::media_pipeline::transcode(&mut request)?;
     task.check()?;
     task.update("Verifying", 0.995, mode);
     let out = probe(&dest)?;
     if out["width"] != ow
         || out["height"] != oh
-        || out["audio"] != "aac"
+        || out["audio"] != crate::media_pipeline::source::codec_name(info.audio)
         || out["video"] != "h264"
         || (out["duration"].as_f64().unwrap_or(0.) - duration).abs() > 1.0
-        || ((count as f64 / rate) - duration).abs() > 1.0
     {
         return Err("Result failed validation".into());
     }
-    let progress=dir.join("decode.txt");
-    let mut check=Process(codec(&ffmpeg)
-        .args(["-nostdin","-v","error","-xerror","-threads","3","-progress"]).arg(&progress)
-        .arg("-i").arg(&dest).args(["-map","0:v:0","-map","0:a:0","-fps_mode","passthrough","-f","null","-"])
-        .stderr(fs::OpenOptions::new().append(true).open(dir.join("engine.log")).s()?).spawn().s()?);
-    loop{task.check()?;if let Some(exit)=check.0.try_wait().s()?{
-        if !exit.success(){return Err("Full movie decode failed".into())}break
-    }thread::sleep(Duration::from_millis(150))}
-    let log=fs::read_to_string(&progress).s()?;
-    if !log.trim_end().ends_with("progress=end") || log.lines().rev().find_map(|l|l.strip_prefix("frame=")?.trim().parse::<u64>().ok())!=Some(count as u64){
-        return Err("Output picture count mismatch".into())
+    // The whole picture is decoded again, so a file that holds only a part of
+    // the film is refused.
+    let pictures = crate::media_pipeline::analysis::count_decoded_frames(&dest)?;
+    if pictures == 0 || ((pictures as f64 / rate) - duration).abs() > 1.0 {
+        return Err("Output picture count mismatch".into());
     }
     task.check()?;
     let _ = mp4_mux::probe_mp4(&dest)?;

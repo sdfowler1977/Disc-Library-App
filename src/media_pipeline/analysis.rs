@@ -175,7 +175,70 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
 /// The number of pictures is returned. A file that cannot be decoded is
 /// reported, so a file that was never finished is not counted as finished.
 pub fn count_decoded_frames(path: &Path) -> R<u64> {
-    Ok(decode_video(path)?.frames.len() as u64)
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The file has no picture track")?;
+    if video.codec != "avc1" {
+        return Err("The file does not hold H.264 video".into());
+    }
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let mut count = 0u64;
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        decoder.decode_avcc_sample(&sample)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Count the pictures a file holds by reading its track table.
+///
+/// The count comes from the table of the picture track, so it is cheap and
+/// it works for every codec.
+pub fn count_pictures(path: &Path) -> R<u64> {
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The file has no picture track")?;
+    Ok(video.sizes.len() as u64)
+}
+
+/// The digest of a Dolby Digital track, taken over the frames it holds.
+///
+/// The frames are read as they stand, so a track that was carried across
+/// unchanged is recognised as the same sound.
+pub fn ac3_digest(data: &[u8]) -> String {
+    let split = super::ac3::split_syncframes(data);
+    let mut frames = Vec::new();
+    for frame in &split.frames {
+        frames.extend_from_slice(frame);
+    }
+    super::ps::audio_digest(&frames)
+}
+
+/// The digest of every sound track a file holds.
+///
+/// The samples of each track are read back from the file and hashed as they
+/// stand, so a track that was carried across unchanged is recognised as the
+/// same sound.
+pub fn audio_track_digests(path: &Path) -> R<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    let tracks = mp4::read_tracks(path)?;
+    let mut out = Vec::new();
+    for track in tracks.iter().filter(|t| !t.is_video()) {
+        let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+        let mut hasher = Sha256::new();
+        for index in 0..track.sizes.len() {
+            let sample = mp4::read_sample(&mut file, track, index)?;
+            hasher.update(&sample);
+        }
+        out.push(format!("SHA256={:x}", hasher.finalize()));
+    }
+    Ok(out)
 }
 
 /// The small gray pictures at the end of a file.
@@ -183,10 +246,30 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
 /// The file is decoded and the last pictures are made small and gray, which
 /// is what the ending check reads.
 pub fn gray_tail(path: &Path, count: usize, width: usize, height: usize) -> R<Vec<u8>> {
-    let track = decode_video(path)?;
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The file has no picture track")?;
+    if video.codec != "avc1" {
+        return Err("The file does not hold H.264 video".into());
+    }
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    // Only the last pictures are held, so a long film does not have to fit
+    // in memory to have its ending looked at.
+    let mut kept: std::collections::VecDeque<super::h264::DecodedYuvFrame> =
+        std::collections::VecDeque::with_capacity(count.max(1) + 1);
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        let frame = decoder.decode_avcc_sample(&sample)?;
+        kept.push_back(frame);
+        if kept.len() > count {
+            kept.pop_front();
+        }
+    }
     let mut out = Vec::new();
-    let start = track.frames.len().saturating_sub(count);
-    for frame in &track.frames[start..] {
+    for frame in &kept {
         out.extend_from_slice(&gray_plane(
             &frame.y,
             frame.width,
@@ -196,6 +279,206 @@ pub fn gray_tail(path: &Path, count: usize, width: usize, height: usize) -> R<Ve
         ));
     }
     Ok(out)
+}
+
+/// Decode the pictures of a program stream, handing them out one at a time.
+///
+/// The reading starts at the given byte of the source, so a part of a film
+/// can be looked at on its own. The callback is given each picture and
+/// returns false to stop the reading.
+pub fn program_pictures(
+    path: &Path,
+    offset: u64,
+    mut picture: impl FnMut(&super::mpeg2::DecodedFrame) -> R<bool>,
+) -> R<()> {
+    let mut demuxer = super::ps::PsDemuxer::open_at(path, offset)?;
+    let mut reader = super::mpeg2::Mpeg2Reader::new();
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind != super::ps::EsKind::Video {
+            continue;
+        }
+        reader.push(&chunk.data);
+        if !hand_over(&mut reader, &mut picture)? {
+            return Ok(());
+        }
+    }
+    reader.finish();
+    hand_over(&mut reader, &mut picture)?;
+    Ok(())
+}
+
+/// Decode the pictures of a bare MPEG-2 stream, handing them out one at a
+/// time.
+///
+/// The callback is given each picture and returns false to stop the reading.
+pub fn elementary_pictures(
+    path: &Path,
+    mut picture: impl FnMut(&super::mpeg2::DecodedFrame) -> R<bool>,
+) -> R<()> {
+    let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let mut reader = super::mpeg2::Mpeg2Reader::new();
+    reader.push(&data);
+    reader.finish();
+    hand_over(&mut reader, &mut picture)?;
+    Ok(())
+}
+
+/// Hand the pictures the reader holds to the caller, stopping when it says so.
+fn hand_over(
+    reader: &mut super::mpeg2::Mpeg2Reader,
+    picture: &mut impl FnMut(&super::mpeg2::DecodedFrame) -> R<bool>,
+) -> R<bool> {
+    loop {
+        let pictures = reader.next_pictures()?;
+        if pictures.is_empty() {
+            return Ok(true);
+        }
+        for frame in pictures {
+            if !picture(&frame)? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// Take the readings of the pictures of a program stream.
+///
+/// The pictures before the given index are left out and every step-th
+/// picture after that is left out as well, so the readings are spread
+/// through the part of the film that is measured. The reading stops once
+/// the given number of pictures has been read.
+pub fn program_stats(
+    path: &Path,
+    offset: u64,
+    first: usize,
+    step: usize,
+    count: usize,
+) -> R<Vec<SignalStats>> {
+    let mut readings = Vec::new();
+    let mut index = 0usize;
+    let mut previous: Option<Vec<u8>> = None;
+    program_pictures(path, offset, |frame| {
+        index += 1;
+        let wanted = index > first && (step < 2 || index % step != 0);
+        let reading = signal_stats(&frame.y, &frame.cb, &frame.cr, previous.as_deref());
+        previous = Some(frame.y.clone());
+        if wanted {
+            readings.push(reading);
+        }
+        Ok(readings.len() < count.max(1))
+    })?;
+    Ok(readings)
+}
+
+/// The small gray pictures of a program stream.
+///
+/// The pictures are decoded and made small and gray, so a film can be
+/// checked without holding all of it in memory.
+pub fn program_gray(
+    path: &Path,
+    offset: u64,
+    count: usize,
+    width: usize,
+    height: usize,
+) -> R<Vec<u8>> {
+    let mut out = Vec::new();
+    let wanted = count * width * height;
+    program_pictures(path, offset, |frame| {
+        out.extend_from_slice(&gray_plane(
+            &frame.y,
+            frame.width,
+            frame.height,
+            width,
+            height,
+        ));
+        Ok(out.len() < wanted)
+    })?;
+    out.truncate(wanted);
+    Ok(out)
+}
+
+/// The small gray pictures at the end of a bare MPEG-2 stream.
+///
+/// Only the end of the stream is read, so a long film does not have to be
+/// held in memory to look at its last pictures. The reading starts at the
+/// last sequence header, because a picture cannot be decoded without the
+/// header that describes it.
+pub fn elementary_gray_tail(
+    path: &Path,
+    count: usize,
+    width: usize,
+    height: usize,
+) -> R<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    file.seek(SeekFrom::Start(size.saturating_sub(4 * 1024 * 1024)))
+        .map_err(|e| format!("Cannot read the source: {e}"))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|e| format!("Cannot read the source: {e}"))?;
+    let sequence = data
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 179])
+        .unwrap_or(0);
+    let mut reader = super::mpeg2::Mpeg2Reader::new();
+    reader.push(&data[sequence..]);
+    reader.finish();
+    let mut out = Vec::new();
+    let wanted = count * width * height;
+    let mut picture = |frame: &super::mpeg2::DecodedFrame| {
+        out.extend_from_slice(&gray_plane(
+            &frame.y,
+            frame.width,
+            frame.height,
+            width,
+            height,
+        ));
+        Ok(out.len() < wanted)
+    };
+    hand_over(&mut reader, &mut picture)?;
+    let start = out.len().saturating_sub(wanted);
+    Ok(out[start..].to_vec())
+}
+
+/// The small gray pictures at the end of a program stream.
+///
+/// The reading starts close to the end of the source, so the end of a film
+/// can be checked without reading the whole of it.
+pub fn program_gray_tail(
+    path: &Path,
+    seconds: u64,
+    count: usize,
+    width: usize,
+    height: usize,
+) -> R<Vec<u8>> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let ticks = super::ps::duration_ticks(path)?;
+    let length = (ticks / 10_000).max(1);
+    let rate = size / length.max(1);
+    let tail = rate.saturating_mul(seconds).min(size);
+    let offset = size.saturating_sub(tail);
+    let mut out = Vec::new();
+    let wanted = count * width * height;
+    program_pictures(path, offset, |frame| {
+        out.extend_from_slice(&gray_plane(
+            &frame.y,
+            frame.width,
+            frame.height,
+            width,
+            height,
+        ));
+        Ok(out.len() < wanted)
+    })?;
+    // Only the pictures at the very end are wanted, so the ones that came
+    // before them are dropped.
+    let start = out.len().saturating_sub(wanted);
+    Ok(out[start..].to_vec())
 }
 
 #[cfg(test)]

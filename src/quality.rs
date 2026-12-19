@@ -4,63 +4,8 @@ use crate::{
     disc::{Io, R},
     media,
 };
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-    time::Duration,
-};
+use std::path::Path;
 pub use crate::restoration::*;
-pub(crate) fn run(
-    cmd: &mut Command,
-    log: &Path,
-    progress: &Path,
-    secs: f32,
-    mut update: impl FnMut(f32) -> R<()>,
-) -> R<()> {
-    let mut proc = cmd.stderr(fs::File::create(log).msg()?).spawn().msg()?;
-    loop {
-        if let Some(exit) = proc.try_wait().msg()? {
-            if !exit.success() {
-                return Err(fs::read_to_string(log)
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or("Video processing failed")
-                    .chars()
-                    .take(180)
-                    .collect());
-            }
-            break;
-        }
-        let t = fs::read_to_string(progress)
-            .unwrap_or_default()
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("out_time_us="))
-            .and_then(|x| x.parse::<f32>().ok())
-            .unwrap_or(0.);
-        if let Err(e) = update((t / 1e6 / secs.max(0.01)).clamp(0., 1.)) {
-            let _ = proc.kill();
-            let _ = proc.wait();
-            return Err(e);
-        }
-        std::thread::sleep(Duration::from_millis(190));
-    }
-    Ok(())
-}
-pub(crate) fn count(progress: &Path) -> R<u64> {
-    let s = fs::read_to_string(progress).msg()?;
-    if !s.trim_end().ends_with("progress=end") {
-        return Err("Incomplete media pass".into());
-    }
-    s.lines()
-        .rev()
-        .find_map(|l| l.strip_prefix("frame="))
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|&n| n > 0)
-        .ok_or("No video frames".into())
-}
 /// Encode a source into an MP4 file with the in-process pipeline.
 ///
 /// The pictures are decoded, cleaned up, scaled and encoded to H.264 without
@@ -100,6 +45,9 @@ pub fn encode(
         resampler: crate::media_pipeline::scale::Resampler::Bicubic,
         frame_rate: None,
         detail: detail && !q.grain(),
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
         progress: &mut progress,
     };
     crate::media_pipeline::encode(&mut request)?;

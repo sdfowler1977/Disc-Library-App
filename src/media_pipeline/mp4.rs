@@ -83,11 +83,22 @@ struct AudioState {
     samples_per_channel: u32,
     header: Vec<u8>,
     len_rel: u64,
+    /// The silence the track holds before its first sample, in samples of one
+    /// channel. A track that starts later than the picture holds this much
+    /// silence so the two stay together.
+    lead: u32,
 }
 
 struct VideoState {
     sizes: Vec<u32>,
     keyframes: Vec<u32>,
+    /// The time each picture lasts, in the units of the media clock.
+    ///
+    /// An empty list means every picture lasts the same time, which is the
+    /// usual case. A title whose clock changes while it runs carries the
+    /// time of every picture here, so the file plays at the speed the disc
+    /// was recorded at.
+    durations: Vec<u32>,
 }
 
 /// Writes an MP4 file sample by sample.
@@ -144,6 +155,7 @@ impl Mp4Writer {
             video: VideoState {
                 sizes: Vec::new(),
                 keyframes: Vec::new(),
+                durations: Vec::new(),
             },
             audio: Vec::new(),
             tags: tags.clone(),
@@ -187,8 +199,21 @@ impl Mp4Writer {
             samples_per_channel: 0,
             header: Vec::new(),
             len_rel: 0,
+            lead: 0,
         });
         index
+    }
+
+    /// Hold the track back by the given number of milliseconds.
+    ///
+    /// A disc can start with pictures that have no sound, so the sound track
+    /// starts later than the picture. The track is held back by that much so
+    /// the sound stays with the picture it belongs to.
+    pub fn set_audio_lead_ms(&mut self, track: usize, milliseconds: u64) {
+        if let Some(state) = self.audio.get_mut(track) {
+            let rate = u64::from(state.spec.sample_rate.max(1));
+            state.lead = ((milliseconds.saturating_mul(rate)) / 1000) as u32;
+        }
     }
 
     /// Append one encoded video sample.
@@ -229,6 +254,30 @@ impl Mp4Writer {
     pub fn set_audio_frame_samples(&mut self, track: usize, samples_per_channel: u32) {
         if let Some(state) = self.audio.get_mut(track) {
             state.samples_per_channel = samples_per_channel;
+        }
+    }
+
+    /// Set the time each picture lasts.
+    ///
+    /// The list holds one time for every picture that was written, in the
+    /// units of the media clock. A title whose clock changes while it runs
+    /// needs this, so the file plays at the speed the disc was recorded at.
+    pub fn set_video_durations(&mut self, durations: &[u32]) -> R<()> {
+        if durations.len() != self.video.sizes.len() {
+            return Err("The picture times do not match the pictures".into());
+        }
+        self.video.durations = durations.to_vec();
+        Ok(())
+    }
+
+    /// The length of the picture track, in milliseconds.
+    fn picture_duration_ms(&self) -> u32 {
+        let fps = u64::from(self.fps.max(1));
+        if self.video.durations.is_empty() {
+            ((self.video.sizes.len() as u64 * 1000) / fps) as u32
+        } else {
+            let ticks: u64 = self.video.durations.iter().map(|&d| u64::from(d)).sum();
+            ((ticks * 1000) / (fps * 1000)) as u32
         }
     }
 
@@ -389,7 +438,7 @@ impl Mp4Writer {
     }
 
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
-        let movie_dur_ms = ((self.video.sizes.len() as u64 * 1000) / u64::from(self.fps)) as u32;
+        let movie_dur_ms = self.picture_duration_ms();
         let next_track_id = (2 + order.len()) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
@@ -433,7 +482,40 @@ impl Mp4Writer {
         let timescale = fps * 1000;
         let sample_delta = 1000u32;
         let sample_count = self.video.sizes.len() as u32;
-        let media_dur = sample_count.saturating_mul(sample_delta);
+        // The time each picture lasts is written as runs, so a title whose
+        // clock changes a few times does not need a table per picture.
+        let (stts, media_dur) = match self.video.durations.as_slice() {
+            [] => {
+                let mut body = Vec::with_capacity(12);
+                body.extend_from_slice(&1u32.to_be_bytes());
+                body.extend_from_slice(&sample_count.to_be_bytes());
+                body.extend_from_slice(&sample_delta.to_be_bytes());
+                (
+                    full_box(b"stts", 0, 0, &body),
+                    sample_count.saturating_mul(sample_delta),
+                )
+            }
+            durations => {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                for &time in durations {
+                    match runs.last_mut() {
+                        Some((count, value)) if *value == time => *count += 1,
+                        _ => runs.push((1, time)),
+                    }
+                }
+                let mut body = Vec::with_capacity(8 + runs.len() * 8);
+                body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+                for (count, value) in &runs {
+                    body.extend_from_slice(&count.to_be_bytes());
+                    body.extend_from_slice(&value.to_be_bytes());
+                }
+                let total: u64 = durations.iter().map(|&time| u64::from(time)).sum();
+                (
+                    full_box(b"stts", 0, 0, &body),
+                    total.min(u64::from(u32::MAX)) as u32,
+                )
+            }
+        };
 
         let mut tkhd_body = Vec::with_capacity(80);
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
@@ -484,12 +566,6 @@ impl Mp4Writer {
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
         stsd_body.extend_from_slice(&avc1);
         let stsd = full_box(b"stsd", 0, 0, &stsd_body);
-
-        let mut stts_body = Vec::with_capacity(12);
-        stts_body.extend_from_slice(&1u32.to_be_bytes());
-        stts_body.extend_from_slice(&sample_count.to_be_bytes());
-        stts_body.extend_from_slice(&sample_delta.to_be_bytes());
-        let stts = full_box(b"stts", 0, 0, &stts_body);
 
         let mut stss_body = Vec::with_capacity(4 + self.video.keyframes.len() * 4);
         stss_body.extend_from_slice(&(self.video.keyframes.len() as u32).to_be_bytes());
@@ -545,7 +621,7 @@ impl Mp4Writer {
         let sr = spec.sample_rate.max(1);
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
-        let media_dur = sample_count.saturating_mul(spf);
+        let media_dur = state.lead.saturating_add(sample_count.saturating_mul(spf));
 
         let tkhd_flags = if is_default { 0x000003 } else { 0x000002 };
         let mut tkhd_body = Vec::with_capacity(80);
@@ -605,10 +681,20 @@ impl Mp4Writer {
         stsd_body.extend_from_slice(&sample_entry);
         let stsd = full_box(b"stsd", 0, 0, &stsd_body);
 
-        let mut stts_body = Vec::with_capacity(12);
-        stts_body.extend_from_slice(&1u32.to_be_bytes());
-        stts_body.extend_from_slice(&sample_count.to_be_bytes());
-        stts_body.extend_from_slice(&spf.to_be_bytes());
+        let mut stts_body = Vec::with_capacity(20);
+        if state.lead > 0 {
+            // The track starts later than the picture, so its first sample
+            // is held back by the lead and the rest follow at their own rate.
+            stts_body.extend_from_slice(&2u32.to_be_bytes());
+            stts_body.extend_from_slice(&1u32.to_be_bytes());
+            stts_body.extend_from_slice(&state.lead.to_be_bytes());
+            stts_body.extend_from_slice(&sample_count.saturating_sub(1).to_be_bytes());
+            stts_body.extend_from_slice(&spf.to_be_bytes());
+        } else {
+            stts_body.extend_from_slice(&1u32.to_be_bytes());
+            stts_body.extend_from_slice(&sample_count.to_be_bytes());
+            stts_body.extend_from_slice(&spf.to_be_bytes());
+        }
         let stts = full_box(b"stts", 0, 0, &stts_body);
 
         let stsc = write_stsc_single_chunk(sample_count);
@@ -977,6 +1063,11 @@ pub struct Mp4Track {
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
+    /// The length of the track in the units of its clock.
+    ///
+    /// A track whose pictures do not all last the same time is longer than
+    /// the sample count alone says, so the whole table is added up here.
+    pub duration_ticks: u64,
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
     pub sync_samples: Vec<u32>,
@@ -1084,10 +1175,20 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         read_stsd(stsd)?;
 
     let mut sample_delta = 0u32;
+    let mut duration_ticks = 0u64;
     if let Some(stts) = find_box(stbl, b"stts") {
         let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]);
-        if count > 0 {
-            sample_delta = u32::from_be_bytes([stts[12], stts[13], stts[14], stts[15]]);
+        for entry in 0..count as usize {
+            let at = 8 + entry * 8;
+            if at + 8 > stts.len() {
+                break;
+            }
+            let samples = u32::from_be_bytes([stts[at], stts[at + 1], stts[at + 2], stts[at + 3]]);
+            let delta = u32::from_be_bytes([stts[at + 4], stts[at + 5], stts[at + 6], stts[at + 7]]);
+            if entry == 0 {
+                sample_delta = delta;
+            }
+            duration_ticks += u64::from(samples) * u64::from(delta);
         }
     }
     let mut sizes = Vec::new();
@@ -1196,6 +1297,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         is_ac3,
         timescale,
         sample_delta,
+        duration_ticks,
         sizes,
         offsets,
         sync_samples,

@@ -76,11 +76,26 @@ const CHUNK_TARGET: usize = 1 << 20;
 impl PsDemuxer {
     /// Open a program stream for reading.
     pub fn open(path: &Path) -> R<Self> {
-        let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+        Self::open_at(path, 0)
+    }
+
+    /// Open a program stream for reading, starting at the given byte.
+    ///
+    /// The reading starts in the middle of the source, so a part of a film
+    /// can be looked at on its own. The packets are found by their start
+    /// codes, so the place the reading starts at does not have to be the
+    /// start of a packet.
+    pub fn open_at(path: &Path, offset: u64) -> R<Self> {
+        let mut file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+        if offset > 0 {
+            use std::io::Seek;
+            file.seek(std::io::SeekFrom::Start(offset))
+                .map_err(|e| format!("Cannot seek in the source: {e}"))?;
+        }
         Ok(Self {
             reader: BufReader::with_capacity(1 << 20, file),
             buffer: Vec::with_capacity(4 << 20),
-            file_offset: 0,
+            file_offset: offset,
             video: Vec::new(),
             audio: Vec::new(),
             eof: false,
@@ -392,6 +407,72 @@ pub fn extract_audio_stream(source: &Path, stream_id: u8) -> R<Vec<u8>> {
         return Err("The source has no audio track with that identifier".into());
     }
     Ok(audio)
+}
+
+/// Read the video elementary stream of a program stream into one buffer.
+///
+/// The reading starts at the given byte of the source, so a part of a film
+/// can be looked at on its own. The bytes are the picture as it sits on the
+/// disc, so the pictures can be measured or checked without a second
+/// generation of loss.
+pub fn extract_video_stream(source: &Path, offset: u64) -> R<Vec<u8>> {
+    let mut demuxer = PsDemuxer::open_at(source, offset)?;
+    let mut video = Vec::new();
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind == EsKind::Video {
+            video.extend_from_slice(&chunk.data);
+        }
+    }
+    if video.is_empty() {
+        return Err("The source has no picture stream".into());
+    }
+    Ok(video)
+}
+
+/// Copy the picture elementary stream of a program stream into a file.
+///
+/// The stream is written as it is read, so a long film does not have to be
+/// held in memory to be taken out of its container.
+pub fn write_video_stream(source: &Path, offset: u64, target: &Path) -> R<u64> {
+    use std::io::Write;
+    let mut demuxer = PsDemuxer::open_at(source, offset)?;
+    let mut file = std::fs::File::create(target)
+        .map_err(|e| format!("Cannot write the picture stream: {e}"))?;
+    let mut total = 0u64;
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind == EsKind::Video {
+            file.write_all(&chunk.data)
+                .map_err(|e| format!("Cannot write the picture stream: {e}"))?;
+            total += chunk.data.len() as u64;
+        }
+    }
+    if total == 0 {
+        return Err("The source has no picture stream".into());
+    }
+    Ok(total)
+}
+
+/// Copy the sound elementary stream of a program stream into a file.
+///
+/// The stream is written as it is read, so a long film does not have to be
+/// held in memory to be taken out of its container.
+pub fn write_audio_stream(source: &Path, stream_id: u8, target: &Path) -> R<u64> {
+    use std::io::Write;
+    let mut demuxer = PsDemuxer::open(source)?.only_audio(stream_id);
+    let mut file = std::fs::File::create(target)
+        .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+    let mut total = 0u64;
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind == EsKind::Audio {
+            file.write_all(&chunk.data)
+                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+            total += chunk.data.len() as u64;
+        }
+    }
+    if total == 0 {
+        return Err("The source has no audio track with that identifier".into());
+    }
+    Ok(total)
 }
 
 /// The digest of an audio stream, in the form a proof file carries.

@@ -104,6 +104,9 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,
         detail: false,
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
         progress: &mut progress,
     };
     let report = super::encode(&mut request).expect("encode");

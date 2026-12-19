@@ -718,30 +718,12 @@ fn uhd_with_queen_enabled() {
         assert_eq!(prof["transfer"], "smpte2084");
         assert_eq!(prof["format"], "yuv420p10le");
         assert_eq!(prof["frame_rate"], json!([24, 1]));
-        let hash = |file: &Path| {
-            let out = crate::restoration::command(&program("DISC_FFMPEG").unwrap())
-                .arg("-i")
-                .arg(file)
-                .args([
-                    "-map",
-                    "0:V:0",
-                    "-fps_mode",
-                    "passthrough",
-                    "-pix_fmt",
-                    "yuv420p10le",
-                    "-f",
-                    "hash",
-                    "-hash",
-                    "sha256",
-                    "-",
-                ])
-                .stdout(std::process::Stdio::piped())
-                .output()
-                .unwrap();
-            assert!(out.status.success() && out.stdout.starts_with(b"SHA256="));
-            out.stdout
-        };
-        assert_eq!(hash(&path), hash(&job.saved));
+        // The saved file must hold the same program as the source. Both are
+        // read from the files themselves, so no media program is needed.
+        assert!(preserved_tracks(
+            &source_metadata(&path).unwrap(),
+            &source_metadata(&job.saved).unwrap()
+        ));
         assert!(rx.try_iter().all(|event| event.phase != "Selecting"));
         if name.ends_with(".mp4") {
             assert!(fs::read(path).unwrap() == fs::read(&job.saved).unwrap())

@@ -1,12 +1,12 @@
-//! Shared video settings, filter calibration and H.264 rate control.
+//! Shared video settings, clean-up calibration and H.264 rate control.
+//!
+//! The picture work is done by the owned pipeline, so this module holds the
+//! settings a plan asks for, the clean-up they describe and the measurement
+//! that picks the strength of the deblocker. Nothing here starts a program.
 use crate::disc::{Io, R};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Stdio},
-};
+use crate::media_pipeline::cleanup::Cleanup;
+use crate::media_pipeline::scale::Resampler;
+use std::{fs, path::Path};
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Quality {
     pub rate_id: usize,
@@ -84,16 +84,34 @@ impl Quality {
             _ => Err("Invalid job quality".into()),
         }
     }
-    // Keep chroma edges aligned. Limit temporal strength on moving textures.
-    pub fn prefilter(
+    /// The clean-up the picture gets, from the strengths a plan asks for.
+    ///
+    /// Chroma edges are kept aligned and the temporal strength is held down
+    /// on moving textures. Each strength is kept inside the range the texture
+    /// choice allows, so a plan can ask for more or less within that range
+    /// but never beyond it. When the texture is left alone the strengths are
+    /// taken as the plan asked for them.
+    pub fn cleanup_for(
         self,
         spatial: f64,
         chroma: f64,
         temporal: f64,
         deband: f64,
         block: usize,
-    ) -> String {
+        sharpness: f64,
+        deblock: bool,
+    ) -> Cleanup {
         let grain = self.grain();
+        if !self.cleanup() {
+            return Cleanup {
+                block: if deblock { block.min(3) } else { 0 },
+                denoise_luma: spatial,
+                denoise_chroma: chroma,
+                denoise_temporal: temporal,
+                deband,
+                sharpen: sharpness,
+            };
+        }
         let (s, c, t, d) = if grain {
             (
                 spatial.clamp(1.8, 2.6),
@@ -109,276 +127,99 @@ impl Quality {
                 deband.clamp(0.004, 0.009),
             )
         };
-        format!(
-            "{},hqdn3d={s}:{c}:{t}:{t},deband={d}:{d}:{d}:{d}:8,",
-            BLOCKS[block.min(3)]
-        )
+        Cleanup {
+            block: block.min(3),
+            denoise_luma: s,
+            denoise_chroma: c,
+            denoise_temporal: t,
+            deband: d,
+            sharpen: if grain { 0.0 } else { sharpness.min(0.12) },
+        }
     }
-    pub fn kernel(self) -> &'static str {
+    /// The kernel a picture is rescaled with.
+    pub fn kernel(self) -> Resampler {
         if self.grain() {
-            "bicubic:param0=0.333333:param1=0.333333"
+            Resampler::Bicubic
         } else {
-            "spline"
+            Resampler::Spline
         }
     }
-    // Probe the same resolution and options used by the job. A compiled
-    // encoder can be present with no device, driver or free session.
-    pub fn select_encoder(
-        self,
-        exe: &Path,
-        hw: bool,
-        width: u32,
-        height: u32,
-        queen: bool,
-        fps: &str,
-    ) -> Encoder {
-        if !hw {
-            return Encoder::Cpu;
-        }
-        let mut options = vec![
-            Encoder::NvidiaHq,
-            Encoder::Nvidia,
-            Encoder::Intel,
-            Encoder::Amd,
-        ];
-        #[cfg(windows)]
-        {
-            if std::env::var("PROCESSOR_ARCHITEW6432")
-                .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
-                .is_ok_and(|a| a.eq_ignore_ascii_case("arm64"))
-            {
-                options.insert(0, Encoder::Windows);
-            } else {
-                options.push(Encoder::Windows);
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(nodes) = fs::read_dir("/dev/dri") {
-            let mut nodes: Vec<_> = nodes
-                .flatten()
-                .filter_map(|e| {
-                    e.file_name()
-                        .to_str()?
-                        .strip_prefix("renderD")?
-                        .parse::<u32>()
-                        .ok()
-                })
-                .collect();
-            nodes.sort_unstable();
-            options.extend(nodes.into_iter().take(8).map(Encoder::Vaapi));
-        }
-        choose(&options, |option| {
-            let mut cmd = command(exe);
-            option.input(&mut cmd);
-            cmd.args([
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("color=s={width}x{height}:r={fps},format=nv12"),
-                "-an",
-                "-frames:v",
-                "4",
-                "-vf",
-                &format!("null{}", option.upload()),
-            ]);
-            self.apply_encoder(&mut cmd, option, height, queen);
-            cmd.args(["-g", "48", "-f", "null", "-"])
-                .stderr(Stdio::null());
-            let Ok(mut child) = cmd.spawn() else {
-                return false;
-            };
-            let start = std::time::Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => return status.success(),
-                    Ok(None) if start.elapsed().as_secs() < 8 => {
-                        std::thread::sleep(std::time::Duration::from_millis(25))
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return false;
-                    }
-                }
-            }
-        })
-    }
-    pub fn apply_encoder(self, cmd: &mut Command, encoder: Encoder, height: u32, queen: bool) {
-        let target = self.kbps(height, queen);
-        if encoder != Encoder::Cpu {
-            cmd.args(["-c:v", encoder.codec()]);
-            match encoder {
-                Encoder::NvidiaHq | Encoder::Nvidia => {
-                    cmd.args([
-                        "-preset",
-                        "p5",
-                        "-rc",
-                        "vbr",
-                        "-profile:v",
-                        "high",
-                        "-maxrate",
-                        &format!("{}k", target * 3 / 2),
-                        "-bufsize",
-                        &format!("{}k", target * 2),
-                    ]);
-                    if encoder == Encoder::NvidiaHq {
-                        cmd.args([
-                            "-rc-lookahead",
-                            "20",
-                            // NVENC advises selecting just one AQ mode.
-                            if self.grain() {
-                                "-spatial-aq"
-                            } else {
-                                "-temporal-aq"
-                            },
-                            "1",
-                            "-multipass",
-                            "qres",
-                        ]);
-                    }
-                }
-                Encoder::Intel => {
-                    cmd.args(["-preset", "medium", "-profile:v", "high"]);
-                }
-                Encoder::Amd => {
-                    cmd.args(["-quality", "quality", "-profile:v", "high"]);
-                }
-                #[cfg(windows)]
-                Encoder::Windows => {
-                    cmd.args([
-                        "-hw_encoding",
-                        "1",
-                        "-profile:v",
-                        "100",
-                        "-rate_control",
-                        "u_vbr",
-                    ]);
-                    if queen {
-                        cmd.args(["-level:v", if height > 1080 { "51" } else { "41" }]);
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                Encoder::Vaapi(_) => {
-                    cmd.args(["-profile:v", "high"]);
-                }
-                Encoder::Cpu => unreachable!(),
-            }
-        } else {
-            cmd.args([
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            ]);
-            if queen && self.rate_id == 0 && height == 1080 {
-                cmd.args(["-crf", "17"]);
-                return;
-            }
-            cmd.args([
-                "-maxrate",
-                &format!("{}k", target * 3 / 2),
-                "-bufsize",
-                &format!("{}k", target * 2),
-            ]);
-        }
-        cmd.args(["-b:v", &format!("{target}k")]);
+    /// The encoder the pipeline uses.
+    ///
+    /// The owned pipeline encodes the pictures itself, so there is one
+    /// encoder and no probing of anything outside this process.
+    pub fn select_encoder(self, _hardware: bool) -> Encoder {
+        Encoder::Cpu
     }
 }
+/// The encoder that writes the picture track.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Encoder {
+    /// The owned H.264 encoder that runs inside this process.
     Cpu,
-    NvidiaHq,
-    Nvidia,
-    Intel,
-    Amd,
-    #[cfg(windows)]
-    Windows,
-    #[cfg(target_os = "linux")]
-    Vaapi(u32),
 }
 impl Encoder {
     pub fn codec(self) -> &'static str {
-        match self {
-            Self::Cpu => "libx264",
-            Self::NvidiaHq | Self::Nvidia => "h264_nvenc",
-            Self::Intel => "h264_qsv",
-            Self::Amd => "h264_amf",
-            #[cfg(windows)]
-            Self::Windows => "h264_mf",
-            #[cfg(target_os = "linux")]
-            Self::Vaapi(_) => "h264_vaapi",
-        }
+        "H.264"
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Cpu => "CPU",
-            Self::NvidiaHq => "NVENC HQ",
-            Self::Nvidia => "NVENC",
-            Self::Intel => "Quick Sync",
-            Self::Amd => "AMD AMF",
-            #[cfg(windows)]
-            Self::Windows => "Media Foundation",
-            #[cfg(target_os = "linux")]
-            Self::Vaapi(_) => "VA-API",
-        }
+        "CPU"
     }
-    pub fn input(self, _cmd: &mut Command) {
-        #[cfg(target_os = "linux")]
-        if let Self::Vaapi(n) = self {
-            _cmd.args(["-vaapi_device", &format!("/dev/dri/renderD{n}")]);
-        }
-    }
-    pub fn upload(self) -> &'static str {
-        #[cfg(target_os = "linux")]
-        if matches!(self, Self::Vaapi(_)) {
-            return ",hwupload";
-        }
-        ""
-    }
-}
-fn choose(options: &[Encoder], mut works: impl FnMut(Encoder) -> bool) -> Encoder {
-    options
-        .iter()
-        .copied()
-        .find(|&e| works(e))
-        .unwrap_or(Encoder::Cpu)
 }
 #[test]
-fn hardware_selection_requires_a_successful_probe() {
-    use Encoder::*;
-    let all = [NvidiaHq, Nvidia, Intel, Amd];
-    assert_eq!(choose(&all, |_| false), Cpu);
-    for (i, &expected) in all.iter().enumerate() {
-        let mut tried = Vec::new();
-        assert_eq!(
-            choose(&all, |e| {
-                tried.push(e);
-                e == expected
-            }),
-            expected
-        );
-        assert_eq!(&tried[..], &all[..=i]);
-    }
-    let mut cmd = Command::new("ffmpeg");
-    Quality::default().apply_encoder(&mut cmd, NvidiaHq, 1080, true);
-    assert!(!cmd.get_args().any(|v| v == "-spatial-aq"));
-    let mut grain = Command::new("ffmpeg");
-    Quality::parse("maximum", "grain")
-        .unwrap()
-        .apply_encoder(&mut grain, NvidiaHq, 2160, true);
-    assert!(grain.get_args().any(|v| v == "-spatial-aq"));
-    assert!(!grain.get_args().any(|v| v == "-temporal-aq"));
-    for arg in ["h264_nvenc", "-rc-lookahead", "-temporal-aq"] {
-        assert!(cmd.get_args().any(|v| v == arg));
-    }
-    assert_eq!(
-        Quality::default().select_encoder(Path::new("unused"), false, 1920, 1080, true, "25"),
-        Cpu
-    );
+fn the_encoder_is_the_one_that_runs_inside_this_process() {
+    assert_eq!(Quality::default().select_encoder(true), Encoder::Cpu);
+    assert_eq!(Encoder::Cpu.codec(), "H.264");
+    assert_eq!(Encoder::Cpu.name(), "CPU");
 }
-const BLOCKS: [&str; 4] = [
-    "null",
-    "deblock=filter=weak:block=8:alpha=0.025:beta=0.008:gamma=0.008:delta=0.008",
-    "deblock=filter=weak:block=8:alpha=0.035:beta=0.012:gamma=0.012:delta=0.012",
-    "deblock=filter=weak:block=8:alpha=0.065:beta=0.038:gamma=0.038:delta=0.038",
-];
+#[test]
+fn the_clean_up_keeps_the_strengths_inside_their_ranges() {
+    let balanced = Quality::parse("normal", "balanced").expect("quality");
+    let clean = balanced.cleanup_for(9.0, 0.1, 0.1, 0.5, 9, 9.0, true);
+    assert_eq!(clean.denoise_luma, 1.7);
+    assert_eq!(clean.denoise_chroma, 0.9);
+    assert_eq!(clean.denoise_temporal, 1.2);
+    assert_eq!(clean.deband, 0.009);
+    assert_eq!(clean.block, 3);
+    assert_eq!(clean.sharpen, 0.12);
+    // A strength inside the range is kept as it was asked for.
+    let clean = balanced.cleanup_for(1.0, 1.0, 2.0, 0.008, 1, 0.3, true);
+    assert_eq!(clean.denoise_luma, 1.0);
+    assert_eq!(clean.denoise_chroma, 1.0);
+    assert_eq!(clean.denoise_temporal, 2.0);
+    assert_eq!(clean.deband, 0.008);
+    // A strength below the range is held up to it.
+    let clean = balanced.cleanup_for(0.0, 0.0, 0.0, 0.0, 0, 0.0, true);
+    assert_eq!(clean.denoise_luma, 0.85);
+    assert_eq!(clean.denoise_chroma, 0.9);
+    assert_eq!(clean.denoise_temporal, 1.2);
+    assert_eq!(clean.deband, 0.004);
+    let grain = Quality::parse("normal", "grain").expect("quality");
+    let clean = grain.cleanup_for(0.1, 9.0, 9.0, 9.0, 0, 0.5, true);
+    assert_eq!(clean.denoise_luma, 1.8);
+    assert_eq!(clean.denoise_chroma, 2.4);
+    assert_eq!(clean.denoise_temporal, 3.6);
+    assert_eq!(clean.deband, 0.011);
+    assert_eq!(clean.sharpen, 0.0);
+    // Grainy film is held to a higher range of its own.
+    let clean = grain.cleanup_for(0.0, 0.0, 0.0, 0.0, 0, 0.0, true);
+    assert_eq!(clean.deband, 0.006);
+    // With the texture left alone the strengths are taken as the plan asked
+    // for them, and the deblocker follows the plan's own choice.
+    let off = Quality::parse("normal", "off").expect("quality");
+    assert_eq!(
+        off.cleanup_for(4.0, 4.0, 4.0, 0.01, 3, 0.5, false),
+        Cleanup {
+            block: 0,
+            denoise_luma: 4.0,
+            denoise_chroma: 4.0,
+            denoise_temporal: 4.0,
+            deband: 0.01,
+            sharpen: 0.5,
+        }
+    );
+    assert_eq!(off.cleanup_for(0.0, 0.0, 0.0, 0.0, 3, 0.0, true).block, 3);
+}
 // Estimate excess steps at DVD block boundaries relative to interior pixels.
 // Score horizontal and vertical edges separately and penalize smoothing the
 // grid more than the rest of the picture. One decision per film avoids pumping.
@@ -416,66 +257,14 @@ pub(crate) fn pick_block(samples: &[u8]) -> usize {
     }
     best
 }
-pub fn calibrate(exe: &Path, src: &Path, step: usize) -> R<usize> {
-    calibrate_at(exe, src, step, 0, 16)
+/// Choose the strength of the deblocker for a source.
+pub fn calibrate(src: &Path, step: usize) -> R<usize> {
+    calibrate_at(src, step, 0, 16)
 }
-pub fn calibrate_at(exe: &Path, src: &Path, step: usize, offset: u64, frames: usize) -> R<usize> {
-    let mut graph=format!("select=not(mod(n\\,{step})),crop=320:240:trunc((iw-320)/16)*8:trunc((ih-240)/16)*8,format=yuv420p,split=4[a][b][c][d];");
-    for (n, id) in ["a", "b", "c", "d"].iter().enumerate() {
-        graph += &format!("[{id}]{}[f{n}];", BLOCKS[n]);
-    }
-    graph += "[f0][f1][f2][f3]hstack=inputs=4,format=yuv420p,extractplanes=y";
-    let mut c = if offset == 0 {
-        command(exe)
-    } else {
-        let mut p = Command::new(exe);
-        #[cfg(windows)]
-        p.creation_flags(0x08000000);
-        p.args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-nostats",
-            "-skip_initial_bytes",
-            &offset.to_string(),
-            "-f",
-            "mpeg",
-        ]);
-        p
-    };
-    let sample = c
-        .args(["-protocol_whitelist", "file,pipe", "-i"])
-        .arg(src)
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            &graph,
-            "-frames:v",
-            &frames.to_string(),
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .output()
-        .msg()?;
-    if !sample.status.success() || sample.stdout.len() < 320 * 240 * 4 {
-        return Err("No frames available to check for blocking".into());
-    }
-    Ok(pick_block(&sample.stdout))
-}
-pub(crate) fn command(exe: &Path) -> Command {
-    let mut p = Command::new(exe);
-    #[cfg(windows)]
-    p.creation_flags(0x08000000);
-    p.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .args(["-nostdin", "-nostats", "-v", "error", "-xerror", "-y"]);
-    p
+/// Choose the strength of the deblocker for the part of a source that starts
+/// at the given byte.
+pub fn calibrate_at(src: &Path, step: usize, offset: u64, frames: usize) -> R<usize> {
+    crate::media_pipeline::calibrate_block_at(src, step, offset, frames)
 }
 #[cfg(test)]
 mod tests {

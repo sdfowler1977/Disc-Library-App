@@ -655,7 +655,7 @@ impl Job {
             Ok(t) => t,
             Err(_) => {
                 if idx["navigation"] == true && job.join("read-failure.txt").is_file() {
-                    match self.continue_movie(tx, drive, idx, job, ff) {
+                    match self.continue_movie(tx, drive, idx, job) {
                         Ok(_) => {
                             return Err(
                                 "Incomplete DVD · Later chapters recovered in Videos.".into()
