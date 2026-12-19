@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai_providers;
+#[allow(dead_code)]
+mod audio_mastering;
 mod autopilot;
 mod bridge;
 mod capture;
