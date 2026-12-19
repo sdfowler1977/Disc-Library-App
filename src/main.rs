@@ -6,6 +6,7 @@ mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
+#[allow(dead_code)] mod dazzle_capture_widgets;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;

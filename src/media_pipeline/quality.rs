@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn the_busy_scene_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join("disc-quality-busy-gate");
+        let dir = std::env::temp_dir().join(format!("disc-quality-busy-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("busy.mp4");
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_dark_scene_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join("disc-quality-dark-gate");
+        let dir = std::env::temp_dir().join(format!("disc-quality-dark-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("dark.mp4");
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_file_with_pictures_that_wait_clears_the_quality_gate() {
-        let dir = std::env::temp_dir().join("disc-quality-busy-waiting");
+        let dir = std::env::temp_dir().join(format!("disc-quality-busy-waiting-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let target = dir.join("busy-waiting.mp4");

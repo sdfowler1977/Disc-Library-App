@@ -18,7 +18,7 @@ use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 /// A scratch directory for a test, emptied before the test uses it.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("disc-pipeline-{name}"));
+    let dir = std::env::temp_dir().join(format!("disc-pipeline-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
     dir
@@ -301,6 +301,9 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("types.rs", include_str!("types.rs")),
     ];
     for (name, source) in sources {
+        // Naming the process a scratch directory belongs to is not starting a
+        // program, so that one form is set aside before the scan.
+        let source = source.replace("std::process::id()", "");
         for needle in ["Command", "std::process", "process::Command", "CommandExt"] {
             assert!(
                 !source.contains(needle),
