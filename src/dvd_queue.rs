@@ -8,26 +8,6 @@ use std::{
 fn record(p: &Path) -> R<Record> {
     serde_json::from_slice(&fs::read(p).msg()?).map_err(|e| e.to_string())
 }
-pub(crate) fn program(key: &str) -> R<PathBuf> {
-    let ex = Config::load().extra;
-    let resolved = crate::overrides::resolve_engine(key, &ex);
-    let path = if !resolved.value.is_empty() {
-        Some(PathBuf::from(resolved.value))
-    } else if cfg!(target_os = "linux") {
-        match key {
-            "DISC_FFMPEG" => Some(PathBuf::from("/usr/bin/ffmpeg")),
-            _ => None,
-        }
-    } else {
-        None
-    }
-    .ok_or_else(|| format!("Set {key} in DVD engines.txt beside Disc Library"))?;
-    if path.is_absolute() && path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("Check {key} in DVD engines.txt"))
-    }
-}
 fn dvd_child(cmd: &str, job: &Path, log: &str) -> R<Command> {
     let binary=std::env::current_exe().msg()?;
     #[cfg(test)]

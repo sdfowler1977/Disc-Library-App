@@ -872,6 +872,9 @@ mod recovery;
 pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
 include!("dvd_queue.rs");
 include!("english_repair.rs");
+#[cfg(test)]
+#[path="english_repair_tests.rs"]
+mod english_repair_tests;
 include!("batch.rs");
 include!("preserve.rs");
 #[cfg(test)]

@@ -1157,6 +1157,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
         audio_name: "Original Dolby Digital",
         audio_language: language,
         timing: timing.clone(),
+        replace_sound: false,
     };
     let muxed = crate::media_pipeline::mux::mux_delivery(&request);
     for (path, _, _) in &alt_files {

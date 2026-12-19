@@ -241,6 +241,27 @@ pub fn audio_track_digests(path: &Path) -> R<Vec<String>> {
     Ok(out)
 }
 
+/// The digest of the picture track of a file.
+///
+/// The samples are read back from the file and hashed as they stand, so a
+/// picture track that was carried across unchanged is recognised as the same
+/// picture.
+pub fn video_track_digest(path: &Path) -> R<String> {
+    use sha2::{Digest, Sha256};
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The file has no picture track")?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let mut hasher = Sha256::new();
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        hasher.update(&sample);
+    }
+    Ok(format!("SHA256={:x}", hasher.finalize()))
+}
+
 /// The small gray pictures at the end of a file.
 ///
 /// The file is decoded and the last pictures are made small and gray, which

@@ -281,7 +281,7 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 23] = [
+    let sources: [(&str, &str); 24] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
@@ -301,6 +301,7 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("mpeg2.rs", include_str!("mpeg2.rs")),
         ("mux.rs", include_str!("mux.rs")),
         ("picture_clock.rs", include_str!("picture_clock.rs")),
+        ("profile.rs", include_str!("profile.rs")),
         ("ps.rs", include_str!("ps.rs")),
         ("scale.rs", include_str!("scale.rs")),
         ("source.rs", include_str!("source.rs")),
@@ -314,4 +315,22 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
             );
         }
     }
+
+    // The list must hold every file of the module, so a file that is added
+    // later cannot slip past the check.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/media_pipeline");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("module directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".rs") && name != "tests.rs")
+        .collect();
+    files.sort();
+    let mut listed: Vec<String> = sources.iter().map(|(name, _)| (*name).to_string()).collect();
+    listed.retain(|name| name != "media_pipeline.rs");
+    listed.sort();
+    assert_eq!(
+        listed, files,
+        "the list does not hold every file of the module"
+    );
 }

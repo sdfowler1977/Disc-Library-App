@@ -1131,7 +1131,7 @@ mod tests {
         let dir = home().join(id());
         fs::create_dir_all(&dir).unwrap();
         let sample = PathBuf::from(std::env::var_os("DISC_DAMAGED_SAMPLE").unwrap());
-        let ff = program("DISC_FFMPEG").unwrap();
+        let ff = PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
         let mut j = Job::new(dir.clone(), None);
         j.name = "Demo & test".into();
         fs::create_dir_all(j.local()).unwrap();
