@@ -42,6 +42,7 @@ mod reliability;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 #[allow(dead_code)] mod network_delivery;
+mod output_audit;
 mod paint;
 mod snapshot_png;
 mod quality;
@@ -88,6 +89,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--scene-qc") {
         println!("{}", scene_qc::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--output-audit") {
+        println!("{}", output_audit::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
