@@ -38,7 +38,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
- "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(arg(4)?)),
+ "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
  "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?),Path::new(arg(3)?)),
  "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?),Path::new(arg(3)?)),
  "--queen-recheck-audio"=>crate::planner::recheck_audio(Path::new(arg(2)?),Path::new(arg(3)?)),

@@ -317,7 +317,7 @@ impl Job {
         let (first, origin) = prefix(source, idx)?;
         let base = self.local().join(format!("chapter-recovery-{}",idx["audio_id"]));
         fs::create_dir_all(&base).msg()?;
-        let vlc = program("DISC_VLC")?;
+        // Owned Rust VOB/CSS reader replaces external player spawns.
         let title = idx["title"].as_u64().ok_or("Missing title")?;
         let last = idx["chapter_count"]
             .as_u64()
@@ -373,76 +373,41 @@ impl Job {
             fs::create_dir(&dir).msg()?;
             let path = dir.join("feature.mpg");
             save(&dir.join("start.json"),&json!({"title":title,"chapter":ch,"seek":seek,"target":target,"identity":drive.key}).to_string())?;
-            let mut cmd = crate::playback::reader_command(
-                &vlc,
-                &dir,
+            attempts += 1;
+            let mut early = false;
+            let sectors_total = idx["sectors"].as_u64().unwrap_or(1).max(1);
+            let _ = crate::playback::native_extract_segment(
                 &drive.root,
-                "dvd",
-                title,
+                &dir,
+                idx,
                 ch as u64,
                 last,
-                seek,idx,
-            )?;
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-            let mut task = Tasks(vec![cmd
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .msg()?]);
-            attempts += 1;
-            let mut last_read = (0, Instant::now());
-            let mut checked = false;
-            let mut early = false;
-            let mut returned = None;
-            loop {
-                self.check()?;
-                let size = file_count(&path);
-                if size != last_read.0 {
-                    last_read = (size, Instant::now())
-                }
-                if last_read.1.elapsed().as_secs() > 120 {
-                    break;
-                }
-                if size > 0
-                    && fs::read_to_string(dir.join("reader.log"))
-                        .ok()
-                        .is_some_and(|s| crate::playback::feature_log(&s).is_some())
-                {
-                    let since = returned.get_or_insert((size, Instant::now()));
-                    if size.saturating_sub(since.0) > 2_000_000 || since.1.elapsed().as_secs() >= 6
-                    {
-                        break;
-                    }
-                }
-                if !checked && size >= 6_000_000 {
-                    if let Ok(t) = stamps(&path, pal, false) {
-                        if let Some(&a) = t.first() {
-                            let at = a.saturating_sub(origin);
-                            if at <= end || at.abs_diff(target) > 15_000 {
-                                early = true;
-                                break;
-                            }
-                            checked = true;
+                seek,
+                None,
+                |done, _tot| {
+                    self.check()?;
+                    let note = format!(
+                        "Reading after damage · {:02}:{:02} · {} MB",
+                        target / 60000,
+                        target / 1000 % 60,
+                        (done * 2048) / 1_000_000
+                    );
+                    let fraction =
+                        target as f32 / limit.max(1) as f32 + done as f32 / sectors_total as f32;
+                    self.event(tx, "Recovering", fraction.min(0.99), &note);
+                    Ok(())
+                },
+            );
+            if file_count(&path) >= 6_000_000 {
+                if let Ok(t) = stamps(&path, pal, false) {
+                    if let Some(&a) = t.first() {
+                        let at = a.saturating_sub(origin);
+                        if at <= end || at.abs_diff(target) > 15_000 {
+                            early = true;
                         }
                     }
                 }
-                let note = format!(
-                    "Reading after damage · {:02}:{:02} · {} MB",
-                    target / 60000,
-                    target / 1000 % 60,
-                    size / 1_000_000
-                );
-                let sectors = idx["sectors"].as_u64().unwrap_or(1).max(1);
-                let fraction =
-                    target as f32 / limit.max(1) as f32 + size as f32 / (sectors as f32 * 2048.);
-                self.event(tx, "Recovering", fraction.min(0.99), &note);
-                if task.0[0].try_wait().msg()?.is_some() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(750));
             }
-            drop(task);
             failures += 1;
             if early || !drives().contains(drive) {
                 continue;
@@ -510,25 +475,6 @@ impl Job {
                 fs::create_dir(&d).msg()?;
                 let req = json!({"title":title,"identity":drive.key,"chapter":1,"target":target,"edge":true});
                 save(&d.join("start.json"), &req.to_string())?;
-                let mut c = crate::playback::reader_command(
-                    &vlc,
-                    &d,
-                    &drive.root,
-                    "dvd",
-                    title,
-                    1,
-                    last,
-                    Some(target),idx,
-                )?;
-                c.arg("--run-time=18");
-                #[cfg(unix)]
-                std::os::unix::process::CommandExt::process_group(&mut c, 0);
-                let mut t = Tasks(vec![c
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .msg()?]);
-                let began = Instant::now();
                 self.event(
                     tx,
                     "Recovering",
@@ -539,16 +485,16 @@ impl Job {
                         left / 1000 % 60
                     ),
                 );
-                while t.0[0].try_wait().msg()?.is_none() {
-                    self.check()?;
-                    if began.elapsed().as_secs() > 65
-                        || file_count(&d.join("feature.mpg")) > 48_000_000
-                    {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(300));
-                }
-                drop(t);
+                let _ = crate::playback::native_extract_segment(
+                    &drive.root,
+                    &d,
+                    idx,
+                    1,
+                    last,
+                    Some(target),
+                    Some(18_000),
+                    |_done, _tot| self.check(),
+                );
                 if !drives().contains(drive) {
                     break;
                 }

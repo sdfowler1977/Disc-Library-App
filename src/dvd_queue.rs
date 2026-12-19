@@ -401,7 +401,6 @@ impl Job {
             capture
                 .arg(&drive.root)
                 .arg(&job)
-                .arg(program("DISC_VLC")?)
                 .spawn()
                 .msg()?,
         );

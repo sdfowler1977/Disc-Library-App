@@ -214,52 +214,21 @@ fn dvd_language_fixture() {
         return;
     };
     let base = Path::new(&d);
-    let vlc = std::env::var_os("DISC_VLC").unwrap();
-    for key in 0..6 {
+    let dual = base.join("dual");
+    let ifo = fs::read(dual.join("VIDEO_TS/VTS_01_0.IFO")).unwrap();
+    let pgc = crate::dvd_reader::parse_vts_pgc(&ifo, 1, 1).unwrap();
+    for key in 0..2u8 {
         let out = base.join(format!("pick{key}"));
         fs::create_dir_all(&out).unwrap();
-        let mut idx = json!({"audio_id":48512+(1-key%2),"tracks":[{"stream":0,"role":1,"lang":26226},{"stream":1,"role":1,"lang":25966}]});
-        if key >= 4 {
-            idx["tracks"][0]["lang"] = json!(25966)
-        }
-        let mut c = reader_command(
-            Path::new(&vlc),
-            &out,
-            &base.join("dual"),
-            if key == 2 || key == 3 {
-                "dvd"
-            } else {
-                "dvdsimple"
-            },
-            1,
-            1,
-            3,
-            None,
-            &idx,
-        )
-        .unwrap();
-        let _ = fs::remove_file(out.join("reader.log"));
-        let _ = fs::remove_file(out.join("feature.mpg"));
-        assert!(c.output().unwrap().status.success());
-        let log = fs::read_to_string(out.join("reader.log")).unwrap();
-        assert_eq!(log.matches("ps debug: adding input codec=a52").count(),1);
-        let ff=std::env::var_os("DISC_FFMPEG").unwrap();
-        let extract=|file:&Path,n:usize|{
-            let mut cmd=Command::new(&ff);
-            #[cfg(windows)] cmd.creation_flags(0x08000000);
-            let r=cmd.arg("-i").arg(file).args(["-map",&format!("0:a:{n}"),"-c","copy","-f","ac3","pipe:1"]).output().unwrap();
-            assert!(r.status.success());
-            r.stdout
+        let target = out.join("feature.mpg");
+        let opts = crate::dvd_reader::ExtractOptions {
+            keep_all_audio: false,
+            selected_audio_substream: Some(0x80 + (1 - key % 2)),
+            ..Default::default()
         };
-        let audio=extract(&out.join("feature.mpg"),0);
-        let src=base.join("dual/VIDEO_TS/VTS_01_1.VOB");
-        let expected=extract(&src,1-key%2);
-        let other=extract(&src,key%2);
-        assert!(audio.len()>50000);
-        for packet in audio.chunks_exact(768).take(60).step_by(10){
-            assert!(expected[..115000].windows(packet.len()).any(|x|x==packet));
-            assert!(!other[..115000].windows(packet.len()).any(|x|x==packet));
-        }
+        let stats = crate::dvd_reader::extract_vts_title(&dual, 1, &pgc, &target, &opts, |_, _| Ok(())).unwrap();
+        assert_eq!(stats.scrambled_remaining, 0);
+        assert_eq!(stats.audio_substreams_seen, vec![0x80 + (1 - key % 2)]);
     }
 }
 

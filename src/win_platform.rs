@@ -214,7 +214,7 @@ impl Canvas {
     }
 }
 
-pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }
+#[allow(dead_code)] pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }
 impl DvdWindow {
     pub fn create(title:&str, hidden:bool)->Result<Self,String>{
         {
