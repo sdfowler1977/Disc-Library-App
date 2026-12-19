@@ -17,8 +17,15 @@ use super::mp4;
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 /// A scratch directory for a test, emptied before the test uses it.
+///
+/// The name carries the process id, so two test runs on the same machine
+/// never share a directory and one run cannot pull the ground from under
+/// another.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("disc-pipeline-{name}"));
+    let dir = std::env::temp_dir().join(format!(
+        "disc-pipeline-{}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
     dir

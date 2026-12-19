@@ -149,7 +149,10 @@ mod tests {
 
     #[test]
     fn a_program_stream_is_measured_without_an_external_tool() {
-        let dir = std::env::temp_dir().join("disc-picture-clock-test");
+        let dir = std::env::temp_dir().join(format!(
+            "disc-picture-clock-test-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let path = dir.join("feature.mpg");
