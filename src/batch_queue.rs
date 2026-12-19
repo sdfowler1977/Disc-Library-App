@@ -514,18 +514,25 @@ fn write_atomic(path: &Path, data: &str) -> R<()> {
         fs::create_dir_all(parent).msg()?;
     }
     let tmp = temporary_path(path);
-    {
+    let result = (|| -> R<()> {
         let mut file = File::create_new(&tmp)
             .map_err(|e| format!("Cannot create {}: {e}", tmp.display()))?;
         file.write_all(data.as_bytes())
             .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         file.sync_all()
             .map_err(|e| format!("Cannot flush {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Cannot checkpoint {}: {e}", path.display()))?;
+        sync_directory(path.parent().unwrap_or(Path::new(".")));
+        Ok(())
+    })();
+    if result.is_err() {
+        // A checkpoint that did not land leaves no half-written file behind:
+        // the temporary is removed, so the next attempt can create it again
+        // even within the same millisecond.
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("Cannot checkpoint {}: {e}", path.display()))?;
-    sync_directory(path.parent().unwrap_or(Path::new(".")));
-    Ok(())
+    result
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
