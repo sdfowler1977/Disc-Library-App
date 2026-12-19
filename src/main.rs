@@ -33,6 +33,7 @@ mod quality;
 mod restoration;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
+#[allow(dead_code)] mod dvd_nav;
 mod planner;
 mod picture_clock;
 mod queue;
