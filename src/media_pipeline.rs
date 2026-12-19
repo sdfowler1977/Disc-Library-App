@@ -15,6 +15,7 @@ mod aac_lc;
 pub mod ac3;
 pub mod analysis;
 pub mod cleanup;
+pub mod color;
 pub mod compute;
 pub mod containers;
 pub mod deinterlace;
@@ -72,8 +73,17 @@ pub struct EncodeRequest<'a> {
     pub resampler: scale::Resampler,
     /// The frame rate to write, overriding the rate of the source.
     pub frame_rate: Option<(u32, u32)>,
+    /// The exact size of the pictures to write, overriding the size that
+    /// the output height would give.
+    pub target: Option<(u32, u32)>,
     /// Run the self-supervised detail restoration over the pictures.
     pub detail: bool,
+    /// The neural engine.
+    ///
+    /// The engine is given each picture in colour, at the size of the
+    /// source, and returns the picture that is encoded. The picture it
+    /// returns sets the size of the output.
+    pub neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -102,19 +112,37 @@ pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
     Ok((even(out_height * aspect), even(out_height)))
 }
 
+/// The output picture size for a request.
+///
+/// A request that names the size it wants is taken at its word. Otherwise the
+/// size follows from the output height and the shape of the source.
+fn output_size(request: &EncodeRequest, source: (u32, u32)) -> R<(u32, u32)> {
+    match request.target {
+        Some((width, height)) => {
+            if width < 16 || height < 16 || width > 8192 || height > 4320 {
+                return Err("Unsupported picture size".into());
+            }
+            Ok((width & !1, height & !1))
+        }
+        None => target_size(source, request.height),
+    }
+}
+
 /// The state the picture clean-up carries between pictures.
-struct PictureState {
+struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
+    neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
 }
 
-impl PictureState {
-    fn new(detail: bool) -> Self {
+impl<'a> PictureState<'a> {
+    fn new(detail: bool, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
+            neural,
         }
     }
 }
@@ -173,7 +201,7 @@ fn prepare(
     cleanup: &cleanup::Cleanup,
     resampler: scale::Resampler,
     state: &mut PictureState,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let cleaned = cleanup::clean(
         cleanup,
         luma_in,
@@ -200,10 +228,19 @@ fn prepare(
             luma.copy_from_slice(&buffer[..luma_len]);
         }
     }
+    if let Some(neural) = state.neural.as_mut() {
+        // The neural engine works in colour, so the picture is turned into
+        // colour for it and turned back again afterwards. The picture it
+        // returns sets the size of the output.
+        let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
+        let raised = neural(&rgb, source_width, source_height, width, height)?;
+        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
+        return Ok((ny, ncb, ncr));
+    }
     if source_width == width && source_height == height {
-        (luma, cb, cr)
+        Ok((luma, cb, cr))
     } else {
-        scale::rescale_yuv420p(
+        Ok(scale::rescale_yuv420p(
             topology,
             resampler,
             &luma,
@@ -213,7 +250,7 @@ fn prepare(
             source_height,
             width,
             height,
-        )
+        ))
     }
 }
 
@@ -361,7 +398,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         return Err("The program stream has no video".into());
     }
     let fps = frame_rate(request.frame_rate.unwrap_or(stream_info.fps));
-    let (width, height) = target_size((stream_info.width, stream_info.height), request.height)?;
+    let (width, height) = output_size(request, (stream_info.width, stream_info.height))?;
     let mut demuxer = PsDemuxer::open(request.source)?;
     let total = std::fs::metadata(request.source)
         .map(|m| m.len())
@@ -397,7 +434,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
     };
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail);
+    let mut state = PictureState::new(request.detail, request.neural.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut audio_pending: Vec<u8> = Vec::new();
     let mut frame_index = 0u64;
@@ -433,7 +470,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
                             &request.cleanup,
                             request.resampler,
                             &mut state,
-                        );
+                        )?;
                         let keyframe = frame_index % 48 == 0;
                         let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
                         let (sample, _receipt) =
@@ -484,7 +521,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
                 &request.cleanup,
                 request.resampler,
                 &mut state,
-            );
+            )?;
             let keyframe = frame_index % 48 == 0;
             let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
             let (sample, _receipt) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
@@ -529,7 +566,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     writer.set_video_config(encoder.avcc_record());
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail);
+    let mut state = PictureState::new(request.detail, request.neural.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -573,7 +610,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
                     &request.cleanup,
                     request.resampler,
                     &mut state,
-                );
+                )?;
                 let keyframe = frame_index % 48 == 0;
                 let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
                 let (sample, _receipt) =
@@ -612,7 +649,7 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     } else {
         (video.timescale / video.sample_delta.max(1)).max(1)
     };
-    let (width, height) = target_size((video.width, video.height), request.height)?;
+    let (width, height) = output_size(request, (video.width, video.height))?;
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,
