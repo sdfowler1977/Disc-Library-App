@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai_providers;
 mod bridge;
 mod capture;
 mod command;
@@ -12,6 +13,7 @@ mod series;
 #[allow(dead_code)] mod sr_engine;
 #[cfg(any(windows,test))]mod detail;
 mod disc;
+mod file_intake;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
@@ -42,6 +44,15 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1)
         }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--providers") {
+        let path = ai_providers::config_path(&queue::home());
+        println!("{}", ai_providers::cli(&a, &path).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--intake") {
+        println!("{}", file_intake::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
