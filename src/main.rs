@@ -1,5 +1,5 @@
-mod output_audit;
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod output_audit;
 mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
