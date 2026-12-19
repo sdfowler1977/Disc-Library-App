@@ -658,6 +658,13 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    "host.dazzle.universal", // the universal host identifier the studio widget declarations carry, never rendered in UI
+    // The studio widget module carries the product label rule's forbidden token
+    // table as data, and feeds its checker a label that proves the rule finds a
+    // forbidden label. The rule has to name them to find them; none is drawn.
+    "alibaba",
+    "copilot",
+    "Dazzle Studio Scenes",
     // design_widgets.rs carries the forbidden-label table as data and feeds
     // its checker test inputs; the entries are read by forbidden_label, drawn nowhere.
     "dazzle",
