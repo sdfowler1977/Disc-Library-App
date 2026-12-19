@@ -11,7 +11,8 @@
 //! - `upscale`    the single upscaling path both modes feed through.
 //!
 //! The mode implementations build on these: `basic` is the hands-free
-//! recording mode and `studio` is the white-room rebuild. No unsafe
+//! recording mode and `studio` is the white-room rebuild; `engine`
+//! is the entry point that wires both together behind one handle. No unsafe
 //! and no HTML lives in this tree: the OS side is isolated in
 //! crates/disc-os-ffi and the streaming plumbing in the existing capture
 //! pipeline.
@@ -32,3 +33,5 @@ pub mod upscale;
 pub mod basic;
 #[path = "capture/studio.rs"]
 pub mod studio;
+#[path = "capture/engine.rs"]
+pub mod engine;
