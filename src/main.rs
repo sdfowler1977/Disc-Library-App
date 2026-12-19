@@ -39,7 +39,10 @@ mod playback;
 #[allow(dead_code)] mod dvd_remote;
 mod planner;
 mod picture_clock;
+#[allow(dead_code)] mod design_widgets;
+#[allow(dead_code)] mod preview_viewport;
 mod queue;
+#[allow(dead_code)] mod serve_controls;
 mod ui;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
