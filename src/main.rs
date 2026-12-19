@@ -14,6 +14,7 @@ mod library;
 mod media_pipeline;
 mod series;
 #[allow(dead_code)] mod sr_engine;
+#[allow(dead_code)] mod dazzle_scaling_widgets;
 mod detail;
 mod disc;
 mod file_intake;
