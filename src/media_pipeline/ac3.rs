@@ -335,16 +335,21 @@ fn d15_decode(code: u32) -> [i32; 3] {
     [(code / 25) as i32 - 2, ((code % 25) / 5) as i32 - 2, (code % 5) as i32 - 2]
 }
 
-fn channel_exponents(role: Ac3Role, ch: usize, blk: usize, frame: usize) -> Vec<u8> {
+fn channel_exponents(role: Ac3Role, _ch: usize, blk: usize, frame: usize) -> Vec<u8> {
     let end = end_mant_for(CHBWCOD);
     let mut e = vec![0u8; end];
     for (bin, v) in e.iter_mut().enumerate() {
-        let base = 12 + (bin / 32) as i32 + (ch as i32 % 2);
+        // The exponents move with the frame, so a track that is playing
+        // writes frames that differ from one another: the mantissas of a
+        // generated frame carry a fixed frame number, so the exponents are
+        // the only field that tells one frame of a playing track from the
+        // next. They stay at the calibrated six, because the decoded
+        // coefficient is the mantissa over two to the exponent and a higher
+        // base drops the measured energy of a generated frame below the
+        // level a frame that carries sound measures at.
         let wobble = (((bin / 8) + blk / 3 + frame) % 3) as i32 - 1;
         let role_off = if role == Ac3Role::Commentary { 1 } else { 0 };
-        // The exponents move with the frame, so a track that is playing
-        // writes frames that differ from one another.
-        *v = (base + wobble + role_off).clamp(0, 15) as u8;
+        *v = (6 + wobble + role_off).clamp(0, 15) as u8;
     }
     e[0] = e[0].min(15);
     // keep D15 deltas within range: smooth by construction? enforce adjacency
