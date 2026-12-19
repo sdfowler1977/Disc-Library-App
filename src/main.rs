@@ -23,6 +23,7 @@ mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
+#[allow(dead_code)] mod drive_watcher;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
