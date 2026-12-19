@@ -28,6 +28,7 @@ mod library;
 mod media_pipeline;
 mod scene_chapters;
 mod scene_qc;
+mod smart_crop;
 mod series;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
@@ -102,6 +103,8 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--scene-chapters") {
         println!("{}", scene_chapters::cli(&a).unwrap_or_default());
+    if a.get(1).is_some_and(|s| s == "--smart-crop") {
+        println!("{}", smart_crop::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
