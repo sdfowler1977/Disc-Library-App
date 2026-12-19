@@ -641,7 +641,8 @@ fn check_metadata_block(path: &str, line: usize, block: &str, provenance_keys: &
 /// Queen, model and company names forbidden in user-facing labels.
 const NEUTRAL_FORBIDDEN: &[&str] = &[
     "queen", "qwen", "claude", "gpt", "gemini", "llama", "minimax", "grok", "copilot", "deepseek",
-    "realesrgan", "rllm", "dazzle", "alibaba", "openai", "anthropic", "google", "microsoft",
+    "realesrgan", "rllm", "dazzle",
+        "host.dazzle.universal", "alibaba", "openai", "anthropic", "google", "microsoft",
     "nvidia", "amd", "intel", "meta", "amazon", "apple", "xai",
 ];
 
