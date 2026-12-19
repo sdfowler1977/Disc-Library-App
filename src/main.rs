@@ -35,6 +35,7 @@ mod scene_qc;
 mod smart_crop;
 mod series;
 mod subtitles_chapters;
+mod series_planner;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
@@ -117,6 +118,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--scene-chapters") {
         println!("{}", scene_chapters::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--series-plan") {
+        println!("{}", series_planner::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {

@@ -35,7 +35,7 @@ pub fn matching_index(index: &V, selected: &V) -> R<()> {
     }
     Ok(())
 }
-fn label_info(label: &str) -> (String, Option<u64>, Option<u64>) {
+pub(crate) fn label_info(label: &str) -> (String, Option<u64>, Option<u64>) {
     let mut text = label.to_ascii_uppercase().replace(['.', '-', '_'], " ");
     // Some volume labels have no separator before the season code.
     for i in text
