@@ -13,6 +13,7 @@ mod capture;
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
 mod screen_capture;
+#[allow(dead_code)] mod dazzle_drive_widgets;
 mod command;
 #[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod dazzle_queue_widgets;
