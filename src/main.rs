@@ -76,6 +76,7 @@ mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
 #[allow(dead_code)] mod preview_viewport;
+mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
 mod ui;

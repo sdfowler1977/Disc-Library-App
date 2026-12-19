@@ -189,6 +189,13 @@ pub fn cursor(hand: bool) {
         }
     })
 }
+/// Whether the bounds a monitor reports are already physical pixels.
+///
+/// The desktop reports the bounds of a monitor in the units of the screen it
+/// draws on, so the density of the display travels with them.
+pub fn display_bounds_are_physical() -> bool {
+    false
+}
 pub fn GetKeyState(k: i32) -> i16 {
     state(|s| {
         if if k == 17 { s.ctrl } else { s.shift } {

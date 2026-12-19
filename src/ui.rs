@@ -32,7 +32,7 @@ struct Hit {
     h: i32,
     action: String,
 }
-type Video = Receiver<Result<(Vec<u32>, i64), String>>;
+type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 struct App {
     lib:Librarian,
     win: H,
@@ -57,7 +57,9 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    frame: Option<Vec<u32>>,
+    viewport: crate::dazzle_viewport::ViewportBridge,
+    /// The crop a peer proposed for the picture on the surface.
+    crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
     ms: i64,
     prev_error: String,
@@ -113,7 +115,8 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            frame: None,
+            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            crop: None,
             paused: false,
             ms: 0,
             prev_error: String::new(),
@@ -364,8 +367,12 @@ impl App {
         if self.page == Page::Preview && !self.paused {
             if let Some(rx) = &self.stream {
                 match rx.try_recv() {
-                    Ok(Ok((buf, ms))) => {
-                        self.frame = Some(buf);
+                    Ok(Ok((buf, size, ms))) => {
+                        self.viewport.publish_program(
+                            buf,
+                            crate::preview_viewport::Size::new(size.0, size.1),
+                            ms,
+                        );
                         self.ms = ms;
                         change = true
                     }
@@ -380,6 +387,15 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+        }
+        // A peer that tightened the crop of the picture hands its proposal
+        // here, and the bridge applies it when it only tightens the
+        // measurement.
+        if let Some(rx) = &self.crop {
+            while let Ok(proposal) = rx.try_recv() {
+                self.viewport.refine_crop(&proposal);
+                change = true;
             }
         }
         change
@@ -406,11 +422,30 @@ impl App {
         let Some(i) = self.index() else { return };
         let path = self.jobs[i].playable();
         self.prev_error.clear();
-        self.frame = None;
+        self.viewport.clear();
         self.paused = false;
         self.ms = 0;
+        // The picture carries the colour of the source it was made with and
+        // the surface shows the range it can reach, so the preview measures
+        // the tone map it needs before the first picture arrives.
+        self.viewport
+            .set_display_settings(crate::dazzle_viewport::surface_settings());
+        if let Ok(profile) = crate::media_pipeline::profile::profile(&path) {
+            if let Some(source) = crate::unified_pipeline::source_picture_settings(&profile) {
+                self.viewport.set_source_settings(source);
+            }
+        }
+        // The desktop is made of several displays and each of them carries
+        // its own density, so the picture is placed on every one of them.
+        self.viewport.set_displays(Self::display_targets());
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
+        // The framing is measured on the picture itself, so the guide is
+        // there with no peer configured at all. A peer may tighten it, and
+        // the answer is asked for away from the surface, so the surface
+        // never waits for a peer.
+        let (crop_tx, crop_rx) = mpsc::channel();
+        self.crop = Some(crop_rx);
         self.page = Page::Preview;
         let stats = std::sync::Arc::new(media::PreviewAudio::default());
         self.preview_audio = stats.clone();
@@ -423,11 +458,29 @@ impl App {
         thread::spawn(move || {
             let mut prev = 0;
             let mut last = Instant::now();
-            let result = media::preview(&path, |p, ms| {
+            let mut asked = false;
+            let result = media::preview(&path, |p, size, ms| {
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
-                let ok = tx.send(Ok((p, ms))).is_ok();
+                if !asked {
+                    asked = true;
+                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let sender = crop_tx.clone();
+                    thread::spawn(move || {
+                        let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
+                            .ok()
+                            .map(|frame| {
+                                crate::smart_crop::frame(&frame, &crate::smart_crop::Settings::default())
+                            });
+                        if let Some(proposal) = proposal {
+                            if proposal.source == crate::autopilot::DecisionSource::Refined {
+                                let _ = sender.send(proposal.proposal.content);
+                            }
+                        }
+                    });
+                }
+                let ok = tx.send(Ok((p, size, ms))).is_ok();
                 last = Instant::now();
                 ok
             });
@@ -435,6 +488,28 @@ impl App {
                 let _ = tx.send(Err(e));
             }
         });
+    }
+    /// The displays the desktop is made of.
+    ///
+    /// The bounds a monitor reports are logical on a desktop that scales,
+    /// so the density travels with them and the picture is placed with the
+    /// size it has on that display.
+    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+        use disc_os_ffi::capture_devices as cd;
+        cd::enumerate_monitors()
+            .into_iter()
+            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+                index: monitor.index,
+                bounds: crate::smart_crop::CaptureBounds {
+                    x: monitor.bounds.x,
+                    y: monitor.bounds.y,
+                    width: monitor.bounds.width,
+                    height: monitor.bounds.height,
+                },
+                scale_percent: monitor.scale_percent,
+                physical_bounds: crate::native::display_bounds_are_physical(),
+            })
+            .collect()
     }
     fn at(&self) -> Option<usize> {
         let (a, b) = self.hover;

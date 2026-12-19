@@ -38,6 +38,13 @@ pub fn clip(w: H, text: Option<&str>) -> String {
 pub fn cursor(hand: bool) {
     ffi::set_cursor(ffi::load_cursor_id(if hand { 32649 } else { 32512 }));
 }
+/// Whether the bounds a monitor reports are already physical pixels.
+///
+/// The window is per monitor aware, so the system hands the bounds out in
+/// the pixels of the display they belong to.
+pub fn display_bounds_are_physical() -> bool {
+    true
+}
 pub fn start(hidden: bool) -> H {
     {
         ffi::co_initialize_apartment();
