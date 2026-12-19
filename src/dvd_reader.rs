@@ -1,14 +1,20 @@
-//! Pure-Rust DVD / VIDEO_TS / ISO reader: IFO (PGC/cell/chapter/audio-track) parsing,
-//! ISO9660/UDF directory inspection, and MPEG-2 Program Stream (PS/PES) demuxing.
-//! Pure-Rust reader for unencrypted discs, VIDEO_TS folders, and ISOs.
-//! Does NOT implement CSS/DRM circumvention; explicitly detects and reports CSS-scrambled sectors.
+//! Owned pure-Rust DVD / VIDEO_TS / ISO reader: IFO (PGC/cell/chapter/audio-track) parsing,
+//! ISO9660/UDF directory inspection, CSS authentication & descrambling (key method + known-plaintext
+//! title key recovery fallback), sector retry/skip/splice, and MPEG-2 Program Stream (PS/PES)
+//! extraction without external player executables.
+
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    thread,
+    time::Duration,
 };
 
 pub type R<T> = Result<T, String>;
+
+const SECTOR_SIZE: usize = 2048;
+const BULK_SECTORS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfoAudioTrack {
@@ -34,7 +40,48 @@ pub struct IfoPgc {
     pub pgc_number: usize,
     pub duration_ms: u64,
     pub cells: Vec<IfoCell>,
+    pub program_cells: Vec<usize>, // 1-based starting cell index per program/chapter
     pub audio_tracks: Vec<IfoAudioTrack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    pub start_chapter: Option<usize>,
+    pub end_chapter: Option<usize>,
+    pub seek_ms: Option<u64>,
+    pub max_duration_ms: Option<u64>,
+    pub keep_all_audio: bool,
+    pub selected_audio_substream: Option<u8>,
+    pub angle_cells: Option<Vec<usize>>,
+    pub max_sector_retries: usize,
+    pub max_consecutive_skips: usize,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self {
+            start_chapter: None,
+            end_chapter: None,
+            seek_ms: None,
+            max_duration_ms: None,
+            keep_all_audio: true,
+            selected_audio_substream: None,
+            angle_cells: None,
+            max_sector_retries: 3,
+            max_consecutive_skips: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractStats {
+    pub bytes_written: u64,
+    pub sectors_written: u64,
+    pub descrambled_sectors: u64,
+    pub retried_sectors: u64,
+    pub skipped_sectors: u64,
+    pub scrambled_remaining: u64,
+    pub audio_substreams_seen: Vec<u8>,
 }
 
 fn be16(b: &[u8], o: usize) -> R<u16> {
@@ -106,14 +153,14 @@ pub fn select_default_vts_audio(
     Ok(crate::disc_optical::ifo::select_default_audio_track(&resolved, preferred_lang).cloned())
 }
 
-/// Parse a PGC (1-based) from VTS_xx_0.IFO to obtain cell sector spans and audio tracks.
+/// Parse a PGC (1-based) from VTS_xx_0.IFO to obtain cell sector spans, program map, and audio tracks.
 pub fn parse_vts_pgc(ifo: &[u8], title_set: u8, pgc_num: usize) -> R<IfoPgc> {
     let audio_tracks = crate::disc_optical::ifo::parse_vts_audio_map_for_pgc(ifo, pgc_num)?
         .into_iter()
         .map(resolved_to_ifo_track)
         .collect();
     let pgci_sector = be32(ifo, 0xCC)? as usize;
-    let pgci_off = pgci_sector * 2048;
+    let pgci_off = pgci_sector * SECTOR_SIZE;
     if pgci_off + 8 > ifo.len() {
         return Err("VTS_PGCI out of bounds".into());
     }
@@ -127,8 +174,16 @@ pub fn parse_vts_pgc(ifo: &[u8], title_set: u8, pgc_num: usize) -> R<IfoPgc> {
     if pgc_off + 0xEC > ifo.len() {
         return Err("PGC table out of bounds".into());
     }
+    let prog_count = ifo[pgc_off + 2] as usize;
     let cell_count = ifo[pgc_off + 3] as usize;
     let duration_ms = decode_dvd_time_ms(&ifo[pgc_off + 4..pgc_off + 8]);
+    let prog_map_rel = be16(ifo, pgc_off + 0xE6)? as usize;
+    let mut program_cells = Vec::with_capacity(prog_count);
+    if prog_map_rel > 0 && pgc_off + prog_map_rel + prog_count <= ifo.len() {
+        for p in 0..prog_count {
+            program_cells.push(ifo[pgc_off + prog_map_rel + p] as usize);
+        }
+    }
     let cell_pb_off = pgc_off + be16(ifo, pgc_off + 0xE8)? as usize;
     let cell_pos_off = pgc_off + be16(ifo, pgc_off + 0xEA)? as usize;
     let mut cells = Vec::with_capacity(cell_count);
@@ -156,6 +211,7 @@ pub fn parse_vts_pgc(ifo: &[u8], title_set: u8, pgc_num: usize) -> R<IfoPgc> {
         pgc_number: pgc_num,
         duration_ms,
         cells,
+        program_cells,
         audio_tracks,
     })
 }
@@ -163,119 +219,433 @@ pub fn parse_vts_pgc(ifo: &[u8], title_set: u8, pgc_num: usize) -> R<IfoPgc> {
 /// Detect whether an MPEG-2 PS/VOB sector contains CSS-scrambled PES packets.
 /// Checks MPEG-2 PES scrambling control bits (byte 6, bits 5..4: 00 = unscrambled, non-zero = scrambled).
 pub fn sector_is_css_scrambled(sector: &[u8]) -> bool {
-    if sector.len() < 32 {
-        return false;
-    }
-    // Pack header starts at 0x000001BA (14 bytes + stuffing_length in byte 13 & 7)
-    if sector[0..4] != [0x00, 0x00, 0x01, 0xBA] {
-        return false;
-    }
-    let pack_stuffing = (sector[13] & 0x07) as usize;
-    let mut pos = 14 + pack_stuffing;
-    // Skip optional system header (0x000001BB)
-    if pos + 6 <= sector.len() && sector[pos..pos + 4] == [0x00, 0x00, 0x01, 0xBB] {
-        let sys_len = u16::from_be_bytes([sector[pos + 4], sector[pos + 5]]) as usize;
-        pos += 6 + sys_len;
-    }
-    if pos + 9 <= sector.len() && sector[pos..pos + 3] == [0x00, 0x00, 0x01] {
-        let stream_id = sector[pos + 3];
-        // Video (0xE0..0xEF), Audio (0xC0..0xDF), Private Stream 1 (0xBD)
-        let is_media = (0xE0..=0xEF).contains(&stream_id)
-            || (0xC0..=0xDF).contains(&stream_id)
-            || stream_id == 0xBD;
-        if is_media && (sector[pos + 6] & 0xC0) == 0x80 {
-            let scrambling_control = (sector[pos + 6] >> 4) & 0x03;
-            return scrambling_control != 0;
-        }
+    if let Some(pos) = crate::css::pes_header_offset(sector) {
+        let scrambling_control = (sector[pos + 6] >> 4) & 0x03;
+        return scrambling_control != 0;
     }
     false
 }
 
-/// Extract an unencrypted DVD title from VIDEO_TS VOB files into a clean MPEG-2 PS file.
-/// Explicitly rejects CSS-scrambled commercial discs with a clear diagnostic (no DRM circumvention).
-pub fn extract_unencrypted_vts_title(
+/// Classify a 2048-byte DVD pack's media stream for filtering.
+/// Returns `(keep_pack, optional_audio_substream_id)`.
+fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>) {
+    if sector.len() < 32 || sector[0..4] != [0x00, 0x00, 0x01, 0xBA] {
+        return (true, None);
+    }
+    let mut pos = 14 + (sector[13] & 0x07) as usize;
+    if pos + 6 <= sector.len() && sector[pos..pos + 4] == [0x00, 0x00, 0x01, 0xBB] {
+        pos += 6 + u16::from_be_bytes([sector[pos + 4], sector[pos + 5]]) as usize;
+    }
+    if pos + 9 > sector.len() || sector[pos..pos + 3] != [0x00, 0x00, 0x01] {
+        return (true, None);
+    }
+    let sid = sector[pos + 3];
+    if (0xC0..=0xDF).contains(&sid) {
+        if !opts.keep_all_audio {
+            if let Some(want) = opts.selected_audio_substream {
+                if sid != want {
+                    return (false, None);
+                }
+            }
+        }
+        return (true, Some(sid));
+    }
+    if sid == 0xBD {
+        let hdr_len = sector[pos + 8] as usize;
+        let sub_pos = pos + 9 + hdr_len;
+        if sub_pos < sector.len() {
+            let sub_id = sector[sub_pos];
+            // Always drop DVD subpicture (SPU) streams (0x20..=0x3F), matching 0.4.41 :no-spu.
+            if (0x20..=0x3F).contains(&sub_id) {
+                return (false, None);
+            }
+            if (0x80..=0x8F).contains(&sub_id) || (0xA0..=0xA7).contains(&sub_id) {
+                if !opts.keep_all_audio {
+                    if let Some(want) = opts.selected_audio_substream {
+                        if sub_id != want {
+                            return (false, None);
+                        }
+                    }
+                }
+                return (true, Some(sub_id));
+            }
+        }
+    }
+    (true, None)
+}
+
+/// Abstract sector source for VOB extraction (physical optical drive, VOB files, or test fixture).
+pub trait SectorSource {
+    /// Read `count` consecutive VOB logical sectors starting at `logical_sector` into `buf`.
+    fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize>;
+    /// Optionally provide a CSS title key via drive authentication for the VOB containing `logical_sector`.
+    fn drive_title_key(&mut self, _logical_sector: u64) -> Option<[u8; 5]> {
+        None
+    }
+}
+
+struct VobExtentEntry {
+    file: File,
+    sector_count: u64,
+    physical_extents: Vec<(u64, u64)>, // (lba, sectors) on physical optical disc
+    cached_title_key: Option<Option<[u8; 5]>>,
+}
+
+struct VobFileSource {
+    vobs: Vec<VobExtentEntry>,
+    drive_io: Option<disc_os_ffi::dvd_css_io::DvdDriveIo>,
+    disc_key: Option<[u8; 5]>,
+    disc_key_attempted: bool,
+}
+
+impl VobFileSource {
+    fn open(root: &Path, title_set: u8) -> R<Self> {
+        let vts_dir = if root.join("VIDEO_TS").is_dir() {
+            root.join("VIDEO_TS")
+        } else {
+            root.to_path_buf()
+        };
+        let drive_io = disc_os_ffi::dvd_css_io::DvdDriveIo::open(root).ok();
+        let mut vobs = Vec::new();
+        for n in 1..=9 {
+            let p = vts_dir.join(format!("VTS_{title_set:02}_{n}.VOB"));
+            if p.is_file() {
+                let f = File::open(&p).map_err(|e| format!("Open {}: {e}", p.display()))?;
+                let len = f.metadata().map_err(|e| e.to_string())?.len();
+                let physical_extents = if drive_io.is_some() {
+                    disc_os_ffi::dvd_css_io::file_extents(&p).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                vobs.push(VobExtentEntry {
+                    file: f,
+                    sector_count: len / SECTOR_SIZE as u64,
+                    physical_extents,
+                    cached_title_key: None,
+                });
+            }
+        }
+        if vobs.is_empty() {
+            return Err(format!(
+                "No VTS_{title_set:02}_*.VOB files found in {}",
+                vts_dir.display()
+            ));
+        }
+        Ok(Self {
+            vobs,
+            drive_io,
+            disc_key: None,
+            disc_key_attempted: false,
+        })
+    }
+
+    fn locate(&self, logical_sector: u64) -> Option<(usize, u64)> {
+        let mut rem = logical_sector;
+        for (idx, v) in self.vobs.iter().enumerate() {
+            if rem < v.sector_count {
+                return Some((idx, rem));
+            }
+            rem -= v.sector_count;
+        }
+        None
+    }
+
+    fn physical_lba(extents: &[(u64, u64)], file_sector: u64) -> Option<(u64, u64)> {
+        let mut rem = file_sector;
+        for &(lba, len) in extents {
+            if rem < len {
+                return Some((lba + rem, len - rem));
+            }
+            rem -= len;
+        }
+        None
+    }
+}
+
+impl SectorSource for VobFileSource {
+    fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+        let Some((vob_idx, file_sec)) = self.locate(logical_sector) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("VOB sector {logical_sector} beyond available VOB files"),
+            ));
+        };
+        let vob = &mut self.vobs[vob_idx];
+        let avail_in_vob = (vob.sector_count - file_sec) as usize;
+        let to_read = count.min(avail_in_vob).min(buf.len() / SECTOR_SIZE);
+        if to_read == 0 {
+            return Ok(0);
+        }
+
+        // Prefer raw physical LBA reads when we have an authenticated optical volume handle + extents.
+        if let Some(ref io_dev) = self.drive_io {
+            if let Some((lba, contig)) = Self::physical_lba(&vob.physical_extents, file_sec) {
+                let raw_count = to_read.min(contig as usize);
+                if let Ok(n) = io_dev.read_raw_sectors(lba, &mut buf[..raw_count * SECTOR_SIZE]) {
+                    if n >= SECTOR_SIZE {
+                        return Ok(n / SECTOR_SIZE);
+                    }
+                }
+            }
+        }
+
+        // Standard file read (works for unencrypted discs, VIDEO_TS folders, ISOs, and OS-cached drives).
+        vob.file.seek(SeekFrom::Start(file_sec * SECTOR_SIZE as u64))?;
+        let bytes_needed = to_read * SECTOR_SIZE;
+        vob.file.read_exact(&mut buf[..bytes_needed])?;
+        Ok(to_read)
+    }
+
+    fn drive_title_key(&mut self, logical_sector: u64) -> Option<[u8; 5]> {
+        let (vob_idx, _) = self.locate(logical_sector)?;
+        if let Some(cached) = self.vobs[vob_idx].cached_title_key {
+            return cached;
+        }
+        let io_dev = self.drive_io.as_ref()?;
+        if !self.disc_key_attempted {
+            self.disc_key_attempted = true;
+            self.disc_key = crate::css::authenticate_disc_key(io_dev).ok();
+        }
+        let dk = self.disc_key?;
+        let start_lba = self.vobs[vob_idx].physical_extents.first().map(|e| e.0)?;
+        let tk = crate::css::authenticate_title_key(io_dev, &dk, start_lba).ok();
+        self.vobs[vob_idx].cached_title_key = Some(tk);
+        tk
+    }
+}
+
+/// Select the ordered list of cells to extract based on angle path, chapter range, and seek/duration options.
+fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> {
+    let base_indices: Vec<usize> = if let Some(ref angle_cells) = opts.angle_cells {
+        angle_cells
+            .iter()
+            .copied()
+            .filter(|&i| i < pgc.cells.len())
+            .collect()
+    } else {
+        (0..pgc.cells.len()).collect()
+    };
+
+    let (min_cell, max_cell) = match (opts.start_chapter, opts.end_chapter) {
+        (Some(sc), Some(ec)) if !pgc.program_cells.is_empty() && sc >= 1 && ec >= sc => {
+            let start_idx = pgc
+                .program_cells
+                .get(sc - 1)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            let end_idx = pgc
+                .program_cells
+                .get(ec)
+                .copied()
+                .map(|next_cell| next_cell.saturating_sub(2))
+                .unwrap_or_else(|| pgc.cells.len().saturating_sub(1));
+            (start_idx, end_idx)
+        }
+        _ => (0, pgc.cells.len().saturating_sub(1)),
+    };
+
+    let mut chosen = Vec::new();
+    let mut elapsed_ms = 0u64;
+    let seek_ms = opts.seek_ms.unwrap_or(0);
+    let mut kept_ms = 0u64;
+
+    for idx in base_indices {
+        if idx < min_cell || idx > max_cell {
+            continue;
+        }
+        let cell = &pgc.cells[idx];
+        let cell_end_ms = elapsed_ms.saturating_add(cell.duration_ms);
+        elapsed_ms = cell_end_ms;
+        if seek_ms > 0 && cell_end_ms <= seek_ms {
+            continue;
+        }
+        chosen.push(cell);
+        kept_ms = kept_ms.saturating_add(cell.duration_ms);
+        if let Some(max_ms) = opts.max_duration_ms {
+            if kept_ms >= max_ms {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+/// Core pure-Rust VOB extractor operating over any `SectorSource`.
+/// Handles bulk reads, single-sector retry, skip/splice on bad sectors, CSS auth + known-plaintext
+/// fallback descrambling, audio/SPU filtering, and guarantees 0 scrambled packs in output.
+pub fn extract_from_source(
+    source: &mut dyn SectorSource,
+    pgc: &IfoPgc,
+    out_mpg: &Path,
+    opts: &ExtractOptions,
+    mut on_progress: impl FnMut(u64, u64) -> R<()>,
+) -> R<ExtractStats> {
+    let cells = select_cells(pgc, opts);
+    if cells.is_empty() {
+        return Err("No DVD cells matched the selected range".into());
+    }
+    let total_sectors: u64 = cells
+        .iter()
+        .map(|c| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
+        .sum();
+    let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
+    let mut out = BufWriter::with_capacity(256 * 1024, file);
+
+    let mut stats = ExtractStats::default();
+    let mut active_title_key: Option<[u8; 5]> = None;
+    let mut consecutive_skips = 0usize;
+    let mut bulk_buf = vec![0u8; BULK_SECTORS * SECTOR_SIZE];
+    let mut single_buf = [0u8; SECTOR_SIZE];
+    let mut processed_sectors = 0u64;
+
+    for cell in cells {
+        let mut sec = cell.first_sector as u64;
+        let last = cell.last_sector as u64;
+        while sec <= last {
+            let remaining = (last - sec + 1) as usize;
+            let chunk_want = remaining.min(BULK_SECTORS);
+            let bulk_res = source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
+
+            let read_sectors_list: Vec<(u64, [u8; SECTOR_SIZE])> = match bulk_res {
+                Ok(n) if n > 0 => {
+                    consecutive_skips = 0;
+                    (0..n)
+                        .map(|i| {
+                            let mut s = [0u8; SECTOR_SIZE];
+                            s.copy_from_slice(&bulk_buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+                            (sec + i as u64, s)
+                        })
+                        .collect()
+                }
+                _ => {
+                    // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
+                    let mut got = None;
+                    for attempt in 0..=opts.max_sector_retries {
+                        if attempt > 0 {
+                            stats.retried_sectors += 1;
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
+                            if n == 1 {
+                                got = Some(single_buf);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(s) = got {
+                        consecutive_skips = 0;
+                        vec![(sec, s)]
+                    } else {
+                        stats.skipped_sectors += 1;
+                        consecutive_skips += 1;
+                        if consecutive_skips > opts.max_consecutive_skips {
+                            let _ = fs::remove_file(out_mpg);
+                            return Err(format!(
+                                "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
+                            ));
+                        }
+                        sec += 1;
+                        processed_sectors += 1;
+                        continue;
+                    }
+                }
+            };
+
+            let step = read_sectors_list.len() as u64;
+
+            // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
+            // acquire via drive authentication first, then fall back to known-plaintext recovery.
+            if active_title_key.is_none()
+                && read_sectors_list
+                    .iter()
+                    .any(|(_, s)| sector_is_css_scrambled(s))
+            {
+                if let Some(tk) = source.drive_title_key(sec) {
+                    active_title_key = Some(tk);
+                } else {
+                    let sample: Vec<[u8; SECTOR_SIZE]> =
+                        read_sectors_list.iter().map(|(_, s)| *s).collect();
+                    if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
+                        active_title_key = Some(tk);
+                    }
+                }
+            }
+
+            for (_s_idx, mut sector) in read_sectors_list {
+                if sector_is_css_scrambled(&sector) {
+                    let Some(tk) = active_title_key else {
+                        let _ = fs::remove_file(out_mpg);
+                        return Err(
+                            "DVD sector is CSS-scrambled and title key could not be obtained from drive or plaintext recovery"
+                                .into(),
+                        );
+                    };
+                    if crate::css::descramble_sector(&tk, &mut sector) {
+                        stats.descrambled_sectors += 1;
+                    }
+                    if sector_is_css_scrambled(&sector) {
+                        stats.scrambled_remaining += 1;
+                        let _ = fs::remove_file(out_mpg);
+                        return Err("CSS descramble invariant violated: scrambled pack remained".into());
+                    }
+                }
+
+                let (keep, audio_sub) = filter_pack_stream(&sector, opts);
+                if !keep {
+                    continue;
+                }
+                if let Some(sub) = audio_sub {
+                    if !stats.audio_substreams_seen.contains(&sub) {
+                        stats.audio_substreams_seen.push(sub);
+                    }
+                }
+                out.write_all(&sector)
+                    .map_err(|e| format!("Write feature.mpg: {e}"))?;
+                stats.sectors_written += 1;
+                stats.bytes_written += SECTOR_SIZE as u64;
+            }
+
+            sec += step;
+            processed_sectors += step;
+            if processed_sectors % 512 < step {
+                on_progress(processed_sectors, total_sectors.max(1))?;
+            }
+        }
+    }
+
+    out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
+    on_progress(total_sectors.max(1), total_sectors.max(1))?;
+    Ok(stats)
+}
+
+/// Extract a DVD title (encrypted or unencrypted) from a drive, VIDEO_TS folder, or ISO into
+/// a clean, descrambled MPEG-2 PS file (`feature.mpg`) in pure Rust.
+pub fn extract_vts_title(
     root: &Path,
     title_set: u8,
     pgc: &IfoPgc,
     out_mpg: &Path,
-    mut on_progress: impl FnMut(u64, u64) -> R<()>,
-) -> R<u64> {
-    let vts_dir = if root.join("VIDEO_TS").is_dir() {
-        root.join("VIDEO_TS")
-    } else {
-        root.to_path_buf()
-    };
-    let mut vob_files: Vec<(File, u64)> = Vec::new();
-    for n in 1..=9 {
-        let p = vts_dir.join(format!("VTS_{title_set:02}_{n}.VOB"));
-        if p.is_file() {
-            let f = File::open(&p).map_err(|e| format!("Open {}: {e}", p.display()))?;
-            let len = f.metadata().map_err(|e| e.to_string())?.len();
-            vob_files.push((f, len / 2048));
-        }
-    }
-    if vob_files.is_empty() {
-        return Err(format!("No VTS_{title_set:02}_*.VOB files found in {}", vts_dir.display()));
-    }
-    let total_sectors: u64 = pgc
-        .cells
-        .iter()
-        .map(|c| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
-        .sum();
-    let mut out = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
-    let mut sector_buf = [0u8; 2048];
-    let mut written_sectors = 0u64;
-
-    for cell in &pgc.cells {
-        for sec in cell.first_sector..=cell.last_sector {
-            let mut rem = sec as u64;
-            let mut read_ok = false;
-            for (f, count) in &mut vob_files {
-                if rem < *count {
-                    f.seek(SeekFrom::Start(rem * 2048))
-                        .map_err(|e| format!("Seek VOB sector {sec}: {e}"))?;
-                    f.read_exact(&mut sector_buf)
-                        .map_err(|e| format!("Read VOB sector {sec}: {e}"))?;
-                    read_ok = true;
-                    break;
-                }
-                rem -= *count;
-            }
-            if !read_ok {
-                return Err(format!("VOB sector {sec} beyond available VOB files"));
-            }
-            if sector_is_css_scrambled(&sector_buf) {
-                let _ = fs::remove_file(out_mpg);
-                return Err(
-                    "This DVD is CSS-encrypted (PES scrambling bits set). Pure-Rust native DVD reading supports unencrypted discs, VIDEO_TS folders, and ISOs only."
-                        .into(),
-                );
-            }
-            out.write_all(&sector_buf)
-                .map_err(|e| format!("Write feature.mpg: {e}"))?;
-            written_sectors += 1;
-            if written_sectors % 512 == 0 {
-                on_progress(written_sectors, total_sectors.max(1))?;
-            }
-        }
-    }
-    on_progress(written_sectors, total_sectors.max(1))?;
-    Ok(written_sectors * 2048)
+    opts: &ExtractOptions,
+    on_progress: impl FnMut(u64, u64) -> R<()>,
+) -> R<ExtractStats> {
+    let mut source = VobFileSource::open(root, title_set)?;
+    extract_from_source(&mut source, pgc, out_mpg, opts, on_progress)
 }
 
 /// Inspect an ISO9660/UDF image header (sector 16 = 32768 bytes) to extract volume label and verify DVD/ISO format.
-#[allow(dead_code)] pub fn probe_iso_volume(iso_path: &Path) -> R<String> {
+#[allow(dead_code)]
+pub fn probe_iso_volume(iso_path: &Path) -> R<String> {
     let mut f = File::open(iso_path).map_err(|e| format!("Open ISO: {e}"))?;
-    f.seek(SeekFrom::Start(16 * 2048))
+    f.seek(SeekFrom::Start(16 * SECTOR_SIZE as u64))
         .map_err(|e| format!("Seek ISO PVD: {e}"))?;
-    let mut pvd = [0u8; 2048];
+    let mut pvd = [0u8; SECTOR_SIZE];
     f.read_exact(&mut pvd)
         .map_err(|e| format!("Read ISO PVD: {e}"))?;
     if pvd[0] == 1 && &pvd[1..6] == b"CD001" {
         let vol = String::from_utf8_lossy(&pvd[40..72]).trim().to_string();
         return Ok(vol);
     }
-    // Check UDF BEA01/NSR02/NSR03 descriptor at sector 16..18
     if &pvd[1..6] == b"BEA01" || &pvd[1..6] == b"NSR02" || &pvd[1..6] == b"NSR03" {
         return Ok("UDF_VOLUME".into());
     }
@@ -283,14 +653,18 @@ pub fn extract_unencrypted_vts_title(
 }
 
 /// Scan MPEG-2 PS file for elementary stream IDs (video + AC-3/LPCM/MPEG audio) and verify unscrambled.
-#[allow(dead_code)] pub fn scan_mpeg2_ps_streams(path: &Path) -> R<(bool, Vec<u8>, bool)> {
+#[allow(dead_code)]
+pub fn scan_mpeg2_ps_streams(path: &Path) -> R<(bool, Vec<u8>, bool)> {
     let mut f = File::open(path).map_err(|e| format!("Open MPEG-2 PS: {e}"))?;
-    let mut buf = vec![0u8; (2 * 1024 * 1024).min(f.metadata().map_err(|e| e.to_string())?.len() as usize)];
+    let mut buf = vec![
+        0u8;
+        (2 * 1024 * 1024).min(f.metadata().map_err(|e| e.to_string())?.len() as usize)
+    ];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
     let mut has_video = false;
     let mut audio_ids = Vec::new();
     let mut scrambled = false;
-    for chunk in buf.chunks_exact(2048) {
+    for chunk in buf.chunks_exact(SECTOR_SIZE) {
         if sector_is_css_scrambled(chunk) {
             scrambled = true;
         }
@@ -329,18 +703,157 @@ pub fn extract_unencrypted_vts_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    struct MockVobSource {
+        sectors: Vec<[u8; SECTOR_SIZE]>,
+        drive_key: Option<[u8; 5]>,
+        /// Map of sector index -> remaining failures before succeeding (usize::MAX = permanent bad sector)
+        failures: HashMap<u64, usize>,
+    }
+
+    impl SectorSource for MockVobSource {
+        fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+            for offset in 0..count {
+                let s = logical_sector + offset as u64;
+                if let Some(rem) = self.failures.get_mut(&s) {
+                    if *rem > 0 {
+                        if *rem != usize::MAX {
+                            *rem -= 1;
+                        }
+                        return Err(io::Error::new(io::ErrorKind::Other, format!("simulated read error at {s}")));
+                    }
+                }
+            }
+            let start = logical_sector as usize;
+            if start >= self.sectors.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            let avail = (self.sectors.len() - start).min(count);
+            for i in 0..avail {
+                buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE].copy_from_slice(&self.sectors[start + i]);
+            }
+            Ok(avail)
+        }
+
+        fn drive_title_key(&mut self, _logical_sector: u64) -> Option<[u8; 5]> {
+            self.drive_key
+        }
+    }
+
+    fn make_pack(stream_id: u8, substream: Option<u8>, with_padding: bool) -> [u8; SECTOR_SIZE] {
+        let mut s = [0u8; SECTOR_SIZE];
+        s[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
+        s[4] = 0x44;
+        s[14..18].copy_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+        let pad_pos = if with_padding { 0x100 } else { SECTOR_SIZE };
+        let pes_len = (pad_pos - 20) as u16;
+        s[18..20].copy_from_slice(&pes_len.to_be_bytes());
+        s[20] = 0x80;
+        s[21] = 0x00;
+        s[22] = 0x00;
+        if let Some(sub) = substream {
+            s[23] = sub;
+        }
+        s[0x54..0x59].copy_from_slice(&[0x21, 0x43, 0x65, 0x87, 0xA9]);
+        for b in &mut s[0x80..pad_pos] {
+            *b = 0x42;
+        }
+        if with_padding {
+            let rem = (SECTOR_SIZE - pad_pos - 6) as u16;
+            s[pad_pos..pad_pos + 4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBE]);
+            s[pad_pos + 4..pad_pos + 6].copy_from_slice(&rem.to_be_bytes());
+            for b in &mut s[pad_pos + 6..SECTOR_SIZE] {
+                *b = 0xFF;
+            }
+        }
+        s
+    }
+
+    fn dummy_pgc(last_sector: u32) -> IfoPgc {
+        IfoPgc {
+            title_set: 1,
+            pgc_number: 1,
+            duration_ms: 10_000,
+            cells: vec![IfoCell {
+                vob_id: 1,
+                cell_id: 1,
+                first_sector: 0,
+                last_sector,
+                duration_ms: 10_000,
+            }],
+            program_cells: vec![1],
+            audio_tracks: vec![],
+        }
+    }
+
+    #[test]
+    fn css_vob_extraction_descrambles_to_zero_scrambled_packs_and_handles_retry_skip_splice() {
+        let title_key = [0x9A, 0x1F, 0x55, 0xC8, 0x33];
+        let mut sectors = Vec::new();
+        for i in 0..10 {
+            let mut p = if i == 3 {
+                make_pack(0xBD, Some(0x80), false) // AC-3 track 0 (keep)
+            } else if i == 4 {
+                make_pack(0xBD, Some(0x81), false) // AC-3 track 1 (filter out)
+            } else if i == 5 {
+                make_pack(0xBD, Some(0x20), false) // SPU subtitle (always strip)
+            } else {
+                make_pack(0xE0, None, i == 0) // video (sector 0 has padding for known-plaintext fallback)
+            };
+            crate::css::scramble_sector(&title_key, &mut p);
+            sectors.push(p);
+        }
+
+        // Test 1: No drive key -> forces automatic known-plaintext title key recovery!
+        // Sector 2 has 2 transient failures (recovered by retry); sector 7 is permanently bad (skipped & spliced).
+        let mut failures = HashMap::new();
+        failures.insert(2, 2);
+        failures.insert(7, usize::MAX);
+
+        let mut source = MockVobSource {
+            sectors,
+            drive_key: None,
+            failures,
+        };
+        let pgc = dummy_pgc(9);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-css-test-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            keep_all_audio: false,
+            selected_audio_substream: Some(0x80),
+            max_sector_retries: 3,
+            max_consecutive_skips: 16,
+            ..Default::default()
+        };
+
+        let stats = extract_from_source(&mut source, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("CSS extraction with retry/skip/splice must succeed");
+
+        assert_eq!(stats.scrambled_remaining, 0);
+        assert_eq!(stats.skipped_sectors, 1); // sector 7 skipped
+        assert!(stats.retried_sectors >= 1); // sector 2 retried and recovered
+        assert_eq!(stats.descrambled_sectors, 9); // 10 total - 1 skipped
+        assert_eq!(stats.sectors_written, 7); // 9 readable - 1 filtered audio (0x81) - 1 stripped SPU (0x20)
+        assert_eq!(stats.audio_substreams_seen, vec![0x80]);
+
+        let (has_video, audio_ids, scrambled) = scan_mpeg2_ps_streams(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert!(has_video);
+        assert_eq!(audio_ids, vec![0x80]);
+        assert!(!scrambled, "Output feature.mpg must contain 0 scrambled packs");
+    }
 
     #[test]
     fn ifo_audio_and_css_scrambling_detection() {
         let mut ifo = vec![0u8; 4096];
         ifo[0..12].copy_from_slice(b"DVDVIDEO-VTS");
-        // 2 audio tracks
         ifo[0x202..0x204].copy_from_slice(&2u16.to_be_bytes());
-        // Track 0: AC-3 (0), lang type 1, 6ch (5+1), "en"
         ifo[0x204] = 0b000_00_1_00;
         ifo[0x205] = 5;
         ifo[0x206..0x208].copy_from_slice(b"en");
-        // Track 1: AC-3 (0), lang type 1, 2ch (1+1), "es"
         ifo[0x20C] = 0b000_00_1_00;
         ifo[0x20D] = 1;
         ifo[0x20E..0x210].copy_from_slice(b"es");
@@ -354,14 +867,12 @@ mod tests {
         assert_eq!(tracks[1].channels, 2);
         assert_eq!(tracks[1].stream_id, 0x81);
 
-        // Unscrambled MPEG-2 PS video sector
-        let mut clear = [0u8; 2048];
+        let mut clear = [0u8; SECTOR_SIZE];
         clear[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
         clear[14..18].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
-        clear[20] = 0x80; // MPEG-2 PES, scrambling = 00
+        clear[20] = 0x80;
         assert!(!sector_is_css_scrambled(&clear));
 
-        // CSS-scrambled MPEG-2 PS video sector (scrambling bits = 11 -> 0xB0)
         let mut css = clear;
         css[20] = 0xB0;
         assert!(sector_is_css_scrambled(&css));

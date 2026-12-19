@@ -4,6 +4,7 @@ mod capture;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
+mod css;
 mod dvd_reader;
 mod library;
 #[allow(dead_code)] mod mp4_mux;
