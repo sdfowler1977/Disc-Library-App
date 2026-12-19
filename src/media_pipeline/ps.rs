@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_program_stream_yields_video_and_audio_streams() {
-        let dir = std::env::temp_dir().join("disc-ps-test");
+        let dir = std::env::temp_dir().join(format!("disc-ps-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         let path = dir.join("feature.mpg");

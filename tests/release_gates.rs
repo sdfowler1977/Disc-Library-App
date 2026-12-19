@@ -657,6 +657,27 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     "qwen",
     "realesrgan",
     "rllm",
+    // The capture widget binding names the declaration format identifiers it
+    // reads, and carries the tokens the product label rule forbids in
+    // user-facing text as the words it looks for in a declaration label. The
+    // rule has to name them to find them; none of them is drawn.
+    "dazzle.source.v3",
+    "dazzle.universal-host.v1",
+    "dazzle",
+    "gpt",
+    "claude",
+    "gemini",
+    "llama",
+    "minimax",
+    "deepseek",
+    "grok",
+    "openai",
+    "anthropic",
+    "obs",
+    "google",
+    "microsoft",
+    "nvidia",
+    "amd",
     "meta",
     "lib:queen",
     "AMD AMF",

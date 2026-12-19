@@ -3,6 +3,7 @@ mod ai_providers;
 mod autopilot;
 mod bridge;
 mod capture;
+#[allow(dead_code)] mod dazzle_capture_widgets;
 mod command;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
