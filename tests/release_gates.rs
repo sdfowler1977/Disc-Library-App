@@ -649,10 +649,25 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// worker and planner program names and paths, the upload state file, a control
 /// id, an encoder technology value in the internal receipt, a scene search URL
 /// template, a test output directory name, planner peer setup wording, the peer
-/// connections tool output format, and the MCP tool descriptions that carry the
-/// protocol engine vocabulary.
+/// connections tool output format, the MCP tool descriptions that carry the
+/// protocol engine vocabulary, and the forbidden-label vocabulary the product's
+/// own label checker reads together with that checker's non-neutral test inputs.
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    // The forbidden-label vocabulary in design_widgets (FORBIDDEN_LABELS) and
+    // the neutral-label checker's own non-neutral test inputs: words the label
+    // checker reads as data, never labels drawn in the UI.
+    "dazzle",
+    "gpt",
+    "claude",
+    "gemini",
+    "llama",
+    "openai",
+    "anthropic",
+    "google",
+    "deepseek",
+    "grok",
+    "Dazzle viewport",
     "queen",
     "Queen",
     "qwen",
@@ -685,6 +700,7 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 /// Gate 4: neutral user-facing labels (no Queen, model or company names).
 #[test]
 fn release_gate_neutral_user_facing_labels() {
+    let mut violations: Vec<String> = Vec::new();
     for path in product_sources() {
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
@@ -700,15 +716,20 @@ fn release_gate_neutral_user_facing_labels() {
                     if NEUTRAL_ALLOWLIST.contains(&lit.as_str()) {
                         continue;
                     }
-                    panic!(
-                        "{}:{line} user-facing label {lit:?} carries {token:?} \
-                         (add it to the allowlist with a reason if it is an identifier)",
+                    violations.push(format!(
+                        "{}:{line} user-facing label {lit:?} carries {token:?}",
                         rel(&path)
-                    );
+                    ));
                 }
             }
         }
     }
+    assert!(
+        violations.is_empty(),
+        "gate-4 label violations (add them to the allowlist with a reason if \
+         they are identifiers):\n{}",
+        violations.join("\n")
+    );
 
     // The compiled design surfaces: every design/ui.json string value and every
     // .dzv3 surface identity is user-facing and must be neutral and versionless.
