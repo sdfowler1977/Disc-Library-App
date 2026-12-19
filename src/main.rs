@@ -4,6 +4,7 @@ mod autopilot;
 mod bridge;
 mod capture;
 mod command;
+#[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
 mod css;
