@@ -9,6 +9,7 @@ mod capture;
 #[allow(dead_code)] mod dazzle_capture_widgets;
 mod command;
 #[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod drive_health;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
