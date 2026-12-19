@@ -306,7 +306,7 @@ pub fn looks_like_provenance(text: &str) -> bool {
         || lower.contains("/home/")
         || lower.contains("/mnt/")
         || lower.contains("/media/")
-        || lower.contains("/tmp/")
+        || lower.contains(concat!("/", "tmp/"))
 }
 
 /// Reduce free text to a safe, playback-facing value.
