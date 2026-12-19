@@ -20,18 +20,18 @@ mod imp {
     const FILE_BEGIN: u32 = 0;
 
     const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
-    const IOCTL_DVD_START_SESSION: u32 = 0x0033_0400;
-    const IOCTL_DVD_READ_KEY: u32 = 0x0033_0404;
-    const IOCTL_DVD_SEND_KEY: u32 = 0x0033_0408;
-    const IOCTL_DVD_END_SESSION: u32 = 0x0033_040C;
-    const IOCTL_DVD_READ_STRUCTURE: u32 = 0x0033_0450;
+    const IOCTL_DVD_START_SESSION: u32 = 0x0033_5000;
+    const IOCTL_DVD_READ_KEY: u32 = 0x0033_5004;
+    const IOCTL_DVD_SEND_KEY: u32 = 0x0033_5008;
+    const IOCTL_DVD_END_SESSION: u32 = 0x0033_500C;
+    const IOCTL_DVD_READ_STRUCTURE: u32 = 0x0033_5140;
 
-    const DVD_KEY_CHALLENGE: u32 = 0;
-    const DVD_KEY_BUS1: u32 = 1;
-    const DVD_KEY_BUS2: u32 = 2;
-    const DVD_KEY_DISK: u32 = 3;
-    const DVD_KEY_TITLE: u32 = 4;
-    const DVD_KEY_ASF: u32 = 5;
+    const DVD_KEY_CHALLENGE: u32 = 1; // DvdChallengeKey
+    const DVD_KEY_BUS1: u32 = 2; // DvdBusKey1
+    const DVD_KEY_BUS2: u32 = 3; // DvdBusKey2
+    const DVD_KEY_DISK: u32 = 0x80; // DvdDiskKey
+    const DVD_KEY_TITLE: u32 = 4; // DvdTitleKey
+    const DVD_KEY_ASF: u32 = 5; // DvdAsf
 
     const HEADER_LEN: usize = 24;
 
@@ -180,7 +180,7 @@ mod imp {
             let letter = drive_letter(drive_root).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "DVD path has no drive letter")
             })?;
-            let dev = format!(r"\.{letter}:");
+            let dev = format!(r"\\.\{letter}:");
             let w = wide(OsStr::new(&dev));
             // SAFETY: w is a valid NUL-terminated UTF-16 device path.
             let handle = unsafe {
@@ -236,8 +236,8 @@ mod imp {
                 DeviceIoControl(
                     self.handle,
                     IOCTL_DVD_START_SESSION,
-                    std::ptr::null(),
-                    0,
+                    (&agid as *const u32) as *const u8,
+                    4,
                     &mut agid as *mut u32 as *mut u8,
                     4,
                     &mut returned,
@@ -282,8 +282,8 @@ mod imp {
                     IOCTL_DVD_SEND_KEY,
                     buf.as_ptr(),
                     buf.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
                     &mut returned,
                     std::ptr::null_mut(),
                 )
@@ -362,8 +362,8 @@ mod imp {
                     IOCTL_DVD_SEND_KEY,
                     buf.as_ptr(),
                     buf.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
                     &mut returned,
                     std::ptr::null_mut(),
                 )
@@ -394,7 +394,7 @@ mod imp {
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok((buf[HEADER_LEN] & 1) != 0)
+            Ok((buf[buf.len() - 1] & 1) != 0)
         }
 
         pub fn css_read_disc_key(&self, agid: u32) -> io::Result<[u8; 2048]> {
@@ -478,57 +478,296 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    //! Linux raw DVD access: DVD_AUTH / DVD_READ_STRUCT and FIEMAP / FIBMAP through
+    //! the statically linked libc. No dynamic library loading.
+    use std::fs::{File, OpenOptions};
     use std::io;
-    use std::path::Path;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
 
-    pub fn file_extents(_path: &Path) -> io::Result<Vec<(u64, u64)>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "raw file extent lookup is Windows-specific",
-        ))
+    const DVD_SECTOR_SIZE: u64 = 2048;
+    const DVD_AUTH: usize = 0x5392;
+    const DVD_READ_STRUCT: usize = 0x5390;
+    const FS_IOC_FIEMAP: usize = 0xC020_660B;
+    const FIBMAP: usize = 0x0000_0001;
+    const FIGETBSZ: usize = 0x0000_0002;
+
+    const DVD_LU_SEND_AGID: u8 = 0;
+    const DVD_HOST_SEND_CHALLENGE: u8 = 1;
+    const DVD_LU_SEND_KEY1: u8 = 2;
+    const DVD_LU_SEND_CHALLENGE: u8 = 3;
+    const DVD_HOST_SEND_KEY2: u8 = 4;
+    const DVD_LU_SEND_TITLE_KEY: u8 = 7;
+    const DVD_LU_SEND_ASF: u8 = 8;
+    const DVD_INVALIDATE_AGID: u8 = 9;
+    const DVD_STRUCT_COPYRIGHT: u8 = 0x01;
+    const DVD_STRUCT_DISCKEY: u8 = 0x02;
+
+    extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
     }
 
-    pub struct DvdDriveIo;
+    fn dvd_auth(file: &File, buf: &mut [u8; 16]) -> io::Result<()> {
+        // SAFETY: fd is an open descriptor owned by file; buf is a live 16-byte dvd_authinfo
+        // (verified layout: type at 0, agid/asf bits in byte 1, key/challenge data at 2, lba at 8).
+        let rc = unsafe { ioctl(file.as_raw_fd(), DVD_AUTH as _, buf.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn auth_call(file: &File, kind: u8, agid: u32) -> io::Result<[u8; 16]> {
+        let mut buf = [0u8; 16];
+        buf[0] = kind;
+        buf[1] = (agid & 3) as u8;
+        dvd_auth(file, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Resolve the block device backing a DVD root (device path, or mount point via mountinfo).
+    fn device_for(root: &Path) -> io::Result<PathBuf> {
+        let text = root.to_string_lossy().to_string();
+        if text.starts_with("/dev/") {
+            return Ok(root.to_path_buf());
+        }
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon = canon.to_string_lossy().trim_end_matches('/').to_string();
+        let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let mut best: Option<(usize, String)> = None;
+        for line in info.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let Some(mount) = left.split(' ').nth(4) else {
+                continue;
+            };
+            let mount = mount
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\134", "\\");
+            let m = mount.trim_end_matches('/');
+            let matches = canon == m || (m.is_empty() && canon.is_empty()) || canon.starts_with(&format!("{m}/")) || m.is_empty();
+            if !matches {
+                continue;
+            }
+            let Some(source) = right.split(' ').nth(1) else {
+                continue;
+            };
+            if best.as_ref().map_or(true, |(len, _)| m.len() >= *len) {
+                best = Some((m.len(), source.to_string()));
+            }
+        }
+        match best {
+            Some((_, source)) if source.starts_with("/dev/") => Ok(PathBuf::from(source)),
+            Some((_, source)) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("mount source {source} for {} is not a block device", root.display()),
+            )),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no mount found for {}", root.display()),
+            )),
+        }
+    }
+
+    fn fiemap_extents(file: &File) -> io::Result<Vec<(u64, u64)>> {
+        const EXTENT: usize = 56;
+        const COUNT: usize = 256;
+        let mut extents = Vec::new();
+        let mut start = 0u64;
+        loop {
+            let mut buf = vec![0u8; 32 + COUNT * EXTENT];
+            buf[0..8].copy_from_slice(&start.to_le_bytes());
+            buf[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+            buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // FIEMAP_FLAG_SYNC
+            buf[24..28].copy_from_slice(&(COUNT as u32).to_le_bytes());
+            // SAFETY: fd is an open file owned by file; buf holds a 32-byte struct fiemap
+            // followed by COUNT 56-byte struct fiemap_extent slots.
+            let rc = unsafe { ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, buf.as_mut_ptr()) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mapped = u32::from_le_bytes(buf[20..24].try_into().unwrap()) as usize;
+            if mapped == 0 {
+                break;
+            }
+            let mut last = false;
+            let mut next = start;
+            for i in 0..mapped.min(COUNT) {
+                let off = 32 + i * EXTENT;
+                let logical = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+                let physical = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                let length = u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap());
+                let flags = u32::from_le_bytes(buf[off + 40..off + 44].try_into().unwrap());
+                if length == 0 {
+                    continue;
+                }
+                extents.push((physical / DVD_SECTOR_SIZE, length.div_ceil(DVD_SECTOR_SIZE)));
+                next = logical + length;
+                if flags & 1 != 0 {
+                    last = true;
+                }
+            }
+            if last || next <= start {
+                break;
+            }
+            start = next;
+        }
+        Ok(extents)
+    }
+
+    fn fibmap_extents(file: &File) -> io::Result<Vec<(u64, u64)>> {
+        let mut block_size = 0i32;
+        // SAFETY: fd is an open file owned by file; block_size is a live writable int.
+        let rc = unsafe { ioctl(file.as_raw_fd(), FIGETBSZ as _, &mut block_size as *mut i32) };
+        if rc < 0 || block_size <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let block_size = block_size as u64;
+        let blocks = file.metadata()?.len().div_ceil(block_size);
+        let mut extents: Vec<(u64, u64)> = Vec::new();
+        for b in 0..blocks {
+            let mut block = b as i32;
+            // SAFETY: fd is an open file owned by file; block is a live int holding the logical block on
+            // entry and the physical block on return.
+            let rc = unsafe { ioctl(file.as_raw_fd(), FIBMAP as _, &mut block as *mut i32) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if block == 0 {
+                continue;
+            }
+            let lba = block as u64 * block_size / DVD_SECTOR_SIZE;
+            let sectors = block_size.div_ceil(DVD_SECTOR_SIZE);
+            match extents.last_mut() {
+                Some((start, len)) if *start + *len == lba => *len += sectors,
+                _ => extents.push((lba, sectors)),
+            }
+        }
+        Ok(extents)
+    }
+
+    pub fn file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+        let file = File::open(path)?;
+        match fiemap_extents(&file) {
+            Ok(e) if !e.is_empty() => Ok(e),
+            Ok(_) => fibmap_extents(&file),
+            Err(fiemap_err) => fibmap_extents(&file).map_err(|fibmap_err| {
+                io::Error::new(
+                    fibmap_err.kind(),
+                    format!("FIEMAP failed: {fiemap_err}; FIBMAP failed: {fibmap_err}"),
+                )
+            }),
+        }
+    }
+
+    pub struct DvdDriveIo {
+        file: File,
+    }
 
     impl DvdDriveIo {
-        pub fn open(_drive_root: &Path) -> io::Result<Self> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "raw DVD IOCTL access unavailable on this target",
-            ))
+        pub fn open(drive_root: &Path) -> io::Result<Self> {
+            let device = device_for(drive_root)?;
+            let file = OpenOptions::new().read(true).open(&device).map_err(|e| {
+                io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
+            })?;
+            Ok(Self { file })
         }
-        pub fn read_raw_sectors(&self, _lba: u64, _buf: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn read_raw_sectors(&self, lba: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.file.read_at(buf, lba * DVD_SECTOR_SIZE)
         }
+
         pub fn css_start_session(&self) -> io::Result<u32> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+            match auth_call(&self.file, DVD_LU_SEND_AGID, 0) {
+                Ok(buf) => Ok((buf[1] & 3) as u32),
+                Err(first) => {
+                    // Release hung AGIDs in sequence and retry, as drives can exhaust them.
+                    for agid in 0..4 {
+                        let _ = auth_call(&self.file, DVD_INVALIDATE_AGID, agid);
+                        if let Ok(buf) = auth_call(&self.file, DVD_LU_SEND_AGID, 0) {
+                            return Ok((buf[1] & 3) as u32);
+                        }
+                    }
+                    Err(first)
+                }
+            }
         }
-        pub fn css_end_session(&self, _agid: u32) {}
-        pub fn css_send_challenge(&self, _agid: u32, _challenge: &[u8; 10]) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_end_session(&self, agid: u32) {
+            let _ = auth_call(&self.file, DVD_INVALIDATE_AGID, agid);
         }
-        pub fn css_read_key1(&self, _agid: u32) -> io::Result<[u8; 5]> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_send_challenge(&self, agid: u32, challenge: &[u8; 10]) -> io::Result<()> {
+            let mut buf = [0u8; 16];
+            buf[0] = DVD_HOST_SEND_CHALLENGE;
+            buf[1] = (agid & 3) as u8;
+            buf[2..12].copy_from_slice(challenge);
+            dvd_auth(&self.file, &mut buf)
         }
-        pub fn css_read_challenge(&self, _agid: u32) -> io::Result<[u8; 10]> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_read_key1(&self, agid: u32) -> io::Result<[u8; 5]> {
+            let buf = auth_call(&self.file, DVD_LU_SEND_KEY1, agid)?;
+            Ok(buf[2..7].try_into().unwrap())
         }
-        pub fn css_send_key2(&self, _agid: u32, _key2: &[u8; 5]) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_read_challenge(&self, agid: u32) -> io::Result<[u8; 10]> {
+            let buf = auth_call(&self.file, DVD_LU_SEND_CHALLENGE, agid)?;
+            Ok(buf[2..12].try_into().unwrap())
         }
-        pub fn css_read_asf(&self, _agid: u32) -> io::Result<bool> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_send_key2(&self, agid: u32, key2: &[u8; 5]) -> io::Result<()> {
+            let mut buf = [0u8; 16];
+            buf[0] = DVD_HOST_SEND_KEY2;
+            buf[1] = (agid & 3) as u8;
+            buf[2..7].copy_from_slice(key2);
+            dvd_auth(&self.file, &mut buf)
         }
-        pub fn css_read_disc_key(&self, _agid: u32) -> io::Result<[u8; 2048]> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_read_asf(&self, agid: u32) -> io::Result<bool> {
+            let buf = auth_call(&self.file, DVD_LU_SEND_ASF, agid)?;
+            Ok(buf[1] & 4 != 0)
         }
-        pub fn css_read_title_key(&self, _agid: u32, _lba: u64) -> io::Result<([u8; 5], u8)> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+
+        pub fn css_read_disc_key(&self, agid: u32) -> io::Result<[u8; 2048]> {
+            let mut buf = [0u8; 2056];
+            buf[0] = DVD_STRUCT_DISCKEY;
+            buf[1] = (agid & 3) as u8;
+            // SAFETY: fd is an open descriptor owned by self.file; buf is a live 2056-byte
+            // dvd_struct whose disckey member has type at 0, agid at 1 and value at 2..2050.
+            let rc = unsafe { ioctl(self.file.as_raw_fd(), DVD_READ_STRUCT as _, buf.as_mut_ptr()) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut key = [0u8; 2048];
+            key.copy_from_slice(&buf[2..2050]);
+            Ok(key)
         }
+
+        pub fn css_read_title_key(&self, agid: u32, lba: u64) -> io::Result<([u8; 5], u8)> {
+            let mut buf = [0u8; 16];
+            buf[0] = DVD_LU_SEND_TITLE_KEY;
+            buf[1] = (agid & 3) as u8;
+            buf[8..12].copy_from_slice(&(lba as i32).to_le_bytes());
+            dvd_auth(&self.file, &mut buf)?;
+            Ok((buf[2..7].try_into().unwrap(), buf[7]))
+        }
+
         pub fn css_read_copyright(&self) -> io::Result<u8> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+            let mut buf = [0u8; 2056];
+            buf[0] = DVD_STRUCT_COPYRIGHT;
+            // SAFETY: fd is an open descriptor owned by self.file; buf is a live dvd_struct-sized
+            // buffer whose copyright member has cpst at byte 2.
+            let rc = unsafe { ioctl(self.file.as_raw_fd(), DVD_READ_STRUCT as _, buf.as_mut_ptr()) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(buf[2])
         }
     }
+
 }
 
 pub use imp::{file_extents, DvdDriveIo};

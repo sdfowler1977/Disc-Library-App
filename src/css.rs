@@ -339,15 +339,16 @@ pub fn decrypt_key(invert: u8, key: &[u8; 5], crypted: &[u8; 5]) -> [u8; 5] {
 pub fn decrypt_disc_key(disc_key_block: &[u8; 2048], bus_key: &[u8; 5]) -> Result<[u8; 5], String> {
     let mut block = *disc_key_block;
     for (i, b) in block.iter_mut().enumerate() {
-        *b ^= bus_key[i % 5];
+        *b ^= bus_key[4 - (i % 5)];
     }
     let hash: [u8; 5] = block[0..5].try_into().unwrap();
     for pk in &PLAYER_KEYS {
         for pos in (5..2045).step_by(5) {
             let entry: [u8; 5] = block[pos..pos + 5].try_into().unwrap();
             let candidate = decrypt_key(0x00, pk, &entry);
-            let check = decrypt_key(0x00, &candidate, &candidate);
-            if check == hash {
+            // The first 5 bytes of the block are the disc key encrypted with itself.
+            let check = decrypt_key(0x00, &candidate, &hash);
+            if check == candidate {
                 return Ok(candidate);
             }
         }
@@ -359,7 +360,7 @@ pub fn decrypt_disc_key(disc_key_block: &[u8; 2048], bus_key: &[u8; 5]) -> Resul
 pub fn decrypt_title_key(enc_title_key: &[u8; 5], bus_key: &[u8; 5], disc_key: &[u8; 5]) -> [u8; 5] {
     let mut unbus = [0u8; 5];
     for i in 0..5 {
-        unbus[i] = enc_title_key[i] ^ bus_key[i];
+        unbus[i] = enc_title_key[i] ^ bus_key[4 - i];
     }
     decrypt_key(0xFF, disc_key, &unbus)
 }
@@ -652,6 +653,41 @@ fn recover_sector_key_from_keystream(offset: usize, ks: &[u8]) -> Option<[u8; 5]
         }
     }
     None
+}
+
+/// Check that `title_key` really descrambles these scrambled sectors: after descrambling,
+/// most media sectors carry MPEG start codes (00 00 01) or long 0xFF/0x00 runs, which a
+/// wrong key (effectively random output) almost never produces.
+pub fn title_key_verifies(title_key: &[u8; 5], sectors: &[[u8; 2048]]) -> bool {
+    let mut checked = 0usize;
+    let mut good = 0usize;
+    for sector in sectors {
+        if !crate::dvd_reader::sector_is_css_scrambled(sector) {
+            continue;
+        }
+        let mut plain = *sector;
+        descramble_sector(title_key, &mut plain);
+        let body = &plain[0x80..];
+        let start_codes = body.windows(3).filter(|w| *w == [0x00, 0x00, 0x01]).count();
+        let mut run = 0usize;
+        let mut longest = 0usize;
+        for pair in body.windows(2) {
+            if pair[0] == pair[1] && (pair[0] == 0xFF || pair[0] == 0x00) {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        checked += 1;
+        if start_codes >= 1 || longest >= 16 {
+            good += 1;
+        }
+        if checked >= 8 {
+            break;
+        }
+    }
+    checked > 0 && good * 2 >= checked
 }
 
 /// Known-plaintext CSS title key recovery fallback.

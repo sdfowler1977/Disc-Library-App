@@ -810,20 +810,20 @@ pub fn check_reader(job: &Path) -> R<()> {
     if job.join("sectors.json").exists(){
         return crate::queue::check_sector_receipt(job);
     }
-    if job.join("native-read.json").is_file() {
-        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(job.join("native-read.json")).msg()?)
+    if job.join("dvd-read.json").is_file() {
+        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(job.join("dvd-read.json")).msg()?)
             .map_err(|e| e.to_string())?;
         if receipt["scrambled_remaining"].as_u64() != Some(0) {
             return Err("DVD read left scrambled packs".into());
         }
         let size = job.join("feature.mpg").metadata().msg()?.len();
         if size == 0 || receipt["bytes"].as_u64() != Some(size) {
-            return Err("Native DVD read byte count mismatch".into());
+            return Err("DVD read byte count mismatch".into());
         }
         if let Ok(sel_bytes) = fs::read(job.join("selection.json")) {
             if let Ok(idx) = serde_json::from_slice::<serde_json::Value>(&sel_bytes) {
                 if receipt["identity"] != idx["identity"] || receipt["title"] != idx["title"] {
-                    return Err("Native DVD read selection mismatch".into());
+                    return Err("DVD read selection mismatch".into());
                 }
             }
         }
@@ -911,7 +911,7 @@ fn confirmed_title(all: &[serde_json::Value], saved: &serde_json::Value, key: &s
 }
 
 include!("audio_route.rs");
-pub(crate) fn native_extract_segment(
+pub(crate) fn dvd_extract_segment(
     root: &Path,
     job: &Path,
     idx: &serde_json::Value,
@@ -956,7 +956,7 @@ pub(crate) fn native_extract_segment(
     let stats = crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress)?;
     let _ = crate::queue::save(
         &job.join("reader.log"),
-        "native-dvd-reader: complete
+        "dvd-reader: complete
 main debug: EOF reached
 -- logger module stopped --
 ",
@@ -1063,7 +1063,7 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
     }
     let _ = protocol;
     crate::queue::save(&job.join("selection.json"), &idx.to_string())?;
-    let stats = native_extract_segment(root, &job, &idx, start, end, None, None, |_done, _tot| {
+    let stats = dvd_extract_segment(root, &job, &idx, start, end, None, None, |_done, _tot| {
         if !drives().contains(&drive) {
             return Err("Disc changed during DVD read".into());
         }
@@ -1089,8 +1089,11 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
         "skipped_sectors": stats.skipped_sectors,
         "scrambled_remaining": stats.scrambled_remaining,
         "audio_substreams": stats.audio_substreams_seen,
+        "key_method": stats.key_method,
+        "drive_status": stats.drive_status,
+        "auth_error": stats.auth_error,
     });
-    crate::queue::save(&job.join("native-read.json"), &receipt.to_string())?;
+    crate::queue::save(&job.join("dvd-read.json"), &receipt.to_string())?;
     crate::queue::save(&job.join("complete"), &bytes.to_string())?;
     Ok(format!(
         "DVD title {title} staged in pure Rust: {bytes} bytes ({} descrambled, {} skipped)",
@@ -1449,8 +1452,8 @@ mod read_tests {
         assert!(reader_status("main warning: clock gap\nmain debug: EOF reached").is_ok());
     }
     #[test]
-    fn native_dvd_rip_succeeds_without_vlc_and_descrambles_css() {
-        let dir = std::env::temp_dir().join(format!("disc-lib-native-rip-{}", std::process::id()));
+    fn owned_dvd_rip_succeeds_without_vlc_and_descrambles_css() {
+        let dir = std::env::temp_dir().join(format!("disc-lib-owned-rip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let vts_dir = dir.join("VIDEO_TS");
         let job_dir = dir.join("job");
@@ -1528,8 +1531,8 @@ mod read_tests {
         });
         crate::queue::save(&job_dir.join("selection.json"), &idx.to_string()).unwrap();
 
-        // Run native_extract_segment directly with NO VLC binary configured
-        let stats = native_extract_segment(&dir, &job_dir, &idx, 1, 1, None, None, |_, _| Ok(()))
+        // Run dvd_extract_segment directly with NO VLC binary configured
+        let stats = dvd_extract_segment(&dir, &job_dir, &idx, 1, 1, None, None, |_, _| Ok(()))
             .expect("owned Rust DVD extractor must succeed without vlc.exe");
         assert_eq!(stats.scrambled_remaining, 0);
         assert_eq!(stats.descrambled_sectors, 6);
@@ -1547,7 +1550,7 @@ mod read_tests {
             "scrambled_remaining": stats.scrambled_remaining,
             "audio_substreams": stats.audio_substreams_seen,
         });
-        crate::queue::save(&job_dir.join("native-read.json"), &receipt.to_string()).unwrap();
+        crate::queue::save(&job_dir.join("dvd-read.json"), &receipt.to_string()).unwrap();
         crate::queue::save(&job_dir.join("complete"), &stats.bytes_written.to_string()).unwrap();
 
         assert_eq!(complete_read(&job_dir).unwrap(), 6 * 2048);

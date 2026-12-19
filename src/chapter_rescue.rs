@@ -376,7 +376,7 @@ impl Job {
             attempts += 1;
             let mut early = false;
             let sectors_total = idx["sectors"].as_u64().unwrap_or(1).max(1);
-            let _ = crate::playback::native_extract_segment(
+            let _ = crate::playback::dvd_extract_segment(
                 &drive.root,
                 &dir,
                 idx,
@@ -485,7 +485,7 @@ impl Job {
                         left / 1000 % 60
                     ),
                 );
-                let _ = crate::playback::native_extract_segment(
+                let _ = crate::playback::dvd_extract_segment(
                     &drive.root,
                     &d,
                     idx,

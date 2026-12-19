@@ -82,6 +82,10 @@ pub struct ExtractStats {
     pub skipped_sectors: u64,
     pub scrambled_remaining: u64,
     pub audio_substreams_seen: Vec<u8>,
+    /// "none" (no scrambled sectors), "drive-auth" or "known-plaintext".
+    pub key_method: String,
+    pub drive_status: String,
+    pub auth_error: Option<String>,
 }
 
 fn be16(b: &[u8], o: usize) -> R<u16> {
@@ -282,6 +286,10 @@ pub trait SectorSource {
     fn drive_title_key(&mut self, _logical_sector: u64) -> Option<[u8; 5]> {
         None
     }
+    /// Describe how the drive device was opened and any CSS authentication error.
+    fn drive_status(&self) -> (String, Option<String>) {
+        ("not a drive source".into(), None)
+    }
 }
 
 struct VobExtentEntry {
@@ -294,8 +302,10 @@ struct VobExtentEntry {
 struct VobFileSource {
     vobs: Vec<VobExtentEntry>,
     drive_io: Option<disc_os_ffi::dvd_css_io::DvdDriveIo>,
+    drive_status: String,
     disc_key: Option<[u8; 5]>,
     disc_key_attempted: bool,
+    auth_error: Option<String>,
 }
 
 impl VobFileSource {
@@ -305,7 +315,13 @@ impl VobFileSource {
         } else {
             root.to_path_buf()
         };
-        let drive_io = disc_os_ffi::dvd_css_io::DvdDriveIo::open(root).ok();
+        let (drive_io, drive_status) = match disc_os_ffi::dvd_css_io::DvdDriveIo::open(root) {
+            Ok(io) => (Some(io), "opened".to_string()),
+            Err(e) => {
+                eprintln!("DVD drive device open failed for {}: {e}", root.display());
+                (None, format!("unavailable: {e}"))
+            }
+        };
         let mut vobs = Vec::new();
         for n in 1..=9 {
             let p = vts_dir.join(format!("VTS_{title_set:02}_{n}.VOB"));
@@ -313,7 +329,13 @@ impl VobFileSource {
                 let f = File::open(&p).map_err(|e| format!("Open {}: {e}", p.display()))?;
                 let len = f.metadata().map_err(|e| e.to_string())?.len();
                 let physical_extents = if drive_io.is_some() {
-                    disc_os_ffi::dvd_css_io::file_extents(&p).unwrap_or_default()
+                    match disc_os_ffi::dvd_css_io::file_extents(&p) {
+                        Ok(extents) => extents,
+                        Err(e) => {
+                            eprintln!("DVD extent lookup failed for {}: {e}", p.display());
+                            Vec::new()
+                        }
+                    }
                 } else {
                     Vec::new()
                 };
@@ -334,8 +356,10 @@ impl VobFileSource {
         Ok(Self {
             vobs,
             drive_io,
+            drive_status,
             disc_key: None,
             disc_key_attempted: false,
+            auth_error: None,
         })
     }
 
@@ -404,13 +428,30 @@ impl SectorSource for VobFileSource {
         let io_dev = self.drive_io.as_ref()?;
         if !self.disc_key_attempted {
             self.disc_key_attempted = true;
-            self.disc_key = crate::css::authenticate_disc_key(io_dev).ok();
+            match crate::css::authenticate_disc_key(io_dev) {
+                Ok(dk) => self.disc_key = Some(dk),
+                Err(e) => {
+                    eprintln!("DVD CSS disc key authentication failed: {e}");
+                    self.auth_error = Some(e);
+                }
+            }
         }
         let dk = self.disc_key?;
         let start_lba = self.vobs[vob_idx].physical_extents.first().map(|e| e.0)?;
-        let tk = crate::css::authenticate_title_key(io_dev, &dk, start_lba).ok();
+        let tk = match crate::css::authenticate_title_key(io_dev, &dk, start_lba) {
+            Ok(tk) => Some(tk),
+            Err(e) => {
+                eprintln!("DVD CSS title key read failed at LBA {start_lba}: {e}");
+                self.auth_error = Some(e);
+                None
+            }
+        };
         self.vobs[vob_idx].cached_title_key = Some(tk);
         tk
+    }
+
+    fn drive_status(&self) -> (String, Option<String>) {
+        (self.drive_status.clone(), self.auth_error.clone())
     }
 }
 
@@ -471,6 +512,76 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> 
     chosen
 }
 
+/// Known-plaintext fallback scan across the title: read up to `PLAINTEXT_SCAN_SECTORS`
+/// sectors from `from_sector` onward (across cell boundaries), collect scrambled packs,
+/// and try recovery on each one, accepting only a key that verifies on other packs.
+fn scan_plaintext_title_key(
+    source: &mut dyn SectorSource,
+    cells: &[&IfoCell],
+    from_sector: u64,
+) -> R<Option<[u8; 5]>> {
+    const PLAINTEXT_SCAN_SECTORS: u64 = 16384;
+    const BATCH: usize = 64;
+    let mut samples: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+    let mut buf = vec![0u8; BATCH * SECTOR_SIZE];
+    let mut scanned = 0u64;
+    let mut started = false;
+    'cells: for cell in cells {
+        let mut sec = (cell.first_sector as u64).max(if started { 0 } else { from_sector });
+        if sec > cell.last_sector as u64 {
+            continue;
+        }
+        started = true;
+        while sec <= cell.last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
+            let want = ((cell.last_sector as u64 - sec + 1) as usize).min(BATCH);
+            let n = match source.read_sectors(sec, want, &mut buf[..want * SECTOR_SIZE]) {
+                Ok(n) if n > 0 => n,
+                _ => match source.read_sectors(sec, 1, &mut buf[..SECTOR_SIZE]) {
+                    Ok(1) => 1,
+                    _ => {
+                        sec += 1;
+                        scanned += 1;
+                        continue;
+                    }
+                },
+            };
+            for i in 0..n {
+                let mut s = [0u8; SECTOR_SIZE];
+                s.copy_from_slice(&buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+                if sector_is_css_scrambled(&s) {
+                    samples.push(s);
+                }
+            }
+            sec += n as u64;
+            scanned += n as u64;
+            if samples.len() >= 512 {
+                break 'cells;
+            }
+        }
+        if scanned >= PLAINTEXT_SCAN_SECTORS {
+            break;
+        }
+    }
+    for (i, sector) in samples.iter().enumerate() {
+        if let Some(tk) = crate::css::recover_title_key_from_sectors(std::slice::from_ref(sector)) {
+            let mut others: Vec<[u8; SECTOR_SIZE]> = samples
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, s)| *s)
+                .take(8)
+                .collect();
+            if others.is_empty() {
+                others.push(*sector);
+            }
+            if crate::css::title_key_verifies(&tk, &others) {
+                return Ok(Some(tk));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Core pure-Rust VOB extractor operating over any `SectorSource`.
 /// Handles bulk reads, single-sector retry, skip/splice on bad sectors, CSS auth + known-plaintext
 /// fallback descrambling, audio/SPU filtering, and guarantees 0 scrambled packs in output.
@@ -492,14 +603,17 @@ pub fn extract_from_source(
     let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
     let mut out = BufWriter::with_capacity(256 * 1024, file);
 
-    let mut stats = ExtractStats::default();
+    let mut stats = ExtractStats {
+        key_method: "none".into(),
+        ..Default::default()
+    };
     let mut active_title_key: Option<[u8; 5]> = None;
     let mut consecutive_skips = 0usize;
     let mut bulk_buf = vec![0u8; BULK_SECTORS * SECTOR_SIZE];
     let mut single_buf = [0u8; SECTOR_SIZE];
     let mut processed_sectors = 0u64;
 
-    for cell in cells {
+    for cell in &cells {
         let mut sec = cell.first_sector as u64;
         let last = cell.last_sector as u64;
         while sec <= last {
@@ -562,12 +676,30 @@ pub fn extract_from_source(
                     .any(|(_, s)| sector_is_css_scrambled(s))
             {
                 if let Some(tk) = source.drive_title_key(sec) {
-                    active_title_key = Some(tk);
-                } else {
+                    if crate::css::title_key_verifies(&tk, &read_sectors_list.iter().map(|(_, s)| *s).collect::<Vec<_>>())
+                        || read_sectors_list.iter().filter(|(_, s)| sector_is_css_scrambled(s)).count() < 2
+                    {
+                        active_title_key = Some(tk);
+                        stats.key_method = "drive-auth".into();
+                    } else {
+                        eprintln!("DVD CSS drive title key did not verify against scrambled sectors; trying plaintext recovery");
+                    }
+                }
+                if active_title_key.is_none() {
                     let sample: Vec<[u8; SECTOR_SIZE]> =
                         read_sectors_list.iter().map(|(_, s)| *s).collect();
                     if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
+                        if crate::css::title_key_verifies(&tk, &sample) {
+                            active_title_key = Some(tk);
+                            stats.key_method = "known-plaintext".into();
+                        }
+                    }
+                }
+                if active_title_key.is_none() {
+                    // Scan further scrambled packs across the remaining title cells.
+                    if let Some(tk) = scan_plaintext_title_key(source, &cells, sec)? {
                         active_title_key = Some(tk);
+                        stats.key_method = "known-plaintext".into();
                     }
                 }
             }
@@ -614,6 +746,9 @@ pub fn extract_from_source(
         }
     }
 
+    let (drive_status, auth_error) = source.drive_status();
+    stats.drive_status = drive_status;
+    stats.auth_error = auth_error;
     out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
     on_progress(total_sectors.max(1), total_sectors.max(1))?;
     Ok(stats)

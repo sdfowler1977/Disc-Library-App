@@ -16,7 +16,6 @@ pub(crate) fn program(key: &str) -> R<PathBuf> {
     } else if cfg!(target_os = "linux") {
         match key {
             "DISC_FFMPEG" => Some(PathBuf::from("/usr/bin/ffmpeg")),
-            "DISC_VLC" => Some(PathBuf::from("/usr/bin/vlc")),
             _ => None,
         }
     } else {
