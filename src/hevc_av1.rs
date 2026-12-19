@@ -1998,21 +1998,21 @@ pub fn check_av1_stream(data: &[u8], expected: &ExpectedPicture) -> Result<Check
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A writer over the bit packed fields of a header, built for the tests.
-    struct BitWriter {
+    pub(crate) struct BitWriter {
         bytes: Vec<u8>,
         position: usize,
     }
 
     impl BitWriter {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             BitWriter { bytes: Vec::new(), position: 0 }
         }
 
-        fn u(&mut self, count: usize, value: u64) -> &mut Self {
+        pub(crate) fn u(&mut self, count: usize, value: u64) -> &mut Self {
             for index in (0..count).rev() {
                 let bit = ((value >> index) & 1) as u8;
                 if self.position % 8 == 0 {
@@ -2025,7 +2025,7 @@ mod tests {
             self
         }
 
-        fn ue(&mut self, value: u32) -> &mut Self {
+        pub(crate) fn ue(&mut self, value: u32) -> &mut Self {
             let code = value + 1;
             let zeros = 32 - code.leading_zeros() as usize - 1;
             for _ in 0..zeros {
@@ -2038,7 +2038,7 @@ mod tests {
             self
         }
 
-        fn se(&mut self, value: i32) -> &mut Self {
+        pub(crate) fn se(&mut self, value: i32) -> &mut Self {
             let code = if value > 0 {
                 2 * value as u32 - 1
             } else if value < 0 {
@@ -2049,7 +2049,7 @@ mod tests {
             self.ue(code)
         }
 
-        fn uvlc(&mut self, value: u64) -> &mut Self {
+        pub(crate) fn uvlc(&mut self, value: u64) -> &mut Self {
             let leading = 64 - (value + 1).leading_zeros() as usize - 1;
             for _ in 0..leading {
                 self.u(1, 0);
@@ -2062,7 +2062,7 @@ mod tests {
         }
 
         /// Close the payload with the stop bit and its padding.
-        fn stop(&mut self) -> &mut Self {
+        pub(crate) fn stop(&mut self) -> &mut Self {
             let remainder = self.position % 8;
             if remainder == 0 {
                 self.bytes.push(0x80);
@@ -2074,20 +2074,20 @@ mod tests {
             self
         }
 
-        fn finish(self) -> Vec<u8> {
+        pub(crate) fn finish(self) -> Vec<u8> {
             self.bytes
         }
     }
 
     /// Frame a payload as a network abstraction layer unit.
-    fn nal(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn nal(unit_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut unit = vec![unit_type << 1, 0x01];
         unit.extend_from_slice(payload);
         unit
     }
 
     /// Frame a payload as an open bitstream unit that carries its size.
-    fn obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut unit = vec![(unit_type << 3) | 0x02];
         unit.extend_from_slice(&leb128(payload.len() as u64));
         unit.extend_from_slice(payload);
@@ -2095,7 +2095,7 @@ mod tests {
     }
 
     /// Write a number the way an open bitstream unit carries its sizes.
-    fn leb128(mut value: u64) -> Vec<u8> {
+    pub(crate) fn leb128(mut value: u64) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
             let mut byte = (value & 0x7f) as u8;
@@ -2112,7 +2112,7 @@ mod tests {
     }
 
     /// Put units behind start codes, the way an elementary stream carries them.
-    fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn annex_b(units: &[Vec<u8>]) -> Vec<u8> {
         let mut out = Vec::new();
         for unit in units {
             out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -2123,7 +2123,7 @@ mod tests {
 
     /// The picture the sequence parameter set describes: 1920 by 1080, ten
     /// bits deep, in the wide colour space with a perceptual quantiser.
-        fn sequence_parameter_set() -> Vec<u8> {
+        pub(crate) fn sequence_parameter_set() -> Vec<u8> {
         let mut bits = BitWriter::new();
         // The parameter set and the temporal layers it holds.
         bits.u(4, 0);
@@ -2182,7 +2182,7 @@ mod tests {
     }
 
     /// The same picture with a window that crops its edges.
-        fn cropped_sequence_parameter_set() -> Vec<u8> {
+        pub(crate) fn cropped_sequence_parameter_set() -> Vec<u8> {
         let mut bits = BitWriter::new();
         // The parameter set and the temporal layers it holds.
         bits.u(4, 0);
@@ -2246,7 +2246,7 @@ mod tests {
     }
 
     /// The video parameter set of the picture above.
-    fn video_parameter_set() -> Vec<u8> {
+    pub(crate) fn video_parameter_set() -> Vec<u8> {
         let mut bits = BitWriter::new();
         bits.u(4, 0);
         bits.u(1, 1);
@@ -2272,7 +2272,7 @@ mod tests {
     }
 
     /// The picture parameter set of the picture above.
-    fn picture_parameter_set() -> Vec<u8> {
+    pub(crate) fn picture_parameter_set() -> Vec<u8> {
         let mut bits = BitWriter::new();
         bits.ue(0);
         bits.ue(0);
@@ -2295,7 +2295,7 @@ mod tests {
     }
 
     /// A unit that carries the mastering display and the content light level.
-    fn supplemental_information() -> Vec<u8> {
+    pub(crate) fn supplemental_information() -> Vec<u8> {
         let mut payload = Vec::new();
         payload.push(PAYLOAD_MASTERING_DISPLAY);
         payload.extend_from_slice(&24u32.to_be_bytes());
@@ -2318,7 +2318,7 @@ mod tests {
 
     /// A main profile sequence header: 1920 by 1080, ten bits deep, in the wide
     /// colour space with a perceptual quantiser.
-        fn av1_sequence_header() -> Vec<u8> {
+        pub(crate) fn av1_sequence_header() -> Vec<u8> {
         let mut bits = BitWriter::new();
         // The profile of the picture and the shape of its header.
         bits.u(3, 0);
@@ -2376,7 +2376,7 @@ mod tests {
     }
 
     /// A professional profile sequence header: 3840 by 2160, twelve bits deep.
-        fn av1_professional_sequence_header() -> Vec<u8> {
+        pub(crate) fn av1_professional_sequence_header() -> Vec<u8> {
         let mut bits = BitWriter::new();
         // The profile of the picture and the shape of its header.
         bits.u(3, 2);
@@ -2428,7 +2428,7 @@ mod tests {
     }
 
     /// A reduced still picture sequence header.
-        fn av1_still_sequence_header() -> Vec<u8> {
+        pub(crate) fn av1_still_sequence_header() -> Vec<u8> {
         let mut bits = BitWriter::new();
         // The profile of the picture and the shape of its header.
         bits.u(3, 0);
@@ -2461,7 +2461,7 @@ mod tests {
 
     /// A metadata unit that carries the content light level of a high dynamic
     /// range picture.
-    fn av1_metadata() -> Vec<u8> {
+    pub(crate) fn av1_metadata() -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&leb128(METADATA_TYPE_CONTENT_LIGHT_LEVEL));
         payload.extend_from_slice(&1000u32.to_be_bytes());

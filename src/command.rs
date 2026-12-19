@@ -157,6 +157,15 @@ pub fn cli(a: &[String]) -> R<String> {
          "metadata_clean":report.metadata_clean,
      }).to_string())
  },
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT].".into())
+ "--drive-health"=>crate::engine_cli::drive_health(&a[2..]),
+ "--verify-delivery"=>crate::engine_cli::verify_delivery(&a[2..]),
+ "--disc-fingerprint"=>crate::engine_cli::disc_fingerprint(&a[2..]),
+ "--preset-list"=>crate::engine_cli::preset_list(&a[2..]),
+ "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
+ "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
+ "--batch-queue-status"=>crate::engine_cli::batch_queue_status(&a[2..]),
+ "--scene-qc-summary"=>crate::engine_cli::scene_qc_summary(&a[2..]),
+ "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT.".into())
  }
 }

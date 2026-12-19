@@ -41,6 +41,7 @@ mod subtitles_chapters;
 mod delivery_profiles;
 #[allow(dead_code)] mod dazzle_codec_widgets;
 mod detail;
+mod engine_cli;
 mod disc;
 mod bdmv_reader;
 #[allow(dead_code)]
