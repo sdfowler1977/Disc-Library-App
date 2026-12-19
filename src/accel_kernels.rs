@@ -1,0 +1,3177 @@
+//! Tile-kernel dispatch for 4K/8K frame upscaling: the owned frame ring,
+//! the R16-budgeted dispatch descriptors, the Hexagon NPU / DirectML /
+//! Vulkan compute graph bindings and the deterministic CPU reference
+//! execution.
+//!
+//! The frame ring owns every slot buffer. A pipeline stage hands its output
+//! to the next stage by moving an owned frame into a slot and passing a slot
+//! reference, never by copying pixel data, and every slot is accounted for
+//! against the R16 system ceiling when the ring is built. Dispatch
+//! descriptors name the kernel, the ring slots and the destination tile one
+//! dispatch covers, and each one accounts for the bytes it keeps resident.
+//! The bindings lower a compute graph onto each engine's own command
+//! vocabulary - vector nodes for the Hexagon NPU, thread-group passes for
+//! DirectML, workgroups and descriptor sets for Vulkan - as pure data the
+//! platform layer submits. The CPU reference execution is the authority:
+//! every output sample is a pure function of its coordinates, work is split
+//! into fixed bands assembled in a fixed order, and the result is
+//! byte-identical for any worker count.
+//!
+//! The module starts no external program and holds no unsafe code. Its only
+//! dependencies are the product's own memory budget, engine and frame
+//! vocabulary.
+
+use std::collections::VecDeque;
+
+use crate::memory_budget::BudgetPolicy;
+use crate::net::R;
+use crate::npu_scheduler::{Engine, MemoryPool, TileShape};
+use crate::upscale_rust::MAX_DIM;
+use disc_os_ffi::accel::{Device as OsDevice, Kind as OsKind};
+
+// ---------------------------------------------------------------------------
+// Frame geometry, formats, specs, planes and frames
+// ---------------------------------------------------------------------------
+
+/// The standard frame geometries the ring carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameGeometry {
+    /// 3840 x 2160.
+    K4,
+    /// 7680 x 4320.
+    K8,
+}
+
+impl FrameGeometry {
+    /// The width in pixels.
+    pub fn width(self) -> u32 {
+        match self {
+            FrameGeometry::K4 => 3840,
+            FrameGeometry::K8 => 7680,
+        }
+    }
+
+    /// The height in pixels.
+    pub fn height(self) -> u32 {
+        match self {
+            FrameGeometry::K4 => 2160,
+            FrameGeometry::K8 => 4320,
+        }
+    }
+
+    /// The neutral label used in reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameGeometry::K4 => "4K",
+            FrameGeometry::K8 => "8K",
+        }
+    }
+
+    /// The frame spec of this geometry in the given format.
+    pub fn spec(self, format: FrameFormat) -> R<FrameSpec> {
+        FrameSpec::new(format, self.width(), self.height())
+    }
+}
+
+/// The sample layout a frame carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFormat {
+    /// One luma plane, one 8-bit sample per pixel.
+    Gray8,
+    /// One plane, three 8-bit samples per pixel, interleaved.
+    Rgb24,
+    /// One plane, four 8-bit samples per pixel, interleaved.
+    Rgba8,
+    /// One full-size luma plane and two half-size chroma planes, each
+    /// carrying one 8-bit sample per sample position.
+    Yuv420,
+}
+
+impl FrameFormat {
+    /// The neutral label used in reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameFormat::Gray8 => "Gray8",
+            FrameFormat::Rgb24 => "RGB24",
+            FrameFormat::Rgba8 => "RGBA8",
+            FrameFormat::Yuv420 => "YUV420",
+        }
+    }
+
+    /// The plane layouts one frame of this format carries at the given
+    /// geometry. A chroma plane is half the luma width and height on each
+    /// axis, rounded up.
+    pub fn layouts(self, width: u32, height: u32) -> Vec<PlaneLayout> {
+        match self {
+            FrameFormat::Gray8 => vec![PlaneLayout {
+                width,
+                height,
+                channels: 1,
+            }],
+            FrameFormat::Rgb24 => vec![PlaneLayout {
+                width,
+                height,
+                channels: 3,
+            }],
+            FrameFormat::Rgba8 => vec![PlaneLayout {
+                width,
+                height,
+                channels: 4,
+            }],
+            FrameFormat::Yuv420 => vec![
+                PlaneLayout {
+                    width,
+                    height,
+                    channels: 1,
+                },
+                PlaneLayout {
+                    width: width.div_ceil(2),
+                    height: height.div_ceil(2),
+                    channels: 1,
+                },
+                PlaneLayout {
+                    width: width.div_ceil(2),
+                    height: height.div_ceil(2),
+                    channels: 1,
+                },
+            ],
+        }
+    }
+}
+
+/// One plane's geometry: an extent and a sample count per pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneLayout {
+    /// The plane width in samples.
+    pub width: u32,
+    /// The plane height in samples.
+    pub height: u32,
+    /// The samples one pixel carries.
+    pub channels: usize,
+}
+
+impl PlaneLayout {
+    /// The sample count of the plane.
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// The byte count of the plane: samples times the sample width.
+    pub fn bytes(&self) -> u64 {
+        self.pixels() * self.channels as u64
+    }
+
+    /// The row stride in bytes.
+    pub fn stride(&self) -> u64 {
+        u64::from(self.width) * self.channels as u64
+    }
+}
+
+/// A frame geometry and format without its pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameSpec {
+    format: FrameFormat,
+    width: u32,
+    height: u32,
+    planes: Vec<PlaneLayout>,
+}
+
+impl FrameSpec {
+    /// A spec from a format and a geometry. Extents run from one pixel to
+    /// the pipeline's dimension limit.
+    pub fn new(format: FrameFormat, width: u32, height: u32) -> R<Self> {
+        if width == 0 || height == 0 {
+            return Err("a frame needs at least one pixel in both extents".to_string());
+        }
+        if u64::from(width) > MAX_DIM as u64 || u64::from(height) > MAX_DIM as u64 {
+            return Err(format!(
+                "a frame extent exceeds the {MAX_DIM}-pixel limit"
+            ));
+        }
+        Ok(Self {
+            format,
+            width,
+            height,
+            planes: format.layouts(width, height),
+        })
+    }
+
+    /// The frame format.
+    pub fn format(&self) -> FrameFormat {
+        self.format
+    }
+
+    /// The luma-plane width.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The luma-plane height.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The plane layouts, luma first.
+    pub fn planes(&self) -> &[PlaneLayout] {
+        &self.planes
+    }
+
+    /// One plane layout, when the index is in range.
+    pub fn plane(&self, index: usize) -> Option<&PlaneLayout> {
+        self.planes.get(index)
+    }
+
+    /// The byte count of a whole frame: every plane's bytes.
+    pub fn bytes(&self) -> u64 {
+        self.planes.iter().map(PlaneLayout::bytes).sum()
+    }
+
+    /// A one-line description of the geometry and format.
+    pub fn describe(&self) -> String {
+        format!("{} {}x{}", self.format.label(), self.width, self.height)
+    }
+}
+
+/// One owned plane: its layout and its samples, row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plane {
+    layout: PlaneLayout,
+    samples: Vec<u8>,
+}
+
+impl Plane {
+    /// A plane from a layout and its samples. The sample count must match
+    /// the layout exactly.
+    pub fn new(layout: PlaneLayout, samples: Vec<u8>) -> R<Self> {
+        if samples.len() as u64 != layout.bytes() {
+            return Err(format!(
+                "a {}x{} plane with {} channel(s) carries {} samples, not {}",
+                layout.width,
+                layout.height,
+                layout.channels,
+                samples.len(),
+                layout.bytes()
+            ));
+        }
+        Ok(Self { layout, samples })
+    }
+
+    /// The plane layout.
+    pub fn layout(&self) -> PlaneLayout {
+        self.layout
+    }
+
+    /// The samples, row-major.
+    pub fn samples(&self) -> &[u8] {
+        &self.samples
+    }
+}
+
+/// An owned frame: its spec and its planes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    spec: FrameSpec,
+    planes: Vec<Plane>,
+}
+
+impl Frame {
+    /// A frame from a spec and its planes. The plane count and every plane
+    /// layout must match the spec exactly.
+    pub fn new(spec: FrameSpec, planes: Vec<Plane>) -> R<Self> {
+        if planes.len() != spec.planes().len() {
+            return Err(format!(
+                "a {} frame carries {} plane(s), not {}",
+                spec.format.label(),
+                planes.len(),
+                spec.planes().len()
+            ));
+        }
+        for (index, plane) in planes.iter().enumerate() {
+            if plane.layout != spec.planes()[index] {
+                return Err(format!(
+                    "plane {index} carries {}x{} but the spec lays it out as {}x{}",
+                    plane.layout.width,
+                    plane.layout.height,
+                    spec.planes()[index].width,
+                    spec.planes()[index].height
+                ));
+            }
+        }
+        Ok(Self { spec, planes })
+    }
+
+    /// An owned frame of zeroed samples at the spec's geometry.
+    pub fn blank(spec: FrameSpec) -> Frame {
+        let planes = spec
+            .planes()
+            .iter()
+            .map(|layout| Plane {
+                layout: *layout,
+                samples: vec![0; layout.bytes() as usize],
+            })
+            .collect();
+        Frame { spec, planes }
+    }
+
+    /// A Gray8 frame from its samples.
+    pub fn gray8(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
+        let spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
+        Frame::new(
+            spec.clone(),
+            vec![Plane::new(spec.planes()[0], samples)?],
+        )
+    }
+
+    /// An Rgb24 frame from its samples.
+    pub fn rgb24(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
+        let spec = FrameSpec::new(FrameFormat::Rgb24, width, height)?;
+        Frame::new(
+            spec.clone(),
+            vec![Plane::new(spec.planes()[0], samples)?],
+        )
+    }
+
+    /// An Rgba8 frame from its samples.
+    pub fn rgba8(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
+        let spec = FrameSpec::new(FrameFormat::Rgba8, width, height)?;
+        Frame::new(
+            spec.clone(),
+            vec![Plane::new(spec.planes()[0], samples)?],
+        )
+    }
+
+    /// A Yuv420 frame from its three plane samples.
+    pub fn yuv420(width: u32, height: u32, y: Vec<u8>, u: Vec<u8>, v: Vec<u8>) -> R<Frame> {
+        let spec = FrameSpec::new(FrameFormat::Yuv420, width, height)?;
+        Frame::new(
+            spec.clone(),
+            vec![
+                Plane::new(spec.planes()[0], y)?,
+                Plane::new(spec.planes()[1], u)?,
+                Plane::new(spec.planes()[2], v)?,
+            ],
+        )
+    }
+
+    /// The frame spec.
+    pub fn spec(&self) -> &FrameSpec {
+        &self.spec
+    }
+
+    /// The planes, luma first.
+    pub fn planes(&self) -> &[Plane] {
+        &self.planes
+    }
+
+    /// One plane, when the index is in range.
+    pub fn plane(&self, index: usize) -> Option<&Plane> {
+        self.planes.get(index)
+    }
+
+    /// The byte count of the whole frame.
+    pub fn bytes(&self) -> u64 {
+        self.spec.bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The owned frame ring
+// ---------------------------------------------------------------------------
+
+/// A reference to one ring slot: the slot index and the generation the
+/// reference was issued at. A reference whose generation no longer matches
+/// the slot's is stale and every operation on it is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotRef {
+    /// The slot index.
+    pub slot: u32,
+    /// The generation the reference was issued at.
+    pub generation: u64,
+}
+
+/// What a slot currently holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    /// Available to acquire.
+    Free,
+    /// Acquired, no frame written yet.
+    Reserved,
+    /// Carrying a frame.
+    Live,
+}
+
+/// One ring slot: its generation, its state and the frame it carries.
+#[derive(Clone, Debug)]
+struct RingSlot {
+    generation: u64,
+    state: SlotState,
+    frame: Option<Frame>,
+}
+
+/// Why a ring operation failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RingError {
+    /// The geometry carries a zero extent.
+    ZeroExtent { width: u32, height: u32 },
+    /// The geometry exceeds the pipeline's dimension limit.
+    Oversized { width: u32, height: u32, limit: u32 },
+    /// The ring was built with no slots.
+    ZeroDepth,
+    /// The slot count times the slot size overflows 64 bits.
+    CapacityOverflow,
+    /// The geometry or format is invalid.
+    InvalidSpec(String),
+    /// The whole ring does not fit the R16 ceiling.
+    OverBudget { resident: u64, ceiling: u64 },
+    /// The slot index is not one of the ring's slots.
+    UnknownSlot { index: u32 },
+    /// Every slot is in flight.
+    Full,
+    /// The slot the reference names is not held by anyone.
+    NotHeld { held: SlotRef },
+    /// The slot the reference names carries no frame.
+    NotLive { held: SlotRef },
+    /// The reference carries an older generation than the slot.
+    Stale { held: SlotRef, current: SlotRef },
+    /// The frame does not carry the ring's geometry and format.
+    SpecMismatch {
+        held: SlotRef,
+        expected: String,
+        found: String,
+    },
+}
+
+impl std::fmt::Display for RingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RingError::ZeroExtent { width, height } => {
+                write!(f, "a frame needs at least one pixel, got {width}x{height}")
+            }
+            RingError::Oversized {
+                width,
+                height,
+                limit,
+            } => write!(
+                f,
+                "the {width}x{height} frame exceeds the {limit}-pixel limit"
+            ),
+            RingError::ZeroDepth => write!(f, "a ring needs at least one slot"),
+            RingError::CapacityOverflow => {
+                write!(f, "the ring capacity overflows 64 bits")
+            }
+            RingError::InvalidSpec(reason) => write!(f, "invalid frame spec: {reason}"),
+            RingError::OverBudget { resident, ceiling } => write!(
+                f,
+                "the ring keeps {resident} bytes resident but the ceiling is {ceiling}"
+            ),
+            RingError::UnknownSlot { index } => write!(f, "slot {index} is not a ring slot"),
+            RingError::Full => write!(f, "every ring slot is in flight"),
+            RingError::NotHeld { held } => {
+                write!(f, "slot {} is not held", held.slot)
+            }
+            RingError::NotLive { held } => {
+                write!(f, "slot {} carries no frame", held.slot)
+            }
+            RingError::Stale { held, current } => write!(
+                f,
+                "the reference to slot {} is stale: the slot is at generation {}",
+                held.slot, current.generation
+            ),
+            RingError::SpecMismatch {
+                held,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the frame written to slot {} is {found} but the ring carries {expected}",
+                held.slot
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RingError {}
+
+/// The ring's R16 accounting at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingBudget {
+    /// The slot count.
+    pub depth: usize,
+    /// The slots currently in flight.
+    pub in_flight: usize,
+    /// The bytes one slot can carry.
+    pub per_slot_bytes: u64,
+    /// The bytes the ring keeps resident: every slot, live or not.
+    pub resident_bytes: u64,
+    /// The R16 system ceiling the ring was admitted under.
+    pub ceiling: u64,
+    /// The ceiling minus the residency.
+    pub headroom: u64,
+}
+
+/// An owned ring of frame slots. Every slot owns its buffer; a consumer
+/// acquires a slot, writes an owned frame into it, and hands the slot
+/// reference on. Reads borrow the frame, `take` moves it out, and release
+/// returns the slot to the pool for the next holder. Nothing in the ring
+/// copies pixel data between stages.
+#[derive(Clone, Debug)]
+pub struct FrameRing {
+    spec: FrameSpec,
+    ceiling: u64,
+    slots: Vec<RingSlot>,
+    free: VecDeque<u32>,
+    next_generation: u64,
+}
+
+impl FrameRing {
+    /// Build a ring of `depth` slots at one geometry and format. The whole
+    /// ring must fit the policy's system ceiling: the ring is system
+    /// resident, and on a coherent pool the system ceiling is the single
+    /// pool ceiling counted once.
+    pub fn new(
+        policy: &BudgetPolicy,
+        format: FrameFormat,
+        width: u32,
+        height: u32,
+        depth: usize,
+    ) -> Result<FrameRing, RingError> {
+        if width == 0 || height == 0 {
+            return Err(RingError::ZeroExtent { width, height });
+        }
+        if u64::from(width) > MAX_DIM as u64 || u64::from(height) > MAX_DIM as u64 {
+            return Err(RingError::Oversized {
+                width,
+                height,
+                limit: MAX_DIM as u32,
+            });
+        }
+        if depth == 0 {
+            return Err(RingError::ZeroDepth);
+        }
+        let spec = FrameSpec::new(format, width, height).map_err(RingError::InvalidSpec)?;
+        let per_slot = spec.bytes();
+        let resident = (depth as u64)
+            .checked_mul(per_slot)
+            .ok_or(RingError::CapacityOverflow)?;
+        let ceiling = policy.system_ceiling();
+        if resident > ceiling {
+            return Err(RingError::OverBudget { resident, ceiling });
+        }
+        Ok(FrameRing {
+            spec,
+            ceiling,
+            slots: (0..depth)
+                .map(|_| RingSlot {
+                    generation: 0,
+                    state: SlotState::Free,
+                    frame: None,
+                })
+                .collect(),
+            free: (0..depth as u32).collect(),
+            next_generation: 0,
+        })
+    }
+
+    /// The geometry and format every slot carries.
+    pub fn spec(&self) -> &FrameSpec {
+        &self.spec
+    }
+
+    /// The slot count.
+    pub fn depth(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The slots currently in flight: acquired and not yet released.
+    pub fn in_flight(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.state != SlotState::Free)
+            .count()
+    }
+
+    /// The ring's R16 accounting at this moment.
+    pub fn budget(&self) -> RingBudget {
+        let per_slot = self.spec.bytes();
+        let resident = self.slots.len() as u64 * per_slot;
+        RingBudget {
+            depth: self.slots.len(),
+            in_flight: self.in_flight(),
+            per_slot_bytes: per_slot,
+            resident_bytes: resident,
+            ceiling: self.ceiling,
+            headroom: self.ceiling.saturating_sub(resident),
+        }
+    }
+
+    /// Acquire the next free slot and hand out its reference. Every acquire
+    /// bumps the slot's generation, so references issued before the last
+    /// release of the slot go stale.
+    pub fn acquire(&mut self) -> Result<SlotRef, RingError> {
+        let index = self.free.pop_front().ok_or(RingError::Full)?;
+        let slot = &mut self.slots[index as usize];
+        self.next_generation += 1;
+        slot.generation = self.next_generation;
+        slot.state = SlotState::Reserved;
+        Ok(SlotRef {
+            slot: index as u32,
+            generation: slot.generation,
+        })
+    }
+
+    /// Move an owned frame into a held slot. The frame must carry the
+    /// ring's geometry and format; the move transfers ownership, it does
+    /// not copy.
+    pub fn write(&mut self, held: SlotRef, frame: Frame) -> Result<(), RingError> {
+        let index = self.resolve(held)?;
+        let slot = &mut self.slots[index];
+        if slot.state == SlotState::Free {
+            return Err(RingError::NotHeld { held });
+        }
+        if frame.spec != self.spec {
+            return Err(RingError::SpecMismatch {
+                held,
+                expected: self.spec.describe(),
+                found: frame.spec.describe(),
+            });
+        }
+        slot.frame = Some(frame);
+        slot.state = SlotState::Live;
+        Ok(())
+    }
+
+    /// Borrow the frame a held slot carries.
+    pub fn read(&self, held: SlotRef) -> Result<&Frame, RingError> {
+        let index = self.resolve(held)?;
+        match &self.slots[index] {
+            RingSlot {
+                state: SlotState::Live,
+                frame: Some(frame),
+                ..
+            } => Ok(frame),
+            RingSlot {
+                state: SlotState::Free, ..
+            } => Err(RingError::NotHeld { held }),
+            _ => Err(RingError::NotLive { held }),
+        }
+    }
+
+    /// Move the frame out of a held slot. The slot stays with the holder,
+    /// ready for a new frame or a release.
+    pub fn take(&mut self, held: SlotRef) -> Result<Frame, RingError> {
+        let index = self.resolve(held)?;
+        let slot = &mut self.slots[index];
+        let frame = match slot.state {
+            SlotState::Live => slot.frame.take(),
+            SlotState::Free => return Err(RingError::NotHeld { held }),
+            SlotState::Reserved => return Err(RingError::NotLive { held }),
+        };
+        let frame = frame.ok_or(RingError::NotLive { held })?;
+        slot.state = SlotState::Reserved;
+        Ok(frame)
+    }
+
+    /// Return a held slot to the pool. Its frame is dropped; the next
+    /// acquire of the slot bumps its generation.
+    pub fn release(&mut self, held: SlotRef) -> Result<(), RingError> {
+        let index = self.resolve(held)?;
+        let slot = &mut self.slots[index];
+        if slot.state == SlotState::Free {
+            return Err(RingError::NotHeld { held });
+        }
+        slot.frame = None;
+        slot.state = SlotState::Free;
+        self.free.push_back(index as u32);
+        Ok(())
+    }
+
+    /// Resolve a reference to a slot index, refusing unknown slots and
+    /// stale generations.
+    fn resolve(&self, held: SlotRef) -> Result<usize, RingError> {
+        let index = usize::try_from(held.slot).map_err(|_| RingError::UnknownSlot {
+            index: held.slot,
+        })?;
+        let slot = self
+            .slots
+            .get(index)
+            .ok_or(RingError::UnknownSlot { index: held.slot })?;
+        if slot.generation != held.generation {
+            return Err(RingError::Stale {
+                held,
+                current: SlotRef {
+                    slot: held.slot,
+                    generation: slot.generation,
+                },
+            });
+        }
+        Ok(index)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel kinds and tap weights
+// ---------------------------------------------------------------------------
+
+/// The separable kernel kinds the reference executor and the bindings
+/// share. Every kernel is a pure function of its coordinates, so the CPU
+/// reference output is the truth every accelerator path must match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelKind {
+    /// One tap per axis: the nearest source sample.
+    Nearest,
+    /// Two taps per axis: linear interpolation.
+    Bilinear,
+    /// Four taps per axis: the Catmull-Rom cubic.
+    Bicubic,
+    /// Six taps per axis: the windowed sinc, support three.
+    Lanczos3,
+}
+
+impl KernelKind {
+    /// The neutral label used in reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            KernelKind::Nearest => "Nearest",
+            KernelKind::Bilinear => "Bilinear",
+            KernelKind::Bicubic => "Bicubic",
+            KernelKind::Lanczos3 => "Lanczos3",
+        }
+    }
+
+    /// The taps one axis carries.
+    pub fn taps_per_axis(self) -> u32 {
+        match self {
+            KernelKind::Nearest => 1,
+            KernelKind::Bilinear => 2,
+            KernelKind::Bicubic => 4,
+            KernelKind::Lanczos3 => 6,
+        }
+    }
+
+    /// The taps both axes carry together.
+    pub fn taps_per_pixel(self) -> u32 {
+        let taps = u64::from(self.taps_per_axis());
+        (taps * taps) as u32
+    }
+
+    /// The support radius in source samples: the halo a tile must carry so
+    /// every tap of every covered destination pixel falls inside it.
+    pub fn radius(self) -> u32 {
+        self.taps_per_axis() / 2
+    }
+}
+
+/// The weight of one kernel tap at the signed distance from the exact
+/// source coordinate. The values are the published kernel shapes: linear,
+/// Catmull-Rom and the windowed sinc.
+pub fn kernel_weight(kind: KernelKind, d: f64) -> f64 {
+    let a = d.abs();
+    match kind {
+        KernelKind::Nearest => 1.0,
+        KernelKind::Bilinear => (1.0 - a).max(0.0),
+        KernelKind::Bicubic => {
+            if a <= 1.0 {
+                1.5 * a * a * a - 2.5 * a * a + 1.0
+            } else if a < 2.0 {
+                -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0
+            } else {
+                0.0
+            }
+        }
+        KernelKind::Lanczos3 => {
+            if a >= 3.0 {
+                0.0
+            } else if a == 0.0 {
+                1.0
+            } else {
+                let p = std::f64::consts::PI * a;
+                let q = p / 3.0;
+                (p.sin() / p) * (q.sin() / q)
+            }
+        }
+    }
+}
+
+/// One kernel tap: an absolute source coordinate and its weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tap {
+    /// The absolute source coordinate the tap reads.
+    pub at: i64,
+    /// The tap weight.
+    pub weight: f64,
+}
+
+/// The taps one axis carries at the exact source coordinate `s`, with the
+/// window the kernel publishes. Samples outside the source extent are
+/// clamped at read time; the weights are computed from the unclamped
+/// distances. The linear and cubic kernels sum to one exactly; the
+/// windowed sinc sums to one up to its windowing error.
+pub fn kernel_taps(kind: KernelKind, s: f64) -> Vec<Tap> {
+    let base = s.floor() as i64;
+    let (start, end): (i64, i64) = match kind {
+        KernelKind::Nearest => {
+            let at = (s + 0.5).floor() as i64;
+            return vec![Tap { at, weight: 1.0 }];
+        }
+        KernelKind::Bilinear => (0, 1),
+        KernelKind::Bicubic => (-1, 2),
+        KernelKind::Lanczos3 => (-2, 3),
+    };
+    (start..=end)
+        .map(|offset| Tap {
+            at: base + offset,
+            weight: kernel_weight(kind, (base + offset) as f64 - s),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tile geometry and dispatch descriptors
+// ---------------------------------------------------------------------------
+
+/// An axis-aligned rectangle in frame space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRect {
+    /// The origin x.
+    pub x: u32,
+    /// The origin y.
+    pub y: u32,
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+}
+
+impl TileRect {
+    /// The pixel count of the rect.
+    pub fn area(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// Whether two rects share at least one pixel.
+    pub fn intersects(&self, other: &TileRect) -> bool {
+        let left = self.x.max(other.x);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let top = self.y.max(other.y);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        left < right && top < bottom
+    }
+
+    /// The row-major tile grid one geometry splits into, last tiles
+    /// clipped to the frame edge.
+    pub fn grid(width: u32, height: u32, tile: TileShape) -> Vec<TileRect> {
+        let mut out = Vec::new();
+        let mut y = 0;
+        while y < height {
+            let rect_height = tile.height.min(height - y);
+            let mut x = 0;
+            while x < width {
+                let rect_width = tile.width.min(width - x);
+                out.push(TileRect {
+                    x,
+                    y,
+                    width: rect_width,
+                    height: rect_height,
+                });
+                x += tile.width;
+            }
+            y += tile.height;
+        }
+        out
+    }
+}
+
+/// Map a rect from the frame's plane-zero space into one plane's space.
+/// A plane the same size as plane zero keeps the rect unchanged; a
+/// subsampled plane scales by the plane ratio with floor origins and ceil
+/// edges, so consecutive rects stay contiguous and may overlap by a pixel
+/// or two - overlapping writes carry identical bytes because every output
+/// sample is a pure function of its coordinates.
+fn map_plane_rect(region: TileRect, plane: &PlaneLayout, plane0: &PlaneLayout) -> Option<TileRect> {
+    if plane.width == plane0.width && plane.height == plane0.height {
+        return Some(region);
+    }
+    let pw0 = u64::from(plane0.width);
+    let ph0 = u64::from(plane0.height);
+    let pw = u64::from(plane.width);
+    let ph = u64::from(plane.height);
+    let x0 = ((u64::from(region.x) * pw) / pw0).min(pw);
+    let x1 = (((u64::from(region.x) + u64::from(region.width)) * pw).div_ceil(pw0)).min(pw);
+    let y0 = ((u64::from(region.y) * ph) / ph0).min(ph);
+    let y1 = (((u64::from(region.y) + u64::from(region.height)) * ph).div_ceil(ph0)).min(ph);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(TileRect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        })
+    }
+}
+
+/// The source window one destination rect reads: the mapped coordinate
+/// range grown by the kernel halo and clamped to the source extent. The
+/// window is an upper bound on what the taps can reach.
+fn source_window(
+    rect: &TileRect,
+    target_plane: &PlaneLayout,
+    source_plane: &PlaneLayout,
+    radius: u64,
+) -> Option<TileRect> {
+    let tw = u64::from(target_plane.width);
+    let th = u64::from(target_plane.height);
+    let sw = u64::from(source_plane.width);
+    let sh = u64::from(source_plane.height);
+    let x0 = ((u64::from(rect.x) * sw) / tw)
+        .saturating_sub(radius + 1)
+        .min(sw);
+    let x1 = (((u64::from(rect.x) + u64::from(rect.width)) * sw + tw - 1) / tw + radius + 1).min(sw);
+    let y0 = ((u64::from(rect.y) * sh) / th)
+        .saturating_sub(radius + 1)
+        .min(sh);
+    let y1 = (((u64::from(rect.y) + u64::from(rect.height)) * sh + th - 1) / th + radius + 1).min(sh);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(TileRect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        })
+    }
+}
+
+/// One tile-kernel dispatch: the kernel to run, the ring slots it reads
+/// and writes, and the destination tile it covers. The descriptor carries
+/// no pixel data; the slots name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelDispatch {
+    /// The caller's dispatch identifier.
+    pub id: u64,
+    /// The kernel the dispatch runs.
+    pub kernel: KernelKind,
+    /// The source slot.
+    pub input: SlotRef,
+    /// The destination slot.
+    pub output: SlotRef,
+    /// The destination tile the dispatch covers, in plane-zero space.
+    pub region: TileRect,
+}
+
+impl KernelDispatch {
+    /// A dispatch descriptor. The region must carry at least one pixel.
+    pub fn new(
+        id: u64,
+        kernel: KernelKind,
+        input: SlotRef,
+        output: SlotRef,
+        region: TileRect,
+    ) -> R<Self> {
+        if region.width == 0 || region.height == 0 {
+            return Err(format!("dispatch {id} carries an empty region"));
+        }
+        Ok(Self {
+            id,
+            kernel,
+            input,
+            output,
+            region,
+        })
+    }
+
+    /// The bytes the dispatch keeps resident: every plane's source window
+    /// plus every plane's destination tile. All arithmetic is checked.
+    pub fn resident_bytes(&self, input: &FrameSpec, target: &FrameSpec) -> R<u64> {
+        let plane0 = target
+            .planes()
+            .first()
+            .ok_or_else(|| format!("dispatch {} targets a frame with no planes", self.id))?;
+        let radius = u64::from(self.kernel.radius());
+        let mut total: u64 = 0;
+        for (index, layout) in target.planes().iter().enumerate() {
+            let rect = map_plane_rect(self.region, layout, plane0).ok_or_else(|| {
+                format!("dispatch {} maps to an empty rect on plane {index}", self.id)
+            })?;
+            let output_bytes = rect
+                .area()
+                .checked_mul(layout.channels as u64)
+                .ok_or_else(|| format!("dispatch {} output bytes overflow", self.id))?;
+            let source_plane = input
+                .plane(index)
+                .ok_or_else(|| format!("the input carries no plane {index}"))?;
+            let window = source_window(&rect, layout, source_plane, radius).ok_or_else(|| {
+                format!("dispatch {} reads an empty source window on plane {index}", self.id)
+            })?;
+            let source_bytes = window
+                .area()
+                .checked_mul(source_plane.channels as u64)
+                .ok_or_else(|| format!("dispatch {} source bytes overflow", self.id))?;
+            total = total
+                .checked_add(output_bytes)
+                .and_then(|sum| sum.checked_add(source_bytes))
+                .ok_or_else(|| format!("dispatch {} resident bytes overflow", self.id))?;
+        }
+        Ok(total)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The R16 dispatch budget
+// ---------------------------------------------------------------------------
+
+/// One admitted dispatch: its identifier, its residency and the admitted
+/// total after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admission {
+    /// The dispatch identifier.
+    pub dispatch: u64,
+    /// The bytes the dispatch keeps resident.
+    pub resident_bytes: u64,
+    /// The admitted total after this dispatch.
+    pub admitted_total: u64,
+}
+
+/// Why a dispatch was refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DispatchError {
+    /// The dispatch does not fit the ceiling.
+    OverBudget {
+        dispatch: u64,
+        resident: u64,
+        ceiling: u64,
+        already: u64,
+    },
+    /// The dispatch was never admitted, so it cannot be released.
+    UnknownDispatch { id: u64 },
+    /// The dispatch descriptor is invalid.
+    Invalid { dispatch: u64, reason: String },
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DispatchError::OverBudget {
+                dispatch,
+                resident,
+                ceiling,
+                already,
+            } => write!(
+                f,
+                "dispatch {dispatch} needs {resident} bytes and {already} are already admitted, but the ceiling is {ceiling}"
+            ),
+            DispatchError::UnknownDispatch { id } => {
+                write!(f, "dispatch {id} was never admitted")
+            }
+            DispatchError::Invalid { dispatch, reason } => {
+                write!(f, "invalid dispatch {dispatch}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+/// The R16 admission controller for kernel dispatches. Every admission is
+/// accounted against the ceiling the pool picks; admissions are refused in
+/// order once the cumulative residency would pass it, and a release frees
+/// the bytes again.
+#[derive(Clone, Debug)]
+pub struct DispatchBudget {
+    ceiling: u64,
+    admitted_bytes: u64,
+    admissions: Vec<Admission>,
+}
+
+impl DispatchBudget {
+    /// A budget controller under the policy's ceiling for the pool. The
+    /// system pool is the system ceiling; the accelerator pool is the
+    /// accelerator ceiling; a coherent pool is counted once.
+    pub fn new(policy: &BudgetPolicy, pool: MemoryPool) -> Self {
+        let ceiling = match pool {
+            MemoryPool::System => policy.system_ceiling(),
+            MemoryPool::Accelerator => policy.accelerator_ceiling(),
+            MemoryPool::Unified => policy.combined_ceiling(),
+        };
+        Self {
+            ceiling,
+            admitted_bytes: 0,
+            admissions: Vec::new(),
+        }
+    }
+
+    /// The ceiling dispatches are admitted under.
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling
+    }
+
+    /// The bytes admitted so far.
+    pub fn admitted_total(&self) -> u64 {
+        self.admitted_bytes
+    }
+
+    /// The ceiling minus the admitted bytes.
+    pub fn headroom(&self) -> u64 {
+        self.ceiling.saturating_sub(self.admitted_bytes)
+    }
+
+    /// The admissions so far, in admission order.
+    pub fn admissions(&self) -> &[Admission] {
+        &self.admissions
+    }
+
+    /// Account one dispatch against the ceiling. The dispatch is refused
+    /// when its residency plus what is already admitted would pass it; the
+    /// refusal carries the exact figures.
+    pub fn admit(
+        &mut self,
+        dispatch: &KernelDispatch,
+        input: &FrameSpec,
+        target: &FrameSpec,
+    ) -> Result<Admission, DispatchError> {
+        let resident = dispatch
+            .resident_bytes(input, target)
+            .map_err(|reason| DispatchError::Invalid {
+                dispatch: dispatch.id,
+                reason,
+            })?;
+        let total = self
+            .admitted_bytes
+            .checked_add(resident)
+            .ok_or(DispatchError::OverBudget {
+                dispatch: dispatch.id,
+                resident,
+                ceiling: self.ceiling,
+                already: self.admitted_bytes,
+            })?;
+        if total > self.ceiling {
+            return Err(DispatchError::OverBudget {
+                dispatch: dispatch.id,
+                resident,
+                ceiling: self.ceiling,
+                already: self.admitted_bytes,
+            });
+        }
+        self.admitted_bytes = total;
+        let admission = Admission {
+            dispatch: dispatch.id,
+            resident_bytes: resident,
+            admitted_total: total,
+        };
+        self.admissions.push(admission);
+        Ok(admission)
+    }
+
+    /// Free one admitted dispatch's bytes. The freed admission is returned.
+    pub fn release(&mut self, id: u64) -> Result<Admission, DispatchError> {
+        let position = self
+            .admissions
+            .iter()
+            .position(|admission| admission.dispatch == id)
+            .ok_or(DispatchError::UnknownDispatch { id })?;
+        let admission = self.admissions.remove(position);
+        self.admitted_bytes = self.admitted_bytes.saturating_sub(admission.resident_bytes);
+        Ok(admission)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The compute graph
+// ---------------------------------------------------------------------------
+
+/// One stage of a compute graph: the kernel to run and the geometry its
+/// output carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphStage {
+    /// The kernel the stage runs.
+    pub kernel: KernelKind,
+    /// The output width in pixels.
+    pub target_width: u32,
+    /// The output height in pixels.
+    pub target_height: u32,
+}
+
+impl GraphStage {
+    /// A stage. The target geometry must be valid.
+    pub fn new(kernel: KernelKind, target_width: u32, target_height: u32) -> R<Self> {
+        if target_width == 0 || target_height == 0 {
+            return Err("a stage needs at least one pixel in both extents".to_string());
+        }
+        if u64::from(target_width) > MAX_DIM as u64 || u64::from(target_height) > MAX_DIM as u64 {
+            return Err(format!(
+                "a stage extent exceeds the {MAX_DIM}-pixel limit"
+            ));
+        }
+        Ok(Self {
+            kernel,
+            target_width,
+            target_height,
+        })
+    }
+}
+
+/// An ordered compute graph: the stages a frame passes through, each one's
+/// output feeding the next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputeGraph {
+    stages: Vec<GraphStage>,
+}
+
+impl ComputeGraph {
+    /// A graph from its stages. A graph needs at least one stage.
+    pub fn new(stages: Vec<GraphStage>) -> R<Self> {
+        if stages.is_empty() {
+            return Err("a compute graph needs at least one stage".to_string());
+        }
+        Ok(Self { stages })
+    }
+
+    /// The stages, in order.
+    pub fn stages(&self) -> &[GraphStage] {
+        &self.stages
+    }
+
+    /// The geometry chain: the frame spec every stage outputs, built on the
+    /// input frame's format.
+    pub fn geometry(&self, input: &FrameSpec) -> R<Vec<FrameSpec>> {
+        self.stages
+            .iter()
+            .map(|stage| {
+                FrameSpec::new(input.format(), stage.target_width, stage.target_height)
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine capabilities and the OS scan
+// ---------------------------------------------------------------------------
+
+/// What one engine can carry, as measured. A zero vector length or a zero
+/// workgroup extent means unmeasured: the engine is present but the binding
+/// layer has not measured the figure it needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineCapability {
+    /// The engine the capability describes.
+    pub engine: Engine,
+    /// Whether the engine is present on this machine.
+    pub present: bool,
+    /// Whether the engine is enabled by policy.
+    pub enabled: bool,
+    /// The Hexagon vector length in bytes; zero when unmeasured.
+    pub vector_bytes: u32,
+    /// The maximum local workgroup or thread-group extents.
+    pub workgroup: (u32, u32, u32),
+    /// The measured device-local memory in bytes; zero when the engine
+    /// draws from system memory.
+    pub device_bytes: u64,
+}
+
+impl EngineCapability {
+    /// The CPU reference capability: always present and enabled.
+    pub fn cpu() -> Self {
+        Self {
+            engine: Engine::Cpu,
+            present: true,
+            enabled: true,
+            vector_bytes: 0,
+            workgroup: (1, 1, 1),
+            device_bytes: 0,
+        }
+    }
+
+    /// A Hexagon NPU capability. The vector length is the measured figure;
+    /// zero records it as unmeasured.
+    pub fn hexagon(vector_bytes: u32) -> Self {
+        Self {
+            engine: Engine::HexagonNpu,
+            present: true,
+            enabled: true,
+            vector_bytes,
+            workgroup: (1, 1, 1),
+            device_bytes: 0,
+        }
+    }
+
+    /// A DirectML capability. The workgroup extents and the device memory
+    /// are the measured figures; zeros record them as unmeasured.
+    pub fn direct_ml(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
+        Self {
+            engine: Engine::DirectMl,
+            present: true,
+            enabled: true,
+            vector_bytes: 0,
+            workgroup,
+            device_bytes,
+        }
+    }
+
+    /// A Vulkan capability. The workgroup extents and the device memory are
+    /// the measured figures; zeros record them as unmeasured.
+    pub fn vulkan(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
+        Self {
+            engine: Engine::Vulkan,
+            present: true,
+            enabled: true,
+            vector_bytes: 0,
+            workgroup,
+            device_bytes,
+        }
+    }
+
+    /// Whether the engine may carry work: present and enabled.
+    pub fn eligible(&self) -> bool {
+        self.present && self.enabled
+    }
+
+    /// A copy with the enabled flag set. The user may disable any
+    /// accelerator explicitly.
+    pub fn with_enabled(self, enabled: bool) -> Self {
+        Self { enabled, ..self }
+    }
+
+    /// A copy with the present flag set.
+    pub fn with_present(self, present: bool) -> Self {
+        Self { present, ..self }
+    }
+}
+
+/// Report the engine capabilities the operating system exposes. Nothing is
+/// invented: an engine is present only when the OS exposes a device that
+/// can carry it. An NPU makes the Hexagon path present; a GPU makes the
+/// Vulkan path present, and on Windows also the DirectML path. The measured
+/// vector length and workgroup limits stay zero here; the platform layer
+/// fills them when it measures the device.
+pub fn capability_scan(devices: &[OsDevice]) -> Vec<EngineCapability> {
+    let mut capabilities = vec![EngineCapability::cpu()];
+    let has_npu = devices.iter().any(|device| device.kind == OsKind::Npu);
+    let has_gpu = devices.iter().any(|device| device.kind == OsKind::Gpu);
+    if has_npu {
+        capabilities.push(EngineCapability::hexagon(0));
+    }
+    if has_gpu {
+        capabilities.push(EngineCapability::vulkan((0, 0, 0), 0));
+        #[cfg(windows)]
+        capabilities.push(EngineCapability::direct_ml((0, 0, 0), 0));
+    }
+    capabilities
+}
+
+// ---------------------------------------------------------------------------
+// Compute graph bindings
+// ---------------------------------------------------------------------------
+
+/// One node of a Hexagon NPU compute graph binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HexagonNode {
+    /// The graph-local node index: the stage order.
+    pub node: u32,
+    /// The kernel the node runs.
+    pub kernel: KernelKind,
+    /// The vector length the node is built for.
+    pub vector_bytes: u32,
+    /// The taps one pixel carries.
+    pub taps_per_pixel: u32,
+    /// The tile dispatches the stage needs at the tile geometry.
+    pub dispatch_count: u64,
+}
+
+/// The Hexagon NPU binding of a compute graph: one vector node per stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HexagonGraphBinding {
+    /// The caller's graph identifier.
+    pub graph_id: u64,
+    /// The nodes, in stage order.
+    pub nodes: Vec<HexagonNode>,
+}
+
+impl HexagonGraphBinding {
+    /// The graph identifier.
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    /// The nodes.
+    pub fn nodes(&self) -> &[HexagonNode] {
+        &self.nodes
+    }
+
+    /// A one-line truthful summary for logs.
+    pub fn describe(&self) -> String {
+        let vector = self.nodes.first().map(|node| node.vector_bytes).unwrap_or(0);
+        format!(
+            "{} binding for graph {}: {} node(s) at {}-byte vectors",
+            Engine::HexagonNpu.label(),
+            self.graph_id,
+            self.nodes.len(),
+            vector
+        )
+    }
+}
+
+/// One pass of a DirectML compute graph binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectMlPass {
+    /// The graph-local pass index: the stage order.
+    pub pass: u32,
+    /// The kernel the pass runs.
+    pub kernel: KernelKind,
+    /// The thread-group width.
+    pub thread_group_x: u32,
+    /// The thread-group height.
+    pub thread_group_y: u32,
+    /// The thread-group dispatches the stage needs.
+    pub dispatch_count: u64,
+}
+
+/// The DirectML binding of a compute graph: one thread-group pass per
+/// stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectMlGraphBinding {
+    /// The caller's graph identifier.
+    pub graph_id: u64,
+    /// The passes, in stage order.
+    pub passes: Vec<DirectMlPass>,
+}
+
+impl DirectMlGraphBinding {
+    /// The graph identifier.
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    /// The passes.
+    pub fn passes(&self) -> &[DirectMlPass] {
+        &self.passes
+    }
+
+    /// A one-line truthful summary for logs.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} binding for graph {}: {} pass(es)",
+            Engine::DirectMl.label(),
+            self.graph_id,
+            self.passes.len()
+        )
+    }
+}
+
+/// One node of a Vulkan compute graph binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanNode {
+    /// The graph-local stage index.
+    pub stage: u32,
+    /// The kernel the node runs.
+    pub kernel: KernelKind,
+    /// The local workgroup width.
+    pub workgroup_x: u32,
+    /// The local workgroup height.
+    pub workgroup_y: u32,
+    /// The descriptor set the node binds: one set per stage.
+    pub descriptor_set: u32,
+    /// The workgroup dispatches the stage needs.
+    pub dispatch_count: u64,
+}
+
+/// The Vulkan binding of a compute graph: one workgroup node per stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VulkanGraphBinding {
+    /// The caller's graph identifier.
+    pub graph_id: u64,
+    /// The nodes, in stage order.
+    pub nodes: Vec<VulkanNode>,
+}
+
+impl VulkanGraphBinding {
+    /// The graph identifier.
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    /// The nodes.
+    pub fn nodes(&self) -> &[VulkanNode] {
+        &self.nodes
+    }
+
+    /// A one-line truthful summary for logs.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} binding for graph {}: {} node(s), {} descriptor set(s)",
+            Engine::Vulkan.label(),
+            self.graph_id,
+            self.nodes.len(),
+            self.nodes.len()
+        )
+    }
+}
+
+/// The compute graph binding of one engine.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphBinding {
+    /// The Hexagon NPU binding.
+    Hexagon(HexagonGraphBinding),
+    /// The DirectML binding.
+    DirectMl(DirectMlGraphBinding),
+    /// The Vulkan binding.
+    Vulkan(VulkanGraphBinding),
+}
+
+impl GraphBinding {
+    /// The engine the binding describes.
+    pub fn engine(&self) -> Engine {
+        match self {
+            GraphBinding::Hexagon(_) => Engine::HexagonNpu,
+            GraphBinding::DirectMl(_) => Engine::DirectMl,
+            GraphBinding::Vulkan(_) => Engine::Vulkan,
+        }
+    }
+
+    /// The node count of the binding.
+    pub fn node_count(&self) -> usize {
+        match self {
+            GraphBinding::Hexagon(binding) => binding.nodes.len(),
+            GraphBinding::DirectMl(binding) => binding.passes.len(),
+            GraphBinding::Vulkan(binding) => binding.nodes.len(),
+        }
+    }
+
+    /// A one-line truthful summary for logs.
+    pub fn describe(&self) -> String {
+        match self {
+            GraphBinding::Hexagon(binding) => binding.describe(),
+            GraphBinding::DirectMl(binding) => binding.describe(),
+            GraphBinding::Vulkan(binding) => binding.describe(),
+        }
+    }
+}
+
+/// Why a binding was refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BindingError {
+    /// The CPU reference executes dispatches directly and carries no
+    /// binding.
+    NotAnAccelerator { engine: Engine },
+    /// The capability describes a different engine.
+    MismatchedCapability { engine: Engine, capability: Engine },
+    /// The engine is not present or not enabled.
+    NotEligible { engine: Engine },
+    /// The vector length was never measured.
+    VectorLengthUnmeasured { engine: Engine },
+    /// The vector length is not a power of two.
+    VectorLengthInvalid { engine: Engine, bytes: u32 },
+    /// The workgroup limits were never measured.
+    WorkgroupUnmeasured { engine: Engine },
+    /// The tile carries a zero extent.
+    InvalidTile { width: u32, height: u32 },
+}
+
+impl std::fmt::Display for BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BindingError::NotAnAccelerator { engine } => {
+                write!(f, "{} carries no compute graph binding", engine.label())
+            }
+            BindingError::MismatchedCapability { engine, capability } => write!(
+                f,
+                "the capability describes {} but the binding targets {}",
+                capability.label(),
+                engine.label()
+            ),
+            BindingError::NotEligible { engine } => {
+                write!(f, "{} is not present or not enabled", engine.label())
+            }
+            BindingError::VectorLengthUnmeasured { engine } => {
+                write!(f, "the {} vector length was never measured", engine.label())
+            }
+            BindingError::VectorLengthInvalid { engine, bytes } => write!(
+                f,
+                "the {} vector length {bytes} is not a power of two",
+                engine.label()
+            ),
+            BindingError::WorkgroupUnmeasured { engine } => {
+                write!(f, "the {} workgroup limits were never measured", engine.label())
+            }
+            BindingError::InvalidTile { width, height } => {
+                write!(f, "a tile needs at least one pixel, got {width}x{height}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+/// The tile dispatches one stage needs at the tile geometry.
+fn stage_dispatch_count(stage: &GraphStage, tile: TileShape) -> u64 {
+    let columns = u64::from(stage.target_width).div_ceil(u64::from(tile.width));
+    let rows = u64::from(stage.target_height).div_ceil(u64::from(tile.height));
+    columns * rows
+}
+
+/// Lower a compute graph onto one engine's command vocabulary. The binding
+/// is pure data: the platform layer submits it, and this module never
+/// touches a driver. Every figure derives from the graph, the capability
+/// and the tile geometry, so the same inputs always produce the same
+/// binding.
+pub fn bind(
+    engine: Engine,
+    graph_id: u64,
+    graph: &ComputeGraph,
+    capability: &EngineCapability,
+    tile: TileShape,
+) -> Result<GraphBinding, BindingError> {
+    if tile.width == 0 || tile.height == 0 {
+        return Err(BindingError::InvalidTile {
+            width: tile.width,
+            height: tile.height,
+        });
+    }
+    match engine {
+        Engine::Cpu => Err(BindingError::NotAnAccelerator { engine }),
+        Engine::HexagonNpu => {
+            if capability.engine != engine {
+                return Err(BindingError::MismatchedCapability {
+                    engine,
+                    capability: capability.engine,
+                });
+            }
+            if !capability.eligible() {
+                return Err(BindingError::NotEligible { engine });
+            }
+            if capability.vector_bytes == 0 {
+                return Err(BindingError::VectorLengthUnmeasured { engine });
+            }
+            if !capability.vector_bytes.is_power_of_two() {
+                return Err(BindingError::VectorLengthInvalid {
+                    engine,
+                    bytes: capability.vector_bytes,
+                });
+            }
+            let nodes = graph
+                .stages()
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| HexagonNode {
+                    node: index as u32,
+                    kernel: stage.kernel,
+                    vector_bytes: capability.vector_bytes,
+                    taps_per_pixel: stage.kernel.taps_per_pixel(),
+                    dispatch_count: stage_dispatch_count(stage, tile),
+                })
+                .collect();
+            Ok(GraphBinding::Hexagon(HexagonGraphBinding { graph_id, nodes }))
+        }
+        Engine::DirectMl => {
+            if capability.engine != engine {
+                return Err(BindingError::MismatchedCapability {
+                    engine,
+                    capability: capability.engine,
+                });
+            }
+            if !capability.eligible() {
+                return Err(BindingError::NotEligible { engine });
+            }
+            if capability.workgroup.0 == 0 || capability.workgroup.1 == 0 {
+                return Err(BindingError::WorkgroupUnmeasured { engine });
+            }
+            let passes = graph
+                .stages()
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    let group_x = tile.width.min(capability.workgroup.0);
+                    let group_y = tile.height.min(capability.workgroup.1);
+                    DirectMlPass {
+                        pass: index as u32,
+                        kernel: stage.kernel,
+                        thread_group_x: group_x,
+                        thread_group_y: group_y,
+                        dispatch_count: u64::from(stage.target_width)
+                            .div_ceil(u64::from(group_x))
+                            * u64::from(stage.target_height).div_ceil(u64::from(group_y)),
+                    }
+                })
+                .collect();
+            Ok(GraphBinding::DirectMl(DirectMlGraphBinding {
+                graph_id,
+                passes,
+            }))
+        }
+        Engine::Vulkan => {
+            if capability.engine != engine {
+                return Err(BindingError::MismatchedCapability {
+                    engine,
+                    capability: capability.engine,
+                });
+            }
+            if !capability.eligible() {
+                return Err(BindingError::NotEligible { engine });
+            }
+            if capability.workgroup.0 == 0 || capability.workgroup.1 == 0 {
+                return Err(BindingError::WorkgroupUnmeasured { engine });
+            }
+            let nodes = graph
+                .stages()
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    let group_x = tile.width.min(capability.workgroup.0);
+                    let group_y = tile.height.min(capability.workgroup.1);
+                    VulkanNode {
+                        stage: index as u32,
+                        kernel: stage.kernel,
+                        workgroup_x: group_x,
+                        workgroup_y: group_y,
+                        descriptor_set: index as u32,
+                        dispatch_count: stage_dispatch_count(stage, tile),
+                    }
+                })
+                .collect();
+            Ok(GraphBinding::Vulkan(VulkanGraphBinding { graph_id, nodes }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The deterministic CPU reference execution
+// ---------------------------------------------------------------------------
+
+/// The rows one work band carries. The band height is fixed, so the work
+/// decomposition never depends on the worker count and the result is
+/// byte-identical for any worker count.
+const BAND_ROWS: u32 = 64;
+
+/// One band of one dispatch's work: which dispatch and which rows of its
+/// region the band covers.
+#[derive(Clone, Copy, Debug)]
+struct WorkItem {
+    dispatch: usize,
+    y0: u32,
+    y1: u32,
+}
+
+/// One plane's computed band, held in an owned scratch until the merge.
+struct PlaneWork {
+    plane: usize,
+    rect: TileRect,
+    rows: Vec<u8>,
+}
+
+/// The deterministic CPU reference executor. It runs the tile kernels over
+/// frame-ring slots: every output sample is a pure function of its
+/// coordinates, work is split into fixed bands assembled in a fixed order,
+/// and overlapping writes on subsampled planes carry identical bytes, so
+/// the result is byte-identical for any worker count and matches the
+/// accelerated paths bit for bit.
+#[derive(Clone, Debug)]
+pub struct ReferenceExecutor {
+    workers: usize,
+}
+
+impl ReferenceExecutor {
+    /// An executor. `workers` is the worker ceiling; zero picks one worker
+    /// per available core.
+    pub fn new(workers: usize) -> Self {
+        Self { workers }
+    }
+
+    /// The worker ceiling.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Run the dispatch set over the input frame and produce the target
+    /// frame. The dispatch set must cover the whole target exactly: every
+    /// region inside the frame, pairwise disjoint, together covering every
+    /// target pixel.
+    pub fn execute(
+        &self,
+        input: &Frame,
+        dispatches: &[KernelDispatch],
+        target: &FrameSpec,
+    ) -> R<Frame> {
+        if dispatches.is_empty() {
+            return Err("a dispatch set needs at least one dispatch".to_string());
+        }
+        if input.planes().len() != target.planes().len() {
+            return Err(format!(
+                "the input carries {} plane(s) but the target format {} lays out {}",
+                input.planes().len(),
+                target.format().label(),
+                target.planes().len()
+            ));
+        }
+        validate_regions(dispatches, target)?;
+        let mut out = Frame::blank(target.clone());
+        let items = work_items(dispatches);
+        let workers = self.worker_count(items.len());
+        let collected: Vec<Vec<PlaneWork>> = if workers <= 1 || items.len() <= 1 {
+            items
+                .iter()
+                .map(|item| compute_work_item(input, target, dispatches, item))
+                .collect::<R<Vec<_>>>()?
+        } else {
+            let chunk = items.len().div_ceil(workers);
+            std::thread::scope(|scope| -> R<Vec<Vec<PlaneWork>>> {
+                let mut handles = Vec::new();
+                let mut start = 0usize;
+                while start < items.len() {
+                    let end = (start + chunk).min(items.len());
+                    let band = &items[start..end];
+                    handles.push(scope.spawn(move || -> R<Vec<Vec<PlaneWork>>> {
+                        let mut out = Vec::with_capacity(band.len());
+                        for item in band {
+                            out.push(compute_work_item(input, target, dispatches, item)?);
+                        }
+                        Ok(out)
+                    }));
+                    start = end;
+                }
+                let mut slots: Vec<Vec<PlaneWork>> = Vec::with_capacity(items.len());
+                for handle in handles {
+                    // The join carries the worker's own result, so a panicked
+                    // worker and a failed computation are reported apart.
+                    let worker = handle
+                        .join()
+                        .map_err(|_| "a reference worker panicked".to_string())?;
+                    slots.extend(worker?);
+                }
+                Ok(slots)
+            })?
+        };
+        for work in collected {
+            merge_work_item(&mut out, work);
+        }
+        Ok(out)
+    }
+
+    /// The worker count for one run: the requested ceiling or one worker
+    /// per available core, clamped to the work-item count.
+    fn worker_count(&self, items: usize) -> usize {
+        let available = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        if self.workers == 0 {
+            items.clamp(1, available)
+        } else {
+            items.clamp(1, self.workers)
+        }
+    }
+}
+
+/// Check that the dispatch set covers the whole target exactly.
+fn validate_regions(dispatches: &[KernelDispatch], target: &FrameSpec) -> R<()> {
+    let plane0 = target
+        .planes()
+        .first()
+        .ok_or_else(|| "the target carries no planes".to_string())?;
+    let frame_width = u64::from(plane0.width);
+    let frame_height = u64::from(plane0.height);
+    for dispatch in dispatches {
+        let region = dispatch.region;
+        if region.width == 0 || region.height == 0 {
+            return Err(format!("dispatch {} carries an empty region", dispatch.id));
+        }
+        let right = u64::from(region.x)
+            .checked_add(u64::from(region.width))
+            .ok_or_else(|| format!("dispatch {} region overflows", dispatch.id))?;
+        let bottom = u64::from(region.y)
+            .checked_add(u64::from(region.height))
+            .ok_or_else(|| format!("dispatch {} region overflows", dispatch.id))?;
+        if right > frame_width || bottom > frame_height {
+            return Err(format!(
+                "dispatch {} extends beyond the {}x{} frame",
+                dispatch.id, plane0.width, plane0.height
+            ));
+        }
+    }
+    for (position, first) in dispatches.iter().enumerate() {
+        for second in &dispatches[position + 1..] {
+            if first.region.intersects(&second.region) {
+                return Err(format!(
+                    "dispatches {} and {} overlap",
+                    first.id, second.id
+                ));
+            }
+        }
+    }
+    let covered: u64 = dispatches.iter().map(|dispatch| dispatch.region.area()).sum();
+    if covered != frame_width * frame_height {
+        return Err(format!(
+            "the dispatch set covers {} of {} frame pixels",
+            covered,
+            frame_width * frame_height
+        ));
+    }
+    Ok(())
+}
+
+/// Split the dispatch set into fixed row bands, in dispatch order.
+fn work_items(dispatches: &[KernelDispatch]) -> Vec<WorkItem> {
+    let mut items = Vec::new();
+    for (index, dispatch) in dispatches.iter().enumerate() {
+        let end = dispatch.region.y + dispatch.region.height;
+        let mut y = dispatch.region.y;
+        while y < end {
+            let y1 = (y + BAND_ROWS).min(end);
+            items.push(WorkItem {
+                dispatch: index,
+                y0: y,
+                y1,
+            });
+            y = y1;
+        }
+    }
+    items
+}
+
+/// Compute one work band: every plane's mapped rect and its rows.
+fn compute_work_item(
+    input: &Frame,
+    target: &FrameSpec,
+    dispatches: &[KernelDispatch],
+    item: &WorkItem,
+) -> R<Vec<PlaneWork>> {
+    let dispatch = &dispatches[item.dispatch];
+    let band = TileRect {
+        x: dispatch.region.x,
+        y: item.y0,
+        width: dispatch.region.width,
+        height: item.y1 - item.y0,
+    };
+    let plane0 = target
+        .planes()
+        .first()
+        .ok_or_else(|| "the target carries no planes".to_string())?;
+    let mut work = Vec::new();
+    for (index, layout) in target.planes().iter().enumerate() {
+        let Some(rect) = map_plane_rect(band, layout, plane0) else {
+            continue;
+        };
+        let source_plane = &input.planes()[index];
+        let source_layout = source_plane.layout();
+        let scale_x = source_layout.width as f64 / layout.width as f64;
+        let scale_y = source_layout.height as f64 / layout.height as f64;
+        let x_taps: Vec<Vec<Tap>> = (rect.x..rect.x + rect.width)
+            .map(|dx| kernel_taps(dispatch.kernel, (f64::from(dx) + 0.5) * scale_x - 0.5))
+            .collect();
+        let channels = layout.channels as u64;
+        let out_stride = u64::from(rect.width) * channels;
+        let src_stride = u64::from(source_layout.width) * channels;
+        let mut rows = vec![0u8; (u64::from(rect.height) * out_stride) as usize];
+        for dy in rect.y..rect.y + rect.height {
+            let y_taps = kernel_taps(dispatch.kernel, (f64::from(dy) + 0.5) * scale_y - 0.5);
+            for (dx_index, dx) in (rect.x..rect.x + rect.width).enumerate() {
+                let x_taps = &x_taps[dx_index];
+                for channel in 0..layout.channels {
+                    let mut acc = 0.0f64;
+                    for tap in &y_taps {
+                        let source_y = tap.at.clamp(0, i64::from(source_layout.height) - 1) as usize;
+                        let row_base = source_y * src_stride as usize;
+                        let mut row_acc = 0.0f64;
+                        for xtap in x_taps {
+                            let source_x =
+                                xtap.at.clamp(0, i64::from(source_layout.width) - 1) as usize;
+                            row_acc += xtap.weight
+                                * f64::from(source_plane.samples[row_base + source_x * layout.channels + channel]);
+                        }
+                        acc += tap.weight * row_acc;
+                    }
+                    let value = (acc + 0.5).floor().clamp(0.0, 255.0);
+                    let offset = (u64::from(dy - rect.y) * out_stride
+                        + u64::from(dx - rect.x) * channels
+                        + channel as u64) as usize;
+                    rows[offset] = value as u8;
+                }
+            }
+        }
+        work.push(PlaneWork { plane: index, rect, rows });
+    }
+    Ok(work)
+}
+
+/// Merge one work band into the output frame, row by row.
+fn merge_work_item(out: &mut Frame, work: Vec<PlaneWork>) {
+    for PlaneWork { plane, rect, rows } in work {
+        let target_plane = &mut out.planes[plane];
+        let channels = target_plane.layout.channels as u64;
+        let dst_stride = u64::from(target_plane.layout.width) * channels;
+        let src_stride = u64::from(rect.width) * channels;
+        for row in 0..rect.height {
+            let start = (u64::from(rect.y) + u64::from(row)) * dst_stride
+                + u64::from(rect.x) * channels;
+            let end = start + src_stride;
+            let source = &rows[row as usize * src_stride as usize..(row as usize + 1) * src_stride as usize];
+            target_plane.samples.splice(start as usize..end as usize, source.iter().copied());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+
+    fn standard_policy() -> BudgetPolicy {
+        BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32 << 30, 24 << 30, 8 << 30, 6 << 30, false),
+        )
+    }
+
+    fn ramp_gray8(width: u32, height: u32) -> Frame {
+        let samples = (0..u64::from(width) * u64::from(height))
+            .map(|index| {
+                let x = index % u64::from(width);
+                let y = index / u64::from(width);
+                ((x * 31 + y * 17) % 251) as u8
+            })
+            .collect();
+        Frame::gray8(width, height, samples).unwrap()
+    }
+
+    // -----------------------------------------------------------------------
+    // Module purity
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_module_starts_no_external_program_and_holds_no_unsafe() {
+        let source = include_str!("accel_kernels.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            "Command",
+            "CommandExt",
+            "process::Command",
+            "unsafe {",
+            "unsafe fn",
+            "unsafe impl",
+            "unsafe extern",
+        ] {
+            assert!(!product.contains(needle), "{needle} must not appear");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry, formats and specs
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_standard_geometries_carry_the_published_dimensions() {
+        assert_eq!(FrameGeometry::K4.width(), 3840);
+        assert_eq!(FrameGeometry::K4.height(), 2160);
+        assert_eq!(FrameGeometry::K8.width(), 7680);
+        assert_eq!(FrameGeometry::K8.height(), 4320);
+        assert_eq!(FrameGeometry::K4.label(), "4K");
+        assert_eq!(FrameGeometry::K8.label(), "8K");
+
+        let gray4 = FrameGeometry::K4.spec(FrameFormat::Gray8).unwrap();
+        assert_eq!(gray4.bytes(), 3840 * 2160);
+        let gray8 = FrameGeometry::K8.spec(FrameFormat::Gray8).unwrap();
+        assert_eq!(gray8.bytes(), 7680 * 4320);
+        let rgba8 = FrameGeometry::K8.spec(FrameFormat::Rgba8).unwrap();
+        assert_eq!(rgba8.bytes(), 7680 * 4320 * 4);
+    }
+
+    #[test]
+    fn every_format_lays_out_its_planes() {
+        let gray = FrameFormat::layouts(FrameFormat::Gray8, 8, 6);
+        assert_eq!(gray.len(), 1);
+        assert_eq!((gray[0].width, gray[0].height, gray[0].channels), (8, 6, 1));
+
+        let rgb = FrameFormat::layouts(FrameFormat::Rgb24, 8, 6);
+        assert_eq!(rgb.len(), 1);
+        assert_eq!((rgb[0].width, rgb[0].height, rgb[0].channels), (8, 6, 3));
+
+        let rgba = FrameFormat::layouts(FrameFormat::Rgba8, 8, 6);
+        assert_eq!(rgba.len(), 1);
+        assert_eq!((rgba[0].width, rgba[0].height, rgba[0].channels), (8, 6, 4));
+
+        let yuv = FrameFormat::layouts(FrameFormat::Yuv420, 7, 5);
+        assert_eq!(yuv.len(), 3);
+        assert_eq!((yuv[0].width, yuv[0].height, yuv[0].channels), (7, 5, 1));
+        assert_eq!((yuv[1].width, yuv[1].height, yuv[1].channels), (4, 3, 1));
+        assert_eq!((yuv[2].width, yuv[2].height, yuv[2].channels), (4, 3, 1));
+        assert_eq!(yuv[0].bytes() + yuv[1].bytes() + yuv[2].bytes(), 35 + 12 + 12);
+    }
+
+    #[test]
+    fn zero_and_oversized_extents_are_refused() {
+        assert!(FrameSpec::new(FrameFormat::Gray8, 0, 5).is_err());
+        assert!(FrameSpec::new(FrameFormat::Gray8, 5, 0).is_err());
+        assert!(FrameSpec::new(FrameFormat::Gray8, MAX_DIM as u32 + 1, 5).is_err());
+        assert!(FrameSpec::new(FrameFormat::Gray8, MAX_DIM as u32, 5).is_ok());
+
+        let policy = standard_policy();
+        assert_eq!(
+            FrameRing::new(&policy, FrameFormat::Gray8, 0, 4, 2).unwrap_err(),
+            RingError::ZeroExtent { width: 0, height: 4 }
+        );
+        assert_eq!(
+            FrameRing::new(&policy, FrameFormat::Gray8, MAX_DIM as u32 + 1, 4, 2).unwrap_err(),
+            RingError::Oversized {
+                width: MAX_DIM as u32 + 1,
+                height: 4,
+                limit: MAX_DIM as u32
+            }
+        );
+        assert_eq!(
+            FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 0).unwrap_err(),
+            RingError::ZeroDepth
+        );
+    }
+
+    #[test]
+    fn a_miscounted_plane_or_frame_is_refused() {
+        let layout = PlaneLayout {
+            width: 2,
+            height: 2,
+            channels: 1,
+        };
+        assert!(Plane::new(layout, vec![0; 3]).is_err());
+        assert!(Plane::new(layout, vec![0; 4]).is_ok());
+
+        let spec = FrameSpec::new(FrameFormat::Gray8, 4, 4).unwrap();
+        let plane = Plane::new(spec.planes()[0], vec![0; 16]).unwrap();
+        assert!(Frame::new(spec.clone(), vec![]).is_err());
+        assert!(Frame::new(spec.clone(), vec![plane.clone(); 2]).is_err());
+        let chroma = PlaneLayout {
+            width: 2,
+            height: 2,
+            channels: 3,
+        };
+        let wrong = Plane::new(chroma, vec![0; 12]).unwrap();
+        assert!(Frame::new(spec, vec![plane, wrong]).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // The owned frame ring
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_ring_hands_out_every_slot_once_and_reuses_it_in_order() {
+        let policy = standard_policy();
+        let mut ring = FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 2).unwrap();
+        assert_eq!(ring.depth(), 2);
+        assert_eq!(ring.in_flight(), 0);
+
+        let first = ring.acquire().unwrap();
+        assert_eq!(first, SlotRef { slot: 0, generation: 1 });
+        let second = ring.acquire().unwrap();
+        assert_eq!(second, SlotRef { slot: 1, generation: 2 });
+        assert_eq!(ring.in_flight(), 2);
+        assert_eq!(ring.acquire().unwrap_err(), RingError::Full);
+
+        let frame = Frame::gray8(4, 4, vec![7; 16]).unwrap();
+        ring.write(first, frame).unwrap();
+        assert_eq!(ring.in_flight(), 2);
+        assert_eq!(ring.read(first).unwrap().planes()[0].samples(), &[7; 16]);
+        let taken = ring.take(first).unwrap();
+        assert_eq!(taken.planes()[0].samples(), &[7; 16]);
+        assert_eq!(ring.read(first).unwrap_err(), RingError::NotLive { held: first });
+        ring.release(first).unwrap();
+        ring.release(second).unwrap();
+        assert_eq!(ring.in_flight(), 0);
+
+        // The freed slots come back in release order, each at a new
+        // generation, so the old references are stale.
+        let reused = ring.acquire().unwrap();
+        assert_eq!(reused, SlotRef { slot: 0, generation: 3 });
+        assert_eq!(
+            ring.write(first, Frame::gray8(4, 4, vec![0; 16]).unwrap())
+                .unwrap_err(),
+            RingError::Stale {
+                held: first,
+                current: SlotRef { slot: 0, generation: 3 }
+            }
+        );
+        ring.release(reused).unwrap();
+    }
+
+    #[test]
+    fn operations_on_the_wrong_slot_state_are_refused() {
+        let policy = standard_policy();
+        let mut ring = FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 1).unwrap();
+        let held = ring.acquire().unwrap();
+        // Reserved: no frame yet.
+        assert_eq!(ring.read(held).unwrap_err(), RingError::NotLive { held });
+        assert_eq!(ring.take(held).unwrap_err(), RingError::NotLive { held });
+        ring.write(held, Frame::gray8(4, 4, vec![0; 16]).unwrap()).unwrap();
+        ring.release(held).unwrap();
+        // Free: released.
+        assert_eq!(ring.release(held).unwrap_err(), RingError::NotHeld { held });
+        assert_eq!(ring.read(held).unwrap_err(), RingError::NotHeld { held });
+        // An unknown slot index.
+        let stranger = SlotRef { slot: 9, generation: 1 };
+        assert_eq!(
+            ring.write(stranger, Frame::gray8(4, 4, vec![0; 16]).unwrap()).unwrap_err(),
+            RingError::UnknownSlot { index: 9 }
+        );
+    }
+
+    #[test]
+    fn a_frame_of_another_geometry_is_refused() {
+        let policy = standard_policy();
+        let mut ring = FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 1).unwrap();
+        let held = ring.acquire().unwrap();
+        let wrong = Frame::rgba8(4, 4, vec![0; 64]).unwrap();
+        assert_eq!(
+            ring.write(held, wrong).unwrap_err(),
+            RingError::SpecMismatch {
+                held,
+                expected: "Gray8 4x4".to_string(),
+                found: "RGBA8 4x4".to_string()
+            }
+        );
+        let wrong_size = Frame::gray8(8, 8, vec![0; 64]).unwrap();
+        assert!(ring.write(held, wrong_size).is_err());
+    }
+
+    #[test]
+    fn the_ring_budget_refuses_a_depth_that_cannot_fit() {
+        // One gibibyte of system memory: the Standard ceiling is 512 MiB.
+        let policy = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(1 << 30, 1 << 29, 0, 0, false),
+        );
+        let slot = 7680 * 4320 * 4;
+        assert_eq!(slot, 132_710_400);
+        let four = FrameRing::new(&policy, FrameFormat::Rgba8, 7680, 4320, 4);
+        assert!(four.is_ok());
+        assert_eq!(
+            FrameRing::new(&policy, FrameFormat::Rgba8, 7680, 4320, 5).unwrap_err(),
+            RingError::OverBudget {
+                resident: 5 * 132_710_400,
+                ceiling: 1 << 29
+            }
+        );
+    }
+
+    #[test]
+    fn performance_mode_raises_the_ring_ceiling() {
+        // Eight gibibytes of system memory: the Standard ceiling is 4 GiB
+        // and the Performance ceiling is 6 GiB with the default reservation.
+        let capacity = MemoryCapacity::new(8 << 30, 6 << 30, 0, 0, false);
+        let standard = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let performance = BudgetPolicy::new(ResourceMode::Performance, capacity);
+        let slot = 7680 * 4320 * 4;
+        let depth = 40;
+        assert!(FrameRing::new(&performance, FrameFormat::Rgba8, 7680, 4320, depth).is_ok());
+        assert_eq!(
+            FrameRing::new(&standard, FrameFormat::Rgba8, 7680, 4320, depth).unwrap_err(),
+            RingError::OverBudget {
+                resident: depth as u64 * slot,
+                ceiling: 4 << 30
+            }
+        );
+    }
+
+    #[test]
+    fn the_ring_reports_its_budget() {
+        let policy = standard_policy();
+        let mut ring = FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 2).unwrap();
+        let budget = ring.budget();
+        assert_eq!(budget.depth, 2);
+        assert_eq!(budget.in_flight, 0);
+        assert_eq!(budget.per_slot_bytes, 16);
+        assert_eq!(budget.resident_bytes, 32);
+        assert_eq!(budget.ceiling, 16 << 30);
+        assert_eq!(budget.headroom, (16 << 30) - 32);
+
+        let held = ring.acquire().unwrap();
+        assert_eq!(ring.budget().in_flight, 1);
+        ring.release(held).unwrap();
+        assert_eq!(ring.budget().in_flight, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Kernel weights and tap windows
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn kernel_weights_match_their_published_values() {
+        assert_eq!(kernel_weight(KernelKind::Bilinear, 0.0), 1.0);
+        assert_eq!(kernel_weight(KernelKind::Bilinear, 0.5), 0.5);
+        assert_eq!(kernel_weight(KernelKind::Bilinear, -0.5), 0.5);
+        assert_eq!(kernel_weight(KernelKind::Bilinear, 1.0), 0.0);
+        assert_eq!(kernel_weight(KernelKind::Bilinear, 1.5), 0.0);
+
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 0.0), 1.0);
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 0.5), 0.5625);
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 1.0), 0.0);
+        // -0.5*1.5^3 + 2.5*1.5^2 - 4*1.5 + 2 = -1.6875 + 5.625 - 6 + 2.
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 1.5), -0.0625);
+        assert_eq!(kernel_weight(KernelKind::Bicubic, -1.5), -0.0625);
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 2.0), 0.0);
+        assert_eq!(kernel_weight(KernelKind::Bicubic, 2.5), 0.0);
+
+        assert_eq!(kernel_weight(KernelKind::Lanczos3, 0.0), 1.0);
+        assert!(kernel_weight(KernelKind::Lanczos3, 1.0).abs() < 1e-9);
+        assert!(kernel_weight(KernelKind::Lanczos3, 2.0).abs() < 1e-9);
+        let lanczos_mid = kernel_weight(KernelKind::Lanczos3, 1.5);
+        let expected = (-1.0 / (1.5 * std::f64::consts::PI)) * (1.0 / (0.5 * std::f64::consts::PI));
+        assert!((lanczos_mid - expected).abs() < 1e-12);
+        assert!(kernel_weight(KernelKind::Lanczos3, 3.0).abs() < 1e-9);
+        assert_eq!(kernel_weight(KernelKind::Nearest, 0.37), 1.0);
+    }
+
+    #[test]
+    fn the_cubic_kernel_reproduces_constants_lines_and_quadratics() {
+        // At the fractional position 0.25 the four taps sit at -1, 0, 1, 2.
+        let taps = kernel_taps(KernelKind::Bicubic, 0.25);
+        let positions: Vec<i64> = taps.iter().map(|tap| tap.at).collect();
+        assert_eq!(positions, vec![-1, 0, 1, 2]);
+
+        let constant: f64 = taps.iter().map(|tap| tap.weight).sum();
+        assert!((constant - 1.0).abs() < 1e-12);
+
+        let linear_values = [-1.0, 0.0, 1.0, 2.0];
+        let linear: f64 = taps.iter().zip(linear_values).map(|(t, v)| t.weight * v).sum();
+        assert!((linear - 0.25).abs() < 1e-12);
+
+        let quadratic_values = [1.0, 0.0, 1.0, 4.0];
+        let quadratic: f64 = taps
+            .iter()
+            .zip(quadratic_values)
+            .map(|(t, v)| t.weight * v)
+            .sum();
+        assert!((quadratic - 0.0625).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_tap_window_covers_the_halo_the_kernel_promises() {
+        for kind in [
+            KernelKind::Nearest,
+            KernelKind::Bilinear,
+            KernelKind::Bicubic,
+            KernelKind::Lanczos3,
+        ] {
+            let radius = i64::from(kind.radius());
+            for s in [0.0, 0.25, 0.75, 2.37, 5.5, -0.3] {
+                let taps = kernel_taps(kind, s);
+                assert_eq!(taps.len() as u32, kind.taps_per_axis());
+                let base = s.floor() as i64;
+                for tap in &taps {
+                    assert!(
+                        tap.at >= base - radius && tap.at <= base + radius + 1,
+                        "{} tap at {} escapes the window at {s}",
+                        kind.label(),
+                        tap.at
+                    );
+                }
+                let sum: f64 = taps.iter().map(|tap| tap.weight).sum();
+                // The windowed sinc is not a partition of unity: its six
+                // taps fall short of one by up to about three thousandths
+                // away from integer positions. The other kernels are exact.
+                let tolerance = if kind == KernelKind::Lanczos3 {
+                    0.02
+                } else {
+                    1e-12
+                };
+                assert!(
+                    (sum - 1.0).abs() < tolerance,
+                    "{} weights sum to {sum} at {s}",
+                    kind.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_kernel_taps_the_rounded_position() {
+        let taps = kernel_taps(KernelKind::Nearest, 2.3);
+        assert_eq!(taps.len(), 1);
+        assert_eq!(taps[0].at, 2);
+        assert_eq!(taps[0].weight, 1.0);
+        let taps = kernel_taps(KernelKind::Nearest, 2.6);
+        assert_eq!(taps[0].at, 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic CPU reference execution
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn an_identity_resize_returns_the_same_bytes() {
+        let source = ramp_gray8(8, 6);
+        let spec = source.spec().clone();
+        for kind in [
+            KernelKind::Nearest,
+            KernelKind::Bilinear,
+            KernelKind::Bicubic,
+            KernelKind::Lanczos3,
+        ] {
+            let dispatch = KernelDispatch::new(
+                1,
+                kind,
+                SlotRef { slot: 0, generation: 1 },
+                SlotRef { slot: 1, generation: 1 },
+                TileRect { x: 0, y: 0, width: 8, height: 6 },
+            )
+            .unwrap();
+            let out = ReferenceExecutor::new(1)
+                .execute(&source, &[dispatch], &spec)
+                .unwrap();
+            assert_eq!(out, source, "{} identity resize drifted", kind.label());
+        }
+
+        let rgb = Frame::rgb24(4, 3, (0..36).map(|index| (index * 7) as u8).collect()).unwrap();
+        let rgb_spec = rgb.spec().clone();
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 4, height: 3 },
+        )
+        .unwrap();
+        let out = ReferenceExecutor::new(1)
+            .execute(&rgb, &[dispatch], &rgb_spec)
+            .unwrap();
+        assert_eq!(out, rgb);
+    }
+
+    #[test]
+    fn bilinear_doubles_a_ramp_by_exact_averages() {
+        let source = Frame::gray8(4, 1, vec![0, 64, 128, 192]).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 1).unwrap();
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 8, height: 1 },
+        )
+        .unwrap();
+        let out = ReferenceExecutor::new(1)
+            .execute(&source, &[dispatch], &target)
+            .unwrap();
+        // Every destination sits at a quarter or three-quarter position
+        // between two ramp samples; the edge samples replicate.
+        assert_eq!(
+            out.planes()[0].samples(),
+            &[0, 16, 48, 80, 112, 144, 176, 192]
+        );
+    }
+
+    #[test]
+    fn the_nearest_kernel_doubles_by_replication() {
+        let source = Frame::gray8(4, 1, vec![10, 20, 30, 40]).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 1).unwrap();
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Nearest,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 8, height: 1 },
+        )
+        .unwrap();
+        let out = ReferenceExecutor::new(1)
+            .execute(&source, &[dispatch], &target)
+            .unwrap();
+        assert_eq!(
+            out.planes()[0].samples(),
+            &[10, 10, 20, 20, 30, 30, 40, 40]
+        );
+    }
+
+    #[test]
+    fn a_constant_frame_stays_constant_for_every_kernel() {
+        // A 2x reduction puts every destination at a half-sample offset.
+        // The three normalized kernels sum to one per axis, so a constant
+        // field survives exactly. The windowed sinc does not: its six taps
+        // at half-sample offsets sum to 2*(6 - 4/3 + 6/25)/pi^2 =
+        // 736/(75*pi^2) = 0.994294 per axis, so a constant 200 lands at
+        // floor(200 * 0.994294^2 + 0.5) = 198.
+        for (kind, expected) in [
+            (KernelKind::Nearest, 200u8),
+            (KernelKind::Bilinear, 200),
+            (KernelKind::Bicubic, 200),
+            (KernelKind::Lanczos3, 198),
+        ] {
+            let source = Frame::gray8(8, 6, vec![200; 48]).unwrap();
+            let target = FrameSpec::new(FrameFormat::Gray8, 4, 3).unwrap();
+            let dispatch = KernelDispatch::new(
+                1,
+                kind,
+                SlotRef { slot: 0, generation: 1 },
+                SlotRef { slot: 1, generation: 1 },
+                TileRect { x: 0, y: 0, width: 4, height: 3 },
+            )
+            .unwrap();
+            let out = ReferenceExecutor::new(1)
+                .execute(&source, &[dispatch], &target)
+                .unwrap();
+            assert_eq!(
+                out.planes()[0].samples(),
+                &vec![expected; 12],
+                "{} drifted on a constant field",
+                kind.label()
+            );
+        }
+    }
+
+    #[test]
+    fn lanczos_ringing_stays_inside_the_sample_range() {
+        let source = Frame::gray8(8, 1, vec![0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 1).unwrap();
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Lanczos3,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 1 },
+        )
+        .unwrap();
+        let out = ReferenceExecutor::new(1)
+            .execute(&source, &[dispatch], &target)
+            .unwrap();
+        for &value in out.planes()[0].samples() {
+            assert!((0..=255).contains(&value));
+        }
+    }
+
+    #[test]
+    fn the_executor_refuses_an_incomplete_dispatch_set() {
+        let source = ramp_gray8(8, 6);
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 6).unwrap();
+        let input = SlotRef { slot: 0, generation: 1 };
+        let output = SlotRef { slot: 1, generation: 1 };
+
+        assert!(ReferenceExecutor::new(1)
+            .execute(&source, &[], &target)
+            .unwrap_err()
+            .contains("at least one dispatch"));
+
+        // A gap: the set covers 42 of 48 pixels.
+        let gapped = [
+            KernelDispatch::new(1, KernelKind::Bilinear, input, output, TileRect { x: 0, y: 0, width: 4, height: 6 }).unwrap(),
+            KernelDispatch::new(2, KernelKind::Bilinear, input, output, TileRect { x: 4, y: 0, width: 3, height: 6 }).unwrap(),
+        ];
+        let error = ReferenceExecutor::new(1).execute(&source, &gapped, &target).unwrap_err();
+        assert!(error.contains("covers 42 of 48"), "{error}");
+
+        // An overlap.
+        let overlapping = [
+            KernelDispatch::new(1, KernelKind::Bilinear, input, output, TileRect { x: 0, y: 0, width: 5, height: 6 }).unwrap(),
+            KernelDispatch::new(2, KernelKind::Bilinear, input, output, TileRect { x: 4, y: 0, width: 4, height: 6 }).unwrap(),
+        ];
+        let error = ReferenceExecutor::new(1).execute(&source, &overlapping, &target).unwrap_err();
+        assert!(error.contains("overlap"), "{error}");
+
+        // A region beyond the frame.
+        let beyond = [KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            input,
+            output,
+            TileRect { x: 2, y: 0, width: 8, height: 6 },
+        )
+        .unwrap()];
+        let error = ReferenceExecutor::new(1).execute(&source, &beyond, &target).unwrap_err();
+        assert!(error.contains("extends beyond"), "{error}");
+
+        // A plane-count mismatch.
+        let yuv_target = FrameSpec::new(FrameFormat::Yuv420, 16, 12).unwrap();
+        let full = [KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            input,
+            output,
+            TileRect { x: 0, y: 0, width: 8, height: 6 },
+        )
+        .unwrap()];
+        let error = ReferenceExecutor::new(1)
+            .execute(&source, &full, &yuv_target)
+            .unwrap_err();
+        assert!(error.contains("plane(s)"), "{error}");
+
+        // An empty region is refused at construction.
+        assert!(KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            input,
+            output,
+            TileRect { x: 0, y: 0, width: 0, height: 6 }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tiled_execution_equals_whole_frame_execution() {
+        let source = ramp_gray8(8, 6);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 12).unwrap();
+        let input = SlotRef { slot: 0, generation: 1 };
+        let output = SlotRef { slot: 1, generation: 1 };
+
+        let whole = [KernelDispatch::new(
+            1,
+            KernelKind::Bicubic,
+            input,
+            output,
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap()];
+        let whole_out = ReferenceExecutor::new(1)
+            .execute(&source, &whole, &target)
+            .unwrap();
+
+        let tile = TileShape::new(8, 6).unwrap();
+        let grid = TileRect::grid(16, 12, tile);
+        assert_eq!(grid.len(), 4);
+        let tiled: Vec<KernelDispatch> = grid
+            .into_iter()
+            .enumerate()
+            .map(|(index, region)| {
+                KernelDispatch::new(
+                    index as u64 + 1,
+                    KernelKind::Bicubic,
+                    input,
+                    output,
+                    region,
+                )
+                .unwrap()
+            })
+            .collect();
+        let tiled_out = ReferenceExecutor::new(2)
+            .execute(&source, &tiled, &target)
+            .unwrap();
+        assert_eq!(tiled_out, whole_out, "tiled execution drifted");
+
+        // One dispatch per row: the band decomposition must not matter.
+        let rows: Vec<KernelDispatch> = (0..12)
+            .map(|row| {
+                KernelDispatch::new(
+                    row as u64 + 1,
+                    KernelKind::Bicubic,
+                    input,
+                    output,
+                    TileRect { x: 0, y: row, width: 16, height: 1 },
+                )
+                .unwrap()
+            })
+            .collect();
+        let rows_out = ReferenceExecutor::new(4)
+            .execute(&source, &rows, &target)
+            .unwrap();
+        assert_eq!(rows_out, whole_out, "row-wise execution drifted");
+    }
+
+    #[test]
+    fn the_reference_execution_is_deterministic_across_worker_counts() {
+        let source = ramp_gray8(8, 100);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 200).unwrap();
+        let dispatch = [KernelDispatch::new(
+            1,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 200 },
+        )
+        .unwrap()];
+        let baseline = ReferenceExecutor::new(1)
+            .execute(&source, &dispatch, &target)
+            .unwrap();
+        for workers in [0, 2, 4, 8] {
+            let out = ReferenceExecutor::new(workers)
+                .execute(&source, &dispatch, &target)
+                .unwrap();
+            assert_eq!(out, baseline, "worker count {workers} drifted");
+        }
+    }
+
+    #[test]
+    fn the_reference_executor_upscales_yuv420_planes() {
+        let width = 8u32;
+        let height = 6u32;
+        let luma: Vec<u8> = (0..u64::from(width) * u64::from(height))
+            .map(|index| {
+                let x = index % u64::from(width);
+                let y = index / u64::from(width);
+                ((x * 31 + y * 17) % 251) as u8
+            })
+            .collect();
+        let chroma_u = vec![100u8; 12];
+        let chroma_v = vec![150u8; 12];
+        let source = Frame::yuv420(width, height, luma.clone(), chroma_u.clone(), chroma_v.clone()).unwrap();
+        let target = FrameSpec::new(FrameFormat::Yuv420, 16, 12).unwrap();
+        let dispatch = [KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap()];
+        let out = ReferenceExecutor::new(1)
+            .execute(&source, &dispatch, &target)
+            .unwrap();
+
+        // The chroma planes carry the target subsampled geometry and the
+        // constant fields survive unchanged.
+        assert_eq!(out.planes()[1].layout().width, 8);
+        assert_eq!(out.planes()[1].layout().height, 6);
+        assert_eq!(out.planes()[1].samples(), &vec![100u8; 48]);
+        assert_eq!(out.planes()[2].samples(), &vec![150u8; 48]);
+
+        // The luma plane matches the Gray8 path on the same samples.
+        let gray_source = Frame::gray8(width, height, luma).unwrap();
+        let gray_target = FrameSpec::new(FrameFormat::Gray8, 16, 12).unwrap();
+        let gray_out = ReferenceExecutor::new(1)
+            .execute(&gray_source, &dispatch, &gray_target)
+            .unwrap();
+        assert_eq!(out.planes()[0].samples(), gray_out.planes()[0].samples());
+    }
+
+    #[test]
+    fn an_end_to_end_run_moves_a_frame_through_the_ring() {
+        let policy = standard_policy();
+        let mut source_ring = FrameRing::new(&policy, FrameFormat::Gray8, 8, 6, 2).unwrap();
+        let mut target_ring = FrameRing::new(&policy, FrameFormat::Gray8, 16, 12, 2).unwrap();
+
+        let input_slot = source_ring.acquire().unwrap();
+        let output_slot = target_ring.acquire().unwrap();
+        let frame = ramp_gray8(8, 6);
+        source_ring.write(input_slot, frame).unwrap();
+
+        // The hand-off moves the owned frame out of the source slot; no
+        // pixel data is copied between rings.
+        let input = source_ring.take(input_slot).unwrap();
+        assert_eq!(input, ramp_gray8(8, 6));
+
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            input_slot,
+            output_slot,
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+        let target = target_ring.spec().clone();
+        let out = ReferenceExecutor::new(1)
+            .execute(&input, &[dispatch], &target)
+            .unwrap();
+        target_ring.write(output_slot, out).unwrap();
+
+        let delivered = target_ring.take(output_slot).unwrap();
+        assert_eq!(delivered.spec().width(), 16);
+        assert_eq!(delivered.spec().height(), 12);
+        // The pixel at (2, 2) sits at a three-quarter position between the
+        // four source samples around (0, 0): 0.0625*0 + 0.1875*31 +
+        // 0.1875*17 + 0.5625*48 = 36.
+        let pixel = delivered.planes()[0].samples()[2 * 16 + 2];
+        assert_eq!(pixel, 36);
+
+        source_ring.release(input_slot).unwrap();
+        target_ring.release(output_slot).unwrap();
+        assert_eq!(source_ring.in_flight(), 0);
+        assert_eq!(target_ring.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_8k_run_completes_end_to_end() {
+        let policy = standard_policy();
+        let source = Frame::gray8(
+            3840,
+            2160,
+            (0..3840u64 * 2160)
+                .map(|index| ((index % 3840 + index / 3840) % 256) as u8)
+                .collect(),
+        )
+        .unwrap();
+        let mut ring = FrameRing::new(&policy, FrameFormat::Gray8, 7680, 4320, 2).unwrap();
+        let output_slot = ring.acquire().unwrap();
+
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Bilinear,
+            SlotRef { slot: 0, generation: 1 },
+            output_slot,
+            TileRect { x: 0, y: 0, width: 7680, height: 4320 },
+        )
+        .unwrap();
+        let target = ring.spec().clone();
+        let out = ReferenceExecutor::new(0)
+            .execute(&source, &[dispatch], &target)
+            .unwrap();
+        ring.write(output_slot, out).unwrap();
+        let delivered = ring.take(output_slot).unwrap();
+        ring.release(output_slot).unwrap();
+
+        assert_eq!(delivered.spec().width(), 7680);
+        assert_eq!(delivered.spec().height(), 4320);
+        // The destination pixel (3840, 2160) sits at a three-quarter
+        // position between the source samples (1919, 1079), (1920, 1079),
+        // (1919, 1080) and (1920, 1080): the weights 0.0625, 0.1875,
+        // 0.1875 and 0.5625 over 182, 183, 183 and 184 give 183.5, which
+        // rounds to 184.
+        let pixel = delivered.planes()[0].samples()[2160 * 7680 + 3840];
+        assert_eq!(pixel, 184);
+        assert!(delivered.planes()[0].samples().iter().any(|&value| value != 0));
+    }
+
+    // -----------------------------------------------------------------------
+    // Dispatch descriptors and the R16 budget
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_resident_accounting_covers_every_plane() {
+        let input = FrameSpec::new(FrameFormat::Gray8, 8, 6).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 12).unwrap();
+        let dispatch = KernelDispatch::new(
+            1,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+        // The source window clamps to the 8x6 source and the destination
+        // tile is the whole 16x12 target: 48 + 192 bytes.
+        assert_eq!(dispatch.resident_bytes(&input, &target).unwrap(), 240);
+
+        let yuv_input = FrameSpec::new(FrameFormat::Yuv420, 8, 6).unwrap();
+        let yuv_target = FrameSpec::new(FrameFormat::Yuv420, 16, 12).unwrap();
+        let yuv_dispatch = KernelDispatch::new(
+            2,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+        // Luma 240 plus two chroma planes of 12 source and 48 destination
+        // bytes each: 240 + 60 + 60.
+        assert_eq!(
+            yuv_dispatch.resident_bytes(&yuv_input, &yuv_target).unwrap(),
+            360
+        );
+    }
+
+    #[test]
+    fn the_budget_admits_in_order_and_refuses_the_overflow() {
+        // One kibibyte of system memory: the Standard ceiling is 512 bytes.
+        let policy = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(1024, 512, 0, 0, false),
+        );
+        let mut budget = DispatchBudget::new(&policy, MemoryPool::System);
+        assert_eq!(budget.ceiling(), 512);
+        assert_eq!(budget.headroom(), 512);
+
+        let input = FrameSpec::new(FrameFormat::Gray8, 8, 6).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 12).unwrap();
+        let first = KernelDispatch::new(
+            1,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+        let second = KernelDispatch::new(
+            2,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+        let third = KernelDispatch::new(
+            3,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 1 },
+            SlotRef { slot: 1, generation: 1 },
+            TileRect { x: 0, y: 0, width: 16, height: 12 },
+        )
+        .unwrap();
+
+        let admission = budget.admit(&first, &input, &target).unwrap();
+        assert_eq!(admission.resident_bytes, 240);
+        assert_eq!(admission.admitted_total, 240);
+        assert_eq!(budget.headroom(), 272);
+
+        budget.admit(&second, &input, &target).unwrap();
+        assert_eq!(budget.admitted_total(), 480);
+        assert_eq!(budget.headroom(), 32);
+
+        assert_eq!(
+            budget.admit(&third, &input, &target).unwrap_err(),
+            DispatchError::OverBudget {
+                dispatch: 3,
+                resident: 240,
+                ceiling: 512,
+                already: 480
+            }
+        );
+
+        let freed = budget.release(2).unwrap();
+        assert_eq!(freed.dispatch, 2);
+        assert_eq!(budget.admitted_total(), 240);
+        assert_eq!(budget.admissions().len(), 1);
+        assert_eq!(
+            budget.release(99).unwrap_err(),
+            DispatchError::UnknownDispatch { id: 99 }
+        );
+    }
+
+    #[test]
+    fn each_pool_uses_its_own_ceiling() {
+        let policy = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(8 << 30, 6 << 30, 4 << 30, 2 << 30, false),
+        );
+        assert_eq!(
+            DispatchBudget::new(&policy, MemoryPool::System).ceiling(),
+            4 << 30
+        );
+        assert_eq!(
+            DispatchBudget::new(&policy, MemoryPool::Accelerator).ceiling(),
+            2 << 30
+        );
+        // A separate pool counts both ceilings; a coherent pool counts once.
+        assert_eq!(
+            DispatchBudget::new(&policy, MemoryPool::Unified).ceiling(),
+            6 << 30
+        );
+        let coherent = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(8 << 30, 6 << 30, 8 << 30, 6 << 30, true),
+        );
+        assert_eq!(
+            DispatchBudget::new(&coherent, MemoryPool::Unified).ceiling(),
+            4 << 30
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Compute graph and engine bindings
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_graph_geometry_chains_stage_over_stage() {
+        let input = FrameGeometry::K4.spec(FrameFormat::Gray8).unwrap();
+        let graph = ComputeGraph::new(vec![
+            GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap(),
+            GraphStage::new(KernelKind::Lanczos3, 7680, 4320).unwrap(),
+        ])
+        .unwrap();
+        let geometry = graph.geometry(&input).unwrap();
+        assert_eq!(geometry.len(), 2);
+        assert_eq!(geometry[0].width(), 7680);
+        assert_eq!(geometry[0].height(), 4320);
+        assert_eq!(geometry[1].format(), FrameFormat::Gray8);
+
+        assert!(ComputeGraph::new(vec![]).is_err());
+        assert!(GraphStage::new(KernelKind::Bilinear, 0, 5).is_err());
+        assert!(GraphStage::new(KernelKind::Bilinear, MAX_DIM as u32 + 1, 5).is_err());
+    }
+
+    #[test]
+    fn the_hexagon_binding_numbers_its_nodes() {
+        let graph = ComputeGraph::new(vec![
+            GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap(),
+            GraphStage::new(KernelKind::Lanczos3, 7680, 4320).unwrap(),
+        ])
+        .unwrap();
+        let capability = EngineCapability::hexagon(1024);
+        let tile = TileShape::new(64, 64).unwrap();
+        let binding = bind(Engine::HexagonNpu, 7, &graph, &capability, tile).unwrap();
+
+        assert_eq!(binding.engine(), Engine::HexagonNpu);
+        assert_eq!(binding.node_count(), 2);
+        let GraphBinding::Hexagon(hexagon) = &binding else {
+            panic!("expected the Hexagon binding");
+        };
+        assert_eq!(hexagon.graph_id(), 7);
+        // An 8K stage splits into 120 by 68 tiles of 64 pixels.
+        let expected_dispatches = 120 * 68;
+        assert_eq!(hexagon.nodes()[0].node, 0);
+        assert_eq!(hexagon.nodes()[0].kernel, KernelKind::Bicubic);
+        assert_eq!(hexagon.nodes()[0].taps_per_pixel, 16);
+        assert_eq!(hexagon.nodes()[0].vector_bytes, 1024);
+        assert_eq!(hexagon.nodes()[0].dispatch_count, expected_dispatches);
+        assert_eq!(hexagon.nodes()[1].node, 1);
+        assert_eq!(hexagon.nodes()[1].taps_per_pixel, 36);
+        assert!(hexagon.describe().contains("Hexagon NPU"));
+        assert!(hexagon.describe().contains('7'));
+
+        // The same inputs always produce the same binding.
+        let again = bind(Engine::HexagonNpu, 7, &graph, &capability, tile).unwrap();
+        assert_eq!(again, binding);
+    }
+
+    #[test]
+    fn the_direct_ml_binding_sizes_its_thread_groups() {
+        let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap()])
+            .unwrap();
+        let capability = EngineCapability::direct_ml((1024, 1024, 1), 8 << 30);
+        let tile = TileShape::new(128, 128).unwrap();
+        let binding = bind(Engine::DirectMl, 3, &graph, &capability, tile).unwrap();
+        let GraphBinding::DirectMl(direct_ml) = &binding else {
+            panic!("expected the DirectML binding");
+        };
+        assert_eq!(direct_ml.passes()[0].thread_group_x, 128);
+        assert_eq!(direct_ml.passes()[0].thread_group_y, 128);
+        // 7680/128 = 60 columns and 4320/128 rounds up to 34 rows.
+        assert_eq!(direct_ml.passes()[0].dispatch_count, 60 * 34);
+        assert!(direct_ml.describe().contains("DirectML"));
+
+        // A tile larger than the measured limit is clamped to it.
+        let large = TileShape::new(2048, 2048).unwrap();
+        let clamped = bind(Engine::DirectMl, 3, &graph, &capability, large).unwrap();
+        let GraphBinding::DirectMl(direct_ml) = &clamped else {
+            panic!("expected the DirectML binding");
+        };
+        assert_eq!(direct_ml.passes()[0].thread_group_x, 1024);
+        assert_eq!(direct_ml.passes()[0].thread_group_y, 1024);
+        // 7680/1024 rounds up to 8 and 4320/1024 rounds up to 5.
+        assert_eq!(direct_ml.passes()[0].dispatch_count, 8 * 5);
+    }
+
+    #[test]
+    fn the_vulkan_binding_assigns_one_descriptor_set_per_stage() {
+        let graph = ComputeGraph::new(vec![
+            GraphStage::new(KernelKind::Bilinear, 3840, 2160).unwrap(),
+            GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap(),
+        ])
+        .unwrap();
+        let capability = EngineCapability::vulkan((256, 256, 1), 4 << 30);
+        let tile = TileShape::new(64, 64).unwrap();
+        let binding = bind(Engine::Vulkan, 11, &graph, &capability, tile).unwrap();
+        let GraphBinding::Vulkan(vulkan) = &binding else {
+            panic!("expected the Vulkan binding");
+        };
+        assert_eq!(vulkan.nodes().len(), 2);
+        assert_eq!(vulkan.nodes()[0].descriptor_set, 0);
+        assert_eq!(vulkan.nodes()[1].descriptor_set, 1);
+        assert_eq!(vulkan.nodes()[0].workgroup_x, 64);
+        assert_eq!(vulkan.nodes()[0].workgroup_y, 64);
+        // 3840/64 = 60 columns and 2160/64 rounds up to 34 rows.
+        assert_eq!(vulkan.nodes()[0].dispatch_count, 60 * 34);
+        // 7680/64 = 120 columns and 4320/64 rounds up to 68 rows.
+        assert_eq!(vulkan.nodes()[1].dispatch_count, 120 * 68);
+        assert!(vulkan.describe().contains("Vulkan"));
+    }
+
+    #[test]
+    fn an_ineligible_engine_is_refused() {
+        let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
+            .unwrap();
+        let tile = TileShape::new(32, 32).unwrap();
+
+        assert_eq!(
+            bind(Engine::Cpu, 1, &graph, &EngineCapability::cpu(), tile).unwrap_err(),
+            BindingError::NotAnAccelerator { engine: Engine::Cpu }
+        );
+
+        let hexagon = EngineCapability::hexagon(1024);
+        assert_eq!(
+            bind(Engine::HexagonNpu, 1, &graph, &hexagon.with_present(false), tile).unwrap_err(),
+            BindingError::NotEligible { engine: Engine::HexagonNpu }
+        );
+        assert_eq!(
+            bind(Engine::HexagonNpu, 1, &graph, &hexagon.with_enabled(false), tile).unwrap_err(),
+            BindingError::NotEligible { engine: Engine::HexagonNpu }
+        );
+        assert_eq!(
+            bind(Engine::HexagonNpu, 1, &graph, &EngineCapability::hexagon(0), tile).unwrap_err(),
+            BindingError::VectorLengthUnmeasured { engine: Engine::HexagonNpu }
+        );
+        assert_eq!(
+            bind(Engine::HexagonNpu, 1, &graph, &EngineCapability::hexagon(300), tile).unwrap_err(),
+            BindingError::VectorLengthInvalid { engine: Engine::HexagonNpu, bytes: 300 }
+        );
+        assert_eq!(
+            bind(Engine::Vulkan, 1, &graph, &EngineCapability::vulkan((0, 0, 0), 0), tile).unwrap_err(),
+            BindingError::WorkgroupUnmeasured { engine: Engine::Vulkan }
+        );
+        assert_eq!(
+            bind(Engine::DirectMl, 1, &graph, &EngineCapability::direct_ml((1024, 0, 1), 0), tile)
+                .unwrap_err(),
+            BindingError::WorkgroupUnmeasured { engine: Engine::DirectMl }
+        );
+        assert_eq!(
+            bind(
+                Engine::Vulkan,
+                1,
+                &graph,
+                &EngineCapability::hexagon(1024),
+                tile
+            )
+            .unwrap_err(),
+            BindingError::MismatchedCapability {
+                engine: Engine::Vulkan,
+                capability: Engine::HexagonNpu
+            }
+        );
+        assert_eq!(
+            bind(Engine::Vulkan, 1, &graph, &EngineCapability::vulkan((256, 256, 1), 0), TileShape { width: 0, height: 8 })
+                .unwrap_err(),
+            BindingError::InvalidTile { width: 0, height: 8 }
+        );
+    }
+
+    #[test]
+    fn the_capability_scan_reports_only_what_the_os_exposes() {
+        let empty = capability_scan(&[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].engine, Engine::Cpu);
+        assert!(empty[0].eligible());
+
+        let npu = OsDevice {
+            kind: OsKind::Npu,
+            name: "test-npu".to_string(),
+            path: "/sys/class/accel/test-npu".to_string(),
+        };
+        let gpu = OsDevice {
+            kind: OsKind::Gpu,
+            name: "test-gpu".to_string(),
+            path: "/dev/dri/renderD128".to_string(),
+        };
+
+        let with_npu = capability_scan(&[npu.clone()]);
+        assert_eq!(with_npu.len(), 2);
+        assert_eq!(with_npu[1].engine, Engine::HexagonNpu);
+        assert!(with_npu[1].eligible());
+        assert_eq!(with_npu[1].vector_bytes, 0);
+
+        let with_gpu = capability_scan(&[gpu.clone()]);
+        assert_eq!(with_gpu.len(), 2);
+        assert_eq!(with_gpu[1].engine, Engine::Vulkan);
+        assert!(with_gpu[1].eligible());
+
+        let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
+        assert_eq!(with_both.len(), 3);
+        assert_eq!(with_both[1].engine, Engine::HexagonNpu);
+        assert_eq!(with_both[2].engine, Engine::Vulkan);
+
+        // DirectML is a Windows platform path; the scan reports it only
+        // where the platform carries it.
+        let direct_ml = with_gpu.iter().any(|cap| cap.engine == Engine::DirectMl);
+        assert_eq!(direct_ml, cfg!(windows));
+    }
+
+    // -----------------------------------------------------------------------
+    // Tile geometry
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_tile_grid_covers_the_frame_exactly() {
+        let tile = TileShape::new(5, 4).unwrap();
+        let grid = TileRect::grid(12, 7, tile);
+        // Three columns (5, 5, 2) and two rows (4, 3): six tiles.
+        assert_eq!(grid.len(), 6);
+        let covered: u64 = grid.iter().map(TileRect::area).sum();
+        assert_eq!(covered, 12 * 7);
+        for (index, first) in grid.iter().enumerate() {
+            for second in &grid[index + 1..] {
+                assert!(!first.intersects(second));
+            }
+        }
+        for region in &grid {
+            assert!(region.x + region.width <= 12);
+            assert!(region.y + region.height <= 7);
+        }
+    }
+}

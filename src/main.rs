@@ -68,6 +68,7 @@ mod reliability;
 mod net;
 #[allow(dead_code)] mod network_delivery;
 #[allow(dead_code)] mod npu_scheduler;
+#[allow(dead_code)] mod accel_kernels;
 mod paint;
 mod snapshot_png;
 mod quality;
