@@ -1326,8 +1326,8 @@ mod settings_default_tests {
     use super::*;
 
     /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
-    /// upscaling rows), with the default the GUI shows when the settings file or
-    /// the line is missing.
+    /// upscaling and capture rows), with the default the GUI shows when the
+    /// settings file or the line is missing.
     fn assert_0_4_41_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
@@ -1372,7 +1372,17 @@ mod settings_default_tests {
         row!(68, ex.upscale_ai_backend.is_empty());
         row!(69, !ex.upscale_denoise);
         row!(70, ex.upscale_sharpen);
-        assert_eq!(checked.len(), 35, "{case}");
+        row!(71, ex.capture_mode.is_empty());
+        row!(72, ex.capture_scene.is_empty());
+        row!(73, ex.capture_layers.is_empty());
+        row!(74, ex.capture_stream.is_empty());
+        row!(75, !ex.capture_camera_fx);
+        row!(76, !ex.capture_mic_fx);
+        row!(77, ex.capture_card.is_empty());
+        row!(78, ex.capture_encoder_tune.is_empty());
+        row!(79, !ex.ai_assist);
+        row!(80, !ex.capture_auto_record);
+        assert_eq!(checked.len(), 45, "{case}");
     }
 
     #[test]
@@ -1407,5 +1417,43 @@ mod settings_default_tests {
         assert!(Config::load().eject);
         fs::write(dir.path.join("settings"), "movies\n1080\ntrue\nfalse\ntrue\nfalse\n").unwrap();
         assert!(!Config::load().eject);
+    }
+
+    #[test]
+    fn every_setting_survives_a_save_and_load_roundtrip() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("defaults-roundtrip");
+        let mut c = Config::load();
+        c.dest = "/movies".into();
+        c.height = 2160;
+        c.auto = true;
+        c.eject = true;
+        c.hw = false;
+        c.detail = true;
+        c.watch = "/intake".into();
+        c.ai = "/ai-exchange".into();
+        c.remote = true;
+        c.mcp = true;
+        c.share = true;
+        c.advertise = true;
+        c.device = "cuda:1".into();
+        c.queen = true;
+        c.quality = crate::quality::Quality::parse("maximum", "balanced").unwrap();
+        c.extra.capture_mode = "advanced".into();
+        c.extra.capture_scene = "Main scene".into();
+        c.extra.capture_layers = "Screen;Audio;Camera".into();
+        c.extra.capture_stream = "rtmp://example.live/app/key".into();
+        c.extra.capture_camera_fx = true;
+        c.extra.capture_mic_fx = true;
+        c.extra.capture_card = "Capture card 1".into();
+        c.extra.capture_encoder_tune = "quality".into();
+        c.extra.ai_assist = true;
+        c.extra.capture_auto_record = true;
+        fs::write(dir.path.join("settings"), c.data()).unwrap();
+        assert_eq!(
+            Config::load(),
+            c,
+            "every saved setting must load back unchanged"
+        );
     }
 }

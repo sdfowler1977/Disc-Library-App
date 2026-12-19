@@ -1,0 +1,35 @@
+{
+  "declaration_kind": "main_page",
+  "description": "Live Config: output, automation, enhancement and capture mode settings.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": [
+        "title_action",
+        "primary_work",
+        "live_config",
+        "evidence_status",
+        "overlay_stack",
+        "context_support",
+        "breakaway_registry"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.settings"
+  },
+  "id": "page.disc-library.settings",
+  "stable_id": "9a1f6c2e-7b43-4d18-9f2a-5c6e8a0b1d27",
+  "surface_class": "main_page",
+  "title": "Settings",
+  "web_policy": {
+    "authorizes_web": false,
+    "html_webview": false
+  }
+}

@@ -185,6 +185,27 @@ pub struct ExtraSettings {
     pub upscale_denoise: bool,
     // Row 70: Detail boost after the upscale (DISC_UPSCALE_SHARPEN); on by default
     pub upscale_sharpen: bool,
+    // Row 71: Capture product mode (DISC_CAPTURE_MODE): "basic" (default) or "advanced".
+    // Basic = hands-free local recording of played video. Advanced = OBS-style studio.
+    pub capture_mode: String,
+    // Row 72: Advanced capture - active scene name
+    pub capture_scene: String,
+    // Row 73: Advanced capture - semicolon-separated source layers
+    pub capture_layers: String,
+    // Row 74: Advanced capture - stream output target (empty = local file only)
+    pub capture_stream: String,
+    // Row 75: Advanced capture - AI camera effects
+    pub capture_camera_fx: bool,
+    // Row 76: Advanced capture - AI microphone effects
+    pub capture_mic_fx: bool,
+    // Row 77: Advanced capture - professional capture card / input device
+    pub capture_card: String,
+    // Row 78: Advanced capture - hardware encoder tuning preset
+    pub capture_encoder_tune: String,
+    // Row 79: AI assistance master toggle (provider-agnostic; the product runs 100% with AI off)
+    pub ai_assist: bool,
+    // Row 80: Capture automation - start recording automatically when a source is detected
+    pub capture_auto_record: bool,
 }
 
 impl Default for ExtraSettings {
@@ -216,6 +237,16 @@ impl Default for ExtraSettings {
             upscale_ai_backend: String::new(),
             upscale_denoise: false,
             upscale_sharpen: true,
+            capture_mode: String::new(),
+            capture_scene: String::new(),
+            capture_layers: String::new(),
+            capture_stream: String::new(),
+            capture_camera_fx: false,
+            capture_mic_fx: false,
+            capture_card: String::new(),
+            capture_encoder_tune: String::new(),
+            ai_assist: false,
+            capture_auto_record: false,
         }
     }
 }
@@ -254,6 +285,16 @@ impl ExtraSettings {
                 "adv.upscale_ai_backend" => self.upscale_ai_backend = v.to_owned(),
                 "adv.upscale_denoise" => self.upscale_denoise = parse_truthy(v),
                 "adv.upscale_sharpen" => self.upscale_sharpen = parse_truthy(v),
+                "adv.capture_mode" => self.capture_mode = v.to_owned(),
+                "adv.capture_scene" => self.capture_scene = v.to_owned(),
+                "adv.capture_layers" => self.capture_layers = v.to_owned(),
+                "adv.capture_stream" => self.capture_stream = v.to_owned(),
+                "adv.capture_camera_fx" => self.capture_camera_fx = parse_truthy(v),
+                "adv.capture_mic_fx" => self.capture_mic_fx = parse_truthy(v),
+                "adv.capture_card" => self.capture_card = v.to_owned(),
+                "adv.capture_encoder_tune" => self.capture_encoder_tune = v.to_owned(),
+                "adv.ai_assist" => self.ai_assist = parse_truthy(v),
+                "adv.capture_auto_record" => self.capture_auto_record = parse_truthy(v),
                 _ => {}
             }
         }
@@ -307,6 +348,24 @@ impl ExtraSettings {
         }
         if !self.upscale_sharpen {
             out.push_str("adv.upscale_sharpen=false\n");
+        }
+        push_str(&mut out, "adv.capture_mode", &self.capture_mode);
+        push_str(&mut out, "adv.capture_scene", &self.capture_scene);
+        push_str(&mut out, "adv.capture_layers", &self.capture_layers);
+        push_str(&mut out, "adv.capture_stream", &self.capture_stream);
+        if self.capture_camera_fx {
+            out.push_str("adv.capture_camera_fx=true\n");
+        }
+        if self.capture_mic_fx {
+            out.push_str("adv.capture_mic_fx=true\n");
+        }
+        push_str(&mut out, "adv.capture_card", &self.capture_card);
+        push_str(&mut out, "adv.capture_encoder_tune", &self.capture_encoder_tune);
+        if self.ai_assist {
+            out.push_str("adv.ai_assist=true\n");
+        }
+        if self.capture_auto_record {
+            out.push_str("adv.capture_auto_record=true\n");
         }
         out
     }
@@ -904,6 +963,42 @@ pub fn resolve_upscale_denoise(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// Effective capture product mode: "basic" (hands-free local recording of played video) or
+/// "advanced" (OBS-style studio). Priority: CLI > env (DISC_CAPTURE_MODE) > config > GUI default.
+pub fn resolve_capture_mode(extra: &ExtraSettings) -> Resolved<String> {
+    let cli = get_cli_override("capture_mode");
+    let env_val = env::var("DISC_CAPTURE_MODE").ok();
+    let resolved = resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some(("DISC_CAPTURE_MODE", env_val)),
+        None,
+        &extra.capture_mode,
+        "basic",
+    );
+    Resolved {
+        value: resolved.value.to_ascii_lowercase(),
+        source: resolved.source,
+    }
+}
+
+/// True when the effective capture product mode is the Advanced (studio) mode.
+pub fn capture_mode_is_advanced(extra: &ExtraSettings) -> bool {
+    resolve_capture_mode(extra).value == "advanced"
+}
+
+/// AI assistance master toggle (provider-agnostic; the product runs 100% with AI off).
+/// Priority: CLI > env (DISC_AI_ASSIST) > config.
+pub fn resolve_ai_assist(extra: &ExtraSettings) -> Resolved<bool> {
+    let cli = get_cli_override("ai_assist").map(|(f, v)| (f, parse_truthy(&v)));
+    let env_val = env::var("DISC_AI_ASSIST").ok();
+    resolve_bool(
+        cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
+        Some(("DISC_AI_ASSIST", env_val)),
+        extra.ai_assist,
+        false,
+    )
+}
+
 /// Detail sharpening applied after upscaling. On by default.
 pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
     let cli = get_cli_override("upscale_sharpen").map(|(f, v)| (f, parse_truthy(&v)));
@@ -913,6 +1008,19 @@ pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
         Some(("DISC_UPSCALE_SHARPEN", env_val)),
         extra.upscale_sharpen,
         true,
+    )
+}
+
+/// Capture automation: start recording automatically when a source is detected.
+/// Priority: CLI > env (DISC_CAPTURE_AUTO_RECORD) > config.
+pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
+    let cli = get_cli_override("capture_auto_record").map(|(f, v)| (f, parse_truthy(&v)));
+    let env_val = env::var("DISC_CAPTURE_AUTO_RECORD").ok();
+    resolve_bool(
+        cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
+        Some(("DISC_CAPTURE_AUTO_RECORD", env_val)),
+        extra.capture_auto_record,
+        false,
     )
 }
 
@@ -999,11 +1107,33 @@ mod tests {
             upscale_ai_backend: "C:\\gui\\backend --model large".into(),
             upscale_denoise: true,
             upscale_sharpen: false,
+            capture_mode: "advanced".into(),
+            capture_scene: "Main scene".into(),
+            capture_layers: "Screen;Audio;Camera".into(),
+            capture_stream: "rtmp://example.live/app/key".into(),
+            capture_camera_fx: true,
+            capture_mic_fx: true,
+            capture_card: "Capture card 1".into(),
+            capture_encoder_tune: "quality".into(),
+            ai_assist: true,
+            capture_auto_record: true,
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
         loaded.load_from_lines(text.lines());
         assert_eq!(loaded, full);
+        // The 0.4.41 inventory rows 1-70 keep their exact meaning: the new capture rows are
+        // additive and never rewrite an earlier row.
+        assert_eq!(def.capture_mode, "");
+        assert_eq!(def.capture_scene, "");
+        assert_eq!(def.capture_layers, "");
+        assert_eq!(def.capture_stream, "");
+        assert!(!def.capture_camera_fx);
+        assert!(!def.capture_mic_fx);
+        assert_eq!(def.capture_card, "");
+        assert_eq!(def.capture_encoder_tune, "");
+        assert!(!def.ai_assist);
+        assert!(!def.capture_auto_record);
     }
 
     #[test]
@@ -1121,6 +1251,16 @@ mod tests {
             upscale_ai_backend: "C:\\gui\\backend".into(),
             upscale_denoise: true,
             upscale_sharpen: false,
+            capture_mode: "advanced".into(),
+            capture_scene: "Gui scene".into(),
+            capture_layers: "Screen;Audio".into(),
+            capture_stream: "rtmp://gui.live/app/key".into(),
+            capture_camera_fx: true,
+            capture_mic_fx: true,
+            capture_card: "Gui card".into(),
+            capture_encoder_tune: "quality".into(),
+            ai_assist: true,
+            capture_auto_record: true,
         };
 
         // CLI overrides win over GUI & env for every key
@@ -1150,6 +1290,9 @@ mod tests {
         set_cli_override("upscale_ai_backend", "--upscale-ai-backend", "C:\\cli\\backend");
         set_cli_override("upscale_denoise", "--upscale-denoise", "false");
         set_cli_override("upscale_sharpen", "--upscale-sharpen", "true");
+        set_cli_override("capture_mode", "--capture-mode", "basic");
+        set_cli_override("ai_assist", "--ai-assist", "false");
+        set_cli_override("capture_auto_record", "--capture-auto-record", "false");
 
         assert_eq!(resolve_data_dir(&extra).value, PathBuf::from("C:\\cli_data"));
         assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "C:\\cli\\enc.exe");
@@ -1177,6 +1320,10 @@ mod tests {
         assert_eq!(resolve_upscale_ai_backend(&extra).value, "C:\\cli\\backend");
         assert!(!resolve_upscale_denoise(&extra).value);
         assert!(resolve_upscale_sharpen(&extra).value);
+        // The GUI asked for "advanced" but the command line asked for "basic": CLI wins.
+        assert_eq!(resolve_capture_mode(&extra).value, "basic");
+        assert!(!resolve_ai_assist(&extra).value);
+        assert!(!resolve_capture_auto_record(&extra).value);
 
         clear_cli_overrides();
     }

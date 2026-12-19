@@ -47,6 +47,14 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             a.page=Page::Quality
         }else if screen == "connections" {
             a.page = Page::Connections
+        } else if screen == "settings" {
+            a.page = Page::Settings
+        } else if screen == "capture" || screen == "capture-advanced" {
+            a.page = Page::Capture;
+            a.cap_sources = crate::capture::list_sources();
+            if screen == "capture-advanced" {
+                a.edit.extra.capture_mode = "advanced".into();
+            }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();
             a.title = j.name.clone();

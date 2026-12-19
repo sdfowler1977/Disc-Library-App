@@ -322,6 +322,8 @@ const UI_MODULES: &[&str] = &[
     "src/overrides_ui.rs",
     "src/paint.rs",
     "src/ui.rs",
+    "src/ui_capture_tab.rs",
+    "src/ui_settings_tab.rs",
 ];
 
 /// A unique scratch directory inside the project work tree (gitignored under
