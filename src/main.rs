@@ -2,6 +2,8 @@
 mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
+#[allow(dead_code)]
+mod audio_mastering;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
