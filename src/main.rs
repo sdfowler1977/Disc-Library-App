@@ -18,6 +18,7 @@ mod series;
 #[allow(dead_code)] mod sr_engine;
 mod detail;
 mod disc;
+mod bdmv_reader;
 mod file_intake;
 mod hw_encoder_tuning;
 mod reliability;
