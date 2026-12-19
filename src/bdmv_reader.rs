@@ -2118,4 +2118,4 @@ pub fn summarize_clips(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

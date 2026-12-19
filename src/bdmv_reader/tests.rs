@@ -103,14 +103,14 @@ impl Bits {
 }
 
 /// The elementary streams a fixture clip carries.
-struct FixtureStreams {
-    video: Vec<(u8, u16)>,
-    audio: Vec<(u8, u16)>,
-    graphics: Vec<(u8, u16, &'static str)>,
+pub(crate) struct FixtureStreams {
+    pub(crate) video: Vec<(u8, u16)>,
+    pub(crate) audio: Vec<(u8, u16)>,
+    pub(crate) graphics: Vec<(u8, u16, &'static str)>,
 }
 
 /// The fixture streams used by several tests.
-fn fixture_streams() -> FixtureStreams {
+pub(crate) fn fixture_streams() -> FixtureStreams {
     FixtureStreams {
         video: vec![(0x1b, 0x1011)],
         audio: vec![(0x81, 0x1100)],
@@ -147,7 +147,7 @@ fn stream_entry(coding_type: u8, pid: u16, language: &str) -> Vec<u8> {
 }
 
 /// Build the elementary stream table of a fixture clip.
-fn stream_table(streams: &FixtureStreams) -> Vec<u8> {
+pub(crate) fn stream_table(streams: &FixtureStreams) -> Vec<u8> {
     let mut content = Bytes::new();
     content.zeros(2);
     content.u8(streams.video.len() as u8);
@@ -175,7 +175,7 @@ fn stream_table(streams: &FixtureStreams) -> Vec<u8> {
 }
 
 /// Build one clip of a fixture playlist.
-fn play_item(
+pub(crate) fn play_item(
     clip_id: &str,
     extra_angles: &[&str],
     in_time: u32,
@@ -216,7 +216,7 @@ fn play_item(
 }
 
 /// Build one chapter mark of a fixture playlist.
-fn chapter_mark(mark_type: u8, play_item_ref: u16, time: u32, entry_es_pid: u16) -> Vec<u8> {
+pub(crate) fn chapter_mark(mark_type: u8, play_item_ref: u16, time: u32, entry_es_pid: u16) -> Vec<u8> {
     let mut out = Bytes::new();
     out.u8(0);
     out.u8(mark_type);
@@ -253,7 +253,7 @@ fn sub_path(kind: u8, clip_id: &str) -> Vec<u8> {
 }
 
 /// Build a whole fixture playlist.
-fn playlist_bytes(items: &[Vec<u8>], paths: &[Vec<u8>], marks: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn playlist_bytes(items: &[Vec<u8>], paths: &[Vec<u8>], marks: &[Vec<u8>]) -> Vec<u8> {
     let mut list = Bytes::new();
     list.zeros(2);
     list.u16(items.len() as u16);
@@ -385,7 +385,7 @@ fn clip_index_bytes() -> Vec<u8> {
 }
 
 /// Build a whole fixture clip information file.
-fn clip_info_bytes(streams: &[(u16, u8, &str)], marks: &[(u8, u16, u32, u32)]) -> Vec<u8> {
+pub(crate) fn clip_info_bytes(streams: &[(u16, u8, &str)], marks: &[(u8, u16, u32, u32)]) -> Vec<u8> {
     let mut sequence = Bytes::new();
     sequence.u8(0);
     sequence.u8(1);
@@ -493,7 +493,7 @@ fn index_object(object_type: u8, playback_type: u8, playlist_ref: u16, name: &st
 }
 
 /// Build a whole fixture title index.
-fn title_index_bytes() -> Vec<u8> {
+pub(crate) fn title_index_bytes() -> Vec<u8> {
     let mut out = Bytes::new();
     out.bytes(b"INDX");
     out.bytes(b"0200");

@@ -28,6 +28,7 @@ mod series;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
 mod detail;
+mod engine_cli;
 mod disc;
 mod bdmv_reader;
 #[allow(dead_code)]
