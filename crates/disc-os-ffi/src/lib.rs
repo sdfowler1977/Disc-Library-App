@@ -2,6 +2,7 @@
 //! are isolated in this crate with explicit SAFETY invariants.
 
 pub mod drives;
+pub mod dvd_css_io;
 pub mod fs;
 pub mod umask;
 #[cfg(windows)]
@@ -13,5 +14,3 @@ pub mod platform_linux;
 pub mod media_mf;
 #[cfg(windows)]
 pub mod capture_win;
-
-pub mod dvd_menu_player;
