@@ -272,7 +272,7 @@ fn rel(path: &Path) -> String {
     path.strip_prefix(root())
         .unwrap_or(path)
         .to_string_lossy()
-        .into_owned()
+        .replace('\\', "/")
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>, skip: &[&str]) {
