@@ -1,0 +1,774 @@
+//! Reading the header of the older containers the library still holds.
+//!
+//! The library accepts Matroska, AVI and WMV files alongside the MP4 files
+//! the ripper writes, so the pipeline has to be able to look inside them.
+//! Only the header is read: the file is opened once and the few structures
+//! that carry the geometry and the length are read where they sit, so a
+//! large movie never has to be held in memory.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use super::source::{AUDIO_AAC, AUDIO_AC3, VIDEO_H264, VIDEO_MPEG2, Info};
+
+type R<T> = Result<T, String>;
+
+/// The Matroska file name of the video codec of a track.
+const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
+const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
+
+/// A file that is read a piece at a time.
+struct Reader {
+    file: File,
+    length: u64,
+}
+
+impl Reader {
+    fn open(path: &Path) -> R<Self> {
+        let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+        let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self { file, length })
+    }
+
+    /// Read a run of bytes from a place in the file.
+    fn read_at(&mut self, position: u64, count: usize) -> R<Vec<u8>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = position.saturating_add(count as u64).min(self.length);
+        if end <= position {
+            return Ok(Vec::new());
+        }
+        let mut buffer = vec![0u8; (end - position) as usize];
+        self.file
+            .seek(SeekFrom::Start(position))
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        self.file
+            .read_exact(&mut buffer)
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        Ok(buffer)
+    }
+}
+
+/// Read the identifier of an EBML element and where its size follows.
+fn read_ebml_id(reader: &mut Reader, position: u64) -> R<Option<(u32, u64)>> {
+    let buffer = reader.read_at(position, 4)?;
+    let Some(&first) = buffer.first() else {
+        return Ok(None);
+    };
+    if first == 0 {
+        return Ok(None);
+    }
+    let length = first.leading_zeros() as usize + 1;
+    if length > 4 || buffer.len() < length {
+        return Ok(None);
+    }
+    let mut id = 0u32;
+    for byte in &buffer[..length] {
+        id = (id << 8) | u32::from(*byte);
+    }
+    Ok(Some((id, position + length as u64)))
+}
+
+/// Read the size of an EBML element and where its payload starts.
+///
+/// A size of all ones means the element runs to the end of the file.
+fn read_ebml_size(reader: &mut Reader, position: u64) -> R<Option<(Option<u64>, u64)>> {
+    let buffer = reader.read_at(position, 8)?;
+    let Some(&first) = buffer.first() else {
+        return Ok(None);
+    };
+    if first == 0 {
+        return Ok(None);
+    }
+    let length = first.leading_zeros() as usize + 1;
+    if length > 8 || buffer.len() < length {
+        return Ok(None);
+    }
+    let mask = if length == 8 { 0u8 } else { (1u8 << (8 - length)) - 1 };
+    let mut value = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for byte in &buffer[1..length] {
+        value = (value << 8) | u64::from(*byte);
+        if *byte != 0xFF {
+            all_ones = false;
+        }
+    }
+    Ok(Some((
+        if all_ones { None } else { Some(value) },
+        position + length as u64,
+    )))
+}
+
+/// Read the identifier of an EBML element inside a buffer.
+fn ebml_id(bytes: &[u8], position: usize) -> Option<(u32, usize)> {
+    let first = *bytes.get(position)?;
+    if first == 0 {
+        return None;
+    }
+    let length = first.leading_zeros() as usize + 1;
+    if length > 4 || position + length > bytes.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for byte in &bytes[position..position + length] {
+        id = (id << 8) | u32::from(*byte);
+    }
+    Some((id, position + length))
+}
+
+/// Read the size of an EBML element inside a buffer.
+fn ebml_size(bytes: &[u8], position: usize) -> Option<(Option<u64>, usize)> {
+    let first = *bytes.get(position)?;
+    if first == 0 {
+        return None;
+    }
+    let length = first.leading_zeros() as usize + 1;
+    if length > 8 || position + length > bytes.len() {
+        return None;
+    }
+    let mask = if length == 8 { 0u8 } else { (1u8 << (8 - length)) - 1 };
+    let mut value = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for byte in &bytes[position + 1..position + length] {
+        value = (value << 8) | u64::from(*byte);
+        if *byte != 0xFF {
+            all_ones = false;
+        }
+    }
+    Some((
+        if all_ones { None } else { Some(value) },
+        position + length,
+    ))
+}
+
+/// The whole number inside an EBML element.
+fn ebml_uint(bytes: &[u8]) -> u64 {
+    let mut value = 0u64;
+    for byte in bytes.iter().take(8) {
+        value = (value << 8) | u64::from(*byte);
+    }
+    value
+}
+
+/// The number inside an EBML element that may be a whole number or a
+/// floating point one.
+fn ebml_float(bytes: &[u8]) -> f64 {
+    match bytes.len() {
+        8 => f64::from_be_bytes(bytes.try_into().unwrap_or([0; 8])),
+        4 => f64::from(f32::from_be_bytes(bytes.try_into().unwrap_or([0; 4]))),
+        _ => 0.0,
+    }
+}
+
+/// What the tracks of a Matroska file say.
+#[derive(Default)]
+struct MatroskaTracks {
+    width: u32,
+    height: u32,
+    fps: u32,
+    video: u32,
+    audio: u32,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// Read what a Matroska file holds.
+pub fn probe_matroska(path: &Path) -> R<Info> {
+    let mut reader = Reader::open(path)?;
+    let mut timestamp_scale = 1_000_000u64;
+    let mut duration = 0f64;
+    let mut tracks = MatroskaTracks::default();
+    let mut default_duration = 0u64;
+
+    let mut position = 0u64;
+    let mut saw_header = false;
+    while position < reader.length {
+        let Some((id, after_id)) = read_ebml_id(&mut reader, position)? else {
+            break;
+        };
+        let Some((size, data_start)) = read_ebml_size(&mut reader, after_id)? else {
+            break;
+        };
+        if id == 0x1A45_DFA3 {
+            // The header of the file says what the file is.
+            saw_header = true;
+            position = match size {
+                Some(size) => data_start + size,
+                None => break,
+            };
+            continue;
+        }
+        if id != 0x1853_8067 {
+            position = match size {
+                Some(size) => data_start + size,
+                None => break,
+            };
+            continue;
+        }
+        // The segment holds the information and the tracks.
+        let segment_end = match size {
+            Some(size) => data_start + size,
+            None => reader.length,
+        };
+        let mut child = data_start;
+        while child < segment_end {
+            let Some((child_id, after_child)) = read_ebml_id(&mut reader, child)? else {
+                break;
+            };
+            let Some((child_size, child_data)) = read_ebml_size(&mut reader, after_child)? else {
+                break;
+            };
+            let count = child_size.unwrap_or(0) as usize;
+            match child_id {
+                0x1549_A966 => {
+                    let payload = reader.read_at(child_data, count)?;
+                    read_matroska_info(&payload, &mut timestamp_scale, &mut duration);
+                }
+                0x1654_AE6B => {
+                    let payload = reader.read_at(child_data, count)?;
+                    read_matroska_tracks(&payload, &mut tracks, &mut default_duration);
+                }
+                _ => {}
+            }
+            child = match child_size {
+                Some(size) => child_data + size,
+                None => break,
+            };
+        }
+        break;
+    }
+
+    if !saw_header {
+        return Err("The file is not a Matroska file".into());
+    }
+    if tracks.fps == 0 && default_duration > 0 {
+        tracks.fps = ((1_000_000_000u64 + default_duration / 2) / default_duration) as u32;
+    }
+    let ticks = if duration > 0.0 {
+        (duration * timestamp_scale as f64 / 100.0).round() as u64
+    } else {
+        0
+    };
+    Ok(Info {
+        size: (tracks.width, tracks.height),
+        par: (1, 1),
+        fps: (tracks.fps.max(1), 1),
+        ticks,
+        video: tracks.video,
+        audio: tracks.audio,
+    })
+}
+
+/// Read the time scale and the length from the information element.
+fn read_matroska_info(bytes: &[u8], timestamp_scale: &mut u64, duration: &mut f64) {
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(bytes, position) {
+        let Some((size, data_start)) = ebml_size(bytes, after_id) else {
+            break;
+        };
+        let end = match size {
+            Some(size) => data_start.saturating_add(size as usize).min(bytes.len()),
+            None => bytes.len(),
+        };
+        let payload = &bytes[data_start..end];
+        match id {
+            0x2AD7_B1 => *timestamp_scale = ebml_uint(payload).max(1),
+            0x4489 => *duration = ebml_float(payload),
+            _ => {}
+        }
+        position = end;
+    }
+}
+
+/// Read the geometry and the codecs from the tracks element.
+fn read_matroska_tracks(bytes: &[u8], tracks: &mut MatroskaTracks, default_duration: &mut u64) {
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(bytes, position) {
+        let Some((size, data_start)) = ebml_size(bytes, after_id) else {
+            break;
+        };
+        let end = match size {
+            Some(size) => data_start.saturating_add(size as usize).min(bytes.len()),
+            None => bytes.len(),
+        };
+        if id == 0xAE {
+            read_matroska_track(&bytes[data_start..end], tracks, default_duration);
+        }
+        position = end;
+    }
+}
+
+/// Read one track from the tracks element.
+fn read_matroska_track(
+    bytes: &[u8],
+    tracks: &mut MatroskaTracks,
+    default_duration: &mut u64,
+) {
+    let mut track_type = 0u64;
+    let mut codec: Vec<u8> = Vec::new();
+    let mut duration = 0u64;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(bytes, position) {
+        let Some((size, data_start)) = ebml_size(bytes, after_id) else {
+            break;
+        };
+        let end = match size {
+            Some(size) => data_start.saturating_add(size as usize).min(bytes.len()),
+            None => bytes.len(),
+        };
+        let payload = &bytes[data_start..end];
+        match id {
+            0x83 => track_type = ebml_uint(payload),
+            0x86 => codec = payload.to_vec(),
+            0x23E3_83 => duration = ebml_uint(payload),
+            0xE0 => {
+                let mut inner = 0usize;
+                while let Some((vid, after_vid)) = ebml_id(payload, inner) {
+                    let Some((vsize, vdata)) = ebml_size(payload, after_vid) else {
+                        break;
+                    };
+                    let vend = match vsize {
+                        Some(size) => vdata.saturating_add(size as usize).min(payload.len()),
+                        None => payload.len(),
+                    };
+                    match vid {
+                        0xB0 => width = ebml_uint(&payload[vdata..vend]) as u32,
+                        0xBA => height = ebml_uint(&payload[vdata..vend]) as u32,
+                        _ => {}
+                    }
+                    inner = vend;
+                }
+            }
+            0xE1 => {
+                let mut inner = 0usize;
+                while let Some((aid, after_aid)) = ebml_id(payload, inner) {
+                    let Some((asize, adata)) = ebml_size(payload, after_aid) else {
+                        break;
+                    };
+                    let aend = match asize {
+                        Some(size) => adata.saturating_add(size as usize).min(payload.len()),
+                        None => payload.len(),
+                    };
+                    match aid {
+                        0xB5 => sample_rate = ebml_float(&payload[adata..aend]).round() as u32,
+                        0x9F => channels = ebml_uint(&payload[adata..aend]) as u16,
+                        _ => {}
+                    }
+                    inner = aend;
+                }
+            }
+            _ => {}
+        }
+        position = end;
+    }
+    if duration > 0 {
+        *default_duration = duration;
+    }
+    match track_type {
+        1 => {
+            tracks.width = width;
+            tracks.height = height;
+            tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
+                VIDEO_H264
+            } else if codec.starts_with(MKV_VIDEO_MPEG2) {
+                VIDEO_MPEG2
+            } else {
+                0
+            };
+        }
+        2 => {
+            tracks.audio = if codec == b"A_AC3" {
+                AUDIO_AC3
+            } else if codec == b"A_AAC" || codec == b"A_AAC/MPEG4/LC" {
+                AUDIO_AAC
+            } else {
+                0
+            };
+            if tracks.sample_rate == 0 {
+                tracks.sample_rate = sample_rate;
+            }
+            if tracks.channels == 0 {
+                tracks.channels = channels;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One piece of a RIFF file.
+struct Chunk {
+    name: [u8; 4],
+    data: u64,
+    size: u64,
+}
+
+/// List the pieces of a RIFF file between two places.
+fn riff_chunks(reader: &mut Reader, start: u64, end: u64) -> R<Vec<Chunk>> {
+    let mut chunks = Vec::new();
+    let mut position = start;
+    while position + 8 <= end {
+        let header = reader.read_at(position, 8)?;
+        if header.len() < 8 {
+            break;
+        }
+        let name = [header[0], header[1], header[2], header[3]];
+        let size = u64::from(u32::from_le_bytes([
+            header[4],
+            header[5],
+            header[6],
+            header[7],
+        ]));
+        chunks.push(Chunk {
+            name,
+            data: position + 8,
+            size,
+        });
+        position += 8 + size + (size & 1);
+    }
+    Ok(chunks)
+}
+
+/// Read what an AVI file holds.
+pub fn probe_avi(path: &Path) -> R<Info> {
+    let mut reader = Reader::open(path)?;
+    let header = reader.read_at(0, 12)?;
+    if header.len() < 12 || &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
+        return Err("The file is not an AVI file".into());
+    }
+    let riff_size = u64::from(u32::from_le_bytes([
+        header[4],
+        header[5],
+        header[6],
+        header[7],
+    ]));
+    let end = (8 + riff_size).min(reader.length);
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 0u32;
+    let mut frames = 0u32;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u16;
+    let mut audio = 0u32;
+
+    for chunk in riff_chunks(&mut reader, 12, end)? {
+        if &chunk.name != b"LIST" {
+            continue;
+        }
+        let list_type = reader.read_at(chunk.data, 4)?;
+        if list_type.len() < 4 || &list_type[0..4] != b"hdrl" {
+            continue;
+        }
+        let list_end = chunk.data + chunk.size;
+        for piece in riff_chunks(&mut reader, chunk.data + 4, list_end)? {
+            if &piece.name == b"avih" {
+                let avih = reader.read_at(piece.data, 40)?;
+                if avih.len() >= 40 {
+                    let per_frame = u32::from_le_bytes([avih[0], avih[1], avih[2], avih[3]]);
+                    if per_frame > 0 {
+                        fps = 1_000_000 / per_frame;
+                    }
+                    frames = u32::from_le_bytes([
+                        avih[16],
+                        avih[17],
+                        avih[18],
+                        avih[19],
+                    ]);
+                    width = u32::from_le_bytes([avih[32], avih[33], avih[34], avih[35]]);
+                    height = u32::from_le_bytes([avih[36], avih[37], avih[38], avih[39]]);
+                }
+            } else if &piece.name == b"LIST" {
+                let kind = reader.read_at(piece.data, 4)?;
+                if kind.len() < 4 || &kind[0..4] != b"strl" {
+                    continue;
+                }
+                let stream_end = piece.data + piece.size;
+                let mut kind_of_stream: Vec<u8> = Vec::new();
+                for stream in riff_chunks(&mut reader, piece.data + 4, stream_end)? {
+                    if &stream.name == b"strh" {
+                        let head = reader.read_at(stream.data, 32)?;
+                        if head.len() >= 32 {
+                            kind_of_stream = head[..4].to_vec();
+                            let scale = u32::from_le_bytes([
+                                head[20],
+                                head[21],
+                                head[22],
+                                head[23],
+                            ]);
+                            let rate =
+                                u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+                            if scale > 0 && kind_of_stream == b"vids" {
+                                fps = (rate / scale).max(1);
+                            }
+                        }
+                    } else if &stream.name == b"strf" && kind_of_stream == b"auds" {
+                        let format = reader.read_at(stream.data, 16)?;
+                        if format.len() >= 16 {
+                            channels = u16::from_le_bytes([format[2], format[3]]);
+                            sample_rate = u32::from_le_bytes([
+                                format[4],
+                                format[5],
+                                format[6],
+                                format[7],
+                            ]);
+                            audio = AUDIO_AAC;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ticks = if fps > 0 {
+        (u64::from(frames) * 10_000_000) / u64::from(fps)
+    } else {
+        0
+    };
+    Ok(Info {
+        size: (width, height),
+        par: (1, 1),
+        fps: (fps.max(1), 1),
+        ticks,
+        video: if width > 0 { VIDEO_H264 } else { 0 },
+        audio,
+    })
+    .map(|mut info| {
+        if info.audio != 0 && sample_rate > 0 && channels > 0 {
+            info.par = (1, 1);
+        }
+        info
+    })
+}
+
+/// The object identifiers of an advanced systems format file.
+const ASF_HEADER: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+const ASF_FILE_PROPERTIES: [u8; 16] = [
+    0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
+];
+const ASF_STREAM_PROPERTIES: [u8; 16] = [
+    0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
+];
+const ASF_VIDEO_MEDIA: [u8; 16] = [
+    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+];
+const ASF_AUDIO_MEDIA: [u8; 16] = [
+    0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+];
+
+/// Read what an advanced systems format file holds.
+pub fn probe_asf(path: &Path) -> R<Info> {
+    let mut reader = Reader::open(path)?;
+    let header = reader.read_at(0, 30)?;
+    if header.len() < 30 || header[..16] != ASF_HEADER {
+        return Err("The file is not a WMV file".into());
+    }
+    let object_size = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+    let end = object_size.min(reader.length);
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut duration = 0u64;
+    let mut preroll = 0u64;
+    let mut audio = 0u32;
+
+    let mut position = 30u64;
+    while position + 24 <= end {
+        let object = reader.read_at(position, 24)?;
+        if object.len() < 24 {
+            break;
+        }
+        let size = u64::from_le_bytes(object[16..24].try_into().unwrap_or([0; 8]));
+        let payload_start = position + 24;
+        let payload_end = if size >= 24 {
+            position + size
+        } else {
+            end
+        };
+        if &object[..16] == ASF_FILE_PROPERTIES {
+            let payload = reader.read_at(payload_start, 56)?;
+            if payload.len() >= 56 {
+                duration = u64::from_le_bytes(payload[40..48].try_into().unwrap_or([0; 8]));
+                preroll = u64::from_le_bytes(payload[56..64.min(payload.len())].try_into().unwrap_or([0; 8]));
+            }
+        } else if &object[..16] == ASF_STREAM_PROPERTIES {
+            let payload = reader.read_at(payload_start, 54)?;
+            if payload.len() >= 54 {
+                if payload[..16] == ASF_VIDEO_MEDIA {
+                    let header = reader.read_at(payload_start + 54, 40)?;
+                    if header.len() >= 40 {
+                        width = u32::from_le_bytes([
+                            header[4],
+                            header[5],
+                            header[6],
+                            header[7],
+                        ]);
+                        height = u32::from_le_bytes([
+                            header[8],
+                            header[9],
+                            header[10],
+                            header[11],
+                        ]);
+                    }
+                } else if payload[..16] == ASF_AUDIO_MEDIA {
+                    audio = AUDIO_AAC;
+                }
+            }
+        }
+        if size == 0 {
+            break;
+        }
+        position = payload_end.max(position + 24);
+    }
+
+    let ticks = duration.saturating_sub(preroll.saturating_mul(10_000)).max(0);
+    Ok(Info {
+        size: (width, height),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks,
+        video: if width > 0 { VIDEO_H264 } else { 0 },
+        audio,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("disc-containers-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    /// The identifier of an EBML element, as it appears in a file.
+    fn ebml_id_bytes(id: u32) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let length = if id > 0x00FF_FFFF {
+            4
+        } else if id > 0x00FF_FFFF >> 8 {
+            3
+        } else if id > 0xFF {
+            2
+        } else {
+            1
+        };
+        bytes[4 - length..].to_vec()
+    }
+
+    /// The size of an EBML element, as it appears in a file.
+    fn ebml_size_bytes(size: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut value = size;
+        while value > 0 {
+            bytes.push((value & 0xFF) as u8);
+            value >>= 8;
+        }
+        bytes.reverse();
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        if bytes.len() == 1 && size >= 0x80 {
+            bytes.insert(0, 0);
+        }
+        let length = bytes.len();
+        let mut out = vec![(0x80u8 >> (length - 1)) | bytes[0]];
+        out.extend_from_slice(&bytes[1..]);
+        out
+    }
+
+    /// One EBML element with its identifier, its size and its payload.
+    fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = ebml_id_bytes(id);
+        out.extend_from_slice(&ebml_size_bytes(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A Matroska file with one video track.
+    fn matroska_bytes() -> Vec<u8> {
+        let mut out = ebml_element(0x1A45_DFA3, &[0x42, 0x86, 0x81, 0x01]);
+        // The information element with a time scale and a length.
+        let mut info = Vec::new();
+        info.extend_from_slice(&ebml_element(0x2AD7_B1, &0xF4_24_00u64.to_be_bytes()));
+        info.extend_from_slice(&ebml_element(0x4489, &1_000.0f64.to_be_bytes()));
+        // One track with a video picture size.
+        let mut video = Vec::new();
+        video.extend_from_slice(&ebml_element(0xB0, &640u16.to_be_bytes()));
+        video.extend_from_slice(&ebml_element(0xBA, &480u16.to_be_bytes()));
+        let mut track = Vec::new();
+        track.extend_from_slice(&ebml_element(0xD7, &[1]));
+        track.extend_from_slice(&ebml_element(0x83, &[1]));
+        track.extend_from_slice(&ebml_element(0x86, b"V_MPEG4/ISO/AVC"));
+        track.extend_from_slice(&ebml_element(0xE0, &video));
+        let mut tracks = Vec::new();
+        tracks.extend_from_slice(&ebml_element(0xAE, &track));
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&ebml_element(0x1549_A966, &info));
+        segment.extend_from_slice(&ebml_element(0x1654_AE6B, &tracks));
+        out.extend_from_slice(&ebml_element(0x1853_8067, &segment));
+        out
+    }
+
+    #[test]
+    fn a_matroska_file_is_read() {
+        let dir = scratch("mkv");
+        let path = dir.join("movie.mkv");
+        std::fs::write(&path, matroska_bytes()).expect("write");
+        let info = probe_matroska(&path).expect("probe");
+        assert_eq!(info.size, (640, 480));
+        assert_eq!(info.video, VIDEO_H264);
+        // A thousand units of sixteen milliseconds is sixteen seconds.
+        assert_eq!(info.ticks, 160_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_avi_file_is_read() {
+        let dir = scratch("avi");
+        let path = dir.join("movie.avi");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"AVI ");
+        let mut hdrl = Vec::new();
+        hdrl.extend_from_slice(b"hdrl");
+        hdrl.extend_from_slice(b"avih");
+        hdrl.extend_from_slice(&56u32.to_le_bytes());
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&250u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&720u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&576u32.to_le_bytes());
+        hdrl.extend_from_slice(&avih);
+        bytes.extend_from_slice(b"LIST");
+        bytes.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&hdrl);
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("write");
+        let info = probe_avi(&path).expect("probe");
+        assert_eq!(info.size, (720, 576));
+        assert_eq!(info.fps, (25, 1));
+        assert_eq!(info.ticks, 100_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_container_is_rejected() {
+        let dir = scratch("junk");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"nothing to see here").expect("write");
+        assert!(probe_matroska(&path).is_err());
+        assert!(probe_avi(&path).is_err());
+        assert!(probe_asf(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

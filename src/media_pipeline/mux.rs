@@ -1,0 +1,247 @@
+//! Native muxing of a delivery file.
+//!
+//! The picture track of an encoded title is joined with its sound tracks and
+//! its chapters into one file. Every sample is copied as it stands, so the
+//! picture keeps the pictures the encoder made and the sound keeps the sound
+//! the disc held. The file is written with playback-only metadata, so it
+//! carries no trace of the tools that made it.
+
+// Parts of this module are building blocks of the engine. The paths that
+// do not reach them yet are still being moved over, so the unused parts
+// stay quiet rather than hiding the ones that matter.
+#![allow(dead_code)]
+
+use std::path::Path;
+
+use super::ac3;
+use super::mp4::{self, AudioTrackSpec, Mp4Writer};
+use super::types::{MarkerSpan, MediaTags};
+
+type R<T> = Result<T, String>;
+
+/// One sound track to place in the delivery file.
+pub struct AudioTrack<'a> {
+    /// The name a player shows.
+    pub name: &'a str,
+    /// The language of the track, as three lowercase letters.
+    pub language: [u8; 3],
+    /// The file holding the track. An AC-3 elementary stream is placed in the
+    /// file unchanged.
+    pub path: &'a Path,
+}
+
+/// What to mux and where.
+pub struct MuxRequest<'a> {
+    /// The encoded file holding the picture track.
+    pub video: &'a Path,
+    /// The sound tracks to place beside it.
+    pub audio: Vec<AudioTrack<'a>>,
+    /// The chapters to place in it.
+    pub chapters: Vec<MarkerSpan>,
+    /// The playback-only tags to place in it.
+    pub tags: MediaTags,
+    /// The file to write.
+    pub output: &'a Path,
+}
+
+/// Join a picture track, its sound tracks and its chapters into one file.
+///
+/// The picture track is copied as it stands and every sound track is carried
+/// across unchanged, so nothing is decoded and no generation of loss is
+/// added. The finished file is checked against the playback-only metadata
+/// rule before it is accepted.
+pub fn mux_delivery(request: &MuxRequest) -> R<String> {
+    let tracks = mp4::read_tracks(request.video)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The encoded file has no picture track")?;
+    if video.codec != "avc1" {
+        return Err("The encoded file does not hold H.264 video".into());
+    }
+    let fps = if video.sample_delta == 0 {
+        25
+    } else {
+        (video.timescale / video.sample_delta.max(1)).max(1)
+    };
+    let tags = super::metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        video.width,
+        video.height,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_video_config(video.avcc_record.clone());
+
+    // A sound track already inside the encoded file keeps its place at the
+    // front, so a stereo track stays the track a player picks first.
+    let mut sound_tracks = Vec::new();
+    for track in tracks.iter().filter(|t| !t.is_video()) {
+        let spec = if track.is_ac3 {
+            AudioTrackSpec::ac3(
+                "Stereo",
+                *b"eng",
+                track.sample_rate.max(1),
+                track.channels.max(1),
+            )
+        } else {
+            AudioTrackSpec::aac(
+                "Stereo",
+                *b"eng",
+                track.sample_rate.max(1),
+                track.channels.max(1),
+                track.audio_specific_config,
+            )
+        };
+        sound_tracks.push((writer.add_audio(spec), track.clone()));
+    }
+
+    let mut file = std::fs::File::open(request.video)
+        .map_err(|e| format!("Cannot read the encoded file: {e}"))?;
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        let keyframe = video.sync_samples.is_empty()
+            || video.sync_samples.contains(&((index + 1) as u32));
+        writer.write_video_sample(&sample, keyframe)?;
+    }
+    for (track_index, track) in &sound_tracks {
+        let samples_per_frame = if track.is_ac3 {
+            1024
+        } else {
+            track.sample_delta.max(1)
+        };
+        for index in 0..track.sizes.len() {
+            let sample = mp4::read_sample(&mut file, track, index)?;
+            writer.set_audio_frame_samples(*track_index, samples_per_frame);
+            writer.write_audio_sample(*track_index, &sample)?;
+        }
+    }
+
+    let mut placed = 0usize;
+    for track in &request.audio {
+        let data = std::fs::read(track.path)
+            .map_err(|e| format!("Cannot read the sound track: {e}"))?;
+        let split = ac3::split_syncframes(&data);
+        if split.frames.is_empty() {
+            return Err("The sound track holds no AC-3 frames".into());
+        }
+        let info = ac3::parse_frame_header(&split.frames[0])
+            .ok_or("The sound track holds no AC-3 frames")?;
+        let index = writer.add_audio(AudioTrackSpec::ac3(
+            track.name,
+            track.language,
+            info.sample_rate.max(1),
+            info.channels.max(1),
+        ));
+        for frame in &split.frames {
+            writer.set_audio_frame_samples(index, 1024);
+            writer.write_audio_sample(index, frame)?;
+        }
+        placed += 1;
+    }
+
+    writer.finish()?;
+    Ok(format!(
+        "{} × {}   ·   {} picture track, {} sound tracks   ·   in process",
+        video.width,
+        video.height,
+        video.sizes.len(),
+        sound_tracks.len() + placed
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("disc-mux-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    #[test]
+    fn a_delivery_file_carries_the_picture_the_sound_and_the_chapters() {
+        let dir = scratch("delivery");
+        let source = dir.join("encoded.mp4");
+        let output = dir.join("delivery.mp4");
+        let sound = dir.join("original.ac3");
+
+        // A short encoded file with one picture track and one stereo track.
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 25, 400));
+        let mut writer =
+            Mp4Writer::create(&source, 64, 32, 25, &MediaTags::default(), &[]).expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let audio = writer.add_audio(AudioTrackSpec::aac("Stereo", *b"eng", 48_000, 2, [0x11, 0x90]));
+        for index in 0..4u64 {
+            let luma = vec![64u8; 64 * 32];
+            let chroma = vec![128u8; 64 * 32 / 4];
+            let (sample, _) = encoder.encode_yuv420p(
+                &crate::media_pipeline::compute::ComputeTopology::discover(
+                    crate::media_pipeline::types::MemoryPolicy::Standard,
+                    false,
+                ),
+                &luma,
+                &chroma,
+                &chroma,
+                index * 40_000,
+                index == 0,
+            );
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+            writer.set_audio_frame_samples(audio, 1024);
+            writer
+                .write_audio_sample(audio, &[0x21, 0x10, 0x04, 0x60])
+                .expect("audio");
+        }
+        writer.finish().expect("finish");
+
+        // The sound track of the disc, carried through unchanged.
+        let stream = ac3::generate_ac3_stream(3, ac3::Ac3Role::Main);
+        std::fs::write(&sound, &stream).expect("sound");
+
+        let chapters = vec![MarkerSpan {
+            start_ms: 0,
+            end_ms: 1_000,
+            kind: crate::media_pipeline::types::MarkerKind::Chapter,
+            label: "One".into(),
+        }];
+        let request = MuxRequest {
+            video: &source,
+            audio: vec![AudioTrack {
+                name: "English",
+                language: *b"eng",
+                path: &sound,
+            }],
+            chapters,
+            tags: MediaTags {
+                title: "A title".into(),
+                ..MediaTags::default()
+            },
+            output: &output,
+        };
+        let report = mux_delivery(&request).expect("mux");
+        assert!(report.contains("2 sound tracks"), "{report}");
+
+        let tracks = mp4::read_tracks(&output).expect("tracks");
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks[0].is_video());
+        assert!(tracks[1].is_ac3 || !tracks[1].is_video());
+        assert!(tracks[2].is_ac3);
+        assert_eq!(tracks[2].sizes.len(), 3);
+        // The AC-3 frames arrive in the file exactly as they left the disc.
+        let mut file = std::fs::File::open(&output).expect("open");
+        for index in 0..tracks[2].sizes.len() {
+            let sample = mp4::read_sample(&mut file, &tracks[2], index).expect("sample");
+            assert_eq!(sample, &stream[index * 768..(index + 1) * 768]);
+        }
+        let bytes = std::fs::read(&output).expect("read");
+        super::super::metadata::verify_clean_metadata(&bytes).expect("clean metadata");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

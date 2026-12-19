@@ -382,7 +382,7 @@ const BLOCKS: [&str; 4] = [
 // Estimate excess steps at DVD block boundaries relative to interior pixels.
 // Score horizontal and vertical edges separately and penalize smoothing the
 // grid more than the rest of the picture. One decision per film avoids pumping.
-fn pick_block(samples: &[u8]) -> usize {
+pub(crate) fn pick_block(samples: &[u8]) -> usize {
     const W: usize = 320;
     const H: usize = 240;
     let mut sums = [[[0u64; 2]; 2]; 4];

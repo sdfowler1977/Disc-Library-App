@@ -1,0 +1,285 @@
+//! Recognising a source and reading what the pipeline needs to know about it.
+//!
+//! The probe reads the container and the elementary stream headers directly.
+//! Nothing is asked of an external program, so a source can be inspected on a
+//! machine that has no media tools installed at all.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use super::types::Rect;
+
+type R<T> = Result<T, String>;
+
+/// The kind of source the pipeline was handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// An ISO base media file with a faststart or plain movie header.
+    Mp4,
+    /// A Matroska file.
+    Matroska,
+    /// An AVI file.
+    Avi,
+    /// An advanced systems format file, which is what a WMV file is.
+    Asf,
+    /// An MPEG-2 program stream, the shape a DVD video is stored in.
+    ProgramStream,
+    /// A bare MPEG-2 video elementary stream.
+    Mpeg2Elementary,
+    /// A bare AC-3 audio elementary stream.
+    Ac3Elementary,
+}
+
+/// Everything the pipeline needs to know about a source before encoding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    /// Coded picture size in pixels.
+    pub size: (u32, u32),
+    /// Pixel aspect ratio numerator and denominator.
+    pub par: (u32, u32),
+    /// Frame rate numerator and denominator.
+    pub fps: (u32, u32),
+    /// Total media duration in 100-nanosecond ticks.
+    pub ticks: u64,
+    /// Video codec four character code.
+    pub video: u32,
+    /// Audio codec four character code.
+    pub audio: u32,
+}
+
+impl Default for Info {
+    fn default() -> Self {
+        Self {
+            size: (0, 0),
+            par: (1, 1),
+            fps: (25, 1),
+            ticks: 0,
+            video: 0,
+            audio: 0,
+        }
+    }
+}
+
+/// The four character code of a video codec.
+pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
+pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const AUDIO_AAC: u32 = 0x0000_1610;
+pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+
+/// Read the first bytes of a file so the container can be recognised.
+fn head(path: &Path, count: usize) -> R<Vec<u8>> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut buffer = vec![0u8; count];
+    let mut filled = 0usize;
+    while filled < count {
+        let read = file
+            .read(&mut buffer[filled..])
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    buffer.truncate(filled);
+    Ok(buffer)
+}
+
+/// Work out what kind of source this is by looking at its bytes.
+pub fn detect(path: &Path) -> R<SourceKind> {
+    let bytes = head(path, 64)?;
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return Ok(SourceKind::Mp4);
+    }
+    if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Ok(SourceKind::Matroska);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return Ok(SourceKind::Avi);
+    }
+    if bytes.len() >= 16
+        && bytes[..16]
+            == [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+                0xCE, 0x6C,
+            ]
+    {
+        return Ok(SourceKind::Asf);
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == &[0x00, 0x00, 0x01, 0xBA] {
+        return Ok(SourceKind::ProgramStream);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
+        return Ok(SourceKind::Ac3Elementary);
+    }
+    // A bare MPEG-2 elementary stream starts with a sequence header.
+    let window = head(path, 64 * 1024)?;
+    if window.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB3]) {
+        return Ok(SourceKind::Mpeg2Elementary);
+    }
+    Err("Unsupported source format".into())
+}
+
+/// Read what the pipeline needs to know about a source.
+pub fn probe(path: &Path) -> R<Info> {
+    match detect(path)? {
+        SourceKind::Mp4 => probe_mp4(path),
+        SourceKind::Matroska => super::containers::probe_matroska(path),
+        SourceKind::Avi => super::containers::probe_avi(path),
+        SourceKind::Asf => super::containers::probe_asf(path),
+        SourceKind::ProgramStream => probe_program_stream(path),
+        SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
+        SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+    }
+}
+
+/// Read the track tables of an MP4 source.
+fn probe_mp4(path: &Path) -> R<Info> {
+    let tracks = super::mp4::read_tracks(path)?;
+    let video = tracks.iter().find(|t| t.is_video());
+    let audio = tracks.iter().find(|t| !t.is_video());
+    let (width, height) = video
+        .map(|t| (t.width, t.height))
+        .unwrap_or((0, 0));
+    let fps = video
+        .map(|t| {
+            if t.sample_delta == 0 {
+                (25u32, 1u32)
+            } else {
+                (t.timescale / t.sample_delta.max(1), 1)
+            }
+        })
+        .unwrap_or((25, 1));
+    let ticks = video
+        .map(|t| {
+            let frames = t.sizes.len() as u64;
+            let seconds = frames as f64 * f64::from(t.sample_delta.max(1)) / f64::from(t.timescale.max(1));
+            (seconds * 10_000_000.0) as u64
+        })
+        .unwrap_or(0);
+    Ok(Info {
+        size: (width, height),
+        par: (1, 1),
+        fps,
+        ticks,
+        video: video.map(|_| VIDEO_H264).unwrap_or(0),
+        audio: audio
+            .map(|t| {
+                if t.is_ac3 {
+                    AUDIO_AC3
+                } else {
+                    AUDIO_AAC
+                }
+            })
+            .unwrap_or(0),
+    })
+}
+
+/// Read the geometry and frame rate of a program stream.
+fn probe_program_stream(path: &Path) -> R<Info> {
+    let info = super::ps::PsDemuxer::probe(path)?;
+    if !info.has_video {
+        return Err("The program stream has no video".into());
+    }
+    let fps = if info.fps.0 == 0 {
+        (25u32, 1u32)
+    } else {
+        info.fps
+    };
+    let ticks = super::ps::duration_ticks(path)?;
+    Ok(Info {
+        size: (info.width, info.height),
+        par: (1, 1),
+        fps,
+        ticks,
+        video: VIDEO_MPEG2,
+        audio: if info.has_ac3 { AUDIO_AC3 } else { 0 },
+    })
+}
+
+/// Read the geometry and frame rate of a bare MPEG-2 elementary stream.
+fn probe_mpeg2_elementary(path: &Path) -> R<Info> {
+    let window = head(path, 256 * 1024)?;
+    let sequence = super::mpeg2::find_sequence_header(&window)
+        .ok_or_else(|| "The MPEG-2 stream has no sequence header".to_string())?;
+    let rect = Rect::new(0, 0, sequence.width as u32, sequence.height as u32);
+    Ok(Info {
+        size: (rect.width, rect.height),
+        par: (1, 1),
+        fps: (sequence.frame_rate_num, sequence.frame_rate_den),
+        ticks: 0,
+        video: VIDEO_MPEG2,
+        audio: 0,
+    })
+}
+
+/// Read the parameters of a bare AC-3 elementary stream.
+fn probe_ac3_elementary(path: &Path) -> R<Info> {
+    let window = head(path, 64 * 1024)?;
+    super::ac3::parse_frame_header(&window)
+        .ok_or_else(|| "The AC-3 stream has no syncframe".to_string())?;
+    Ok(Info {
+        size: (0, 0),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks: 0,
+        video: 0,
+        audio: AUDIO_AC3,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
+    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("disc-source-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    #[test]
+    fn an_mpeg2_elementary_stream_is_recognised_and_measured() {
+        let dir = scratch("mpeg2");
+        let path = dir.join("clip.m2v");
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 2,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        });
+        std::fs::write(&path, &es).expect("write");
+
+        assert_eq!(detect(&path).expect("detect"), SourceKind::Mpeg2Elementary);
+        let info = probe(&path).expect("probe");
+        assert_eq!(info.size, (64, 48));
+        assert_eq!(info.video, VIDEO_MPEG2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ac3_stream_is_recognised() {
+        let dir = scratch("ac3");
+        let path = dir.join("track.ac3");
+        std::fs::write(&path, generate_ac3_stream(2, Ac3Role::Main)).expect("write");
+        assert_eq!(detect(&path).expect("detect"), SourceKind::Ac3Elementary);
+        let info = probe(&path).expect("probe");
+        assert_eq!(info.audio, AUDIO_AC3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_media_is_rejected() {
+        let dir = scratch("junk");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"just some text, nothing to decode").expect("write");
+        assert!(detect(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -620,12 +620,15 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = self.ready.clone();
+            let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
             for hw in if cfg.hw {
                 vec![true, false]
             } else {
                 vec![false]
             } {
-                let label = if hw {
+                let label = if in_process {
+                    "In-process encoder"
+                } else if hw {
                     "Hardware preferred"
                 } else {
                     "Software encoder"
@@ -640,14 +643,14 @@ impl Job {
                     }
                     Ok(())
                 };
-                let result = if !cfg.remote && (cfg.quality.cleanup() || hw && program("DISC_FFMPEG").is_ok()) {
+                let result = if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
-                        &program("DISC_FFMPEG")?,
                         &input,
                         &local,
                         &info,
-                        cfg,
-                        hw,
+                        cfg.height,
+                        cfg.quality,
+                        cfg.detail,
                         &mut notify,
                     )
                 } else {

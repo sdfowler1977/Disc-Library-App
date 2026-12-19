@@ -609,10 +609,6 @@ impl Cadence {
         Ok(if pal { Self::Pal } else if fields * 4 <= pictures * 9 { Self::Ntsc } else { Self::Film })
     }
 }
-fn picture_fields(s: &[u8]) -> Option<u64> {
-    (s[..4] == [0, 0, 1, 181] && s[4] >> 4 == 8)
-        .then(|| 2 + u64::from((s[7] >> 1) & 1))
-}
 fn selected(idx: &V) -> R<String> {
     let id = crate::playback::reader_audio(idx).and_then(|x|i64::try_from(x).ok())
         .ok_or("Missing DVD audio selection")?;
@@ -836,69 +832,28 @@ fn inspect_source(exe: &Path, job: &Path, idx: &V, encoded: Option<(u64,u64)>) -
     // Read the actual picture headers. VLC can emit repeated timestamps on a DVD,
     // so a container duration alone cannot prove no images were lost or doubled.
     let episode=episode_cut(idx) && !job.join("sectors.json").exists();
-    let mut proc = ff(exe, job);
-    if episode {
+    let (pics,fields,gops)=if episode {
         prepare_episode(exe,job,idx)?;
-        proc.args(["-f","mpegvideo","-i","episode.m2v","-map","0:v:0","-c:v","copy","-f","mpeg2video","pipe:1"]);
+        let timeline=crate::media_pipeline::picture_clock::scan_elementary(&fs::read(job.join("episode.m2v")).msg()?);
+        (timeline.pictures,timeline.fields,timeline.gops)
     }else{
-    proc.args([
-            "-i",
-            "feature.mpg",
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
-            "-f",
-            "mpeg2video",
-            "pipe:1",
-            "-map",
-            &selected(idx)?,
-            "-c:a",
-            "copy",
-            "-bsf:a",
-            "setts=pts=N*2880:dts=N*2880:duration=2880",
-            "-f",
-            "hash",
-            "-hash",
-            "sha256",
-            "source.sha",
-        ]);
-    }
-    let mut proc=proc.stdout(Stdio::piped())
-        .stderr(File::create(job.join("audit.log")).msg()?)
-        .spawn()
-        .msg()?;
-    let mut input = proc.stdout.take().unwrap();
-    let mut data = vec![0u8; 1024 * 1024 + 7];
-    let mut carry = 0;
-    let mut gops = Vec::new();
-    let mut pics = 0u64;
-    let mut fields = 0u64;
-    loop {
-        let n = input.read(&mut data[carry..]).msg()?;
-        if n == 0 {
-            break;
+        // The picture headers are read in process and the sound of the
+        // selected track is measured the same way, so no outside program is
+        // needed to learn what the title holds.
+        let timeline=crate::media_pipeline::picture_clock::scan_program_stream(&job.join("feature.mpg"))?;
+        let id=crate::playback::reader_audio(idx).and_then(|x|u64::try_from(x).ok())
+            .ok_or("Missing DVD audio selection")?;
+        if !(128..=135).contains(&(id&255)) {
+            return Err("A Dolby Digital DVD track must be selected".into());
         }
-        let end = n + carry;
-        if end >= 8 {
-            for s in data[..end].windows(8) {
-                if s[0] == 0 && s[1] == 0 && s[2] == 1 {
-                    if s[3] == 184 {
-                        gops.push((pics,fields))
-                    }
-                    if let Some(n) = picture_fields(s) {
-                        pics += 1;
-                        fields += n;
-                    }
-                }
-            }
-        }
-        carry = end.min(7);
-        data.copy_within(end - carry..end, 0);
-    }
-    if !proc.wait().msg()?.success() {
-        return Err("Could not inspect the DVD picture and audio streams".into());
-    }
+        let audio=crate::media_pipeline::ps::extract_audio_stream(&job.join("feature.mpg"),(id&255) as u8)?;
+        let split=crate::media_pipeline::ac3::split_syncframes(&audio);
+        let mut frames=Vec::with_capacity(split.frames.len());
+        for frame in &split.frames { frames.extend_from_slice(frame); }
+        let hash=crate::media_pipeline::ps::audio_digest(&frames);
+        save(&job.join("source.sha"),&format!("{hash}\n"))?;
+        (timeline.pictures,timeline.fields,timeline.gops)
+    };
     let pal = idx["pal"] == true;
     let cadence = Cadence::from_counts(pal, pics, fields)?;
     let unit = cadence.timing().2;
@@ -1472,9 +1427,6 @@ mod tests {
     }
     #[test]
     fn ntsc_video_and_telecined_film_have_different_clocks() {
-        assert_eq!(picture_fields(&[0,0,1,181,128,0,0,0]),Some(2));
-        assert_eq!(picture_fields(&[0,0,1,181,128,0,0,2]),Some(3));
-        assert_eq!(picture_fields(&[0,0,1,181,16,0,0,2]),None);
         for (pal,pics,fields,rate,ms) in [
             (false,300,600,"30000/1001",10010),
             (false,240,600,"24000/1001",10010),

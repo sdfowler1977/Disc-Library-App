@@ -3,7 +3,6 @@
 use crate::{
     disc::{Io, R},
     media,
-    queue::Config,
 };
 use std::{
     fs,
@@ -62,122 +61,80 @@ pub(crate) fn count(progress: &Path) -> R<u64> {
         .filter(|&n| n > 0)
         .ok_or("No video frames".into())
 }
+/// Encode a source into an MP4 file with the in-process pipeline.
+///
+/// The pictures are decoded, cleaned up, scaled and encoded to H.264 without
+/// any external program being started. The finished file is read back and
+/// checked before it is accepted.
 pub fn encode(
-    exe: &Path,
     input: &Path,
     out: &Path,
     info: &media::Info,
-    cfg: &Config,
-    hw: bool,
+    height: u32,
+    q: Quality,
+    detail: bool,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
-    let q = cfg.quality;
-    let (w, h) = media::target(info, cfg.height)?;
-    let secs = info.ticks as f32 / 1e7;
-    let log = out.with_extension("log");
-    let p = out.with_extension("progress");
-    let check = out.with_extension("decode");
-    let mut vf = String::from("bwdif=mode=send_frame:parity=auto:deint=interlaced,");
+    let (w, h) = media::target(info, height)?;
     let block = if q.cleanup() && info.size.0 >= 320 && info.size.1 >= 240 {
-        calibrate(exe, input, 24)?
+        crate::media_pipeline::calibrate_block(input)?
     } else {
         0
     };
-    if q.cleanup(){vf += &q.prefilter(1.25, 1.1, 1.8, 0.007, block);}
-    // No sharpening of noisy film, even when Adaptive is selected. With
-    // balanced cleanup constrain local contrast adjustments to luma.
-    if cfg.detail && !q.grain() {
-        vf += "cas=strength=0.12:planes=1,"
+    let mut cleanup = crate::media_pipeline::cleanup::Cleanup::from_settings(q.texture(), block);
+    // No sharpening of noisy film, even when the detail pass is selected.
+    if q.grain() {
+        cleanup.sharpen = 0.0;
     }
-    let matrix = if info.size.1 <= 576 { "bt601" } else { "bt709" };
-    vf += &format!(
-        "scale={w}:{h}:flags={}:in_color_matrix={matrix}:out_color_matrix=bt709",
-        q.kernel()
-    );
-    if cfg.height != 0 {
-        vf += ",setsar=1"
-    }
-    let encoder=q.select_encoder(exe,hw,w,h,false,"30");
-    vf += if encoder!=Encoder::Cpu {
-        ",format=nv12"
-    } else {
-        ",format=yuv420p"
+    let mut request = crate::media_pipeline::EncodeRequest {
+        source: input,
+        output: out,
+        height,
+        bitrate_kbps: q.kbps(h, false),
+        tags: crate::media_pipeline::MediaTags::default(),
+        chapters: Vec::new(),
+        cleanup,
+        detail: detail && !q.grain(),
+        progress: &mut progress,
     };
-    vf+=encoder.upload();
-    let mut cmd = command(exe);
-    encoder.input(&mut cmd);
-    cmd.arg("-progress").arg(&p).arg("-i").arg(input).args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-vf",
-        &vf,
-        "-fps_mode",
-        "passthrough",
-    ]);
-    q.apply_encoder(&mut cmd, encoder, h, false);
-    cmd.args([
-        "-g",
-        "48",
-        "-colorspace",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-b:a",
-        "224k",
-        "-movflags",
-        "+faststart+write_colr",
-    ])
-    .arg(out);
-    run(&mut cmd, &log, &p, secs, |x| progress(x * 0.85))?;
-    let frames = count(&p)?;
-    let result = media::probe(out)?;
-    if result.size != (w, h)
-        || result.ticks.abs_diff(info.ticks) > 15_000_000
-        || result.video != 0x34363248
-        || result.audio != 0x1610
-    {
-        return Err("Check video dimensions, tracks or runtime".into());
-    }
-    let mut decode = command(exe);
-    decode
-        .arg("-progress")
-        .arg(&check)
-        .arg("-i")
-        .arg(out)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "null",
-            "-",
-        ]);
-    run(&mut decode, &log, &check, secs, |x| {
-        progress(0.85 + 0.15 * x)
-    })?;
-    if count(&check)? != frames {
-        return Err("Encoded and decoded picture counts differ".into());
-    }
-    for f in [log, p, check] {
-        let _ = fs::remove_file(f);
-    }
+    crate::media_pipeline::encode(&mut request)?;
+    let pictures = check(out, info, w, h)?;
     Ok(format!(
-        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {frames} frames  ·  {}",
+        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames  ·  in process",
         TEXTURE_LABELS[q.texture_id],
-        q.kbps(h, false) as f32 / 1000.,encoder.name()
+        q.kbps(h, false) as f32 / 1000.,
     ))
 }
 
+/// Read the finished file back and check that it holds what was asked for.
+///
+/// The number of pictures in the file is returned.
+fn check(out: &Path, info: &media::Info, w: u32, h: u32) -> R<u64> {
+    let tracks = crate::media_pipeline::mp4::read_tracks(out)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The encoded file has no video track")?;
+    if video.codec != "avc1" {
+        return Err("The encoded file does not hold H.264 video".into());
+    }
+    if video.width != w || video.height != h {
+        return Err("Check video dimensions, tracks or runtime".into());
+    }
+    if video.sizes.is_empty() {
+        return Err("The encoded file holds no pictures".into());
+    }
+    let audio = tracks
+        .iter()
+        .find(|t| !t.is_video())
+        .ok_or("The encoded file has no audio track")?;
+    if !audio.is_ac3 && audio.codec != "mp4a" {
+        return Err("The encoded file does not hold a supported soundtrack".into());
+    }
+    let ticks = (video.sizes.len() as u64 - 1) * u64::from(video.sample_delta) * 10_000_000
+        / u64::from(video.timescale.max(1));
+    if info.ticks > 0 && ticks.abs_diff(info.ticks) > 15_000_000 {
+        return Err("Check video dimensions, tracks or runtime".into());
+    }
+    Ok(video.sizes.len() as u64)
+}

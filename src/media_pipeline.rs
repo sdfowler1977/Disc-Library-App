@@ -1,0 +1,654 @@
+//! Pure-Rust media pipeline: probe, decode, encode, mux.
+//!
+//! Everything the rip, convert, mux and probe stages need runs inside this
+//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! Rust implementations and the only operating-system calls live in
+//! `disc-os-ffi`, where the unsafe code is isolated.
+//!
+//! The pipeline reads MPEG-2 video and AC-3 audio out of a program stream or a
+//! bare elementary stream, decodes the video to pictures, rescales it, encodes
+//! it to H.264 and writes the result into an MP4 with playback-only metadata.
+//! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
+
+pub mod aac;
+mod aac_lc;
+pub mod ac3;
+pub mod cleanup;
+pub mod compute;
+pub mod containers;
+pub mod h264;
+mod h264_cabac;
+mod h264_deblock;
+pub mod metadata;
+pub mod mp4;
+pub mod mpeg2;
+pub mod mux;
+pub mod picture_clock;
+pub mod ps;
+pub mod scale;
+pub mod source;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use source::{probe, SourceKind};
+pub use types::{MarkerSpan, MediaTags};
+
+use types::MemoryPolicy;
+
+use std::path::Path;
+
+use compute::ComputeTopology;
+use h264::{H264EncoderConfig, RealH264Encoder};
+use mp4::{AudioTrackSpec, Mp4Writer};
+use mpeg2::Mpeg2Reader;
+use ps::{EsKind, PsDemuxer};
+
+type R<T> = Result<T, String>;
+
+/// What to encode and how.
+pub struct EncodeRequest<'a> {
+    /// The file to read.
+    pub source: &'a Path,
+    /// The file to write.
+    pub output: &'a Path,
+    /// The output height in pixels, or zero to keep the source height.
+    pub height: u32,
+    /// The target bitrate in kilobits per second.
+    pub bitrate_kbps: u32,
+    /// The playback-only tags to write.
+    pub tags: MediaTags,
+    /// The chapters to write.
+    pub chapters: Vec<MarkerSpan>,
+    /// The clean-up to apply to the decoded pictures.
+    pub cleanup: cleanup::Cleanup,
+    /// Run the self-supervised detail restoration over the pictures.
+    pub detail: bool,
+    /// Called with the fraction of the source that has been read.
+    pub progress: &'a mut dyn FnMut(f32) -> R<()>,
+}
+
+impl<'a> EncodeRequest<'a> {
+    fn progress(&mut self, fraction: f32) -> R<()> {
+        (self.progress)(fraction.clamp(0.0, 1.0))
+    }
+}
+
+/// The output picture size for a source of the given geometry.
+pub fn target_size(size: (u32, u32), height: u32) -> R<(u32, u32)> {
+    let (width, source_height) = size;
+    if width < 16 || source_height < 16 || width > 8192 || source_height > 4320 {
+        return Err("Unsupported picture size".into());
+    }
+    if height == 0 {
+        return Ok((width & !1, source_height & !1));
+    }
+    let aspect = f64::from(width) / f64::from(source_height);
+    if !(0.25..=4.0).contains(&aspect) {
+        return Err("Invalid aspect ratio".into());
+    }
+    let even = |x: f64| (x * 0.5).round() as u32 * 2;
+    let out_height = f64::from(height).min(f64::from(height) * 16.0 / 9.0 / aspect);
+    Ok((even(out_height * aspect), even(out_height)))
+}
+
+/// The state the picture clean-up carries between pictures.
+struct PictureState {
+    temporal: cleanup::TemporalState,
+    detail: crate::detail::Filter,
+    detail_enabled: bool,
+}
+
+impl PictureState {
+    fn new(detail: bool) -> Self {
+        Self {
+            temporal: cleanup::TemporalState::default(),
+            detail: crate::detail::Filter::default(),
+            detail_enabled: detail,
+        }
+    }
+}
+
+/// Clean up a decoded picture and bring it to the output size.
+///
+/// The clean-up runs at the size of the source, because that is where the
+/// blocking and the noise are. The picture is then scaled to the output
+/// size.
+fn prepare(
+    picture: &mpeg2::DecodedFrame,
+    width: usize,
+    height: usize,
+    topology: &ComputeTopology,
+    cleanup: &cleanup::Cleanup,
+    state: &mut PictureState,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let cleaned = cleanup::clean(
+        cleanup,
+        &picture.y,
+        &picture.cb,
+        &picture.cr,
+        picture.width,
+        picture.height,
+        &mut state.temporal,
+    );
+    let mut luma = cleaned.luma;
+    let cb = cleaned.cb;
+    let cr = cleaned.cr;
+    if state.detail_enabled {
+        // The detail filter works on a picture with the chroma packed behind
+        // the luma, so the planes are joined for it and split apart again.
+        let luma_len = picture.width * picture.height;
+        let mut buffer = vec![0u8; luma_len * 3 / 2];
+        buffer[..luma_len].copy_from_slice(&luma);
+        if state.detail.process(&mut buffer, picture.width, picture.height).is_ok() {
+            luma.copy_from_slice(&buffer[..luma_len]);
+        }
+    }
+    if picture.width == width && picture.height == height {
+        (luma, cb, cr)
+    } else {
+        scale::upscale_yuv420p(
+            topology,
+            &luma,
+            &cb,
+            &cr,
+            picture.width,
+            picture.height,
+            width,
+            height,
+        )
+    }
+}
+
+/// Choose the strength of the deblocker for a source.
+///
+/// The pictures are decoded and the step across the block boundaries is
+/// compared with the step elsewhere in the picture. A source that shows its
+/// block boundaries strongly needs a stronger deblocker.
+pub fn calibrate_block(source: &Path) -> R<usize> {
+    let es = read_video(source)?;
+    let mut reader = Mpeg2Reader::new();
+    reader.push(&es);
+    reader.finish();
+    let mut samples: Vec<u8> = Vec::new();
+    loop {
+        let pictures = reader.next_pictures()?;
+        if pictures.is_empty() {
+            break;
+        }
+        for picture in pictures {
+            let Some((crop, width, height)) = crop_luma(&picture, 320, 240) else {
+                continue;
+            };
+            samples.extend_from_slice(&cleanup::deblock_levels(&crop, width, height));
+            if samples.len() >= 320 * 240 * 4 * 4 {
+                break;
+            }
+        }
+        if samples.len() >= 320 * 240 * 4 * 4 {
+            break;
+        }
+    }
+    if samples.len() < 320 * 240 * 4 {
+        return Err("No frames available to check for blocking".into());
+    }
+    Ok(crate::restoration::pick_block(&samples))
+}
+
+/// Cut a luma plane out of a picture at the place the measurement uses.
+///
+/// The cut is placed on a multiple of eight so that the block boundaries of
+/// the source stay in step with the picture that is measured.
+fn crop_luma(picture: &mpeg2::DecodedFrame, width: usize, height: usize) -> Option<(Vec<u8>, usize, usize)> {
+    if picture.width < width || picture.height < height {
+        return None;
+    }
+    let x = (picture.width - width) / 16 * 8;
+    let y = (picture.height - height) / 16 * 8;
+    let mut out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let start = (y + row) * picture.width + x;
+        out.extend_from_slice(&picture.y[start..start + width]);
+    }
+    Some((out, width, height))
+}
+
+/// Encode a source into an MP4 file.
+///
+/// The video is decoded, rescales and encoded to H.264 in process. The audio
+/// is carried through unchanged when it is AC-3, so no generation loss is
+/// added to the soundtrack. The finished file is checked against the
+/// playback-only metadata rule before it is accepted.
+pub fn encode(request: &mut EncodeRequest) -> R<String> {
+    let kind = source::detect(request.source)?;
+    match kind {
+        SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
+        SourceKind::Mp4 => remux_mp4(request),
+        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+            Err("This container holds video that cannot be decoded in process".into())
+        }
+        SourceKind::Ac3Elementary => Err("The source has no video".into()),
+    }
+}
+
+/// The frame rate to encode at, as a whole number of frames per second.
+fn frame_rate(fps: (u32, u32)) -> u32 {
+    if fps.0 == 0 {
+        return 25;
+    }
+    let rate = fps.0 as f64 / fps.1.max(1) as f64;
+    if rate < 1.0 || rate > 240.0 {
+        25
+    } else {
+        rate.round() as u32
+    }
+}
+
+/// Encode an MPEG-2 program stream, the shape a DVD video is stored in.
+fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
+    let stream_info = PsDemuxer::probe(request.source)?;
+    if !stream_info.has_video {
+        return Err("The program stream has no video".into());
+    }
+    let fps = frame_rate(stream_info.fps);
+    let (width, height) = target_size((stream_info.width, stream_info.height), request.height)?;
+    let mut demuxer = PsDemuxer::open(request.source)?;
+    let total = std::fs::metadata(request.source)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .max(1);
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        width as usize,
+        height as usize,
+        fps,
+        request.bitrate_kbps.max(200),
+    ));
+    let tags = metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        width,
+        height,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_video_config(encoder.avcc_record());
+    let audio_track = if stream_info.has_ac3 {
+        Some(writer.add_audio(AudioTrackSpec::ac3(
+            "English",
+            *b"eng",
+            stream_info.sample_rate.max(1),
+            stream_info.channels.max(1),
+        )))
+    } else {
+        None
+    };
+
+    let mut reader = Mpeg2Reader::new();
+    let mut state = PictureState::new(request.detail);
+    let mut audio_pending: Vec<u8> = Vec::new();
+    let mut frame_index = 0u64;
+    let mut pictures_written = 0u64;
+
+    loop {
+        let Some(chunk) = demuxer.next_chunk()? else {
+            break;
+        };
+        match chunk.kind {
+            EsKind::Video => {
+                reader.push(&chunk.data);
+                loop {
+                    let pictures = reader.next_pictures()?;
+                    if pictures.is_empty() {
+                        break;
+                    }
+                    for picture in pictures {
+                        let (y, u, v) = prepare(
+                            &picture,
+                            width as usize,
+                            height as usize,
+                            &topology,
+                            &request.cleanup,
+                            &mut state,
+                        );
+                        let keyframe = frame_index % 48 == 0;
+                        let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
+                        let (sample, _receipt) =
+                            encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+                        writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                        frame_index += 1;
+                        pictures_written += 1;
+                    }
+                }
+            }
+            EsKind::Audio => {
+                let Some(track) = audio_track else {
+                    continue;
+                };
+                audio_pending.extend_from_slice(&chunk.data);
+                let split = ac3::split_syncframes(&audio_pending);
+                for frame in &split.frames {
+                    writer.set_audio_frame_samples(track, 1024);
+                    writer.write_audio_sample(track, frame)?;
+                }
+                if split.consumed > 0 {
+                    audio_pending.drain(..split.consumed);
+                }
+            }
+        }
+        request.progress(demuxer.bytes_read() as f32 / total as f32)?;
+    }
+
+    reader.finish();
+    loop {
+        let pictures = reader.next_pictures()?;
+        if pictures.is_empty() {
+            break;
+        }
+        for picture in pictures {
+            let (y, u, v) = prepare(
+                &picture,
+                width as usize,
+                height as usize,
+                &topology,
+                &request.cleanup,
+                &mut state,
+            );
+            let keyframe = frame_index % 48 == 0;
+            let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
+            let (sample, _receipt) =
+                encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            frame_index += 1;
+            pictures_written += 1;
+        }
+    }
+
+    if pictures_written == 0 {
+        return Err("No pictures could be decoded from the source".into());
+    }
+    writer.finish()?;
+    request.progress(1.0)?;
+    Ok(format!(
+        "{width} × {height}   ·   H.264 / AC-3   ·   {} pictures",
+        pictures_written
+    ))
+}
+
+/// Encode a bare MPEG-2 video elementary stream.
+fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
+    let info = source::probe(request.source)?;
+    let fps = frame_rate(info.fps);
+    let (width, height) = target_size(info.size, request.height)?;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        width as usize,
+        height as usize,
+        fps,
+        request.bitrate_kbps.max(200),
+    ));
+    let tags = metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        width,
+        height,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_video_config(encoder.avcc_record());
+
+    let mut reader = Mpeg2Reader::new();
+    let mut state = PictureState::new(request.detail);
+    let mut frame_index = 0u64;
+    let mut pictures_written = 0u64;
+    let mut file = std::fs::File::open(request.source).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let mut buffer = vec![0u8; 4 << 20];
+    let total = file
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .max(1);
+    let mut read_total = 0u64;
+    loop {
+        use std::io::Read;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        reader.push(&buffer[..read]);
+        read_total += read as u64;
+        loop {
+            let pictures = reader.next_pictures()?;
+            if pictures.is_empty() {
+                break;
+            }
+            for picture in pictures {
+                let (y, u, v) = prepare(
+                    &picture,
+                    width as usize,
+                    height as usize,
+                    &topology,
+                    &request.cleanup,
+                    &mut state,
+                );
+                let keyframe = frame_index % 48 == 0;
+                let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
+                let (sample, _receipt) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                frame_index += 1;
+                pictures_written += 1;
+            }
+        }
+        request.progress(read_total as f32 / total as f32)?;
+    }
+    reader.finish();
+    if pictures_written == 0 {
+        return Err("No pictures could be decoded from the source".into());
+    }
+    writer.finish()?;
+    request.progress(1.0)?;
+    Ok(format!(
+        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
+    ))
+}
+
+/// Copy an MP4 file into a new one with playback-only metadata.
+///
+/// The samples are carried across unchanged, so nothing is re-encoded and no
+/// generation loss is added.
+fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
+    let tracks = mp4::read_tracks(request.source)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or_else(|| "The MP4 file has no video track".to_string())?;
+    let audio = tracks.iter().find(|t| !t.is_video());
+    let fps = if video.sample_delta == 0 {
+        25
+    } else {
+        (video.timescale / video.sample_delta.max(1)).max(1)
+    };
+    let (width, height) = target_size((video.width, video.height), request.height)?;
+    let tags = metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        width,
+        height,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_video_config(video.avcc_record.clone());
+    let audio_track = audio.map(|track| {
+        let spec = if track.is_ac3 {
+            AudioTrackSpec::ac3(
+                "English",
+                *b"eng",
+                track.sample_rate.max(1),
+                track.channels.max(1),
+            )
+        } else {
+            AudioTrackSpec::aac(
+                "English",
+                *b"eng",
+                track.sample_rate.max(1),
+                track.channels.max(1),
+                track.audio_specific_config,
+            )
+        };
+        writer.add_audio(spec)
+    });
+
+    let mut file = std::fs::File::open(request.source)
+        .map_err(|e| format!("Cannot open the source: {e}"))?;
+    let total = video.sizes.len().max(1) as u32;
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        let keyframe = video.sync_samples.is_empty()
+            || video.sync_samples.contains(&((index + 1) as u32));
+        writer.write_video_sample(&sample, keyframe)?;
+        if index % 32 == 0 {
+            request.progress(index as f32 / total as f32)?;
+        }
+    }
+    if let (Some(track_index), Some(track)) = (audio_track, audio) {
+        let spf = if track.is_ac3 {
+            1024
+        } else {
+            track.sample_delta.max(1)
+        };
+        for sample_index in 0..track.sizes.len() {
+            let sample = mp4::read_sample(&mut file, track, sample_index)?;
+            writer.set_audio_frame_samples(track_index, spf);
+            writer.write_audio_sample(track_index, &sample)?;
+        }
+    }
+    writer.finish()?;
+    request.progress(1.0)?;
+    Ok(format!(
+        "{width} × {height}   ·   copied   ·   {} video samples",
+        video.sizes.len()
+    ))
+}
+
+/// Decode the pictures of a source and hand them out one at a time.
+///
+/// The pictures are scaled to fit a 640 by 360 frame and padded, which is the
+/// shape the preview surface expects. The callback is given the picture and
+/// the time it appears at, and returns false to stop the preview.
+pub fn preview_stream(source: &Path, mut frame: impl FnMut(Vec<u32>, i64) -> bool) -> R<()> {
+    let es = read_video(source)?;
+    let fps = frame_rate(source::probe(source)?.fps).max(1);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut reader = Mpeg2Reader::new();
+    reader.push(&es);
+    reader.finish();
+    let mut index = 0i64;
+    loop {
+        let pictures = reader.next_pictures()?;
+        if pictures.is_empty() {
+            break;
+        }
+        for picture in pictures {
+            let (dw, dh) = fit(picture.width, picture.height);
+            let (y, u, v) = if dw == picture.width && dh == picture.height {
+                (picture.y, picture.cb, picture.cr)
+            } else {
+                scale::upscale_yuv420p(
+                    &topology,
+                    &picture.y,
+                    &picture.cb,
+                    &picture.cr,
+                    picture.width,
+                    picture.height,
+                    dw,
+                    dh,
+                )
+            };
+            let pixels = to_rgba(&y, &u, &v, dw, dh);
+            let at = index * 1000 / i64::from(fps);
+            if !frame(pixels, at) {
+                return Ok(());
+            }
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Read the video of a source into one elementary stream.
+fn read_video(source: &Path) -> R<Vec<u8>> {
+    let kind = source::detect(source)?;
+    match kind {
+        SourceKind::ProgramStream => {
+            let mut demuxer = PsDemuxer::open(source)?;
+            let mut video = Vec::new();
+            while let Some(chunk) = demuxer.next_chunk()? {
+                if chunk.kind == EsKind::Video {
+                    video.extend_from_slice(&chunk.data);
+                    if video.len() > 8 << 20 {
+                        break;
+                    }
+                }
+            }
+            Ok(video)
+        }
+        SourceKind::Mpeg2Elementary => {
+            use std::io::Read;
+            let mut file = std::fs::File::open(source)
+                .map_err(|e| format!("Cannot open the source: {e}"))?;
+            let mut buffer = Vec::new();
+            let mut block = vec![0u8; 4 << 20];
+            loop {
+                let read = file
+                    .read(&mut block)
+                    .map_err(|e| format!("Cannot read the source: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&block[..read]);
+                if buffer.len() > 8 << 20 {
+                    break;
+                }
+            }
+            Ok(buffer)
+        }
+        _ => Err("The source cannot be previewed".into()),
+    }
+}
+
+/// The size a picture is scaled to inside a 640 by 360 frame.
+fn fit(width: usize, height: usize) -> (usize, usize) {
+    let scale = (640.0 / width as f64).min(360.0 / height as f64).min(1.0);
+    let even = |x: f64| ((x * 0.5).round() as usize * 2).max(2);
+    (even(width as f64 * scale), even(height as f64 * scale))
+}
+
+/// Convert a YUV420p picture to packed RGBA pixels.
+fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let luma_row = &y[row * width..(row + 1) * width];
+        let chroma_row = &u[(row / 2) * (width / 2)..(row / 2 + 1) * (width / 2)];
+        let chroma_v_row = &v[(row / 2) * (width / 2)..(row / 2 + 1) * (width / 2)];
+        for x in 0..width {
+            let yy = i32::from(luma_row[x]) - 16;
+            let uu = i32::from(chroma_row[x / 2]) - 128;
+            let vv = i32::from(chroma_v_row[x / 2]) - 128;
+            let c = 298 * yy;
+            let r = ((c + 409 * vv + 128) >> 8).clamp(0, 255) as u32;
+            let g = ((c - 100 * uu - 208 * vv + 128) >> 8).clamp(0, 255) as u32;
+            let b = ((c + 516 * uu + 128) >> 8).clamp(0, 255) as u32;
+            out.push(r | (g << 8) | (b << 16) | 0xFF00_0000);
+        }
+    }
+    out
+}
