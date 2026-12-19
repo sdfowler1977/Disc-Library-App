@@ -561,6 +561,7 @@ fn selected(idx: &V) -> R<String> {
 }
 include!("dvd_audio.rs");
 include!("chapter_audio.rs");
+include!("audio_loudness.rs");
 pub fn render(job: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let bytes=crate::playback::complete_read(&job)?;

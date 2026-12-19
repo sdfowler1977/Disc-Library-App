@@ -105,9 +105,12 @@ fn chapter_audio(dir: &Path, idx: &V) -> R<()> {
             break;
         }
     }
-    let offset = (video - audio.ok_or("Missing chapter sound clock")? + (1i64 << 32))
-        .rem_euclid(1i64 << 33)
-        - (1i64 << 32);
+    // The sound and picture clocks are read through the drift tracker: it
+    // unwraps the timestamps and separates a constant offset from a clock
+    // rate error, so a wrapped or drifting stream reads correctly.
+    let mut tracker = DriftTracker::new();
+    tracker.observe(audio.ok_or("Missing chapter sound clock")?, video);
+    let offset = -tracker.correct(48000)?.offset_ticks;
     let expected = idx["expected_ms"]
         .as_u64()
         .filter(|x| *x < 86400000)
