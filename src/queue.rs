@@ -70,10 +70,9 @@ impl Config {
                 _ => 1080,
             },
             auto: next() == "true",
-            // A data folder without a settings file (for example a fresh
-            // DISC_LIBRARY_DATA for a headless run) keeps auto-eject on. A saved
-            // choice of false is kept as written.
-            eject: next() != "false",
+            // 0.4.41 default: Eject after reading / saving is Off until saved On
+            // (settings inventory row 5; 017b249 src/queue.rs line 78).
+            eject: next() == "true",
             hw: next() != "false",
             detail: next() == "true",
             watch: next(),
@@ -1221,11 +1220,11 @@ mod eject_path_tests {
     }
 
     #[test]
-    fn missing_settings_keep_auto_eject_on() {
+    fn missing_settings_keep_0_4_41_eject_default_off() {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("eject-default");
         assert!(!dir.path.join("settings").exists());
-        assert!(Config::load().eject, "a fresh data folder must still eject");
+        assert!(!Config::load().eject, "0.4.41 default for a missing settings file is eject Off");
         settings_with_eject(&dir.path, "false");
         assert!(!Config::load().eject, "an explicit saved choice is kept");
         settings_with_eject(&dir.path, "true");
@@ -1299,5 +1298,91 @@ mod eject_path_tests {
         assert!(dvd.contains("self.deliver("));
         let preserve = source("preserve.rs");
         assert!(preserve.contains("self.deliver(tx, cfg, output, &label)"));
+    }
+}
+
+
+#[cfg(test)]
+mod settings_default_tests {
+    use super::*;
+
+    /// Every persisted setting of the 67-row 0.4.41 inventory, with the default
+    /// the 0.4.41 GUI shows when the settings file or the line is missing.
+    fn assert_0_4_41_defaults(c: &Config, case: &str) {
+        let mut checked = Vec::new();
+        macro_rules! row {
+            ($n:expr, $ok:expr) => {{
+                assert!($ok, "{case}: inventory row {} differs from the 0.4.41 default", $n);
+                checked.push($n);
+            }};
+        }
+        row!(1, c.dest.is_empty());
+        row!(2, c.height == 1080);
+        row!(4, !c.auto);
+        row!(5, !c.eject);
+        row!(6, c.hw);
+        row!(7, !c.detail && !c.remote && !c.queen);
+        row!(11, c.quality.rate() == "normal");
+        row!(12, c.quality.texture() == "off");
+        row!(14, c.watch.is_empty());
+        row!(17, c.ai.is_empty());
+        row!(20, c.device == "cpu");
+        row!(21, !c.mcp);
+        row!(22, !c.share);
+        row!(23, !c.advertise);
+        let ex = &c.extra;
+        row!(50, ex.data_dir.is_empty());
+        row!(51, ex.ffmpeg_path.is_empty());
+        row!(52, ex.vlc_path.is_empty());
+        row!(53, ex.ffprobe_path.is_empty());
+        row!(54, ex.planner_runner.is_empty() && ex.planner_home.is_empty());
+        row!(55, ex.planner_peer.is_empty());
+        row!(56, !ex.sequential);
+        row!(57, !ex.force_software);
+        row!(58, ex.play_up.is_none());
+        row!(59, ex.mount_roots.is_empty());
+        row!(60, ex.search_peer.is_empty());
+        row!(61, ex.titles_tsv.is_empty());
+        row!(62, ex.catalog_overrides.is_empty() && ex.specials_overrides.is_empty());
+        row!(63, ex.node_home.is_empty() && ex.node_weights.is_empty() && ex.node_ip.is_empty() && !ex.node_advertise);
+        row!(64, ex.serve_port.is_none());
+        row!(65, ex.import_source.is_empty());
+        row!(66, ex.queen_dvd_source.is_empty());
+        row!(67, !ex.library_scan_queen);
+        assert_eq!(checked.len(), 32, "{case}");
+    }
+
+    #[test]
+    fn missing_settings_file_resolves_to_0_4_41_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("defaults-missing-file");
+        assert!(!dir.path.join("settings").exists());
+        assert_0_4_41_defaults(&Config::load(), "missing settings file");
+    }
+
+    #[test]
+    fn missing_settings_lines_resolve_to_0_4_41_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("defaults-missing-lines");
+        // Only the movie folder line is present; every later line is missing.
+        fs::write(dir.path.join("settings"), "movies\n").unwrap();
+        let c = Config::load();
+        assert_eq!(c.dest, "movies");
+        let mut c2 = c.clone();
+        c2.dest.clear();
+        assert_0_4_41_defaults(&c2, "missing settings lines");
+        // Blank lines are missing values too.
+        fs::write(dir.path.join("settings"), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n").unwrap();
+        assert_0_4_41_defaults(&Config::load(), "blank settings lines");
+    }
+
+    #[test]
+    fn saved_eject_choice_is_kept() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("defaults-saved-eject");
+        fs::write(dir.path.join("settings"), "movies\n1080\ntrue\ntrue\ntrue\nfalse\n").unwrap();
+        assert!(Config::load().eject);
+        fs::write(dir.path.join("settings"), "movies\n1080\ntrue\nfalse\ntrue\nfalse\n").unwrap();
+        assert!(!Config::load().eject);
     }
 }
