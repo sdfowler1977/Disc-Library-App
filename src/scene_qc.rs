@@ -14,12 +14,16 @@
 //!
 //! The command line entry is `--scene-qc <source>`; it decodes the pictures
 //! of a source with the in-process pipeline, scans them and reviews them.
+//! `--re-encode-plan <reference>` adds the targeted re-encode plan: the
+//! pictures of the source are measured against the reference they came from
+//! and the micro-GOP stretches that sit below the quality floor are named.
 
 use crate::ai_providers;
 use crate::autopilot::{Advisor, AiRouter, DecisionSource, Receipt, VerifiedProposal};
 use crate::disc::R;
 use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
+use crate::media_pipeline::quality::{measure_sequence, SceneFrame};
 use crate::media_pipeline::source::{self, SourceKind};
 use serde_json::{json, Value};
 use std::cmp::{max, min};
@@ -184,6 +188,10 @@ pub struct Settings {
     pub title_frames: u32,
     /// The strong-edge pixels a title card must carry.
     pub title_edge_pixels: u32,
+    /// The frames a micro-GOP holds: the unit the re-encode plan names. The
+    /// unit is smaller than the product's own group of pictures so that a
+    /// re-encode stays targeted at the frames that sit below the floor.
+    pub micro_gop_frames: u32,
 }
 
 impl Default for Settings {
@@ -210,6 +218,7 @@ impl Default for Settings {
             scene_gap: 4,
             title_frames: 3,
             title_edge_pixels: 64,
+            micro_gop_frames: 8,
         }
     }
 }
@@ -1335,6 +1344,328 @@ pub fn title_cards(pictures: &[Picture], settings: &Settings) -> Vec<TitleCard> 
         .collect()
 }
 
+/// The quality floor a frame has to clear.
+///
+/// The floor is the per-frame statement of the worst one percent the
+/// sequence gate checks: the thresholds are the ones the product's own gate
+/// is set from, and a frame that misses any of them is exactly a frame that
+/// drags the worst one percent of the sequence below the gate. The
+/// re-encode plan targets those frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Floor {
+    /// The peak signal to noise ratio a frame must reach, in decibels.
+    pub min_psnr_db: f64,
+    /// The structural similarity a frame must reach.
+    pub min_ssim: f64,
+    /// The share of a picture that must not band.
+    pub max_banding: f64,
+    /// The perceptual score a frame must reach.
+    pub min_perceptual: f64,
+}
+
+impl Default for Floor {
+    fn default() -> Self {
+        Self {
+            min_psnr_db: 31.0,
+            min_ssim: 0.98,
+            max_banding: 0.25,
+            min_perceptual: 40.0,
+        }
+    }
+}
+
+impl Floor {
+    /// Whether one frame misses the floor. A frame sits below the floor when
+    /// any of its measurements misses its threshold.
+    pub fn misses(&self, quality: &FrameQuality) -> bool {
+        quality.psnr_db < self.min_psnr_db
+            || quality.ssim < self.min_ssim
+            || quality.banding > self.max_banding
+            || quality.perceptual < self.min_perceptual
+    }
+}
+
+/// The measurement of one frame against the frame it came from. The banding
+/// and the perceptual measurements are the multi-scale banding index and the
+/// multi-scale perceptual distortion the quality module carries; the score
+/// weighs the four the way the shot-level guard weighs its own measurements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameQuality {
+    /// The peak signal to noise ratio against the reference, in decibels.
+    pub psnr_db: f64,
+    /// The structural similarity against the reference, between 0 and 1.
+    pub ssim: f64,
+    /// The share of the picture that bands, between 0 and 1.
+    pub banding: f64,
+    /// The perceptual score against the reference, from 0 to 100.
+    pub perceptual: f64,
+    /// The weighted quality score, between 0 and 1.
+    pub score: f64,
+}
+
+/// The weight of the peak signal to noise ratio in the quality score.
+const SCORE_WEIGHT_PSNR: f64 = 0.35;
+/// The weight of the structural similarity in the quality score.
+const SCORE_WEIGHT_SSIM: f64 = 0.30;
+/// The weight of the banding share in the quality score.
+const SCORE_WEIGHT_BANDING: f64 = 0.20;
+/// The weight of the perceptual score in the quality score.
+const SCORE_WEIGHT_PERCEPTUAL: f64 = 0.15;
+/// The peak signal to noise ratio that counts as full quality in the score.
+const SCORE_PSNR_FULL_SCALE_DB: f64 = 50.0;
+
+/// The weighted quality score of one measurement. The weights are the ones
+/// the shot-level guard carries; the perceptual measurement stands in for
+/// the distortion measurement, because the frame measurement carries a
+/// perceptual score rather than a distortion one.
+fn quality_score(psnr_db: f64, ssim: f64, banding: f64, perceptual: f64) -> f64 {
+    let psnr = (psnr_db / SCORE_PSNR_FULL_SCALE_DB).clamp(0.0, 1.0);
+    SCORE_WEIGHT_PSNR * psnr
+        + SCORE_WEIGHT_SSIM * ssim
+        + SCORE_WEIGHT_BANDING * (1.0 - banding)
+        + SCORE_WEIGHT_PERCEPTUAL * (perceptual / 100.0)
+}
+
+/// One stretch of frames the re-encode plan sends back for re-encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// The first frame of the stretch.
+    pub start: u32,
+    /// How many frames the stretch holds.
+    pub frames: u32,
+}
+
+impl Segment {
+    /// The stretch as JSON.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "start": self.start,
+            "frames": self.frames,
+        })
+    }
+}
+
+/// The targeted re-encode plan: the micro-GOP stretches that carry the
+/// frames below the quality floor, split at the scene cuts they cross and
+/// merged where they touch, with the worst one percent of the sequence
+/// measured the way the sequence gate measures it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReEncodePlan {
+    /// How many frames were measured.
+    pub frames: u32,
+    /// The size of the worst one percent of the sequence.
+    pub worst: u32,
+    /// How many frames sit below the floor.
+    pub targets: u32,
+    /// The stretches to re-encode, in order and never overlapping.
+    pub segments: Vec<Segment>,
+    /// The worst one percent of the sequence as it stands: the lowest peak
+    /// signal to noise ratio, the lowest structural similarity, the highest
+    /// banding share and the lowest perceptual score of the worst one
+    /// percent.
+    pub psnr_p01_db: f64,
+    /// The lowest structural similarity of the worst one percent.
+    pub ssim_p01: f64,
+    /// The highest banding share of the worst one percent.
+    pub banding_p99: f64,
+    /// The lowest perceptual score of the worst one percent.
+    pub perceptual_p01: f64,
+    /// Whether the worst one percent clears the floor.
+    pub floor_holds: bool,
+    /// What the plan decided.
+    receipt: Receipt,
+}
+
+impl ReEncodePlan {
+    /// The receipt of the plan.
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// The plan as JSON.
+    pub fn to_value(&self) -> Value {
+        let mut value = json!({
+            "frames": self.frames,
+            "worst": self.worst,
+            "targets": self.targets,
+            "segments": self.segments.iter().map(Segment::to_value).collect::<Vec<_>>(),
+            "psnr_p01_db": self.psnr_p01_db,
+            "ssim_p01": self.ssim_p01,
+            "banding_p99": self.banding_p99,
+            "perceptual_p01": self.perceptual_p01,
+            "floor_holds": self.floor_holds,
+        });
+        value["receipt"] = json!(self.receipt.line());
+        value
+    }
+}
+
+/// A picture as the frame measurement of the quality module reads it.
+fn scene_frame(picture: &Picture) -> SceneFrame {
+    SceneFrame {
+        y: picture.luma.clone(),
+        u: picture.cb.clone(),
+        v: picture.cr.clone(),
+    }
+}
+
+/// Plan the targeted re-encode of a measured sequence against the pictures
+/// it came from.
+///
+/// Every frame of the measurement is measured against its reference with
+/// the quality module: the peak signal to noise ratio, the structural
+/// similarity, the multi-scale banding index and the multi-scale perceptual
+/// distortion. A frame that misses the floor is a target; the targets are
+/// grouped into the micro-GOP stretches that carry them, neighbouring
+/// stretches merge, and a stretch never crosses a scene cut, so it is split
+/// at the cuts inside it and a side that carries no target frame is dropped.
+/// The worst one percent of the sequence is measured the same way the
+/// sequence gate measures it, and the plan says whether it clears the floor.
+pub fn re_encode_plan(
+    reference: &[Picture],
+    measured: &[Picture],
+    settings: &Settings,
+    floor: &Floor,
+) -> R<ReEncodePlan> {
+    if reference.is_empty() || measured.is_empty() {
+        return Err("The plan needs a reference and a measurement".into());
+    }
+    if reference.len() != measured.len() {
+        return Err(format!(
+            "The reference carries {} pictures and the measurement carries {}",
+            reference.len(),
+            measured.len()
+        ));
+    }
+    let width = reference[0].width;
+    let height = reference[0].height;
+    if reference
+        .iter()
+        .chain(measured.iter())
+        .any(|picture| picture.width != width || picture.height != height)
+    {
+        return Err("The pictures of a plan must all be the same size".into());
+    }
+    let reference_frames: Vec<SceneFrame> = reference.iter().map(scene_frame).collect();
+    let measured_frames: Vec<SceneFrame> = measured.iter().map(scene_frame).collect();
+    let report = measure_sequence(
+        &reference_frames,
+        &measured_frames,
+        width as usize,
+        height as usize,
+    )?;
+    let frames: Vec<FrameQuality> = report
+        .frames
+        .iter()
+        .map(|frame| FrameQuality {
+            psnr_db: frame.psnr_db,
+            ssim: frame.ssim,
+            banding: frame.banding,
+            perceptual: frame.perceptual,
+            score: quality_score(frame.psnr_db, frame.ssim, frame.banding, frame.perceptual),
+        })
+        .collect();
+    let count = frames.len();
+    let worst = tail_size(count);
+    let targets: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| floor.misses(frame))
+        .map(|(index, _)| index)
+        .collect();
+    let segments = plan_segments(&targets, count, settings, reference);
+    let floor_holds = report.psnr_p01_db >= floor.min_psnr_db
+        && report.ssim_p01 >= floor.min_ssim
+        && report.banding_p99 <= floor.max_banding
+        && report.perceptual_p01 >= floor.min_perceptual;
+    let receipt = if segments.is_empty() {
+        Receipt::new(&format!(
+            "Measured {count} frames against their reference: every frame clears the floor and the worst one percent measures {:.1} dB, {:.4} similarity, {:.3} banding and {:.1} perceptual; no re-encode is planned.",
+            report.psnr_p01_db, report.ssim_p01, report.banding_p99, report.perceptual_p01
+        ))
+    } else {
+        let frames = segments.iter().map(|segment| segment.frames).sum::<u32>();
+        Receipt::new(&format!(
+            "Measured {count} frames against their reference: {} frames sit below the floor and the worst one percent measures {:.1} dB, {:.4} similarity, {:.3} banding and {:.1} perceptual; {} micro-GOP stretches over {} frames go back for re-encoding.",
+            targets.len(),
+            report.psnr_p01_db,
+            report.ssim_p01,
+            report.banding_p99,
+            report.perceptual_p01,
+            segments.len(),
+            frames
+        ))
+    };
+    Ok(ReEncodePlan {
+        frames: count as u32,
+        worst: worst as u32,
+        targets: targets.len() as u32,
+        segments,
+        psnr_p01_db: report.psnr_p01_db,
+        ssim_p01: report.ssim_p01,
+        banding_p99: report.banding_p99,
+        perceptual_p01: report.perceptual_p01,
+        floor_holds,
+        receipt,
+    })
+}
+
+/// The size of the worst one percent of a sequence: one frame in every
+/// hundred, and never empty.
+fn tail_size(count: usize) -> usize {
+    count.div_ceil(100).max(1)
+}
+
+/// The micro-GOP stretches that carry the target frames. Every target frame
+/// brings the whole micro-GOP that holds it into the plan; neighbouring
+/// micro-GOPs merge into one stretch; a stretch never crosses a scene cut,
+/// so it is split at the cuts inside it and a side that carries no target
+/// frame is dropped.
+fn plan_segments(
+    targets: &[usize],
+    count: usize,
+    settings: &Settings,
+    reference: &[Picture],
+) -> Vec<Segment> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let unit = (settings.micro_gop_frames as usize).max(1);
+    let mut stretches: Vec<(usize, usize)> = Vec::new();
+    for &target in targets {
+        let start = target / unit * unit;
+        let end = (start + unit).min(count);
+        match stretches.last_mut() {
+            Some(current) if start <= current.1 => current.1 = current.1.max(end),
+            _ => stretches.push((start, end)),
+        }
+    }
+    let cuts: Vec<usize> = scene_starts(reference, settings)
+        .iter()
+        .map(|&cut| cut as usize)
+        .collect();
+    let mut segments = Vec::new();
+    for (start, end) in stretches {
+        let mut from = start;
+        let mut boundaries: Vec<usize> = cuts
+            .iter()
+            .copied()
+            .filter(|&cut| cut > start && cut < end)
+            .collect();
+        boundaries.push(end);
+        for cut in boundaries {
+            if cut > from && targets.iter().any(|&t| from <= t && t < cut) {
+                segments.push(Segment {
+                    start: from as u32,
+                    frames: (cut - from) as u32,
+                });
+            }
+            from = cut;
+        }
+    }
+    segments
+}
+
 /// The measured facts a review is asked about. They carry no local path.
 pub struct ReviewFacts {
     /// The name the review files under.
@@ -1851,6 +2182,12 @@ mod tests {
             );
         }
         pictures
+    }
+
+    /// A sequence quantized to the eight-band ladder the banding fixture
+    /// uses: every frame carries wide plateaus the reference does not.
+    fn banded_sequence(frames: usize) -> Vec<Picture> {
+        vec![Picture::gradient(WIDTH, HEIGHT, 8); frames]
     }
 
     /// A combed picture: the even rows carry a bar at one place, the odd
@@ -2505,6 +2842,136 @@ mod tests {
         assert_eq!(clean_label(""), "Untitled");
         assert_eq!(clean_label(&"x".repeat(100)).chars().count(), 64);
     }
+
+    #[test]
+    fn the_floor_targets_each_measurement() {
+        let floor = Floor::default();
+        let clean = FrameQuality {
+            psnr_db: 40.0,
+            ssim: 0.99,
+            banding: 0.10,
+            perceptual: 60.0,
+            score: 0.9,
+        };
+        assert!(!floor.misses(&clean));
+        let mut noisy = clean;
+        noisy.psnr_db = 30.0;
+        assert!(floor.misses(&noisy));
+        let mut soft = clean;
+        soft.ssim = 0.97;
+        assert!(floor.misses(&soft));
+        let mut banded = clean;
+        banded.banding = 0.30;
+        assert!(floor.misses(&banded));
+        let mut dull = clean;
+        dull.perceptual = 39.0;
+        assert!(floor.misses(&dull));
+    }
+
+    #[test]
+    fn a_clean_measurement_plans_no_re_encode() {
+        let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 6];
+        let measured = reference.clone();
+        let plan =
+            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
+                .unwrap();
+        assert_eq!(plan.frames, 6);
+        assert_eq!(plan.worst, 1);
+        assert_eq!(plan.targets, 0);
+        assert!(plan.segments.is_empty());
+        assert!(plan.floor_holds);
+        assert!(plan.receipt().line().contains("no re-encode is planned"));
+        assert!(!plan.receipt().line().contains('\n'));
+    }
+
+    #[test]
+    fn a_target_frame_pulls_its_whole_micro_gop_into_the_plan() {
+        let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 16];
+        let mut measured = reference.clone();
+        measured[9] = Picture::gradient(WIDTH, HEIGHT, 8);
+        let plan =
+            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
+                .unwrap();
+        assert_eq!(plan.targets, 1);
+        assert_eq!(plan.segments, vec![Segment { start: 8, frames: 8 }]);
+        assert!(!plan.floor_holds);
+        assert!(plan.receipt().line().contains("micro-GOP"));
+    }
+
+    #[test]
+    fn a_stretch_is_split_at_the_scene_cut_it_crosses() {
+        let mut reference = vec![Picture::gradient(160, 120, 256); 40];
+        reference.extend(vec![Picture::solid(160, 120, 200); 40]);
+        let measured = vec![Picture::gradient(160, 120, 8); 80];
+        let settings = Settings::default();
+        assert_eq!(scene_starts(&reference, &settings), vec![0, 40]);
+        let plan = re_encode_plan(&reference, &measured, &settings, &Floor::default()).unwrap();
+        assert_eq!(plan.targets, 80);
+        assert_eq!(
+            plan.segments,
+            vec![
+                Segment { start: 0, frames: 40 },
+                Segment { start: 40, frames: 40 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_worst_one_percent_is_measured() {
+        let reference = vec![Picture::solid(160, 120, 128); 150];
+        let mut measured = reference.clone();
+        for index in [10, 50, 90] {
+            measured[index] = Picture::gradient(160, 120, 8);
+        }
+        let plan =
+            re_encode_plan(&reference, &measured, &Settings::default(), &Floor::default())
+                .unwrap();
+        assert_eq!(plan.frames, 150);
+        assert_eq!(plan.worst, 2);
+        assert_eq!(plan.targets, 3);
+        assert_eq!(
+            plan.segments,
+            vec![
+                Segment { start: 8, frames: 8 },
+                Segment { start: 48, frames: 8 },
+                Segment { start: 88, frames: 8 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mismatched_pair_is_refused() {
+        let settings = Settings::default();
+        let floor = Floor::default();
+        let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 4];
+        let measured = vec![Picture::gradient(WIDTH, HEIGHT, 256); 5];
+        let fault =
+            re_encode_plan(&reference, &measured, &settings, &floor).unwrap_err();
+        assert!(fault.contains("pictures"), "{fault}");
+        let single = vec![Picture::gradient(WIDTH, HEIGHT, 256)];
+        let plan = re_encode_plan(&single, &single, &settings, &floor).unwrap();
+        assert_eq!(plan.worst, 1);
+        let other = vec![Picture::gradient(WIDTH / 2, HEIGHT / 2, 256)];
+        let fault = re_encode_plan(&single, &other, &settings, &floor).unwrap_err();
+        assert!(fault.contains("size"), "{fault}");
+        let fault = re_encode_plan(&[], &[], &settings, &floor).unwrap_err();
+        assert!(fault.contains("reference"), "{fault}");
+    }
+
+    #[test]
+    fn the_plan_is_deterministic() {
+        let reference = vec![Picture::gradient(WIDTH, HEIGHT, 256); 12];
+        let mut measured = banded_sequence(12);
+        measured[5] = Picture::gradient(WIDTH, HEIGHT, 256);
+        let settings = Settings::default();
+        let floor = Floor::default();
+        let first = re_encode_plan(&reference, &measured, &settings, &floor).unwrap();
+        let second = re_encode_plan(&reference, &measured, &settings, &floor).unwrap();
+        assert_eq!(first.segments, second.segments);
+        assert_eq!(first.receipt().line(), second.receipt().line());
+        assert_eq!(first.targets, 11);
+        assert_eq!(first.segments, vec![Segment { start: 0, frames: 12 }]);
+    }
 }
 
 /// The pictures of a source, up to a bound. The pictures are decoded with
@@ -2582,8 +3049,12 @@ pub(crate) fn label_of(path: &Path) -> String {
 ///
 /// `--scene-qc <source>` scans the pictures of a source and reviews them;
 /// `--frames <count>` bounds how many pictures are scanned, up to the
-/// product's own limit of 600. The answer is one JSON object that carries
-/// the findings, the review and the receipt of both.
+/// product's own limit of 600; `--re-encode-plan <reference>` measures the
+/// pictures of the source against the reference they came from and adds the
+/// targeted re-encode plan that names the micro-GOP stretches sitting below
+/// the quality floor. The answer is one JSON object that carries the
+/// findings, the review, the plan when it was asked for, and the receipt of
+/// each.
 pub fn cli(a: &[String]) -> Option<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--scene-qc") {
         return None;
@@ -2592,13 +3063,30 @@ pub fn cli(a: &[String]) -> Option<String> {
         Some(path) => PathBuf::from(path),
         None => return Some(json!({"error": "Name a source"}).to_string()),
     };
-    let limit = match a.get(3) {
-        Some(flag) if flag == "--frames" => match a.get(4).and_then(|v| v.parse::<usize>().ok()) {
-            Some(count) if count > 0 => count,
-            _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
-        },
-        _ => 600,
-    };
+    let mut limit = 600;
+    let mut reference_path = None;
+    let mut index = 3;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--frames" => {
+                limit = match a.get(index + 1).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(count) if count > 0 => count,
+                    _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
+                };
+                index += 2;
+            }
+            "--re-encode-plan" => {
+                reference_path = match a.get(index + 1) {
+                    Some(path) => Some(PathBuf::from(path)),
+                    None => {
+                        return Some(json!({"error": "--re-encode-plan needs a reference"}).to_string())
+                    }
+                };
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
     let pictures = match pictures_of(&path, limit) {
         Ok(pictures) => pictures,
         Err(fault) => return Some(json!({"error": fault}).to_string()),
@@ -2623,21 +3111,33 @@ pub fn cli(a: &[String]) -> Option<String> {
             }
         }
     };
-    Some(
-        json!({
-            "label": facts.label,
-            "frames": facts.frames,
-            "size": [facts.width, facts.height],
-            "findings": facts.findings.iter().map(Finding::to_value).collect::<Vec<_>>(),
-            "receipt": receipt,
-            "review": verified.proposal.to_value(),
-            "review_receipt": verified.receipt().line(),
-            "source": match verified.source {
-                DecisionSource::Refined => "refined",
-                DecisionSource::Deterministic => "deterministic",
-            },
-            "fallback": verified.fallback,
-        })
-        .to_string(),
-    )
+    let mut value = json!({
+        "label": facts.label,
+        "frames": facts.frames,
+        "size": [facts.width, facts.height],
+        "findings": facts.findings.iter().map(Finding::to_value).collect::<Vec<_>>(),
+        "receipt": receipt,
+        "review": verified.proposal.to_value(),
+        "review_receipt": verified.receipt().line(),
+        "source": match verified.source {
+            DecisionSource::Refined => "refined",
+            DecisionSource::Deterministic => "deterministic",
+        },
+        "fallback": verified.fallback,
+    });
+    if let Some(reference_path) = reference_path {
+        let reference = match pictures_of(&reference_path, limit) {
+            Ok(pictures) => pictures,
+            Err(fault) => return Some(json!({"error": fault}).to_string()),
+        };
+        match re_encode_plan(&reference, &pictures, &settings, &Floor::default()) {
+            Ok(plan) => {
+                let plan_receipt = plan.receipt().line().to_owned();
+                value["re_encode_plan"] = plan.to_value();
+                value["re_encode_plan_receipt"] = json!(plan_receipt);
+            }
+            Err(fault) => return Some(json!({"error": fault}).to_string()),
+        }
+    }
+    Some(value.to_string())
 }
