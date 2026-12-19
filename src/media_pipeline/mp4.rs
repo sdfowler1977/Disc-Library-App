@@ -1214,6 +1214,20 @@ fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
         .map(|(_, (start, end))| &data[start..end])
 }
 
+/// Find a box among the children of a sample entry.
+///
+/// A visual sample entry carries seventy-eight bytes of its own before its
+/// children begin and an audio sample entry carries twenty-eight, so the
+/// children are read from that point rather than from the start of the
+/// entry.
+fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    let rest = body.get(offset..)?;
+    boxes(rest)
+        .into_iter()
+        .find(|(code, _)| code == fourcc)
+        .map(|(_, (start, end))| &rest[start..end])
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
@@ -1489,14 +1503,14 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     if &code == b"avc1" || &code == b"avc3" {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if let Some(avcc) = find_box(body, b"avcC") {
+        if let Some(avcc) = find_child_box(body, 78, b"avcC") {
             avcc_record = avcc.to_vec();
         }
     } else if &code == b"mp4a" || &code == b"ac-3" {
         is_ac3 = &code == b"ac-3";
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_box(body, b"esds") {
+        if let Some(esds) = find_child_box(body, 28, b"esds") {
             if let Some(asc) = find_audio_specific_config(esds) {
                 audio_specific_config = asc;
             }

@@ -1609,6 +1609,8 @@ mod tests {
             bsmod: 0,
             blocks: 6,
             coeffs: vec![vec![vec![0f64; 139]; 2]; 6],
+            exps: vec![vec![vec![0u8; 139]; 2]; 6],
+            bits: 0,
             crc1_ok: true,
             crc2_ok: true,
         };

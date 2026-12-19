@@ -2,6 +2,7 @@
 mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
+mod unified_pipeline;
 #[allow(dead_code)]
 mod audio_mastering;
 mod autopilot;
