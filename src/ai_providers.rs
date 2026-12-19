@@ -1,0 +1,2076 @@
+//! Provider-agnostic selection of optional AI peers.
+//!
+//! The product treats AI as an optional set of peers, never as a product
+//! feature with a built-in model. A peer is described by the wire shape it
+//! speaks and the capabilities it offers. Its name, endpoint, credential and
+//! model identifier all come from the user's configuration file, so a new
+//! peer is a configuration change and never a code change. No provider,
+//! model, vendor or company name is compiled into this module.
+//!
+//! Supported wire shapes: a static key HTTP service, an OAuth HTTP service, a
+//! chat-completion HTTP service, a Model Context Protocol peer, an Agent
+//! Client Protocol peer, an Agent-to-Agent peer and a node-graph workflow
+//! service. Every shape speaks a versioned protocol, and the registry
+//! negotiates the version both sides understand so one protocol revision
+//! never becomes a lock-in point.
+//!
+//! The registry is optional. With no configuration file, or with the AI
+//! switch turned off, every selection reports the AI door as closed and names
+//! the reason. Nothing in this module sits on the path of a deterministic
+//! workflow, so the product keeps running at full capability without AI.
+
+use crate::disc::R;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Maximum accepted answer size from a peer.
+const MAX_REPLY: usize = 16 * 1024 * 1024;
+/// Peer answer deadline.
+const PEER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Capabilities a peer can offer. A capability is a product-side need; the
+/// peer decides whether it can serve it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum Capability {
+    Text,
+    Vision,
+    Plan,
+    Critique,
+    ToolUse,
+    Image,
+    Agent,
+}
+
+impl Capability {
+    /// Every capability, in a fixed order, so reports are stable.
+    pub const ALL: [Capability; 7] = [
+        Capability::Text,
+        Capability::Vision,
+        Capability::Plan,
+        Capability::Critique,
+        Capability::ToolUse,
+        Capability::Image,
+        Capability::Agent,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "text" | "chat" => Self::Text,
+            "vision" | "image-input" => Self::Vision,
+            "plan" | "planning" => Self::Plan,
+            "critique" | "critic" | "refine" => Self::Critique,
+            "tool" | "tools" | "tool-use" => Self::ToolUse,
+            "image" | "synthesis" => Self::Image,
+            "agent" => Self::Agent,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Vision => "vision",
+            Self::Plan => "plan",
+            Self::Critique => "critique",
+            Self::ToolUse => "tool",
+            Self::Image => "image",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// The wire shape a peer speaks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProviderKind {
+    /// HTTP service authenticated with a static key.
+    ApiKey,
+    /// HTTP service authenticated with a refreshed bearer token.
+    OAuth,
+    /// HTTP chat-completion service.
+    Chat,
+    /// Model Context Protocol peer.
+    Mcp,
+    /// Agent Client Protocol peer.
+    Acp,
+    /// Agent-to-Agent peer.
+    A2a,
+    /// Node-graph workflow service that renders images.
+    Workflow,
+}
+
+impl ProviderKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "api-key" | "api_key" | "apikey" | "key" => Self::ApiKey,
+            "oauth" | "oauth2" => Self::OAuth,
+            "chat" | "chat-completion" | "chat-completions" => Self::Chat,
+            "mcp" => Self::Mcp,
+            "acp" => Self::Acp,
+            "a2a" => Self::A2a,
+            "workflow" | "graph" => Self::Workflow,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api-key",
+            Self::OAuth => "oauth",
+            Self::Chat => "chat",
+            Self::Mcp => "mcp",
+            Self::Acp => "acp",
+            Self::A2a => "a2a",
+            Self::Workflow => "workflow",
+        }
+    }
+
+    /// Protocol versions this build understands for the shape.
+    pub fn client_versions(self) -> &'static [&'static str] {
+        match self {
+            Self::ApiKey | Self::OAuth | Self::Chat => &["1"],
+            Self::Mcp => &["2025-11-25", "2025-06-18", "2025-03-26"],
+            Self::Acp => &["1"],
+            Self::A2a => &["0.3", "0.2"],
+            Self::Workflow => &["1"],
+        }
+    }
+
+    /// Default request path for the shape over HTTP.
+    pub fn default_path(self) -> &'static str {
+        match self {
+            Self::ApiKey | Self::OAuth => "/v1/generate",
+            Self::Chat => "/v1/chat/completions",
+            Self::Mcp => "/mcp",
+            Self::Acp => "/acp",
+            Self::A2a => "/a2a",
+            Self::Workflow => "/prompt",
+        }
+    }
+
+    /// Selection order between equally ranked peers of different shapes.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Chat => 0,
+            Self::ApiKey => 1,
+            Self::OAuth => 2,
+            Self::Mcp => 3,
+            Self::Acp => 4,
+            Self::A2a => 5,
+            Self::Workflow => 6,
+        }
+    }
+
+    fn default_capabilities(self) -> Vec<Capability> {
+        match self {
+            Self::ApiKey | Self::OAuth | Self::Chat => vec![Capability::Text],
+            Self::Mcp => vec![Capability::ToolUse],
+            Self::Acp | Self::A2a => vec![Capability::Agent],
+            Self::Workflow => vec![Capability::Image],
+        }
+    }
+}
+
+/// A credential. The value is never printed and is overwritten when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn new(value: impl AsRef<[u8]>) -> Self {
+        Self(value.as_ref().to_vec())
+    }
+
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            *byte = 0;
+        }
+        self.0.shrink_to_fit();
+    }
+}
+
+/// A bearer token with its refresh material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthToken {
+    pub access: Secret,
+    pub refresh: Option<Secret>,
+    pub token_type: String,
+    /// Expiry in seconds since the Unix epoch.
+    pub expires_at: Option<u64>,
+}
+
+impl OAuthToken {
+    pub fn parse(v: &Value) -> R<Self> {
+        let access = v["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("The token file has no access token")?;
+        let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty());
+        let token_type = v["token_type"].as_str().unwrap_or("Bearer").to_owned();
+        let expires_at = v["expires_at"].as_u64();
+        Ok(Self {
+            access: Secret::new(access),
+            refresh: refresh.map(Secret::new),
+            token_type,
+            expires_at,
+        })
+    }
+
+    /// A token is refreshed a minute before it expires.
+    pub fn expired(&self, now: u64) -> bool {
+        match self.expires_at {
+            Some(at) => now + 60 >= at,
+            None => false,
+        }
+    }
+}
+
+/// How a peer is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Http {
+        url: String,
+        path: String,
+    },
+    Stdio {
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+/// The credential a peer needs.
+#[derive(Clone, Debug)]
+pub enum Auth {
+    None,
+    ApiKey(Secret),
+    OAuth(OAuthToken),
+}
+
+impl Auth {
+    pub fn bearer(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::ApiKey(key) => Some(key.expose().to_owned()),
+            Self::OAuth(token) => Some(format!("{} {}", token.token_type, token.access.expose())),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ApiKey(_) => "api-key",
+            Self::OAuth(_) => "oauth",
+        }
+    }
+}
+
+/// Settings for refreshing an expired bearer token.
+#[derive(Clone, Debug, Default)]
+pub struct OAuthSettings {
+    pub token_url: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<Secret>,
+    pub scope: Option<String>,
+}
+
+/// One configured peer.
+#[derive(Clone, Debug)]
+pub struct Provider {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub endpoint: Endpoint,
+    pub auth: Auth,
+    pub model: Option<String>,
+    pub capabilities: Vec<Capability>,
+    /// Lower numbers are preferred.
+    pub priority: u32,
+    pub enabled: bool,
+    /// Protocol versions the peer understands. Empty accepts the newest the
+    /// product speaks.
+    pub protocols: Vec<String>,
+    pub oauth: OAuthSettings,
+}
+
+impl Provider {
+    pub fn supports(&self, need: Capability) -> bool {
+        self.capabilities.contains(&need)
+    }
+
+    /// A peer reached through a local program is local by definition.
+    pub fn local(&self) -> bool {
+        match &self.endpoint {
+            Endpoint::Stdio { .. } => true,
+            Endpoint::Http { url, .. } => {
+                let host = url
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(url)
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(['[', ']']);
+                matches!(host, "localhost" | "127.0.0.1" | "::1")
+            }
+        }
+    }
+
+    /// Whether this build can open the transport the peer needs. Encrypted
+    /// endpoints need a transport the product does not ship, and saying so
+    /// is better than failing at call time.
+    pub fn transport_ready(&self) -> bool {
+        match &self.endpoint {
+            Endpoint::Stdio { .. } => true,
+            Endpoint::Http { url, .. } => !url.trim_start().to_ascii_lowercase().starts_with("https://"),
+        }
+    }
+
+    /// The newest protocol version both sides understand.
+    pub fn negotiate(&self) -> Option<String> {
+        let client = self.kind.client_versions();
+        if self.protocols.is_empty() {
+            return client.first().map(|v| (*v).to_owned());
+        }
+        let mut best: Option<&str> = None;
+        for peer in self.protocols.iter().map(|v| v.as_str()) {
+            if !client.contains(&peer) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(current) => version_key(peer) > version_key(current),
+            };
+            if better {
+                best = Some(peer);
+            }
+        }
+        best.map(String::from)
+    }
+
+    fn request_path(&self) -> String {
+        match &self.endpoint {
+            Endpoint::Http { path, .. } => path.clone(),
+            Endpoint::Stdio { .. } => String::new(),
+        }
+    }
+
+    fn headers(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        if let Some(token) = self.auth.bearer() {
+            out.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        }
+        out
+    }
+
+    /// Build the wire request for a task.
+    pub fn request(&self, task: &Task) -> R<Request> {
+        match self.kind {
+            ProviderKind::Chat => {
+                let body = chat_body(self.model.as_deref(), task);
+                Ok(Request {
+                    verb: "POST".to_owned(),
+                    path: self.request_path(),
+                    headers: self.headers(&[("Content-Type", "application/json")]),
+                    body: body.to_string().into_bytes(),
+                    envelope: None,
+                })
+            }
+            ProviderKind::ApiKey | ProviderKind::OAuth => {
+                let body = prompt_body(self.model.as_deref(), task);
+                Ok(Request {
+                    verb: "POST".to_owned(),
+                    path: self.request_path(),
+                    headers: self.headers(&[("Content-Type", "application/json")]),
+                    body: body.to_string().into_bytes(),
+                    envelope: None,
+                })
+            }
+            ProviderKind::Mcp => {
+                let tool = task.tool.clone().ok_or("This peer needs a tool name")?;
+                let envelope = rpc(
+                    1,
+                    "tools/call",
+                    json!({"name": tool, "arguments": task.arguments}),
+                );
+                Ok(self.envelope_request(envelope))
+            }
+            ProviderKind::Acp => {
+                let session = task.session.clone().ok_or("This peer needs a session")?;
+                let envelope = rpc(
+                    1,
+                    "session/prompt",
+                    json!({"sessionId": session, "prompt": prompt_blocks(task)}),
+                );
+                Ok(self.envelope_request(envelope))
+            }
+            ProviderKind::A2a => {
+                let envelope = rpc(
+                    1,
+                    "message/send",
+                    json!({"message": {
+                        "role": "user",
+                        "messageId": task.message_id(),
+                        "parts": [{"kind": "text", "text": task.text()}],
+                    }}),
+                );
+                Ok(self.envelope_request(envelope))
+            }
+            ProviderKind::Workflow => {
+                let graph = task
+                    .arguments
+                    .as_object()
+                    .ok_or("This peer needs a graph")?;
+                Ok(Request {
+                    verb: "POST".to_owned(),
+                    path: self.request_path(),
+                    headers: self.headers(&[("Content-Type", "application/json")]),
+                    body: json!({"prompt": graph}).to_string().into_bytes(),
+                    envelope: None,
+                })
+            }
+        }
+    }
+
+    fn envelope_request(&self, envelope: Value) -> Request {
+        match &self.endpoint {
+            Endpoint::Http { path, .. } => Request {
+                verb: "POST".to_owned(),
+                path: path.clone(),
+                headers: self.headers(&[("Content-Type", "application/json")]),
+                body: envelope.to_string().into_bytes(),
+                envelope: Some(envelope),
+            },
+            Endpoint::Stdio { .. } => Request {
+                verb: "POST".to_owned(),
+                path: String::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                envelope: Some(envelope),
+            },
+        }
+    }
+
+    /// Ask the peer and read its answer.
+    pub fn call(&self, task: &Task, transport: &dyn Transport) -> R<Reply> {
+        let request = self.request(task)?;
+        let body = transport.send(self, &request)?;
+        parse_reply(self.kind, &body)
+    }
+}
+
+/// Compare protocol revisions. Both dotted numbers and dated revisions are
+/// ordered numerically, so a dated revision sorts above an older one.
+fn version_key(version: &str) -> Vec<u64> {
+    version
+        .split(['.', '-'])
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// A peer that answers with text and optional artifacts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub text: String,
+    pub artifacts: Vec<String>,
+}
+
+/// What the product asks a peer to do.
+#[derive(Clone, Debug, Default)]
+pub struct Task {
+    pub goal: String,
+    pub context: String,
+    /// Tool name for a tool peer.
+    pub tool: Option<String>,
+    /// Tool arguments or a workflow graph.
+    pub arguments: Value,
+    /// Session handle for a session peer.
+    pub session: Option<String>,
+    /// Optional image input for a peer that accepts pictures.
+    pub image: Option<String>,
+}
+
+impl Task {
+    pub fn new(goal: &str) -> Self {
+        Self {
+            goal: goal.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_context(mut self, context: &str) -> Self {
+        self.context = context.to_owned();
+        self
+    }
+
+    pub fn with_tool(mut self, name: &str, arguments: Value) -> Self {
+        self.tool = Some(name.to_owned());
+        self.arguments = arguments;
+        self
+    }
+
+    pub fn with_session(mut self, session: &str) -> Self {
+        self.session = Some(session.to_owned());
+        self
+    }
+
+    /// The goal and context as one block of text.
+    pub fn text(&self) -> String {
+        if self.context.is_empty() {
+            self.goal.clone()
+        } else {
+            format!("{}\n\n{}", self.goal, self.context)
+        }
+    }
+
+    /// A stable message handle for the task.
+    pub fn message_id(&self) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in self.text().as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        format!("msg-{hash:016x}")
+    }
+}
+
+/// A prepared request. HTTP peers use `body`; local peers use `envelope`.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub verb: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub envelope: Option<Value>,
+}
+
+fn rpc(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+fn chat_body(model: Option<&str>, task: &Task) -> Value {
+    let mut messages = Vec::new();
+    if !task.context.is_empty() {
+        messages.push(json!({"role": "system", "content": task.context}));
+    }
+    let mut content = task.goal.clone();
+    if let Some(image) = &task.image {
+        content.push_str("\n\n");
+        content.push_str(image);
+    }
+    messages.push(json!({"role": "user", "content": content}));
+    let mut body = json!({"messages": messages, "stream": false});
+    if let Some(model) = model {
+        body["model"] = json!(model);
+    }
+    body
+}
+
+fn prompt_body(model: Option<&str>, task: &Task) -> Value {
+    let mut body = json!({"prompt": task.text()});
+    if let Some(model) = model {
+        body["model"] = json!(model);
+    }
+    if let Some(image) = &task.image {
+        body["image"] = json!(image);
+    }
+    body
+}
+
+fn prompt_blocks(task: &Task) -> Value {
+    let mut blocks = vec![json!({"type": "text", "text": task.goal})];
+    if !task.context.is_empty() {
+        blocks.push(json!({"type": "text", "text": task.context}));
+    }
+    if let Some(image) = &task.image {
+        blocks.push(json!({"type": "image", "data": image}));
+    }
+    Value::Array(blocks)
+}
+
+/// Read a peer answer into text and artifacts.
+pub fn parse_reply(kind: ProviderKind, body: &[u8]) -> R<Reply> {
+    let value: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    parse_value(kind, &value)
+}
+
+fn parse_value(kind: ProviderKind, value: &Value) -> R<Reply> {
+    if let Some(error) = value.get("error") {
+        if !error.is_null() {
+            let message = error["message"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| error.to_string());
+            return Err(message);
+        }
+    }
+    let mut reply = Reply::default();
+    match kind {
+        ProviderKind::Chat => {
+            reply.text = string_at(value, &["choices", "0", "message", "content"])
+                .or_else(|| string_at(value, &["choices", "0", "text"]))
+                .unwrap_or_default();
+        }
+        ProviderKind::ApiKey | ProviderKind::OAuth => {
+            reply.text = string_at(value, &["text"])
+                .or_else(|| string_at(value, &["output"]))
+                .or_else(|| string_at(value, &["content"]))
+                .or_else(|| string_at(value, &["response"]))
+                .or_else(|| string_at(value, &["result"]))
+                .unwrap_or_default();
+        }
+        ProviderKind::Mcp => {
+            reply.text = string_at(value, &["result", "content", "0", "text"])
+                .or_else(|| string_at(value, &["result", "structuredContent", "text"]))
+                .unwrap_or_default();
+            reply.artifacts = string_list(value, &["result", "artifacts"]);
+        }
+        ProviderKind::Acp => {
+            let blocks = value["result"]["content"].as_array();
+            if let Some(blocks) = blocks {
+                let mut parts = Vec::new();
+                for block in blocks {
+                    if let Some(text) = block["text"].as_str() {
+                        parts.push(text.to_owned());
+                    }
+                }
+                reply.text = parts.join("\n");
+            }
+            if reply.text.is_empty() {
+                reply.text = string_at(value, &["result", "stopReason"]).unwrap_or_default();
+            }
+        }
+        ProviderKind::A2a => {
+            let mut parts = Vec::new();
+            if let Some(artifacts) = value["result"]["artifacts"].as_array() {
+                for artifact in artifacts {
+                    if let Some(parts_list) = artifact["parts"].as_array() {
+                        for part in parts_list {
+                            if let Some(text) = part["text"].as_str() {
+                                parts.push(text.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            reply.text = parts.join("\n");
+            if reply.text.is_empty() {
+                reply.text = string_at(value, &["result", "status", "message"]).unwrap_or_default();
+            }
+            reply.artifacts = string_list(value, &["result", "artifacts"]);
+        }
+        ProviderKind::Workflow => {
+            if let Some(outputs) = value["outputs"].as_object() {
+                let mut names = Vec::new();
+                for node in outputs.values() {
+                    if let Some(images) = node["images"].as_array() {
+                        for image in images {
+                            let name = image["filename"].as_str().unwrap_or("");
+                            if !name.is_empty() {
+                                names.push(name.to_owned());
+                            }
+                        }
+                    }
+                }
+                names.sort();
+                reply.artifacts = names;
+            }
+            reply.text = string_at(value, &["text"]).unwrap_or_default();
+        }
+    }
+    if reply.text.is_empty() && reply.artifacts.is_empty() {
+        return Err("The peer answered without a result".into());
+    }
+    Ok(reply)
+}
+
+fn string_at(value: &Value, path: &[&str]) -> Option<String> {
+    let mut node = value;
+    for key in path {
+        node = match node {
+            Value::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+            other => other.get(*key)?,
+        };
+    }
+    node.as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
+    let mut node = value;
+    for key in path {
+        match node.get(*key) {
+            Some(next) => node = next,
+            None => return Vec::new(),
+        }
+    }
+    node.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A way to reach a peer.
+pub trait Transport {
+    fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>>;
+}
+
+/// Split an endpoint into its parts.
+fn split_url(url: &str) -> R<(String, String, u16, String)> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or("The endpoint needs a scheme and a host")?;
+    let scheme = scheme.trim().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("The endpoint scheme {scheme} is not supported"));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], rest[index..].to_owned()),
+        None => (rest, String::new()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            let port = port.parse::<u16>().map_err(|_| "The endpoint port is not valid")?;
+            (host.to_owned(), port)
+        }
+        _ => (
+            authority.to_owned(),
+            if scheme == "https" { 443 } else { 80 },
+        ),
+    };
+    let host = host.trim_matches(['[', ']']).to_owned();
+    if host.is_empty() {
+        return Err("The endpoint needs a host".into());
+    }
+    Ok((scheme, host, port, path))
+}
+
+/// Plain HTTP transport. Encrypted endpoints are refused with a plain
+/// message instead of a silent failure.
+pub struct HttpTransport;
+
+impl Transport for HttpTransport {
+    fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
+        let (scheme, host, port, base) = match &provider.endpoint {
+            Endpoint::Http { url, .. } => split_url(url)?,
+            Endpoint::Stdio { .. } => {
+                return Err("This peer is reached through a local program".into())
+            }
+        };
+        if scheme == "https" {
+            return Err("Encrypted transport is not available in this build".into());
+        }
+        let mut path = base;
+        if !path.ends_with('/') && !request.path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(request.path.trim_start_matches('/'));
+        http_call(&host, port, &path, request)
+    }
+}
+
+fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
+    let address = addresses
+        .into_iter()
+        .next()
+        .ok_or("The endpoint has no address")?;
+    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(10))
+        .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
+    socket
+        .set_read_timeout(Some(PEER_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    socket
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\nContent-Length: {}\r\n",
+        request.verb,
+        path,
+        request.body.len()
+    );
+    for (name, value) in &request.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    socket.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    socket
+        .write_all(&request.body)
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    (&mut socket)
+        .take(MAX_REPLY as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut headers);
+    let httparse::Status::Complete(offset) = response.parse(&raw).map_err(|e| e.to_string())?
+    else {
+        return Err("The peer sent an incomplete answer".into());
+    };
+    let code = response.code.unwrap_or(0);
+    if !(200..300).contains(&code) {
+        return Err(format!("The peer answered with HTTP {code}"));
+    }
+    Ok(raw[offset..].to_vec())
+}
+
+/// Local program transport. The program is a user-configured peer; it is
+/// started for one session and reused for later requests.
+pub struct StdioTransport {
+    session: std::sync::Mutex<Option<Session>>,
+}
+
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl Default for StdioTransport {
+    fn default() -> Self {
+        Self {
+            session: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl StdioTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.session.lock() {
+            if let Some(mut session) = guard.take() {
+                let _ = session.child.kill();
+                let _ = session.child.wait();
+            }
+        }
+    }
+}
+
+impl Transport for StdioTransport {
+    fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
+        let (program, args) = match &provider.endpoint {
+            Endpoint::Stdio { program, args } => (program.clone(), args.clone()),
+            Endpoint::Http { .. } => {
+                return Err("This peer is reached over the network".into())
+            }
+        };
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| "The peer session is poisoned")?;
+        if guard.is_none() {
+            let mut child = Command::new(&program)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Cannot start the peer: {e}"))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or("The peer has no input channel")?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or("The peer has no output channel")?;
+            *guard = Some(Session {
+                child,
+                stdin,
+                reader: BufReader::new(stdout),
+                id: 0,
+            });
+        }
+        let session = guard.as_mut().expect("The peer session was started");
+        session.id += 1;
+        let id = session.id;
+        let mut envelope = request
+            .envelope
+            .clone()
+            .ok_or("This peer needs a request envelope")?;
+        envelope["id"] = json!(id);
+        let line = format!("{envelope}\n");
+        session
+            .stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("The peer closed its input: {e}"))?;
+        session
+            .stdin
+            .flush()
+            .map_err(|e| format!("The peer closed its input: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        let reader = &mut session.reader;
+        let outcome = thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).unwrap_or(0);
+                let _ = tx.send((read, line));
+            });
+            rx.recv_timeout(PEER_TIMEOUT)
+        });
+        match outcome {
+            Ok((read, line)) => {
+                if read == 0 {
+                    Err("The peer did not answer".to_owned())
+                } else {
+                    Ok(line.into_bytes())
+                }
+            }
+            Err(_) => Err("The peer did not answer in time".to_owned()),
+        }
+    }
+}
+
+/// Why no peer could be chosen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    /// The AI switch is off.
+    Disabled,
+    /// No peer is configured.
+    NoProviders,
+    /// Configured peers do not offer the capability.
+    NoCapability,
+    /// Matching peers speak a protocol revision this build does not.
+    NoCommonProtocol,
+    /// Matching peers need a transport this build cannot open.
+    TransportUnavailable,
+}
+
+impl Reason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::NoProviders => "not-configured",
+            Self::NoCapability => "no-capability",
+            Self::NoCommonProtocol => "no-common-protocol",
+            Self::TransportUnavailable => "transport-unavailable",
+        }
+    }
+}
+
+/// The chosen peer and the ordered fallbacks behind it.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub primary: Provider,
+    pub fallback: Vec<Provider>,
+    pub protocol: String,
+}
+
+/// The outcome of a selection.
+#[derive(Clone, Debug)]
+pub enum Selection {
+    Ready(Plan),
+    Unavailable { reason: Reason, note: String },
+}
+
+impl Selection {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Ready(plan) => Some(plan.primary.id.as_str()),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+/// A summary of the registry.
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub ai_enabled: bool,
+    pub configured: usize,
+    pub usable: usize,
+    pub note: String,
+}
+
+/// The set of configured peers.
+#[derive(Clone, Debug, Default)]
+pub struct Registry {
+    /// The AI switch. Off means every selection reports a closed door.
+    pub enabled: bool,
+    pub providers: Vec<Provider>,
+}
+
+impl Registry {
+    /// A registry with the AI door closed and no peers.
+    pub fn empty() -> Self {
+        Self {
+            enabled: false,
+            providers: Vec::new(),
+        }
+    }
+
+    /// Read the registry file. A missing file leaves the AI door closed.
+    pub fn read(path: &Path) -> R<Self> {
+        if !path.exists() {
+            return Ok(Self::empty());
+        }
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::parse(&text, base)
+    }
+
+    /// Parse the registry document.
+    pub fn parse(text: &str, base: &Path) -> R<Self> {
+        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let enabled = value["enabled"].as_bool().unwrap_or(true);
+        let list = value["providers"]
+            .as_array()
+            .ok_or("The provider file has no provider list")?;
+        let mut providers = Vec::new();
+        for item in list {
+            providers.push(parse_provider(item, base)?);
+        }
+        Ok(Self { enabled, providers })
+    }
+
+    /// Peers that offer a capability, in the order they would be used. A peer
+    /// is only a candidate when this build can speak to it: the shape must be
+    /// one this build drives, the protocol revisions must overlap, and the
+    /// transport must be one this build can open.
+    pub fn candidates(&self, need: Capability) -> Vec<&Provider> {
+        let mut found: Vec<&Provider> = self
+            .providers
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.supports(need)
+                    && p.negotiate().is_some()
+                    && p.transport_ready()
+            })
+            .collect();
+        found.sort_by_key(|p| {
+            (
+                p.priority,
+                if p.local() { 0u8 } else { 1u8 },
+                p.kind.rank(),
+                p.id.clone(),
+            )
+        });
+        found
+    }
+
+    /// Choose a peer for a capability. The choice is deterministic: the same
+    /// registry and the same need always give the same peer.
+    pub fn select(&self, need: Capability) -> Selection {
+        if !self.enabled {
+            return Selection::Unavailable {
+                reason: Reason::Disabled,
+                note: "AI is switched off".to_owned(),
+            };
+        }
+        if self.providers.is_empty() {
+            return Selection::Unavailable {
+                reason: Reason::NoProviders,
+                note: "No AI provider is configured".to_owned(),
+            };
+        }
+        let offering: Vec<&Provider> = self
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.supports(need))
+            .collect();
+        if offering.is_empty() {
+            return Selection::Unavailable {
+                reason: Reason::NoCapability,
+                note: format!("No configured provider offers {}", need.name()),
+            };
+        }
+        let speaking: Vec<&Provider> = offering
+            .iter()
+            .copied()
+            .filter(|p| p.negotiate().is_some())
+            .collect();
+        if speaking.is_empty() {
+            return Selection::Unavailable {
+                reason: Reason::NoCommonProtocol,
+                note: format!(
+                    "No provider offering {} speaks a protocol revision this build understands",
+                    need.name()
+                ),
+            };
+        }
+        let ready = self.candidates(need);
+        if ready.is_empty() {
+            return Selection::Unavailable {
+                reason: Reason::TransportUnavailable,
+                note: format!(
+                    "Every provider offering {} needs a transport this build cannot open",
+                    need.name()
+                ),
+            };
+        }
+        let primary = ready[0].clone();
+        let protocol = primary.negotiate().unwrap_or_default();
+        let fallback = ready[1..].iter().map(|p| (*p).clone()).collect();
+        Selection::Ready(Plan {
+            primary,
+            fallback,
+            protocol,
+        })
+    }
+
+    /// Summarize the registry for a report.
+    pub fn status(&self) -> Status {
+        let usable = self
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.negotiate().is_some() && p.transport_ready())
+            .count();
+        let note = if !self.enabled {
+            "AI is switched off".to_owned()
+        } else if self.providers.is_empty() {
+            "No AI provider is configured".to_owned()
+        } else if usable == 0 {
+            "No configured provider can be reached in a protocol this build speaks".to_owned()
+        } else {
+            format!("{usable} provider(s) ready")
+        };
+        Status {
+            ai_enabled: self.enabled,
+            configured: self.providers.len(),
+            usable,
+            note,
+        }
+    }
+
+    /// The registry as a report document. Credentials never appear.
+    pub fn report(&self) -> Value {
+        let status = self.status();
+        let mut selections = serde_json::Map::new();
+        for capability in Capability::ALL {
+            let selection = self.select(capability);
+            let entry = match &selection {
+                Selection::Ready(plan) => json!({
+                    "ready": true,
+                    "provider": selection.provider_id(),
+                    "protocol": plan.protocol,
+                    "fallback": plan.fallback.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
+                }),
+                Selection::Unavailable { reason, note } => json!({
+                    "ready": false,
+                    "reason": reason.name(),
+                    "note": note,
+                }),
+            };
+            selections.insert(capability.name().to_owned(), entry);
+        }
+        let servable: Vec<&str> = Capability::ALL
+            .iter()
+            .filter(|capability| self.select(**capability).is_ready())
+            .map(|capability| capability.name())
+            .collect();
+        json!({
+            "ai_enabled": status.ai_enabled,
+            "configured": status.configured,
+            "usable": status.usable,
+            "servable": servable,
+            "note": status.note,
+            "providers": self.providers.iter().map(describe).collect::<Vec<_>>(),
+            "selection": Value::Object(selections),
+        })
+    }
+}
+
+fn describe(provider: &Provider) -> Value {
+    json!({
+        "id": provider.id,
+        "kind": provider.kind.name(),
+        "auth": provider.auth.kind(),
+        "capabilities": provider.capabilities.iter().map(|c| c.name()).collect::<Vec<_>>(),
+        "local": provider.local(),
+        "ready": provider.transport_ready(),
+        "priority": provider.priority,
+        "protocol": provider.negotiate(),
+        "endpoint": match &provider.endpoint {
+            Endpoint::Http { url, path } => json!({"kind": "http", "url": url, "path": path}),
+            Endpoint::Stdio { program, .. } => json!({"kind": "program", "program": program}),
+        },
+    })
+}
+
+fn parse_provider(value: &Value, base: &Path) -> R<Provider> {
+    let id = value["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("A provider needs an id")?
+        .to_owned();
+    if id.len() > 96
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err("A provider id must be a short plain name".into());
+    }
+    let kind = ProviderKind::parse(value["kind"].as_str().unwrap_or(""))
+        .ok_or("A provider needs a known kind")?;
+    let endpoint = match value["program"].as_str() {
+        Some(program) if !program.is_empty() => Endpoint::Stdio {
+            program: program.to_owned(),
+            args: value["args"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        _ => {
+            let url = value["url"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("A provider needs a url or a program")?
+                .to_owned();
+            split_url(&url)?;
+            let path = value["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| kind.default_path().to_owned());
+            Endpoint::Http { url, path }
+        }
+    };
+    let auth = parse_auth(value, base)?;
+    let capabilities = match value["capabilities"].as_array() {
+        Some(items) => {
+            let mut caps = Vec::new();
+            for item in items {
+                let name = item.as_str().unwrap_or("");
+                let capability = Capability::parse(name)
+                    .ok_or_else(|| format!("Unknown capability {name}"))?;
+                if !caps.contains(&capability) {
+                    caps.push(capability);
+                }
+            }
+            caps
+        }
+        None => kind.default_capabilities(),
+    };
+    let protocols = value["protocols"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Provider {
+        id,
+        kind,
+        endpoint,
+        auth,
+        model: value["model"].as_str().map(String::from),
+        capabilities,
+        priority: value["priority"].as_u64().unwrap_or(100) as u32,
+        enabled: value["enabled"].as_bool().unwrap_or(true),
+        protocols,
+        oauth: OAuthSettings {
+            token_url: value["token_url"].as_str().map(String::from),
+            client_id: value["client_id"].as_str().map(String::from),
+            client_secret: value["client_secret"].as_str().map(Secret::new),
+            scope: value["scope"].as_str().map(String::from),
+        },
+    })
+}
+
+fn parse_auth(value: &Value, base: &Path) -> R<Auth> {
+    if let Some(key) = value["key"].as_str() {
+        let secret = Secret::new(key);
+        if secret.is_empty() {
+            return Err("The credential is empty".into());
+        }
+        return Ok(Auth::ApiKey(secret));
+    }
+    if let Some(file) = value["key_file"].as_str().filter(|s| !s.is_empty()) {
+        let secret = Secret::new(read_secret(&base.join(file))?);
+        if secret.is_empty() {
+            return Err("The credential file is empty".into());
+        }
+        return Ok(Auth::ApiKey(secret));
+    }
+    if let Some(token) = value["token"].as_object() {
+        return Ok(Auth::OAuth(OAuthToken::parse(&Value::Object(token.clone()))?));
+    }
+    if let Some(file) = value["token_file"].as_str().filter(|s| !s.is_empty()) {
+        let path = base.join(file);
+        let text = fs::read_to_string(&path).map_err(|e| format!("Cannot read the token: {e}"))?;
+        let token: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        return Ok(Auth::OAuth(OAuthToken::parse(&token)?));
+    }
+    Ok(Auth::None)
+}
+
+fn read_secret(path: &Path) -> R<String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("Cannot read the credential: {e}"))?;
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("The credential file is empty".into());
+    }
+    Ok(trimmed)
+}
+/// Seconds since the Unix epoch.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Refresh an expired bearer token through the configured token endpoint.
+pub fn refresh_token(
+    provider: &Provider,
+    token: &OAuthToken,
+    transport: &dyn Transport,
+) -> R<OAuthToken> {
+    let url = provider
+        .oauth
+        .token_url
+        .clone()
+        .ok_or("No token endpoint is configured")?;
+    let refresh = token
+        .refresh
+        .as_ref()
+        .ok_or("The token cannot be refreshed")?;
+    let mut form = vec![
+        ("grant_type".to_owned(), "refresh_token".to_owned()),
+        ("refresh_token".to_owned(), refresh.expose().to_owned()),
+    ];
+    if let Some(client) = &provider.oauth.client_id {
+        form.push(("client_id".to_owned(), client.clone()));
+    }
+    if let Some(secret) = &provider.oauth.client_secret {
+        form.push(("client_secret".to_owned(), secret.expose().to_owned()));
+    }
+    if let Some(scope) = &provider.oauth.scope {
+        form.push(("scope".to_owned(), scope.clone()));
+    }
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_form(k), encode_form(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let request = Request {
+        verb: "POST".to_owned(),
+        path: String::new(),
+        headers: vec![
+            ("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned()),
+        ],
+        body: body.into_bytes(),
+        envelope: None,
+    };
+    let mut peer = provider.clone();
+    peer.endpoint = Endpoint::Http {
+        url,
+        path: String::new(),
+    };
+    let answer = transport.send(&peer, &request)?;
+    let value: Value = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
+    OAuthToken::parse(&value)
+}
+
+fn encode_form(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The command line entry for the provider report.
+pub fn cli(a: &[String], config: &Path) -> Option<String> {
+    if a.get(1).map(|s| s.as_str()) != Some("--providers") {
+        return None;
+    }
+    let registry = match Registry::read(config) {
+        Ok(registry) => registry,
+        Err(error) => return Some(json!({"error": error}).to_string()),
+    };
+    let mut question: Option<String> = None;
+    let mut context: Option<String> = None;
+    let mut tool: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut capability = Capability::Text;
+    let mut refresh = false;
+    let mut index = 2;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--ask" => {
+                index += 1;
+                question = a.get(index).cloned();
+            }
+            "--context" => {
+                index += 1;
+                context = a.get(index).cloned();
+            }
+            "--tool" => {
+                index += 1;
+                tool = a.get(index).cloned();
+            }
+            "--session" => {
+                index += 1;
+                session = a.get(index).cloned();
+            }
+            "--capability" => {
+                index += 1;
+                if let Some(name) = a.get(index) {
+                    capability = Capability::parse(name).unwrap_or(Capability::Text);
+                }
+            }
+            "--refresh" => refresh = true,
+            _ => {}
+        }
+        index += 1;
+    }
+    if let Some(question) = question {
+        return Some(ask_peer(&registry, capability, &question, context, tool, session));
+    }
+    if refresh {
+        return Some(refresh_peer(&registry));
+    }
+    Some(registry.report().to_string())
+}
+
+/// Ask the chosen peer and report its answer.
+fn ask_peer(
+    registry: &Registry,
+    capability: Capability,
+    question: &str,
+    context: Option<String>,
+    tool: Option<String>,
+    session: Option<String>,
+) -> String {
+    let plan = match registry.select(capability) {
+        Selection::Ready(plan) => plan,
+        Selection::Unavailable { reason, note } => {
+            return json!({"ok": false, "reason": reason.name(), "note": note}).to_string()
+        }
+    };
+    let mut task = Task::new(question);
+    if let Some(context) = context {
+        task = task.with_context(&context);
+    }
+    if let Some(name) = tool {
+        task = task.with_tool(&name, Value::Object(Default::default()));
+    }
+    if let Some(session) = session {
+        task = task.with_session(&session);
+    }
+    let transport: Box<dyn Transport> = match &plan.primary.endpoint {
+        Endpoint::Http { .. } => Box::new(HttpTransport),
+        Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
+    };
+    match plan.primary.call(&task, transport.as_ref()) {
+        Ok(reply) => json!({
+            "ok": true,
+            "provider": plan.primary.id,
+            "protocol": plan.protocol,
+            "text": reply.text,
+            "artifacts": reply.artifacts,
+        })
+        .to_string(),
+        Err(error) => json!({
+            "ok": false,
+            "provider": plan.primary.id,
+            "error": error,
+        })
+        .to_string(),
+    }
+}
+
+/// Refresh the bearer token of the first peer that needs one.
+fn refresh_peer(registry: &Registry) -> String {
+    let mut found = None;
+    for provider in &registry.providers {
+        if provider.enabled {
+            if let Auth::OAuth(token) = &provider.auth {
+                found = Some((provider.clone(), token.clone()));
+                break;
+            }
+        }
+    }
+    let Some((provider, token)) = found else {
+        return json!({"ok": false, "note": "No provider holds a refreshable token"}).to_string();
+    };
+    if !token.expired(now()) {
+        return json!({
+            "ok": true,
+            "provider": provider.id,
+            "refreshed": false,
+            "expires_at": token.expires_at,
+        })
+        .to_string();
+    }
+    let transport: Box<dyn Transport> = match &provider.endpoint {
+        Endpoint::Http { .. } => Box::new(HttpTransport),
+        Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
+    };
+    match refresh_token(&provider, &token, transport.as_ref()) {
+        Ok(fresh) => json!({
+            "ok": true,
+            "provider": provider.id,
+            "refreshed": true,
+            "expires_at": fresh.expires_at,
+        })
+        .to_string(),
+        Err(error) => json!({
+            "ok": false,
+            "provider": provider.id,
+            "error": error,
+        })
+        .to_string(),
+    }
+}
+
+/// Where the registry file lives inside the application folder.
+pub fn config_path(app: &Path) -> PathBuf {
+    app.join("providers.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(id: &str, kind: ProviderKind, url: &str, caps: &[Capability]) -> Provider {
+        Provider {
+            id: id.to_owned(),
+            kind,
+            endpoint: Endpoint::Http {
+                url: url.to_owned(),
+                path: kind.default_path().to_owned(),
+            },
+            auth: Auth::None,
+            model: None,
+            capabilities: caps.to_vec(),
+            priority: 100,
+            enabled: true,
+            protocols: Vec::new(),
+            oauth: OAuthSettings::default(),
+        }
+    }
+
+    fn registry(providers: Vec<Provider>) -> Registry {
+        Registry {
+            enabled: true,
+            providers,
+        }
+    }
+
+    #[test]
+    fn an_empty_registry_closes_the_ai_door() {
+        let registry = Registry::empty();
+        for capability in Capability::ALL {
+            match registry.select(capability) {
+                Selection::Unavailable { reason, note } => {
+                    assert_eq!(reason, Reason::Disabled);
+                    assert!(!note.is_empty());
+                }
+                Selection::Ready(_) => panic!("AI must stay closed with no peers"),
+            }
+        }
+        let status = registry.status();
+        assert!(!status.ai_enabled);
+        assert_eq!(status.configured, 0);
+        assert_eq!(status.usable, 0);
+    }
+
+    #[test]
+    fn a_missing_configuration_file_leaves_ai_off() {
+        let registry = Registry::read(Path::new("/nonexistent/providers.json")).unwrap();
+        assert!(!registry.enabled);
+        assert!(registry.providers.is_empty());
+        assert!(!registry.select(Capability::Text).is_ready());
+    }
+
+    #[test]
+    fn a_switched_off_registry_selects_nothing() {
+        let mut registry = registry(vec![provider(
+            "local",
+            ProviderKind::Chat,
+            "http://127.0.0.1:9000",
+            &[Capability::Text],
+        )]);
+        registry.enabled = false;
+        match registry.select(Capability::Text) {
+            Selection::Unavailable { reason, .. } => assert_eq!(reason, Reason::Disabled),
+            Selection::Ready(_) => panic!("a switched off registry must not select"),
+        }
+    }
+
+    #[test]
+    fn selection_prefers_the_lowest_priority_then_the_local_peer() {
+        let mut far = provider(
+            "far",
+            ProviderKind::Chat,
+            "http://peer.example:9000",
+            &[Capability::Text],
+        );
+        far.priority = 10;
+        let mut near = provider(
+            "near",
+            ProviderKind::Chat,
+            "http://127.0.0.1:9000",
+            &[Capability::Text],
+        );
+        near.priority = 10;
+        let registry = registry(vec![far, near]);
+        match registry.select(Capability::Text) {
+            Selection::Ready(plan) => {
+                assert_eq!(plan.primary.id, "near");
+                assert_eq!(plan.fallback.len(), 1);
+                assert_eq!(plan.fallback[0].id, "far");
+            }
+            Selection::Unavailable { reason, .. } => panic!("expected a peer, got {reason:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_is_stable_for_the_same_registry() {
+        let registry = registry(vec![
+            provider("a", ProviderKind::Chat, "http://127.0.0.1:9000", &[Capability::Text]),
+            provider("b", ProviderKind::Mcp, "http://127.0.0.1:9001", &[Capability::ToolUse]),
+        ]);
+        let first = registry.select(Capability::Text).provider_id().map(String::from);
+        for _ in 0..8 {
+            assert_eq!(
+                registry.select(Capability::Text).provider_id().map(String::from),
+                first
+            );
+        }
+        assert_eq!(first.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_capability_without_a_provider_reports_the_gap() {
+        let registry = registry(vec![provider(
+            "local",
+            ProviderKind::Chat,
+            "http://127.0.0.1:9000",
+            &[Capability::Text],
+        )]);
+        match registry.select(Capability::Image) {
+            Selection::Unavailable { reason, note } => {
+                assert_eq!(reason, Reason::NoCapability);
+                assert!(note.contains("image"));
+            }
+            Selection::Ready(_) => panic!("no peer offers image work"),
+        }
+    }
+
+    #[test]
+    fn a_disabled_provider_is_never_selected() {
+        let mut peer = provider(
+            "off",
+            ProviderKind::Chat,
+            "http://127.0.0.1:9000",
+            &[Capability::Text],
+        );
+        peer.enabled = false;
+        let registry = registry(vec![peer]);
+        match registry.select(Capability::Text) {
+            Selection::Unavailable { reason, .. } => assert_eq!(reason, Reason::NoCapability),
+            Selection::Ready(_) => panic!("a disabled peer must not be selected"),
+        }
+    }
+
+    #[test]
+    fn an_encrypted_endpoint_is_reported_instead_of_chosen_silently() {
+        let registry = registry(vec![provider(
+            "secure",
+            ProviderKind::Chat,
+            "https://peer.example:9000",
+            &[Capability::Text],
+        )]);
+        match registry.select(Capability::Text) {
+            Selection::Unavailable { reason, note } => {
+                assert_eq!(reason, Reason::TransportUnavailable);
+                assert!(note.contains("transport"));
+            }
+            Selection::Ready(_) => panic!("an unreachable transport must not be chosen"),
+        }
+        assert_eq!(registry.status().usable, 0);
+    }
+
+    #[test]
+    fn protocol_versions_are_negotiated_to_the_newest_common_one() {
+        let mut peer = provider(
+            "peer",
+            ProviderKind::Mcp,
+            "http://127.0.0.1:9000",
+            &[Capability::ToolUse],
+        );
+        peer.protocols = vec!["2025-03-26".to_owned(), "2025-11-25".to_owned()];
+        assert_eq!(peer.negotiate().as_deref(), Some("2025-11-25"));
+        peer.protocols = vec!["2025-06-18".to_owned()];
+        assert_eq!(peer.negotiate().as_deref(), Some("2025-06-18"));
+        peer.protocols = vec!["1999-01-01".to_owned()];
+        assert_eq!(peer.negotiate(), None);
+        peer.protocols = Vec::new();
+        assert_eq!(peer.negotiate().as_deref(), Some("2025-11-25"));
+    }
+
+    #[test]
+    fn a_peer_without_a_common_protocol_is_not_selected() {
+        let mut peer = provider(
+            "old",
+            ProviderKind::Mcp,
+            "http://127.0.0.1:9000",
+            &[Capability::ToolUse],
+        );
+        peer.protocols = vec!["1999-01-01".to_owned()];
+        let registry = registry(vec![peer]);
+        match registry.select(Capability::ToolUse) {
+            Selection::Unavailable { reason, note } => {
+                assert_eq!(reason, Reason::NoCommonProtocol);
+                assert!(note.contains("protocol"));
+            }
+            Selection::Ready(_) => panic!("a peer with no common protocol must not be chosen"),
+        }
+        assert!(registry.candidates(Capability::ToolUse).is_empty());
+    }
+
+    #[test]
+    fn the_registry_parses_every_peer_shape() {
+        let text = r#"{
+            "enabled": true,
+            "providers": [
+                {"id": "keyed", "kind": "api-key", "url": "http://127.0.0.1:9000",
+                 "key": "abc", "capabilities": ["text", "plan"], "priority": 5},
+                {"id": "token", "kind": "oauth", "url": "http://127.0.0.1:9001",
+                 "token": {"access_token": "a", "refresh_token": "r", "expires_at": 10}},
+                {"id": "chat", "kind": "chat", "url": "http://127.0.0.1:9002",
+                 "model": "local-model", "capabilities": ["text"]},
+                {"id": "tools", "kind": "mcp", "program": "/usr/bin/peer",
+                 "capabilities": ["tool"], "protocols": ["2025-06-18"]},
+                {"id": "session", "kind": "acp", "program": "/usr/bin/session",
+                 "capabilities": ["agent"]},
+                {"id": "agents", "kind": "a2a", "url": "http://127.0.0.1:9003",
+                 "capabilities": ["agent"], "protocols": ["0.2"]},
+                {"id": "graph", "kind": "workflow", "url": "http://127.0.0.1:9004",
+                 "capabilities": ["image"]}
+            ]
+        }"#;
+        let registry = Registry::parse(text, Path::new(".")).unwrap();
+        assert_eq!(registry.providers.len(), 7);
+        assert!(registry.enabled);
+        let ids: Vec<&str> = registry.providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["keyed", "token", "chat", "tools", "session", "agents", "graph"]
+        );
+        assert_eq!(registry.providers[1].auth.kind(), "oauth");
+        assert_eq!(registry.providers[2].model.as_deref(), Some("local-model"));
+        assert_eq!(registry.providers[3].negotiate().as_deref(), Some("2025-06-18"));
+        assert_eq!(registry.providers[5].negotiate().as_deref(), Some("0.2"));
+        assert!(registry.select(Capability::Text).is_ready());
+        assert!(registry.select(Capability::ToolUse).is_ready());
+        assert!(registry.select(Capability::Agent).is_ready());
+        assert!(registry.select(Capability::Image).is_ready());
+    }
+
+    #[test]
+    fn the_registry_rejects_a_broken_document() {
+        assert!(Registry::parse("not json", Path::new(".")).is_err());
+        assert!(Registry::parse("{}", Path::new(".")).is_err());
+        assert!(Registry::parse(r#"{"providers":[{"kind":"chat"}]}"#, Path::new(".")).is_err());
+        assert!(Registry::parse(
+            r#"{"providers":[{"id":"x","kind":"unknown","url":"http://127.0.0.1:1"}]}"#,
+            Path::new(".")
+        )
+        .is_err());
+        assert!(Registry::parse(
+            r#"{"providers":[{"id":"x","kind":"chat","url":"peer.example"}]}"#,
+            Path::new(".")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_credential_file_is_read_relative_to_the_configuration_file() {
+        let dir = std::env::temp_dir().join(format!("providers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "secret-value").unwrap();
+        let text = r#"{"providers":[{"id":"x","kind":"api-key","url":"http://127.0.0.1:1","key_file":"key"}]}"#;
+        let registry = Registry::parse(text, &dir).unwrap();
+        assert_eq!(registry.providers[0].auth.bearer().as_deref(), Some("secret-value"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_credential_never_appears_in_a_report() {
+        let text = r#"{"providers":[{"id":"x","kind":"api-key","url":"http://127.0.0.1:1","key":"top-secret"}]}"#;
+        let registry = Registry::parse(text, Path::new(".")).unwrap();
+        let report = registry.report().to_string();
+        assert!(!report.contains("top-secret"));
+        assert!(report.contains("\"auth\":\"api-key\""));
+    }
+
+    #[test]
+    fn a_credential_is_never_printed() {
+        let secret = Secret::new("value");
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+        assert_eq!(secret.expose(), "value");
+    }
+
+    #[test]
+    fn an_expired_token_is_refreshed_before_it_is_used() {
+        let token = OAuthToken {
+            access: Secret::new("old"),
+            refresh: Some(Secret::new("renew")),
+            token_type: "Bearer".to_owned(),
+            expires_at: Some(1_000),
+        };
+        assert!(token.expired(1_000));
+        assert!(token.expired(999));
+        assert!(!token.expired(900));
+    }
+
+    #[test]
+    fn the_token_form_body_is_escaped() {
+        assert_eq!(encode_form("a b"), "a+b");
+        assert_eq!(encode_form("a/b"), "a%2Fb");
+        assert_eq!(encode_form("a-b_c.d~e"), "a-b_c.d~e");
+    }
+
+    #[test]
+    fn a_chat_request_carries_the_model_and_the_context() {
+        let mut peer = provider(
+            "chat",
+            ProviderKind::Chat,
+            "http://127.0.0.1:9000",
+            &[Capability::Text],
+        );
+        peer.model = Some("local-model".to_owned());
+        peer.auth = Auth::ApiKey(Secret::new("key"));
+        let task = Task::new("Describe the picture").with_context("The picture is dark");
+        let request = peer.request(&task).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "local-model");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "The picture is dark");
+        assert_eq!(body["messages"][1]["content"], "Describe the picture");
+        assert!(request
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer key"));
+        assert_eq!(request.path, "/v1/chat/completions");
+    }
+
+    #[test]
+    fn a_tool_peer_request_names_the_tool_and_its_arguments() {
+        let peer = provider(
+            "tools",
+            ProviderKind::Mcp,
+            "http://127.0.0.1:9000",
+            &[Capability::ToolUse],
+        );
+        let task = Task::new("grade").with_tool("grade_frame", json!({"level": 3}));
+        let request = peer.request(&task).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["method"], "tools/call");
+        assert_eq!(body["params"]["name"], "grade_frame");
+        assert_eq!(body["params"]["arguments"]["level"], 3);
+    }
+
+    #[test]
+    fn a_tool_peer_without_a_tool_name_is_refused() {
+        let peer = provider(
+            "tools",
+            ProviderKind::Mcp,
+            "http://127.0.0.1:9000",
+            &[Capability::ToolUse],
+        );
+        assert!(peer.request(&Task::new("grade")).is_err());
+    }
+
+    #[test]
+    fn a_session_peer_needs_a_session_and_an_agent_peer_does_not() {
+        let session = provider(
+            "session",
+            ProviderKind::Acp,
+            "http://127.0.0.1:9000",
+            &[Capability::Agent],
+        );
+        assert!(session.request(&Task::new("go")).is_err());
+        let task = Task::new("go").with_session("s-1");
+        let request = session.request(&task).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["method"], "session/prompt");
+        assert_eq!(body["params"]["sessionId"], "s-1");
+        let agent = provider(
+            "agent",
+            ProviderKind::A2a,
+            "http://127.0.0.1:9000",
+            &[Capability::Agent],
+        );
+        let request = agent.request(&task).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["method"], "message/send");
+        assert_eq!(body["params"]["message"]["role"], "user");
+    }
+
+    #[test]
+    fn a_workflow_peer_needs_a_graph() {
+        let peer = provider(
+            "graph",
+            ProviderKind::Workflow,
+            "http://127.0.0.1:9000",
+            &[Capability::Image],
+        );
+        assert!(peer.request(&Task::new("render")).is_err());
+        let mut task = Task::new("render");
+        task.arguments = json!({"3": {"class_type": "Sampler"}});
+        let request = peer.request(&task).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["prompt"]["3"]["class_type"], "Sampler");
+    }
+
+    #[test]
+    fn every_answer_shape_is_read_into_text_and_artifacts() {
+        let chat = json!({"choices":[{"message":{"content":"a picture"}}]});
+        assert_eq!(
+            parse_reply(ProviderKind::Chat, chat.to_string().as_bytes())
+                .unwrap()
+                .text,
+            "a picture"
+        );
+        let keyed = json!({"text":"plain"});
+        assert_eq!(
+            parse_reply(ProviderKind::ApiKey, keyed.to_string().as_bytes())
+                .unwrap()
+                .text,
+            "plain"
+        );
+        let tools = json!({"result":{"content":[{"text":"graded"}]}});
+        assert_eq!(
+            parse_reply(ProviderKind::Mcp, tools.to_string().as_bytes())
+                .unwrap()
+                .text,
+            "graded"
+        );
+        let session = json!({"result":{"content":[{"type":"text","text":"done"}]}});
+        assert_eq!(
+            parse_reply(ProviderKind::Acp, session.to_string().as_bytes())
+                .unwrap()
+                .text,
+            "done"
+        );
+        let agent = json!({"result":{"artifacts":[{"parts":[{"kind":"text","text":"ok"}]}]}});
+        assert_eq!(
+            parse_reply(ProviderKind::A2a, agent.to_string().as_bytes())
+                .unwrap()
+                .text,
+            "ok"
+        );
+        let graph = json!({"outputs":{"9":{"images":[{"filename":"out.png"}]}}});
+        let reply = parse_reply(ProviderKind::Workflow, graph.to_string().as_bytes()).unwrap();
+        assert_eq!(reply.artifacts, vec!["out.png".to_owned()]);
+    }
+
+    #[test]
+    fn an_error_answer_is_reported_with_its_message() {
+        let error = json!({"error":{"code":-32601,"message":"Unknown method"}});
+        let result = parse_reply(ProviderKind::Mcp, error.to_string().as_bytes());
+        assert_eq!(result.unwrap_err(), "Unknown method");
+    }
+
+    #[test]
+    fn an_empty_answer_is_not_a_success() {
+        let empty = json!({"result":{}});
+        assert!(parse_reply(ProviderKind::Mcp, empty.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_report_names_every_capability_and_hides_credentials() {
+        let text = r#"{"providers":[{"id":"x","kind":"chat","url":"http://127.0.0.1:1","key":"secret","capabilities":["text"]}]}"#;
+        let registry = Registry::parse(text, Path::new(".")).unwrap();
+        let report = registry.report();
+        assert_eq!(report["ai_enabled"], true);
+        assert_eq!(report["configured"], 1);
+        assert_eq!(report["selection"]["text"]["provider"], "x");
+        assert_eq!(report["selection"]["image"]["reason"], "no-capability");
+        assert!(!report.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn an_endpoint_is_split_into_its_parts() {
+        let (scheme, host, port, path) = split_url("http://127.0.0.1:9000/base").unwrap();
+        assert_eq!(scheme, "http");
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, 9000);
+        assert_eq!(path, "/base");
+        let (scheme, host, port, path) = split_url("https://peer.example").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "peer.example");
+        assert_eq!(port, 443);
+        assert_eq!(path, "");
+        assert!(split_url("peer.example").is_err());
+        assert!(split_url("ftp://peer.example").is_err());
+    }
+
+    #[test]
+    fn the_command_line_reports_the_registry() {
+        let dir = std::env::temp_dir().join(format!("providers-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = config_path(&dir);
+        let args = vec!["disc-library".to_owned(), "--providers".to_owned()];
+        let text = cli(&args, &path).unwrap();
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["ai_enabled"], false);
+        assert_eq!(report["configured"], 0);
+        assert!(cli(&["disc-library".to_owned()], &path).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

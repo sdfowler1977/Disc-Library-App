@@ -612,20 +612,36 @@ impl Job {
         } else {
             let _permit = EncodePermit::acquire();
             self.check()?;
+            let target = media::target(&info, h)?;
+            let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
+                platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
+                format: crate::hw_encoder_tuning::PictureFormat::from_rational(
+                    target.0,
+                    target.1,
+                    info.fps.0,
+                    info.fps.1,
+                ),
+                step: crate::hw_encoder_tuning::RateStep::from_index(cfg.quality.rate_id)
+                    .unwrap_or_default(),
+                hardware_preferred: cfg.hw,
+                software_bitrate_kbps: cfg.quality.kbps(target.1, false),
+                capabilities: &crate::hw_encoder_tuning::HardwareCapabilities::for_platform(
+                    crate::hw_encoder_tuning::EncoderPlatform::host(),
+                ),
+            });
             reserve(
                 &dir,
-                (info.ticks / 10_000_000 + 1).saturating_mul(
-                    cfg.quality.kbps(media::target(&info, h)?.1, false) as u64 * 140 + 100_000,
-                ),
+                (info.ticks / 10_000_000 + 1)
+                    .saturating_mul(plan.reservation_bitrate_kbps() as u64 * 140 + 100_000),
             )?;
             let mut note = String::new();
             let input = self.ready.clone();
-            for hw in if cfg.hw {
-                vec![true, false]
-            } else {
-                vec![false]
-            } {
-                let label = if hw {
+            let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
+            for attempt in plan.attempts() {
+                let hw = attempt.hardware;
+                let label = if in_process {
+                    "In-process encoder"
+                } else if hw {
                     "Hardware preferred"
                 } else {
                     "Software encoder"
@@ -640,14 +656,14 @@ impl Job {
                     }
                     Ok(())
                 };
-                let result = if !cfg.remote && (cfg.quality.cleanup() || hw && program("DISC_FFMPEG").is_ok()) {
+                let result = if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
-                        &program("DISC_FFMPEG")?,
                         &input,
                         &local,
                         &info,
-                        cfg,
-                        hw,
+                        cfg.height,
+                        cfg.quality,
+                        cfg.detail,
                         &mut notify,
                     )
                 } else {
@@ -869,6 +885,9 @@ mod recovery;
 pub(crate) use recovery::{check_sector_receipt,verify_sector_bytes};
 include!("dvd_queue.rs");
 include!("english_repair.rs");
+#[cfg(test)]
+#[path="english_repair_tests.rs"]
+mod english_repair_tests;
 include!("batch.rs");
 include!("preserve.rs");
 #[cfg(test)]
@@ -1306,8 +1325,9 @@ mod eject_path_tests {
 mod settings_default_tests {
     use super::*;
 
-    /// Every persisted setting of the 67-row 0.4.41 inventory, with the default
-    /// the 0.4.41 GUI shows when the settings file or the line is missing.
+    /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
+    /// upscaling rows), with the default the GUI shows when the settings file or
+    /// the line is missing.
     fn assert_0_4_41_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
@@ -1349,7 +1369,10 @@ mod settings_default_tests {
         row!(65, ex.import_source.is_empty());
         row!(66, ex.queen_dvd_source.is_empty());
         row!(67, !ex.library_scan_queen);
-        assert_eq!(checked.len(), 32, "{case}");
+        row!(68, ex.upscale_ai_backend.is_empty());
+        row!(69, !ex.upscale_denoise);
+        row!(70, ex.upscale_sharpen);
+        assert_eq!(checked.len(), 35, "{case}");
     }
 
     #[test]

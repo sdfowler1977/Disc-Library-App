@@ -1,35 +1,68 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod restore_presets;
+mod upscale_rust;
+mod ai_providers;
+#[allow(dead_code)]
+mod audio_mastering;
+mod autopilot;
+#[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
+#[allow(dead_code)] mod dazzle_capture_widgets;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
 mod screen_capture;
 mod command;
+#[allow(dead_code)] mod crash_safe_mp4;
+#[allow(dead_code)] mod dazzle_queue_widgets;
 #[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod drive_health;
 #[allow(dead_code)] mod overrides;
+mod css;
 mod dvd_reader;
+#[allow(dead_code)] mod layout_scaling;
 mod library;
+#[allow(dead_code)] mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
+mod media_pipeline;
+mod scene_qc;
 mod series;
 #[allow(dead_code)] mod sr_engine;
-#[cfg(any(windows,test))]mod detail;
+#[allow(dead_code)] mod dazzle_scaling_widgets;
+#[allow(dead_code)] mod dazzle_library_widgets;
+mod detail;
 mod disc;
+mod bdmv_reader;
+#[allow(dead_code)]
+mod disc_identity;
+mod file_intake;
+#[allow(dead_code)]
+mod hevc_av1;
+mod hw_encoder_tuning;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
+#[allow(dead_code)] mod memory_budget;
+#[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
+#[allow(dead_code)] mod network_delivery;
 mod paint;
 mod snapshot_png;
 mod quality;
 mod restoration;
+mod vhs_restore;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
+#[allow(dead_code)] mod dvd_nav;
 mod planner;
 mod picture_clock;
+#[allow(dead_code)] mod design_widgets;
+#[allow(dead_code)] mod preview_viewport;
 mod queue;
+#[allow(dead_code)] mod serve_controls;
 mod ui;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
@@ -45,6 +78,23 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1)
         }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--providers") {
+        let path = ai_providers::config_path(&queue::home());
+        println!("{}", ai_providers::cli(&a, &path).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--intake") {
+        println!("{}", file_intake::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--autopilot") {
+        println!("{}", autopilot::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--scene-qc") {
+        println!("{}", scene_qc::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
@@ -63,6 +113,14 @@ fn main() {
         );
     } else if a.len() == 3 && a[1] == "--skip-disc" {
         ui::run(Some(&a[2]), None, "")
+    } else if a.len() > 1 && a[1] == "--vhs-restore" {
+        match vhs_restore::run(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
     } else if a.len() > 1 {
         match command::cli(&a) {
             Ok(s) => println!("{s}"),

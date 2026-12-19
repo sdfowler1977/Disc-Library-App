@@ -1,0 +1,788 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Exactly one mode is chosen at a time.",
+        "Choosing the automatic mode arms the capture and fixes one framing.",
+        "Choosing the studio mode leaves framing, guides and scaling to the operator."
+      ],
+      "id": "acceptance.widget.capture-controls.mode_is_exclusive",
+      "statement": "The mode controls choose one capture mode."
+    },
+    {
+      "expected": [
+        "The switch states whether the capture follows the source.",
+        "A capture that follows its source stops when the source goes away."
+      ],
+      "id": "acceptance.widget.capture-controls.arming_follows_the_source",
+      "statement": "The arming switch decides whether the capture follows the source."
+    },
+    {
+      "expected": [
+        "The captured size route writes the size the source sends.",
+        "The adaptive route follows the chosen height and stops at its ceiling.",
+        "The enhanced route doubles the chosen height and stops at its ceiling.",
+        "Every output keeps even pixel counts."
+      ],
+      "id": "acceptance.widget.capture-controls.route_is_honest",
+      "statement": "The scaling route controls decide the written picture size."
+    },
+    {
+      "expected": [
+        "Start and stop are reachable by pointer and by keyboard.",
+        "Neither action is offered while the capture is already in that state."
+      ],
+      "id": "acceptance.widget.capture-controls.actions_are_reachable",
+      "statement": "The start and stop actions are reachable and honest."
+    },
+    {
+      "expected": [
+        "The status names the mode, the arming and the route in force.",
+        "A choice the running mode overrides is reported as overridden."
+      ],
+      "id": "acceptance.widget.capture-controls.choices_are_reported",
+      "statement": "The status surface reports the choices in force."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "capture.mode",
+    "capture.route"
+  ],
+  "content_digest": "sha256:3d3d1b8adac528caf182e6e1679ec23ec50926e99fbde06aab41b611bbf9e969",
+  "data_contracts": [
+    "capture.mode",
+    "capture.route"
+  ],
+  "declaration_kind": "widget",
+  "description": "Capture mode, arming and scaling route controls.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.capture-controls"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.capture-controls",
+  "input_contract": {
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.capture.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 300,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "row_gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Capture controls"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the capture controls sit in.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Capture controls",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "decoration",
+        "stable_id": "38602488-8c6b-4018-ab5f-8e225f98a639",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.capture.mode-automatic",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_mode",
+              "label": "Automatic capture",
+              "mode": "automatic",
+              "off_state": "Automatic capture off",
+              "on_state": "Automatic capture on",
+              "summary": "Starts and stops with the source and keeps one framing.",
+              "title": "Automatic capture"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Starts and stops with the source and keeps one framing.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Automatic capture",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5f00a0db-ded1-4e39-a854-1327b3f6a193",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture.mode-studio",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_mode",
+              "label": "Studio capture",
+              "mode": "studio",
+              "off_state": "Studio capture off",
+              "on_state": "Studio capture on",
+              "summary": "Holds framing, guides and scaling under manual control.",
+              "title": "Studio capture"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Holds framing, guides and scaling under manual control for a broadcast take.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Studio capture",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a39872d5-9a07-4eab-950c-09b74428290f",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          }
+        ],
+        "id": "content.disc-library.capture.mode",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "exclusive_pair",
+          "gap_dip": 8,
+          "label": "Capture mode",
+          "modes": [
+            "automatic",
+            "studio"
+          ],
+          "title": "Capture mode"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Choose how a capture is started, framed and scaled.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Capture mode",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "radiogroup",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "c7998768-1476-498d-a0b0-0d792a07aa7b",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.capture.auto-arm",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_arming",
+              "default_state": "on",
+              "label": "Start and stop with the source",
+              "off_state": "Started by hand",
+              "on_state": "Follows the source",
+              "summary": "Starts when the source appears and stops when it goes away.",
+              "title": "Start and stop with the source"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Starts the capture when the source appears and stops it when the source goes away.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Start and stop with the source",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "bfe83e4b-f3ef-4499-9a15-c0766a9f09ab",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          }
+        ],
+        "id": "content.disc-library.capture.arming",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "gap_dip": 8,
+          "label": "Arming",
+          "title": "Arming"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Whether the capture follows the source.",
+          "focusable": false,
+          "keyboard_operation": "complete",
+          "name": "Arming",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "ce97c9cc-931b-4378-8978-0efb88779550",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.capture.route-captured",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_route",
+              "label": "Captured size",
+              "maximum_height": 4320,
+              "route": "captured",
+              "scale_percent": 100,
+              "summary": "Writes the picture at the size the source sends.",
+              "title": "Captured size"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Writes the picture at the size the source sends.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Captured size",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6c9e688f-f5db-4925-853a-3890cdca9d46",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture.route-adaptive",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_route",
+              "label": "Adaptive scaling",
+              "maximum_height": 2160,
+              "route": "adaptive",
+              "scale_percent": 100,
+              "summary": "Resizes the picture to the chosen output height.",
+              "title": "Adaptive scaling"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Resizes the picture to the chosen output height and lowers quality before it drops a frame.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Adaptive scaling",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "21f3d52f-a293-4a56-abc1-52b62012449a",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture.route-enhanced",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_route",
+              "label": "Enhanced scaling",
+              "maximum_height": 4320,
+              "route": "enhanced",
+              "scale_percent": 200,
+              "summary": "Resizes the picture to twice the chosen output height.",
+              "title": "Enhanced scaling"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Resizes the picture to twice the chosen output height before it is written.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Enhanced scaling",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "c1cb7264-d3f4-4422-81b5-d347947850d6",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          }
+        ],
+        "id": "content.disc-library.capture.upscale-route",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "exclusive_triple",
+          "gap_dip": 8,
+          "label": "Scaling route",
+          "routes": [
+            "captured",
+            "adaptive",
+            "enhanced"
+          ],
+          "title": "Scaling route"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Choose the size the captured picture is written at.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Scaling route",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "radiogroup",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "f31bef06-4608-4dbc-ad7f-d45afc9b2035",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.capture.choice",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 220,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "fields": [
+            "mode",
+            "arming",
+            "route"
+          ],
+          "format": "labelled_values",
+          "label": "Capture choices",
+          "offset_dip": 6,
+          "provenance": "required_for_displayed_values"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The mode, the arming and the scaling route in force.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Capture choices",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "78886bf3-53d1-47fc-9a42-3fa24867352b",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.capture.start",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "start_capture",
+          "icon": "controls",
+          "label": "Start capture"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Begin writing the capture.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Start capture",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "59f10045-0b34-40f2-861a-8b1a73c70aaf",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.capture.stop",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "stop_capture",
+          "icon": "controls",
+          "label": "Stop capture"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Finish writing the capture.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Stop capture",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "f7247d3a-c07c-40b5-97c8-e844abe17516",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.capture-controls",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 300,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Capture controls",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The capture mode, the arming switch and the scaling route.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Capture controls",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "fac07a6c-62b1-41a3-85da-73471f77a935",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "437028e3-78d8-447a-88e1-8a6b6fea026a",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "automatic",
+    "studio",
+    "idle",
+    "armed",
+    "unavailable"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "armed": "foreground",
+    "backdrop": "0x03070c",
+    "inactive": "line",
+    "selected": "foreground"
+  },
+  "title": "Capture controls"
+}

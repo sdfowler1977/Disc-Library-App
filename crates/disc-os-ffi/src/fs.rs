@@ -141,3 +141,40 @@ pub fn kill_process_group(pgid: u32) {
         kill(-(pgid as i32), 9);
     }
 }
+
+/// Return `(total_physical_bytes, available_physical_bytes)` on Windows via GlobalMemoryStatusEx.
+#[cfg(windows)]
+pub fn system_memory_bytes() -> Option<(u64, u64)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_pagefile: u64,
+        avail_pagefile: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is a valid writable MemoryStatusEx with length initialized to size_of::<MemoryStatusEx>().
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some((status.total_phys, status.avail_phys))
+}
+
+#[cfg(not(windows))]
+pub fn system_memory_bytes() -> Option<(u64, u64)> {
+    None
+}

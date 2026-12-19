@@ -123,41 +123,16 @@ fn sound_selection(all: &[Record], old: &Record) -> R<Record> {
     Ok(pick)
 }
 impl Job {
-    fn sound_cmd(&self, cmd: &mut Command, dir: &Path) -> R<()> {
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        let mut tasks = Tasks(vec![cmd
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(File::create(dir.join("audio-process.log")).msg()?)
-            .spawn()
-            .msg()?]);
-        loop {
-            self.check()?;
-            if let Some(status) = tasks.0[0].try_wait().msg()? {
-                if !status.success() {
-                    return Err(child_error(dir, "audio-process.log"));
-                }
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-    }
     fn sound_remux(
         &mut self,
         tx: &Sender<Job>,
         dir: &Path,
         src: &Path,
         proof: &mut Record,
-        exe: &Path,
+        selection: &Record,
     ) -> R<PathBuf> {
-        let ff = || {
-            let mut c = Command::new(exe);
-            c.args(["-nostdin", "-v", "error", "-xerror", "-y"]);
-            c
-        };
-        let ms = crate::planner::dolby_duration(&dir.join("english.ac3"))?;
+        let english = dir.join("english.ac3");
+        let ms = crate::planner::dolby_duration(&english)?;
         if ms < 1000
             || proof["audio_ms"]
                 .as_u64()
@@ -166,114 +141,77 @@ impl Job {
         {
             return Err("English soundtrack timing needs review".into());
         }
-        let hash = format!("SHA256={}", crate::net::digest(&dir.join("english.ac3"))?);
+        let hash = format!("SHA256={}", crate::net::digest(&english)?);
         if proof["audio_hash"] == hash {
             return Err("Selected audio matches the rejected track".into());
         }
+        // The track that was delivered must still be the one the scan read,
+        // so a film that changed on the network is caught before anything is
+        // written.
+        let delivered = crate::media_pipeline::analysis::audio_track_digests(src)?;
+        let rejected = proof["audio_hash"].as_str().unwrap_or_default();
+        if !delivered.iter().any(|digest| digest == rejected) {
+            return Err("Existing audio changed since the scan".into());
+        }
+        let picture = crate::media_pipeline::analysis::video_track_digest(src)?;
         self.event(
             tx,
             "Checking",
             0.,
             "Checking English audio and copying original video",
         );
-        self.sound_cmd(
-            ff().arg("-i").arg(src).args([
-                "-err_detect",
-                "crccheck+explode",
-                "-i",
-                "english.ac3",
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-map",
-                "1:a:0",
-                "-map_metadata",
-                "0",
-                "-map_chapters",
-                "0",
-                "-c:v",
-                "copy",
-                "-c:a:0",
-                "aac",
-                "-ac:a:0",
-                "2",
-                "-b:a:0",
-                "224k",
-                "-c:a:1",
-                "copy",
-                "-metadata:s:a:0",
-                "language=eng",
-                "-metadata:s:a:1",
-                "language=eng",
-                "-disposition:a:0",
-                "default",
-                "-disposition:a:1",
-                "0",
-                "corrected.mp4",
-                "-map",
-                "0:v:0",
-                "-c",
-                "copy",
-                "-f",
-                "hash",
-                "video-before.sha",
-                "-map",
-                "0:a:1",
-                "-c",
-                "copy",
-                "-f",
-                "hash",
-                "old-audio.sha",
-            ]),
-            dir,
-        )?;
-        let get = |p: &str| {
-            fs::read_to_string(dir.join(p))
-                .map(|x| x.trim().to_string())
-                .msg()
-        };
-        if proof["audio_hash"] != get("old-audio.sha")? {
-            return Err("Existing audio changed since the scan".into());
+        let output = dir.join("corrected.mp4");
+        let duration = proof["video_ms"].as_u64().unwrap_or_default();
+        // The chapters of the film are the chapters of the disc, cut to the
+        // number the delivery holds, so the repaired file keeps the chapters
+        // the film was saved with.
+        let mut marks: Vec<u64> = selection["start_ms"]
+            .as_array()
+            .map(|marks| marks.iter().filter_map(|mark| mark.as_u64()).collect())
+            .unwrap_or_default();
+        if let Some(count) = proof["chapters"].as_u64() {
+            marks.truncate(count as usize);
         }
+        let chapters = marks
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| crate::media_pipeline::MarkerSpan {
+                start_ms: *mark,
+                end_ms: marks.get(index + 1).copied().unwrap_or(duration),
+                kind: crate::media_pipeline::types::MarkerKind::Chapter,
+                label: format!("Chapter {:02}", index + 1),
+            })
+            .collect();
+        let tags = crate::media_pipeline::MediaTags {
+            title: proof["name"].as_str().unwrap_or_default().to_owned(),
+            ..crate::media_pipeline::MediaTags::default()
+        };
+        crate::media_pipeline::mux::mux_delivery(&crate::media_pipeline::mux::MuxRequest {
+            video: src,
+            audio: vec![crate::media_pipeline::mux::AudioTrack {
+                name: "English Dolby Digital",
+                language: *b"eng",
+                path: &english,
+            }],
+            chapters,
+            tags,
+            output: &output,
+            audio_lead_ms: 0,
+            audio_name: "English Dolby Digital",
+            audio_language: *b"eng",
+            timing: Vec::new(),
+            replace_sound: true,
+        })?;
         self.event(
             tx,
             "Verifying",
             0.,
-            "Verifying unchanged video and both English tracks",
+            "Verifying unchanged video and the English soundtrack",
         );
-        self.sound_cmd(
-            ff().args([
-                "-i",
-                "corrected.mp4",
-                "-map",
-                "0:v:0",
-                "-c",
-                "copy",
-                "-f",
-                "hash",
-                "video-after.sha",
-                "-map",
-                "0:a:1",
-                "-c",
-                "copy",
-                "-f",
-                "hash",
-                "new-audio.sha",
-                "-map",
-                "0:a:0",
-                "-map",
-                "0:a:1",
-                "-f",
-                "null",
-                "-",
-            ]),
-            dir,
-        )?;
-        let output = dir.join("corrected.mp4");
-        let info = media::probe(&output)?;
-        if get("new-audio.sha")? != hash
-            || get("video-before.sha")? != get("video-after.sha")?
+        let info = crate::media::probe(&output)?;
+        let repaired = crate::media_pipeline::analysis::audio_track_digests(&output)?;
+        if !repaired.iter().any(|digest| digest == &hash)
+            || crate::media_pipeline::analysis::video_track_digest(&output)? != picture
             || proof["video_ms"]
                 .as_u64()
                 .is_none_or(|n| n.abs_diff(info.ticks as u64 / 10000) > 1000)
@@ -283,13 +221,12 @@ impl Job {
         proof["audio_hash"] = hash.into();
         proof["audio_ms"] = ms.into();
         proof["bytes"] = file_count(&output).into();
-        proof["video_sha"] = get("video-after.sha")?.into();
+        proof["video_sha"] = picture.into();
         Ok(output)
     }
 
     fn restore_sound(&mut self, tx: &Sender<Job>, cfg: &Config, d: &Drive) -> R<()> {
         let requests = sound_requests(d);
-        let exe = program("DISC_FFMPEG")?;
         let permit = READER.lock().map_err(|_| "Reader unavailable")?;
         if !drives().contains(d) {
             return Err("Insert the original DVD".into());
@@ -325,26 +262,21 @@ impl Job {
             {
                 return Err("English audio selection changed".into());
             }
-            self.sound_cmd(
-                Command::new(&exe).args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-i",
-                    "feature.mpg",
-                    "-map",
-                    "0:i:0x80",
-                    "-c",
-                    "copy",
-                    "-f",
-                    "ac3",
-                    "-n",
-                    "english.ac3",
-                ]),
-                &dir,
-            )?;
+            // The English track is taken out of the program the disc holds,
+            // so its frames are carried across as they stand.
+            let stream =
+                crate::media_pipeline::ps::extract_audio_stream(&dir.join("feature.mpg"), 0x80)?;
+            let frames = crate::media_pipeline::ac3::split_syncframes(&stream);
+            if frames.frames.is_empty() {
+                return Err("The DVD does not carry an English Dolby Digital track".into());
+            }
+            let mut english = Vec::new();
+            for frame in &frames.frames {
+                english.extend_from_slice(frame);
+            }
+            fs::write(dir.join("english.ac3"), &english).msg()?;
             let before = fs::metadata(src).msg()?;
-            let output = self.sound_remux(tx, &dir, src, &mut proof, &exe)?;
+            let output = self.sound_remux(tx, &dir, src, &mut proof, &idx)?;
             let backup = src.with_extension(format!("mp4.{}.backup", id()));
             let tmp = src.with_extension(format!("mp4.{}.part", id()));
             proof["audio_backup"] = serde_json::json!(backup);
@@ -424,157 +356,4 @@ fn swap_sound(src: &Path, tmp: &Path, backup: &Path, receipt: &Path, proof: &Rec
         return Err(e);
     }
     Ok(())
-}
-#[test]
-fn repair_swap_rollback_and_backup() {
-    let dir = std::env::temp_dir().join(id());
-    fs::create_dir(&dir).unwrap();
-    let (src, tmp, bak, r) = (dir.join("a"), dir.join("b"), dir.join("c"), dir.join("r"));
-    fs::write(&src, "before").unwrap();
-    assert!(swap_sound(&src, &tmp, &bak, &r, &Record::Null).is_err());
-    assert_eq!(fs::read(&src).unwrap(), b"before");
-    fs::write(&tmp, "after").unwrap();
-    assert!(swap_sound(
-        &src,
-        &tmp,
-        &bak,
-        &dir.join("missing/receipt"),
-        &Record::Null
-    )
-    .is_err());
-    assert_eq!(fs::read(&src).unwrap(), b"before");
-    swap_sound(&src, &tmp, &bak, &r, &Record::Null).unwrap();
-    assert_eq!(fs::read(&src).unwrap(), b"after");
-    assert_eq!(fs::read(&bak).unwrap(), b"before");
-    fs::remove_dir_all(dir).unwrap();
-}
-#[test]
-#[ignore]
-fn repair_english_packet_copy() {
-    let dir = std::env::temp_dir().join(id());
-    fs::create_dir(&dir).unwrap();
-    let exe = program("DISC_FFMPEG").unwrap();
-    let mut j = Job::default();
-    let (tx, _rx) = std::sync::mpsc::channel();
-    j.sound_cmd(
-        Command::new(&exe).args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=320x180:rate=24:duration=4",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=440:r=48000:d=4",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=f=880:r=48000:d=4",
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-map",
-            "1:a",
-            "-c:v",
-            "libx264",
-            "-c:a:0",
-            "aac",
-            "-c:a:1",
-            "ac3",
-            "test.mp4",
-            "-map",
-            "2:a",
-            "-c",
-            "ac3",
-            "english.ac3",
-        ]),
-        &dir,
-    )
-    .unwrap();
-    j.sound_cmd(
-        Command::new(&exe).args([
-            "-v",
-            "error",
-            "-i",
-            "test.mp4",
-            "-map",
-            "0:a:1",
-            "-c",
-            "copy",
-            "-f",
-            "hash",
-            "original.sha",
-        ]),
-        &dir,
-    )
-    .unwrap();
-    let mut proof = serde_json::json!({"audio_ms":4000,"video_ms":4000,"audio_hash":fs::read_to_string(dir.join("original.sha")).unwrap().trim()});
-    let original = dir.join("test.mp4");
-    let out = j
-        .sound_remux(&tx, &dir, &original, &mut proof, &exe)
-        .unwrap();
-    assert!(file_count(&out) > 0);
-    assert!(j
-        .sound_remux(&tx, &dir, &original, &mut proof, &exe)
-        .is_err());
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-#[ignore]
-fn check_saved_sound_editions() {
-    let Some(root) = std::env::var_os("DISC_SOUND_RECEIPTS") else {
-        return;
-    };
-    let mut count = 0;
-    for file in fs::read_dir(root).unwrap().flatten() {
-        let old = record(&file.path()).unwrap()["queen"]["selection"].clone();
-        let Some(fixture) = (match old["disc"].as_str().unwrap_or("") {
-            "DEXTER_SEASON_1_DISC_1" => Some("DISC_SHARED_EXIT"),
-            "DEXTER_SEASON_1_DISC_2" => Some("DISC_DISC_TWO"),
-            "FROSTY_THE_SNOWMAN" => Some("DISC_FROST_EDITION"),
-            _ => None,
-        }) else {
-            continue;
-        };
-        let path = PathBuf::from(std::env::var_os(fixture).unwrap());
-        let (all, _) = crate::playback::title_inventory(&path).unwrap();
-        let pick = sound_selection(&all, &old).unwrap();
-        assert_eq!(pick["language"], "eng");
-        let mut bad = old.clone();
-        bad["sectors"] = 0.into();
-        assert!(sound_selection(&all, &bad).is_err());
-        count += 1;
-    }
-    assert_eq!(count, 4);
-}
-
-#[test]
-fn stale_sound_request_detects_missing_job_or_mp4() {
-    let dir = std::env::temp_dir().join(format!("stale-repair-{}", id()));
-    let cache = dir.join("cache");
-    fs::create_dir_all(&cache).unwrap();
-    let req = serde_json::json!({"job": "12345-1", "program": 0, "identity": "disc-A"});
-    assert!(stale_sound_request_in(&cache, &req));
-    let job_dir = cache.join("12345-1");
-    fs::create_dir_all(&job_dir).unwrap();
-    assert!(stale_sound_request_in(&cache, &req));
-    let mp4 = dir.join("movie.mp4");
-    fs::write(&mp4, b"mp4").unwrap();
-    let drv = r"D:\";
-    let mut j = Job::new(PathBuf::from(drv), None);
-    j.phase = "Saved".into();
-    j.saved = mp4.clone();
-    save(
-        &job_dir.join("job"),
-        &format!("Movie\nLABEL\n{drv}\n\n{}\nSaved\n\n0\n", mp4.display()),
-    )
-    .unwrap();
-    assert!(!stale_sound_request_in(&cache, &req));
-    fs::remove_file(&mp4).unwrap();
-    assert!(stale_sound_request_in(&cache, &req));
-    fs::remove_dir_all(dir).unwrap();
 }

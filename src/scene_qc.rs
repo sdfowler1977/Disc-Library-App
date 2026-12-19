@@ -1,0 +1,2643 @@
+//! Pure Rust visual quality control and scene review.
+//!
+//! The product reviews its own pictures with two properties. First, the
+//! deterministic pass runs in full with AI switched off: black frames,
+//! frozen frames, combing, block edges, colour bands and crop bounds are
+//! all measured from the pictures themselves, every bound is a whole number
+//! the product owns, and every finding carries a plain-English receipt.
+//! Second, a peer may name the scenes, the title cards and the chapters and
+//! confirm the crop. The peer never gates the review and never issues a
+//! command: it only refines what the measurement put in force, and when no
+//! peer can answer the measurement stands and says so. The peer layer is
+//! provider-agnostic: the review asks the configured peers for the
+//! capabilities it needs and never names a peer, a model or a company.
+//!
+//! The command line entry is `--scene-qc <source>`; it decodes the pictures
+//! of a source with the in-process pipeline, scans them and reviews them.
+
+use crate::ai_providers;
+use crate::autopilot::{Advisor, AiRouter, DecisionSource, Receipt, VerifiedProposal};
+use crate::disc::R;
+use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
+use crate::media_pipeline::ps::{EsKind, PsDemuxer};
+use crate::media_pipeline::source::{self, SourceKind};
+use serde_json::{json, Value};
+use std::cmp::{max, min};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// One owned picture the detectors run on. The luma plane is packed at full
+/// resolution and the two colour planes at half resolution, exactly as a
+/// decoder delivers them. Nothing in the module borrows a picture; a
+/// detector never mutates what it measures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// Picture width in pixels.
+    pub width: u32,
+    /// Picture height in lines.
+    pub height: u32,
+    /// Packed luma plane, one byte per pixel.
+    pub luma: Vec<u8>,
+    /// Half-resolution colour plane, one byte per two by two block.
+    pub cb: Vec<u8>,
+    /// The second half-resolution colour plane.
+    pub cr: Vec<u8>,
+}
+
+impl Picture {
+    /// Own a picture from its three planes. The plane sizes are checked so a
+    /// malformed picture is refused before a detector ever reads it.
+    pub fn new(width: u32, height: u32, luma: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>) -> R<Self> {
+        if width == 0 || height == 0 {
+            return Err("A picture needs a width and a height".into());
+        }
+        let area = width as usize * height as usize;
+        if luma.len() != area {
+            return Err(format!(
+                "The luma plane carries {} bytes, the picture needs {area}",
+                luma.len()
+            ));
+        }
+        let chroma = chroma_area(width, height);
+        if cb.len() != chroma || cr.len() != chroma {
+            return Err(format!(
+                "A colour plane carries {} bytes, the picture needs {chroma}",
+                cb.len().min(cr.len())
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            luma,
+            cb,
+            cr,
+        })
+    }
+
+    /// Own a picture from a decoded frame of the pipeline.
+    pub fn from_frame(frame: &DecodedFrame) -> R<Self> {
+        let width = u32::try_from(frame.width)
+            .map_err(|_| "The picture is wider than the product can measure".to_owned())?;
+        let height = u32::try_from(frame.height)
+            .map_err(|_| "The picture is taller than the product can measure".to_owned())?;
+        let area = width as usize * height as usize;
+        let chroma = chroma_area(width, height);
+        if frame.y.len() < area || frame.cb.len() < chroma || frame.cr.len() < chroma {
+            return Err("The decoded frame is smaller than its header claims".into());
+        }
+        Self::new(
+            width,
+            height,
+            frame.y[..area].to_vec(),
+            frame.cb[..chroma].to_vec(),
+            frame.cr[..chroma].to_vec(),
+        )
+    }
+
+    /// A flat picture at one luma level. A fixture the product uses to prove
+    /// a detector stays quiet on a picture with no structure.
+    #[allow(dead_code)]
+    pub fn solid(width: u32, height: u32, luma: u8) -> Self {
+        Self {
+            width,
+            height,
+            luma: vec![luma; width as usize * height as usize],
+            cb: vec![128; chroma_area(width, height)],
+            cr: vec![128; chroma_area(width, height)],
+        }
+    }
+
+    /// A horizontal gradient quantised into a fixed number of bands. With
+    /// few bands the picture shows colour banding; with many it is smooth.
+    #[allow(dead_code)]
+    pub fn gradient(width: u32, height: u32, bands: usize) -> Self {
+        let bands = bands.max(2);
+        let mut luma = Vec::with_capacity(width as usize * height as usize);
+        for _ in 0..height {
+            for x in 0..width {
+                let band = x as usize * bands / width as usize;
+                let level = 16 + (band * 223) / (bands - 1);
+                luma.push(level as u8);
+            }
+        }
+        Self {
+            width,
+            height,
+            luma,
+            cb: vec![128; chroma_area(width, height)],
+            cr: vec![128; chroma_area(width, height)],
+        }
+    }
+
+    /// The width of a half-resolution colour plane.
+    #[allow(dead_code)]
+    fn chroma_width(&self) -> usize {
+        (self.width + 1) as usize / 2
+    }
+}
+
+/// The bounds every detector runs inside. Every bound is a whole number so
+/// the measurement is deterministic, and none of them needs a peer.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The luma mean at or below which a picture counts as black.
+    pub black_luma: u8,
+    /// The luma spread a black picture is allowed to keep.
+    pub black_spread: u8,
+    /// The colour deviation a black picture is allowed to keep.
+    pub black_chroma: u8,
+    /// The mean picture difference at or below which two pictures count as still.
+    pub still_difference: u8,
+    /// The still pictures in a row that make a frozen run worth reporting.
+    pub frozen_frames: u32,
+    /// The same-field to adjacent-row difference ratio at or below which a
+    /// picture shows combing.
+    pub comb_ratio_percent: u32,
+    /// The row difference a combed picture must carry for the ratio to count.
+    pub comb_motion: u32,
+    /// The coherent strong edges a picture must carry for the ratio to count.
+    pub comb_edges: u32,
+    /// The pixel difference at which a pixel counts as jumping.
+    pub comb_jump_level: u8,
+    /// The share of a row that must jump for the boundary to count as a strong edge.
+    pub comb_jump_percent: u32,
+    /// The ratio at which block edges stand out above interior detail.
+    pub block_ratio_percent: u32,
+    /// The edge energy a blocked picture must carry for the ratio to count.
+    pub block_edge_floor: u32,
+    /// The share of a picture that sits in flat runs before banding is considered.
+    pub band_plateau_percent: u32,
+    /// The band steps per thousand pixels that make a banded picture.
+    pub band_steps: u32,
+    /// The length of a run of equal pixels that counts as a band.
+    pub band_run_min: u32,
+    /// The luma mean at or below which a border row counts as black.
+    pub border_luma: u8,
+    /// The luma spread a border row is allowed to keep.
+    pub border_spread: u8,
+    /// The picture difference at which a scene change is reported, relative
+    /// to the mean change.
+    pub scene_change_percent: u32,
+    /// The pictures a scene change must stand apart from the last one.
+    pub scene_gap: u32,
+    /// The still pictures in a row that can carry a title card.
+    pub title_frames: u32,
+    /// The strong-edge pixels a title card must carry.
+    pub title_edge_pixels: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            black_luma: 24,
+            black_spread: 12,
+            black_chroma: 12,
+            still_difference: 2,
+            frozen_frames: 5,
+            comb_ratio_percent: 130,
+            comb_motion: 2,
+            comb_edges: 4,
+            comb_jump_level: 48,
+            comb_jump_percent: 70,
+            block_ratio_percent: 150,
+            block_edge_floor: 3,
+            band_plateau_percent: 40,
+            band_steps: 4,
+            band_run_min: 4,
+            border_luma: 24,
+            border_spread: 12,
+            scene_change_percent: 250,
+            scene_gap: 4,
+            title_frames: 3,
+            title_edge_pixels: 64,
+        }
+    }
+}
+
+/// The size of a half-resolution colour plane.
+fn chroma_area(width: u32, height: u32) -> usize {
+    ((width + 1) / 2) as usize * ((height + 1) / 2) as usize
+}
+
+/// A rounded integer division.
+fn round_div(value: u64, count: u64) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    ((value * 2 + count) / (count * 2)) as u32
+}
+
+/// The mean luma of a picture, rounded.
+fn mean_luma(picture: &Picture) -> u32 {
+    let sum: u64 = picture.luma.iter().map(|&v| u64::from(v)).sum();
+    round_div(sum, picture.luma.len() as u64)
+}
+
+/// The floor and ceiling luma of a picture.
+fn luma_spread(picture: &Picture) -> (u8, u8) {
+    let mut floor = u8::MAX;
+    let mut ceiling = 0u8;
+    for &value in &picture.luma {
+        floor = floor.min(value);
+        ceiling = ceiling.max(value);
+    }
+    (floor, ceiling)
+}
+
+/// The mean colour deviation of a picture from neutral.
+fn chroma_deviation(picture: &Picture) -> u32 {
+    let du: u64 = picture
+        .cb
+        .iter()
+        .map(|&v| u64::from(v).abs_diff(128))
+        .sum();
+    let dv: u64 = picture
+        .cr
+        .iter()
+        .map(|&v| u64::from(v).abs_diff(128))
+        .sum();
+    round_div(du + dv, (picture.cb.len() + picture.cr.len()) as u64)
+}
+
+/// The sum of the absolute differences of two equal-length planes.
+fn sum_abs_diff(left: &[u8], right: &[u8]) -> u64 {
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+        .sum()
+}
+
+/// The mean absolute difference between two pictures, over all three planes.
+/// Pictures of different sizes differ as much as pictures can.
+fn picture_difference(left: &Picture, right: &Picture) -> u32 {
+    if left.width != right.width || left.height != right.height {
+        return u32::MAX;
+    }
+    let dy = round_div(sum_abs_diff(&left.luma, &right.luma), left.luma.len() as u64);
+    let du = round_div(sum_abs_diff(&left.cb, &right.cb), left.cb.len() as u64);
+    let dv = round_div(sum_abs_diff(&left.cr, &right.cr), left.cr.len() as u64);
+    (dy + du + dv) / 3
+}
+
+/// The count of horizontal pixel adjacencies that jump by at least one level:
+/// how much detail the picture carries.
+fn edge_pixels(picture: &Picture, level: u8) -> u32 {
+    let mut count = 0u32;
+    for row in picture.luma.chunks(picture.width as usize) {
+        for pair in row.windows(2) {
+            if pair[0].abs_diff(pair[1]) >= level {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Whether a picture is black: low mean, little spread, neutral colour.
+fn is_black(picture: &Picture, settings: &Settings) -> bool {
+    let (floor, ceiling) = luma_spread(picture);
+    mean_luma(picture) <= u32::from(settings.black_luma)
+        && u32::from(ceiling) - u32::from(floor) <= u32::from(settings.black_spread)
+        && chroma_deviation(picture) <= u32::from(settings.black_chroma)
+}
+
+/// Group the pictures that cross one bound into runs of consecutive ones.
+fn group_runs(flags: &[bool]) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut start: Option<u32> = None;
+    for (index, &flag) in flags.iter().enumerate() {
+        if flag {
+            if start.is_none() {
+                start = Some(index as u32);
+            }
+        } else if let Some(first) = start.take() {
+            runs.push((first, index as u32 - first));
+        }
+    }
+    if let Some(first) = start {
+        runs.push((first, flags.len() as u32 - first));
+    }
+    runs
+}
+
+/// A run of pictures, counted from the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// The first picture of the run.
+    pub first: u32,
+    /// How many pictures the run holds.
+    pub frames: u32,
+}
+
+impl Run {
+    /// The last picture of the run.
+    pub fn last(&self) -> u32 {
+        self.first + self.frames - 1
+    }
+}
+
+/// A run of black pictures and the luma mean it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlackRun {
+    /// The run of black pictures.
+    pub run: Run,
+    /// The highest luma mean any picture of the run carries.
+    pub mean_luma: u16,
+}
+
+/// A run of pictures that hold still and the difference they keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrozenRun {
+    /// The run of still pictures.
+    pub run: Run,
+    /// The largest difference between two pictures of the run.
+    pub difference: u16,
+}
+
+/// A run of pictures that comb and the ratio they keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombiningRun {
+    /// The run of combed pictures.
+    pub run: Run,
+    /// The mean same-field to adjacent-row ratio of the run.
+    pub ratio_percent: u32,
+    /// The mean row difference the run carries.
+    pub motion: u32,
+}
+
+/// A run of pictures with block edges standing out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockingRun {
+    /// The run of blocked pictures.
+    pub run: Run,
+    /// The grid the block edges stand on.
+    pub grid: u16,
+    /// The mean ratio of block edges to interior detail.
+    pub ratio_percent: u32,
+}
+
+/// A run of pictures that break into bands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandingRun {
+    /// The run of banded pictures.
+    pub run: Run,
+    /// The mean share of the picture that sits in flat bands.
+    pub plateau_percent: u32,
+    /// The mean band steps per thousand pixels.
+    pub steps_per_kpixel: u32,
+}
+
+/// The maximal runs of still pictures, as index ranges.
+fn still_runs(pictures: &[Picture], settings: &Settings) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    if pictures.len() < 2 {
+        return runs;
+    }
+    let mut start = 0usize;
+    let mut end = 1usize;
+    while end < pictures.len() {
+        if picture_difference(&pictures[end - 1], &pictures[end])
+            <= u32::from(settings.still_difference)
+        {
+            end += 1;
+        } else {
+            runs.push((start, end));
+            start = end;
+            end += 1;
+        }
+    }
+    runs.push((start, end));
+    runs
+}
+
+/// The runs of black pictures.
+pub fn black_runs(pictures: &[Picture], settings: &Settings) -> Vec<BlackRun> {
+    let flags: Vec<bool> = pictures.iter().map(|p| is_black(p, settings)).collect();
+    group_runs(&flags)
+        .into_iter()
+        .map(|(first, frames)| {
+            let slice = &pictures[first as usize..(first + frames) as usize];
+            let mean = slice
+                .iter()
+                .map(|p| mean_luma(p).min(u32::from(u16::MAX)) as u16)
+                .max()
+                .unwrap_or(0);
+            BlackRun {
+                run: Run { first, frames },
+                mean_luma: mean,
+            }
+        })
+        .collect()
+}
+
+/// The runs of pictures that hold still. A run that is entirely black is
+/// left to the black detector; a run shorter than the bound is not a freeze.
+pub fn frozen_runs(pictures: &[Picture], settings: &Settings) -> Vec<FrozenRun> {
+    still_runs(pictures, settings)
+        .into_iter()
+        .filter(|(first, end)| *end - *first >= settings.frozen_frames as usize)
+        .filter(|(first, end)| !pictures[*first..*end].iter().all(|p| is_black(p, settings)))
+        .map(|(first, end)| {
+            let slice = &pictures[first..end];
+            let mut difference = 0u16;
+            for pair in slice.windows(2) {
+                let value = picture_difference(&pair[0], &pair[1]).min(u32::from(u16::MAX));
+                difference = difference.max(value as u16);
+            }
+            FrozenRun {
+                run: Run {
+                    first: first as u32,
+                    frames: (end - first) as u32,
+                },
+                difference,
+            }
+        })
+        .collect()
+}
+
+/// What one picture measures of combing.
+struct CombMeasurement {
+    /// The mean adjacent-row difference the picture carries.
+    motion: u32,
+    /// The same-field difference as a share of the adjacent-row difference.
+    ratio_percent: u32,
+    /// The boundaries where at least the configured share of the row jumps.
+    edges: u32,
+}
+
+/// Measure combing on one picture. Rows of the same field stand one frame
+/// period apart in time and carry no motion; adjacent rows straddle the two
+/// fields and carry the motion. On a progressive picture the same-field
+/// difference is about twice the adjacent-row difference; on a combed one
+/// the motion pulls the ratio down. A picture of pure noise has no coherent
+/// edge for the ratio to read, so the edge floor keeps it honest.
+fn comb_measurement(picture: &Picture, settings: &Settings) -> CombMeasurement {
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    if width < 2 || height < 3 {
+        return CombMeasurement {
+            motion: 0,
+            ratio_percent: 0,
+            edges: 0,
+        };
+    }
+    let jump_level = u64::from(settings.comb_jump_level);
+    let mut cross_sum = 0u64;
+    let mut same_sum = 0u64;
+    let mut edges = 0u32;
+    let boundaries = height - 2;
+    for y in 0..boundaries {
+        let row0 = &picture.luma[y * width..(y + 1) * width];
+        let row1 = &picture.luma[(y + 1) * width..(y + 2) * width];
+        let row2 = &picture.luma[(y + 2) * width..(y + 3) * width];
+        let mut cross = 0u64;
+        let mut same = 0u64;
+        let mut jump = 0u32;
+        for x in 0..width {
+            let d1 = u64::from(row0[x].abs_diff(row1[x]));
+            let d2 = u64::from(row0[x].abs_diff(row2[x]));
+            cross += d1;
+            same += d2;
+            if d1 >= jump_level {
+                jump += 1;
+            }
+        }
+        cross_sum += cross;
+        same_sum += same;
+        if u64::from(jump) * 100 >= u64::from(settings.comb_jump_percent) * width as u64 {
+            edges += 1;
+        }
+    }
+    let area = (boundaries * width) as u64;
+    let motion = round_div(cross_sum, area);
+    let same = round_div(same_sum, area);
+    let ratio_percent = if motion == 0 { 0 } else { (same * 100) / motion };
+    CombMeasurement {
+        motion,
+        ratio_percent,
+        edges,
+    }
+}
+
+/// The runs of pictures that comb.
+pub fn combing_runs(pictures: &[Picture], settings: &Settings) -> Vec<CombiningRun> {
+    let flags: Vec<bool> = pictures
+        .iter()
+        .map(|p| {
+            let measurement = comb_measurement(p, settings);
+            measurement.motion >= settings.comb_motion
+                && measurement.edges >= settings.comb_edges
+                && measurement.ratio_percent <= settings.comb_ratio_percent
+        })
+        .collect();
+    group_runs(&flags)
+        .into_iter()
+        .map(|(first, frames)| {
+            let slice = &pictures[first as usize..(first + frames) as usize];
+            let measurements: Vec<CombMeasurement> =
+                slice.iter().map(|p| comb_measurement(p, settings)).collect();
+            let ratio = round_div(
+                measurements.iter().map(|m| u64::from(m.ratio_percent)).sum(),
+                measurements.len() as u64,
+            );
+            let motion = round_div(
+                measurements.iter().map(|m| u64::from(m.motion)).sum(),
+                measurements.len() as u64,
+            );
+            CombiningRun {
+                run: Run { first, frames },
+                ratio_percent: ratio,
+                motion,
+            }
+        })
+        .collect()
+}
+
+/// What one picture measures of blocking at one grid size.
+struct BlockMeasurement {
+    /// The grid the measurement ran on.
+    grid: u16,
+    /// The block edges as a share of the interior detail.
+    ratio_percent: u32,
+    /// The mean edge energy the picture carries.
+    edge_mean: u32,
+}
+
+/// Measure blocking at one grid size. Block edges are the pixel
+/// adjacencies that fall on the grid; interior detail is everything else.
+fn block_measurement(picture: &Picture, grid: u32) -> BlockMeasurement {
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    if width < 2 || height < 2 {
+        return BlockMeasurement {
+            grid: grid as u16,
+            ratio_percent: 0,
+            edge_mean: 0,
+        };
+    }
+    let mut edge_sum = 0u64;
+    let mut edge_count = 0u64;
+    let mut inner_sum = 0u64;
+    let mut inner_count = 0u64;
+    for y in 0..height {
+        let row = &picture.luma[y * width..(y + 1) * width];
+        for x in 1..width {
+            let difference = u64::from(row[x].abs_diff(row[x - 1]));
+            if x as u32 % grid == 0 {
+                edge_sum += difference;
+                edge_count += 1;
+            } else {
+                inner_sum += difference;
+                inner_count += 1;
+            }
+        }
+    }
+    for y in 1..height {
+        for x in 0..width {
+            let difference =
+                u64::from(picture.luma[y * width + x].abs_diff(picture.luma[(y - 1) * width + x]));
+            if y as u32 % grid == 0 {
+                edge_sum += difference;
+                edge_count += 1;
+            } else {
+                inner_sum += difference;
+                inner_count += 1;
+            }
+        }
+    }
+    let edge_mean = round_div(edge_sum, edge_count);
+    let inner_mean = round_div(inner_sum, inner_count);
+    let ratio_percent = if inner_mean == 0 {
+        if edge_mean == 0 {
+            0
+        } else {
+            1000
+        }
+    } else {
+        min(1000, (edge_mean * 100) / inner_mean)
+    };
+    BlockMeasurement {
+        grid: grid as u16,
+        ratio_percent,
+        edge_mean,
+    }
+}
+
+/// Measure blocking on one picture at the two grids the product knows: the
+/// 16-pixel grid of MPEG-2 and the 8-pixel grid of newer codecs. The grid
+/// whose edges stand out the most is the one reported.
+fn blocking(picture: &Picture) -> BlockMeasurement {
+    let eight = block_measurement(picture, 8);
+    let sixteen = block_measurement(picture, 16);
+    if eight.ratio_percent >= sixteen.ratio_percent {
+        eight
+    } else {
+        sixteen
+    }
+}
+
+/// The runs of pictures with block edges standing out.
+pub fn blocking_runs(pictures: &[Picture], settings: &Settings) -> Vec<BlockingRun> {
+    let flags: Vec<bool> = pictures.iter().map(|p| {
+        let measurement = blocking(p);
+        measurement.ratio_percent >= settings.block_ratio_percent
+            && measurement.edge_mean >= settings.block_edge_floor
+    }).collect();
+    group_runs(&flags)
+        .into_iter()
+        .map(|(first, frames)| {
+            let slice = &pictures[first as usize..(first + frames) as usize];
+            let measurements: Vec<BlockMeasurement> = slice.iter().map(blocking).collect();
+            let ratio = round_div(
+                measurements.iter().map(|m| u64::from(m.ratio_percent)).sum(),
+                measurements.len() as u64,
+            );
+            let strongest = measurements
+                .iter()
+                .max_by_key(|m| m.ratio_percent)
+                .map(|m| m.grid)
+                .unwrap_or(16);
+            BlockingRun {
+                run: Run { first, frames },
+                grid: strongest,
+                ratio_percent: ratio,
+            }
+        })
+        .collect()
+}
+
+/// The pixels that sit in flat runs and the band steps along one line.
+fn band_line(line: &[u8], run_min: usize, plateau: &mut u64, steps: &mut u64) {
+    if line.is_empty() {
+        return;
+    }
+    let mut run = 1usize;
+    let mut previous = line[0];
+    for &value in &line[1..] {
+        if value == previous {
+            run += 1;
+        } else {
+            if run >= run_min {
+                *plateau += run as u64;
+            }
+            if previous.abs_diff(value) >= 2 {
+                *steps += 1;
+            }
+            run = 1;
+            previous = value;
+        }
+    }
+    if run >= run_min {
+        *plateau += run as u64;
+    }
+}
+
+/// The pixels that sit in flat runs and the band steps along one axis. The
+/// row axis reads horizontal bands; the column axis reads vertical ones.
+fn axis_bands(picture: &Picture, settings: &Settings, along_rows: bool) -> (u64, u64) {
+    let width = picture.width as usize;
+    let run_min = (settings.band_run_min as usize).max(2);
+    let mut plateau = 0u64;
+    let mut steps = 0u64;
+    if along_rows {
+        for row in picture.luma.chunks(width) {
+            band_line(row, run_min, &mut plateau, &mut steps);
+        }
+    } else {
+        for x in 0..width {
+            let column: Vec<u8> = picture
+                .luma
+                .iter()
+                .step_by(width)
+                .skip(x)
+                .take(picture.height as usize)
+                .copied()
+                .collect();
+            band_line(&column, run_min, &mut plateau, &mut steps);
+        }
+    }
+    (plateau, steps)
+}
+
+/// Measure banding on one picture. A quantised gradient leaves long runs of
+/// equal pixels separated by real steps; a flat picture leaves runs but no
+/// steps; a smooth gradient leaves neither. The axis with the stronger band
+/// structure is the one reported.
+fn band_measurement(picture: &Picture, settings: &Settings) -> (u32, u32) {
+    let (row_plateau, row_steps) = axis_bands(picture, settings, true);
+    let (col_plateau, col_steps) = axis_bands(picture, settings, false);
+    let area = (picture.width * picture.height) as u64;
+    let (plateau, steps) = if row_plateau > col_plateau
+        || (row_plateau == col_plateau && row_steps >= col_steps)
+    {
+        (row_plateau, row_steps)
+    } else {
+        (col_plateau, col_steps)
+    };
+    (
+        round_div(plateau * 100, area),
+        round_div(steps * 1000, area),
+    )
+}
+
+/// The runs of pictures that break into bands.
+pub fn banding_runs(pictures: &[Picture], settings: &Settings) -> Vec<BandingRun> {
+    let flags: Vec<bool> = pictures
+        .iter()
+        .map(|p| {
+            let (plateau, steps) = band_measurement(p, settings);
+            plateau >= settings.band_plateau_percent && steps >= settings.band_steps
+        })
+        .collect();
+    group_runs(&flags)
+        .into_iter()
+        .map(|(first, frames)| {
+            let slice = &pictures[first as usize..(first + frames) as usize];
+            let measurements: Vec<(u32, u32)> =
+                slice.iter().map(|p| band_measurement(p, settings)).collect();
+            let plateau = round_div(
+                measurements.iter().map(|m| u64::from(m.0)).sum(),
+                measurements.len() as u64,
+            );
+            let steps = round_div(
+                measurements.iter().map(|m| u64::from(m.1)).sum(),
+                measurements.len() as u64,
+            );
+            BandingRun {
+                run: Run { first, frames },
+                plateau_percent: plateau,
+                steps_per_kpixel: steps,
+            }
+        })
+        .collect()
+}
+
+/// The black borders around the picture content of one frame.
+fn frame_borders(picture: &Picture, settings: &Settings) -> Borders {
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    let row_is_border = |y: usize| -> bool {
+        let row = &picture.luma[y * width..(y + 1) * width];
+        let mean = round_div(row.iter().map(|&v| u64::from(v)).sum::<u64>(), width as u64);
+        let floor = row.iter().min().copied().unwrap_or(0);
+        let ceiling = row.iter().max().copied().unwrap_or(0);
+        mean <= u32::from(settings.border_luma)
+            && u32::from(ceiling) - u32::from(floor) <= u32::from(settings.border_spread)
+    };
+    let column_is_border = |x: usize| -> bool {
+        let mut sum = 0u64;
+        let mut floor = u8::MAX;
+        let mut ceiling = 0u8;
+        for y in 0..height {
+            let value = picture.luma[y * width + x];
+            sum += u64::from(value);
+            floor = floor.min(value);
+            ceiling = ceiling.max(value);
+        }
+        let mean = round_div(sum, height as u64);
+        mean <= u32::from(settings.border_luma)
+            && u32::from(ceiling) - u32::from(floor) <= u32::from(settings.border_spread)
+    };
+    let mut top = 0usize;
+    while top < height && row_is_border(top) {
+        top += 1;
+    }
+    let mut bottom = 0usize;
+    while bottom < height && row_is_border(height - 1 - bottom) {
+        bottom += 1;
+    }
+    let mut left = 0usize;
+    while left < width && column_is_border(left) {
+        left += 1;
+    }
+    let mut right = 0usize;
+    while right < width && column_is_border(width - 1 - right) {
+        right += 1;
+    }
+    Borders {
+        top: top as u32,
+        bottom: bottom as u32,
+        left: left as u32,
+        right: right as u32,
+    }
+}
+
+/// The borders most content frames carry. Black frames carry no border
+/// information, so they are left out, and a border that most frames do not
+/// carry is not a crop. A border past 45 percent of the picture is not a
+/// border either; it is a picture that is mostly black.
+pub fn crop_bounds(pictures: &[Picture], settings: &Settings) -> Option<Borders> {
+    let content: Vec<Borders> = pictures
+        .iter()
+        .filter(|p| !is_black(p, settings))
+        .map(|p| frame_borders(p, settings))
+        .collect();
+    if content.is_empty() {
+        return None;
+    }
+    let width = pictures[0].width;
+    let height = pictures[0].height;
+    let median = |side: fn(&Borders) -> u32| -> u32 {
+        let mut values: Vec<u32> = content.iter().map(|b| side(b)).collect();
+        values.sort_unstable();
+        values[(values.len() - 1) / 2]
+    };
+    let cap = |value: u32, dimension: u32| {
+        if value * 20 > dimension * 9 {
+            0
+        } else {
+            value
+        }
+    };
+    let borders = Borders {
+        top: cap(median(|b| b.top), height),
+        bottom: cap(median(|b| b.bottom), height),
+        left: cap(median(|b| b.left), width),
+        right: cap(median(|b| b.right), width),
+    };
+    if borders.is_empty() {
+        None
+    } else {
+        Some(borders)
+    }
+}
+
+/// The black borders around the picture content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Borders {
+    /// Lines of black at the top.
+    pub top: u32,
+    /// Lines of black at the bottom.
+    pub bottom: u32,
+    /// Columns of black at the left.
+    pub left: u32,
+    /// Columns of black at the right.
+    pub right: u32,
+}
+
+impl Borders {
+    /// Whether the picture carries no borders at all.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What kind of crop the borders make.
+    pub fn kind(&self) -> CropKind {
+        let vertical = self.top > 0 || self.bottom > 0;
+        let horizontal = self.left > 0 || self.right > 0;
+        match (vertical, horizontal) {
+            (true, true) => CropKind::LetterboxAndPillarbox,
+            (true, false) => CropKind::Letterbox,
+            (false, true) => CropKind::Pillarbox,
+            (false, false) => CropKind::None,
+        }
+    }
+
+    /// The borders as JSON.
+    pub fn to_value(&self) -> Value {
+        json!({"top": self.top, "bottom": self.bottom, "left": self.left, "right": self.right})
+    }
+}
+
+/// The shape of a crop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropKind {
+    /// No borders at all.
+    None,
+    /// Black bars at the top and the bottom.
+    Letterbox,
+    /// Black bars at the left and the right.
+    Pillarbox,
+    /// Both at once.
+    LetterboxAndPillarbox,
+}
+
+impl CropKind {
+    /// The name the product uses for the shape.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Letterbox => "letterbox",
+            Self::Pillarbox => "pillarbox",
+            Self::LetterboxAndPillarbox => "letterbox-and-pillarbox",
+        }
+    }
+}
+
+/// The kind of a finding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Defect {
+    /// Pictures that carry no picture at all.
+    BlackFrames,
+    /// Pictures that hold still for a run of frames.
+    FrozenFrames,
+    /// Rows of the same field that comb against each other.
+    Combing,
+    /// Block edges that stand out of the picture.
+    Macroblocking,
+    /// Smooth areas that break into bands.
+    ColorBanding,
+    /// Black borders around the picture content.
+    CropBounds,
+}
+
+impl Defect {
+    /// Every kind of defect, in a fixed order, so reports are stable.
+    pub const ALL: [Defect; 6] = [
+        Self::BlackFrames,
+        Self::FrozenFrames,
+        Self::Combing,
+        Self::Macroblocking,
+        Self::ColorBanding,
+        Self::CropBounds,
+    ];
+
+    /// The name the product uses for the defect.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BlackFrames => "black-frames",
+            Self::FrozenFrames => "frozen-frames",
+            Self::Combing => "combing",
+            Self::Macroblocking => "macroblocking",
+            Self::ColorBanding => "color-banding",
+            Self::CropBounds => "crop-bounds",
+        }
+    }
+
+    /// Read a defect name back.
+    #[allow(dead_code)]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "black-frames" | "black" => Self::BlackFrames,
+            "frozen-frames" | "frozen" => Self::FrozenFrames,
+            "combing" | "interlace" | "interlacing" => Self::Combing,
+            "macroblocking" | "blocking" | "blocks" => Self::Macroblocking,
+            "color-banding" | "banding" => Self::ColorBanding,
+            "crop-bounds" | "crop" | "borders" => Self::CropBounds,
+            _ => return None,
+        })
+    }
+}
+
+/// One finding with the measurement that caused it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Finding {
+    /// A run of pictures that carry no picture.
+    BlackFrames { run: Run, mean_luma: u16 },
+    /// A run of pictures that hold still.
+    FrozenFrames { run: Run, difference: u16 },
+    /// A run of pictures that comb.
+    Combing {
+        run: Run,
+        ratio_percent: u32,
+        motion: u32,
+    },
+    /// A run of pictures with block edges standing out.
+    Macroblocking {
+        run: Run,
+        grid: u16,
+        ratio_percent: u32,
+    },
+    /// A run of pictures that break into bands.
+    ColorBanding {
+        run: Run,
+        plateau_percent: u32,
+        steps_per_kpixel: u32,
+    },
+    /// Black borders around the picture content.
+    CropBounds {
+        borders: Borders,
+        content_width: u32,
+        content_height: u32,
+    },
+}
+
+impl Finding {
+    /// The kind of the finding.
+    pub fn defect(&self) -> Defect {
+        match self {
+            Self::BlackFrames { .. } => Defect::BlackFrames,
+            Self::FrozenFrames { .. } => Defect::FrozenFrames,
+            Self::Combing { .. } => Defect::Combing,
+            Self::Macroblocking { .. } => Defect::Macroblocking,
+            Self::ColorBanding { .. } => Defect::ColorBanding,
+            Self::CropBounds { .. } => Defect::CropBounds,
+        }
+    }
+
+    /// The run of pictures the finding covers, when it covers one.
+    pub fn run(&self) -> Option<Run> {
+        match self {
+            Self::BlackFrames { run, .. }
+            | Self::FrozenFrames { run, .. }
+            | Self::Combing { run, .. }
+            | Self::Macroblocking { run, .. }
+            | Self::ColorBanding { run, .. } => Some(*run),
+            Self::CropBounds { .. } => None,
+        }
+    }
+
+    /// The one line that says what the finding measured.
+    pub fn receipt(&self) -> Receipt {
+        Receipt::new(&match self {
+            Self::BlackFrames { run, mean_luma } => format!(
+                "Frames {} to {} are black: the mean luma stays at {mean_luma}.",
+                run.first, run.last()
+            ),
+            Self::FrozenFrames { run, difference } => format!(
+                "The picture holds still from frame {} for {} frames; the pictures differ by at most {difference} levels.",
+                run.first, run.frames
+            ),
+            Self::Combing {
+                run,
+                ratio_percent,
+                ..
+            } => format!(
+                "Frames {} to {} show combing: rows of the same field differ {ratio_percent} percent of the adjacent-row difference.",
+                run.first, run.last()
+            ),
+            Self::Macroblocking {
+                run,
+                grid,
+                ratio_percent,
+            } => format!(
+                "Frames {} to {} show block edges at the {grid}-pixel grid: edges stand {ratio_percent} percent of the interior detail.",
+                run.first, run.last()
+            ),
+            Self::ColorBanding {
+                run,
+                plateau_percent,
+                steps_per_kpixel,
+            } => format!(
+                "Frames {} to {} break into bands: {plateau_percent} percent of the picture sits in flat bands with {steps_per_kpixel} steps per thousand pixels.",
+                run.first, run.last()
+            ),
+            Self::CropBounds {
+                borders,
+                content_width,
+                content_height,
+            } => format!(
+                "The picture carries {} borders: {} at the top, {} at the bottom, {} at the left and {} at the right; the content is {content_width} by {content_height}.",
+                borders.kind().name(),
+                borders.top,
+                borders.bottom,
+                borders.left,
+                borders.right
+            ),
+        })
+    }
+
+    /// The finding as JSON.
+    pub fn to_value(&self) -> Value {
+        let mut value = match self {
+            Self::BlackFrames { run, mean_luma } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "mean_luma": mean_luma,
+            }),
+            Self::FrozenFrames { run, difference } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "difference": difference,
+            }),
+            Self::Combing {
+                run,
+                ratio_percent,
+                motion,
+            } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "ratio_percent": ratio_percent,
+                "motion": motion,
+            }),
+            Self::Macroblocking {
+                run,
+                grid,
+                ratio_percent,
+            } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "grid": grid,
+                "ratio_percent": ratio_percent,
+            }),
+            Self::ColorBanding {
+                run,
+                plateau_percent,
+                steps_per_kpixel,
+            } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "plateau_percent": plateau_percent,
+                "steps_per_kpixel": steps_per_kpixel,
+            }),
+            Self::CropBounds {
+                borders,
+                content_width,
+                content_height,
+            } => json!({
+                "defect": self.defect().name(),
+                "borders": borders.to_value(),
+                "kind": borders.kind().name(),
+                "content_width": content_width,
+                "content_height": content_height,
+            }),
+        };
+        value["receipt"] = json!(self.receipt().line());
+        value
+    }
+}
+
+/// What one pass over a sequence of pictures found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// How many pictures were examined.
+    pub frames: u32,
+    /// Every finding, in scan order.
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    /// Whether the report carries a finding of one kind.
+    #[allow(dead_code)]
+    pub fn finds(&self, defect: Defect) -> bool {
+        self.findings.iter().any(|f| f.defect() == defect)
+    }
+
+    /// The findings of one kind.
+    pub fn findings_of(&self, defect: Defect) -> Vec<&Finding> {
+        self.findings
+            .iter()
+            .filter(|f| f.defect() == defect)
+            .collect()
+    }
+
+    /// The one line that says what the pass found.
+    pub fn receipt(&self) -> Receipt {
+        if self.findings.is_empty() {
+            return Receipt::new(&format!(
+                "Scanned {} pictures: nothing found.",
+                self.frames
+            ));
+        }
+        let mut parts = Vec::new();
+        for defect in Defect::ALL {
+            let found = self.findings_of(defect);
+            if found.is_empty() {
+                continue;
+            }
+            parts.push(describe_defect(defect, &found));
+        }
+        Receipt::new(&format!(
+            "Scanned {} pictures: {}.",
+            self.frames,
+            parts.join("; ")
+        ))
+    }
+}
+
+/// What one kind of finding says about the pass.
+fn describe_defect(defect: Defect, found: &[&Finding]) -> String {
+    let pictures: u32 = found.iter().filter_map(|f| f.run()).map(|r| r.frames).sum();
+    match defect {
+        Defect::BlackFrames => format!("{} black runs over {pictures} pictures", found.len()),
+        Defect::FrozenFrames => format!("{} frozen runs over {pictures} pictures", found.len()),
+        Defect::Combing => format!("combing over {pictures} pictures"),
+        Defect::Macroblocking => format!("block edges over {pictures} pictures"),
+        Defect::ColorBanding => format!("bands over {pictures} pictures"),
+        Defect::CropBounds => "borders around the content".to_owned(),
+    }
+}
+
+/// Scan a sequence of pictures and report every defect the bounds find.
+/// The pass runs in full with AI switched off: no peer is asked for
+/// anything here.
+pub fn scan(pictures: &[Picture], settings: &Settings) -> Report {
+    let mut findings = Vec::new();
+    for run in black_runs(pictures, settings) {
+        findings.push(Finding::BlackFrames {
+            run: run.run,
+            mean_luma: run.mean_luma,
+        });
+    }
+    for run in frozen_runs(pictures, settings) {
+        findings.push(Finding::FrozenFrames {
+            run: run.run,
+            difference: run.difference,
+        });
+    }
+    for run in combing_runs(pictures, settings) {
+        findings.push(Finding::Combing {
+            run: run.run,
+            ratio_percent: run.ratio_percent,
+            motion: run.motion,
+        });
+    }
+    for run in blocking_runs(pictures, settings) {
+        findings.push(Finding::Macroblocking {
+            run: run.run,
+            grid: run.grid,
+            ratio_percent: run.ratio_percent,
+        });
+    }
+    for run in banding_runs(pictures, settings) {
+        findings.push(Finding::ColorBanding {
+            run: run.run,
+            plateau_percent: run.plateau_percent,
+            steps_per_kpixel: run.steps_per_kpixel,
+        });
+    }
+    if let Some(borders) = crop_bounds(pictures, settings) {
+        let width = pictures[0].width;
+        let height = pictures[0].height;
+        findings.push(Finding::CropBounds {
+            borders,
+            content_width: width.saturating_sub(borders.left + borders.right),
+            content_height: height.saturating_sub(borders.top + borders.bottom),
+        });
+    }
+    Report {
+        frames: pictures.len() as u32,
+        findings,
+    }
+}
+
+/// The scene boundaries a sequence carries: the first picture of every new
+/// scene. A cut is a picture difference that stands well above the mean
+/// difference of the sequence and stands apart from the last cut.
+pub fn scene_starts(pictures: &[Picture], settings: &Settings) -> Vec<u32> {
+    if pictures.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![0u32];
+    if pictures.len() < 2 {
+        return starts;
+    }
+    let mut differences = Vec::with_capacity(pictures.len() - 1);
+    for pair in pictures.windows(2) {
+        differences.push(picture_difference(&pair[0], &pair[1]));
+    }
+    let baseline = round_div(
+        differences.iter().map(|&d| u64::from(d)).sum(),
+        differences.len() as u64,
+    );
+    let threshold = max(baseline.saturating_mul(settings.scene_change_percent) / 100, 16);
+    let mut last = 0u32;
+    for (index, &difference) in differences.iter().enumerate() {
+        let boundary = index as u32 + 1;
+        if difference >= threshold && boundary - last >= settings.scene_gap {
+            starts.push(boundary);
+            last = boundary;
+        }
+    }
+    starts
+}
+
+/// A title card the measurement found: a still, text-rich stretch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleCard {
+    /// The run of still pictures the card holds.
+    pub run: Run,
+    /// The strong-edge pixels the run carries.
+    pub edges: u32,
+}
+
+/// The title cards a sequence carries. A title card is a run of still
+/// pictures that carries text-like detail; a flat still carries none and a
+/// moving scene is not a card.
+pub fn title_cards(pictures: &[Picture], settings: &Settings) -> Vec<TitleCard> {
+    still_runs(pictures, settings)
+        .into_iter()
+        .filter(|(first, end)| *end - *first >= settings.title_frames as usize)
+        .filter(|(first, end)| !pictures[*first..*end].iter().all(|p| is_black(p, settings)))
+        .filter_map(|(first, end)| {
+            let slice = &pictures[first..end];
+            let edges = slice
+                .iter()
+                .map(|p| edge_pixels(p, settings.comb_jump_level))
+                .sum::<u32>()
+                / slice.len() as u32;
+            if edges < settings.title_edge_pixels {
+                return None;
+            }
+            Some(TitleCard {
+                run: Run {
+                    first: first as u32,
+                    frames: (end - first) as u32,
+                },
+                edges,
+            })
+        })
+        .collect()
+}
+
+/// The measured facts a review is asked about. They carry no local path.
+pub struct ReviewFacts {
+    /// The name the review files under.
+    pub label: String,
+    /// Picture width.
+    pub width: u32,
+    /// Picture height.
+    pub height: u32,
+    /// How many pictures were examined.
+    pub frames: u32,
+    /// What the deterministic pass found.
+    pub findings: Vec<Finding>,
+    /// The scene boundaries the measurement found.
+    pub scene_starts: Vec<u32>,
+    /// The title cards the measurement found.
+    pub title_cards: Vec<TitleCard>,
+    /// The borders the measurement found, when there are any.
+    pub borders: Option<Borders>,
+}
+
+impl ReviewFacts {
+    /// Measure a sequence of pictures into the facts a review runs on.
+    #[allow(dead_code)]
+    pub fn collect(label: &str, pictures: &[Picture], settings: &Settings) -> Self {
+        Self::from_report(label, pictures, settings, scan(pictures, settings))
+    }
+
+    /// Measure from a report the product already holds.
+    pub fn from_report(
+        label: &str,
+        pictures: &[Picture],
+        settings: &Settings,
+        report: Report,
+    ) -> Self {
+        let borders = report.findings.iter().find_map(|f| match f {
+            Finding::CropBounds { borders, .. } => Some(*borders),
+            _ => None,
+        });
+        Self {
+            label: clean_label(label),
+            width: pictures.first().map_or(0, |p| p.width),
+            height: pictures.first().map_or(0, |p| p.height),
+            frames: pictures.len() as u32,
+            findings: report.findings,
+            scene_starts: scene_starts(pictures, settings),
+            title_cards: title_cards(pictures, settings),
+            borders,
+        }
+    }
+}
+
+/// A scene the review puts in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneMark {
+    /// The first picture of the scene.
+    pub start: u32,
+    /// The name a peer gave, when one did.
+    pub title: Option<String>,
+}
+
+/// A title card the review puts in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitleMark {
+    /// The run of still pictures the card holds.
+    pub run: Run,
+    /// The name a peer gave, when one did.
+    pub title: Option<String>,
+}
+
+/// A chapter the review puts in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChapterMark {
+    /// The first picture of the chapter.
+    pub start: u32,
+    /// The name a peer gave, when one did.
+    pub title: Option<String>,
+}
+
+/// The scene review the product puts in force.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Review {
+    /// The scenes, in picture order.
+    pub scenes: Vec<SceneMark>,
+    /// The title cards, in picture order.
+    pub titles: Vec<TitleMark>,
+    /// The chapters, in picture order.
+    pub chapters: Vec<ChapterMark>,
+    /// The crop in force, when the picture carries borders.
+    pub crop: Option<Borders>,
+}
+
+impl Review {
+    /// What the review holds, in one line of plain words.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![
+            format!("{} scenes", self.scenes.len()),
+            format!("{} title cards", self.titles.len()),
+            format!("{} chapters", self.chapters.len()),
+        ];
+        if let Some(crop) = &self.crop {
+            parts.push(format!(
+                "crop {} top and {} bottom, {} left and {} right",
+                crop.top, crop.bottom, crop.left, crop.right
+            ));
+        }
+        parts.join(", ")
+    }
+
+    /// The review as JSON.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "scenes": self.scenes.iter().map(|s| json!({"start": s.start, "title": s.title})).collect::<Vec<_>>(),
+            "titles": self.titles.iter().map(|t| json!({"first": t.run.first, "frames": t.run.frames, "title": t.title})).collect::<Vec<_>>(),
+            "chapters": self.chapters.iter().map(|c| json!({"start": c.start, "title": c.title})).collect::<Vec<_>>(),
+            "crop": self.crop.map(|c| c.to_value()),
+        })
+    }
+}
+
+/// The capabilities the review asks a peer for, in order of preference. A
+/// picture review asks for vision first, then for planning, then for plain
+/// text; a peer that offers any of them can answer.
+const NEEDS: [ai_providers::Capability; 3] = [
+    ai_providers::Capability::Vision,
+    ai_providers::Capability::Plan,
+    ai_providers::Capability::Text,
+];
+
+/// What the review asks a peer for.
+const REVIEW_GOAL: &str = "Review this sequence of pictures: name the scenes, the title cards and the chapters, and confirm the crop.";
+
+/// The peers that can answer, the chosen one first.
+fn choose(
+    registry: &ai_providers::Registry,
+) -> Result<ai_providers::Plan, (ai_providers::Reason, String)> {
+    let mut last = (
+        ai_providers::Reason::NoCapability,
+        "No provider offers the request".to_owned(),
+    );
+    for need in NEEDS {
+        match registry.select(need) {
+            ai_providers::Selection::Ready(plan) => return Ok(plan),
+            ai_providers::Selection::Unavailable { reason, note } => last = (reason, note),
+        }
+    }
+    Err(last)
+}
+
+/// The advisor the scene review runs on.
+pub struct SceneAdvisor;
+
+impl Advisor<ReviewFacts, Review> for SceneAdvisor {
+    /// The review the measurement puts in force with no peer: scenes at the
+    /// measured boundaries, title cards at the measured stills, chapters at
+    /// the scene boundaries and the measured crop. Nothing is unnamed and
+    /// nothing is missing; a peer can only add names.
+    fn propose_deterministic(facts: &ReviewFacts) -> Review {
+        let scenes = facts
+            .scene_starts
+            .iter()
+            .map(|&start| SceneMark { start, title: None })
+            .collect();
+        let titles = facts
+            .title_cards
+            .iter()
+            .map(|card| TitleMark {
+                run: card.run,
+                title: None,
+            })
+            .collect();
+        let chapters = facts
+            .scene_starts
+            .iter()
+            .map(|&start| ChapterMark { start, title: None })
+            .collect();
+        Review {
+            scenes,
+            titles,
+            chapters,
+            crop: facts.borders,
+        }
+    }
+
+    /// The refinement through the user's configured peers. A peer may name
+    /// the scenes, the title cards and the chapters and confirm the crop; a
+    /// peer that cannot answer leaves the measurement in force.
+    fn refine_with_ai(
+        facts: &ReviewFacts,
+        baseline: Review,
+        ai: &AiRouter<'_>,
+    ) -> VerifiedProposal<Review> {
+        let peers = match choose(ai.registry()) {
+            Ok(peers) => peers,
+            Err((_, note)) => return keep(baseline, note),
+        };
+        let task = ai_providers::Task::new(REVIEW_GOAL).with_context(&context(facts, &baseline));
+        let mut reason = "The peer gave no answer".to_owned();
+        let mut candidates = vec![peers.primary];
+        candidates.extend(peers.fallback);
+        for peer in candidates {
+            match peer.call(&task, ai.transport()) {
+                Ok(reply) => match refine(&baseline, &reply.text, facts) {
+                    Ok(review) => {
+                        return VerifiedProposal {
+                            proposal: review,
+                            source: DecisionSource::Refined,
+                            fallback: None,
+                        }
+                    }
+                    Err(fault) => reason = fault,
+                },
+                Err(fault) => reason = fault,
+            }
+        }
+        keep(baseline, reason)
+    }
+}
+
+/// The review in force when a peer could not improve it.
+fn keep(baseline: Review, reason: String) -> VerifiedProposal<Review> {
+    VerifiedProposal {
+        proposal: baseline,
+        source: DecisionSource::Deterministic,
+        fallback: Some(reason),
+    }
+}
+
+impl VerifiedProposal<Review> {
+    /// The one line that says what the review put in force.
+    pub fn receipt(&self) -> Receipt {
+        let mut line = self.proposal.summary();
+        match self.source {
+            DecisionSource::Deterministic => {
+                line.push_str(", as measured, without a peer");
+                if let Some(fallback) = &self.fallback {
+                    line.push_str(": ");
+                    line.push_str(fallback);
+                }
+            }
+            DecisionSource::Refined => line.push_str(", with the names the peer gave"),
+        }
+        Receipt::new(&line)
+    }
+}
+
+/// The request the review sends a peer.
+fn context(facts: &ReviewFacts, review: &Review) -> String {
+    format!(
+        "Answer with one JSON object and nothing else. \
+         The keys are scenes, titles, chapters and crop. \
+         scenes is a list of objects with a start and a title; the start is one of the measured scene starts and the title is a short name of at most 80 characters. \
+         titles is a list of objects with a start and a title naming the title cards. \
+         chapters is a list of objects with a start and a title naming the chapters. \
+         crop carries top, bottom, left and right in pictures. \
+         Leave out any key you have no answer for. \
+         The sequence measures as {}.",
+        telemetry(facts, review)
+    )
+}
+
+/// The compact typed summary of a sequence. It carries no local path.
+fn telemetry(facts: &ReviewFacts, review: &Review) -> Value {
+    json!({
+        "label": facts.label,
+        "width": facts.width,
+        "height": facts.height,
+        "frames": facts.frames,
+        "findings": facts.findings.iter().map(|f| json!({"defect": f.defect().name(), "receipt": f.receipt().line()})).collect::<Vec<_>>(),
+        "scene_starts": facts.scene_starts,
+        "title_cards": facts.title_cards.iter().map(|c| json!({"first": c.run.first, "frames": c.run.frames, "edges": c.edges})).collect::<Vec<_>>(),
+        "borders": facts.borders.map(|b| b.to_value()),
+        "baseline": review.to_value(),
+    })
+}
+
+/// Keep only the names and the crop that pass the schema bounds. A peer
+/// cannot invent a scene start, a title card or a chapter: it can only name
+/// what the measurement found. The crop is clamped to the picture.
+fn refine(baseline: &Review, answer: &str, facts: &ReviewFacts) -> Result<Review, String> {
+    let body = object(answer).ok_or("The answer carried no JSON object")?;
+    let value: Value =
+        serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
+    let fields = value
+        .as_object()
+        .ok_or("The answer is not a JSON object")?;
+    let mut review = baseline.clone();
+    let mut applied = false;
+    for (key, item) in fields {
+        match key.as_str() {
+            "scenes" => {
+                for entry in item.as_array().ok_or("The answer put a non-list in scenes")? {
+                    let start = entry["start"]
+                        .as_u64()
+                        .ok_or("The answer put a non-number in a scene start")?
+                        as u32;
+                    let Some(title) = entry["title"].as_str().map(clean_title) else {
+                        continue;
+                    };
+                    if title.is_empty() {
+                        continue;
+                    }
+                    if let Some(mark) = review.scenes.iter_mut().find(|s| s.start == start) {
+                        mark.title = Some(title);
+                        applied = true;
+                    }
+                }
+            }
+            "titles" => {
+                for entry in item.as_array().ok_or("The answer put a non-list in titles")? {
+                    let start = entry["start"]
+                        .as_u64()
+                        .ok_or("The answer put a non-number in a title card start")?
+                        as u32;
+                    let Some(title) = entry["title"].as_str().map(clean_title) else {
+                        continue;
+                    };
+                    if title.is_empty() {
+                        continue;
+                    }
+                    if let Some(mark) = review.titles.iter_mut().find(|t| t.run.first == start) {
+                        mark.title = Some(title);
+                        applied = true;
+                    }
+                }
+            }
+            "chapters" => {
+                for entry in item.as_array().ok_or("The answer put a non-list in chapters")? {
+                    let start = entry["start"]
+                        .as_u64()
+                        .ok_or("The answer put a non-number in a chapter start")?
+                        as u32;
+                    let Some(title) = entry["title"].as_str().map(clean_title) else {
+                        continue;
+                    };
+                    if title.is_empty() {
+                        continue;
+                    }
+                    if let Some(mark) = review.chapters.iter_mut().find(|c| c.start == start) {
+                        mark.title = Some(title);
+                        applied = true;
+                    }
+                }
+            }
+            "crop" => {
+                let crop = item
+                    .as_object()
+                    .ok_or("The answer put a non-object in crop")?;
+                let read = |name: &str| -> Result<u32, String> {
+                    let number = crop[name]
+                        .as_u64()
+                        .ok_or_else(|| format!("The answer put a non-number in the crop {name}"))?;
+                    Ok(number.min(u64::from(u32::MAX)) as u32)
+                };
+                review.crop = Some(Borders {
+                    top: read("top")?.min(facts.height.saturating_sub(1)),
+                    bottom: read("bottom")?.min(facts.height.saturating_sub(1)),
+                    left: read("left")?.min(facts.width.saturating_sub(1)),
+                    right: read("right")?.min(facts.width.saturating_sub(1)),
+                });
+                applied = true;
+            }
+            _ => {}
+        }
+    }
+    if !applied {
+        return Err("The answer named nothing usable".to_owned());
+    }
+    Ok(review)
+}
+
+/// A title a peer gave, folded to one line and bounded.
+fn clean_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    let folded = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    folded.chars().take(80).collect()
+}
+
+/// The first JSON object in a piece of text.
+fn object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in text[start..].char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..start + index + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A name the product can file work under and show on one line. A name that
+/// could climb out of its folder is not a name.
+fn clean_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '/' || ch == '\\' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    let mut folded = String::with_capacity(out.len());
+    let mut dots = 0usize;
+    for ch in out.chars() {
+        if ch == '.' {
+            dots += 1;
+            if dots > 1 {
+                continue;
+            }
+        } else {
+            dots = 0;
+        }
+        folded.push(ch);
+    }
+    let joined = folded
+        .split_whitespace()
+        .filter(|token| *token != ".")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed: String = joined.chars().take(64).collect();
+    if trimmed.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Review measured facts, with or without the user's peer.
+///
+/// With no peer the review stands as measured and says so. With a peer the
+/// peer may name the scenes, the title cards and the chapters and confirm
+/// the crop; a peer that cannot answer leaves the measurement in force.
+pub fn review_facts(facts: &ReviewFacts, ai: Option<&AiRouter<'_>>) -> VerifiedProposal<Review> {
+    let baseline = SceneAdvisor::propose_deterministic(facts);
+    match ai {
+        Some(ai) => SceneAdvisor::refine_with_ai(facts, baseline, ai),
+        None => VerifiedProposal {
+            proposal: baseline,
+            source: DecisionSource::Deterministic,
+            fallback: Some("AI was not asked".to_owned()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_providers::{
+        Auth, Capability, Endpoint, Provider, ProviderKind, Registry, Request, Transport,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const WIDTH: u32 = 720;
+    const HEIGHT: u32 = 480;
+    const AREA: usize = WIDTH as usize * HEIGHT as usize;
+
+    fn solid(luma: u8) -> Picture {
+        Picture::solid(WIDTH, HEIGHT, luma)
+    }
+
+    fn sequence(luma: u8, frames: usize) -> Vec<Picture> {
+        vec![solid(luma); frames]
+    }
+
+    /// A smooth horizontal gradient at 256 bands, with every frame showing
+    /// fourteen more bands than the one before it, so the sequence moves
+    /// without carrying any defect. The gradient never wraps, so no frame
+    /// carries a discontinuity of its own.
+    fn smooth_sequence(frames: usize) -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for frame in 0..frames {
+            let mut luma = vec![0u8; AREA];
+            for y in 0..HEIGHT as usize {
+                for x in 0..WIDTH as usize {
+                    let band = 14 * frame + x * 256 / WIDTH as usize;
+                    luma[y * WIDTH as usize + x] = (32 + band * 174 / 255) as u8;
+                }
+            }
+            pictures.push(
+                Picture::new(
+                    WIDTH,
+                    HEIGHT,
+                    luma,
+                    vec![128; AREA / 4],
+                    vec![128; AREA / 4],
+                )
+                .unwrap(),
+            );
+        }
+        pictures
+    }
+
+    /// A combed picture: the even rows carry a bar at one place, the odd
+    /// rows carry the same bar a few lines lower, the way two fields of
+    /// moving content comb against each other.
+    fn combed_picture() -> Picture {
+        let mut luma = vec![16u8; AREA];
+        for y in 0..HEIGHT {
+            let bar = if y % 2 == 0 { 100..140 } else { 103..143 };
+            for x in 0..WIDTH {
+                if bar.contains(&y) {
+                    luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+        }
+        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+    }
+
+    /// An aligned picture: two bars on every row, the way progressive
+    /// content carries them.
+    fn aligned_picture() -> Picture {
+        let mut luma = vec![16u8; AREA];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                if (100..140).contains(&y) || (300..340).contains(&y) {
+                    luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+        }
+        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+    }
+
+    /// A single bar on every row: a still interlaced picture, where the two
+    /// fields agree and nothing combs.
+    fn single_bar_picture() -> Picture {
+        let mut luma = vec![16u8; AREA];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                if (100..140).contains(&y) {
+                    luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+        }
+        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+    }
+
+    /// A deterministic noisy sequence: every pixel is a different value
+    /// drawn from a narrow band, so no coherent edge exists anywhere.
+    fn noisy_sequence(frames: usize) -> Vec<Picture> {
+        let mut state = 0x2545_F491u32;
+        let mut pictures = Vec::new();
+        for _ in 0..frames {
+            let mut luma = vec![0u8; AREA];
+            for value in luma.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *value = 16 + ((state >> 24) % 64) as u8;
+            }
+            pictures.push(
+                Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4])
+                    .unwrap(),
+            );
+        }
+        pictures
+    }
+
+    /// A picture blocked on the 8-pixel grid: every block is one flat value
+    /// and neighbouring blocks jump.
+    fn blocked_picture() -> Picture {
+        let mut luma = vec![0u8; AREA];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let bx = x as usize / 8;
+                let by = y as usize / 8;
+                luma[y as usize * WIDTH as usize + x as usize] =
+                    (16 + (bx % 2) * 180 + (by % 2) * 40) as u8;
+            }
+        }
+        Picture::new(WIDTH, HEIGHT, luma, vec![128; AREA / 4], vec![128; AREA / 4]).unwrap()
+    }
+
+    /// A sequence of moving bars, one bar per picture, shifted by ten lines.
+    fn moving_sequence(frames: usize) -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for frame in 0..frames {
+            let mut picture = solid(16);
+            let top = 100 + 10 * frame as u32;
+            for y in top..top + 40 {
+                for x in 0..WIDTH {
+                    picture.luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+            pictures.push(picture);
+        }
+        pictures
+    }
+
+    /// A letterboxed sequence: black bars of 48 lines at the top and the
+    /// bottom, content between them.
+    fn letterboxed_sequence(frames: usize) -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for _ in 0..frames {
+            let mut picture = solid(16);
+            for y in 48..432 {
+                for x in 0..WIDTH {
+                    picture.luma[y as usize * WIDTH as usize + x as usize] = 128;
+                }
+            }
+            pictures.push(picture);
+        }
+        pictures
+    }
+
+    /// A pillarboxed sequence: black bars of 40 columns at the left and the
+    /// right, content between them.
+    fn pillarboxed_sequence(frames: usize) -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for _ in 0..frames {
+            let mut picture = solid(16);
+            for y in 0..HEIGHT {
+                for x in 40..680 {
+                    picture.luma[y as usize * WIDTH as usize + x as usize] = 128;
+                }
+            }
+            pictures.push(picture);
+        }
+        pictures
+    }
+
+    /// A title sequence: four still pictures carrying a text-like block,
+    /// then nine pictures of a moving scene.
+    fn title_sequence() -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for _ in 0..4 {
+            let mut picture = solid(16);
+            for y in 150..330 {
+                for x in 200..520 {
+                    picture.luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+            pictures.push(picture);
+        }
+        for frame in 0..9 {
+            let mut picture = solid(16);
+            let top = 100 + 5 * frame;
+            for y in top..top + 40 {
+                for x in 0..WIDTH {
+                    picture.luma[y as usize * WIDTH as usize + x as usize] = 235;
+                }
+            }
+            pictures.push(picture);
+        }
+        pictures
+    }
+
+    /// A peer that answers with a fixed body and records what it was asked.
+    struct Peer {
+        body: String,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Peer {
+        fn new(body: &str) -> (Self, Arc<Mutex<Vec<String>>>) {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    body: body.to_owned(),
+                    seen: seen.clone(),
+                },
+                seen,
+            )
+        }
+    }
+
+    impl Transport for Peer {
+        fn send(&self, _provider: &Provider, request: &Request) -> R<Vec<u8>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&request.body).into_owned());
+            Ok(self.body.clone().into_bytes())
+        }
+    }
+
+    fn chat(text: &str) -> String {
+        json!({"choices": [{"message": {"content": text}}]}).to_string()
+    }
+
+    fn peer_provider(capabilities: &[Capability]) -> Provider {
+        Provider {
+            id: "peer".to_owned(),
+            kind: ProviderKind::Chat,
+            endpoint: Endpoint::Http {
+                url: "http://127.0.0.1:9/peer".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+            },
+            auth: Auth::None,
+            model: None,
+            capabilities: capabilities.to_vec(),
+            priority: 0,
+            enabled: true,
+            protocols: Vec::new(),
+            oauth: Default::default(),
+        }
+    }
+
+    fn registry_with(capabilities: &[Capability]) -> Registry {
+        Registry {
+            enabled: true,
+            providers: vec![peer_provider(capabilities)],
+        }
+    }
+
+    #[test]
+    fn a_clean_sequence_reports_nothing() {
+        let pictures = smooth_sequence(6);
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.frames, 6);
+        assert!(report.receipt().line().contains("nothing found"));
+    }
+
+    #[test]
+    fn empty_scans_report_nothing() {
+        let report = scan(&[], &Settings::default());
+        assert_eq!(report.frames, 0);
+        assert!(report.findings.is_empty());
+        assert!(report.receipt().line().contains("nothing found"));
+        assert!(title_cards(&[], &Settings::default()).is_empty());
+        assert!(scene_starts(&[], &Settings::default()).is_empty());
+        assert!(crop_bounds(&[], &Settings::default()).is_none());
+    }
+
+    #[test]
+    fn black_frames_are_found_and_grouped() {
+        let mut pictures = sequence(128, 4);
+        pictures.extend(sequence(0, 8));
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::BlackFrames));
+        let black = report.findings_of(Defect::BlackFrames);
+        assert_eq!(black.len(), 1);
+        assert_eq!(black[0].run(), Some(Run { first: 4, frames: 8 }));
+        // The frozen pass leaves a black run to the black detector.
+        assert!(!report.finds(Defect::FrozenFrames));
+        assert!(report.receipt().line().contains("black"));
+        assert!(black[0].receipt().line().contains("black"));
+    }
+
+    #[test]
+    fn a_frozen_run_is_found() {
+        let mut pictures = moving_sequence(5);
+        pictures.extend(sequence(128, 5));
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::FrozenFrames));
+        let frozen = report.findings_of(Defect::FrozenFrames);
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].run(), Some(Run { first: 5, frames: 5 }));
+        assert!(frozen[0].receipt().line().contains("holds still"));
+    }
+
+    #[test]
+    fn a_short_still_run_is_not_frozen() {
+        let mut pictures = moving_sequence(5);
+        pictures.extend(sequence(128, 4));
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::FrozenFrames));
+    }
+
+    #[test]
+    fn combing_is_found_in_a_combed_pair() {
+        let pictures = vec![combed_picture(), combed_picture(), combed_picture()];
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::Combing));
+        let combing = report.findings_of(Defect::Combing);
+        assert_eq!(combing.len(), 1);
+        assert_eq!(combing[0].run(), Some(Run { first: 0, frames: 3 }));
+        match combing[0] {
+            Finding::Combing {
+                ratio_percent, ..
+            } => assert!(*ratio_percent <= 130),
+            other => panic!("expected combing, got {other:?}"),
+        }
+        assert!(combing[0].receipt().line().contains("combing"));
+    }
+
+    #[test]
+    fn an_aligned_sequence_is_not_called_combed() {
+        let pictures = vec![aligned_picture(), aligned_picture(), aligned_picture()];
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::Combing));
+    }
+
+    #[test]
+    fn a_still_interlaced_picture_is_not_called_combed() {
+        let pictures = vec![single_bar_picture(), single_bar_picture()];
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::Combing));
+    }
+
+    #[test]
+    fn a_noisy_sequence_is_not_called_combed() {
+        let pictures = noisy_sequence(6);
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::Combing));
+    }
+
+    #[test]
+    fn macroblocking_is_found_at_the_block_grid() {
+        let pictures = vec![blocked_picture(), blocked_picture()];
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::Macroblocking));
+        let blocking = report.findings_of(Defect::Macroblocking);
+        assert_eq!(blocking.len(), 1);
+        match blocking[0] {
+            Finding::Macroblocking { grid, .. } => assert_eq!(*grid, 8),
+            other => panic!("expected macroblocking, got {other:?}"),
+        }
+        assert!(blocking[0].receipt().line().contains("block edges"));
+    }
+
+    #[test]
+    fn a_smooth_sequence_is_not_blocked() {
+        let pictures = smooth_sequence(2);
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::Macroblocking));
+    }
+
+    #[test]
+    fn color_banding_is_found_in_a_quantized_gradient() {
+        let pictures = vec![
+            Picture::gradient(WIDTH, HEIGHT, 8),
+            Picture::gradient(WIDTH, HEIGHT, 8),
+        ];
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::ColorBanding));
+        let banding = report.findings_of(Defect::ColorBanding);
+        assert_eq!(banding.len(), 1);
+        match banding[0] {
+            Finding::ColorBanding {
+                plateau_percent,
+                steps_per_kpixel,
+                ..
+            } => {
+                assert!(*plateau_percent >= 40);
+                assert!(*steps_per_kpixel >= 4);
+            }
+            other => panic!("expected color banding, got {other:?}"),
+        }
+        assert!(banding[0].receipt().line().contains("bands"));
+    }
+
+    #[test]
+    fn a_flat_picture_is_not_banded() {
+        let pictures = sequence(128, 2);
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::ColorBanding));
+    }
+
+    #[test]
+    fn a_smooth_gradient_is_not_banded() {
+        let pictures = vec![
+            Picture::gradient(WIDTH, HEIGHT, 256),
+            Picture::gradient(WIDTH, HEIGHT, 256),
+        ];
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::ColorBanding));
+    }
+
+    #[test]
+    fn letterbox_borders_are_found() {
+        let pictures = letterboxed_sequence(6);
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::CropBounds));
+        let crop = report.findings_of(Defect::CropBounds);
+        assert_eq!(crop.len(), 1);
+        match crop[0] {
+            Finding::CropBounds {
+                borders,
+                content_width,
+                content_height,
+            } => {
+                assert_eq!(*borders, Borders { top: 48, bottom: 48, left: 0, right: 0 });
+                assert_eq!(*content_width, WIDTH);
+                assert_eq!(*content_height, 384);
+                assert_eq!(borders.kind(), CropKind::Letterbox);
+            }
+            other => panic!("expected crop bounds, got {other:?}"),
+        }
+        assert!(crop[0].receipt().line().contains("letterbox"));
+    }
+
+    #[test]
+    fn pillarbox_borders_are_found() {
+        let pictures = pillarboxed_sequence(6);
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::CropBounds));
+        let crop = report.findings_of(Defect::CropBounds);
+        assert_eq!(crop.len(), 1);
+        match crop[0] {
+            Finding::CropBounds { borders, .. } => {
+                assert_eq!(*borders, Borders { top: 0, bottom: 0, left: 40, right: 40 });
+                assert_eq!(borders.kind(), CropKind::Pillarbox);
+            }
+            other => panic!("expected crop bounds, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn borders_in_the_majority_are_a_crop() {
+        let mut pictures = letterboxed_sequence(5);
+        pictures.push(solid(128));
+        let report = scan(&pictures, &Settings::default());
+        assert!(report.finds(Defect::CropBounds));
+    }
+
+    #[test]
+    fn borders_in_the_minority_are_not_a_crop() {
+        let mut pictures = letterboxed_sequence(2);
+        pictures.extend(sequence(128, 4));
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.finds(Defect::CropBounds));
+    }
+
+    #[test]
+    fn picture_planes_are_checked() {
+        assert!(Picture::new(4, 4, vec![0; 15], vec![128; 4], vec![128; 4]).is_err());
+        assert!(Picture::new(0, 4, vec![], vec![128; 4], vec![128; 4]).is_err());
+        assert!(Picture::new(4, 4, vec![0; 16], vec![128; 4], vec![128; 5]).is_err());
+        let picture = Picture::new(4, 4, vec![0; 16], vec![128; 4], vec![128; 4]).unwrap();
+        assert_eq!(picture.width, 4);
+        assert_eq!(picture.height, 4);
+    }
+
+    #[test]
+    fn defect_names_round_trip() {
+        for defect in Defect::ALL {
+            assert_eq!(Defect::parse(defect.name()), Some(defect));
+        }
+        assert_eq!(Defect::parse("interlacing"), Some(Defect::Combing));
+        assert_eq!(Defect::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn every_receipt_is_one_line() {
+        let pictures = letterboxed_sequence(6);
+        let report = scan(&pictures, &Settings::default());
+        assert!(!report.receipt().line().is_empty());
+        assert!(!report.receipt().line().contains('\n'));
+        for finding in &report.findings {
+            let receipt = finding.receipt();
+            let line = receipt.line();
+            assert!(!line.is_empty());
+            assert!(!line.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn scene_starts_follow_picture_changes() {
+        let mut pictures = sequence(80, 40);
+        pictures.extend(sequence(160, 40));
+        pictures.extend(sequence(40, 40));
+        let starts = scene_starts(&pictures, &Settings::default());
+        assert_eq!(starts, vec![0, 40, 80]);
+    }
+
+    #[test]
+    fn title_cards_are_found() {
+        let cards = title_cards(&title_sequence(), &Settings::default());
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].run, Run { first: 0, frames: 4 });
+        assert!(cards[0].edges >= 64);
+    }
+
+    #[test]
+    fn a_flat_still_is_not_a_title_card() {
+        let pictures = sequence(128, 8);
+        assert!(title_cards(&pictures, &Settings::default()).is_empty());
+    }
+
+    #[test]
+    fn a_review_without_a_peer_stands_as_measured() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let verified = review_facts(&facts, None);
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert!(verified.fallback.is_some());
+        assert_eq!(
+            verified
+                .proposal
+                .scenes
+                .iter()
+                .map(|s| s.start)
+                .collect::<Vec<_>>(),
+            vec![0, 4]
+        );
+        assert_eq!(verified.proposal.titles.len(), 1);
+        assert!(verified.proposal.titles[0].title.is_none());
+        assert!(verified.proposal.chapters.len() >= 2);
+        assert!(verified.receipt().line().contains("without a peer"));
+    }
+
+    #[test]
+    fn a_peer_names_the_scenes_and_the_review_stands() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let answer = json!({"scenes": [
+            {"start": 0, "title": "Opening"},
+            {"start": 4, "title": "The Visit"},
+        ]})
+        .to_string();
+        let (peer, seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Vision]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(verified.proposal.scenes[0].title.as_deref(), Some("Opening"));
+        assert_eq!(verified.proposal.scenes[1].title.as_deref(), Some("The Visit"));
+        assert!(verified.receipt().line().contains("peer"));
+        let asked = seen.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("scene_starts"));
+        assert!(!asked[0].contains("/home/"));
+        assert!(!asked[0].contains(".mpg"));
+    }
+
+    #[test]
+    fn a_peer_cannot_invent_scene_starts() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let answer = json!({"scenes": [{"start": 999, "title": "Made Up"}]}).to_string();
+        let (peer, _seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Vision]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert!(verified
+            .proposal
+            .scenes
+            .iter()
+            .all(|s| s.title.is_none()));
+    }
+
+    #[test]
+    fn a_peer_that_cannot_answer_leaves_the_baseline_in_force() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let (peer, _seen) = Peer::new(&chat("I would keep it as it is."));
+        let registry = registry_with(&[Capability::Vision]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert_eq!(verified.fallback.as_deref(), Some("The answer carried no JSON object"));
+        assert!(verified.proposal.scenes.iter().all(|s| s.title.is_none()));
+    }
+
+    #[test]
+    fn an_empty_registry_leaves_the_baseline_in_force() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let (peer, seen) = Peer::new("{}");
+        let registry = Registry::empty();
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Deterministic);
+        assert_eq!(verified.fallback.as_deref(), Some("AI is switched off"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_peer_names_title_cards_and_chapters() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let answer = json!({
+            "titles": [{"start": 0, "title": "The Opening"}],
+            "chapters": [
+                {"start": 0, "title": "One"},
+                {"start": 4, "title": "Two"},
+            ],
+        })
+        .to_string();
+        let (peer, _seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Plan]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(
+            verified.proposal.titles[0].title.as_deref(),
+            Some("The Opening")
+        );
+        assert_eq!(verified.proposal.chapters[0].title.as_deref(), Some("One"));
+        assert_eq!(verified.proposal.chapters[1].title.as_deref(), Some("Two"));
+    }
+
+    #[test]
+    fn a_peer_confirms_the_crop_within_bounds() {
+        let facts = ReviewFacts::collect("Letterboxed", &letterboxed_sequence(6), &Settings::default());
+        assert!(facts.borders.is_some());
+        let answer = json!({"crop": {"top": 48, "bottom": 48, "left": 0, "right": 0}}).to_string();
+        let (peer, _seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Text]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(
+            verified.proposal.crop,
+            Some(Borders { top: 48, bottom: 48, left: 0, right: 0 })
+        );
+    }
+
+    #[test]
+    fn a_peer_crop_is_clamped_to_the_picture() {
+        let facts = ReviewFacts::collect("Letterboxed", &letterboxed_sequence(6), &Settings::default());
+        let answer =
+            json!({"crop": {"top": 99999, "bottom": 0, "left": 99999, "right": 0}}).to_string();
+        let (peer, _seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Text]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(
+            verified.proposal.crop,
+            Some(Borders {
+                top: HEIGHT - 1,
+                bottom: 0,
+                left: WIDTH - 1,
+                right: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_long_peer_title_is_bounded() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let long = "x".repeat(200);
+        let answer = json!({"scenes": [{"start": 0, "title": long}]}).to_string();
+        let (peer, _seen) = Peer::new(&chat(&answer));
+        let registry = registry_with(&[Capability::Vision]);
+        let ai = AiRouter::new(&registry, &peer);
+        let verified = review_facts(&facts, Some(&ai));
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(verified.proposal.scenes[0].title.as_deref().map(str::len), Some(80));
+    }
+
+    #[test]
+    fn the_review_receipt_names_what_it_put_in_force() {
+        let facts = ReviewFacts::collect("Home Movie", &title_sequence(), &Settings::default());
+        let verified = review_facts(&facts, None);
+        let receipt = verified.receipt();
+        let line = receipt.line();
+        assert!(line.contains("scenes"));
+        assert!(line.contains("title cards"));
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn a_label_is_folded_to_one_line() {
+        assert_eq!(clean_label("../../etc/passwd"), "etc passwd");
+        assert_eq!(clean_label("a..b"), "a.b");
+        assert_eq!(clean_label(""), "Untitled");
+        assert_eq!(clean_label(&"x".repeat(100)).chars().count(), 64);
+    }
+}
+
+/// The pictures of a source, up to a bound. The pictures are decoded with
+/// the in-process pipeline; no external program is started.
+fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
+    let stream = read_video_stream(path)?;
+    let mut reader = Mpeg2Reader::new();
+    reader.push(&stream);
+    reader.finish();
+    let mut pictures = Vec::new();
+    loop {
+        let frames = reader.next_pictures()?;
+        if frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            pictures.push(Picture::from_frame(&frame)?);
+            if pictures.len() >= limit {
+                return Ok(pictures);
+            }
+        }
+    }
+    Ok(pictures)
+}
+
+/// The video elementary stream of a source, up to eight megabytes.
+fn read_video_stream(path: &Path) -> R<Vec<u8>> {
+    match source::detect(path)? {
+        SourceKind::ProgramStream => {
+            let mut demuxer = PsDemuxer::open(path)?;
+            let mut video = Vec::new();
+            while let Some(chunk) = demuxer.next_chunk()? {
+                if chunk.kind == EsKind::Video {
+                    video.extend_from_slice(&chunk.data);
+                    if video.len() > 8 << 20 {
+                        break;
+                    }
+                }
+            }
+            Ok(video)
+        }
+        SourceKind::Mpeg2Elementary => {
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+            let mut buffer = Vec::new();
+            let mut block = vec![0u8; 4 << 20];
+            loop {
+                let read = file
+                    .read(&mut block)
+                    .map_err(|e| format!("Cannot read the source: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&block[..read]);
+                if buffer.len() > 8 << 20 {
+                    break;
+                }
+            }
+            Ok(buffer)
+        }
+        _ => Err("The source cannot be scanned".into()),
+    }
+}
+
+/// The name a dropped file gives the review.
+fn label_of(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    clean_label(&stem)
+}
+
+/// The command line entry for the scene review.
+///
+/// `--scene-qc <source>` scans the pictures of a source and reviews them;
+/// `--frames <count>` bounds how many pictures are scanned, up to the
+/// product's own limit of 600. The answer is one JSON object that carries
+/// the findings, the review and the receipt of both.
+pub fn cli(a: &[String]) -> Option<String> {
+    if a.get(1).map(|s| s.as_str()) != Some("--scene-qc") {
+        return None;
+    }
+    let path = match a.get(2) {
+        Some(path) => PathBuf::from(path),
+        None => return Some(json!({"error": "Name a source"}).to_string()),
+    };
+    let limit = match a.get(3) {
+        Some(flag) if flag == "--frames" => match a.get(4).and_then(|v| v.parse::<usize>().ok()) {
+            Some(count) if count > 0 => count,
+            _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
+        },
+        _ => 600,
+    };
+    let pictures = match pictures_of(&path, limit) {
+        Ok(pictures) => pictures,
+        Err(fault) => return Some(json!({"error": fault}).to_string()),
+    };
+    let settings = Settings::default();
+    let report = scan(&pictures, &settings);
+    let receipt = report.receipt().line().to_owned();
+    let facts = ReviewFacts::from_report(&label_of(&path), &pictures, &settings, report);
+    let home = crate::queue::home();
+    let verified = match ai_providers::Registry::read(&ai_providers::config_path(&home)) {
+        Ok(registry) => {
+            let transport = ai_providers::HttpTransport;
+            let ai = AiRouter::new(&registry, &transport);
+            review_facts(&facts, Some(&ai))
+        }
+        Err(fault) => {
+            let baseline = SceneAdvisor::propose_deterministic(&facts);
+            VerifiedProposal {
+                proposal: baseline,
+                source: DecisionSource::Deterministic,
+                fallback: Some(fault),
+            }
+        }
+    };
+    Some(
+        json!({
+            "label": facts.label,
+            "frames": facts.frames,
+            "size": [facts.width, facts.height],
+            "findings": facts.findings.iter().map(Finding::to_value).collect::<Vec<_>>(),
+            "receipt": receipt,
+            "review": verified.proposal.to_value(),
+            "review_receipt": verified.receipt().line(),
+            "source": match verified.source {
+                DecisionSource::Refined => "refined",
+                DecisionSource::Deterministic => "deterministic",
+            },
+            "fallback": verified.fallback,
+        })
+        .to_string(),
+    )
+}

@@ -1,4 +1,4 @@
-// Advanced section panels and actions for all 18 hidden settings (DL-103).
+// Advanced section panels and actions for all 21 hidden settings (DL-103).
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
     fn draw_adv_row(
@@ -82,16 +82,17 @@ impl App {
         let width = 760;
         let ht = match self.page {
             #[cfg(target_os = "linux")]
-            Page::Main => 636,
+            Page::Main => 790,
             #[cfg(not(target_os = "linux"))]
-            Page::Main => 584,
+            Page::Main => 738,
             Page::Connections => 636,
             Page::Details => 260,
             Page::Library => 430,
             _ => 320,
         };
         let l = (w - width) / 2;
-        let t = (h - ht) / 2;
+        // A panel taller than the window anchors at the top instead of clipping its heading.
+        let t = ((h - ht) / 2).max(0);
         let x = l + 24;
         let s = width - 48;
         c.panel(l, t, width, ht, 16, PANEL, 0x2c4259);
@@ -226,6 +227,42 @@ impl App {
                     r66.source.badge(),
                     "adv:queen_dvd_run", "Run DVD",
                 &crate::overrides::tooltip_lines("--guided-dvd", &r66.source),
+                &mut tips,
+                );
+                y += 54;
+                // Row 68: Upscale AI backend command
+                let r68 = crate::overrides::resolve_upscale_ai_backend(&ex);
+                self.draw_adv_row(
+                    c, x, y, s,
+                    crate::overrides::LBL_UPSCALE_AI_BACKEND,
+                    &r68.value,
+                    r68.source.badge(),
+                    "adv:upscale_ai_backend", "Choose…",
+                &crate::overrides::tooltip_lines("DISC_UPSCALE_AI_BACKEND", &r68.source),
+                &mut tips,
+                );
+                y += 52;
+                // Row 69: Noise reduction before upscaling
+                let r69 = crate::overrides::resolve_upscale_denoise(&ex);
+                self.draw_adv_toggle_row(
+                    c, x, y, s,
+                    crate::overrides::LBL_UPSCALE_DENOISE,
+                    r69.value,
+                    r69.source.badge(),
+                    "adv:upscale_denoise",
+                &crate::overrides::tooltip_lines("DISC_UPSCALE_DENOISE", &r69.source),
+                &mut tips,
+                );
+                y += 48;
+                // Row 70: Sharpening after upscaling
+                let r70 = crate::overrides::resolve_upscale_sharpen(&ex);
+                self.draw_adv_toggle_row(
+                    c, x, y, s,
+                    crate::overrides::LBL_UPSCALE_SHARPEN,
+                    r70.value,
+                    r70.source.badge(),
+                    "adv:upscale_sharpen",
+                &crate::overrides::tooltip_lines("DISC_UPSCALE_SHARPEN", &r70.source),
                 &mut tips,
                 );
                 y += 54;
@@ -651,6 +688,21 @@ impl App {
                 let use_planner = crate::overrides::resolve_library_scan_queen(&self.edit.extra).value;
                 self.adv_open = false;
                 Some(self.library_worker(if use_planner { "queen" } else { "scan" }))
+            }
+            "adv:upscale_ai_backend" => {
+                if let Some(p) = pick(self.win, false, "Choose file").map(|p| p.display().to_string()) {
+                    self.edit.extra.upscale_ai_backend = p;
+                    self.status = "Upscale AI backend updated. Click Save & Apply.".into();
+                }
+                Some(Ok(()))
+            }
+            "adv:upscale_denoise" => {
+                self.edit.extra.upscale_denoise = !self.edit.extra.upscale_denoise;
+                Some(Ok(()))
+            }
+            "adv:upscale_sharpen" => {
+                self.edit.extra.upscale_sharpen = !self.edit.extra.upscale_sharpen;
+                Some(Ok(()))
             }
             _ => None,
         }

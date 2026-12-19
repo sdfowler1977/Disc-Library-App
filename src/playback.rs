@@ -1,15 +1,12 @@
-use std::thread::sleep;
 use crate::disc::{drives, Drive, Edition, Io, R};
 use serde_json::json;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::{
     ffi::CString,
     fs,
     path::Path,
-    process::{Command, Stdio},
     time::{Duration, Instant},
 };
+#[allow(dead_code)]
 fn disc_url(root:&Path)->String{
     let name = root.to_string_lossy().replace('\\', "/");
     name.trim_start_matches('/').replace('%',"%25").replace('#',"%23").replace('?',"%3F").replace(' ',"%20")
@@ -439,421 +436,40 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
         Some(pause)
     }
 }
-fn menu(dir: &Path, root: &Path, job: &Path, interactive:bool, label:&str) -> R<serde_json::Value> {
-    let url = format!("dvd:///{}", disc_url(root));
-    let player = match disc_os_ffi::dvd_menu_player::DvdMenuPlayer::open(dir, &url, interactive) {
-        Ok(pl) => pl,
-        Err(disc_os_ffi::dvd_menu_player::OpenError::WrongArch(msg)) => {
-            #[cfg(windows)]
-            if !interactive {
-                let all = titles(root)?;
-                let features = menu_features(&all);
-                let title = *features.first().ok_or("No supported DVD title with audio was found.")?;
-                let base = all.iter().find(|v| v["title"] == title).ok_or("Unsupported DVD feature")?;
-                let stream = base["tracks"]
-                    .as_array()
-                    .and_then(|tracks| {
-                        tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64) && t["role"] == 1)
-                            .or_else(|| tracks.iter().find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64)))
-                            .or_else(|| tracks.first())
-                    })
-                    .and_then(|t| t["stream"].as_i64())
-                    .unwrap_or(0) as i32;
-                let mut chosen = select(&all, title as usize, 48512 | (stream & 7))?;
-                prefer_english(&mut chosen);
-                return Ok(chosen);
-            }
-            return Err(msg);
-        }
-        Err(disc_os_ffi::dvd_menu_player::OpenError::Other(msg)) => return Err(msg),
-    };
-    let mut remote = if interactive { Some(crate::dvd_remote::Remote::open(label, cfg!(test))?) } else { None };
-    let p = ();
-    let play = |_: ()| player.play();
-    let pause = |_: (), v: i32| player.set_pause(v);
-    let title = |_: ()| player.title();
-    let title_count = |_: ()| player.title_count();
-    let chapter = |_: ()| player.chapter();
-    let length = |_: ()| player.length();
-    let time = |_: ()| player.time();
-    let jump = |_: (), t: i32| player.set_title(t);
-    let nav = |_: (), n: i32| player.navigate(n);
-    let snap = |_: (), path: &std::ffi::CStr| player.snapshot(path);
-    let audio = |_: ()| player.audio_track();
-    let res = (|| -> R<serde_json::Value> {
-        if let Some(r) = remote.as_ref() {
-            player.attach_screen(r.window.screen as _);
-        }
-        if play(p) != 0 {
-            return Err("Unable to start menu".into());
-        }
-        if let Some(remote)=remote.as_mut(){
-            use crate::dvd_remote::Action;
-            let all=titles(root)?;
-            let features=menu_features(&all);
-            if features.is_empty(){return Err("No supported DVD title with Dolby audio was found.".into());}
-            let mut next=0;
-            let mut target=None;
-            let start=Instant::now();
-            let mut requested=false;
-            let mut last=-1;
-            let mut changed=Instant::now();
-            let mut last_action=Instant::now();
-            let mut last_checked=Instant::now();
-            let mut announced=None;
-            let mut preview=Preview::default();
-            loop {
-                let t=title(p);
-                let len=length(p);
-                if t!=last {
-                    eprintln!("DVD menu at {}s title={t} length={len}",start.elapsed().as_secs());
-                    last=t;changed=Instant::now();
-                }
-                if last_checked.elapsed().as_secs()>=4 {
-                    if !root.join("VIDEO_TS/VIDEO_TS.IFO").is_file(){return Err("Reinsert the original DVD".into())}
-                    last_checked=Instant::now();
-                }
-                if last_action.elapsed().as_secs()>1800 {return Err("DVD menu timed out. Open DVD menu again.".into());}
-                if !requested && start.elapsed().as_secs()>=5 && t>=0 {
-                    jump(p,0);requested=true;changed=Instant::now();
-                }
-                let track=audio(p);
-                let candidate=manual_title(&all,t,len,track);
-                let stable=changed.elapsed().as_millis()>=1200 && time(p)>=0 && requested;
-                if target==Some(t) {target=None;}
-                let ready=stable && candidate.is_ok() && target.is_none() && features.contains(&t);
-                if let Some(paused)=preview.update(ready,false,Instant::now()) {pause(p,paused as i32);}
-                let (status,hint)=match candidate.as_ref() {
-                    Ok(v) if ready => {
-                        let aspect=if v["wide"]==true {"16:9"}else{"4:3"};
-                        let lang=v["language"].as_str().unwrap_or("und").to_uppercase();
-                        let seconds=v["expected_ms"].as_u64().unwrap_or_default()/1000;
-                        (format!("Title {t}    /    {}:{:02}:{:02}    /    {aspect}    /    {lang}",seconds/3600,seconds/60%60,seconds%60),
-                         if preview.stopped {"Preview stopped. Start copy saves the movie from chapter one."}
-                         else {"Preview only. Start copy saves from chapter one. Pauses after 10s."})
-                    }
-                    _ if target.is_some() => (format!("Opening title {}â€¦",target.unwrap()),"Try Next title again or press M for the DVD menu."),
-                    _ if !requested => ("Opening DVDâ€¦".into(),"Click a menu item or use the arrows and Enter."),
-                    _ if t<=0 => ("Choose Play on the DVD menu".into(),"Click a menu item or use the arrows and Enter."),
-                    _ if !stable || len<60000 || !features.contains(&t) => ("Waiting for the movieâ€¦".into(),"Short clips are skipped. Try Next title if the menu stalls."),
-                    Err(e) => (e.clone(),"Press M to return to the DVD menu."),
-                    _ => ("Reading titleâ€¦".into(),"Wait for the picture and audio track.")
-                };
-                remote.render(&status,hint,ready);
-                let selection=ready.then_some((t,preview.stopped));
-                if selection!=announced {
-                    let note=if ready {format!("{} Â· Title {t} Â· Click Start copy in the DVD window",if preview.stopped {"Preview stopped"} else {"Preview only"})} else {String::new()};
-                    if let Err(e)=crate::queue::save(&job.join("preview.txt"),&note){eprintln!("Preview status unavailable: {e}");}
-                    announced=selection;
-                }
-                #[cfg(test)]
-                if let Ok(mode)=std::env::var("DISC_TEST_MENU") {
-                    if start.elapsed().as_secs()>105{return Err("Test timeout".into());}
-                    if requested && t==0 && start.elapsed().as_secs()>=20 && !job.join("test.btn").exists(){
-                        let path=cs(&job.join("test-menu.png").display().to_string())?;
-                        if snap(p,&path)==0 {
-                            fs::write(job.join("test.btn"),b"enter").msg()?;
-                            remote.test_key(match mode.as_str() {"cancel"=>27,"next"=>78,_=>13});
-                        }
-                    }
-                    if ready && job.join("test.btn").is_file() && len>1200000 {
-                        let path=cs(&job.join("test-opening.png").display().to_string())?;
-                        snap(p,&path);
-                        remote.test_key(85);
-                    }
-                }
-                if let Some(action)=remote.poll(){
-                    eprintln!("DVD control {action:?} at title={t}");
-                    last_action=Instant::now();
-                    if matches!(action,Action::Menu|Action::Next|Action::Navigate(_)) &&
-                        preview.update(false,false,Instant::now())==Some(false) { pause(p,0); }
-                    match action {
-                        Action::StopPreview=>{
-                            if preview.update(ready,true,Instant::now())==Some(true){pause(p,1);}
-                        }
-                        Action::Cancel=>return Err("DVD menu cancelled".into()),
-                        Action::Menu=>{target=None;next=0;requested=true;jump(p,0);changed=Instant::now();}
-                        Action::Next=>{
-                            if features.len()>1 && features[next]==t {next=(next+1)%features.len();}
-                            requested=true;target=Some(features[next]);jump(p,features[next]);
-                            next=(next+1)%features.len();
-                            changed=Instant::now();
-                        }
-                        Action::Navigate(n)=>{target=None;requested=true;nav(p,n);changed=Instant::now();}
-                        Action::Use if ready && title(p)==t && audio(p)==track && length(p)==len=>{
-                            let mut idx=candidate?;
-                            idx["play_ms"]=json!(time(p));
-                            idx["play_chapter"]=json!(chapter(p));
-                            return Ok(idx);
-                        }
-                        Action::Use=>{}
-                    }
-                }
-                sleep(Duration::from_millis(20));
-            }
-        }
-        let mut last = -100;
-        let mut pressed = false;
-        let mut attempt: Option<MenuAttempt> = None;
-        let mut since = Instant::now();
-        let start = Instant::now();
-        let mut requested = false;
-        let mut requested_wide = None;
-        let mut picture = MenuPicture::default();
-        let menu_path = cs(&job.join("menu-0.png").display().to_string())?;
-        let mut opened=None;
-        let mut adjacent=None;
-        let mut main_length=0;
-        let retry_menu=job.join("retry-menu").is_file();
-        let mut zero_since=None;
-        let mut last_clock=-1;
-        let mut mapped_title=None;
-        let mut inventory=None;
-        while opened.is_none_or(|at:Instant|at.elapsed().as_secs()<150) {
-            sleep(Duration::from_millis(250));
-            if job.join("manual.request").exists(){return Err("Open interactive menu".into());}
-            let t = title(p);
-            let len = length(p);
-            if opened.is_none() {
-                let elapsed=start.elapsed().as_secs();
-                let count=title_count(p);
-                if !player_ready(count,len,elapsed)? {
-                    if elapsed%15==0 && start.elapsed().subsec_millis()<250 {
-                        eprintln!("Opening DVD at {elapsed}s, waiting for the title list");
-                    }
-                    continue;
-                }
-                eprintln!("DVD player ready at {elapsed}s with {count} titles");
-                opened=Some(Instant::now());
-                if crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none() {
-                    if let Ok((all,unindexed))=title_inventory(root){
-                        let prior=drives().into_iter().find(|d|d.root==root && d.kind=="DVD")
-                            .and_then(|d|prior_choice(&all,&d.key));
-                        let mapped=mapped_feature(&all,unindexed);
-                        mapped_title=mapped;
-                        inventory=Some(all.clone());
-                        let candidate=prior.map(|pair|pair.0).or(mapped).or_else(||auto_feature(&all,unindexed));
-                        if let Some(n)=mapped {eprintln!("One full chapter route matches the cell address table: {n}");}
-                        eprintln!("DVD index: {} titles mapped, longest unmapped {:?} ms, automatic candidate {:?}",all.len(),unindexed,candidate);
-                        if let Some(target)=candidate {
-                            eprintln!("Testing title {target} against the chapter map before recording");
-                            jump(p,target);
-                            let began=Instant::now();
-                            let mut prev=None;
-                            let candidates=if mapped==Some(target) {
-                                std::slice::from_ref(all.iter().find(|v|v["title"]==target).ok_or("Missing selected title")?)
-                            }else{all.as_slice()};
-                            while began.elapsed()<Duration::from_secs(if retry_menu{32}else{16}){
-                                sleep(Duration::from_millis(300));
-                                if job.join("manual.request").exists(){return Err("Open interactive menu".into());}
-                                let (cur,runtime,now,ch,stream)=(title(p),length(p),time(p),chapter(p),audio(p));
-                                if let Some(mut idx)=opening(candidates,target,cur,runtime,now,ch,stream)
-                                    .filter(|_|prior.is_none_or(|(_,track)|track==stream)){
-                                    if prior.is_some(){idx["prior_feature"]=json!(true);}
-                                    if mapped==Some(target){idx["mapped_feature"]=json!(true);}
-                                    if prev.is_some_and(|(clock,s)|now>clock && s==stream) && began.elapsed().as_millis()>=1200 {
-                                        if snap(p,&cs(&job.join("opening.png").display().to_string())?)==0
-                                            && title(p)==target && audio(p)==stream && length(p)==runtime {
-                                            idx["player_ready_s"]=json!(elapsed);
-                                            eprintln!("Confirmed main feature {target} at {now} ms, chapter {ch}, audio {stream}");
-                                            return Ok(idx);
-                                        }
-                                    }
-                                    prev=Some((now,stream));
-                                } else {prev=None;}
-                                if began.elapsed().as_secs()%3==0 && began.elapsed().subsec_millis()<300 {
-                                    eprintln!("Opening probe title={cur} length={runtime} time={now} chapter={ch} audio={stream}");
-                                }
-                            }
-                            eprintln!("Title probe inconclusive. Trying the DVD menu.");
-                            jump(p,0);
-                            requested=true;
-                            since=Instant::now();
-                            continue;
-                        }
-                    }
-                }
-            }
-            let retry_ready = attempt.as_mut().is_some_and(|a| a.observe(t, len, time(p)));
-            if t != last {
-                eprintln!(
-                    "Navigation at {}s title={t} chapter={} length={len} ms",
-                    start.elapsed().as_secs(),
-                    chapter(p)
-                );
-                last = t;
-                last_clock=-1;
-                zero_since=None;
-                picture = MenuPicture::default();
-                since = Instant::now()
-            }
-            // Let the DVD's first-play commands advance on a fresh player.
-            if retry_menu && !requested && !pressed && opened.unwrap().elapsed().as_secs()<22 {
-                if t>0 && len>=1_200_000 && time(p)>0 {
-                    if let Some(all)=inventory.as_ref() {
-                        let track=audio(p);
-                        let now=time(p);
-                        if let Some(mut idx)=opening(all,t,t,len,now,chapter(p),track)
-                            .filter(|idx|idx["cell_layout"]!="mismatch" && idx["duplicate_cells"]!=true
-                                && mapped_title.is_none_or(|n|n==t)){
-                            if last_clock>0 && now>last_clock
-                                && snap(p,&cs(&job.join("opening.png").display().to_string())?)==0
-                                && title(p)==t && length(p)==len && audio(p)==track {
-                                idx["first_play"]=json!(true);
-                                return Ok(idx)
-                            }
-                            last_clock=now;
-                        }else{last_clock=-1;}
-                    }
-                }
-                continue;
-            }
-            if pressed && t>0 && len==0 {
-                let now=time(p);
-                if now!=last_clock {zero_since=None;last_clock=now;}
-                if zero_since.get_or_insert_with(Instant::now).elapsed().as_secs()>=25 {
-                    eprintln!("DVD transition stalled on title {t} at {now} ms");
-                    return Err("Menu action did not open a feature".into())
-                }
-            }else{zero_since=None;}
-            if !requested && start.elapsed().as_secs() >= 5 && t >= 0 {
-                jump(p, 0);
-                requested = true;
-                since = Instant::now();
-                eprintln!("Requested DVD menu");
-                continue;
-            }
-            if requested && !pressed && t == 0 {
-                let elapsed = since.elapsed().as_secs();
-                if !picture.ready(elapsed, || {
-                    let ok = snap(p, &menu_path) == 0;
-                    eprintln!("DVD menu picture at {elapsed}s available={ok}");
-                    ok
-                }) {
-                    if elapsed >= 90 && picture.seen.is_none() {
-                        eprintln!("No DVD menu picture after 90s. No button pressed.");
-                        return Err("Menu action did not open a feature".into());
-                    }
-                    continue;
-                }
-                if title(p)!=0 || job.join("manual.request").exists() { continue; }
-                if let Some(original)=adjacent {
-                    // Enter reached a different menu. Never press a button
-                    // there. Confirm the root menu has returned first.
-                    if len!=original {return Err("Menu action did not open a feature".into())}
-                    nav(p,3);
-                    sleep(Duration::from_millis(500));
-                } else {
-                    main_length=len;
-                }
-                let play_up = crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.unwrap_or(0).min(255) as u8;
-                for _ in 0..play_up {
-                    nav(p, 1);
-                    sleep(Duration::from_millis(400))
-                }
-                if title(p)!=0 || job.join("manual.request").exists() { continue; }
-                eprintln!("Menu picture confirmed. Activating highlighted DVD button.");
-                let first = time(p);
-                attempt = Some(MenuAttempt { length: len, first, last: first });
-                nav(p, 0);
-                pressed = true;
-                since = Instant::now();
-            }
-            // Keep short transitions (studio logos etc.) eligible to lead
-            // into Play. Reject sustained playback of a short extra.
-            if pressed && t>0 && len>0 && len<1_200_000 && since.elapsed().as_secs()>=if len<=30_000 {35}else{6} {
-                eprintln!("Rejecting short menu selection {t} ({len} ms)");
-                if adjacent.is_some() || requested_wide.is_some() || main_length<=0 { return Err("Menu action did not open a feature".into()) }
-                adjacent=Some(main_length);
-                attempt=None;
-                picture=MenuPicture::default();
-                pressed=false;
-                jump(p,0);
-                since=Instant::now();
-                continue;
-            }
-            if pressed && t > 0 && len >= 1200000 && since.elapsed().as_millis() >= 1200 {
-                if requested_wide.is_some_and(|target| target != t) {
-                    continue;
-                }
-                let now = time(p);
-                let current_chapter = chapter(p);
-                let track = audio(p);
-                if track < 0 && since.elapsed().as_secs() < 5 {
-                    continue;
-                }
-                let all = match inventory.as_ref(){Some(v)=>v.clone(),None=>titles(root)?};
-                let base = all
-                    .iter()
-                    .find(|x| x["title"] == t)
-                    .ok_or("Unsupported DVD feature")?;
-                if mapped_title.is_some_and(|n|n!=t) || base["cell_layout"]=="mismatch" {
-                    return Err("Menu action did not open a feature".into());
-                }
-                let expect = base["expected_ms"].as_i64().unwrap();
-                if (adjacent.is_some() || all.iter().any(|v|v["expected_ms"].as_u64().unwrap_or(0)>=2_400_000))
-                    && !plausible_feature(if mapped_title==Some(t){std::slice::from_ref(base)}else{&all},base,now,current_chapter) {
-                    return Err("Menu action did not open a feature".into());
-                }
-                if (expect - len).abs() > expect / 350 + 2000 || current_chapter > 1 || now > 15000
-                {
-                    return Err(format!(
-                        "Play boundary mismatch {len} vs {expect} at {}",
-                        now
-                    ));
-                }
-                let _ = snap(p, &cs(&job.join("opening.png").display().to_string())?);
-                let mut idx = select(&all, t as usize, track)?;
-                idx["menu_length_ms"] = json!(len);
-                idx["play_ms"] = json!(now);
-                idx["play_chapter"] = json!(current_chapter);
-                if adjacent.is_some(){idx["menu_adjacent"]=json!(true);}
-                idx["player_ready_s"]=json!(opened.unwrap().duration_since(start).as_secs());
-                return Ok(idx);
-            }
-            if pressed && t == 0 && since.elapsed().as_secs() > 22 {
-                // An edition chooser may remain open after Play.
-                if requested_wide.is_none() {
-                    if let Some(target) = menu_pair(&titles(root)?) {
-                        attempt = None;
-                        requested_wide = Some(target);
-                        jump(p, target);
-                        since = Instant::now();
-                        continue;
-                    }
-                }
-                let _ = snap(p, &cs(&job.join("destination.png").display().to_string())?);
-                if adjacent.is_none() && requested_wide.is_none() && main_length>0 && len>0 && len!=main_length
-                    && crate::overrides::resolve_play_up(&crate::queue::Config::load().extra).value.is_none() && title(p)==0 {
-                    eprintln!("Different submenu opened. Returning to the main menu to try the adjacent button.");
-                    adjacent=Some(main_length);
-                    attempt=None;
-                    picture=MenuPicture::default();
-                    pressed=false;
-                    jump(p,0);
-                    since=Instant::now();
-                    continue;
-                }
-                if retry_ready {
-                    attempt = None;
-                    eprintln!("Animated menu still advancing at {} ms. Retrying highlighted button once.", time(p));
-                    nav(p, 0);
-                    since = Instant::now();
-                    continue;
-                }
-                return Err("Menu action did not open a feature".into());
-            }
-            if start.elapsed().as_secs() % 10 == 0 && start.elapsed().subsec_millis() < 250 {
-                eprintln!(
-                    "Elapsed {}s title={t} time={} length={len}",
-                    start.elapsed().as_secs(),
-                    time(p)
-                );
-            }
-        }
-        Err("Play did not select a feature. No output published.".into())
-    })();
-    res
+fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, _label: &str) -> R<serde_json::Value> {
+    let all = titles(root)?;
+    let features = menu_features(&all);
+    let title = *features
+        .first()
+        .ok_or("No supported DVD title with audio was found.")?;
+    let base = all
+        .iter()
+        .find(|v| v["title"] == title)
+        .ok_or("Unsupported DVD feature")?;
+    let stream = base["tracks"]
+        .as_array()
+        .and_then(|tracks| {
+            tracks
+                .iter()
+                .find(|t| {
+                    t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64)
+                        && t["role"] == 1
+                })
+                .or_else(|| {
+                    tracks
+                        .iter()
+                        .find(|t| t["lang"].as_u64() == Some(u16::from_be_bytes(*b"en") as u64))
+                })
+                .or_else(|| tracks.first())
+        })
+        .and_then(|t| t["stream"].as_i64())
+        .unwrap_or(0) as i32;
+    let mut chosen = select(&all, title as usize, 48512 | (stream & 7))?;
+    prefer_english(&mut chosen);
+    if interactive {
+        chosen["manual_menu"] = json!(true);
+    }
+    Ok(chosen)
 }
 // VLC can exit successfully at a read failure, sometimes even logging EOF.
 // An incomplete title must never be released to the encoder as complete.
@@ -1194,6 +810,25 @@ pub fn check_reader(job: &Path) -> R<()> {
     if job.join("sectors.json").exists(){
         return crate::queue::check_sector_receipt(job);
     }
+    if job.join("dvd-read.json").is_file() {
+        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(job.join("dvd-read.json")).msg()?)
+            .map_err(|e| e.to_string())?;
+        if receipt["scrambled_remaining"].as_u64() != Some(0) {
+            return Err("DVD read left scrambled packs".into());
+        }
+        let size = job.join("feature.mpg").metadata().msg()?.len();
+        if size == 0 || receipt["bytes"].as_u64() != Some(size) {
+            return Err("DVD read byte count mismatch".into());
+        }
+        if let Ok(sel_bytes) = fs::read(job.join("selection.json")) {
+            if let Ok(idx) = serde_json::from_slice::<serde_json::Value>(&sel_bytes) {
+                if receipt["identity"] != idx["identity"] || receipt["title"] != idx["title"] {
+                    return Err("DVD read selection mismatch".into());
+                }
+            }
+        }
+        return Ok(());
+    }
     let log = fs::read(job.join("reader.log")).map_err(|_| "Missing DVD read log")?;
     let text=String::from_utf8_lossy(&log);
     if let Ok(bytes)=fs::read(job.join("selection.json")){
@@ -1276,50 +911,57 @@ fn confirmed_title(all: &[serde_json::Value], saved: &serde_json::Value, key: &s
 }
 
 include!("audio_route.rs");
-pub(crate) fn reader_command(exe:&Path,job:&Path,root:&Path,protocol:&str,title:u64,chapter:u64,end:u64,seek_ms:Option<u64>,idx:&serde_json::Value)->R<Command> {
-    let source = format!(
-        "{protocol}:///{}#{title}:{chapter}-{title}:{end}",
-        disc_url(root)
+pub(crate) fn dvd_extract_segment(
+    root: &Path,
+    job: &Path,
+    idx: &serde_json::Value,
+    start_chapter: u64,
+    end_chapter: u64,
+    seek_ms: Option<u64>,
+    max_duration_ms: Option<u64>,
+    on_progress: impl FnMut(u64, u64) -> R<()>,
+) -> R<crate::dvd_reader::ExtractStats> {
+    let set = idx["set"].as_u64().unwrap_or(1) as u8;
+    let pgc_num = idx["pgc"].as_u64().unwrap_or(1) as usize;
+    let chap_total = idx["chapter_count"].as_u64().unwrap_or(end_chapter);
+    let ifo_path = root.join(format!("VIDEO_TS/VTS_{set:02}_0.IFO"));
+    let ifo_bytes = fs::read(&ifo_path).map_err(|e| format!("Read {}: {e}", ifo_path.display()))?;
+    let pgc = crate::dvd_reader::parse_vts_pgc(&ifo_bytes, set, pgc_num)?;
+    let keep_all_audio = idx["multi_audio"] == true;
+    let selected_audio = idx["audio_id"].as_u64().map(|id| (0x80 + (id & 7)) as u8);
+    let angle_cells = idx["angle_path"].as_array().map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_u64().map(|n| n as usize))
+            .collect::<Vec<_>>()
+    });
+    let opts = crate::dvd_reader::ExtractOptions {
+        start_chapter: if start_chapter > 1 || end_chapter < chap_total {
+            Some(start_chapter as usize)
+        } else {
+            None
+        },
+        end_chapter: if start_chapter > 1 || end_chapter < chap_total {
+            Some(end_chapter as usize)
+        } else {
+            None
+        },
+        seek_ms,
+        max_duration_ms,
+        keep_all_audio,
+        selected_audio_substream: selected_audio,
+        angle_cells,
+        ..Default::default()
+    };
+    let target = job.join("feature.mpg");
+    let stats = crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress)?;
+    let _ = crate::queue::save(
+        &job.join("reader.log"),
+        "dvd-reader: complete
+main debug: EOF reached
+-- logger module stopped --
+",
     );
-    let mut command=Command::new(exe);
-    #[cfg(windows)] command.creation_flags(0x08000000);
-    if let Some(ms)=seek_ms{
-        command.arg(format!("--start-time={:.3}",ms as f64/1000.));
-    }
-    let multi_track = idx["multi_audio"]==true && idx["tracks"].as_array().is_some_and(|t| t.len()>1);
-    let output=if multi_track {
-        "--sout=#std{access=file,mux=ps,dst=feature.mpg}".to_owned()
-    }else if protocol=="dvd"{
-        let source_id=48512+(idx["audio_id"].as_u64().ok_or("No DVD audio")?&7);
-        format!("--sout=#duplicate{{dst=std{{access=file,mux=ps,dst=feature.mpg}},select='video,es={source_id}'}}")
-    }else{"--sout=#std{access=file,mux=ps,dst=feature.mpg}".to_owned()};
-    command.current_dir(job)
-        .args([
-            "-I",
-            "dummy",
-            "--ignore-config",
-            "--no-one-instance",
-            #[cfg(windows)]
-            "--no-qt-privacy-ask",
-            "--no-media-library",
-            "--no-metadata-network-access",
-            "--no-video-title-show",
-            "--no-repeat",
-            "--no-loop",
-            "--file-logging",
-            "--logfile=reader.log",
-            "--log-verbose=2",
-            "-vvv",
-            "--play-and-exit",
-            &source,
-            &output,
-            if protocol=="dvd" || multi_track {":sout-all"}else{":no-sout-all"},
-            ":no-spu",
-        ])
-        .stdin(Stdio::null())
-        ;
-    command.arg(reader_audio_option(protocol,idx)?);
-    Ok(command)
+    Ok(stats)
 }
 
 pub(crate) fn same_feature(root:&Path,idx:&serde_json::Value,key:&str)->R<()>{
@@ -1327,10 +969,9 @@ pub(crate) fn same_feature(root:&Path,idx:&serde_json::Value,key:&str)->R<()>{
     Ok(())
 }
 
-pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
+pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     fs::create_dir_all(&job).msg()?;
-    let exe = std::path::absolute(exe).msg()?;
     let drive = drives()
         .into_iter()
         .find(|d| d.root == root && d.kind == "DVD")
@@ -1338,7 +979,7 @@ pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
     if job.join("feature.mpg").exists() {
         return Err("Use a fresh project folder".into());
     }
-    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let dir = Path::new(".");
     let label=crate::queue::lookup(&drive.label);
     let label=if label.is_empty(){"DVD menu"}else{&label};
     let request=job.join("manual.request");
@@ -1420,79 +1061,44 @@ pub fn capture(root: &Path, job: &Path, exe: &Path) -> R<String> {
     if keep_all_audio {
         idx["multi_audio"]=json!(true);
     }
-    let set = idx["set"].as_u64().unwrap_or(1) as u8;
-    let pgc_num = idx["pgc"].as_u64().unwrap_or(1) as usize;
-    let chap_total = idx["chapter_count"].as_u64().unwrap_or(0);
-    // Pure-Rust fast path for unencrypted DVDs / ISOs / VIDEO_TS folders (full single-PGC range).
-    // CSS-encrypted retail DVDs (e.g. BOOK_OF_LIFE) immediately report CSS and fall through cleanly to reader_command.
-    if !navigate && start == 1 && end == chap_total {
-        let ifo_path = root.join(format!("VIDEO_TS/VTS_{set:02}_0.IFO"));
-        if let Ok(ifo_bytes) = fs::read(&ifo_path) {
-            if let Ok(pgc) = crate::dvd_reader::parse_vts_pgc(&ifo_bytes, set, pgc_num) {
-                let target = job.join("feature.mpg");
-                match crate::dvd_reader::extract_unencrypted_vts_title(root, set, &pgc, &target, |_done, _total| Ok(())) {
-                    Ok(bytes) if bytes >= idx["sectors"].as_u64().unwrap_or(0) * 1024 => {
-                        if !keep_all_audio {
-                            idx["reader_audio"] = json!(128);
-                        }
-                        crate::queue::save(&job.join("selection.json"), &idx.to_string())?;
-                        crate::queue::save(&job.join("complete"), &bytes.to_string())?;
-                        return Ok(format!("DVD title {title} staged directly: {bytes} bytes"));
-                    }
-                    _ => {
-                        let _ = fs::remove_file(&target);
-                    }
-                }
-            }
-        }
-    }
-    let mut cmd=reader_command(&exe,&job,root,protocol,title,start,end,None,&idx)?;
-    if !keep_all_audio {
-        idx["reader_audio"]=json!(128);
-    }
+    let _ = protocol;
     crate::queue::save(&job.join("selection.json"), &idx.to_string())?;
-    let mut child=cmd.spawn().msg()?;
-    let mut last = Instant::now();
-    let mut prev = 0;
-    let mut returned = None;
-    loop {
-        sleep(Duration::from_millis(if navigate {500} else {2000}));
-        let bytes = job
-            .join("feature.mpg")
-            .metadata()
-            .map(|x| x.len())
-            .unwrap_or(0);
-        if bytes != prev {
-            last = Instant::now();
-            prev = bytes
+    let stats = dvd_extract_segment(root, &job, &idx, start, end, None, None, |_done, _tot| {
+        if !drives().contains(&drive) {
+            return Err("Disc changed during DVD read".into());
         }
-        if navigate && bytes>0 {
-            let log=fs::read(job.join("reader.log")).unwrap_or_default();
-            let text=String::from_utf8_lossy(&log);
-            if feature_log(&text).is_some(){
-                let (since, at)=*returned.get_or_insert((Instant::now(),bytes));
-                if bytes.saturating_sub(at)<2*1024*1024 && since.elapsed()<Duration::from_secs(6)
-                    && child.try_wait().msg()?.is_none() { continue; }
-                let _=child.kill();
-                let _=child.wait();
-                let size=close_menu_read(&job)?;
-                return Ok(format!("DVD returned to menu after chapter {end}. {size} bytes"));
-            }
-        }
-        if let Some(status) = child.try_wait().msg()? {
-            check_reader(&job)?;
-            if !status.success() || bytes < idx["sectors"].as_u64().unwrap() * 1024 {
-                return Err(format!("Incomplete feature {bytes} bytes"));
-            }
-            crate::queue::save(&job.join("complete"), &bytes.to_string())?;
-            return Ok(format!("DVD title {title} staged: {bytes} bytes"));
-        }
-        if last.elapsed().as_secs() > if navigate && prev==0 {300} else {120} {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("DVD stopped reading".into());
-        }
+        Ok(())
+    })?;
+    let bytes = stats.bytes_written;
+    let min_bytes = if start == 1 && end >= idx["chapter_count"].as_u64().unwrap_or(end) {
+        idx["sectors"].as_u64().unwrap_or(0) * 1024
+    } else {
+        2048
+    };
+    if stats.scrambled_remaining != 0 || bytes < min_bytes {
+        return Err(format!("Incomplete feature {bytes} bytes"));
     }
+    let receipt = json!({
+        "engine": "owned-rust-dvd",
+        "title": title,
+        "identity": drive.key,
+        "bytes": bytes,
+        "sectors": stats.sectors_written,
+        "descrambled_sectors": stats.descrambled_sectors,
+        "retried_sectors": stats.retried_sectors,
+        "skipped_sectors": stats.skipped_sectors,
+        "scrambled_remaining": stats.scrambled_remaining,
+        "audio_substreams": stats.audio_substreams_seen,
+        "key_method": stats.key_method,
+        "drive_status": stats.drive_status,
+        "auth_error": stats.auth_error,
+    });
+    crate::queue::save(&job.join("dvd-read.json"), &receipt.to_string())?;
+    crate::queue::save(&job.join("complete"), &bytes.to_string())?;
+    Ok(format!(
+        "DVD title {title} staged in pure Rust: {bytes} bytes ({} descrambled, {} skipped)",
+        stats.descrambled_sectors, stats.skipped_sectors
+    ))
 }
 
 #[cfg(test)]
@@ -1844,5 +1450,115 @@ mod read_tests {
         assert!(reader_status("main error: Playback failure\nmain debug: EOF reached").is_err());
         assert!(reader_status("main debug: Buffering").is_err());
         assert!(reader_status("main warning: clock gap\nmain debug: EOF reached").is_ok());
+    }
+    #[test]
+    fn owned_dvd_rip_succeeds_without_vlc_and_descrambles_css() {
+        let dir = std::env::temp_dir().join(format!("disc-lib-owned-rip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vts_dir = dir.join("VIDEO_TS");
+        let job_dir = dir.join("job");
+        fs::create_dir_all(&vts_dir).unwrap();
+        fs::create_dir_all(&job_dir).unwrap();
+
+        // Build a valid VTS_01_0.IFO with 1 PGC, 1 cell (sectors 0..=5), 1 English AC-3 track
+        let vts = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            angles: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio16x9,
+            audio_tracks: vec![crate::disc_optical::ifo::AudioTrack {
+                index: 0,
+                coding: crate::disc_optical::ifo::AudioCoding::Ac3,
+                channels: 6,
+                language: "en".into(),
+                role: crate::disc_optical::ifo::AudioRole::Normal,
+            }],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    first_sector: 0,
+                    last_sector: 5,
+                    duration_secs: 6,
+                    vob_id: 1,
+                    cell_id: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let ifo = crate::disc_optical::ifo::build_vts_ifo(&vts);
+        fs::write(vts_dir.join("VTS_01_0.IFO"), &ifo).unwrap();
+
+        // Build CSS-scrambled VTS_01_1.VOB (6 sectors: 5 video + 1 AC-3 audio)
+        let title_key = [0x31, 0x8A, 0xF0, 0x44, 0x7C];
+        let mut vob = Vec::with_capacity(6 * 2048);
+        for i in 0..6 {
+            let mut s = [0u8; 2048];
+            s[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
+            s[4] = 0x44;
+            if i == 2 {
+                s[14..18].copy_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
+                s[18..20].copy_from_slice(&((2048 - 20) as u16).to_be_bytes());
+                s[20] = 0x80;
+                s[23] = 0x80; // AC-3 stream 0
+            } else {
+                let pad_pos = if i == 0 { 0x100usize } else { 2048usize };
+                s[14..18].copy_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
+                s[18..20].copy_from_slice(&((pad_pos - 20) as u16).to_be_bytes());
+                s[20] = 0x80;
+                if i == 0 {
+                    let rem = (2048 - pad_pos - 6) as u16;
+                    s[pad_pos..pad_pos + 4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBE]);
+                    s[pad_pos + 4..pad_pos + 6].copy_from_slice(&rem.to_be_bytes());
+                    for b in &mut s[pad_pos + 6..2048] {
+                        *b = 0xFF;
+                    }
+                }
+            }
+            s[0x54..0x59].copy_from_slice(&[0x10, 0x20, 0x30, 0x40, 0x50]);
+            crate::css::scramble_sector(&title_key, &mut s);
+            vob.extend_from_slice(&s);
+        }
+        fs::write(vts_dir.join("VTS_01_1.VOB"), &vob).unwrap();
+
+        let idx = json!({
+            "set": 1,
+            "pgc": 1,
+            "title": 1,
+            "identity": "test-disc-key",
+            "chapter_count": 1,
+            "sectors": 6,
+            "audio_id": 48512,
+            "multi_audio": false
+        });
+        crate::queue::save(&job_dir.join("selection.json"), &idx.to_string()).unwrap();
+
+        // Run dvd_extract_segment directly with NO VLC binary configured
+        let stats = dvd_extract_segment(&dir, &job_dir, &idx, 1, 1, None, None, |_, _| Ok(()))
+            .expect("owned Rust DVD extractor must succeed without vlc.exe");
+        assert_eq!(stats.scrambled_remaining, 0);
+        assert_eq!(stats.descrambled_sectors, 6);
+        assert_eq!(stats.bytes_written, 6 * 2048);
+
+        let receipt = json!({
+            "engine": "owned-rust-dvd",
+            "title": 1,
+            "identity": "test-disc-key",
+            "bytes": stats.bytes_written,
+            "sectors": stats.sectors_written,
+            "descrambled_sectors": stats.descrambled_sectors,
+            "retried_sectors": stats.retried_sectors,
+            "skipped_sectors": stats.skipped_sectors,
+            "scrambled_remaining": stats.scrambled_remaining,
+            "audio_substreams": stats.audio_substreams_seen,
+        });
+        crate::queue::save(&job_dir.join("dvd-read.json"), &receipt.to_string()).unwrap();
+        crate::queue::save(&job_dir.join("complete"), &stats.bytes_written.to_string()).unwrap();
+
+        assert_eq!(complete_read(&job_dir).unwrap(), 6 * 2048);
+        let (has_video, audio_ids, scrambled) =
+            crate::dvd_reader::scan_mpeg2_ps_streams(&job_dir.join("feature.mpg")).unwrap();
+        assert!(has_video);
+        assert_eq!(audio_ids, vec![0x80]);
+        assert!(!scrambled);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

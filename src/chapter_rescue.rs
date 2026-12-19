@@ -311,13 +311,12 @@ impl Job {
         drive: &Drive,
         idx: &Value,
         source: &Path,
-        ff: &Path,
     ) -> R<PathBuf> {
         if idx["reader_audio"]!=128 {return Err("Please reread the disc with the selected soundtrack".into())}
         let (first, origin) = prefix(source, idx)?;
         let base = self.local().join(format!("chapter-recovery-{}",idx["audio_id"]));
         fs::create_dir_all(&base).msg()?;
-        let vlc = program("DISC_VLC")?;
+        // Owned Rust VOB/CSS reader replaces external player spawns.
         let title = idx["title"].as_u64().ok_or("Missing title")?;
         let last = idx["chapter_count"]
             .as_u64()
@@ -373,76 +372,41 @@ impl Job {
             fs::create_dir(&dir).msg()?;
             let path = dir.join("feature.mpg");
             save(&dir.join("start.json"),&json!({"title":title,"chapter":ch,"seek":seek,"target":target,"identity":drive.key}).to_string())?;
-            let mut cmd = crate::playback::reader_command(
-                &vlc,
-                &dir,
+            attempts += 1;
+            let mut early = false;
+            let sectors_total = idx["sectors"].as_u64().unwrap_or(1).max(1);
+            let _ = crate::playback::dvd_extract_segment(
                 &drive.root,
-                "dvd",
-                title,
+                &dir,
+                idx,
                 ch as u64,
                 last,
-                seek,idx,
-            )?;
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-            let mut task = Tasks(vec![cmd
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .msg()?]);
-            attempts += 1;
-            let mut last_read = (0, Instant::now());
-            let mut checked = false;
-            let mut early = false;
-            let mut returned = None;
-            loop {
-                self.check()?;
-                let size = file_count(&path);
-                if size != last_read.0 {
-                    last_read = (size, Instant::now())
-                }
-                if last_read.1.elapsed().as_secs() > 120 {
-                    break;
-                }
-                if size > 0
-                    && fs::read_to_string(dir.join("reader.log"))
-                        .ok()
-                        .is_some_and(|s| crate::playback::feature_log(&s).is_some())
-                {
-                    let since = returned.get_or_insert((size, Instant::now()));
-                    if size.saturating_sub(since.0) > 2_000_000 || since.1.elapsed().as_secs() >= 6
-                    {
-                        break;
-                    }
-                }
-                if !checked && size >= 6_000_000 {
-                    if let Ok(t) = stamps(&path, pal, false) {
-                        if let Some(&a) = t.first() {
-                            let at = a.saturating_sub(origin);
-                            if at <= end || at.abs_diff(target) > 15_000 {
-                                early = true;
-                                break;
-                            }
-                            checked = true;
+                seek,
+                None,
+                |done, _tot| {
+                    self.check()?;
+                    let note = format!(
+                        "Reading after damage · {:02}:{:02} · {} MB",
+                        target / 60000,
+                        target / 1000 % 60,
+                        (done * 2048) / 1_000_000
+                    );
+                    let fraction =
+                        target as f32 / limit.max(1) as f32 + done as f32 / sectors_total as f32;
+                    self.event(tx, "Recovering", fraction.min(0.99), &note);
+                    Ok(())
+                },
+            );
+            if file_count(&path) >= 6_000_000 {
+                if let Ok(t) = stamps(&path, pal, false) {
+                    if let Some(&a) = t.first() {
+                        let at = a.saturating_sub(origin);
+                        if at <= end || at.abs_diff(target) > 15_000 {
+                            early = true;
                         }
                     }
                 }
-                let note = format!(
-                    "Reading after damage · {:02}:{:02} · {} MB",
-                    target / 60000,
-                    target / 1000 % 60,
-                    size / 1_000_000
-                );
-                let sectors = idx["sectors"].as_u64().unwrap_or(1).max(1);
-                let fraction =
-                    target as f32 / limit.max(1) as f32 + size as f32 / (sectors as f32 * 2048.);
-                self.event(tx, "Recovering", fraction.min(0.99), &note);
-                if task.0[0].try_wait().msg()?.is_some() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(750));
             }
-            drop(task);
             failures += 1;
             if early || !drives().contains(drive) {
                 continue;
@@ -510,25 +474,6 @@ impl Job {
                 fs::create_dir(&d).msg()?;
                 let req = json!({"title":title,"identity":drive.key,"chapter":1,"target":target,"edge":true});
                 save(&d.join("start.json"), &req.to_string())?;
-                let mut c = crate::playback::reader_command(
-                    &vlc,
-                    &d,
-                    &drive.root,
-                    "dvd",
-                    title,
-                    1,
-                    last,
-                    Some(target),idx,
-                )?;
-                c.arg("--run-time=18");
-                #[cfg(unix)]
-                std::os::unix::process::CommandExt::process_group(&mut c, 0);
-                let mut t = Tasks(vec![c
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .msg()?]);
-                let began = Instant::now();
                 self.event(
                     tx,
                     "Recovering",
@@ -539,16 +484,16 @@ impl Job {
                         left / 1000 % 60
                     ),
                 );
-                while t.0[0].try_wait().msg()?.is_none() {
-                    self.check()?;
-                    if began.elapsed().as_secs() > 65
-                        || file_count(&d.join("feature.mpg")) > 48_000_000
-                    {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(300));
-                }
-                drop(t);
+                let _ = crate::playback::dvd_extract_segment(
+                    &drive.root,
+                    &d,
+                    idx,
+                    1,
+                    last,
+                    Some(target),
+                    Some(18_000),
+                    |_done, _tot| self.check(),
+                );
                 if !drives().contains(drive) {
                     break;
                 }
@@ -641,61 +586,30 @@ impl Job {
                 }
             }
         }
-        self.render_parts(tx, ff, idx, &joined, limit)
+        self.render_parts(tx, idx, &joined, limit)
     }
+    /// Run one step of the review, reporting how far it has come.
+    ///
+    /// The step is done in this process, so the progress comes from the work
+    /// itself rather than from the log of an outside program.
     fn run_review(
         &mut self,
         tx: &Sender<Job>,
-        mut cmd: Command,
-        dir: &Path,
-        progress: &Path,
         desc: &str,
         start: f32,
         weight: f32,
-        ms: u64,
+        work: impl FnOnce(&mut dyn FnMut(f32) -> R<()>) -> R<()>,
     ) -> R<()> {
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut task = Tasks(vec![cmd
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(
-                fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(dir.join("review.log"))
-                    .msg()?,
-            )
-            .spawn()
-            .msg()?]);
-        let began = Instant::now();
-        loop {
+        let mut report = |fraction: f32| -> R<()> {
             self.check()?;
-            if let Some(status) = task.0[0].try_wait().msg()? {
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(format!("{desc} failed. Readable segments retained."));
-            }
-            if began.elapsed().as_secs() > 7200 {
-                return Err("Review timed out".into());
-            }
-            self.event(
-                tx,
-                "Recovering",
-                start + weight * fraction(dir, progress.to_str().unwrap(), ms),
-                desc,
-            );
-            thread::sleep(Duration::from_millis(500));
-        }
+            self.event(tx, "Recovering", start + weight * fraction, desc);
+            Ok(())
+        };
+        work(&mut report)
     }
     fn render_parts(
         &mut self,
         tx: &Sender<Job>,
-        ff: &Path,
         idx: &Value,
         parts: &[Part],
         limit: u64,
@@ -705,7 +619,6 @@ impl Job {
         let stamp = id();
         let work = self.local().join(format!("review-{stamp}"));
         fs::create_dir(&work).msg()?;
-        let mut manifest = String::from("ffconcat version 1.0\n");
         let mut spans = Vec::new();
         let mut pos = 0;
         let mut total = 0;
@@ -725,7 +638,7 @@ impl Job {
             }
         };
         let audio = crate::playback::reader_audio(idx).ok_or("Missing audio")? & 255;
-        for (i, p) in parts.iter().enumerate() {
+        for p in parts.iter() {
             if p.start < pos || p.end <= p.start || p.end > limit + 3000 {
                 return Err("Overlapping DVD clocks".into());
             }
@@ -733,14 +646,11 @@ impl Job {
             spans.push(json!({"from_ms":p.start,"to_ms":p.end,"review_ms":total,"source_bytes":file_count(&p.dir.join("feature.mpg"))}));
             total += p.end - p.start;
             pos = p.end;
-            manifest.push_str(&format!("file part{i}.mp4\n"));
         }
         if pos + 3000 < limit {
             add_gap(pos, limit, total, &mut report, &mut gaps)
         }
-        save(&work.join("parts.txt"), &manifest)?;
         let mut elapsed = 0u64;
-        let hw = Config::load().hw;
         let wide = idx["wide"] == true;
         let h = if idx["pal"] == true { 576 } else { 480 };
         let w = if wide {
@@ -752,11 +662,14 @@ impl Job {
         } else {
             h * 4 / 3
         };
-        let fps = section_rate(&parts[0].dir.join("feature.mpg"), h == 576);
+        let rate = section_rate(&parts[0].dir.join("feature.mpg"), h == 576);
+        let (rate_n, rate_d) = rate
+            .split_once('/')
+            .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+            .unwrap_or((25, 1));
         let q = crate::quality::Quality::parse("high", "balanced")?;
-        let mut encoder = q.select_encoder(ff, hw, w, h, false, fps);
+        let mut written: Vec<std::path::PathBuf> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
-            let progress = format!("render{i}.txt");
             let mut input = p.dir.join("feature.mpg");
             if let Ok(receipt) = record(&p.dir.join("boundary.json")) {
                 let bytes = receipt["bytes"].as_u64().ok_or("Invalid menu boundary")?;
@@ -777,112 +690,71 @@ impl Job {
                 input = short;
             }
             let duration = p.end - p.start;
-            let output = format!("part{i}.mp4");
-            // Decode with concealment only for this visibly incomplete copy.
-            loop {
-                let mut c = Command::new(ff);
-                c.args([
-                    "-nostdin",
-                    "-y",
-                    "-nostats",
-                    "-v",
-                    "error",
-                    "-progress",
-                    &progress,
-                ]);
-                encoder.input(&mut c);
-                c.args(["-fflags","+genpts+discardcorrupt","-err_detect","ignore_err","-ec","guess_mvs+deblock","-f","mpeg","-i"]).arg(&input)
-                .args(["-map","0:v:0","-map",&format!("0:i:0x{audio:x}"),
-                  "-vf",&format!("bwdif=mode=send_frame:deint=interlaced,scale={w}:{h}:flags=spline,setsar=1,settb=1/120000,setpts=N*120000/({fps}),format=nv12{}",encoder.upload()),
-                  "-fps_mode","cfr","-r",fps,"-af","aresample=48000,asetpts=N/SR/TB","-ac","2","-c:a","aac","-b:a","192k","-t",&format!("{:.3}",duration as f64/1000.)]);
-                q.apply_encoder(&mut c, encoder, h, false);
-                c.args(["-g", "48", "-shortest", &output]);
-                let desc = format!("Review copy · section {} of {}", i + 1, parts.len());
-                let result = self.run_review(
-                    tx,
-                    c,
-                    &work,
-                    Path::new(&progress),
-                    &desc,
-                    0.8 * elapsed as f32 / total as f32,
-                    0.8 * duration as f32 / total as f32,
-                    duration,
-                );
-                self.check()?;
-                if result.is_err() && encoder != crate::quality::Encoder::Cpu && i == 0 {
-                    encoder = crate::quality::Encoder::Cpu;
-                    continue;
-                }
-                result?;
-                let info = media::probe(&work.join(&output))?;
-                if (info.ticks / 10000).abs_diff(duration) > 2500 {
-                    return Err("Review section length changed".into());
-                }
-                break;
+            let output = work.join(format!("part{i}.mp4"));
+            let desc = format!("Review copy · section {} of {}", i + 1, parts.len());
+            self.run_review(
+                tx,
+                &desc,
+                0.8 * elapsed as f32 / total as f32,
+                0.8 * duration as f32 / total as f32,
+                |report| {
+                    let mut request = crate::media_pipeline::EncodeRequest {
+                        source: &input,
+                        output: &output,
+                        height: 0,
+                        bitrate_kbps: q.kbps(h as u32, false),
+                        tags: crate::media_pipeline::MediaTags::default(),
+                        chapters: Vec::new(),
+                        cleanup: Default::default(),
+                        deinterlace: Some(crate::media_pipeline::deinterlace::Parity::Auto),
+                        resampler: crate::media_pipeline::scale::Resampler::Spline,
+                        frame_rate: Some((rate_n, rate_d)),
+                        target: Some((w, h)),
+                        detail: false,
+                        audio_stream: Some(audio as u8),
+                        audio_out: None,
+                        pad: None,
+                        neural: None,
+                        progress: report,
+                    };
+                    crate::media_pipeline::encode(&mut request).map(|_| ())
+                },
+            )?;
+            self.check()?;
+            let info = media::probe(&output)?;
+            if (info.ticks / 10000).abs_diff(duration) > 2500 {
+                return Err("Review section length changed".into());
             }
+            written.push(output);
             elapsed += duration;
         }
         let temp = root.join(format!("{stamp}.part.mp4"));
-        let mut mux = crate::quality::command(ff);
-        mux.args([
-            "-progress",
-            "mux.txt",
-            "-f",
-            "concat",
-            "-safe",
-            "1",
-            "-i",
-            "parts.txt",
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-c",
-            "copy",
-            "-bsf:a",
-            "setts=pts=N*1024:dts=N*1024:duration=1024",
-            "-metadata",
-            "title=INCOMPLETE DVD RECOVERY",
-        ])
-        .arg(&temp);
+        let parts: Vec<&Path> = written.iter().map(|p| p.as_path()).collect();
         self.run_review(
             tx,
-            mux,
-            &work,
-            Path::new("mux.txt"),
             "Assembling playable chapters",
             0.8,
             0.04,
-            total,
+            |_report| {
+                let mut tags = crate::media_pipeline::MediaTags::default();
+                tags.title = "INCOMPLETE DVD RECOVERY".into();
+                crate::media_pipeline::mux::concat(&parts, &temp, &tags).map(|_| ())
+            },
         )?;
-        let mut dec = crate::quality::command(ff);
-        dec.args(["-progress", "decode.txt", "-i"])
-            .arg(&temp)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "null",
-                "-",
-            ]);
         self.run_review(
             tx,
-            dec,
-            &work,
-            Path::new("decode.txt"),
             "Checking review picture and sound",
             0.84,
             0.16,
-            total,
+            |_report| {
+                crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ())
+            },
         )?;
         let info = media::probe(&temp)?;
         if (info.ticks / 10000).abs_diff(total) > 2500
-            || info.video != 0x34363248
-            || info.audio != 0x1610
+            || info.video != crate::media_pipeline::source::VIDEO_H264
+            || (info.audio != crate::media_pipeline::source::AUDIO_AAC
+                && info.audio != crate::media_pipeline::source::AUDIO_AC3)
         {
             return Err("Chapter review did not verify".into());
         }
@@ -926,13 +798,12 @@ pub fn resume_chapters(id: &str) -> R<String> {
         return Err("Insert the original DVD".into());
     }
     let (dir, idx) = latest_rescue(&job.local(), &drive).ok_or("No matching failed read")?;
-    let ff = program("DISC_FFMPEG")?;
     let (tx, _) = std::sync::mpsc::channel();
     job.trigger = "retry";
     job.event(&tx, "Recovering", 0., "Recovering accessible chapters");
     job.persist()?;
     crate::reliability::begin(&mut job, &Config::load(), true);
-    let result = job.continue_movie(&tx, &drive, &idx, &dir, &ff);
+    let result = job.continue_movie(&tx, &drive, &idx, &dir);
     let note = match &result {
         Ok(_) => "Incomplete DVD · Later chapters recovered in Videos. Safe to eject.",
         Err(e) => e.as_str(),
@@ -1007,7 +878,6 @@ fn verify_review_join() {
     let out = j
         .render_parts(
             &tx,
-            &program("DISC_FFMPEG").unwrap(),
             &json!({"audio_id":48512,"wide":true,"pal":false,"start_ms":[0,10000]}),
             &parts,
             11450,

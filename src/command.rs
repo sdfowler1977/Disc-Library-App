@@ -38,13 +38,14 @@ pub fn cli(a: &[String]) -> R<String> {
  "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
- "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(arg(4)?)),
- "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?),Path::new(arg(3)?)),
- "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?),Path::new(arg(3)?)),
- "--queen-recheck-audio"=>crate::planner::recheck_audio(Path::new(arg(2)?),Path::new(arg(3)?)),
- "--queen-render"=>crate::planner::render(Path::new(arg(2)?),Path::new(arg(3)?)),
- "--queen-verify"=>crate::planner::verify(Path::new(arg(2)?),Path::new(arg(3)?),arg(4)?),
- "--queen-collect"=>crate::queue::collect_queen(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(arg(4)?),arg(5)?),
+ "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
+ "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
+ "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
+ "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?)),
+ "--queen-recheck-audio"=>crate::planner::recheck_audio(Path::new(arg(2)?)),
+ "--queen-render"=>crate::planner::render(Path::new(arg(2)?)),
+ "--queen-verify"=>crate::planner::verify(Path::new(arg(2)?),arg(3)?),
+ "--queen-collect"=>crate::queue::collect_queen(Path::new(arg(2)?),Path::new(arg(3)?),arg(4)?),
  "--queen-dvd"=>{
  let src=std::path::absolute(arg(2)?).msg()?;
  let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
@@ -90,6 +91,21 @@ pub fn cli(a: &[String]) -> R<String> {
          probe.has_moov, probe.has_mdat, probe.tracks.len()))
  },
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Library scan: --library-scan ROOT [--guided] (alias --queen).".into())
+ "--upscale"=>{
+     let cfg=Config::load();let ex=&cfg.extra;
+     let input=std::path::absolute(arg(2)?).msg()?;
+     let output=std::path::absolute(arg(3)?).msg()?;
+     let(sw,sh)=crate::upscale_rust::parse_size(arg(4)?)?;
+     let(ow,oh)=crate::upscale_rust::parse_size(arg(5)?)?;
+     let plan=crate::upscale_rust::Plan::validate(sw,sh,ow,oh)?;
+     let mut backend=crate::overrides::resolve_upscale_ai_backend(ex).value;
+     let mut denoise=crate::overrides::resolve_upscale_denoise(ex).value;
+     let mut sharpen=crate::overrides::resolve_upscale_sharpen(ex).value;
+     if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
+     for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
+     let weights=std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value);
+     crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
+ },
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen].".into())
  }
 }

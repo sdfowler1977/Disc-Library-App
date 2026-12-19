@@ -488,7 +488,6 @@ impl Job {
         &mut self,
         tx: &Sender<Job>,
         input: &Path,
-        ff: &Path,
         reason: &str,
         audio: Option<u64>,
     ) -> R<T> {
@@ -499,7 +498,7 @@ impl Job {
         let temp = dir.join(format!("{stamp}.part.mp4"));
         let short = clean(&self.title()).chars().take(40).collect::<String>();
         let name = format!("Incomplete-{short}-{stamp}.mp4");
-        let note=format!("{} — incomplete DVD recovery\n{}\nThe recording may skip, repeat, freeze or lose sync near damaged material. Keep the DVD. Retry can recover more readable data. This copy is excluded from the verified library.\n",self.title(),reason);
+        let note=format!("{} — incomplete DVD recovery\n{}\nThe copy holds the material that could be read. The recording may skip or lose sync near damaged material. Keep the DVD. Retry can recover more readable data. This copy is excluded from the verified library.\n",self.title(),reason);
         save(&dir.join("Recovery.txt"), &note)?;
         let report = self.local().join("recovery/result.json");
         if report.is_file() {
@@ -520,83 +519,44 @@ impl Job {
             0.,
             "Creating an incomplete review copy in Videos",
         );
-        let sound = audio
-            .map(|v| format!("0:i:0x{:x}?", v & 255))
-            .unwrap_or_else(|| "0:a:0?".into());
-        let mut command = Command::new(ff);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let log = self.local().join("salvage.log");
-        let mut child = Tasks(vec![command
-            .current_dir(&dir)
-            .args([
-                "-nostdin",
-                "-n",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "+genpts+discardcorrupt",
-                "-err_detect",
-                "ignore_err",
-                "-ec",
-                "guess_mvs+deblock",
-                "-f",
-                "mpeg",
-                "-i",
-            ])
-            .arg(input)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                &sound,
-                "-vf",
-                r"setpts=if(isnan(PREV_OUTPTS)\,0\,PREV_OUTPTS+max(1\,min(0.25/TB\,if(isnan(PTS-PREV_INPTS)\,1/(FRAME_RATE*TB)\,PTS-PREV_INPTS))))",
-                "-af",
-                "asetpts=N/SR/TB",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "19",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-ac",
-                "2",
-                "-metadata",
-                "title=INCOMPLETE DVD RECOVERY",
-                "-f",
-                "mp4",
-            ])
-            .arg(&temp)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(File::create(log).msg()?)
-            .spawn()
-            .msg()?]);
-        let start = Instant::now();
-        let status = loop {
-            if let Err(e) = self.check() {
-                drop(child);
-                let _ = fs::remove_file(&temp);
-                return Err(e);
-            }
-            if let Some(s) = child.0[0].try_wait().msg()? {
-                break s;
-            }
-            if start.elapsed().as_secs() > 7200 {
-                drop(child);
-                let _ = fs::remove_file(&temp);
-                return Err("Recovery timed out. Readable data retained.".into());
-            }
-            thread::sleep(Duration::from_millis(300));
+        // The pictures of the program stream are decoded and encoded in
+        // process, so the copy holds the material that could be read. The
+        // sound of the chosen track is carried across unchanged.
+        let mut progress = |fraction: f32| {
+            self.event(
+                tx,
+                "Recovering",
+                fraction,
+                "Reading the readable part of the disc",
+            );
+            Ok(())
         };
-        if !status.success() || file_count(&temp) == 0 || media::probe(&temp).is_err() {
+        let mut request = crate::media_pipeline::EncodeRequest {
+            source: input,
+            output: &temp,
+            height: 0,
+            bitrate_kbps: 3000,
+            tags: crate::media_pipeline::MediaTags {
+                title: "INCOMPLETE DVD RECOVERY".into(),
+                ..crate::media_pipeline::MediaTags::default()
+            },
+            chapters: Vec::new(),
+            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
+            deinterlace: None,
+            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+            frame_rate: None,
+            target: None,
+            pad: None,
+            detail: false,
+            audio_stream: audio.map(|v| (v & 255) as u8),
+            audio_out: None,
+            neural: None,
+            progress: &mut progress,
+        };
+        if crate::media_pipeline::encode(&mut request).is_err()
+            || file_count(&temp) == 0
+            || media::probe(&temp).is_err()
+        {
             let _ = fs::remove_file(&temp);
             return Err(
                 "Could not create a playable preview. Readable data retained for retry.".into(),
@@ -621,7 +581,7 @@ impl Job {
         }
         let path = dir.join(fingerprint(t, key)?).join("recording.part");
         let reason = missing_note(&dir)?;
-        self.salvage(tx, &path, &program("DISC_FFMPEG")?, &reason, None)
+        self.salvage(tx, &path, &reason, None)
     }
     pub(super) fn queen_recovery(
         &mut self,
@@ -629,7 +589,6 @@ impl Job {
         drive: &Drive,
         idx: &Value,
         job: &Path,
-        ff: &Path,
         reason: &str,
     ) -> R<PathBuf> {
         self.check()?;
@@ -655,7 +614,7 @@ impl Job {
             Ok(t) => t,
             Err(_) => {
                 if idx["navigation"] == true && job.join("read-failure.txt").is_file() {
-                    match self.continue_movie(tx, drive, idx, job, ff) {
+                    match self.continue_movie(tx, drive, idx, job) {
                         Ok(_) => {
                             return Err(
                                 "Incomplete DVD · Later chapters recovered in Videos.".into()
@@ -667,7 +626,7 @@ impl Job {
                         }
                     }
                 }
-                return self.salvage(tx, &fallback, ff, reason, audio);
+                return self.salvage(tx, &fallback, reason, audio);
             }
         };
         fs::create_dir_all(&dir).msg()?;
@@ -679,10 +638,10 @@ impl Job {
                     .join(fingerprint(&title, &drive.key)?)
                     .join("recording.part");
                 let missing = missing_note(&dir)?;
-                return self.salvage(tx, &path, ff, &missing, audio);
+                return self.salvage(tx, &path, &missing, audio);
             }
             Err(e) if e.contains("Protected") && file_count(&fallback) > 0 => {
-                return self.salvage(tx, &fallback, ff, reason, audio)
+                return self.salvage(tx, &fallback, reason, audio)
             }
             Err(e) => return Err(e),
         };
@@ -1172,7 +1131,7 @@ mod tests {
         let dir = home().join(id());
         fs::create_dir_all(&dir).unwrap();
         let sample = PathBuf::from(std::env::var_os("DISC_DAMAGED_SAMPLE").unwrap());
-        let ff = program("DISC_FFMPEG").unwrap();
+        let ff = PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
         let mut j = Job::new(dir.clone(), None);
         j.name = "Demo & test".into();
         fs::create_dir_all(j.local()).unwrap();
@@ -1225,7 +1184,6 @@ mod tests {
         let res: R<()> = j.salvage(
             &tx,
             &data.join("recording.part"),
-            &ff,
             "One gap",
             Some(48512),
         );
@@ -1274,8 +1232,8 @@ mod tests {
             ),
         )
         .unwrap();
-        crate::planner::render(&result, &ff).unwrap();
-        crate::planner::verify(&result, &ff, "Recovered sample").unwrap();
+        crate::planner::render(&result).unwrap();
+        crate::planner::verify(&result, "Recovered sample").unwrap();
         assert!(ff_cmd(&ff, &result.join("verified.mp4")));
         fs::write(result.join("feature.mpg"), vec![0; bytes.len()]).unwrap();
         assert!(verify_sector_bytes(&result).is_err());

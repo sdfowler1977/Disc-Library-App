@@ -145,7 +145,7 @@ fn local_rate_changes_can_cancel_over_the_whole_film() {
     ));
     let mut points = vec![gops[0], gops[2]];
     refine_clock(&mut points, &gops).unwrap();
-    assert!(field_clock(&points, &gops).is_ok());
+    assert!(field_clock(&points, &gops, 40.0).is_ok());
 }
 
 #[test]

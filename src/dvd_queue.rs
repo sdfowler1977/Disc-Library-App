@@ -8,27 +8,6 @@ use std::{
 fn record(p: &Path) -> R<Record> {
     serde_json::from_slice(&fs::read(p).msg()?).map_err(|e| e.to_string())
 }
-pub(crate) fn program(key: &str) -> R<PathBuf> {
-    let ex = Config::load().extra;
-    let resolved = crate::overrides::resolve_engine(key, &ex);
-    let path = if !resolved.value.is_empty() {
-        Some(PathBuf::from(resolved.value))
-    } else if cfg!(target_os = "linux") {
-        match key {
-            "DISC_FFMPEG" => Some(PathBuf::from("/usr/bin/ffmpeg")),
-            "DISC_VLC" => Some(PathBuf::from("/usr/bin/vlc")),
-            _ => None,
-        }
-    } else {
-        None
-    }
-    .ok_or_else(|| format!("Set {key} in DVD engines.txt beside Disc Library"))?;
-    if path.is_absolute() && path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("Check {key} in DVD engines.txt"))
-    }
-}
 fn dvd_child(cmd: &str, job: &Path, log: &str) -> R<Command> {
     let binary=std::env::current_exe().msg()?;
     #[cfg(test)]
@@ -94,12 +73,12 @@ fn encoder_log(software: bool, timing: bool) -> &'static str {
         (false, true) => "timing.log", (true, true) => "timing-software.log",
     }
 }
-fn start_encoder(job: &Path, ff: &Path, software: bool, timing: bool) -> R<Child> {
+fn start_encoder(job: &Path, software: bool, timing: bool) -> R<Child> {
     // Preserve prior receipts until the reader has committed this title.
     crate::playback::complete_read(job)?;
     if !timing && crate::planner::pending_audio_check(job) {
         let mut cmd=dvd_child("--queen-recheck-audio",job,encoder_log(software,timing))?;
-        return cmd.arg(job).arg(ff).spawn().msg();
+        return cmd.arg(job).spawn().msg();
     }
     for file in ["audio-check.json", "audio-check.txt", "audio-check.log", "audio-failure.txt",
                  "encoded.json", "verified.json", "convert.txt", "decode.txt", "timeline.checked", "encoder.txt"] {
@@ -109,7 +88,7 @@ fn start_encoder(job: &Path, ff: &Path, software: bool, timing: bool) -> R<Child
     let verb = if timing { "--queen-recover-timing" } else { "--queen-render" };
     let mut cmd = dvd_child(verb, job, encoder_log(software, timing))?;
     if software { cmd.env("DISC_SOFTWARE", "1"); }
-    cmd.arg(job).arg(ff).spawn().msg()
+    cmd.arg(job).spawn().msg()
 }
 fn timing_retry(error: &str) -> bool {
     error.starts_with("Title duration mismatch,") || error == "Frame cadence changed"
@@ -159,7 +138,6 @@ impl Job {
             let plan=self.batch_plan(tx,cfg,&drive)?.ok_or("Missing disc plan")?;
             return self.run_batch(tx,cfg,&drive,plan)
         }
-        let ff = program("DISC_FFMPEG")?;
         if !self.manual.load(Ordering::Relaxed) {
             if let Some(dir)=check_pending_navigation(&self.local(),&drive) {
                 self.event(tx,"Checking",0.,"Checking the final chapter and menu boundary");
@@ -186,9 +164,9 @@ impl Job {
                     .as_u64().ok_or("Missing DVD duration")? / 1000;
                 if !encoded {
                     self.event(tx, "Checking", 0., "Resuming from the complete local DVD read");
-                    self.encode_or_salvage(tx, cfg, &job, &ff)?;
+                    self.encode_or_salvage(tx, cfg, &job)?;
                 }
-                self.finish_queen(tx, cfg, &job, &ff)?;
+                self.finish_queen(tx, cfg, &job)?;
                 remove_saved_media(&job);
                 return Ok(());
             }
@@ -224,7 +202,7 @@ impl Job {
         let mut retried_menu=false;
         let mut retried_program=false;
         let job = if let Some((dir,idx))=resume {
-            self.queen_recovery(tx,&drive,&idx,&dir,&ff,"Previous DVD read incomplete")?
+            self.queen_recovery(tx,&drive,&idx,&dir,"Previous DVD read incomplete")?
         } else {loop {
             self.check()?;
             let job = self.local().join(format!("play-{}", id()));
@@ -286,22 +264,21 @@ impl Job {
                     if idx["identity"]!=drive.key{return Err(e)}
                     save(&job.join("read-failure.txt"),&e)?;
                     if !idx["range_start"].is_null(){return Err(e)}
-                    break self.queen_recovery(tx,&drive,&idx,&job,&ff,&e)?;
+                    break self.queen_recovery(tx,&drive,&idx,&job,&e)?;
                 }
                 Err(e) => return Err(e),
             }
         }};
         drop(permit);
-        self.queen_finish_stage(tx, cfg, &job, false, &ff)
+        self.queen_finish_stage(tx, cfg, &job, false)
     }
     fn queen_read_stage(
         &mut self,
         tx: &Sender<Job>,
         cfg: &Config,
         program_index: Option<&Record>,
-    ) -> R<Option<(PathBuf, bool, PathBuf)>> {
+    ) -> R<Option<(PathBuf, bool)>> {
         let drive = self.drive.clone().ok_or("Missing DVD drive")?;
-        let ff = program("DISC_FFMPEG")?;
         if !self.manual.load(Ordering::Relaxed) {
             if program_index.is_none() && matches!(recover_last_probe(&self.local(), &drive, cfg), Ok(Some(_))) {
                 crate::reliability::step(self, "terminal_probe_recovered", "");
@@ -314,7 +291,7 @@ impl Job {
                 }
                 self.expected = selected["expected_ms"]
                     .as_u64().ok_or("Missing DVD duration")? / 1000;
-                return Ok(Some((job, encoded, ff)));
+                return Ok(Some((job, encoded)));
             }
         }
         self.event(tx, "Queued", 0., "Waiting for DVD drive");
@@ -355,7 +332,7 @@ impl Job {
             }
         };
         drop(permit);
-        Ok(Some((job, false, ff)))
+        Ok(Some((job, false)))
     }
     fn queen_finish_stage(
         &mut self,
@@ -363,14 +340,13 @@ impl Job {
         cfg: &Config,
         job: &Path,
         encoded: bool,
-        ff: &Path,
     ) -> R<()> {
         let _encode_permit = EncodePermit::acquire();
         self.check()?;
         if !encoded {
-            self.encode_or_salvage(tx, cfg, job, ff)?;
+            self.encode_or_salvage(tx, cfg, job)?;
         }
-        self.finish_queen(tx, cfg, job, ff)?;
+        self.finish_queen(tx, cfg, job)?;
         remove_saved_media(job);
         Ok(())
     }
@@ -401,7 +377,6 @@ impl Job {
             capture
                 .arg(&drive.root)
                 .arg(&job)
-                .arg(program("DISC_VLC")?)
                 .spawn()
                 .msg()?,
         );
@@ -500,18 +475,18 @@ impl Job {
         self.expected = selection["expected_ms"].as_u64().ok_or("Missing duration")? / 1000;
         Ok(())
     }
-    fn encode_or_salvage(&mut self,tx:&Sender<Job>,cfg:&Config,job:&Path,ff:&Path)->R<()>{
-        match self.encode_read(tx,cfg,job,ff,false){
+    fn encode_or_salvage(&mut self,tx:&Sender<Job>,cfg:&Config,job:&Path)->R<()>{
+        match self.encode_read(tx,cfg,job,false){
             Err(e) if crate::planner::damaged_source(job) || e.starts_with("Damaged DVD picture") => {
                 self.check()?;
                 let selection=record(&job.join("selection.json"))?;
                 crate::reliability::step(self,"decode_salvage",&e);
-                self.salvage(tx,&job.join("feature.mpg"),ff,&e,crate::playback::reader_audio(&selection))
+                self.salvage(tx,&job.join("feature.mpg"),&e,crate::playback::reader_audio(&selection))
             }
             result=>result
         }
     }
-    fn encode_read(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, ff: &Path, mut timing: bool) -> R<()> {
+    fn encode_read(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, mut timing: bool) -> R<()> {
         let mut software = !cfg.hw || crate::overrides::resolve_force_software(&cfg.extra).value;
         loop {
             self.check()?;
@@ -519,7 +494,7 @@ impl Job {
             self.event(tx,"Checking",0.,"Read complete · Checking chapters and picture timing");
             let recheck=!timing && crate::planner::pending_audio_check(job);
             if recheck {crate::reliability::step(self,"audio_recheck","");}
-            let mut task=Tasks(vec![start_encoder(job,ff,software,timing)?]);
+            let mut task=Tasks(vec![start_encoder(job,software,timing)?]);
             let mut encoding=false;
             loop {
                 self.check()?;
@@ -586,15 +561,15 @@ impl Job {
     fn cached_queen(&self, cfg: &Config, drive: &Drive) -> Option<PathBuf> {
         self.reusable_dvd(cfg, drive).and_then(|(job, encoded)| encoded.then_some(job))
     }
-    fn finish_queen(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, ff: &Path) -> R<()> {
-        match self.verify_and_save(tx, cfg, job, ff) {
+    fn finish_queen(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path) -> R<()> {
+        match self.verify_and_save(tx, cfg, job) {
             Err(e) if timing_retry(&e) && !job.join("timing.log").exists()
                 && !job.join("timing-software.log").exists() && !crate::planner::damaged_source(job) => {
                 crate::playback::complete_read(job)?;
                 self.event(tx, "Checking", 0., "Rechecking all DVD picture timestamps");
                 crate::reliability::step(self,"timing_retry",&e);
-                self.encode_read(tx, cfg, job, ff, true)?;
-                self.verify_and_save(tx, cfg, job, ff)
+                self.encode_read(tx, cfg, job, true)?;
+                self.verify_and_save(tx, cfg, job)
             }
             other => other,
         }?;
@@ -605,7 +580,7 @@ impl Job {
         }
         Ok(())
     }
-    fn verify_and_save(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path, ff: &Path) -> R<()> {
+    fn verify_and_save(&mut self, tx: &Sender<Job>, cfg: &Config, job: &Path) -> R<()> {
         self.check()?;
         self.check_destination(tx,cfg)?;
         let receipt = record(&job.join("encoded.json"))?;
@@ -622,7 +597,6 @@ impl Job {
         if job.join("decode.txt").exists() { fs::remove_file(job.join("decode.txt")).msg()?; }
         let mut tasks = Tasks(vec![dvd_child("--queen-verify", job, "verify.log")?
             .arg(job)
-            .arg(ff)
             .arg(&self.name)
             .spawn()
             .msg()?]);
@@ -736,13 +710,12 @@ fn resume_from_cache(job:&mut Job,cfg:&Config)->R<String>{
     let (cached, encoded) = job.reusable_dvd(cfg, drive)
         .ok_or("No complete matching DVD read")?;
     let (tx, _rx) = std::sync::mpsc::channel();
-    let ff = program("DISC_FFMPEG")?;
     if !encoded {
         job.expected = record(&cached.join("selection.json"))?["expected_ms"]
             .as_u64().ok_or("Missing DVD duration")? / 1000;
-        job.encode_or_salvage(&tx, &cfg, &cached, &ff)?;
+        job.encode_or_salvage(&tx, &cfg, &cached)?;
     }
-    job.finish_queen(&tx, &cfg, &cached, &ff)?;
+    job.finish_queen(&tx, &cfg, &cached)?;
     remove_saved_media(&cached);
     Ok(job.saved.display().to_string())
 }
@@ -865,14 +838,14 @@ fn sequential_encode_requires_a_committed_read(){
     fs::write(dir.join("convert.txt"),"preserve").unwrap();
     for size in ["","1","8"] {
         fs::write(dir.join("complete"),size).unwrap();
-        assert!(start_encoder(&dir,Path::new("missing"),false,false).is_err());
-        assert!(crate::planner::render(&dir,Path::new("missing")).unwrap_err().contains("Incomplete DVD read"));
+        assert!(start_encoder(&dir,false,false).is_err());
+        assert!(crate::planner::render(&dir).unwrap_err().contains("Incomplete DVD read"));
         assert_eq!(fs::read_to_string(dir.join("convert.txt")).unwrap(),"preserve");
         assert!(!dir.join("analysis.mpg").exists());
     }
     fs::write(dir.join("complete"),"7").unwrap();
     fs::write(dir.join("reader.log"),"dvdread error: read failed\nmain debug: EOF reached").unwrap();
-    assert!(start_encoder(&dir,Path::new("missing"),false,false).is_err());
+    assert!(start_encoder(&dir,false,false).is_err());
     assert!(dir.join("convert.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }
@@ -895,7 +868,7 @@ fn only_retry_encoder_failures() {
     ));
     assert!(!encoder_retry("Incomplete optical read"));
 }
-pub fn collect_queen(job: &Path, dest: &Path, ff: &Path, title: &str) -> R<String> {
+pub fn collect_queen(job: &Path, dest: &Path, title: &str) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     let idx = record(&job.join("selection.json"))?;
     let mut cfg = Config::load();
@@ -924,7 +897,7 @@ pub fn collect_queen(job: &Path, dest: &Path, ff: &Path, title: &str) -> R<Strin
         thread::sleep(Duration::from_secs(3));
     }
     let (tx, _rx) = std::sync::mpsc::channel();
-    j.finish_queen(&tx, &cfg, &job, ff)?;
+    j.finish_queen(&tx, &cfg, &job)?;
     Ok(j.saved.display().to_string())
 }
 
