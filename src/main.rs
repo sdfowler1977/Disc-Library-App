@@ -41,6 +41,7 @@ mod restoration;
 mod vhs_restore;
 mod playback;
 #[allow(dead_code)] mod dvd_remote;
+#[allow(dead_code)] mod dvd_nav;
 mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
