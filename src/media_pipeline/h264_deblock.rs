@@ -2,6 +2,12 @@
 //!
 //! Used inside BOTH the encoder reconstruction loop (so reference frames match
 //! compliant decoders bit-for-bit) and the owned H.264 decoder.
+//!
+//! The module also extracts the codec side data of a coded picture — the
+//! macroblock quantization map and the motion vector field — which the
+//! clean-up stage reads to modulate the strength of its deblocking pass.
+//! The extraction is codec-neutral: an H.264 macroblock and an HEVC coding
+//! tree unit are both a per-block record on the block grid of the picture.
 
 // Parts of this module are building blocks of the engine. The paths that
 // do not reach them yet are still being moved over, so the unused parts
@@ -58,6 +64,100 @@ pub struct MbDeblockInfo {
     pub ref_l1: i8,
     /// True when MB uses 8x8 transform (internal 4x4 edges at x=4,12 / y=4,12 are skipped per §8.7.1).
     pub transform_8x8: bool,
+}
+
+/// The codec side data of a coded picture: the quantization map and the
+/// motion vector field, one entry per coded block, in raster order.
+///
+/// H.264 codes a picture in 16x16 macroblocks; HEVC codes it in coding tree
+/// units of 16, 32 or 64 samples. The block size is carried so a consumer
+/// can map a sample of the picture to the block that covers it.
+#[derive(Debug, Clone, Default)]
+pub struct CodecSideData {
+    /// The width of one coded block in samples.
+    pub block_w: usize,
+    /// The height of one coded block in samples.
+    pub block_h: usize,
+    /// The width of the picture in coded blocks.
+    pub across: usize,
+    /// The height of the picture in coded blocks.
+    pub down: usize,
+    /// The quantization map: one quantizer value per block, in raster order.
+    pub qp: Vec<u8>,
+    /// The motion vector field: one motion vector per block in quarter-sample
+    /// units, from the primary reference list, in raster order.
+    pub mv: Vec<(i16, i16)>,
+    /// One flag per block, in raster order: whether the block is coded from
+    /// inside the picture.
+    pub intra: Vec<bool>,
+}
+
+impl CodecSideData {
+    /// The index of the entry that covers the sample at (x, y). Samples past
+    /// the grid take the entry of the nearest block.
+    fn index_at(&self, x: usize, y: usize) -> usize {
+        let bx = (x / self.block_w.max(1)).min(self.across.saturating_sub(1));
+        let by = (y / self.block_h.max(1)).min(self.down.saturating_sub(1));
+        by * self.across + bx
+    }
+
+    /// The quantizer value of the coded block that covers the sample at
+    /// (x, y).
+    pub fn qp_at(&self, x: usize, y: usize) -> u8 {
+        self.qp.get(self.index_at(x, y)).copied().unwrap_or(0)
+    }
+
+    /// The motion vector of the coded block that covers the sample at
+    /// (x, y), in quarter-sample units.
+    pub fn mv_at(&self, x: usize, y: usize) -> (i16, i16) {
+        *self.mv.get(self.index_at(x, y)).unwrap_or(&(0, 0))
+    }
+
+    /// Whether the coded block that covers the sample at (x, y) is coded
+    /// from inside the picture.
+    pub fn intra_at(&self, x: usize, y: usize) -> bool {
+        *self.intra.get(self.index_at(x, y)).unwrap_or(&false)
+    }
+}
+
+/// Extract the codec side data of a picture from its per-block records.
+///
+/// The records arrive in raster order, one per coded block: an H.264
+/// macroblock at 16x16, or an HEVC coding tree unit at the size of the
+/// picture's coding tree. `width` and `height` give the size of the picture
+/// in samples and `block_w` and `block_h` the size of one coded block. A
+/// picture whose size is not a multiple of the block size has a last row and
+/// column of blocks that reach past the picture edge, and the records cover
+/// them the same way. Blocks past the end of the record list take the empty
+/// record.
+pub fn extract_side_data(
+    width: usize,
+    height: usize,
+    block_w: usize,
+    block_h: usize,
+    blocks: &[MbDeblockInfo],
+) -> CodecSideData {
+    let across = width.div_ceil(block_w.max(1));
+    let down = height.div_ceil(block_h.max(1));
+    let count = across * down;
+    let mut qp = Vec::with_capacity(count);
+    let mut mv = Vec::with_capacity(count);
+    let mut intra = Vec::with_capacity(count);
+    for index in 0..count {
+        let block = blocks.get(index).copied().unwrap_or_default();
+        qp.push(block.qp);
+        mv.push(block.mv_l0);
+        intra.push(block.is_intra);
+    }
+    CodecSideData {
+        block_w,
+        block_h,
+        across,
+        down,
+        qp,
+        mv,
+        intra,
+    }
 }
 
 #[inline]
@@ -424,5 +524,50 @@ mod tests {
         assert!(y[15] > 100, "p0 should increase: {}", y[15]);
         assert!(y[16] < 112, "q0 should decrease: {}", y[16]);
         assert!((i32::from(y[16]) - i32::from(y[15])).abs() < 12);
+    }
+
+    #[test]
+    fn the_side_data_extraction_maps_the_qp_map_and_the_motion_field() {
+        let blocks = [
+            MbDeblockInfo { is_intra: true, qp: 28, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 34, mv_l0: (12, -8), ref_l0: 0, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 31, mv_l0: (0, 0), ref_l0: 1, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: true, qp: 22, ..MbDeblockInfo::default() },
+        ];
+        let side = extract_side_data(32, 32, 16, 16, &blocks);
+        assert_eq!((side.block_w, side.block_h), (16, 16));
+        assert_eq!((side.across, side.down), (2, 2));
+        assert_eq!(side.qp, vec![28, 34, 31, 22]);
+        assert_eq!(side.mv, vec![(0, 0), (12, -8), (0, 0), (0, 0)]);
+        assert_eq!(side.intra, vec![true, false, false, true]);
+        // The sample-to-block mapping lands on the block that covers it.
+        assert_eq!(side.qp_at(0, 0), 28);
+        assert_eq!(side.qp_at(31, 15), 34);
+        assert_eq!(side.mv_at(17, 4), (12, -8));
+        assert!(side.intra_at(0, 0));
+        assert!(!side.intra_at(4, 20));
+        assert!(side.intra_at(20, 20));
+        // A sample past the grid takes the entry of the nearest block.
+        assert_eq!(side.qp_at(40, 40), 22);
+    }
+
+    #[test]
+    fn the_side_data_extraction_covers_a_larger_coded_block() {
+        // A coding tree unit grid: the records cover the units that reach
+        // past the picture edge the same way, and the blocks past the end
+        // of the record list take the empty record.
+        let blocks = [
+            MbDeblockInfo { is_intra: false, qp: 30, mv_l0: (4, 4), ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: true, qp: 26, ..MbDeblockInfo::default() },
+            MbDeblockInfo { is_intra: false, qp: 33, mv_l0: (-4, 0), ..MbDeblockInfo::default() },
+            MbDeblockInfo::default(),
+        ];
+        let side = extract_side_data(80, 48, 32, 32, &blocks);
+        assert_eq!((side.across, side.down), (3, 2));
+        assert_eq!(side.qp, vec![30, 26, 33, 0, 0, 0]);
+        assert_eq!(side.mv_at(31, 0), (4, 4));
+        assert_eq!(side.qp_at(65, 0), 33);
+        assert_eq!(side.qp_at(79, 47), 0, "the missing record fills the last block");
+        assert!(side.intra_at(32, 0));
     }
 }
