@@ -451,11 +451,11 @@ fn open_recording(session: &StudioSession, out_dir: &Path, name: &str) -> R<Reco
     let output = super::super::basic::plan_output_path(out_dir, Some(name), SystemTime::now());
     let mut writer = disc_os_ffi::capture_win::Mp4SinkWriter::create()?;
     match config.preference {
-        crate::capture::config::EncoderPreference::Hardware => writer.enable_hardware_transforms()?,
+        super::super::config::EncoderPreference::Hardware => writer.enable_hardware_transforms()?,
         // Auto prefers the hardware encoder and falls back to software on its
         // own; Software simply never requests the hardware transform.
-        crate::capture::config::EncoderPreference::Auto
-        | crate::capture::config::EncoderPreference::Software => {
+        super::super::config::EncoderPreference::Auto
+        | super::super::config::EncoderPreference::Software => {
             let _ = writer.enable_hardware_transforms();
         }
     }

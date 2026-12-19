@@ -190,7 +190,7 @@ pub fn network_root(path: &Path) -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     if let Some(root) = drive_root(&raw) {
-        return root;
+        return Some(root);
     }
     network_root_with_mounts(path, &read_mount_table())
 }

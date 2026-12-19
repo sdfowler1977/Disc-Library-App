@@ -1360,7 +1360,7 @@ fn same_filesystem(a: &Path, b: &Path) -> R<bool> {
     {
         let root = |path: &Path| match path.components().next() {
             Some(std::path::Component::Prefix(prefix)) => {
-                prefix.as_os_string().to_string_lossy().to_lowercase()
+                prefix.as_os_str().to_string_lossy().to_lowercase()
             }
             _ => String::new(),
         };
