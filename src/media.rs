@@ -53,10 +53,21 @@ pub fn encode(
     raw.geometry(size, par, fps)?;
     r.set(V, &raw)?;
     let w = C::writer(out, hw)?;
+    let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
+        platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
+        format: crate::hw_encoder_tuning::PictureFormat::from_rational(size.0, size.1, fps.0, fps.1),
+        step: crate::hw_encoder_tuning::RateStep::from_index(quality.rate_id).unwrap_or_default(),
+        hardware_preferred: hw,
+        software_bitrate_kbps: quality.kbps(size.1, false),
+        capabilities: &crate::hw_encoder_tuning::HardwareCapabilities::for_platform(
+            crate::hw_encoder_tuning::EncoderPlatform::host(),
+        ),
+    });
+    let bitrate = plan.bitrate_for(hw);
     let t = C::ty(VID, kind(u32::from_le_bytes(*b"H264")))?;
     t.geometry(size, par, fps)?;
     t.u(g(0xad76a80b2d5c4e0bb37564e520137036), 100)?;
-    t.u(BPS, quality.kbps(size.1, false) * 1000)?;
+    t.u(BPS, bitrate * 1000)?;
     let v = w.stream(&t, &r.current(V)?)?;
     let t = C::ty(AUD, kind(0x1610))?;
     t.u(CHANNELS, 2)?;
@@ -131,7 +142,7 @@ pub fn encode(
         size.0,
         size.1,
         result.ticks as f64 / 1e7,
-        quality.kbps(size.1, false) as f32 / 1000.
+        bitrate as f32 / 1000.
     ))
 }
 

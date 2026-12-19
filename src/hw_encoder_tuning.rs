@@ -1,0 +1,1407 @@
+//! Tuning profiles for the operating system's hardware video encoders.
+//!
+//! The product renders a disc into a video file. The operating system ships
+//! hardware video encoders, and each of them wants the same four answers
+//! before the first picture is submitted: how the rate is held, how large the
+//! target is, how the pictures are grouped, and how the colour is described.
+//! This module works those answers out from the measured picture format and
+//! the quality step the user picked, and then negotiates the request against
+//! what the platform's encoder family can actually do.
+//!
+//! Everything here is plain Rust: no operating system call, no pointer, no
+//! third party runtime and no encoder of its own. The platform's encoder is
+//! configured from the values produced here, and the values themselves are
+//! computed here.
+//!
+//! Two encoder families are described:
+//!
+//! * `EncoderPlatform::WindowsMediaFoundation` is the system media encoder on
+//!   Windows. The product writes through it, and it uses a hardware encoder
+//!   when the machine has one.
+//! * `EncoderPlatform::LinuxVaapi` is the video acceleration interface on
+//!   Linux. Its encoder families are reached the same way, through the
+//!   driver.
+//!
+//! The rate ladder is keyed to the picture height, the way the product's own
+//! preset is, so the hardware path never spends less than the software path
+//! on the same picture. The picture rate scales the target, because twice
+//! the pictures a second needs twice the bits.
+
+// Parts of this module are the settings a platform encoder is configured
+// from. The encoder surface the product drives today takes the rate and
+// nothing else, so the settings it does not take yet stay quiet rather than
+// hiding the ones that matter.
+#![allow(dead_code)]
+
+/// The operating system encoder family a profile targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderPlatform {
+    /// The system media encoder on Windows.
+    WindowsMediaFoundation,
+    /// The video acceleration interface on Linux.
+    LinuxVaapi,
+}
+
+impl EncoderPlatform {
+    /// The encoder family this build talks to.
+    pub const fn host() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::WindowsMediaFoundation
+        } else {
+            Self::LinuxVaapi
+        }
+    }
+
+    /// A short name for the family, for the report the user reads.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WindowsMediaFoundation => "Windows hardware encoder",
+            Self::LinuxVaapi => "Linux hardware encoder",
+        }
+    }
+
+    /// Whether the product drives this family's hardware encoder.
+    ///
+    /// The Windows path writes through the system media encoder, which uses a
+    /// hardware encoder when the machine has one. The Linux path encodes in
+    /// process, so the interface's encoder is not driven and the profile is
+    /// kept ready for it.
+    pub const fn product_uses_hardware_encoder(self) -> bool {
+        matches!(self, Self::WindowsMediaFoundation)
+    }
+}
+
+/// The picture format an encoder works with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureFormat {
+    /// The picture width in pixels.
+    pub width: u32,
+    /// The picture height in pixels.
+    pub height: u32,
+    /// The number of pictures a second.
+    pub frames_per_second: u32,
+}
+
+impl PictureFormat {
+    /// A picture format.
+    pub const fn new(width: u32, height: u32, frames_per_second: u32) -> Self {
+        Self {
+            width,
+            height,
+            frames_per_second,
+        }
+    }
+
+    /// A picture format from a frame rate written as a fraction.
+    ///
+    /// A fraction that does not describe a rate becomes one picture a second,
+    /// so the ladder never divides by nothing and two callers that read the
+    /// same source agree on the rate.
+    pub fn from_rational(width: u32, height: u32, numerator: u32, denominator: u32) -> Self {
+        let rate = if denominator == 0 || numerator == 0 {
+            1
+        } else {
+            ((f64::from(numerator) / f64::from(denominator)).round() as u32).max(1)
+        };
+        Self {
+            width,
+            height,
+            frames_per_second: rate,
+        }
+    }
+
+    /// The number of picture elements in one picture.
+    pub const fn pixels(self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+
+    /// The picture rate, never zero.
+    pub const fn rate(self) -> u32 {
+        if self.frames_per_second == 0 {
+            1
+        } else {
+            self.frames_per_second
+        }
+    }
+
+    /// Whether the picture is one an encoder can take at all.
+    pub const fn is_encodable(self) -> bool {
+        self.width >= 16 && self.height >= 16 && self.width <= 8192 && self.height <= 4320
+    }
+}
+
+/// The bitrate step the user picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RateStep {
+    /// The default step.
+    #[default]
+    Standard,
+    /// The step above the default.
+    High,
+    /// The highest step.
+    Maximum,
+}
+
+impl RateStep {
+    /// The step's name, as the settings file spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "normal",
+            Self::High => "high",
+            Self::Maximum => "maximum",
+        }
+    }
+
+    /// The step's place in the ladder.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Standard => 0,
+            Self::High => 1,
+            Self::Maximum => 2,
+        }
+    }
+
+    /// The step at a place in the ladder.
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Standard),
+            1 => Some(Self::High),
+            2 => Some(Self::Maximum),
+            _ => None,
+        }
+    }
+}
+
+/// The bitrate ladder.
+///
+/// The ladder holds a rate as a density: kilobits a second for every picture,
+/// scaled by the size of the picture class. The size term is keyed to the
+/// picture height, the way the product's own preset is, so a picture of the
+/// same height is given the same budget whatever its width and the hardware
+/// path cannot spend less than the software path on the same picture. The
+/// picture rate scales the result, because twice the pictures a second needs
+/// twice the bits.
+///
+/// The density is measured against the high definition class, where the
+/// ladder spends 10 000, 14 000 and 20 000 kilobits a second at twenty four
+/// pictures a second.
+#[derive(Debug, Clone, Copy)]
+pub struct QualityLadder {
+    density: [u32; 3],
+}
+
+impl Default for QualityLadder {
+    fn default() -> Self {
+        Self {
+            density: [201, 281, 402],
+        }
+    }
+}
+
+impl QualityLadder {
+    /// A ladder with its own densities, in kilobits a second per reference
+    /// megapixel per picture.
+    pub const fn new(density: [u32; 3]) -> Self {
+        Self { density }
+    }
+
+    /// The density a step spends on a picture, in kilobits a second per
+    /// picture.
+    pub fn density(&self, step: RateStep, format: PictureFormat) -> f64 {
+        f64::from(self.density[step.index()]) * size_term(format.height)
+    }
+
+    /// The rate a step spends on a picture, in kilobits a second.
+    pub fn target_bitrate_kbps(&self, step: RateStep, format: PictureFormat) -> u32 {
+        self.bitrate_for_density(self.density(step, format), format)
+    }
+
+    /// The rate a density spends on a picture, in kilobits a second.
+    pub fn bitrate_for_density(&self, density: f64, format: PictureFormat) -> u32 {
+        let rate = (density * class_megapixels(format.height) * f64::from(format.rate())).round();
+        rate.clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+/// The size term the ladder applies to a picture height.
+///
+/// The three classes are the product's own preset classes: the factor that
+/// goes with the class and the reference picture of the class.
+fn size_term(height: u32) -> f64 {
+    match height {
+        0..=720 => 1.24,
+        721..=1080 => 1.00,
+        _ => 0.80,
+    }
+}
+
+/// The reference picture size of a picture height, in megapixels.
+fn class_megapixels(height: u32) -> f64 {
+    match height {
+        0..=720 => 0.921_6,
+        721..=1080 => 2.073_6,
+        _ => 8.294_4,
+    }
+}
+
+/// How an encoder holds its rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateControlMode {
+    /// Every picture group is given the same budget.
+    ConstantBitrate,
+    /// The encoder may spend freely between the picture groups, up to the
+    /// ceiling.
+    VariableBitrate,
+    /// The encoder is given a quality target and works out the rate.
+    ConstantQuality,
+    /// The encoder is given a quantizer and spends what the picture needs.
+    ConstantQuantizer,
+}
+
+/// The rate settings for one encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateProfile {
+    /// How the encoder holds the target rate.
+    pub mode: RateControlMode,
+    /// The rate the encoder aims at, in kilobits a second.
+    pub target_bitrate_kbps: u32,
+    /// The highest rate the encoder may reach, in kilobits a second.
+    pub max_bitrate_kbps: u32,
+    /// The encoder's rate buffer, in kilobits.
+    pub buffer_size_kbits: u32,
+    /// The lowest quantizer the encoder may use.
+    pub min_quantizer: u8,
+    /// The highest quantizer the encoder may use.
+    pub max_quantizer: u8,
+}
+
+impl RateProfile {
+    /// The rate settings for a quality step and a picture.
+    ///
+    /// The ceiling is half again the target, and the buffer holds two
+    /// seconds at the target rate, which is the pair of numbers the
+    /// product's own encoder settings have always used.
+    pub fn for_step(step: RateStep, format: PictureFormat, mode: RateControlMode) -> Self {
+        let target = QualityLadder::default().target_bitrate_kbps(step, format);
+        Self {
+            mode,
+            target_bitrate_kbps: target,
+            max_bitrate_kbps: target + target / 2,
+            buffer_size_kbits: target * 2,
+            min_quantizer: 10,
+            max_quantizer: 51,
+        }
+    }
+}
+
+/// The rate and distortion model the ladder and the controller share.
+///
+/// The classic relation between rate and distortion holds that the rate of a
+/// picture group falls with the distortion as a power near one half, and the
+/// distortion of a uniform quantizer grows with the square of the
+/// quantizer. The rate therefore falls with the quantizer as a power near
+/// one point two, and that is the slope the model uses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateModel {
+    /// The rate, in kilobits a second per picture, that the reference
+    /// quantizer spends.
+    pub reference_density: f64,
+    /// The quantizer that spends the reference rate.
+    pub reference_quantizer: u8,
+    /// The slope of the rate against the quantizer.
+    pub slope: f64,
+}
+
+impl Default for RateModel {
+    fn default() -> Self {
+        let ladder = QualityLadder::default();
+        let reference = PictureFormat::new(1920, 1080, 24);
+        Self {
+            reference_density: ladder.density(RateStep::Standard, reference),
+            reference_quantizer: 26,
+            slope: 1.2,
+        }
+    }
+}
+
+impl RateModel {
+    /// The quantizer that spends a rate on a picture.
+    ///
+    /// A higher rate needs a lower quantizer, so the quantizer falls as the
+    /// rate rises.
+    pub fn quantizer_for_density(&self, density: f64) -> u8 {
+        let ratio = (density / self.reference_density).max(f64::MIN_POSITIVE);
+        let quantizer = f64::from(self.reference_quantizer) * ratio.powf(-1.0 / self.slope);
+        quantizer.round().clamp(1.0, 51.0) as u8
+    }
+
+    /// The rate a quantizer spends on a picture, in kilobits a second.
+    pub fn rate_for_quantizer(&self, quantizer: u8, format: PictureFormat) -> u32 {
+        let ratio = f64::from(quantizer) / f64::from(self.reference_quantizer);
+        let density = self.reference_density * ratio.powf(self.slope);
+        QualityLadder::default().bitrate_for_density(density, format)
+    }
+}
+
+/// The controller that holds a target rate.
+///
+/// A quantizer step is worth about a twelfth of the rate, the customary rule
+/// of thumb for H.264 rate control: raising the quantizer by one step takes
+/// about twelve per cent off the rate. The controller moves the quantizer
+/// with that rule, keeps it inside the range the encoder accepts, and leaves
+/// it alone when the measured rate is already close to the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateController {
+    target_bitrate_kbps: u32,
+    quantizer: u8,
+    min_quantizer: u8,
+    max_quantizer: u8,
+}
+
+impl RateController {
+    /// A controller that aims at a target rate with a starting quantizer.
+    pub const fn new(
+        target_bitrate_kbps: u32,
+        quantizer: u8,
+        min_quantizer: u8,
+        max_quantizer: u8,
+    ) -> Self {
+        let low = if min_quantizer > max_quantizer {
+            max_quantizer
+        } else {
+            min_quantizer
+        };
+        let high = if min_quantizer > max_quantizer {
+            max_quantizer
+        } else {
+            max_quantizer
+        };
+        Self {
+            target_bitrate_kbps,
+            quantizer: if quantizer < low {
+                low
+            } else if quantizer > high {
+                high
+            } else {
+                quantizer
+            },
+            min_quantizer: low,
+            max_quantizer: high,
+        }
+    }
+
+    /// The rate the controller aims at, in kilobits a second.
+    pub const fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps
+    }
+
+    /// The quantizer the encoder is running at.
+    pub const fn quantizer(&self) -> u8 {
+        self.quantizer
+    }
+
+    /// The lowest quantizer the encoder may use.
+    pub const fn min_quantizer(&self) -> u8 {
+        self.min_quantizer
+    }
+
+    /// The highest quantizer the encoder may use.
+    pub const fn max_quantizer(&self) -> u8 {
+        self.max_quantizer
+    }
+
+    /// Move the quantizer toward the target after a measured rate.
+    ///
+    /// A rate below the target lowers the quantizer and a rate above it
+    /// raises the quantizer. A measured rate within about six per cent of the
+    /// target leaves the quantizer alone, so the controller does not hunt.
+    pub fn update(&mut self, measured_bitrate_kbps: u32) -> u8 {
+        let target = f64::from(self.target_bitrate_kbps.max(1));
+        let measured = f64::from(measured_bitrate_kbps.max(1));
+        let steps = (target / measured).log2() / 1.12f64.log2();
+        let whole = steps.round() as i32;
+        if whole == 0 {
+            return self.quantizer;
+        }
+        let next = self.quantizer as i32 - whole;
+        self.quantizer = next.clamp(self.min_quantizer as i32, self.max_quantizer as i32) as u8;
+        self.quantizer
+    }
+}
+
+/// How the pictures are grouped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GopProfile {
+    /// The number of pictures between two key pictures.
+    pub keyframe_interval_frames: u32,
+    /// The number of bi-directional pictures a group may hold.
+    pub max_b_frames: u8,
+    /// The number of reference pictures the encoder keeps for the group.
+    pub reference_frames: u8,
+    /// Whether a scene change starts a new group.
+    pub scene_cut_keyframes: bool,
+}
+
+impl GopProfile {
+    /// The group the product asks for at a picture rate.
+    ///
+    /// A key picture every two seconds keeps a disc easy to seek and gives
+    /// the rate control a fresh start after a scene change.
+    pub fn for_format(format: PictureFormat) -> Self {
+        Self {
+            keyframe_interval_frames: (format.rate() * 2).clamp(1, 240),
+            max_b_frames: 2,
+            reference_frames: 2,
+            scene_cut_keyframes: true,
+        }
+    }
+}
+
+/// The colour system a picture is described in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorStandard {
+    /// The colour system of standard definition television.
+    Bt601,
+    /// The colour system of high definition television.
+    Bt709,
+    /// The colour system of pictures above high definition.
+    Bt2020,
+}
+
+/// The range the luma and chroma values cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorRange {
+    /// The luma covers sixteen to two hundred and thirty five and the chroma
+    /// covers sixteen to two hundred and forty.
+    Limited,
+    /// The luma and the chroma cover the whole range.
+    Full,
+}
+
+/// The chroma sample location code for a picture whose chroma sits beside
+/// the luma, the way a moving picture source carries it.
+pub const CHROMA_LEFT: u8 = 0;
+
+/// The chroma sample location code for a picture whose chroma sits between
+/// the luma samples.
+pub const CHROMA_CENTER: u8 = 1;
+
+/// The colour description carried with the pictures.
+///
+/// The codes are the ones the picture coding standards publish for the
+/// colour primaries, the transfer characteristics and the matrix
+/// coefficients, so a platform encoder can be told the colour description
+/// without anything being translated twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorProfile {
+    /// The colour system.
+    pub standard: ColorStandard,
+    /// The range the values cover.
+    pub range: ColorRange,
+    /// The chroma sample location code.
+    pub chroma_siting: u8,
+    /// The picture lines the profile was chosen for. The standard definition
+    /// codes differ between the 525 and the 625 line systems.
+    pub picture_lines: u32,
+}
+
+impl ColorProfile {
+    /// The colour description that matches a picture format.
+    pub fn for_format(format: PictureFormat) -> Self {
+        let standard = match format.height {
+            0..=576 => ColorStandard::Bt601,
+            577..=1080 => ColorStandard::Bt709,
+            _ => ColorStandard::Bt2020,
+        };
+        Self {
+            standard,
+            range: ColorRange::Limited,
+            chroma_siting: CHROMA_LEFT,
+            picture_lines: format.height,
+        }
+    }
+
+    /// The colour primaries code.
+    pub const fn primaries(self) -> u8 {
+        match self.standard {
+            ColorStandard::Bt601 => {
+                if self.picture_lines <= 480 {
+                    6
+                } else {
+                    5
+                }
+            }
+            ColorStandard::Bt709 => 1,
+            ColorStandard::Bt2020 => 9,
+        }
+    }
+
+    /// The transfer characteristics code.
+    pub const fn transfer(self) -> u8 {
+        match self.standard {
+            ColorStandard::Bt601 => {
+                if self.picture_lines <= 480 {
+                    6
+                } else {
+                    5
+                }
+            }
+            ColorStandard::Bt709 => 1,
+            ColorStandard::Bt2020 => 14,
+        }
+    }
+
+    /// The matrix coefficients code.
+    pub const fn matrix(self) -> u8 {
+        match self.standard {
+            ColorStandard::Bt601 => {
+                if self.picture_lines <= 480 {
+                    6
+                } else {
+                    5
+                }
+            }
+            ColorStandard::Bt709 => 1,
+            ColorStandard::Bt2020 => 9,
+        }
+    }
+
+    /// Whether the picture covers the whole range.
+    pub const fn full_range(self) -> bool {
+        matches!(self.range, ColorRange::Full)
+    }
+}
+
+/// What an encoder family can do.
+///
+/// The values are the conservative common subset of the family: the largest
+/// picture every encoder in the family takes, the rate control modes every
+/// one of them offers, and the group sizes every one of them accepts. A
+/// picture outside the subset is left to the software path, and a picture
+/// inside it may still be refused by the encoder on the machine, which the
+/// product's own fallback covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareCapabilities {
+    /// The family the capabilities describe.
+    pub platform: EncoderPlatform,
+    /// The widest picture the family's encoder takes.
+    pub max_width: u32,
+    /// The tallest picture the family's encoder takes.
+    pub max_height: u32,
+    /// The fastest picture the family's encoder takes.
+    pub max_frames_per_second: u32,
+    /// The rate control modes the family offers.
+    pub rate_control_modes: &'static [RateControlMode],
+    /// The most bi-directional pictures a group may hold.
+    pub max_b_frames: u8,
+    /// The most reference pictures the encoder may keep.
+    pub max_reference_frames: u8,
+    /// Whether the family takes a key picture interval.
+    pub accepts_keyframe_interval: bool,
+    /// Whether the family takes a colour description.
+    pub accepts_colour_description: bool,
+    /// Whether the family offers a picture that covers the whole range.
+    pub accepts_full_range: bool,
+    /// The lowest quantizer the family's encoder uses.
+    pub min_quantizer: u8,
+    /// The highest quantizer the family's encoder uses.
+    pub max_quantizer: u8,
+}
+
+impl HardwareCapabilities {
+    /// The profile every encoder in the family meets.
+    pub const fn for_platform(platform: EncoderPlatform) -> Self {
+        match platform {
+            EncoderPlatform::WindowsMediaFoundation => Self {
+                platform,
+                max_width: 4096,
+                max_height: 2160,
+                max_frames_per_second: 60,
+                rate_control_modes: &[
+                    RateControlMode::ConstantBitrate,
+                    RateControlMode::VariableBitrate,
+                    RateControlMode::ConstantQuality,
+                ],
+                max_b_frames: 3,
+                max_reference_frames: 4,
+                accepts_keyframe_interval: true,
+                accepts_colour_description: true,
+                accepts_full_range: true,
+                min_quantizer: 0,
+                max_quantizer: 51,
+            },
+            EncoderPlatform::LinuxVaapi => Self {
+                platform,
+                max_width: 4096,
+                max_height: 2160,
+                max_frames_per_second: 60,
+                rate_control_modes: &[
+                    RateControlMode::ConstantBitrate,
+                    RateControlMode::VariableBitrate,
+                    RateControlMode::ConstantQuality,
+                    RateControlMode::ConstantQuantizer,
+                ],
+                max_b_frames: 2,
+                max_reference_frames: 4,
+                accepts_keyframe_interval: true,
+                accepts_colour_description: true,
+                accepts_full_range: true,
+                min_quantizer: 0,
+                max_quantizer: 51,
+            },
+        }
+    }
+}
+
+/// What the caller asks the platform's encoder to do.
+#[derive(Debug, Clone)]
+pub struct TuningRequest {
+    /// The picture the encoder will work with.
+    pub format: PictureFormat,
+    /// The quality step the user picked.
+    pub step: RateStep,
+    /// The group of pictures the caller wants, if it has one.
+    pub gop: Option<GopProfile>,
+    /// The colour description the caller wants, if it has one.
+    pub colour: Option<ColorProfile>,
+}
+
+/// One change the negotiation had to make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adjustment {
+    /// The picture is wider than the encoder takes.
+    PictureTooWide {
+        /// The width that was asked for.
+        asked: u32,
+        /// The width the encoder takes.
+        allowed: u32,
+    },
+    /// The picture is taller than the encoder takes.
+    PictureTooTall {
+        /// The height that was asked for.
+        asked: u32,
+        /// The height the encoder takes.
+        allowed: u32,
+    },
+    /// The picture rate is faster than the encoder takes.
+    PictureRateTooFast {
+        /// The rate that was asked for.
+        asked: u32,
+        /// The rate the encoder takes.
+        allowed: u32,
+    },
+    /// The family does not offer the rate control mode that was asked for.
+    RateControlMode {
+        /// The mode that was asked for.
+        asked: RateControlMode,
+        /// The mode the encoder will use.
+        allowed: RateControlMode,
+    },
+    /// The group held more bi-directional pictures than the family accepts.
+    BFrames {
+        /// The number that was asked for.
+        asked: u8,
+        /// The number the encoder accepts.
+        allowed: u8,
+    },
+    /// The group held more reference pictures than the family accepts.
+    ReferenceFrames {
+        /// The number that was asked for.
+        asked: u8,
+        /// The number the encoder accepts.
+        allowed: u8,
+    },
+    /// The key picture interval was dropped because the family does not take
+    /// one.
+    KeyframeInterval {
+        /// The interval that was asked for.
+        asked: u32,
+    },
+    /// The colour range was narrowed to the limited range.
+    ColourRange,
+    /// The family does not carry a colour description.
+    ColourDescription,
+    /// The quantizer range was narrowed to the family's range.
+    QuantizerRange {
+        /// The lowest and highest quantizer that were asked for.
+        asked: (u8, u8),
+        /// The lowest and highest quantizer the encoder accepts.
+        allowed: (u8, u8),
+    },
+}
+
+/// What the platform's encoder was asked to do and what it will do.
+#[derive(Debug, Clone)]
+pub struct NegotiatedProfile {
+    /// The family the profile belongs to.
+    pub platform: EncoderPlatform,
+    /// Whether the encoder can take the picture at all.
+    pub accepted: bool,
+    /// The rate settings.
+    pub rate: RateProfile,
+    /// The group of pictures.
+    pub gop: GopProfile,
+    /// The colour description, when the family carries one.
+    pub colour: Option<ColorProfile>,
+    /// Every change the negotiation had to make.
+    pub adjustments: Vec<Adjustment>,
+}
+
+/// Work out what the platform's encoder can do with a request.
+///
+/// The result is the profile the encoder should run with, together with every
+/// change the negotiation had to make. A picture the family cannot take is
+/// reported as not accepted, and the caller falls back to the software path.
+pub fn negotiate(
+    platform: EncoderPlatform,
+    request: &TuningRequest,
+    capabilities: &HardwareCapabilities,
+) -> NegotiatedProfile {
+    let format = request.format;
+    let mut adjustments = Vec::new();
+
+    if format.width > capabilities.max_width {
+        adjustments.push(Adjustment::PictureTooWide {
+            asked: format.width,
+            allowed: capabilities.max_width,
+        });
+    }
+    if format.height > capabilities.max_height {
+        adjustments.push(Adjustment::PictureTooTall {
+            asked: format.height,
+            allowed: capabilities.max_height,
+        });
+    }
+    if format.rate() > capabilities.max_frames_per_second {
+        adjustments.push(Adjustment::PictureRateTooFast {
+            asked: format.rate(),
+            allowed: capabilities.max_frames_per_second,
+        });
+    }
+    let accepted = format.is_encodable()
+        && format.width <= capabilities.max_width
+        && format.height <= capabilities.max_height
+        && format.rate() <= capabilities.max_frames_per_second;
+
+    let mode = choose_mode(capabilities, &mut adjustments);
+    let mut rate = RateProfile::for_step(request.step, format, mode);
+
+    let mut gop = request.gop.unwrap_or_else(|| GopProfile::for_format(format));
+    if gop.max_b_frames > capabilities.max_b_frames {
+        adjustments.push(Adjustment::BFrames {
+            asked: gop.max_b_frames,
+            allowed: capabilities.max_b_frames,
+        });
+        gop.max_b_frames = capabilities.max_b_frames;
+    }
+    if gop.reference_frames > capabilities.max_reference_frames {
+        adjustments.push(Adjustment::ReferenceFrames {
+            asked: gop.reference_frames,
+            allowed: capabilities.max_reference_frames,
+        });
+        gop.reference_frames = capabilities.max_reference_frames;
+    }
+    if gop.max_b_frames == 0 && gop.reference_frames > 1 {
+        gop.reference_frames = 1;
+    }
+    if !capabilities.accepts_keyframe_interval && gop.keyframe_interval_frames > 0 {
+        adjustments.push(Adjustment::KeyframeInterval {
+            asked: gop.keyframe_interval_frames,
+        });
+        gop.keyframe_interval_frames = 0;
+    }
+
+    let mut colour = request.colour.unwrap_or_else(|| ColorProfile::for_format(format));
+    if colour.range == ColorRange::Full && !capabilities.accepts_full_range {
+        adjustments.push(Adjustment::ColourRange);
+        colour.range = ColorRange::Limited;
+    }
+    let colour = if capabilities.accepts_colour_description {
+        Some(colour)
+    } else {
+        adjustments.push(Adjustment::ColourDescription);
+        None
+    };
+
+    let lowest = rate.min_quantizer.max(capabilities.min_quantizer);
+    let highest = rate.max_quantizer.min(capabilities.max_quantizer);
+    if lowest != rate.min_quantizer || highest != rate.max_quantizer {
+        adjustments.push(Adjustment::QuantizerRange {
+            asked: (rate.min_quantizer, rate.max_quantizer),
+            allowed: (lowest, highest),
+        });
+        rate.min_quantizer = lowest;
+        rate.max_quantizer = highest;
+    }
+
+    NegotiatedProfile {
+        platform,
+        accepted,
+        rate,
+        gop,
+        colour,
+        adjustments,
+    }
+}
+
+/// The rate control mode the family will run with.
+fn choose_mode(
+    capabilities: &HardwareCapabilities,
+    adjustments: &mut Vec<Adjustment>,
+) -> RateControlMode {
+    let wanted = RateControlMode::VariableBitrate;
+    if capabilities.rate_control_modes.contains(&wanted) {
+        return wanted;
+    }
+    let fallback = capabilities
+        .rate_control_modes
+        .first()
+        .copied()
+        .unwrap_or(RateControlMode::ConstantBitrate);
+    adjustments.push(Adjustment::RateControlMode {
+        asked: wanted,
+        allowed: fallback,
+    });
+    fallback
+}
+
+/// What the caller wants the product to encode.
+pub struct PlanRequest<'a> {
+    /// The encoder family the platform uses.
+    pub platform: EncoderPlatform,
+    /// The picture the encoder will work with.
+    pub format: PictureFormat,
+    /// The quality step the user picked.
+    pub step: RateStep,
+    /// Whether the user asked for the hardware encoder.
+    pub hardware_preferred: bool,
+    /// The rate the product's own preset asks for.
+    pub software_bitrate_kbps: u32,
+    /// What the encoder family can do.
+    pub capabilities: &'a HardwareCapabilities,
+}
+
+/// One encoder to try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeAttempt {
+    /// Whether the attempt uses the platform's hardware encoder.
+    pub hardware: bool,
+    /// The rate the attempt is given, in kilobits a second.
+    pub bitrate_kbps: u32,
+}
+
+/// The encoders to try, in order, and the rate each one is given.
+#[derive(Debug, Clone)]
+pub struct EncodePlan {
+    attempts: Vec<EncodeAttempt>,
+    profile: NegotiatedProfile,
+}
+
+impl EncodePlan {
+    /// The attempts to make, in order.
+    pub fn attempts(&self) -> &[EncodeAttempt] {
+        &self.attempts
+    }
+
+    /// The rate the disk reservation must cover.
+    pub fn reservation_bitrate_kbps(&self) -> u32 {
+        self.attempts
+            .iter()
+            .map(|attempt| attempt.bitrate_kbps)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The rate a kind of attempt is given.
+    ///
+    /// A kind that the plan does not hold falls back to the plan's first
+    /// attempt, so a caller that asks for the hardware encoder on a machine
+    /// without one still gets a rate to work with.
+    pub fn bitrate_for(&self, hardware: bool) -> u32 {
+        self.attempts
+            .iter()
+            .find(|attempt| attempt.hardware == hardware)
+            .or_else(|| self.attempts.first())
+            .map(|attempt| attempt.bitrate_kbps)
+            .unwrap_or(0)
+    }
+
+    /// What the platform's encoder was asked to do and what it will do.
+    pub fn profile(&self) -> &NegotiatedProfile {
+        &self.profile
+    }
+}
+
+/// Work out which encoders to try and what rate each one is given.
+///
+/// The hardware encoder is tried first when the user asked for it, the
+/// platform drives one, and the family can take the picture. The software
+/// encoder is always tried afterwards and is the only attempt when the
+/// hardware path is not wanted or not possible. The hardware path never
+/// spends less than the software path, so the file the user asked for is
+/// never smaller than the one the software encoder would have written.
+pub fn plan(request: PlanRequest) -> EncodePlan {
+    let profile = negotiate(
+        request.platform,
+        &TuningRequest {
+            format: request.format,
+            step: request.step,
+            gop: None,
+            colour: None,
+        },
+        request.capabilities,
+    );
+    let mut attempts = Vec::new();
+    if request.hardware_preferred
+        && request.platform.product_uses_hardware_encoder()
+        && profile.accepted
+    {
+        attempts.push(EncodeAttempt {
+            hardware: true,
+            bitrate_kbps: profile
+                .rate
+                .target_bitrate_kbps
+                .max(request.software_bitrate_kbps),
+        });
+    }
+    attempts.push(EncodeAttempt {
+        hardware: false,
+        bitrate_kbps: request.software_bitrate_kbps,
+    });
+    EncodePlan { attempts, profile }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restoration::Quality;
+
+    fn hd() -> PictureFormat {
+        PictureFormat::new(1920, 1080, 24)
+    }
+
+    #[test]
+    fn the_host_platform_is_the_one_this_build_talks_to() {
+        if cfg!(target_os = "windows") {
+            assert_eq!(EncoderPlatform::host(), EncoderPlatform::WindowsMediaFoundation);
+        } else {
+            assert_eq!(EncoderPlatform::host(), EncoderPlatform::LinuxVaapi);
+        }
+    }
+
+    #[test]
+    fn the_ladder_matches_the_products_own_preset() {
+        let ladder = QualityLadder::default();
+        let sizes = [
+            (720u32, PictureFormat::new(1280, 720, 24)),
+            (1080, PictureFormat::new(1920, 1080, 24)),
+            (2160, PictureFormat::new(3840, 2160, 24)),
+        ];
+        for (height, format) in sizes {
+            for step in [RateStep::Standard, RateStep::High, RateStep::Maximum] {
+                let preset = Quality {
+                    rate_id: step.index(),
+                    texture_id: 0,
+                }
+                .kbps(height, false);
+                let ladder_rate = ladder.target_bitrate_kbps(step, format);
+                let difference = (i64::from(ladder_rate) - i64::from(preset)).abs();
+                assert!(
+                    difference * 100 <= i64::from(preset) * 12,
+                    "step {step:?} at {height} lines: the ladder spends {ladder_rate} against the \
+                     product's {preset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ladder_steps_are_ordered() {
+        let ladder = QualityLadder::default();
+        let standard = ladder.target_bitrate_kbps(RateStep::Standard, hd());
+        let high = ladder.target_bitrate_kbps(RateStep::High, hd());
+        let maximum = ladder.target_bitrate_kbps(RateStep::Maximum, hd());
+        assert!(standard < high, "{standard} should be below {high}");
+        assert!(high < maximum, "{high} should be below {maximum}");
+    }
+
+    #[test]
+    fn the_ladder_scales_with_the_picture_rate() {
+        let ladder = QualityLadder::default();
+        let quarter = PictureFormat::new(1920, 1080, 12);
+        let half = PictureFormat::new(1920, 1080, 24);
+        let whole = PictureFormat::new(1920, 1080, 48);
+        let quarter_rate = ladder.target_bitrate_kbps(RateStep::High, quarter);
+        let half_rate = ladder.target_bitrate_kbps(RateStep::High, half);
+        let whole_rate = ladder.target_bitrate_kbps(RateStep::High, whole);
+        let half_difference = (i64::from(half_rate) - 2 * i64::from(quarter_rate)).abs();
+        let whole_difference = (i64::from(whole_rate) - 2 * i64::from(half_rate)).abs();
+        assert!(half_difference <= 1, "{quarter_rate} a second twice over is not {half_rate}");
+        assert!(whole_difference <= 1, "{half_rate} a second twice over is not {whole_rate}");
+    }
+
+    #[test]
+    fn the_ladder_spends_nothing_on_a_picture_that_has_no_rate() {
+        let ladder = QualityLadder::default();
+        let without_rate = PictureFormat::new(1920, 1080, 0);
+        let one_a_second = PictureFormat::new(1920, 1080, 1);
+        let spent = ladder.target_bitrate_kbps(RateStep::Standard, without_rate);
+        assert!(spent > 0, "a picture with no rate still has to be encoded");
+        assert_eq!(spent, ladder.target_bitrate_kbps(RateStep::Standard, one_a_second));
+    }
+
+    #[test]
+    fn a_fractional_rate_is_read_the_same_way_twice() {
+        assert_eq!(PictureFormat::from_rational(1920, 1080, 24, 1).frames_per_second, 24);
+        assert_eq!(PictureFormat::from_rational(1920, 1080, 24000, 1001).frames_per_second, 24);
+        assert_eq!(PictureFormat::from_rational(1920, 1080, 30000, 1001).frames_per_second, 30);
+        assert_eq!(PictureFormat::from_rational(1920, 1080, 0, 0).frames_per_second, 1);
+    }
+
+    #[test]
+    fn the_rate_model_finds_the_quantizer_for_a_rate() {
+        let ladder = QualityLadder::default();
+        let model = RateModel::default();
+        let standard = model.quantizer_for_density(ladder.density(RateStep::Standard, hd()));
+        let maximum = model.quantizer_for_density(ladder.density(RateStep::Maximum, hd()));
+        assert!(
+            (18..=30).contains(&standard),
+            "the default step should land near a middle quantizer, got {standard}"
+        );
+        assert!(
+            maximum < standard,
+            "the highest step should spend a lower quantizer than the default one"
+        );
+        let spent = model.rate_for_quantizer(standard, hd());
+        let wanted = ladder.target_bitrate_kbps(RateStep::Standard, hd());
+        let difference = (i64::from(spent) - i64::from(wanted)).abs();
+        assert!(
+            difference * 100 <= i64::from(wanted) * 10,
+            "the model should give the default step's rate back, got {spent} against {wanted}"
+        );
+    }
+
+    #[test]
+    fn the_controller_lowers_the_quantizer_when_the_rate_is_low() {
+        let mut controller = RateController::new(10_000, 26, 10, 51);
+        let quantizer = controller.update(5_000);
+        assert!(quantizer < 26, "a rate below the target needs a lower quantizer");
+        assert_eq!(controller.quantizer(), quantizer);
+    }
+
+    #[test]
+    fn the_controller_raises_the_quantizer_when_the_rate_is_high() {
+        let mut controller = RateController::new(10_000, 26, 10, 51);
+        let quantizer = controller.update(20_000);
+        assert!(quantizer > 26, "a rate above the target needs a higher quantizer");
+    }
+
+    #[test]
+    fn the_controller_leaves_the_quantizer_alone_inside_the_dead_band() {
+        let mut controller = RateController::new(10_000, 26, 10, 51);
+        assert_eq!(controller.update(10_000), 26);
+        assert_eq!(controller.update(10_400), 26);
+        assert_eq!(controller.quantizer(), 26);
+    }
+
+    #[test]
+    fn the_controller_keeps_the_quantizer_inside_the_range() {
+        let mut controller = RateController::new(10_000, 12, 10, 51);
+        for _ in 0..40 {
+            controller.update(100);
+        }
+        assert_eq!(controller.quantizer(), 10);
+        for _ in 0..80 {
+            controller.update(1_000_000);
+        }
+        assert_eq!(controller.quantizer(), 51);
+    }
+
+    #[test]
+    fn the_group_places_a_key_picture_every_two_seconds() {
+        assert_eq!(GopProfile::for_format(hd()).keyframe_interval_frames, 48);
+        assert_eq!(
+            GopProfile::for_format(PictureFormat::new(1920, 1080, 25)).keyframe_interval_frames,
+            50
+        );
+        assert_eq!(
+            GopProfile::for_format(PictureFormat::new(1920, 1080, 60)).keyframe_interval_frames,
+            120
+        );
+    }
+
+    #[test]
+    fn the_colour_description_follows_the_picture_height() {
+        assert_eq!(
+            ColorProfile::for_format(PictureFormat::new(720, 576, 25)).standard,
+            ColorStandard::Bt601
+        );
+        assert_eq!(
+            ColorProfile::for_format(PictureFormat::new(1920, 1080, 25)).standard,
+            ColorStandard::Bt709
+        );
+        assert_eq!(
+            ColorProfile::for_format(PictureFormat::new(3840, 2160, 25)).standard,
+            ColorStandard::Bt2020
+        );
+    }
+
+    #[test]
+    fn the_colour_codes_are_the_published_ones() {
+        let high = ColorProfile::for_format(PictureFormat::new(1920, 1080, 25));
+        assert_eq!(high.primaries(), 1);
+        assert_eq!(high.transfer(), 1);
+        assert_eq!(high.matrix(), 1);
+        assert!(!high.full_range());
+
+        let ntsc = ColorProfile::for_format(PictureFormat::new(720, 480, 25));
+        assert_eq!(ntsc.primaries(), 6);
+        assert_eq!(ntsc.transfer(), 6);
+        assert_eq!(ntsc.matrix(), 6);
+
+        let pal = ColorProfile::for_format(PictureFormat::new(720, 576, 25));
+        assert_eq!(pal.primaries(), 5);
+        assert_eq!(pal.transfer(), 5);
+        assert_eq!(pal.matrix(), 5);
+
+        let wide = ColorProfile::for_format(PictureFormat::new(3840, 2160, 25));
+        assert_eq!(wide.primaries(), 9);
+        assert_eq!(wide.transfer(), 14);
+        assert_eq!(wide.matrix(), 9);
+    }
+
+    #[test]
+    fn the_negotiation_drops_a_picture_the_encoder_cannot_take() {
+        let capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        let request = TuningRequest {
+            format: PictureFormat::new(7680, 4320, 24),
+            step: RateStep::High,
+            gop: None,
+            colour: None,
+        };
+        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
+        assert!(!profile.accepted);
+        assert!(profile
+            .adjustments
+            .contains(&Adjustment::PictureTooTall {
+                asked: 4320,
+                allowed: 2160,
+            }));
+    }
+
+    #[test]
+    fn the_negotiation_lowers_the_group_to_what_the_family_accepts() {
+        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::LinuxVaapi);
+        capabilities.max_b_frames = 1;
+        capabilities.max_reference_frames = 2;
+        let request = TuningRequest {
+            format: hd(),
+            step: RateStep::High,
+            gop: Some(GopProfile {
+                keyframe_interval_frames: 48,
+                max_b_frames: 4,
+                reference_frames: 5,
+                scene_cut_keyframes: true,
+            }),
+            colour: None,
+        };
+        let profile = negotiate(EncoderPlatform::LinuxVaapi, &request, &capabilities);
+        assert!(profile.accepted);
+        assert_eq!(profile.gop.max_b_frames, 1);
+        assert_eq!(profile.gop.reference_frames, 2);
+        assert!(profile
+            .adjustments
+            .contains(&Adjustment::BFrames {
+                asked: 4,
+                allowed: 1
+            }));
+        assert!(profile
+            .adjustments
+            .contains(&Adjustment::ReferenceFrames {
+                asked: 5,
+                allowed: 2
+            }));
+    }
+
+    #[test]
+    fn the_negotiation_reports_a_rate_control_mode_the_family_lacks() {
+        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::LinuxVaapi);
+        capabilities.rate_control_modes = &[RateControlMode::ConstantBitrate];
+        let request = TuningRequest {
+            format: hd(),
+            step: RateStep::Standard,
+            gop: None,
+            colour: None,
+        };
+        let profile = negotiate(EncoderPlatform::LinuxVaapi, &request, &capabilities);
+        assert_eq!(profile.rate.mode, RateControlMode::ConstantBitrate);
+        assert!(profile
+            .adjustments
+            .contains(&Adjustment::RateControlMode {
+                asked: RateControlMode::VariableBitrate,
+                allowed: RateControlMode::ConstantBitrate,
+            }));
+    }
+
+    #[test]
+    fn the_negotiation_narrows_a_colour_range_the_family_lacks() {
+        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        capabilities.accepts_full_range = false;
+        let request = TuningRequest {
+            format: hd(),
+            step: RateStep::Standard,
+            gop: None,
+            colour: Some(ColorProfile {
+                standard: ColorStandard::Bt709,
+                range: ColorRange::Full,
+                chroma_siting: CHROMA_LEFT,
+                picture_lines: 1080,
+            }),
+        };
+        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
+        let colour = profile.colour.expect("the family carries a colour description");
+        assert_eq!(colour.range, ColorRange::Limited);
+        assert!(profile.adjustments.contains(&Adjustment::ColourRange));
+    }
+
+    #[test]
+    fn the_negotiation_drops_a_colour_description_the_family_lacks() {
+        let mut capabilities = HardwareCapabilities::for_platform(EncoderPlatform::WindowsMediaFoundation);
+        capabilities.accepts_colour_description = false;
+        let request = TuningRequest {
+            format: hd(),
+            step: RateStep::Standard,
+            gop: None,
+            colour: None,
+        };
+        let profile = negotiate(EncoderPlatform::WindowsMediaFoundation, &request, &capabilities);
+        assert!(profile.colour.is_none());
+        assert!(profile.adjustments.contains(&Adjustment::ColourDescription));
+    }
+
+    #[test]
+    fn the_plan_tries_the_hardware_encoder_first_when_it_is_wanted() {
+        let platform = EncoderPlatform::WindowsMediaFoundation;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        let plan = plan(PlanRequest {
+            platform,
+            format: hd(),
+            step: RateStep::High,
+            hardware_preferred: true,
+            software_bitrate_kbps: 14_000,
+            capabilities: &capabilities,
+        });
+        let attempts = plan.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].hardware, "the hardware encoder is tried first");
+        assert!(!attempts[1].hardware);
+        assert_eq!(attempts[1].bitrate_kbps, 14_000);
+    }
+
+    #[test]
+    fn the_plan_uses_the_software_path_when_the_platform_has_no_hardware_encoder() {
+        let platform = EncoderPlatform::LinuxVaapi;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        let plan = plan(PlanRequest {
+            platform,
+            format: hd(),
+            step: RateStep::High,
+            hardware_preferred: true,
+            software_bitrate_kbps: 14_000,
+            capabilities: &capabilities,
+        });
+        let attempts = plan.attempts();
+        assert_eq!(attempts.len(), 1);
+        assert!(!attempts[0].hardware);
+        assert_eq!(attempts[0].bitrate_kbps, 14_000);
+    }
+
+    #[test]
+    fn the_plan_drops_the_hardware_path_for_a_picture_the_family_cannot_take() {
+        let platform = EncoderPlatform::WindowsMediaFoundation;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        let plan = plan(PlanRequest {
+            platform,
+            format: PictureFormat::new(7680, 4320, 24),
+            step: RateStep::High,
+            hardware_preferred: true,
+            software_bitrate_kbps: 14_000,
+            capabilities: &capabilities,
+        });
+        let attempts = plan.attempts();
+        assert_eq!(attempts.len(), 1);
+        assert!(!attempts[0].hardware);
+        assert!(!plan.profile().accepted);
+    }
+
+    #[test]
+    fn the_hardware_path_never_spends_less_than_the_software_path() {
+        let platform = EncoderPlatform::WindowsMediaFoundation;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        for step in [RateStep::Standard, RateStep::High, RateStep::Maximum] {
+            for height in [576u32, 720, 1080, 2160] {
+                for rate in [24u32, 25, 30, 50, 60] {
+                    let format = PictureFormat::new(1920, height, rate);
+                    let software = 14_000;
+                    let plan = plan(PlanRequest {
+                        platform,
+                        format,
+                        step,
+                        hardware_preferred: true,
+                        software_bitrate_kbps: software,
+                        capabilities: &capabilities,
+                    });
+                    let hardware = plan.bitrate_for(true);
+                    assert!(
+                        hardware >= software,
+                        "step {step:?} at {height} lines and {rate} a second: the hardware path \
+                         spends {hardware} against the software path's {software}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_plan_reserves_for_the_largest_attempt() {
+        let platform = EncoderPlatform::WindowsMediaFoundation;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        let plan = plan(PlanRequest {
+            platform,
+            format: hd(),
+            step: RateStep::Maximum,
+            hardware_preferred: true,
+            software_bitrate_kbps: 20_000,
+            capabilities: &capabilities,
+        });
+        let reserved = plan.reservation_bitrate_kbps();
+        let largest = plan
+            .attempts()
+            .iter()
+            .map(|attempt| attempt.bitrate_kbps)
+            .max()
+            .unwrap();
+        assert_eq!(reserved, largest);
+        assert!(reserved >= 20_000);
+    }
+
+    #[test]
+    fn the_plan_gives_the_software_path_the_products_own_preset() {
+        let platform = EncoderPlatform::WindowsMediaFoundation;
+        let capabilities = HardwareCapabilities::for_platform(platform);
+        let preset = Quality {
+            rate_id: RateStep::Maximum.index(),
+            texture_id: 0,
+        }
+        .kbps(1080, false);
+        let plan = plan(PlanRequest {
+            platform,
+            format: hd(),
+            step: RateStep::Maximum,
+            hardware_preferred: false,
+            software_bitrate_kbps: preset,
+            capabilities: &capabilities,
+        });
+        assert_eq!(plan.bitrate_for(false), preset);
+    }
+}

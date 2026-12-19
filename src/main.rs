@@ -1,5 +1,5 @@
-mod upscale_rust;
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod upscale_rust;
 mod ai_providers;
 mod autopilot;
 mod bridge;
@@ -19,6 +19,7 @@ mod series;
 mod detail;
 mod disc;
 mod file_intake;
+mod hw_encoder_tuning;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;

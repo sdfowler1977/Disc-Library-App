@@ -8,6 +8,7 @@ mod detail;
 mod sr_engine;
 #[allow(dead_code)] mod upscale_rust;
 #[cfg(windows)] #[allow(dead_code)] mod media;
+#[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
 #[cfg(windows)] use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};

@@ -612,20 +612,33 @@ impl Job {
         } else {
             let _permit = EncodePermit::acquire();
             self.check()?;
+            let target = media::target(&info, h)?;
+            let plan = crate::hw_encoder_tuning::plan(crate::hw_encoder_tuning::PlanRequest {
+                platform: crate::hw_encoder_tuning::EncoderPlatform::host(),
+                format: crate::hw_encoder_tuning::PictureFormat::from_rational(
+                    target.0,
+                    target.1,
+                    info.fps.0,
+                    info.fps.1,
+                ),
+                step: crate::hw_encoder_tuning::RateStep::from_index(cfg.quality.rate_id)
+                    .unwrap_or_default(),
+                hardware_preferred: cfg.hw,
+                software_bitrate_kbps: cfg.quality.kbps(target.1, false),
+                capabilities: &crate::hw_encoder_tuning::HardwareCapabilities::for_platform(
+                    crate::hw_encoder_tuning::EncoderPlatform::host(),
+                ),
+            });
             reserve(
                 &dir,
-                (info.ticks / 10_000_000 + 1).saturating_mul(
-                    cfg.quality.kbps(media::target(&info, h)?.1, false) as u64 * 140 + 100_000,
-                ),
+                (info.ticks / 10_000_000 + 1)
+                    .saturating_mul(plan.reservation_bitrate_kbps() as u64 * 140 + 100_000),
             )?;
             let mut note = String::new();
             let input = self.ready.clone();
             let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
-            for hw in if cfg.hw {
-                vec![true, false]
-            } else {
-                vec![false]
-            } {
+            for attempt in plan.attempts() {
+                let hw = attempt.hardware;
                 let label = if in_process {
                     "In-process encoder"
                 } else if hw {
