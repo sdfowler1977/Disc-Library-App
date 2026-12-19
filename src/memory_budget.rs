@@ -370,6 +370,11 @@ impl ResidencyLedger {
         &self.policy
     }
 
+    /// The capacity measurement the budgets are derived from.
+    pub fn capacity(&self) -> MemoryCapacity {
+        self.policy.capacity
+    }
+
     /// Switch the resource mode and enforce the new ceilings. Raising the
     /// mode evicts nothing; lowering it releases the least recently used
     /// modules until residency fits.
