@@ -16,6 +16,7 @@ mod capture;
 #[allow(dead_code)]
 mod screen_capture;
 #[allow(dead_code)] mod dazzle_drive_widgets;
+#[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 #[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod dazzle_queue_widgets;
