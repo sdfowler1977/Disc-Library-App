@@ -1,0 +1,1348 @@
+//! The unified transcode and restoration pipeline.
+//!
+//! A run takes a source program, plans the delivery for a playback profile,
+//! restores and rescales every picture, converts the colour to what the
+//! profile delivers, masters the soundtrack, writes the result into a
+//! container that survives a crash, and checks that nothing about the author
+//! of the program was written into the delivered file.
+//!
+//! Every stage is the product's own code and runs inside this process. The
+//! picture engine can be pointed at a backend the user configured; when it is
+//! not, the built-in software route produces every picture, so a run is
+//! complete without any of it. The delivery profile, the encoder choice and
+//! the memory budget each have a worked-out answer that needs nothing from
+//! outside this program either.
+
+use std::path::{Path, PathBuf};
+
+use crate::audio_mastering::{
+    self, DownmixTarget, MasteringReport, MasteringRequest, Soundtrack,
+};
+use crate::crash_safe_mp4::{Recorder, Sample, Summary, Track};
+use crate::delivery_profiles::{DeliveryPlan, PlaybackProfile};
+use crate::disc::R;
+use crate::hdr_color::{self, ColourSpace, PictureSettings, ToneMapper, TransferFunction};
+use crate::hw_encoder_tuning::{
+    self, EncoderPlatform, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
+};
+use crate::memory_budget::{self, BudgetPolicy, ResidencyLedger, ResourceMode};
+use crate::media_pipeline::aac;
+use crate::media_pipeline::ac3;
+use crate::media_pipeline::analysis;
+use crate::media_pipeline::color;
+use crate::media_pipeline::compute::ComputeTopology;
+use crate::media_pipeline::h264::{BaselineH264Decoder, RealH264Encoder};
+use crate::media_pipeline::metadata;
+use crate::media_pipeline::mp4;
+use crate::media_pipeline::profile::{self, Profile};
+use crate::media_pipeline::ps::{EsKind, PsDemuxer};
+use crate::media_pipeline::source::{self, SourceKind};
+use crate::media_pipeline::types::MemoryPolicy;
+use crate::upscale_rust::{self, Route};
+
+/// The stage a run is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Reading the source.
+    Probe,
+    /// Working out what the delivery looks like.
+    Plan,
+    /// Fitting the run into the memory budget.
+    Budget,
+    /// Restoring, scaling, colouring and coding the pictures.
+    Pictures,
+    /// Mastering and coding the soundtrack.
+    Soundtrack,
+    /// Closing the container.
+    Container,
+    /// Checking the delivered file.
+    Verify,
+}
+
+impl Stage {
+    /// The name of the stage as it is reported.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Plan => "plan",
+            Self::Budget => "budget",
+            Self::Pictures => "pictures",
+            Self::Soundtrack => "soundtrack",
+            Self::Container => "container",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+/// What a run reports while it works.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Progress {
+    /// The stage the run is in.
+    pub stage: Stage,
+    /// How much of the stage is done.
+    pub done: u64,
+    /// How much the stage holds.
+    pub total: u64,
+    /// What the stage is doing.
+    pub note: String,
+}
+
+impl Progress {
+    /// One report.
+    pub fn new(stage: Stage, done: u64, total: u64, note: &str) -> Self {
+        Self {
+            stage,
+            done,
+            total,
+            note: note.to_owned(),
+        }
+    }
+}
+
+/// Something that follows a run.
+pub trait Follower {
+    /// Take one report.
+    fn report(&mut self, progress: &Progress);
+}
+
+impl<F> Follower for F
+where
+    F: FnMut(&Progress),
+{
+    fn report(&mut self, progress: &Progress) {
+        self(progress);
+    }
+}
+
+/// The engine that produces the pictures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PictureRoute {
+    /// The built-in software engine produces every picture.
+    Software,
+    /// A backend program the user configured produces the pictures.
+    Backend(String),
+    /// The built-in weights at the given path produce the pictures.
+    Weights(PathBuf),
+}
+
+impl PictureRoute {
+    /// The name of the route as it is reported.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Backend(_) => "backend",
+            Self::Weights(_) => "weights",
+        }
+    }
+}
+
+/// Where the delivered soundtrack comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SoundtrackSource {
+    /// The delivery carries no soundtrack.
+    None,
+    /// The soundtrack of the source program is delivered.
+    FromSource,
+    /// The soundtrack is read from a wave file.
+    Wave(PathBuf),
+}
+
+/// What the pipeline should deliver.
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// The source program.
+    pub source: PathBuf,
+    /// Where the finished file is written.
+    pub output: PathBuf,
+    /// The playback profile the delivery is for.
+    pub profile: PlaybackProfile,
+    /// Where the delivered soundtrack comes from.
+    pub soundtrack: SoundtrackSource,
+    /// The engine that produces the pictures.
+    pub picture: PictureRoute,
+    /// The resource mode the run works in.
+    pub resources: ResourceMode,
+    /// The quality step the encoder is given.
+    pub quality: RateStep,
+    /// Whether the run asks for the hardware encoder.
+    pub hardware: bool,
+    /// The loudness the delivered soundtrack is brought to.
+    pub loudness: f64,
+    /// Whether the pictures are cleaned up before they are scaled.
+    pub denoise: bool,
+    /// Whether the pictures are sharpened after they are scaled.
+    pub sharpen: bool,
+}
+
+impl Request {
+    /// A request that delivers the source to the given profile with the
+    /// software picture engine, the standard resource mode and no
+    /// soundtrack.
+    pub fn new(source: &Path, output: &Path, profile: PlaybackProfile) -> Self {
+        Self {
+            source: source.to_owned(),
+            output: output.to_owned(),
+            profile,
+            soundtrack: SoundtrackSource::None,
+            picture: PictureRoute::Software,
+            resources: ResourceMode::Standard,
+            quality: RateStep::Standard,
+            hardware: false,
+            loudness: -23.0,
+            denoise: false,
+            sharpen: false,
+        }
+    }
+}
+
+/// What a run produced.
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// The delivery that was planned.
+    pub plan: DeliveryPlan,
+    /// The route the picture engine took.
+    pub route: Route,
+    /// What the picture engine reports about itself.
+    pub engine: String,
+    /// The encoders the run was planned for.
+    pub encoder: String,
+    /// How many pictures were delivered.
+    pub pictures: u64,
+    /// How many bytes the picture track holds.
+    pub video_bytes: u64,
+    /// How many bytes the sound track holds.
+    pub audio_bytes: u64,
+    /// What the mastering pass measured, when a soundtrack was delivered.
+    pub mastering: Option<MasteringReport>,
+    /// Resident system memory after the run.
+    pub resident_system: u64,
+    /// System memory left under the ceiling after the run.
+    pub headroom_system: u64,
+    /// The ceiling the run was held to.
+    pub ceiling_system: u64,
+    /// What the container holds.
+    pub container: Summary,
+    /// Whether the delivered file carries nothing about its author.
+    pub metadata_clean: bool,
+}
+
+/// Run the pipeline.
+///
+/// The run reports every stage to the follower as it works. A run that
+/// cannot finish says why and leaves the container it was writing in the
+/// state the crash-safe writer keeps it in, so the part that was written can
+/// still be recovered.
+pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
+    report(follower, Stage::Probe, 0, 0, "Reading the source");
+    let source = profile::profile(&request.source)?;
+    let kind = source::detect(&request.source)?;
+    let soundtrack = read_soundtrack(request, kind)?;
+    let channels = soundtrack.as_ref().map(|t| t.channels as u32).unwrap_or(0);
+
+    report(follower, Stage::Plan, 0, 0, "Choosing the delivery");
+    let plan = request.profile.select(&source, channels)?;
+    let encoder = plan_encoder(request, &plan);
+    let colour = colour_settings(request.profile, &source);
+
+    report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
+    let policy = BudgetPolicy::new(request.resources, memory_budget::measure());
+    let ceiling = policy.system_ceiling();
+    let mut ledger = ResidencyLedger::new(policy);
+    let load = match ledger.load("picture chain", resident_bytes(&source, &plan), 0) {
+        Ok(report) => report,
+        Err(failure) => {
+            return Err(format!(
+                "The run needs {} bytes of resident memory and the budget allows {}",
+                failure.system_bytes, failure.ceiling
+            ))
+        }
+    };
+
+    report(follower, Stage::Pictures, 0, 0, "Opening the container");
+    let mut delivery = Delivery::open(request, &source, &plan, colour, follower)?;
+
+    delivery.deliver_pictures(follower)?;
+
+    let mastering = match soundtrack {
+        Some(track) => {
+            report(follower, Stage::Soundtrack, 0, 0, "Mastering the soundtrack");
+            let (mastered, measured) = master_soundtrack(&track, request, &plan)?;
+            delivery.deliver_soundtrack(&mastered)?;
+            report(
+                follower,
+                Stage::Soundtrack,
+                1,
+                1,
+                "The soundtrack is mastered and coded",
+            );
+            Some(measured)
+        }
+        None => None,
+    };
+
+    report(follower, Stage::Container, 0, 0, "Closing the container");
+    let route = delivery.route;
+    let engine_report = delivery.engine_report.clone();
+    let pictures = delivery.pictures;
+    let video_bytes = delivery.video_bytes;
+    let audio_bytes = delivery.audio_bytes;
+    let container = delivery.recorder.finish()?;
+
+    report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
+    verify_clean(&request.output)?;
+
+    Ok(Report {
+        plan: plan.clone(),
+        route,
+        engine: engine_report,
+        encoder,
+        pictures,
+        video_bytes,
+        audio_bytes,
+        mastering,
+        resident_system: load.resident_system,
+        headroom_system: load.headroom_system,
+        ceiling_system: ceiling,
+        container,
+        metadata_clean: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The delivery
+// ---------------------------------------------------------------------------
+
+/// The container, the encoders and the picture engine of one run.
+struct Delivery {
+    source: PathBuf,
+    output: PathBuf,
+    plan: DeliveryPlan,
+    recorder: Recorder,
+    encoder: RealH264Encoder,
+    sound: aac::AacEncoder,
+    engine: upscale_rust::Engine,
+    topology: ComputeTopology,
+    colour: Option<(PictureSettings, PictureSettings)>,
+    has_sound: bool,
+    pictures: u64,
+    video_bytes: u64,
+    audio_bytes: u64,
+    route: Route,
+    engine_report: String,
+}
+
+impl Delivery {
+    /// Open the container and the encoders the plan asks for.
+    fn open(
+        request: &Request,
+        source: &Profile,
+        plan: &DeliveryPlan,
+        colour: Option<(PictureSettings, PictureSettings)>,
+        follower: &mut dyn Follower,
+    ) -> R<Delivery> {
+        let upscale = upscale_rust::Plan::validate(
+            u64::from(source.width),
+            u64::from(source.height),
+            u64::from(plan.width),
+            u64::from(plan.height),
+        )?;
+        let (backend, weights) = match &request.picture {
+            PictureRoute::Software => (String::new(), None),
+            PictureRoute::Backend(command) => (command.clone(), None),
+            PictureRoute::Weights(path) => (String::new(), Some(path.clone())),
+        };
+        let engine = upscale_rust::Engine::open(
+            &backend,
+            weights.as_deref(),
+            upscale,
+            request.denoise,
+            request.sharpen,
+        )?;
+        let fps = picture_rate(plan);
+        let encoder =
+            RealH264Encoder::new(plan.width as usize, plan.height as usize, fps, plan.video_kbps);
+        let sound = aac::AacEncoder::with_config(plan.audio.encoder_config());
+        let mut tracks = vec![Track::picture(
+            plan.width,
+            plan.height,
+            fps,
+            *b"und",
+            &encoder.avcc_record(),
+        )];
+        let has_sound = request.soundtrack != SoundtrackSource::None;
+        if has_sound {
+            let config = plan.audio.encoder_config();
+            let esds = aac_config(
+                &sound.audio_specific_config(),
+                config.bitrate_kbps.saturating_mul(1_000),
+            );
+            tracks.push(Track::sound(
+                *b"mp4a",
+                config.sample_rate,
+                config.channels,
+                *b"und",
+                &esds,
+            ));
+        }
+        let recorder = Recorder::create(&request.output, &tracks)?;
+        report(follower, Stage::Pictures, 0, 0, "The container is open");
+        let topology = ComputeTopology::discover(
+            match request.resources {
+                ResourceMode::Standard => MemoryPolicy::Standard,
+                ResourceMode::Performance => MemoryPolicy::Performance,
+            },
+            request.hardware,
+        );
+        Ok(Delivery {
+            source: request.source.clone(),
+            output: request.output.clone(),
+            plan: plan.clone(),
+            recorder,
+            encoder,
+            sound,
+            engine,
+            topology,
+            colour,
+            has_sound,
+            pictures: 0,
+            video_bytes: 0,
+            audio_bytes: 0,
+            route: Route::Software,
+            engine_report: String::new(),
+        })
+    }
+
+    /// Deliver every picture of the source into the container.
+    fn deliver_pictures(&mut self, follower: &mut dyn Follower) -> R<()> {
+        let source = self.source.clone();
+        let kind = source::detect(&source)?;
+        let progress: &mut dyn Follower = follower;
+        match kind {
+            SourceKind::ProgramStream => {
+                let run = &mut *self;
+                analysis::program_pictures(&source, 0, |frame| {
+                    let picture = Picture {
+                        width: frame.width,
+                        height: frame.height,
+                        y: frame.y.clone(),
+                        u: frame.cb.clone(),
+                        v: frame.cr.clone(),
+                    };
+                    run.deliver_one(&picture)?;
+                    report(
+                        &mut *progress,
+                        Stage::Pictures,
+                        run.pictures,
+                        0,
+                        "Delivering the pictures",
+                    );
+                    Ok(true)
+                })?;
+            }
+            SourceKind::Mp4 => {
+                let tracks = mp4::read_tracks(&source)?;
+                let video = tracks
+                    .iter()
+                    .find(|t| t.is_video())
+                    .ok_or("The source has no picture track")?;
+                if video.codec != "avc1" {
+                    return Err("The source does not hold H.264 pictures".into());
+                }
+                let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+                let mut file = std::fs::File::open(&source)
+                    .map_err(|e| format!("Cannot read the source: {e}"))?;
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let frame = decoder.decode_avcc_sample(&sample)?;
+                    let picture = Picture {
+                        width: frame.width,
+                        height: frame.height,
+                        y: frame.y,
+                        u: frame.u,
+                        v: frame.v,
+                    };
+                    self.deliver_one(&picture)?;
+                    report(
+                        &mut *progress,
+                        Stage::Pictures,
+                        self.pictures,
+                        0,
+                        "Delivering the pictures",
+                    );
+                }
+            }
+            _ => return Err("The source cannot be read as a program".into()),
+        }
+        self.route = self.engine.route();
+        self.engine_report = self.engine.describe();
+        Ok(())
+    }
+
+    /// Restore, scale, colour and code one picture into the container.
+    fn deliver_one(&mut self, picture: &Picture) -> R<()> {
+        let upscale = self.engine.plan();
+        if picture.width != upscale.sw || picture.height != upscale.sh {
+            return Err(format!(
+                "The source picture is {}x{}; the run was planned for {}x{}",
+                picture.width, picture.height, upscale.sw, upscale.sh
+            ));
+        }
+        let packed = color::yuv420p_to_rgb24(
+            &picture.y,
+            &picture.u,
+            &picture.v,
+            picture.width,
+            picture.height,
+        )?;
+        let scaled = self.engine.upscale_frame(&packed)?;
+        if scaled.len() != upscale.out_bytes() {
+            return Err("The picture engine returned a picture of the wrong size".into());
+        }
+        let coloured = match &self.colour {
+            Some((from, to)) => {
+                let samples: Vec<f32> = scaled
+                    .iter()
+                    .map(|value| f32::from(*value) / 255.0)
+                    .collect();
+                let converted = hdr_color::convert_picture(
+                    &samples,
+                    *from,
+                    *to,
+                    ToneMapper::Bt2390,
+                )?;
+                converted
+                    .iter()
+                    .map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8)
+                    .collect::<Vec<u8>>()
+            }
+            None => scaled,
+        };
+        let (y, u, v) = color::rgb24_to_yuv420p(
+            &coloured,
+            self.plan.width as usize,
+            self.plan.height as usize,
+        )?;
+        let index = self.pictures;
+        let fps = picture_rate(&self.plan);
+        let pts_us = index * 1_000_000 / u64::from(fps.max(1));
+        let keyframe = index % u64::from(self.plan.gop.interval_frames.max(1)) == 0;
+        let (frame, _receipt) =
+            self.encoder
+                .encode_yuv420p(&self.topology, &y, &u, &v, pts_us, keyframe);
+        let sample = Sample {
+            data: &frame.avcc_sample,
+            duration: 1,
+            is_key: frame.keyframe,
+            composition_offset: 0,
+        };
+        self.recorder.add_sample(0, &sample)?;
+        self.pictures += 1;
+        self.video_bytes += frame.avcc_sample.len() as u64;
+        Ok(())
+    }
+
+    /// Code the mastered soundtrack into the container.
+    fn deliver_soundtrack(&mut self, track: &Soundtrack) -> R<()> {
+        if !self.has_sound {
+            return Err("The delivery carries no soundtrack".into());
+        }
+        let config = self.plan.audio.encoder_config();
+        let samples: Vec<i16> = track
+            .samples
+            .iter()
+            .map(|value| (f64::from(*value) * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        let pcm = if track.sample_rate == config.sample_rate {
+            samples
+        } else {
+            aac::resample_pcm_i16(
+                &samples,
+                track.channels,
+                track.sample_rate,
+                config.sample_rate,
+            )
+        };
+        let frames = self.sound.encode_pcm(&pcm, 0);
+        for frame in &frames {
+            let sample = Sample {
+                data: &frame.data,
+                duration: frame.samples_per_channel,
+                is_key: true,
+                composition_offset: 0,
+            };
+            self.recorder.add_sample(1, &sample)?;
+            self.audio_bytes += frame.data.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+/// One picture of a source program, in the planes the decoders hand out.
+struct Picture {
+    width: usize,
+    height: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+/// The picture rate a plan delivers.
+fn picture_rate(plan: &DeliveryPlan) -> u32 {
+    let (numerator, denominator) = plan.frame_rate;
+    if denominator == 0 || numerator == 0 {
+        24
+    } else {
+        ((f64::from(numerator) / f64::from(denominator)).round() as u32).max(1)
+    }
+}
+
+/// The bytes the picture chain holds resident at any one time.
+///
+/// The chain holds the source picture in its three planes, the packed source
+/// the engine reads, the packed picture the engine writes, that picture in
+/// its three planes and the working set of the encoder, which holds the
+/// picture it is coding.
+fn resident_bytes(source: &Profile, plan: &DeliveryPlan) -> u64 {
+    let source_pixels = u64::from(source.width) * u64::from(source.height);
+    let out_pixels = u64::from(plan.width) * u64::from(plan.height);
+    source_pixels * 3 / 2 + source_pixels * 3 + out_pixels * 3 + out_pixels * 3 / 2 + out_pixels * 3
+}
+
+/// Work out the encoders the run uses.
+fn plan_encoder(request: &Request, plan: &DeliveryPlan) -> String {
+    let platform = EncoderPlatform::host();
+    let capabilities = HardwareCapabilities::for_platform(platform);
+    let format = PictureFormat::from_rational(
+        plan.width,
+        plan.height,
+        plan.frame_rate.0,
+        plan.frame_rate.1,
+    );
+    let encoder_plan = hw_encoder_tuning::plan(PlanRequest {
+        platform,
+        format,
+        step: request.quality,
+        hardware_preferred: request.hardware,
+        software_bitrate_kbps: plan.video_kbps,
+        capabilities: &capabilities,
+    });
+    let mut text = format!("{} at {}x{}", platform.label(), plan.width, plan.height);
+    for attempt in encoder_plan.attempts() {
+        text.push_str(&format!(
+            ", {} at {} kbit/s",
+            if attempt.hardware {
+                "hardware"
+            } else {
+                "software"
+            },
+            attempt.bitrate_kbps
+        ));
+    }
+    text
+}
+
+/// The colour the source is read in and the colour the delivery carries.
+///
+/// The answer is None when the two agree, so a picture that already carries
+/// the colour of the delivery is not converted at all.
+fn colour_settings(
+    profile: PlaybackProfile,
+    source: &Profile,
+) -> Option<(PictureSettings, PictureSettings)> {
+    let source_space = source_space(source)?;
+    let source_transfer = source_transfer(source)?;
+    let (target_space, target_transfer) = match profile {
+        PlaybackProfile::HomeTheater4kHdr | PlaybackProfile::EightKReady => {
+            (ColourSpace::WideGamut, TransferFunction::PerceptualQuantiser)
+        }
+        _ => (ColourSpace::HighDefinition, TransferFunction::HighDefinition),
+    };
+    if source_space == target_space && source_transfer == target_transfer {
+        return None;
+    }
+    let from = PictureSettings {
+        space: source_space,
+        transfer: source_transfer,
+        content_peak: peak_of(source_transfer),
+        display_peak: peak_of(source_transfer),
+        white: white_of(source_transfer),
+    };
+    let to = PictureSettings {
+        space: target_space,
+        transfer: target_transfer,
+        content_peak: peak_of(target_transfer),
+        display_peak: peak_of(target_transfer),
+        white: white_of(target_transfer),
+    };
+    Some((from, to))
+}
+
+/// The peak light a curve carries.
+fn peak_of(transfer: TransferFunction) -> f64 {
+    match transfer {
+        TransferFunction::PerceptualQuantiser | TransferFunction::HybridLogarithmic => 1_000.0,
+        _ => 100.0,
+    }
+}
+
+/// The reference white a curve is measured against.
+fn white_of(transfer: TransferFunction) -> f64 {
+    match transfer {
+        TransferFunction::PerceptualQuantiser | TransferFunction::HybridLogarithmic => 203.0,
+        _ => 100.0,
+    }
+}
+
+/// The colour space the source carries.
+fn source_space(source: &Profile) -> Option<ColourSpace> {
+    let space = source.colour.space.as_deref()?;
+    if space.eq_ignore_ascii_case("bt2020") || space.eq_ignore_ascii_case("bt2020nc") {
+        Some(ColourSpace::WideGamut)
+    } else if space.eq_ignore_ascii_case("bt709") {
+        Some(ColourSpace::HighDefinition)
+    } else if space.eq_ignore_ascii_case("smpte170m") || space.eq_ignore_ascii_case("smpte240m") {
+        Some(ColourSpace::StandardDefinition)
+    } else {
+        None
+    }
+}
+
+/// The curve the source carries.
+fn source_transfer(source: &Profile) -> Option<TransferFunction> {
+    let transfer = source.colour.transfer.as_deref()?;
+    if transfer.eq_ignore_ascii_case("pq") || transfer.eq_ignore_ascii_case("smpte2084") {
+        Some(TransferFunction::PerceptualQuantiser)
+    } else if transfer.eq_ignore_ascii_case("hlg") || transfer.eq_ignore_ascii_case("arib-std-b67") {
+        Some(TransferFunction::HybridLogarithmic)
+    } else if transfer.eq_ignore_ascii_case("bt709") || transfer.eq_ignore_ascii_case("bt470bg") {
+        Some(TransferFunction::HighDefinition)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The soundtrack
+// ---------------------------------------------------------------------------
+
+/// Read the soundtrack the delivery carries.
+fn read_soundtrack(request: &Request, kind: SourceKind) -> R<Option<Soundtrack>> {
+    match &request.soundtrack {
+        SoundtrackSource::None => Ok(None),
+        SoundtrackSource::Wave(path) => Ok(Some(audio_mastering::read_wave(path)?)),
+        SoundtrackSource::FromSource => match kind {
+            SourceKind::ProgramStream => {
+                let stream = read_program_audio(&request.source)?;
+                Ok(Some(dolby_track(&stream)?))
+            }
+            SourceKind::Mp4 => {
+                let stream = read_movie_audio(&request.source)?;
+                Ok(Some(dolby_track(&stream)?))
+            }
+            _ => Err("The source cannot be read as a program".into()),
+        },
+    }
+}
+
+/// The soundtrack a Dolby Digital stream carries.
+fn dolby_track(stream: &[u8]) -> R<Soundtrack> {
+    if stream.is_empty() {
+        return Err("The source has no soundtrack to deliver".into());
+    }
+    let pcm = ac3::decode_pcm(stream)?;
+    let planes: Vec<Vec<f32>> = pcm
+        .planes
+        .iter()
+        .map(|plane| {
+            plane
+                .iter()
+                .map(|value| f32::from(*value) / 32768.0)
+                .collect()
+        })
+        .collect();
+    Ok(Soundtrack::from_channels(pcm.sample_rate, planes))
+}
+
+/// The Dolby Digital stream of a program stream.
+fn read_program_audio(source: &Path) -> R<Vec<u8>> {
+    let mut demuxer = PsDemuxer::open(source)?;
+    let mut stream = Vec::new();
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind == EsKind::Audio {
+            stream.extend_from_slice(&chunk.data);
+        }
+    }
+    if stream.is_empty() {
+        return Err("The source has no soundtrack to deliver".into());
+    }
+    Ok(stream)
+}
+
+/// The Dolby Digital stream of a movie file.
+fn read_movie_audio(source: &Path) -> R<Vec<u8>> {
+    let tracks = mp4::read_tracks(source)?;
+    let audio = tracks
+        .iter()
+        .find(|t| !t.is_video() && t.handler == *b"soun")
+        .ok_or("The source has no soundtrack to deliver")?;
+    if !audio.is_ac3 {
+        return Err(
+            "The soundtrack of this source is not Dolby Digital and cannot be read".into(),
+        );
+    }
+    let mut file =
+        std::fs::File::open(source).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let mut stream = Vec::new();
+    for index in 0..audio.sizes.len() {
+        let sample = mp4::read_sample(&mut file, audio, index)?;
+        stream.extend_from_slice(&sample);
+    }
+    Ok(stream)
+}
+
+/// Master the soundtrack and bring it to the layout the profile delivers.
+fn master_soundtrack(
+    track: &Soundtrack,
+    request: &Request,
+    plan: &DeliveryPlan,
+) -> R<(Soundtrack, MasteringReport)> {
+    let target = match plan.audio.channels {
+        6 => DownmixTarget::SurroundFive,
+        _ => DownmixTarget::Stereo,
+    };
+    let mastering = MasteringRequest {
+        target_loudness: request.loudness,
+        target,
+        ..MasteringRequest::default()
+    };
+    audio_mastering::master(track, &mastering)
+}
+
+// ---------------------------------------------------------------------------
+// The container
+// ---------------------------------------------------------------------------
+
+/// Build the `esds` box that describes an AAC track.
+fn aac_config(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(40);
+    body.push(0x03);
+    body.push(25);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(0x00);
+    body.push(0x04);
+    body.push(17);
+    body.push(0x40);
+    body.push(0x15);
+    body.extend_from_slice(&[0x00, 0x06, 0x00]);
+    body.extend_from_slice(&bitrate_bps.to_be_bytes());
+    body.extend_from_slice(&bitrate_bps.to_be_bytes());
+    body.push(0x05);
+    body.push(asc.len() as u8);
+    body.extend_from_slice(asc);
+    body.push(0x06);
+    body.push(0x01);
+    body.push(0x02);
+    let mut esds = Vec::with_capacity(body.len() + 12);
+    esds.extend_from_slice(&((body.len() + 12) as u32).to_be_bytes());
+    esds.extend_from_slice(b"esds");
+    esds.push(0);
+    esds.extend_from_slice(&[0u8; 3]);
+    esds.extend_from_slice(&body);
+    esds
+}
+
+// ---------------------------------------------------------------------------
+// The delivered file
+// ---------------------------------------------------------------------------
+
+/// Check that the delivered file carries nothing about its author.
+fn verify_clean(output: &Path) -> R<()> {
+    let header = header_bytes(output)?;
+    metadata::verify_clean_metadata(&header)?;
+    scan_forbidden(output)?;
+    Ok(())
+}
+
+/// The boxes of the delivered file that describe it: the file type and the
+/// movie header. Everything else is the picture and the sound.
+fn header_bytes(output: &Path) -> R<Vec<u8>> {
+    let data =
+        std::fs::read(output).map_err(|e| format!("Cannot read {}: {e}", output.display()))?;
+    let mut header = Vec::new();
+    let mut position = 0usize;
+    while position + 8 <= data.len() {
+        let size = u32::from_be_bytes([
+            data[position],
+            data[position + 1],
+            data[position + 2],
+            data[position + 3],
+        ]) as usize;
+        if size < 8 || position + size > data.len() {
+            break;
+        }
+        let fourcc = &data[position + 4..position + 8];
+        if fourcc == b"ftyp" || fourcc == b"moov" {
+            header.extend_from_slice(&data[position..position + size]);
+        }
+        position += size;
+    }
+    if header.is_empty() {
+        header = data;
+    }
+    Ok(header)
+}
+
+/// Read the delivered file in pieces and refuse any string that names a
+/// tool or an author.
+fn scan_forbidden(output: &Path) -> R<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(output)
+        .map_err(|e| format!("Cannot read {}: {e}", output.display()))?;
+    let overlap = metadata::FORBIDDEN_STRINGS
+        .iter()
+        .map(|needle| needle.len())
+        .max()
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Cannot read {}: {e}", output.display()))?;
+        if read == 0 {
+            break;
+        }
+        let mut window = carry.clone();
+        window.extend_from_slice(&buffer[..read]);
+        for needle in metadata::FORBIDDEN_STRINGS {
+            if window.windows(needle.len()).any(|part| part == *needle) {
+                return Err(format!(
+                    "The delivered file carries {}",
+                    String::from_utf8_lossy(needle)
+                ));
+            }
+        }
+        let start = window.len().saturating_sub(overlap);
+        carry = window[start..].to_vec();
+    }
+    Ok(())
+}
+
+/// Report one step of a run.
+fn report(follower: &mut dyn Follower, stage: Stage, done: u64, total: u64, note: &str) {
+    follower.report(&Progress::new(stage, done, total, note));
+}
+
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::ac3::Ac3Role;
+    use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+    use crate::media_pipeline::types::MediaTags;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A scratch directory for one test, emptied before the test uses it.
+    fn scratch(name: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let index = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-pipeline-{name}-{}-{index}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    /// A picture that moves, so the encoder has something to code.
+    fn moving_picture(width: usize, height: usize, step: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut y = vec![16u8; width * height];
+        for row in 0..height {
+            for column in 0..width {
+                let value = 32 + ((column + step * 7) % 160) + ((row / 4) % 40);
+                y[row * width + column] = (value % 200) as u8;
+            }
+        }
+        let mut u = vec![128u8; (width / 2) * (height / 2)];
+        let mut v = vec![128u8; (width / 2) * (height / 2)];
+        for index in 0..u.len() {
+            u[index] = (96 + (index + step * 3) % 64) as u8;
+            v[index] = (160 - (index + step * 5) % 64) as u8;
+        }
+        (y, u, v)
+    }
+
+    /// A source movie the pipeline can read.
+    fn write_source_movie(path: &Path, width: u32, height: u32, fps: u32, pictures: usize) {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 3_000);
+        let mut writer =
+            Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).expect("create");
+        writer.set_video_config(encoder.avcc_record());
+        for index in 0..pictures {
+            let (y, u, v) = moving_picture(width as usize, height as usize, index);
+            let pts = index as u64 * 1_000_000 / u64::from(fps.max(1));
+            let (frame, _receipt) =
+                encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
+            writer
+                .write_video_sample(&frame.avcc_sample, frame.keyframe)
+                .expect("write");
+        }
+        writer.finish().expect("finish");
+    }
+
+    /// A source movie that also carries a Dolby Digital soundtrack.
+    fn write_source_movie_with_sound(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pictures: usize,
+        sound_frames: usize,
+    ) {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 3_000);
+        let mut writer =
+            Mp4Writer::create(path, width, height, fps, &MediaTags::default(), &[]).expect("create");
+        writer.set_video_config(encoder.avcc_record());
+        let sound = writer.add_audio(AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        writer.set_audio_frame_samples(sound, 1_536);
+        let stream = ac3::generate_ac3_stream(sound_frames, Ac3Role::Main);
+        let frames = ac3::split_syncframes(&stream).frames;
+        for (index, frame) in frames.iter().enumerate() {
+            if index < pictures {
+                let (y, u, v) = moving_picture(width as usize, height as usize, index);
+                let pts = index as u64 * 1_000_000 / u64::from(fps.max(1));
+                let (coded, _receipt) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
+                writer
+                    .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                    .expect("write");
+            }
+            writer.write_audio_sample(sound, frame).expect("write");
+        }
+        writer.finish().expect("finish");
+    }
+
+    /// A wave file that holds a quiet tone.
+    fn write_wave(path: &Path, channels: u16, rate: u32, samples: usize) {
+        let mut body = Vec::with_capacity(samples * channels as usize * 2);
+        for index in 0..samples {
+            let value = ((index as f64 / 20.0).sin() * 900.0) as i16;
+            for _ in 0..channels {
+                body.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(36 + body.len() as u32).to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(b"fmt ");
+        file.extend_from_slice(&16u32.to_le_bytes());
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&channels.to_le_bytes());
+        file.extend_from_slice(&rate.to_le_bytes());
+        file.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+        file.extend_from_slice(&(channels * 2).to_le_bytes());
+        file.extend_from_slice(&16u16.to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+        std::fs::write(path, file).expect("write the wave file");
+    }
+
+    #[test]
+    fn a_source_movie_is_delivered_end_to_end() {
+        let dir = scratch("delivery");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        write_source_movie(&source, 160, 128, 25, 6);
+
+        let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        let mut seen: Vec<Stage> = Vec::new();
+        let report = {
+            let mut follower = |progress: &Progress| {
+                if seen.last() != Some(&progress.stage) {
+                    seen.push(progress.stage);
+                }
+            };
+            run(&request, &mut follower).expect("the run finishes")
+        };
+
+        assert_eq!(report.pictures, 6, "every picture of the source is delivered");
+        assert!(report.video_bytes > 0, "the picture track holds bytes");
+        assert!(output.exists(), "the delivered file is there");
+        let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
+        assert_eq!(tracks.len(), 1, "the delivery carries one track");
+        assert!(tracks[0].is_video(), "the delivery carries a picture track");
+        assert_eq!(
+            tracks[0].sizes.len(),
+            6,
+            "the delivered picture track holds every picture"
+        );
+        assert_eq!(report.container.tracks.len(), 1, "the container holds one track");
+        assert_eq!(
+            report.container.tracks[0].samples, 6,
+            "the container counts every picture"
+        );
+        assert!(report.metadata_clean, "the file carries nothing about its author");
+        assert!(
+            report.resident_system <= report.ceiling_system,
+            "the run stayed under the ceiling"
+        );
+        assert_eq!(seen.first(), Some(&Stage::Probe), "the run reads the source first");
+        assert_eq!(seen.last(), Some(&Stage::Verify), "the run checks the file last");
+        assert!(seen.contains(&Stage::Pictures), "the pictures are delivered");
+        assert!(
+            seen.contains(&Stage::Budget),
+            "the run is fitted into the budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_delivery_carries_a_mastered_soundtrack() {
+        let dir = scratch("soundtrack");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        let wave = dir.join("sound.wav");
+        write_source_movie(&source, 160, 128, 25, 4);
+        write_wave(&wave, 2, 48_000, 48_000);
+
+        let mut request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        request.soundtrack = SoundtrackSource::Wave(wave);
+        request.loudness = -18.0;
+        let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
+
+        assert!(report.audio_bytes > 0, "the sound track holds bytes");
+        let measured = report.mastering.expect("the soundtrack was measured");
+        assert!(measured.gain > 0.0, "the quiet tone was brought up");
+        let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
+        assert_eq!(tracks.len(), 2, "the delivery carries a picture and a sound track");
+        let sound = tracks.iter().find(|t| !t.is_video()).expect("a sound track");
+        assert_eq!(sound.codec, "mp4a", "the sound track is coded as AAC");
+        assert!(!sound.sizes.is_empty(), "the sound track holds samples");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_soundtrack_of_the_source_is_delivered() {
+        let dir = scratch("source-soundtrack");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        write_source_movie_with_sound(&source, 160, 128, 25, 4, 160);
+
+        let mut request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        request.soundtrack = SoundtrackSource::FromSource;
+        let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
+
+        assert!(report.audio_bytes > 0, "the sound track holds bytes");
+        assert!(report.mastering.is_some(), "the soundtrack was measured");
+        let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
+        assert_eq!(tracks.len(), 2, "the delivery carries a picture and a sound track");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_delivery_follows_the_profile() {
+        let dir = scratch("profile");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        write_source_movie(&source, 1_280, 1_024, 25, 3);
+
+        let request = Request::new(&source, &output, PlaybackProfile::Portable);
+        let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
+
+        assert_eq!(report.plan.profile, PlaybackProfile::Portable);
+        assert_eq!(report.plan.height, 720, "the portable profile caps at 720 lines");
+        assert_eq!(report.plan.width, 900, "the picture keeps its shape");
+        assert!(report.plan.video_kbps > 0, "the plan carries a picture rate");
+        let tracks = mp4::read_tracks(&output).expect("the delivered file is readable");
+        assert_eq!(tracks[0].width, 900, "the delivered picture is the planned one");
+        assert_eq!(tracks[0].height, 720, "the delivered picture is the planned one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_refuses_a_source_that_is_not_there() {
+        let dir = scratch("missing");
+        let source = dir.join("nothing.mp4");
+        let output = dir.join("delivered.mp4");
+        let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        let error = run(&request, &mut |_: &Progress| {}).expect_err("the run is refused");
+        assert!(!error.is_empty(), "the refusal says why");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_refuses_a_source_it_cannot_read_as_a_program() {
+        let dir = scratch("unreadable");
+        let source = dir.join("source.bin");
+        let output = dir.join("delivered.mp4");
+        std::fs::write(&source, b"not a program at all").expect("write");
+        let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        assert!(run(&request, &mut |_: &Progress| {}).is_err(), "the run is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_colour_is_left_alone_when_the_source_already_carries_it() {
+        let mut source = Profile {
+            width: 320,
+            height: 240,
+            video: "avc1".into(),
+            audio: String::new(),
+            audio_tracks: 0,
+            subtitles: 0,
+            duration: None,
+            colour: crate::media_pipeline::profile::Colour {
+                transfer: Some("bt709".into()),
+                primaries: Some("bt709".into()),
+                space: Some("bt709".into()),
+                range: None,
+            },
+            format: "yuv420p".into(),
+            frame_rate: Some((25, 1)),
+            pixel_aspect: None,
+            interlaced: false,
+        };
+        assert!(
+            colour_settings(PlaybackProfile::LivingRoom1080p, &source).is_none(),
+            "a source that already carries the colour of the delivery is not converted"
+        );
+        source.colour.transfer = Some("smpte2084".into());
+        source.colour.space = Some("bt2020nc".into());
+        assert!(
+            colour_settings(PlaybackProfile::LivingRoom1080p, &source).is_some(),
+            "a source that carries another curve is converted"
+        );
+        assert!(
+            colour_settings(PlaybackProfile::HomeTheater4kHdr, &source).is_none(),
+            "a source that already carries the colour of the delivery is not converted"
+        );
+    }
+
+    #[test]
+    fn the_run_reads_the_colour_of_the_source() {
+        let dir = scratch("colour");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        write_source_movie(&source, 160, 128, 25, 3);
+        let profile = crate::media_pipeline::profile::profile(&source).expect("profile");
+        assert_eq!(profile.width, 160, "the source is measured");
+        assert_eq!(profile.height, 128, "the source is measured");
+        let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        let report = run(&request, &mut |_: &Progress| {}).expect("the run finishes");
+        assert_eq!(report.plan.width, 160, "the archival profile keeps the picture");
+        assert_eq!(report.plan.height, 128, "the archival profile keeps the picture");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_delivered_file_carries_nothing_about_its_author() {
+        let dir = scratch("clean");
+        let written = dir.join("named.mp4");
+        std::fs::write(&written, b"Disc Library wrote this").expect("write");
+        let error = scan_forbidden(&written).expect_err("the file is refused");
+        assert!(error.contains("Disc Library"), "the refusal names what it found");
+
+        let clean = dir.join("clean.mp4");
+        std::fs::write(&clean, b"just some bytes").expect("write");
+        scan_forbidden(&clean).expect("the file is accepted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sound_descriptor_describes_the_track() {
+        let descriptor = aac_config(&[0x11, 0x90], 128_000);
+        assert_eq!(&descriptor[4..8], b"esds", "the box names itself");
+        let size =
+            u32::from_be_bytes([descriptor[0], descriptor[1], descriptor[2], descriptor[3]])
+                as usize;
+        assert_eq!(size, descriptor.len(), "the box says how long it is");
+        assert_eq!(descriptor[8], 0, "the box carries no version");
+    }
+
+    #[test]
+    fn a_picture_route_names_itself() {
+        assert_eq!(PictureRoute::Software.label(), "software");
+        assert_eq!(
+            PictureRoute::Backend("program".into()).label(),
+            "backend"
+        );
+        assert_eq!(PictureRoute::Weights(PathBuf::from("w")).label(), "weights");
+    }
+
+    #[test]
+    fn every_stage_has_a_name() {
+        for stage in [
+            Stage::Probe,
+            Stage::Plan,
+            Stage::Budget,
+            Stage::Pictures,
+            Stage::Soundtrack,
+            Stage::Container,
+            Stage::Verify,
+        ] {
+            assert!(!stage.label().is_empty(), "the stage is named");
+        }
+    }
+
+    #[test]
+    fn a_request_starts_from_the_software_route() {
+        let request = Request::new(
+            Path::new("source.mp4"),
+            Path::new("output.mp4"),
+            PlaybackProfile::ArchivalMaster,
+        );
+        assert_eq!(request.picture, PictureRoute::Software);
+        assert_eq!(request.soundtrack, SoundtrackSource::None);
+        assert_eq!(request.resources, ResourceMode::Standard);
+        assert_eq!(request.quality, RateStep::Standard);
+        assert!(!request.hardware, "the run does not ask for the hardware encoder");
+    }
+
+    #[test]
+    fn the_progress_of_a_run_reaches_the_follower() {
+        let dir = scratch("progress");
+        let source = dir.join("source.mp4");
+        let output = dir.join("delivered.mp4");
+        write_source_movie(&source, 160, 128, 25, 3);
+        let request = Request::new(&source, &output, PlaybackProfile::ArchivalMaster);
+        let mut notes: Vec<String> = Vec::new();
+        let report = run(&request, &mut |progress: &Progress| {
+            notes.push(format!("{}: {}", progress.stage.label(), progress.note));
+        })
+        .expect("the run finishes");
+        assert!(!notes.is_empty(), "the run reports what it does");
+        assert!(notes[0].starts_with("probe"), "the first report is the probe");
+        assert_eq!(report.pictures, 3, "every picture is delivered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The product source holds no command and no unsafe: the purity check
+    /// every module of the crate carries.
+    #[test]
+    fn the_module_starts_no_external_program_and_holds_no_unsafe() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/unified_pipeline.rs");
+        let text = std::fs::read_to_string(path).expect("read the module source");
+        let marker = "#[cfg(test)]";
+        let cut = text.find(marker).expect("the test module marker");
+        let product = &text[..cut];
+        assert!(
+            !product.contains("Command"),
+            "the product source must not name a command"
+        );
+        assert!(
+            !product.contains("unsafe {"),
+            "the product source must hold no unsafe block"
+        );
+        assert!(
+            !product.contains("std::process"),
+            "the product source must not start a process"
+        );
+    }
+}

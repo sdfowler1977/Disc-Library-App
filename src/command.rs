@@ -106,6 +106,44 @@ pub fn cli(a: &[String]) -> R<String> {
      let weights=std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value);
      crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
  },
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen].".into())
+ "--pipeline"=>{
+     use crate::unified_pipeline as pipeline;
+     let source=std::path::absolute(arg(2)?).msg()?;
+     let output=std::path::absolute(arg(3)?).msg()?;
+     let wanted=a.get(4).map(String::as_str).filter(|v|!v.starts_with("--")).unwrap_or("living-room-1080p");
+     let profile=crate::delivery_profiles::PlaybackProfile::from_id(wanted).ok_or("Unknown delivery profile")?;
+     let mut request=pipeline::Request::new(&source,&output,profile);
+     request.hardware=!a.iter().any(|s|s=="--cpu");
+     request.denoise=a.iter().any(|s|s=="--denoise");
+     request.sharpen=a.iter().any(|s|s=="--sharpen");
+     request.resources=if a.iter().any(|s|s=="--performance"){crate::memory_budget::ResourceMode::Performance}else{crate::memory_budget::ResourceMode::Standard};
+     request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
+     if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;}
+     if let Some(i)=a.iter().position(|s|s=="--soundtrack"){
+         let value=arg(i+1)?;
+         request.soundtrack=if value.eq_ignore_ascii_case("source"){pipeline::SoundtrackSource::FromSource}else{pipeline::SoundtrackSource::Wave(std::path::absolute(value).msg()?)};
+     }
+     if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
+     if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(std::path::absolute(arg(i+1)?).msg()?);}
+     let report=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note))?;
+     Ok(serde_json::json!({
+         "output":output.display().to_string(),
+         "profile":report.plan.profile.id(),
+         "width":report.plan.width,
+         "height":report.plan.height,
+         "pictures":report.pictures,
+         "video_bytes":report.video_bytes,
+         "audio_bytes":report.audio_bytes,
+         "route":format!("{:?}",report.route),
+         "engine":report.engine,
+         "encoder":report.encoder,
+         "loudness":report.mastering.as_ref().and_then(|m|m.after.integrated),
+         "gain_db":report.mastering.as_ref().map(|m|m.gain),
+         "resident_system":report.resident_system,
+         "ceiling_system":report.ceiling_system,
+         "metadata_clean":report.metadata_clean,
+     }).to_string())
+ },
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum].".into())
  }
 }
