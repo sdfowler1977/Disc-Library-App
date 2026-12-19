@@ -43,7 +43,7 @@ impl App {
             match self.page {
                 Page::Details => "Movie details",
                 Page::Preview => "Video preview",
-                Page::Quality => "Video quality", Page::Capture => "Stream capture",
+                Page::Quality => "Video quality",
                 _ => "Connections",
             },
             23,
@@ -51,77 +51,7 @@ impl App {
             WHITE,
         );
         c.line(x, t + 68, x + s, t + 68, 1., LINE);
-        if self.page == Page::Capture {
-            c.txt(x, t + 82, s - 130, "Capture source (DXGI / Window + WASAPI Loopback -> MP4)", 14, true, WHITE);
-            self.btn(c, x + s - 120, t + 76, 120, 30, "capture_refresh", "Refresh", 0);
-            let show_n = self.cap_sources.len().min(4);
-            for i in 0..show_n {
-                let src = &self.cap_sources[i];
-                let selected = i == self.cap_idx;
-                let label: String = src.label.chars().take(52).collect();
-                self.btn(
-                    c,
-                    x,
-                    t + 114 + i as i32 * 36,
-                    s,
-                    32,
-                    &format!("cap_src:{i}"),
-                    &label,
-                    if selected { 2 } else { 0 },
-                );
-            }
-            c.txt(x, t + 266, 110, "Title (type):", 14, true, WHITE);
-            c.panel(x + 112, t + 260, s - 112, 34, 8, FIELD, if self.capture.is_none() { CYAN } else { LINE });
-            let title_show = if self.cap_title.is_empty() { "Stream Capture" } else { &self.cap_title };
-            c.txt(x + 122, t + 268, s - 132, title_show, 14, false, WHITE);
-
-            c.txt(x, t + 308, 110, "Library:", 14, true, WHITE);
-            self.btn(c, x + 112, t + 302, 130, 32, "cap_cat:movie", "Movies", if !self.cap_is_tv { 2 } else { 0 });
-            self.btn(c, x + 252, t + 302, 130, 32, "cap_cat:tv", "TV Shows", if self.cap_is_tv { 2 } else { 0 });
-
-            c.txt(x, t + 350, 110, "Mode:", 14, true, WHITE);
-            for (i, mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
-                self.btn(
-                    c,
-                    x + 112 + i as i32 * 130,
-                    t + 344,
-                    124,
-                    32,
-                    &format!("cap_mode:{}", mode.label().to_lowercase()),
-                    mode.label(),
-                    if self.cap_mode == mode { 2 } else { 0 },
-                );
-            }
-
-            let target_dir = if !self.cfg.dest.is_empty() {
-                let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
-                if self.cap_is_tv { lib.tv } else { lib.movies }
-            } else {
-                home()
-            };
-            let dest_label = format!("Destination: {}", target_dir.display());
-            c.txt(x, t + 390, s, &dest_label, 13, false, SOFT);
-
-            if let Some(ref cap) = self.capture {
-                let secs = cap.elapsed().as_secs();
-                let frames = cap.frames();
-                c.txt(
-                    x,
-                    t + 422,
-                    s,
-                    &format!("Recording {:02}:{:02}   ({frames} frames)", secs / 60, secs % 60),
-                    16,
-                    true,
-                    CYAN,
-                );
-                self.btn(c, x, t + 458, 180, 42, "capture_toggle", "Stop capture", 1);
-            } else {
-                c.txt(x, t + 422, s, self.mode_hint(), 13, false, SOFT);
-                self.btn(c, x, t + 458, 180, 42, "capture_toggle", "Start capture", 1);
-            }
-            self.btn(c, x + s - 125, t + 458, 125, 42, "close", "Close", 0);
-            return;
-        }
+        // Page::Capture is a full-page tab (ui_capture_tab.rs), not a dialog.
         if self.page == Page::Quality {
             use crate::quality::{RATE_LABELS,TEXTURE_LABELS,Quality};
             let q=self.edit.quality;
@@ -535,6 +465,7 @@ impl App {
     fn close(&mut self) {
         self.stream = None;
         self.focus = usize::MAX;
+        self.cap_editing.clear();
         self.page = match self.page {
             Page::Preview => Page::Details,
             _ => Page::Main,
@@ -543,11 +474,20 @@ impl App {
     fn input(&mut self, s: &str) {
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Capture && self.capture.is_none() {
+            // Keyboard input routes to the capture title, or to the Advanced capture
+            // setting whose field was clicked last (cap_editing).
+            let field = match self.cap_editing.as_str() {
+                "scene" => &mut self.edit.extra.capture_scene,
+                "layers" => &mut self.edit.extra.capture_layers,
+                "stream" => &mut self.edit.extra.capture_stream,
+                "card" => &mut self.edit.extra.capture_card,
+                _ => &mut self.cap_title,
+            };
             for ch in s.chars() {
-                if ch == '' {
-                    self.cap_title.pop();
-                } else if !ch.is_control() && self.cap_title.len() < 120 {
-                    self.cap_title.push(ch);
+                if ch == '\u{8}' {
+                    field.pop();
+                } else if !ch.is_control() && field.len() < 120 {
+                    field.push(ch);
                 }
             }
             return;
@@ -687,12 +627,45 @@ impl App {
                 self.peer_status = "Harness token copied to clipboard.".into()
             }
             "destination" => self.open(self.cfg.dest.clone().into())?,
+            "settings_page" => {
+                self.cap_editing.clear();
+                self.page = Page::Settings;
+            }
             "capture_page" => {
+                self.cap_editing.clear();
                 self.cap_sources = crate::capture::list_sources();
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
                 }
                 self.page = Page::Capture;
+            }
+            "capmode:basic" => {
+                self.edit.extra.capture_mode = "basic".into();
+                self.cap_editing.clear();
+            }
+            "capmode:advanced" => {
+                self.edit.extra.capture_mode = "advanced".into();
+                self.cap_editing.clear();
+            }
+            "capautorec" => {
+                self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;
+            }
+            "aifx" => self.edit.extra.ai_assist = !self.edit.extra.ai_assist,
+            "cap_camfx" => {
+                self.edit.extra.capture_camera_fx = !self.edit.extra.capture_camera_fx;
+            }
+            "cap_micfx" => self.edit.extra.capture_mic_fx = !self.edit.extra.capture_mic_fx,
+            k if k.starts_with("capedit:") => {
+                self.cap_editing = k["capedit:".len()..].into();
+            }
+            _ if key.starts_with("tune") => {
+                self.edit.extra.capture_encoder_tune = match key {
+                    "tune1" => "speed",
+                    "tune2" => "quality",
+                    "tune3" => "low_latency",
+                    _ => "",
+                }
+                .into();
             }
             "capture_refresh" => {
                 self.cap_sources = crate::capture::list_sources();

@@ -82,9 +82,9 @@ impl App {
         let width = 760;
         let ht = match self.page {
             #[cfg(target_os = "linux")]
-            Page::Main => 790,
+            Page::Main | Page::Settings => 790,
             #[cfg(not(target_os = "linux"))]
-            Page::Main => 738,
+            Page::Main | Page::Settings => 738,
             Page::Connections => 636,
             Page::Details => 260,
             Page::Library => 430,
@@ -97,7 +97,7 @@ impl App {
         let s = width - 48;
         c.panel(l, t, width, ht, 16, PANEL, 0x2c4259);
         let heading = match self.page {
-            Page::Main => "Advanced  —  Data, Engines, Processing & Actions",
+            Page::Main | Page::Settings => "Advanced  —  Data, Engines, Processing & Actions",
             Page::Connections => "Advanced  —  Providers, Node & Headless Server",
             Page::Details => "Advanced  —  Recovery",
             Page::Library => "Advanced  —  Titles & Library Scan",
@@ -113,7 +113,8 @@ impl App {
         let mut tips: Vec<(i32, i32, i32, i32, Vec<String>)> = Vec::new();
 
         match self.page {
-            Page::Main => {
+            // The Settings tab hosts the same hidden-settings panel as the main page.
+            Page::Main | Page::Settings => {
                 // Row 50: Data folder
                 let r50 = crate::overrides::resolve_data_dir(&ex);
                 self.draw_adv_row(

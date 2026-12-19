@@ -22,6 +22,7 @@ enum Page {
     Quality,
     Preview,
     Capture,
+    Settings,
 }
 #[derive(Default)]
 struct Hit {
@@ -76,6 +77,9 @@ struct App {
     cap_title: String,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
+    /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
+    /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
+    cap_editing: String,
     adv_open: bool,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
@@ -135,6 +139,7 @@ impl App {
             cap_title: "Stream Capture".into(),
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
+            cap_editing: String::new(),
             adv_open: false,
             serve: None,
         };
@@ -441,8 +446,11 @@ impl App {
         if key.starts_with("lib:")&&key!="lib:open"&&(self.lib.waiting.is_some()||self.lib.queen.is_some()){return true}
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
-            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1")
-            || ["size", "mode", "rate", "texture"].iter().any(|s| key.starts_with(s));
+            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
+            | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit"]
+                .iter()
+                .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
     }
     fn hit(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, key: &str) -> bool {
@@ -535,14 +543,21 @@ impl App {
         let left = 24;
         let side = 386;
         let right = w - 24 - side;
-        let wide = right - left - 18;
+        // The Settings / Live Config panel moved off the main page into its own Settings tab, so
+        // the main body (drive + import queue) now uses the full width instead of leaving a gap.
+        let wide = w - left - 24;
         let top = 88;
         let bottom = h - 56;
+        // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
+        // layered over the dimmed main body.
+        let is_full_page = matches!(self.page, Page::Settings | Page::Capture);
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
             Page::Details | Page::Library | Page::Batch => design::PAGE_REVIEW,
-            Page::Preview | Page::Capture => design::PAGE_PREVIEW,
+            Page::Preview => design::PAGE_PREVIEW,
+            Page::Capture => design::PAGE_PREVIEW,
+            Page::Settings => design::PAGE_SETTINGS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -550,10 +565,17 @@ impl App {
         c.disc(44, 43, 20, false);
         c.txt(78, 24, 240, "Disc Library", 25, true, WHITE);
         c.line(246, 29, 246, 57, 1., LINE);
-        self.btn(c,261,24,100,38,"disc_log","Disc log",0);
-        self.btn(c,371,24,111,38,"lib:open","Library",2); self.btn(c,492,24,118,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{0});
+        self.btn(c,261,24,92,38,"disc_log","Disc log",0);
+        self.btn(c,361,24,92,38,"lib:open","Library",2);
+        self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
+        self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
+        let changes = {
+            let a = self.cfg.data();
+            let b = self.edit.data();
+            a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
+        };
         if right>=610{c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
         c.txt(
             right - 101,
@@ -580,6 +602,8 @@ impl App {
             "Open movie folder",
             if self.cfg.dest.is_empty() { 3 } else { 0 },
         );
+        // Full-page tabs (Settings, Capture) replace the drive + import queue body.
+        if !is_full_page {
         c.panel(left, top, wide, 248, 19, 0x101f30, 0x2a425b);
         let cx = left + wide - 153;
         let cy = top + 124;
@@ -895,149 +919,12 @@ impl App {
                 0,
             );
         }
-        c.panel(right, top, side, bottom - top, 17, PANEL, LINE);
-        let x = right + 24;
-        let sw = side - 48;
-        c.icon(x + 9, top + 32, "controls", CYAN);
-        c.txt(x + 33, top + 15, 167, "Settings", 21, true, WHITE);
-        self.btn(c, x + 138, top + 12, 92, 28, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
-        let a = self.cfg.data();
-        let b = self.edit.data();
-        let changes = a.lines().zip(b.lines()).filter(|(x, y)| x != y).count();
-        c.text(
-            x + 188,
-            top + 19,
-            150,
-            25,
-            &if active > 0 {
-                "Settings locked".into()
-            } else if changes > 0 {
-                format!("{changes} changed")
-            } else {
-                "Settings saved".into()
-            },
-            14,
-            true,
-            if active > 0 { CYAN } else if changes > 0 { AMBER } else { MUTED },
-            2,
-        );
-        c.line(x, top + 62, x + sw, top + 62, 1., LINE);
-        c.txt(x, top + 78, sw, design::MOVIE_FOLDER, 15, true, WHITE);
-        let hot = self.hit(c, x, top + 109, sw, 46, "dest");
-        c.panel(
-            x,
-            top + 109,
-            sw,
-            46,
-            9,
-            FIELD,
-            if hot { CYAN } else { 0x30485e },
-        );
-        c.icon(x + 22, top + 132, "folder", CYAN);
-        c.txt(
-            x + 45,
-            top + 120,
-            sw - 75,
-            if self.edit.dest.is_empty() {
-                "Choose local or network folder"
-            } else {
-                &self.edit.dest
-            },
-            14,
-            false,
-            if self.edit.dest.is_empty() {
-                CYAN
-            } else {
-                WHITE
-            },
-        );
-        c.icon(x + sw - 17, top + 132, "go", SOFT);
-        c.txt(x, top + 173, sw, design::RESOLUTION, 15, true, WHITE);
-        c.txt(x+103,top+173,sw-103,"Higher resolution stays original",13,false,SOFT);
-        for (i, (s, n)) in [("Source", 0), ("1080p", 1080), ("4K", 2160)]
-            .iter()
-            .enumerate()
-        {
-            self.btn(
-                c,
-                x + i as i32 * 115,
-                top + 204,
-                108,
-                38,
-                &format!("size{n}"),
-                s,
-                if self.edit.height == *n { 2 } else { 0 },
-            )
         }
-        let q=self.edit.quality;
-        let text=if self.edit.remote && self.edit.ai!="@paired"{"Video quality     /     Worker controlled".into()}
-            else{format!("Video quality    /    {}    /    {}",crate::quality::RATE_LABELS[q.rate_id],crate::quality::TEXTURE_LABELS[q.texture_id])};
-        self.btn(c,x,top+249,sw,34,"quality",&text,if (!self.edit.remote||self.edit.ai=="@paired") && q!=Default::default(){2}else{0});
-        c.line(x, top + 291, x + sw, top + 291, 1., LINE);
-        self.toggle(
-            c,
-            x,
-            top + 302,
-            sw,
-            "auto",
-            design::AUTO_START_ON_INSERT,
-            self.edit.auto,
-        );
-        self.toggle(
-            c,
-            x,
-            top + 346,
-            sw,
-            "eject",
-            if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
-            self.edit.eject,
-        );
-        self.toggle(
-            c,
-            x,
-            top + 390,
-            sw,
-            "hw",
-            "Prefer hardware encoding",
-            self.edit.hw,
-        );
-        c.txt(x, top + 434, sw, "Enhancement", 15, true, WHITE);
-        let mode = if self.edit.queen {
-            3
-        } else if self.edit.remote {
-            2
-        } else {
-            self.edit.detail as usize
-        };
-        for (i, s) in ["Standard", "Adaptive", "AI worker", "AI DVD"].iter().enumerate() {
-            self.btn(
-                c,
-                x + i as i32 * 86,
-                top + 464,
-                80,
-                36,
-                &format!("mode{i}"),
-                s,
-                if mode == i { 2 } else { 0 },
-            )
+        if self.page == Page::Settings {
+            self.draw_settings_tab(c, w, h);
+        } else if self.page == Page::Capture {
+            self.draw_capture_workspace(c, w, h);
         }
-        c.txt(
-            x,
-            top + 505,
-            sw,
-            [
-                "Resize without extra sharpening.",
-                "Learn a detail filter from the current film.",
-                "Uses your selected worker in Connections.",
-                "DVD Play  /  configured AI",
-            ][mode],
-            13,
-            false,
-            SOFT,
-        );
-        self.btn(c, x, bottom - 60, 89, 40, "reset", "Reset", 0);
-        self.btn(c, x + 98, bottom - 60, 92, 40, "export", design::EXPORT, 0);
-        self.btn(c, x + 199, bottom - 60, 139, 40, "apply", if active > 0 { "Job running" } else { design::APPLY }, 1);
         c.dot(34, h - 27, 4, if changes > 0 { AMBER } else { CYAN });
         c.txt(51, h - 39, w - 220, &self.status, 14, false, SOFT);
         c.text(
@@ -1051,7 +938,7 @@ impl App {
             MUTED,
             2,
         );
-        if self.page != Page::Main {
+        if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
         if self.adv_open {
@@ -1061,6 +948,8 @@ impl App {
 }
 include!("dialogs.rs");
 include!("overrides_ui.rs");
+include!("ui_settings_tab.rs");
+include!("ui_capture_tab.rs");
 include!("events.rs");
 
 #[cfg(test)]
@@ -1307,6 +1196,221 @@ mod ui_tests {
         app.poll();
         assert_eq!(app.jobs.len(), 2);
         assert!(app.status.contains("already saved"));
+    }
+
+    #[test]
+    fn settings_tab_hosts_the_live_config_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("settings-tab");
+        let mut a = App::new(start(true));
+        let mut c = Canvas::new(1200, 750);
+        a.page = Page::Settings;
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in [
+            "adv:open",
+            "dest",
+            "size0",
+            "size1080",
+            "size2160",
+            "quality",
+            "auto",
+            "eject",
+            "hw",
+            "mode0",
+            "mode1",
+            "mode2",
+            "mode3",
+            "reset",
+            "export",
+            "apply",
+        ] {
+            assert!(keys.contains(&k), "Settings tab missing control {k}");
+        }
+        // The Live Config panel moved off the main page.
+        a.page = Page::Main;
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in ["adv:open", "size1080", "mode1", "export"] {
+            assert!(
+                !keys.contains(&k),
+                "Main page still hosts the Live Config control {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn basic_and_advanced_capture_modes_share_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-modes");
+        let mut a = App::new(start(true));
+        let mut c = Canvas::new(1200, 750);
+        a.page = Page::Capture;
+        a.cap_sources = crate::capture::list_sources();
+        a.draw(&mut c);
+        let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
+        // The mode switch is present in both modes.
+        assert!(keys.iter().any(|k| k == "capmode:basic"));
+        assert!(keys.iter().any(|k| k == "capmode:advanced"));
+        // Shared controls: automation, AI assistance and the upscaling pipeline.
+        for k in [
+            "capautorec",
+            "auto",
+            "eject",
+            "aifx",
+            "mode0",
+            "mode1",
+            "mode2",
+            "mode3",
+            "size0",
+            "size1080",
+            "size2160",
+            "hw",
+            "capture_toggle",
+            "capture_refresh",
+        ] {
+            assert!(
+                keys.iter().any(|x| x == k),
+                "Basic capture missing shared control {k}"
+            );
+        }
+        // The studio controls belong to Advanced mode only.
+        for k in [
+            "capedit:scene",
+            "capedit:layers",
+            "capedit:stream",
+            "capedit:card",
+            "cap_camfx",
+            "cap_micfx",
+            "tune0",
+            "tune1",
+            "tune2",
+            "tune3",
+        ] {
+            assert!(
+                !keys.iter().any(|x| x == k),
+                "Basic capture shows the Advanced-only control {k}"
+            );
+        }
+        // Switch to Advanced mode and back.
+        a.action("capmode:advanced").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "advanced");
+        a.draw(&mut c);
+        let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
+        for k in [
+            "capedit:scene",
+            "capedit:layers",
+            "capedit:stream",
+            "capedit:card",
+            "cap_camfx",
+            "cap_micfx",
+            "tune0",
+            "tune1",
+            "tune2",
+            "tune3",
+            "capmode:basic",
+        ] {
+            assert!(
+                keys.iter().any(|x| x == k),
+                "Advanced capture missing studio control {k}"
+            );
+        }
+        // The shared controls remain in Advanced mode.
+        for k in ["capautorec", "aifx", "mode1", "size1080", "hw", "capture_toggle"] {
+            assert!(
+                keys.iter().any(|x| x == k),
+                "Advanced capture missing shared control {k}"
+            );
+        }
+        // The shared toggles write the pending settings.
+        a.action("capautorec").unwrap();
+        assert!(a.edit.extra.capture_auto_record);
+        a.action("aifx").unwrap();
+        assert!(a.edit.extra.ai_assist);
+        a.action("cap_camfx").unwrap();
+        assert!(a.edit.extra.capture_camera_fx);
+        a.action("cap_micfx").unwrap();
+        assert!(a.edit.extra.capture_mic_fx);
+        a.action("tune2").unwrap();
+        assert_eq!(a.edit.extra.capture_encoder_tune, "quality");
+        // Clicking a field routes keyboard input into the matching setting.
+        a.action("capedit:scene").unwrap();
+        a.input("Main scene");
+        assert_eq!(a.edit.extra.capture_scene, "Main scene");
+        a.action("capedit:").unwrap();
+        // Backspace clears the default title, then the typed name replaces it.
+        for _ in 0.."Stream Capture".chars().count() {
+            a.input("\u{8}");
+        }
+        a.input("My capture");
+        assert_eq!(a.cap_title, "My capture");
+        // Back to Basic: the mode text and the studio fields stay independent.
+        a.action("capmode:basic").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "basic");
+        assert_eq!(a.edit.extra.capture_scene, "Main scene");
+    }
+
+    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    fn has_version_like_number(s: &str) -> bool {
+        let chars: Vec<char> = s.chars().collect();
+        for i in 1..chars.len().saturating_sub(1) {
+            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
+                let parts: Vec<&str> = s.split('.').collect();
+                let ipv4 = parts.len() == 4
+                    && parts.iter().all(|p| {
+                        !p.is_empty()
+                            && p.len() <= 3
+                            && p.chars().all(|ch| ch.is_ascii_digit())
+                            && p.parse::<u8>().is_ok()
+                    });
+                return !ipv4;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn no_version_number_renders_in_ui_text() {
+        // No version number is displayed until the product is complete. Scan every string
+        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
+        let files: [(&str, &str); 7] = [
+            ("ui.rs", include_str!("ui.rs")),
+            ("dialogs.rs", include_str!("dialogs.rs")),
+            ("overrides_ui.rs", include_str!("overrides_ui.rs")),
+            ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
+            ("events.rs", include_str!("events.rs")),
+            ("library_ui.rs", include_str!("library_ui.rs")),
+        ];
+        for (name, src) in files {
+            let mut literals: Vec<String> = Vec::new();
+            let mut current = String::new();
+            let mut in_str = false;
+            let mut escape = false;
+            for ch in src.chars() {
+                if in_str {
+                    if escape {
+                        escape = false;
+                        current.push(ch);
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                        literals.push(std::mem::take(&mut current));
+                    } else {
+                        current.push(ch);
+                    }
+                } else if ch == '"' {
+                    in_str = true;
+                }
+            }
+            for lit in &literals {
+                assert!(
+                    !has_version_like_number(lit),
+                    "{name}: UI text {lit:?} contains a version number"
+                );
+            }
+        }
     }
 }
 

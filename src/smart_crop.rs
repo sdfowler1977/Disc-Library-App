@@ -1529,9 +1529,6 @@ mod tests {
 
     // The end-to-end frame entry.
 
-    /// Serialises the tests that move the process environment.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     /// A fresh data folder for one test, with the old one restored.
     struct DataDir {
         path: PathBuf,
@@ -1562,7 +1559,7 @@ mod tests {
 
     #[test]
     fn frame_runs_end_to_end_with_the_ai_door_closed() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::overrides::test_env_lock();
         let data = DataDir::fresh("closed");
         let luma = framed(48, 48, 0, 0);
         let view = frame_of(&luma);
@@ -1576,7 +1573,7 @@ mod tests {
 
     #[test]
     fn frame_runs_end_to_end_with_a_configured_peer() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = crate::overrides::test_env_lock();
         let data = DataDir::fresh("configured");
         fs::write(
             data.path.join("providers.json"),

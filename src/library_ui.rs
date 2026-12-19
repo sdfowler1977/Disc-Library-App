@@ -1031,13 +1031,16 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     let settings = Shelves::load(&dir);
     a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
     a.lib.settings = Some(settings);
-    let screens: [(&str, Page, bool); 12] = [
+    a.cap_sources = crate::capture::list_sources();
+    let screens: [(&str, Page, bool); 14] = [
         ("main", Page::Main, false),
+        ("settings", Page::Settings, false),
         ("details", Page::Details, false),
         ("connections", Page::Connections, false),
         ("quality", Page::Quality, false),
         ("preview", Page::Preview, false),
         ("capture", Page::Capture, false),
+        ("capture-advanced", Page::Capture, false),
         ("library", Page::Library, false),
         ("batch", Page::Batch, false),
         ("advanced-main", Page::Main, true),
@@ -1061,6 +1064,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     for (name, page, adv) in screens {
         a.page = page;
         a.adv_open = adv;
+        a.edit.extra.capture_mode = if name == "capture-advanced" { "advanced" } else { "basic" }.into();
         for (label, w, h) in sizes {
             let mut c = Canvas::new(w, h);
             a.draw(&mut c);
