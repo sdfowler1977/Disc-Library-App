@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai_providers;
+mod autopilot;
 mod bridge;
 mod capture;
 mod command;
@@ -53,6 +54,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--intake") {
         println!("{}", file_intake::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--autopilot") {
+        println!("{}", autopilot::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
