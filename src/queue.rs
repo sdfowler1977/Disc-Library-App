@@ -1309,8 +1309,9 @@ mod eject_path_tests {
 mod settings_default_tests {
     use super::*;
 
-    /// Every persisted setting of the 67-row 0.4.41 inventory, with the default
-    /// the 0.4.41 GUI shows when the settings file or the line is missing.
+    /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
+    /// upscaling rows), with the default the GUI shows when the settings file or
+    /// the line is missing.
     fn assert_0_4_41_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
@@ -1352,7 +1353,10 @@ mod settings_default_tests {
         row!(65, ex.import_source.is_empty());
         row!(66, ex.queen_dvd_source.is_empty());
         row!(67, !ex.library_scan_queen);
-        assert_eq!(checked.len(), 32, "{case}");
+        row!(68, ex.upscale_ai_backend.is_empty());
+        row!(69, !ex.upscale_denoise);
+        row!(70, ex.upscale_sharpen);
+        assert_eq!(checked.len(), 35, "{case}");
     }
 
     #[test]
