@@ -26,6 +26,7 @@ mod reliability;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
 #[allow(dead_code)] mod memory_budget;
+#[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod paint;
 mod snapshot_png;
