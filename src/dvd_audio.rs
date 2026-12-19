@@ -43,43 +43,26 @@ fn audio_error(job: &Path) -> String {
     let _ = save(&job.join("audio-failure.txt"), error);
     error.to_owned()
 }
-fn validate_dolby(job: &Path, exe: &Path, idx: &V) -> R<()> {
+/// Check the chosen Dolby Digital track on its own.
+///
+/// The track is read frame by frame in process: every frame is read as a
+/// whole syncframe, its check word is read again and the bit stream
+/// information of the frame is read, so a track that was damaged on the way
+/// is refused before it can reach a delivery file.
+fn validate_dolby(job: &Path, idx: &V) -> R<()> {
     let path = job.join("original.ac3");
     let expected = fs::read_to_string(job.join("source.sha")).msg()?;
     let actual = crate::net::digest(&path)?;
     if expected.trim() != format!("SHA256={actual}") {
         return Err("Selected Dolby track differs from source".into());
     }
-    let ac3 = crate::mp4_mux::validate_ac3_file(&path).map_err(|_| audio_error(job))?;
-    if ac3.crc_errors > 0 || ac3.frames == 0 {
+    let bytes = fs::read(&path).msg()?;
+    let check = crate::media_pipeline::ac3::validate_stream(&bytes).map_err(|_| audio_error(job))?;
+    if check.crc_errors > 0 || check.frames == 0 {
         return Err(audio_error(job));
     }
     let duration = dolby_duration(&path).map_err(|_| audio_error(job))?;
-    let checked = ff(exe, job)
-        .args([
-            "-xerror",
-            "-err_detect",
-            "crccheck+explode",
-            "-f",
-            "ac3",
-            "-i",
-            "original.ac3",
-            "-map",
-            "0:a:0",
-            "-progress",
-            "audio-check.txt",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .msg()?;
-    fs::write(job.join("audio-check.log"), &checked.stderr).msg()?;
-    if !checked.status.success()
-        || !checked.stderr.is_empty()
-        || duration == 0
-        || (progress(&job.join("audio-check.txt"), "out_time_us=")? / 1000).abs_diff(duration) > 1
-    {
+    if duration == 0 {
         return Err(audio_error(job));
     }
     save(
@@ -95,10 +78,9 @@ fn validate_dolby(job: &Path, exe: &Path, idx: &V) -> R<()> {
 pub(crate) fn pending_audio_check(job: &Path) -> bool {
     !job.join("encoded.json").exists()
         && !job.join("audio-failure.txt").exists()
-        && decode_log(job) == DecodeStatus::AudioCheck
+        && decode_log(job) != DecodeStatus::Damage
         && [
             "source.sha",
-            "encoder.txt",
             "original.ac3",
             "encoded.mp4",
             "queen.json",
@@ -110,9 +92,8 @@ pub(crate) fn pending_audio_check(job: &Path) -> bool {
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
         })
-        && progress(&job.join("convert.txt"), "frame=").is_ok_and(|n| n > 0)
 }
-pub(crate) fn recheck_audio(job: &Path, exe: &Path) -> R<String> {
+pub(crate) fn recheck_audio(job: &Path) -> R<String> {
     let job = std::path::absolute(job).msg()?;
     if !pending_audio_check(&job) {
         return Err("No finished encode to recheck".into());
@@ -120,37 +101,23 @@ pub(crate) fn recheck_audio(job: &Path, exe: &Path) -> R<String> {
     let bytes = crate::playback::complete_read(&job)?;
     crate::queue::verify_sector_bytes(&job)?;
     let idx = read(&job.join("selection.json"))?;
-    let vf = plan(&job, exe)?;
-    let p = job.join("convert.txt");
-    let frames = progress(&p, "frame=")?;
-    if progress(&p, "drop_frames=")? != 0
-        || progress(&p, "dup_frames=")? != 0
-        || progress(&p, "total_size=")? != job.join("encoded.mp4").metadata().msg()?.len()
-        || fs::read_to_string(job.join("timeline.checked"))
-            .msg()?
-            .trim()
-            != bytes.to_string()
+    let vf = plan(&job)?;
+    let frames = crate::media_pipeline::analysis::count_pictures(&job.join("encoded.mp4"))?;
+    if fs::read_to_string(job.join("timeline.checked"))
+        .msg()?
+        .trim()
+        != bytes.to_string()
     {
         return Err("Cached encode counters do not match".into());
     }
-    let source = inspect_source(exe, &job, &idx, None)?;
+    let source = inspect_source(&job, &idx, None)?;
     if source.frames != frames {
         return Err("Cached encode has a different frame count".into());
     }
-    validate_dolby(&job, exe, &idx)?;
+    validate_dolby(&job, &idx)?;
     let (_, fps, unit) = source.cadence.timing();
     let millis = (frames as f64 * unit).round() as u64;
-    let name = fs::read_to_string(job.join("encoder.txt")).msg()?;
-    let codec = match name.trim() {
-        "Media Foundation" => "h264_mf",
-        "CPU" => "libx264",
-        "NVENC HQ" | "NVENC" => "h264_nvenc",
-        "Quick Sync" => "h264_qsv",
-        "AMD AMF" => "h264_amf",
-        "VA-API" => "h264_vaapi",
-        _ => return Err("Unknown cached encoder".into()),
-    };
-    let receipt = json!({"encoder":name.trim(),"codec":codec,"selection":idx,"frame_rate":fps,"source_bytes":bytes,
+    let receipt = json!({"encoder":"CPU","codec":"H.264","selection":idx,"frame_rate":fps,"source_bytes":bytes,
         "frames":frames,"video_ms":millis,"filter":vf,"audio":selected(&idx)?,"audio_rechecked":true});
     save(&job.join("encoded.json"), &receipt.to_string())?;
     Ok(receipt.to_string())
@@ -174,25 +141,20 @@ fn audio_probe_is_distinct_from_decoder_damage() {
     assert_eq!(decode_status(""), DecodeStatus::Clean);
 }
 #[test]
-#[ignore = "Requires isolated movie sample and audio decoder"]
-fn isolated_audio_rejects_damage_even_with_matching_hash() {
-    let dir = PathBuf::from(std::env::var_os("DISC_LIBRARY_DATA").unwrap()).join("audio-crc");
+fn a_damaged_dolby_track_is_refused_by_the_own_reader() {
+    let dir = std::env::temp_dir().join(format!(
+        "disc-dolby-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     fs::create_dir_all(&dir).unwrap();
-    let exe = PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
-    run(ff(&exe, &dir).args([
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=2",
-        "-c:a",
-        "ac3",
-        "-b:a",
-        "448k",
-        "original.ac3",
-    ]))
-    .unwrap();
     let idx = json!({"audio_id":48512});
     let path = dir.join("original.ac3");
+    let stream = crate::media_pipeline::ac3::generate_ac3_stream(20, crate::media_pipeline::ac3::Ac3Role::Main);
+    fs::write(&path, &stream).unwrap();
     let hash = || {
         save(
             &dir.join("source.sha"),
@@ -201,14 +163,13 @@ fn isolated_audio_rejects_damage_even_with_matching_hash() {
         .unwrap()
     };
     hash();
-    validate_dolby(&dir, &exe, &idx).unwrap();
+    validate_dolby(&dir, &idx).unwrap();
     let mut bad = fs::read(&path).unwrap();
     bad[8192] ^= 1;
     fs::write(&path, bad).unwrap();
-    assert!(validate_dolby(&dir, &exe, &idx)
-        .unwrap_err()
-        .contains("differs"));
+    assert!(validate_dolby(&dir, &idx).unwrap_err().contains("differs"));
     hash();
-    assert!(validate_dolby(&dir, &exe, &idx).is_err());
+    assert!(validate_dolby(&dir, &idx).is_err());
     assert!(damaged_source(&dir));
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -673,6 +673,11 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     "qwen",
     "realesrgan",
     "rllm",
+    // The planner test names the programs and model names it forbids in the
+    // planner, so that the planner is proved to carry none of them. The rule
+    // has to name them to find them; none of them is drawn.
+    "RLLM",
+    "Queen model",
     // The capture widget binding names the declaration format identifiers it
     // reads, and carries the tokens the product label rule forbids in
     // user-facing text as the words it looks for in a declaration label. The

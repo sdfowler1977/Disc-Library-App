@@ -44,6 +44,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -63,6 +64,17 @@ fn now_ms() -> u64 {
 
 fn ms_of(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// A counter that keeps every temporary name unique inside the process.
+///
+/// The clock only has millisecond resolution, so two writes in the same
+/// millisecond would otherwise share a name, and the second one would fail
+/// because the first one left its file behind.
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn temporary_sequence() -> u64 {
+    TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
 fn time_of(ms: u64) -> SystemTime {
@@ -521,7 +533,12 @@ fn temporary_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "checkpoint".into());
-    path.with_file_name(format!("{name}.tmp-{}-{}", now_ms(), std::process::id()))
+    path.with_file_name(format!(
+        "{name}.tmp-{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        temporary_sequence()
+    ))
 }
 
 fn sync_directory(dir: &Path) {
@@ -556,7 +573,12 @@ fn quarantine_file(path: &Path) -> R<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "checkpoint".into());
-    let moved = path.with_file_name(format!("{name}.corrupt-{}-{}", now_ms(), std::process::id()));
+    let moved = path.with_file_name(format!(
+        "{name}.corrupt-{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        temporary_sequence()
+    ));
     fs::rename(path, &moved)
         .map_err(|e| format!("Cannot quarantine {}: {e}", path.display()))?;
     sync_directory(path.parent().unwrap_or(Path::new(".")));

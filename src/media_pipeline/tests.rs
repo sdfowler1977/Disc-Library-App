@@ -17,11 +17,11 @@ use super::mp4;
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 /// A scratch directory for a test, emptied before the test uses it.
+///
+/// The name carries a stamp, so two test runs on the same machine never
+/// share a directory and one run cannot pull the ground from under another.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("disc-pipeline-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
-    dir
+    crate::media_pipeline::scratch_dir("disc-pipeline", name)
 }
 
 /// A pack header with no stuffing bytes.
@@ -98,7 +98,15 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         },
         chapters: chapters(),
         cleanup: Cleanup::default(),
+        target: None,
+        neural: None,
+        deinterlace: None,
+        resampler: super::scale::Resampler::Bicubic,
+        frame_rate: None,
         detail: false,
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
         progress: &mut progress,
     };
     let report = super::encode(&mut request).expect("encode");
@@ -279,23 +287,29 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 19] = [
+    let sources: [(&str, &str); 25] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
         ("ac3.rs", include_str!("ac3.rs")),
+        ("analysis.rs", include_str!("analysis.rs")),
         ("cleanup.rs", include_str!("cleanup.rs")),
+        ("color.rs", include_str!("color.rs")),
         ("compute.rs", include_str!("compute.rs")),
         ("containers.rs", include_str!("containers.rs")),
+        ("deinterlace.rs", include_str!("deinterlace.rs")),
         ("h264.rs", include_str!("h264.rs")),
         ("h264_cabac.rs", include_str!("h264_cabac.rs")),
         ("h264_deblock.rs", include_str!("h264_deblock.rs")),
+        ("legacy.rs", include_str!("legacy.rs")),
         ("metadata.rs", include_str!("metadata.rs")),
         ("mp4.rs", include_str!("mp4.rs")),
         ("mpeg2.rs", include_str!("mpeg2.rs")),
         ("mux.rs", include_str!("mux.rs")),
         ("picture_clock.rs", include_str!("picture_clock.rs")),
+        ("profile.rs", include_str!("profile.rs")),
         ("ps.rs", include_str!("ps.rs")),
+        ("quality.rs", include_str!("quality.rs")),
         ("scale.rs", include_str!("scale.rs")),
         ("source.rs", include_str!("source.rs")),
         ("types.rs", include_str!("types.rs")),
@@ -311,4 +325,22 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
             );
         }
     }
+
+    // The list must hold every file of the module, so a file that is added
+    // later cannot slip past the check.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/media_pipeline");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("module directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".rs") && name != "tests.rs")
+        .collect();
+    files.sort();
+    let mut listed: Vec<String> = sources.iter().map(|(name, _)| (*name).to_string()).collect();
+    listed.retain(|name| name != "media_pipeline.rs");
+    listed.sort();
+    assert_eq!(
+        listed, files,
+        "the list does not hold every file of the module"
+    );
 }

@@ -86,7 +86,7 @@ fn first_pts(path: &Path, stream: u8) -> R<Option<i64>> {
     }
     Ok(None)
 }
-fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
+fn chapter_audio(dir: &Path, idx: &V) -> R<()> {
     use std::io::{Seek, SeekFrom};
     let raw = dir.join("program-raw.ac3");
     let path = dir.join("program.ac3");
@@ -94,7 +94,6 @@ fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
         .into_iter()
         .filter(|name| dir.join(name).is_file())
         .collect::<Vec<_>>();
-    let input = format!("concat:{}", parts.join("|"));
     let video = first_pts(&dir.join("feature.mpg"), 0xe0)?.ok_or("Missing chapter video clock")?;
     let mut audio = None;
     for part in &parts {
@@ -116,19 +115,23 @@ fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
     if !(-9000..=90 * 90000).contains(&offset) {
         return Err("Discontinuous chapter sound clock".into());
     }
-    run(ff(exe, dir).args([
-        "-i",
-        &input,
-        "-map",
-        &selected(idx)?,
-        "-c:a",
-        "copy",
-        "-bsf:a",
-        "setts=pts=N*2880:dts=N*2880:duration=2880",
-        "-f",
-        "ac3",
-        "program-raw.ac3",
-    ]))?;
+    // The parts of the title are joined and the chosen sound track is taken
+    // out of them in process, so the frames keep the bytes they have on the
+    // disc.
+    {
+        let stream = crate::playback::reader_audio(idx).ok_or("No stream")? as u8;
+        let mut file = File::create(&raw).msg()?;
+        for part in &parts {
+            let mut demuxer = crate::media_pipeline::ps::PsDemuxer::open(&dir.join(part))?
+                .only_audio(stream);
+            while let Some(chunk) = demuxer.next_chunk()? {
+                if chunk.kind == crate::media_pipeline::ps::EsKind::Audio {
+                    use std::io::Write;
+                    file.write_all(&chunk.data).msg()?;
+                }
+            }
+        }
+    }
     let (first, end) = complete_ac3(&raw)?;
     let mut file = File::open(&raw).msg()?;
     let len = file.metadata().msg()?.len();
@@ -167,7 +170,7 @@ fn chapter_audio(exe: &Path, dir: &Path, idx: &V) -> R<()> {
 }
 #[test]
 fn only_partial_edge_frames_are_removed() {
-    let path = std::env::temp_dir().join(format!("{}.ac3", id()));
+    let path = std::env::temp_dir().join(format!("{}.ac3", crate::queue::id()));
     let mut data = vec![13; 120];
     let mut packet = vec![0; 768];
     packet[..5].copy_from_slice(&[11, 119, 0, 0, 20]);

@@ -29,6 +29,8 @@ pub enum SourceKind {
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
     Ac3Elementary,
+    /// One of the older containers and codecs the library still holds.
+    Legacy(super::legacy::Legacy),
 }
 
 /// Everything the pipeline needs to know about a source before encoding.
@@ -66,6 +68,48 @@ pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+
+// The codes of the older codecs the library still holds. Each one is written
+// the same way as the codes above, so the little-endian bytes of the number
+// spell the four character code the container uses.
+pub const VIDEO_BINK: u32 = 0x4B4E_4942; // 'BINK'
+pub const VIDEO_SMACKER: u32 = 0x524B_4D53; // 'SMKR'
+pub const VIDEO_DV: u32 = 0x2056_4420; // 'DV  '
+pub const VIDEO_MPEG1: u32 = 0x504D_4547; // 'MPEG'
+pub const VIDEO_H263: u32 = 0x3336_3248; // 'H263'
+pub const VIDEO_VP6: u32 = 0x3650_5646; // 'VP6 '
+pub const VIDEO_FLV: u32 = 0x2056_4C46; // 'FLV '
+pub const VIDEO_MJPEG: u32 = 0x4750_4A4D; // 'MJPG'
+pub const VIDEO_MPEG4: u32 = 0x3456_504D; // 'MP4V'
+pub const VIDEO_VC1: u32 = 0x3156_4357; // 'WVC1'
+pub const VIDEO_CINEPAK: u32 = 0x6469_7663; // 'cvid'
+pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
+
+/// The name a codec is known by.
+///
+/// A codec the pipeline does not know has no name, so a source is never
+/// described by a name that was guessed.
+pub fn codec_name(code: u32) -> &'static str {
+    match code {
+        VIDEO_H264 => "h264",
+        VIDEO_MPEG2 => "mpeg2video",
+        VIDEO_MPEG1 => "mpeg1video",
+        VIDEO_BINK => "bink",
+        VIDEO_SMACKER => "smacker",
+        VIDEO_DV => "dv",
+        VIDEO_FLV => "flv",
+        VIDEO_H263 => "h263",
+        VIDEO_VP6 => "vp6",
+        VIDEO_MJPEG => "mjpeg",
+        VIDEO_MPEG4 => "mpeg4",
+        VIDEO_VC1 => "vc1",
+        VIDEO_CINEPAK => "cvid",
+        VIDEO_INDEO => "iv32",
+        AUDIO_AAC => "aac",
+        AUDIO_AC3 => "ac3",
+        _ => "",
+    }
+}
 
 /// Read the first bytes of a file so the container can be recognised.
 fn head(path: &Path, count: usize) -> R<Vec<u8>> {
@@ -112,6 +156,11 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
         return Ok(SourceKind::Ac3Elementary);
     }
+    // The older containers the library still holds are recognised by their
+    // own bytes. None of them is refused by name.
+    if let Some(kind) = super::legacy::detect(&bytes) {
+        return Ok(SourceKind::Legacy(kind));
+    }
     // A bare MPEG-2 elementary stream starts with a sequence header.
     let window = head(path, 64 * 1024)?;
     if window.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB3]) {
@@ -130,6 +179,14 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::ProgramStream => probe_program_stream(path),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::Legacy(kind) => match kind {
+            super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
+                super::legacy::probe_bink(path)
+            }
+            super::legacy::Legacy::Smacker => super::legacy::probe_smacker(path),
+            super::legacy::Legacy::Flv => super::legacy::probe_flv(path),
+            super::legacy::Legacy::Dv => super::legacy::probe_dv(path),
+        },
     }
 }
 
@@ -203,12 +260,19 @@ fn probe_mpeg2_elementary(path: &Path) -> R<Info> {
     let sequence = super::mpeg2::find_sequence_header(&window)
         .ok_or_else(|| "The MPEG-2 stream has no sequence header".to_string())?;
     let rect = Rect::new(0, 0, sequence.width as u32, sequence.height as u32);
+    // The first generation of the format has no sequence extension. Both are
+    // read the same way, but the codec is named for what the file holds.
+    let video = if super::legacy::has_sequence_extension(&window) {
+        VIDEO_MPEG2
+    } else {
+        VIDEO_MPEG1
+    };
     Ok(Info {
         size: (rect.width, rect.height),
         par: (1, 1),
         fps: (sequence.frame_rate_num, sequence.frame_rate_den),
         ticks: 0,
-        video: VIDEO_MPEG2,
+        video,
         audio: 0,
     })
 }
@@ -235,10 +299,7 @@ mod tests {
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-source-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        crate::media_pipeline::scratch_dir("disc-source", tag)
     }
 
     #[test]

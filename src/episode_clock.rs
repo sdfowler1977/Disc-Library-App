@@ -7,68 +7,55 @@ fn episode_cut(idx: &V) -> bool {
         && idx["episode_sectors"] == idx["sectors"]
         && idx["pal"] == false
 }
-fn prepare_episode(exe: &Path, job: &Path, idx: &V) -> R<()> {
-    use std::io::{Seek, SeekFrom};
+fn prepare_episode(job: &Path, idx: &V) -> R<()> {
     let log = fs::read_to_string(job.join("reader.log")).msg()?;
     if !confirmed_span(idx, &log) {
         return Err("Unconfirmed episode span".into());
     }
     crate::playback::complete_read(job)?;
-    let path = job.join("episode.m2v");
-    run(ff(exe, job).args([
-        "-i",
-        "feature.mpg",
-        "-map",
-        "0:v:0",
-        "-c:v",
-        "copy",
-        "-f",
-        "mpeg2video",
-        "episode.m2v",
-        "-map",
-        &selected(idx)?,
-        "-c:a",
-        "copy",
-        "-bsf:a",
-        "setts=pts=N*2880:dts=N*2880:duration=2880",
-        "-f",
-        "ac3",
-        "program.ac3",
-    ]))?;
-    let mut file = File::options().read(true).write(true).open(&path).msg()?;
-    let size = file.metadata().msg()?.len();
-    let mut tail = Vec::new();
-    file.seek(SeekFrom::End(-262144)).msg()?;
-    file.read_to_end(&mut tail).msg()?;
-    let pic = tail
-        .windows(4)
-        .rposition(|x| x == [0, 0, 1, 0])
-        .ok_or("Missing DVD picture")?;
-    let slices = |bytes: &[u8]| {
-        bytes
-            .windows(4)
-            .filter(|x| x[..3] == [0, 0, 1] && (1..=30).contains(&x[3]))
-            .map(|x| x[3])
-            .max()
-    };
-    let mut removed = 0;
-    if matches!(slices(&tail[pic..]), Some(1..=29)) {
-        let prev = tail[..pic]
+    let source = job.join("feature.mpg");
+    // The picture and the sound are taken out of the program stream in
+    // process, so the cut keeps the bytes that sit on the disc.
+    crate::media_pipeline::ps::write_video_stream(&source, 0, &job.join("episode.m2v"))?;
+    let pid = selected(idx)?;
+    let pid = u8::from_str_radix(pid.trim_start_matches("0:i:0x"), 16)
+        .map_err(|_| "Missing DVD audio selection".to_string())?;
+    crate::media_pipeline::ps::write_audio_stream(&source, pid, &job.join("program.ac3"))?;
+    let mut data = fs::read(job.join("episode.m2v")).msg()?;
+    let mut removed = 0u64;
+    {
+        let tail = &data[data.len().saturating_sub(262144)..];
+        let pic = tail
             .windows(4)
             .rposition(|x| x == [0, 0, 1, 0])
-            .ok_or("Missing prior frame")?;
-        if slices(&tail[prev..pic]) != Some(30) || tail.len() - pic > 65536 {
-            return Err("Incomplete final episode pictures".into());
+            .ok_or("Missing DVD picture")?;
+        let slices = |bytes: &[u8]| {
+            bytes
+                .windows(4)
+                .filter(|x| x[..3] == [0, 0, 1] && (1..=30).contains(&x[3]))
+                .map(|x| x[3])
+                .max()
+        };
+        if matches!(slices(&tail[pic..]), Some(1..=29)) {
+            let prev = tail[..pic]
+                .windows(4)
+                .rposition(|x| x == [0, 0, 1, 0])
+                .ok_or("Missing prior frame")?;
+            if slices(&tail[prev..pic]) != Some(30) || tail.len() - pic > 65536 {
+                return Err("Incomplete final episode pictures".into());
+            }
+            let cut = tail[prev..pic]
+                .windows(4)
+                .position(|x| x == [0, 0, 1, 179])
+                .map(|i| i + prev)
+                .unwrap_or(pic);
+            removed = (tail.len() - cut) as u64;
+            data.truncate(data.len() - removed as usize);
+            fs::write(job.join("episode.m2v"), &data).msg()?;
         }
-        let cut = tail[prev..pic]
-            .windows(4)
-            .position(|x| x == [0, 0, 1, 179])
-            .map(|i| i + prev)
-            .unwrap_or(pic);
-        removed = (tail.len() - cut) as u64;
-        file.set_len(size - removed).msg()?;
-        drop(file);
-        let b = end_gray(exe, job, "episode.m2v", true)?;
+    }
+    if removed > 0 {
+        let b = end_gray(job, "episode.m2v", true)?;
         if !terminal_fade(&b) {
             return Err("Incomplete final picture outside a confirmed fade or black ending".into());
         }
@@ -80,51 +67,15 @@ fn prepare_episode(exe: &Path, job: &Path, idx: &V) -> R<()> {
         &json!({"incomplete_black_tail_bytes":removed,"dolby_sha256":hash}).to_string(),
     )
 }
-fn end_gray(exe: &Path, job: &Path, name: &str, raw: bool) -> R<Vec<u8>> {
-    use std::io::{Seek, SeekFrom};
-    let mut p = ff(exe, job);
-    p.arg("-xerror");
+fn end_gray(job: &Path, name: &str, raw: bool) -> R<Vec<u8>> {
+    // The ending of the file is read on its own, so a long film does not
+    // have to be held in memory to have its last pictures looked at.
+    const PICTURES: usize = 64;
     if raw {
-        let mut f = File::open(job.join(name)).msg()?;
-        let n = f.metadata().msg()?.len();
-        let mut b = Vec::new();
-        f.seek(SeekFrom::Start(n.saturating_sub(4 * 1024 * 1024)))
-            .msg()?;
-        f.read_to_end(&mut b).msg()?;
-        let start = b
-            .windows(4)
-            .position(|x| x == [0, 0, 1, 179])
-            .ok_or("No final sequence")?;
-        fs::write(job.join("end-check.m2v"), &b[start..]).msg()?;
-        p.args(["-f", "mpegvideo", "-i", "end-check.m2v"]);
+        crate::media_pipeline::analysis::elementary_gray_tail(&job.join(name), PICTURES, 64, 36)
     } else {
-        p.args(["-sseof", "-3", "-i", name]);
+        crate::media_pipeline::analysis::gray_tail(&job.join(name), PICTURES, 64, 36)
     }
-    let out = p
-        .args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            "scale=64:36:flags=area,format=gray,settb=1/30,setpts=N",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .output()
-        .msg()?;
-    if raw {
-        let _ = fs::remove_file(job.join("end-check.m2v"));
-    }
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .chars()
-            .take(200)
-            .collect());
-    }
-    Ok(out.stdout)
 }
 fn matched_fade(a: &[u8], b: &[u8], count: usize) -> bool {
     if count < 3 || a.len() < count * 2304 || b.len() < count * 2304 {
@@ -200,7 +151,7 @@ fn short_fade_needs_darkening_and_source_agreement() {
     assert!(!matching_short_fade(&a, &a, 180));
     assert!(!matching_short_fade(&a[2304..], &a, 180));
 }
-fn verified_episode_end(exe: &Path, job: &Path, gap: u64, cadence: Cadence) -> R<bool> {
+fn verified_episode_end(job: &Path, gap: u64, cadence: Cadence) -> R<bool> {
     let Ok(idx) = read(&job.join("selection.json")) else {
         return Ok(false);
     };
@@ -216,12 +167,11 @@ fn verified_episode_end(exe: &Path, job: &Path, gap: u64, cadence: Cadence) -> R
     }
     let raw = episode_cut(&idx);
     let a = end_gray(
-        exe,
         job,
         if raw { "episode.m2v" } else { "feature.mpg" },
         raw,
     )?;
-    let b = end_gray(exe, job, "encoded.mp4", false)?;
+    let b = end_gray(job, "encoded.mp4", false)?;
     let count = (gap as f64 / cadence.timing().2).ceil() as usize + 1;
     let count = if matched_fade(&a, &b, count) {
         count
@@ -230,7 +180,7 @@ fn verified_episode_end(exe: &Path, job: &Path, gap: u64, cadence: Cadence) -> R
     } else {
         return Ok(false);
     };
-    validate_dolby(job, exe, &idx)?;
+    validate_dolby(job, &idx)?;
     save(
         &job.join("episode-ending.json"),
         &json!({"matching_fade_frames":count,"video_after_audio_ms":gap}).to_string(),
@@ -289,10 +239,9 @@ fn shared_episode_clock_live() {
     for name in ["feature.mpg", "reader.log", "selection.json", "complete"] {
         fs::copy(input.join(name), job.join(name)).unwrap();
     }
-    let exe = std::path::PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
     let idx = read(&job.join("selection.json")).unwrap();
     assert!(episode_cut(&idx));
-    let (frames, ms) = audit_program(&exe, &job, &idx).unwrap();
+    let (frames, ms) = audit_program(&job, &idx).unwrap();
     eprintln!("episode audit {frames} pictures {ms} ms");
     assert!(frames > 0 && ms > 0);
     fs::remove_dir_all(job).unwrap();

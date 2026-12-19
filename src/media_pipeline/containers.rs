@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::profile::Colour;
 use super::source::{AUDIO_AAC, AUDIO_AC3, VIDEO_H264, VIDEO_MPEG2, Info};
 
 type R<T> = Result<T, String>;
@@ -259,6 +260,199 @@ pub fn probe_matroska(path: &Path) -> R<Info> {
         video: tracks.video,
         audio: tracks.audio,
     })
+}
+
+/// Read the colour description of a Matroska file.
+///
+/// The colour element sits in the picture track of the file, so it is found
+/// by walking the tracks and reading the element of the first picture
+/// track that carries one.
+pub fn matroska_colour(path: &Path) -> R<Colour> {
+    let mut reader = Reader::open(path)?;
+    let mut position = 0u64;
+    while position < reader.length {
+        let Some((id, after_id)) = read_ebml_id(&mut reader, position)? else {
+            break;
+        };
+        let Some((size, data_start)) = read_ebml_size(&mut reader, after_id)? else {
+            break;
+        };
+        if id != 0x1853_8067 {
+            position = match size {
+                Some(size) => data_start + size,
+                None => break,
+            };
+            continue;
+        }
+        let segment_end = match size {
+            Some(size) => data_start + size,
+            None => reader.length,
+        };
+        let mut child = data_start;
+        while child < segment_end {
+            let Some((child_id, after_child)) = read_ebml_id(&mut reader, child)? else {
+                break;
+            };
+            let Some((child_size, child_data)) = read_ebml_size(&mut reader, after_child)? else {
+                break;
+            };
+            if child_id == 0x1654_AE6B {
+                let payload = reader.read_at(child_data, child_size.unwrap_or(0) as usize)?;
+                if let Some(colour) = matroska_track_colour(&payload) {
+                    return Ok(colour);
+                }
+            }
+            child = match child_size {
+                Some(size) => child_data + size,
+                None => break,
+            };
+        }
+        break;
+    }
+    Ok(Colour::default())
+}
+
+/// Read the colour element of the first picture track of a Matroska file.
+fn matroska_track_colour(tracks: &[u8]) -> Option<Colour> {
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(tracks, position) {
+        let Some((size, data_start)) = ebml_size(tracks, after_id) else {
+            return None;
+        };
+        if id == 0xAE {
+            let entry = tracks.get(data_start..data_start + size.unwrap_or(0) as usize)?;
+            if let Some(colour) = matroska_entry_colour(entry) {
+                return Some(colour);
+            }
+        }
+        position = match size {
+            Some(size) => data_start + size as usize,
+            None => return None,
+        };
+    }
+    None
+}
+
+/// Read the colour element of one track entry of a Matroska file.
+fn matroska_entry_colour(entry: &[u8]) -> Option<Colour> {
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(entry, position) {
+        let Some((size, data_start)) = ebml_size(entry, after_id) else {
+            return None;
+        };
+        if id == 0xE0 {
+            let video = entry.get(data_start..data_start + size.unwrap_or(0) as usize)?;
+            return matroska_video_colour(video);
+        }
+        position = match size {
+            Some(size) => data_start + size as usize,
+            None => return None,
+        };
+    }
+    None
+}
+
+/// Read the colour element of the picture part of a track entry.
+fn matroska_video_colour(video: &[u8]) -> Option<Colour> {
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(video, position) {
+        let Some((size, data_start)) = ebml_size(video, after_id) else {
+            return None;
+        };
+        if id == 0x55B_524 {
+            let body = video.get(data_start..data_start + size.unwrap_or(0) as usize)?;
+            return Some(read_matroska_colour(body));
+        }
+        position = match size {
+            Some(size) => data_start + size as usize,
+            None => return None,
+        };
+    }
+    None
+}
+
+/// Read the numbers of a Matroska colour element.
+fn read_matroska_colour(body: &[u8]) -> Colour {
+    let mut matrix = 2u32;
+    let mut transfer = 1u32;
+    let mut primaries = 1u32;
+    let mut range = 0u32;
+    let mut position = 0usize;
+    while let Some((id, after_id)) = ebml_id(body, position) {
+        let Some((size, data_start)) = ebml_size(body, after_id) else {
+            break;
+        };
+        let value = body
+            .get(data_start..data_start + size.unwrap_or(0) as usize)
+            .map(ebml_uint)
+            .unwrap_or(0) as u32;
+        match id {
+            0x55B_521 => matrix = value,
+            0x55B_523 => range = value,
+            0x55B_524 => transfer = value,
+            0x55B_525 => primaries = value,
+            _ => (),
+        }
+        position = match size {
+            Some(size) => data_start + size as usize,
+            None => break,
+        };
+    }
+    Colour {
+        transfer: transfer_name(transfer),
+        primaries: primaries_name(primaries),
+        space: matrix_name(matrix),
+        range: Some(if range == 1 { "pc".into() } else { "tv".into() }),
+    }
+}
+
+/// The name of a transfer function.
+fn transfer_name(code: u32) -> Option<String> {
+    Some(
+        match code {
+            1 => "bt709",
+            4 => "bt470m",
+            5 => "bt470bg",
+            6 => "smpte170m",
+            7 => "smpte240m",
+            8 => "linear",
+            13 => "iec61966-2-4",
+            16 => "smpte2084",
+            18 => "arib-std-b67",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+/// The name of a set of primaries.
+fn primaries_name(code: u32) -> Option<String> {
+    Some(
+        match code {
+            1 => "bt709",
+            4 => "film",
+            5 => "bt470bg",
+            6 => "smpte170m",
+            9 => "bt2020",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+/// The name of a matrix.
+fn matrix_name(code: u32) -> Option<String> {
+    Some(
+        match code {
+            0 => "gbr",
+            1 => "bt709",
+            5 => "bt470bg",
+            6 => "smpte170m",
+            9 => "bt2020nc",
+            _ => return None,
+        }
+        .into(),
+    )
 }
 
 /// Read the time scale and the length from the information element.
@@ -642,10 +836,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-containers-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        crate::media_pipeline::scratch_dir("disc-containers", tag)
     }
 
     /// The identifier of an EBML element, as it appears in a file.

@@ -77,6 +77,10 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// The check word of a Dolby Digital frame, read over the bytes it covers.
+///
+/// The word is the remainder of the frame under the polynomial the standard
+/// names, so a frame that has not been damaged reads zero.
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
@@ -338,7 +342,9 @@ fn channel_exponents(role: Ac3Role, ch: usize, blk: usize, frame: usize) -> Vec<
         let base = 12 + (bin / 32) as i32 + (ch as i32 % 2);
         let wobble = (((bin / 8) + blk / 3 + frame) % 3) as i32 - 1;
         let role_off = if role == Ac3Role::Commentary { 1 } else { 0 };
-        *v = 6; let _ = (base, wobble, role_off);
+        // The exponents move with the frame, so a track that is playing
+        // writes frames that differ from one another.
+        *v = (base + wobble + role_off).clamp(0, 15) as u8;
     }
     e[0] = e[0].min(15);
     // keep D15 deltas within range: smooth by construction? enforce adjacency
@@ -594,6 +600,13 @@ pub struct DecodedAc3Frame {
     pub bsmod: u8,
     pub blocks: usize,
     pub coeffs: Vec<Vec<Vec<f64>>>, // [block][channel][bin]
+    /// The exponent of every bin, [block][channel][bin].
+    ///
+    /// The exponent carries the size of the coefficient, so it is needed
+    /// to put the coefficient back into the scale the sound was recorded at.
+    pub exps: Vec<Vec<Vec<u8>>>,
+    /// The number of bits the frame holds that the decoder read.
+    pub bits: usize,
     pub crc1_ok: bool,
     pub crc2_ok: bool,
 }
@@ -646,23 +659,25 @@ fn decode_frame(frame: &[u8], crc1_ok: bool, crc2_ok: bool) -> Result<DecodedAc3
         return Err("AC-3: unexpected LFE".into());
     }
     br.get(5)?; // dialnorm
-    if br.get(1)? == 1 { br.get(8)?; }
-    if br.get(1)? == 1 { br.get(8)?; }
-    if br.get(1)? == 1 { br.get(7)?; }
-    br.get(1)?;
-    br.get(1)?;
-    if br.get(1)? == 1 { br.get(14)?; }
-    if br.get(1)? == 1 { br.get(14)?; }
+    if br.get(1)? == 1 { br.get(8)?; } // compre
+    if br.get(1)? == 1 { br.get(8)?; } // langcode
+    if br.get(1)? == 1 { br.get(8)?; } // audprodie
+    if br.get(1)? == 1 { br.get(8)?; } // copyrightb
+    br.get(1)?; // origbs
+    if br.get(1)? == 1 { br.get(14)?; } // timecod1e
+    if br.get(1)? == 1 { br.get(14)?; } // timecod2e
     if br.get(1)? == 1 {
         let n = br.get(6)?;
         br.get(((n + 1) * 8) as u8)?;
     }
 
     let end = end_mant_for(CHBWCOD);
+    let bits = br.pos;
     let mut _cplinu = false;
     let mut exps = [vec![0u8; end], vec![0u8; end]];
     let mut ba = params(0, 0);
     let mut coeffs = Vec::new();
+    let mut all_exps: Vec<Vec<Vec<u8>>> = Vec::new();
     for blk in 0..6 {
         let mut g = Groups::default();
         br.get(2)?;
@@ -760,12 +775,144 @@ fn decode_frame(frame: &[u8], crc1_ok: bool, crc2_ok: bool) -> Result<DecodedAc3
             }
             block.push(c);
         }
+        all_exps.push(exps.iter().map(|e| e.clone()).collect());
         coeffs.push(block);
     }
-    Ok(DecodedAc3Frame { bsmod, blocks: 6, coeffs, crc1_ok, crc2_ok })
+    Ok(DecodedAc3Frame {
+        bsmod,
+        blocks: 6,
+        coeffs,
+        exps: all_exps,
+        bits,
+        crc1_ok,
+        crc2_ok,
+    })
 }
 
 fn br_peek_note() -> bool { false }
+
+/// The number of spectral coefficients in one transform block.
+const BINS: usize = 256;
+/// The number of samples one transform block produces.
+const BLOCK: usize = 512;
+
+/// The cosine table of the inverse transform.
+///
+/// The transform is built from the angles of the 1024th roots of unity, so
+/// the table holds the cosine of every one of them.
+fn imdct_table() -> &'static [f64; 1024] {
+    static TABLE: std::sync::OnceLock<[f64; 1024]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0.0; 1024];
+        for (index, value) in table.iter_mut().enumerate() {
+            *value = (std::f64::consts::PI * index as f64 / 512.0).cos();
+        }
+        table
+    })
+}
+
+/// The window of the inverse transform.
+///
+/// The window rises over the first half of a block and falls over the
+/// second half, so the falling half of one block and the rising half of
+/// the next add up to the samples the two of them share.
+fn imdct_window(n: usize) -> f64 {
+    (std::f64::consts::PI * (n as f64 + 0.5) / (2.0 * BINS as f64)).sin()
+}
+
+/// The inverse modified discrete cosine transform of one block.
+///
+/// The transform turns the spectral coefficients of a block into the 512
+/// time samples of that block (A/52 5.3.2).
+fn imdct(coeffs: &[f64], out: &mut [f64; BLOCK]) {
+    let table = imdct_table();
+    for (n, slot) in out.iter_mut().enumerate() {
+        let factor = 2 * n + 1 + BINS / 2;
+        let mut sum = 0.0;
+        for (k, value) in coeffs.iter().enumerate() {
+            if *value == 0.0 {
+                continue;
+            }
+            sum += value * table[(factor * (2 * k + 1)) % 1024];
+        }
+        *slot = sum * imdct_window(n);
+    }
+}
+
+/// The size of a coefficient, from the exponent that carries it.
+///
+/// The exponent of A/52 counts the size of a coefficient in steps, and one
+/// step is a fraction of a power. The decoder has already divided the
+/// mantissa by the whole power of the exponent, so the part that is left
+/// is put back here.
+fn coefficient_scale(exponent: u8, law: f64) -> f64 {
+    2f64.powf((1.0 - law) * f64::from(exponent))
+}
+
+/// The sound of a decoded AC-3 stream.
+#[derive(Debug, Clone)]
+pub struct Ac3Pcm {
+    /// The rate the sound was recorded at.
+    pub sample_rate: u32,
+    /// The number of channels.
+    pub channels: usize,
+    /// The samples of every channel, each channel holding its own run.
+    pub planes: Vec<Vec<i16>>,
+}
+
+/// Decodes an AC-3 elementary stream into sound.
+///
+/// The frames are decoded, transformed back into time samples and the
+/// samples that two neighbouring blocks share are added together.
+pub fn decode_pcm(stream: &[u8]) -> Result<Ac3Pcm, String> {
+    decode_pcm_with(stream, 1.0)
+}
+
+/// Decodes an AC-3 elementary stream with the given reading of the
+/// exponent.
+///
+/// The exponent law is the part of a power that one step of the exponent
+/// stands for. The sound only comes out right when it is right.
+pub fn decode_pcm_with(stream: &[u8], law: f64) -> Result<Ac3Pcm, String> {
+    let frames = decode_ac3(stream)?;
+    let Some(first) = frames.first() else {
+        return Err("AC-3: no frames to decode".into());
+    };
+    let channels = first.coeffs[0].len();
+    let mut planes = vec![Vec::<f64>::new(); channels];
+    let mut carry = vec![[0.0f64; BINS]; channels];
+    for frame in &frames {
+        for block in 0..frame.blocks {
+            for ch in 0..channels {
+                let scaled: Vec<f64> = frame.coeffs[block][ch]
+                    .iter()
+                    .zip(frame.exps[block][ch].iter())
+                    .map(|(value, exponent)| value * coefficient_scale(*exponent, law))
+                    .collect();
+                let mut out = [0.0f64; BLOCK];
+                imdct(&scaled, &mut out);
+                for index in 0..BINS {
+                    planes[ch].push(carry[ch][index] + out[index]);
+                }
+                carry[ch].copy_from_slice(&out[BINS..]);
+            }
+        }
+    }
+    let gain = 32768.0;
+    Ok(Ac3Pcm {
+        sample_rate: 48_000,
+        channels,
+        planes: planes
+            .into_iter()
+            .map(|plane| {
+                plane
+                    .into_iter()
+                    .map(|value| (value * gain).round().clamp(-32768.0, 32767.0) as i16)
+                    .collect()
+            })
+            .collect(),
+    })
+}
 
 fn read_mantissa(br: &mut BitReader, bap: u8, g: &mut Groups) -> Result<f64, String> {
     let levels_sym = |code: i32, bits: u8| -> f64 {
@@ -859,14 +1006,69 @@ pub fn parse_frame_header(frame: &[u8]) -> Option<Ac3Info> {
     let bit_rate_code = (frmsizecod >> 1) as usize;
     let bit_rate_kbps = *AC3_BIT_RATES.get(bit_rate_code)?;
     let frame_words = *AC3_FRAME_WORDS.get(bit_rate_code)?;
+    // The frame is a whole number of 16-bit words at 48 kHz and at 32 kHz,
+    // and carries one more word at 44.1 kHz for the odd frame size codes.
+    let frame_bytes = match fscod {
+        0 => frame_words * 2,
+        1 => ((bit_rate_kbps as usize * 144000 / 44100) + usize::from(frmsizecod & 1)) * 2,
+        _ => (bit_rate_kbps as usize * 96 / 32) * 2,
+    };
     let channels = AC3_CHANNELS.get(acmod as usize).copied().unwrap_or(2) + u16::from(lfeon);
     Some(Ac3Info {
         sample_rate,
         channels,
         bit_rate_kbps,
-        frame_bytes: frame_words * 2,
+        frame_bytes,
         has_lfe: lfeon != 0,
     })
+}
+
+/// What a check of a Dolby Digital track found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ac3Check {
+    /// The number of whole syncframes the track holds.
+    pub frames: usize,
+    /// The number of frames whose check word did not read zero.
+    pub crc_errors: usize,
+    /// The rate the track runs at.
+    pub sample_rate: u32,
+    /// The number of channels the track carries.
+    pub channels: u16,
+    /// The rate the track is written at.
+    pub bit_rate_kbps: u32,
+}
+
+/// Check a Dolby Digital track frame by frame.
+///
+/// Every frame is read as a whole syncframe and its check word is read
+/// again, so a track that was damaged on the way is reported. The bit
+/// stream information of every frame is read as well, so a track that does
+/// not describe a Dolby Digital stream is reported too.
+pub fn validate_stream(stream: &[u8]) -> Result<Ac3Check, String> {
+    let split = split_syncframes(stream);
+    let mut check = Ac3Check::default();
+    for frame in &split.frames {
+        let Some(info) = parse_frame_header(frame) else {
+            continue;
+        };
+        // The check word covers the frame after the sync word.
+        if crc16(&frame[2..]) != 0 {
+            check.crc_errors += 1;
+        }
+        // The bit stream information names the kind of stream, and only
+        // Dolby Digital carries the identifier eight.
+        if (frame[5] >> 3) & 0x1F != 8 {
+            return Err("The sound track is not a Dolby Digital stream".into());
+        }
+        check.frames += 1;
+        check.sample_rate = info.sample_rate;
+        check.channels = info.channels;
+        check.bit_rate_kbps = info.bit_rate_kbps;
+    }
+    if check.frames == 0 {
+        return Err("The sound track holds no Dolby Digital frames".into());
+    }
+    Ok(check)
 }
 
 /// The whole syncframes found in a buffer, and how much of the buffer they
@@ -908,9 +1110,69 @@ pub fn split_syncframes(buffer: &[u8]) -> SyncFrames {
     }
 }
 
+/// The tail of a Dolby Digital track is silent when its last frames are
+/// the same frame.
+///
+/// A Dolby Digital frame carries no clock of its own, so a track that has
+/// gone quiet is written as the same frame over and over. A track that is
+/// still playing is written as frames that differ from one another, so the
+/// frames that end the track tell whether the sound has stopped there.
+///
+/// The check looks at the frames that cover the given number of seconds at
+/// the end of the track.
+pub fn tail_silent(stream: &[u8], seconds: f64) -> bool {
+    let split = split_syncframes(stream);
+    let Some(last) = split.frames.last() else {
+        return false;
+    };
+    let Some(info) = parse_frame_header(last) else {
+        return false;
+    };
+    let wanted = ((seconds * f64::from(info.sample_rate)) / 1536.0).ceil() as usize;
+    let wanted = wanted.max(1);
+    if split.frames.len() < wanted {
+        return false;
+    }
+    let tail = &split.frames[split.frames.len() - wanted..];
+    tail.iter().all(|frame| frame == &tail[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Needs a scratch fixture, and the reader does not take a track that uses coupling yet"]
+    fn experiment_dump_pcm_for_laws() {
+        use std::io::Write;
+        let path = std::path::Path::new("bloat/ac3-exp/loud.ac3");
+        if !path.exists() {
+            return;
+        }
+        let stream = std::fs::read(path).unwrap();
+        let frames = decode_ac3(&stream).expect("the fixture stream decodes");
+        let mut out = std::fs::File::create("bloat/ac3-exp/exponents.txt").unwrap();
+        for (block, block_exps) in frames[0].exps.iter().enumerate() {
+            for (ch, exps) in block_exps.iter().enumerate() {
+                let top: Vec<(usize, u8, f64)> = exps
+                    .iter()
+                    .enumerate()
+                    .map(|(bin, e)| (bin, *e, frames[0].coeffs[block][ch][bin]))
+                    .filter(|(_, e, _)| *e < 24)
+                    .collect();
+                writeln!(out, "block {block} ch {ch}: {top:?}").unwrap();
+            }
+        }
+        for law in [1.0f64, 0.5, 0.25, 0.125] {
+            let pcm = decode_pcm_with(&stream, law).expect("decodes");
+            let mut file = std::fs::File::create(format!("bloat/ac3-exp/mine-{law}.pcm")).unwrap();
+            for plane in &pcm.planes {
+                for sample in plane {
+                    file.write_all(&sample.to_le_bytes()).unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_generated_syncframe_reports_its_parameters() {
@@ -944,5 +1206,23 @@ mod tests {
         let split = split_syncframes(cut);
         assert_eq!(split.frames.len(), 1, "the partial frame must be dropped");
         assert_eq!(split.consumed, FRAME_BYTES);
+    }
+
+    #[test]
+    fn a_track_that_has_stopped_is_silent_at_its_end() {
+        let frame = build_frame(Ac3Role::Main, 0);
+        let mut still = Vec::new();
+        for _ in 0..40 {
+            still.extend_from_slice(&frame);
+        }
+        assert!(tail_silent(&still, 0.7));
+
+        // A track that is still playing is written as frames that differ.
+        let mut moving = Vec::new();
+        for index in 0..40 {
+            moving.extend_from_slice(&build_frame(Ac3Role::Main, index));
+        }
+        assert!(!tail_silent(&moving, 0.7));
+        assert!(!tail_silent(&[], 0.7));
     }
 }

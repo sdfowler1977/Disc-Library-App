@@ -42,6 +42,86 @@ pub struct MuxRequest<'a> {
     pub tags: MediaTags,
     /// The file to write.
     pub output: &'a Path,
+    /// The sound that comes with the encoded file is held back by this many
+    /// milliseconds, so a picture that starts without sound stays with the
+    /// picture it belongs to.
+    pub audio_lead_ms: u64,
+    /// The name the sound track of the encoded file is given.
+    pub audio_name: &'a str,
+    /// The language the sound track of the encoded file is given.
+    pub audio_language: [u8; 3],
+    /// The places where the picture clock and the field clock of the title
+    /// meet, as the number of the picture and the time it ends at in
+    /// microseconds.
+    ///
+    /// A title whose clock changes while it runs is written with the times
+    /// the disc was recorded at, so it plays at the right speed. The list is
+    /// empty for a title whose clock never changes.
+    pub timing: Vec<(u64, u64)>,
+    /// Whether the sound already inside the file is left out.
+    ///
+    /// A repair gives a finished film a new soundtrack, so the sound that is
+    /// already there is replaced by the tracks in `audio` instead of being
+    /// kept beside them.
+    pub replace_sound: bool,
+}
+
+/// The time each picture of a title ends at, in microseconds.
+///
+/// The anchors are the places where the picture clock and the field clock
+/// meet. Between two anchors the time runs evenly, which is the way the
+/// disc was recorded.
+fn picture_times(timing: &[(u64, u64)], count: usize) -> Vec<u64> {
+    (0..=count as u64).map(|index| picture_time(timing, index)).collect()
+}
+
+/// The time one picture of a title ends at, in microseconds.
+fn picture_time(timing: &[(u64, u64)], index: u64) -> u64 {
+    let Some((first, rest)) = timing.split_first() else {
+        return 0;
+    };
+    if index <= first.0 {
+        return first.1;
+    }
+    let mut previous = *first;
+    for &next in rest {
+        if index <= next.0 {
+            let span = next.0 - previous.0;
+            if span == 0 {
+                return next.1;
+            }
+            return previous.1 + next.1.saturating_sub(previous.1) * (index - previous.0) / span;
+        }
+        previous = next;
+    }
+    previous.1
+}
+
+/// The time each picture lasts, in the units of the media clock.
+///
+/// The list holds one time for every picture of the title.
+fn picture_durations(timing: &[(u64, u64)], count: usize, timescale: u32) -> R<Vec<u32>> {
+    if timing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let times = picture_times(timing, count);
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let span = times[index + 1].saturating_sub(times[index]);
+        let ticks = u64::from(timescale) * span / 1_000_000;
+        out.push(ticks.max(1) as u32);
+    }
+    Ok(out)
+}
+
+/// Whether a file holds a sound track of its own.
+///
+/// The tracks are read from the sample table of the file, so nothing is
+/// decoded to answer the question.
+pub fn carries_sound(path: &Path) -> bool {
+    mp4::read_tracks(path)
+        .map(|tracks| tracks.iter().any(|track| !track.is_video()))
+        .unwrap_or(false)
 }
 
 /// Join a picture track, its sound tracks and its chapters into one file.
@@ -76,26 +156,29 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
     writer.set_video_config(video.avcc_record.clone());
 
     // A sound track already inside the encoded file keeps its place at the
-    // front, so a stereo track stays the track a player picks first.
+    // front, so a stereo track stays the track a player picks first. A file
+    // that is given a new soundtrack keeps no sound of its own.
     let mut sound_tracks = Vec::new();
-    for track in tracks.iter().filter(|t| !t.is_video()) {
-        let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(
-                "Stereo",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-            )
-        } else {
-            AudioTrackSpec::aac(
-                "Stereo",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-                track.audio_specific_config,
-            )
-        };
-        sound_tracks.push((writer.add_audio(spec), track.clone()));
+    if !request.replace_sound {
+        for track in tracks.iter().filter(|t| !t.is_video()) {
+            let spec = if track.is_ac3 {
+                AudioTrackSpec::ac3(
+                    request.audio_name,
+                    request.audio_language,
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                )
+            } else {
+                AudioTrackSpec::aac(
+                    request.audio_name,
+                    request.audio_language,
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                    track.audio_specific_config,
+                )
+            };
+            sound_tracks.push((writer.add_audio(spec), track.clone()));
+        }
     }
 
     let mut file = std::fs::File::open(request.video)
@@ -106,9 +189,15 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
             || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample(&sample, keyframe)?;
     }
+    // A title whose clock changes while it runs is written with the times
+    // the disc was recorded at, so it plays at the right speed.
+    let durations = picture_durations(&request.timing, video.sizes.len(), video.timescale)?;
+    if !durations.is_empty() {
+        writer.set_video_durations(&durations)?;
+    }
     for (track_index, track) in &sound_tracks {
         let samples_per_frame = if track.is_ac3 {
-            1024
+            1536
         } else {
             track.sample_delta.max(1)
         };
@@ -117,6 +206,7 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
             writer.set_audio_frame_samples(*track_index, samples_per_frame);
             writer.write_audio_sample(*track_index, &sample)?;
         }
+        writer.set_audio_lead_ms(*track_index, request.audio_lead_ms);
     }
 
     let mut placed = 0usize;
@@ -136,9 +226,10 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
             info.channels.max(1),
         ));
         for frame in &split.frames {
-            writer.set_audio_frame_samples(index, 1024);
+            writer.set_audio_frame_samples(index, 1536);
             writer.write_audio_sample(index, frame)?;
         }
+        writer.set_audio_lead_ms(index, request.audio_lead_ms);
         placed += 1;
     }
 
@@ -152,16 +243,108 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
     ))
 }
 
+/// Join the parts of one film into a single file.
+///
+/// The picture track and the sound track of every part are copied across as
+/// they stand, so nothing is re-encoded and the joins carry no generation
+/// loss. The parts must hold the same picture size and the same codecs.
+pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
+    let Some(first) = parts.first() else {
+        return Err("There are no parts to join".into());
+    };
+    let tracks = mp4::read_tracks(first)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The part has no picture track")?;
+    if video.codec != "avc1" {
+        return Err("The part does not hold H.264 video".into());
+    }
+    let sound = tracks.iter().find(|t| !t.is_video());
+    let fps = if video.sample_delta == 0 {
+        25
+    } else {
+        (video.timescale / video.sample_delta.max(1)).max(1)
+    };
+    let mut writer = Mp4Writer::create(
+        output,
+        video.width,
+        video.height,
+        fps,
+        &super::metadata::playback_tags(tags),
+        &[],
+    )?;
+    writer.set_video_config(video.avcc_record.clone());
+    let sound_index = match sound {
+        Some(track) => {
+            let spec = if track.is_ac3 {
+                AudioTrackSpec::ac3(
+                    "Stereo",
+                    *b"eng",
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                )
+            } else {
+                AudioTrackSpec::aac(
+                    "Stereo",
+                    *b"eng",
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                    track.audio_specific_config,
+                )
+            };
+            Some(writer.add_audio(spec))
+        }
+        None => None,
+    };
+    let mut pictures = 0usize;
+    let mut sounds = 0usize;
+    for part in parts {
+        let part_tracks = mp4::read_tracks(part)?;
+        let part_video = part_tracks
+            .iter()
+            .find(|t| t.is_video())
+            .ok_or("A part has no picture track")?;
+        if part_video.width != video.width || part_video.height != video.height {
+            return Err("The parts do not share a picture size".into());
+        }
+        let part_sound = part_tracks.iter().find(|t| !t.is_video());
+        let mut file = std::fs::File::open(part)
+            .map_err(|e| format!("Cannot read the part: {e}"))?;
+        for index in 0..part_video.sizes.len() {
+            let sample = mp4::read_sample(&mut file, part_video, index)?;
+            let keyframe = part_video.sync_samples.is_empty()
+                || part_video.sync_samples.contains(&((index + 1) as u32));
+            writer.write_video_sample(&sample, keyframe)?;
+            pictures += 1;
+        }
+        if let (Some(index), Some(track)) = (sound_index, part_sound) {
+            let samples_per_frame = if track.is_ac3 {
+                1536
+            } else {
+                track.sample_delta.max(1)
+            };
+            for sample in 0..track.sizes.len() {
+                let bytes = mp4::read_sample(&mut file, track, sample)?;
+                writer.set_audio_frame_samples(index, samples_per_frame);
+                writer.write_audio_sample(index, &bytes)?;
+                sounds += 1;
+            }
+        }
+    }
+    writer.finish()?;
+    Ok(format!(
+        "{pictures} pictures  ·   {sounds} sound frames  ·   in process"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("disc-mux-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        crate::media_pipeline::scratch_dir("disc-mux", name)
     }
 
     #[test]
@@ -224,6 +407,11 @@ mod tests {
                 ..MediaTags::default()
             },
             output: &output,
+            audio_lead_ms: 0,
+            audio_name: "Original Dolby Digital",
+            audio_language: *b"eng",
+            timing: Vec::new(),
+            replace_sound: false,
         };
         let report = mux_delivery(&request).expect("mux");
         assert!(report.contains("2 sound tracks"), "{report}");
@@ -242,6 +430,90 @@ mod tests {
         }
         let bytes = std::fs::read(&output).expect("read");
         super::super::metadata::verify_clean_metadata(&bytes).expect("clean metadata");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_repaired_file_keeps_the_picture_and_takes_the_new_sound() {
+        let dir = scratch("repair");
+        let source = dir.join("movie.mp4");
+        let output = dir.join("corrected.mp4");
+        let sound = dir.join("english.ac3");
+
+        // A finished film: one picture track and the Dolby track it was
+        // delivered with.
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 25, 400));
+        let mut writer =
+            Mp4Writer::create(&source, 64, 32, 25, &MediaTags::default(), &[]).expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let rejected = ac3::generate_ac3_stream(3, ac3::Ac3Role::Main);
+        let audio = writer.add_audio(AudioTrackSpec::ac3(
+            "Original Dolby Digital",
+            *b"eng",
+            48_000,
+            2,
+        ));
+        for index in 0..3usize {
+            let luma = vec![64u8; 64 * 32];
+            let chroma = vec![128u8; 64 * 32 / 4];
+            let (sample, _) = encoder.encode_yuv420p(
+                &crate::media_pipeline::compute::ComputeTopology::discover(
+                    crate::media_pipeline::types::MemoryPolicy::Standard,
+                    false,
+                ),
+                &luma,
+                &chroma,
+                &chroma,
+                index as u64 * 40_000,
+                index == 0,
+            );
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+            writer.set_audio_frame_samples(audio, 1536);
+            writer
+                .write_audio_sample(audio, &rejected[index * 768..(index + 1) * 768])
+                .expect("audio");
+        }
+        writer.finish().expect("finish");
+
+        // The English track the disc holds, carried across unchanged.
+        let stream = ac3::generate_ac3_stream(3, ac3::Ac3Role::Commentary);
+        std::fs::write(&sound, &stream).expect("sound");
+
+        let request = MuxRequest {
+            video: &source,
+            audio: vec![AudioTrack {
+                name: "English Dolby Digital",
+                language: *b"eng",
+                path: &sound,
+            }],
+            chapters: Vec::new(),
+            tags: MediaTags {
+                title: "A title".into(),
+                ..MediaTags::default()
+            },
+            output: &output,
+            audio_lead_ms: 0,
+            audio_name: "Original Dolby Digital",
+            audio_language: *b"eng",
+            timing: Vec::new(),
+            replace_sound: true,
+        };
+        let report = mux_delivery(&request).expect("mux");
+        assert!(report.contains("1 sound tracks"), "{report}");
+
+        // The picture is the picture of the film and the sound is the new
+        // one; the track that was rejected is gone.
+        let tracks = mp4::read_tracks(&output).expect("tracks");
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks[0].is_video());
+        assert!(tracks[1].is_ac3);
+        let mut file = std::fs::File::open(&output).expect("open");
+        for index in 0..tracks[1].sizes.len() {
+            let sample = mp4::read_sample(&mut file, &tracks[1], index).expect("sample");
+            assert_eq!(sample, &stream[index * 768..(index + 1) * 768]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
