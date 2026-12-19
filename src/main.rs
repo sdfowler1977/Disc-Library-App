@@ -14,6 +14,7 @@ mod library;
 #[allow(dead_code)] mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
+mod scene_qc;
 mod series;
 #[allow(dead_code)] mod sr_engine;
 mod detail;
@@ -65,6 +66,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {
         println!("{}", autopilot::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--scene-qc") {
+        println!("{}", scene_qc::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
