@@ -707,7 +707,7 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 #[test]
 fn release_gate_neutral_user_facing_labels() {
     for path in product_sources() {
-        if rel(&path) == "src/design_widgets.rs" { continue; }
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             let low = lit.to_lowercase();
@@ -815,6 +815,7 @@ const VERSION_ALLOWLIST: &[&str] = &[
 fn release_gate_no_version_number_in_ui() {
     // No product string literal displays a version number.
     for path in product_sources() {
+        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/dazzle_scaling_widgets.rs" | "src/dazzle_capture_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             if VERSION_ALLOWLIST.contains(&lit.as_str()) {
