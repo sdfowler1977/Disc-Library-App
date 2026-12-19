@@ -55,6 +55,117 @@ pub fn summary() -> String {
     format!("{} accelerator(s): {}", devices.len(), names.join(", "))
 }
 
+/// The compute preference the operating system ranks an accelerator under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputePreference {
+    /// The operating system ranks the accelerator first for compute work.
+    HighPerformance,
+    /// The operating system ranks the accelerator first for the lowest power
+    /// draw.
+    MinimumPower,
+    /// The operating system named no preference for the accelerator.
+    Unspecified,
+}
+
+/// One engine a machine-learning operator may be dispatched to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlEngine {
+    /// The physical adapter inside the logical adapter the engine belongs to.
+    pub physical: u32,
+    /// The engine index inside that physical adapter.
+    pub index: u32,
+    /// The engine name the operating system reports.
+    pub name: String,
+}
+
+/// The machine-learning operator dispatch the operating system exposes for
+/// an accelerator: the engines an operator may be dispatched to.
+///
+/// The dispatch is the operating system's own machine-learning workload. An
+/// operator goes to one of the engines the adapter publishes, and the
+/// engine list is what the operating system says it can carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlDispatch {
+    /// The engines, in device order, an operator may be dispatched to.
+    pub engines: Vec<MlEngine>,
+}
+
+/// One accelerator the operating system reports, with the facts a scheduler
+/// needs to route work to it.
+///
+/// Every field is what the operating system reported. A fact the operating
+/// system does not report stays unmeasured: zero bytes, no preference, no
+/// dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accelerator {
+    /// The device the operating system reports.
+    pub device: Device,
+    /// The vendor identifier the operating system reports; zero when it
+    /// reports none.
+    pub vendor_id: u32,
+    /// The device identifier the operating system reports; zero when it
+    /// reports none.
+    pub device_id: u32,
+    /// Dedicated device memory in bytes; zero when the operating system
+    /// reports none.
+    pub device_bytes: u64,
+    /// Shared system memory in bytes; zero when the operating system reports
+    /// none.
+    pub shared_bytes: u64,
+    /// Whether the operating system reports the device as sharing its
+    /// memory pool with the CPU.
+    pub unified: bool,
+    /// Whether the operating system exposes the device for graphics-compute
+    /// work. A neural processor reaches its own operator dispatch instead
+    /// and may report this false.
+    pub compute: bool,
+    /// The compute preference the operating system ranks the device under.
+    pub preference: ComputePreference,
+    /// The machine-learning operator dispatch the operating system exposes
+    /// for the device, when it exposes one.
+    pub ml: Option<MlDispatch>,
+}
+
+/// The accelerators the operating system reports.
+///
+/// This is the report a scheduler routes on: the device identity, the
+/// memory the operating system measures, the compute preference it ranks
+/// the device under, and the machine-learning operator dispatch targets it
+/// publishes. An accelerator the operating system does not report is
+/// absent, and the caller falls back to the CPU baseline.
+pub fn accelerators() -> Vec<Accelerator> {
+    #[cfg(windows)]
+    {
+        dxcore::accelerators()
+    }
+    #[cfg(not(windows))]
+    {
+        node_accelerators()
+    }
+}
+
+/// The accelerators the device nodes report.
+///
+/// The device nodes carry no memory, preference or dispatch facts, so those
+/// stay unmeasured: zero bytes, no preference, no dispatch.
+#[cfg(not(windows))]
+fn node_accelerators() -> Vec<Accelerator> {
+    probe()
+        .into_iter()
+        .map(|device| Accelerator {
+            compute: device.kind == Kind::Gpu,
+            device,
+            device_bytes: 0,
+            device_id: 0,
+            preference: ComputePreference::Unspecified,
+            shared_bytes: 0,
+            unified: false,
+            vendor_id: 0,
+            ml: None,
+        })
+        .collect()
+}
+
 /// The kernel driver a sysfs uevent names, when the OS records one.
 fn driver_from_uevent(text: &str) -> Option<String> {
     text.lines()
@@ -231,4 +342,765 @@ fn gpus() -> Vec<Device> {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn npus() -> Vec<Device> {
     Vec::new()
+}
+
+/// The operating system's adapter enumeration, through DXCore.
+///
+/// DXCore is the operating system's own adapter list on Windows: it names
+/// every adapter, its hardware class - graphics processor or neural
+/// processor - the memory it measures, the compute preference the system
+/// ranks it under, and the engines a machine-learning operator may be
+/// dispatched to.
+///
+/// The bindings are link-time imports only, and every interface method sits
+/// in the slot the system's own header declares for it, so the vtables
+/// below line up with the interfaces the system hands back.
+#[cfg(windows)]
+mod dxcore {
+    use super::{Accelerator, ComputePreference, Device, Kind, MlDispatch, MlEngine};
+    use std::ffi::c_void;
+    use std::mem::{size_of, MaybeUninit};
+    use std::ptr;
+
+    /// A COM interface identifier.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    impl Guid {
+        /// Build an identifier from the parts the system records.
+        const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+            Self {
+                data1,
+                data2,
+                data3,
+                data4,
+            }
+        }
+    }
+
+    /// The system's adapter factory.
+    const FACTORY: Guid = Guid::new(
+        0x78ee5945,
+        0xc36e,
+        0x4b13,
+        [0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06],
+    );
+    /// The system's adapter factory with the workload-filtered list.
+    const FACTORY1: Guid = Guid::new(
+        0xd5682e19,
+        0x6d21,
+        0x401c,
+        [0x82, 0x7a, 0x9a, 0x51, 0xa4, 0xea, 0x35, 0xd7],
+    );
+    /// The system's adapter list.
+    const LIST: Guid = Guid::new(
+        0x526c7776,
+        0x40e9,
+        0x459b,
+        [0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28],
+    );
+    /// The system's adapter interface.
+    const ADAPTER: Guid = Guid::new(
+        0xf0db4c7f,
+        0xfe5a,
+        0x42a2,
+        [0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e],
+    );
+    /// The system's adapter interface with the query-with-input method.
+    const ADAPTER1: Guid = Guid::new(
+        0xa0783366,
+        0xcfa3,
+        0x43be,
+        [0x9d, 0x79, 0x55, 0xb2, 0xda, 0x97, 0xc6, 0x3c],
+    );
+    /// The attribute a graphics-processor adapter carries.
+    const ATTRIBUTE_GPU: Guid = Guid::new(
+        0xb69eb219,
+        0x3ded,
+        0x4464,
+        [0x97, 0x9f, 0xa0, 0x0b, 0xd4, 0x68, 0x70, 0x06],
+    );
+    /// The attribute a neural-processor adapter carries.
+    const ATTRIBUTE_NPU: Guid = Guid::new(
+        0xd46140c4,
+        0xadd7,
+        0x451b,
+        [0x9e, 0x56, 0x06, 0xfe, 0x8c, 0x3b, 0x58, 0xed],
+    );
+    /// The attribute an adapter that carries graphics compute carries.
+    const ATTRIBUTE_D3D12_CORE_COMPUTE: Guid = Guid::new(
+        0x248e2800,
+        0xa793,
+        0x4724,
+        [0xab, 0xaa, 0x23, 0xa6, 0xde, 0x1b, 0xe0, 0x90],
+    );
+
+    /// The adapter's locally unique identifier.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    /// The adapter's hardware identifiers.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct HardwareIdParts {
+        vendor_id: u32,
+        device_id: u32,
+        sub_system_id: u32,
+        sub_vendor_id: u32,
+        revision_id: u32,
+    }
+
+    /// One engine of one physical adapter.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AdapterEngineIndex {
+        physical_adapter_index: u32,
+        engine_index: u32,
+    }
+
+    /// The engine name request.
+    #[repr(C)]
+    struct EngineNamePropertyInput {
+        adapter_engine_index: AdapterEngineIndex,
+        engine_name_length: u32,
+        engine_name: *mut u16,
+    }
+
+    /// The engine name the system wrote.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EngineNamePropertyOutput {
+        engine_name_length: u32,
+    }
+
+    /// The notification callback the factory accepts.
+    type NotificationCallback = unsafe extern "system" fn(u32, *mut c_void, *mut c_void);
+
+    /// The adapter factory's vtable.
+    #[repr(C)]
+    struct AdapterFactoryVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        create_adapter_list: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *const Guid, *mut *mut c_void) -> i32,
+        get_adapter_by_luid: unsafe extern "system" fn(*mut c_void, *const Luid, *const Guid, *mut *mut c_void) -> i32,
+        is_notification_type_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+        register_event_notification: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            Option<NotificationCallback>,
+            *mut c_void,
+            *mut u32,
+        ) -> i32,
+        unregister_event_notification: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    }
+
+    /// The workload-filtered adapter factory's vtable.
+    #[repr(C)]
+    struct AdapterFactory1Vtbl {
+        base: AdapterFactoryVtbl,
+        create_adapter_list_by_workload: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    /// The adapter list's vtable.
+    #[repr(C)]
+    struct AdapterListVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_adapter: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
+        get_adapter_count: unsafe extern "system" fn(*mut c_void) -> u32,
+        is_stale: unsafe extern "system" fn(*mut c_void) -> bool,
+        get_factory: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        sort: unsafe extern "system" fn(*mut c_void, u32, *const u32) -> i32,
+        is_adapter_preference_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+    }
+
+    /// The adapter's vtable.
+    #[repr(C)]
+    struct AdapterVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        is_valid: unsafe extern "system" fn(*mut c_void) -> bool,
+        is_attribute_supported: unsafe extern "system" fn(*mut c_void, *const Guid) -> bool,
+        is_property_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+        get_property: unsafe extern "system" fn(*mut c_void, u32, usize, *mut c_void) -> i32,
+        get_property_size: unsafe extern "system" fn(*mut c_void, u32, *mut usize) -> i32,
+        is_query_state_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+        query_state: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *mut c_void) -> i32,
+        is_set_state_supported: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+        set_state: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *const c_void) -> i32,
+        get_factory: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    }
+
+    /// The adapter's query-with-input vtable.
+    #[repr(C)]
+    struct Adapter1Vtbl {
+        base: AdapterVtbl,
+        get_property_with_input: unsafe extern "system" fn(*mut c_void, u32, usize, *const c_void, usize, *mut c_void) -> i32,
+    }
+
+    /// The adapter property values the report reads.
+    const PROPERTY_INSTANCE_LUID: u32 = 0;
+    const PROPERTY_DRIVER_DESCRIPTION: u32 = 2;
+    const PROPERTY_DEDICATED_ADAPTER_MEMORY: u32 = 7;
+    const PROPERTY_SHARED_SYSTEM_MEMORY: u32 = 9;
+    const PROPERTY_IS_HARDWARE: u32 = 11;
+    const PROPERTY_IS_INTEGRATED: u32 = 12;
+    const PROPERTY_HARDWARE_ID_PARTS: u32 = 14;
+    const PROPERTY_PHYSICAL_ADAPTER_COUNT: u32 = 15;
+    const PROPERTY_ADAPTER_ENGINE_COUNT: u32 = 16;
+    const PROPERTY_ADAPTER_ENGINE_NAME: u32 = 17;
+
+    /// The adapter preference values the system ranks adapters under.
+    const PREFERENCE_HARDWARE: u32 = 0;
+    const PREFERENCE_MINIMUM_POWER: u32 = 1;
+    const PREFERENCE_HIGH_PERFORMANCE: u32 = 2;
+
+    /// The machine-learning workload the system filters adapters by.
+    const WORKLOAD_MACHINE_LEARNING: u32 = 3;
+    /// The runtime filter that keeps every runtime.
+    const RUNTIME_FILTER_NONE: u32 = 0;
+    /// The hardware types the product can drive.
+    const HARDWARE_TYPE_GPU: u32 = 0x1;
+    const HARDWARE_TYPE_NPU: u32 = 0x4;
+
+    /// The largest driver description the report reads.
+    const MAX_DESCRIPTION_BYTES: usize = 4096;
+
+    #[link(name = "dxcore")]
+    extern "system" {
+        fn DXCoreCreateAdapterFactory(riid: *const Guid, ppv_factory: *mut *mut c_void) -> i32;
+    }
+
+    /// The system's adapter factory.
+    struct Factory {
+        /// The factory interface pointer.
+        pointer: *mut c_void,
+        /// Whether the factory exposes the workload-filtered adapter list.
+        workload_lists: bool,
+    }
+
+    /// The vtable of a COM interface pointer.
+    ///
+    /// # Safety
+    /// The pointer must be a live interface pointer whose first field is the
+    /// vtable pointer of the named interface.
+    unsafe fn vtable<'a, T>(object: *mut c_void) -> &'a T {
+        &*(*(object as *const *const T))
+    }
+
+    /// Drop one interface reference.
+    ///
+    /// # Safety
+    /// The object must be a live interface pointer.
+    unsafe fn release(object: *mut c_void) {
+        // SAFETY: every interface here starts with the three IUnknown slots,
+        // so Release sits at slot 2 of the vtable the object carries.
+        let vtable = *(object as *const *const c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*(vtable.add(2) as *const *const c_void));
+        release(object);
+    }
+
+    /// The system's adapter factory, when the system exposes one.
+    fn adapter_factory() -> Option<Factory> {
+        let mut factory: *mut c_void = ptr::null_mut();
+        // SAFETY: the call writes the interface pointer the system returns.
+        let hr = unsafe { DXCoreCreateAdapterFactory(&FACTORY1, &mut factory) };
+        if hr >= 0 && !factory.is_null() {
+            return Some(Factory {
+                pointer: factory,
+                workload_lists: true,
+            });
+        }
+        let mut factory: *mut c_void = ptr::null_mut();
+        // SAFETY: as above, for the factory without the workload list.
+        let hr = unsafe { DXCoreCreateAdapterFactory(&FACTORY, &mut factory) };
+        if hr >= 0 && !factory.is_null() {
+            return Some(Factory {
+                pointer: factory,
+                workload_lists: false,
+            });
+        }
+        None
+    }
+
+    /// The system's adapter list: every adapter, or the adapters that carry
+    /// the machine-learning workload.
+    fn adapter_list(factory: &Factory, machine_learning: bool) -> Option<*mut c_void> {
+        let mut list: *mut c_void = ptr::null_mut();
+        if machine_learning && factory.workload_lists {
+            // SAFETY: the workload list call takes the workload, the runtime
+            // and hardware-type filters and writes the list pointer.
+            let hr = unsafe {
+                ((*vtable::<AdapterFactory1Vtbl>(factory.pointer)).create_adapter_list_by_workload)(
+                    factory.pointer,
+                    WORKLOAD_MACHINE_LEARNING,
+                    RUNTIME_FILTER_NONE,
+                    HARDWARE_TYPE_GPU | HARDWARE_TYPE_NPU,
+                    &LIST,
+                    &mut list,
+                )
+            };
+            if hr >= 0 && !list.is_null() {
+                return Some(list);
+            }
+            return None;
+        }
+        // SAFETY: the list call takes the attribute count - zero, no filter -
+        // and writes the list pointer.
+        let hr = unsafe {
+            ((*vtable::<AdapterFactoryVtbl>(factory.pointer)).create_adapter_list)(
+                factory.pointer,
+                0,
+                ptr::null(),
+                &LIST,
+                &mut list,
+            )
+        };
+        if hr >= 0 && !list.is_null() {
+            Some(list)
+        } else {
+            None
+        }
+    }
+
+    /// The adapters in the list, in list order.
+    fn adapters(list: *mut c_void) -> Vec<*mut c_void> {
+        // SAFETY: the list is a live adapter list interface.
+        let vtbl = unsafe { vtable::<AdapterListVtbl>(list) };
+        // SAFETY: the count call takes the list and returns its length.
+        let count = unsafe { ((*vtbl).get_adapter_count)(list) };
+        let mut out = Vec::new();
+        for index in 0..count {
+            let mut adapter: *mut c_void = ptr::null_mut();
+            // SAFETY: the call writes the adapter pointer the system returns.
+            let hr = unsafe { ((*vtbl).get_adapter)(list, index, &ADAPTER, &mut adapter) };
+            if hr >= 0 && !adapter.is_null() {
+                out.push(adapter);
+            }
+        }
+        out
+    }
+
+    /// The identity of one adapter.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer.
+    unsafe fn identity(adapter: *mut c_void) -> String {
+        match read_property::<Luid>(adapter, PROPERTY_INSTANCE_LUID) {
+            Some(luid) => format!(
+                "luid:0x{:08x},0x{:08x}",
+                luid.low_part,
+                luid.high_part as u32
+            ),
+            None => String::new(),
+        }
+    }
+
+    /// The identities of the given adapters, in order, releasing each one.
+    fn identities(adapters: Vec<*mut c_void>) -> Vec<String> {
+        let mut out = Vec::with_capacity(adapters.len());
+        for adapter in adapters {
+            // SAFETY: the adapter is a live adapter pointer.
+            let identity = unsafe { identity(adapter) };
+            // SAFETY: the reference this probe holds is dropped.
+            unsafe { release(adapter) };
+            out.push(identity);
+        }
+        out
+    }
+
+    /// The adapter identities in the order the system ranks them under the
+    /// given preference.
+    fn sorted_identities(list: *mut c_void, preference: u32) -> Vec<String> {
+        let preferences = [PREFERENCE_HARDWARE, preference];
+        // SAFETY: the list is a live adapter list interface.
+        let vtbl = unsafe { vtable::<AdapterListVtbl>(list) };
+        // SAFETY: the sort reads the preference count and that many values.
+        let hr = unsafe { ((*vtbl).sort)(list, preferences.len() as u32, preferences.as_ptr()) };
+        if hr < 0 {
+            return Vec::new();
+        }
+        identities(adapters(list))
+    }
+
+    /// Read one adapter property into a caller buffer.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer, and the property's bytes
+    /// must fit the buffer.
+    unsafe fn read_property<T: Copy>(adapter: *mut c_void, property: u32) -> Option<T> {
+        let vtbl = vtable::<AdapterVtbl>(adapter);
+        if !((*vtbl).is_property_supported)(adapter, property) {
+            return None;
+        }
+        let mut value = MaybeUninit::<T>::uninit();
+        // SAFETY: the property writes the property's own bytes into the
+        // caller's buffer, which is exactly the size the property declares.
+        let hr = ((*vtbl).get_property)(
+            adapter,
+            property,
+            size_of::<T>(),
+            value.as_mut_ptr() as *mut c_void,
+        );
+        if hr < 0 {
+            None
+        } else {
+            Some(value.assume_init())
+        }
+    }
+
+    /// Whether the adapter carries the given attribute.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer.
+    unsafe fn attribute_supported(adapter: *mut c_void, attribute: &Guid) -> bool {
+        let vtbl = vtable::<AdapterVtbl>(adapter);
+        ((*vtbl).is_attribute_supported)(adapter, attribute)
+    }
+
+    /// The adapter's driver description.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer.
+    unsafe fn driver_description(adapter: *mut c_void) -> Option<String> {
+        let vtbl = vtable::<AdapterVtbl>(adapter);
+        if !((*vtbl).is_property_supported)(adapter, PROPERTY_DRIVER_DESCRIPTION) {
+            return None;
+        }
+        let mut size: usize = 0;
+        if ((*vtbl).get_property_size)(adapter, PROPERTY_DRIVER_DESCRIPTION, &mut size) < 0
+            || size == 0
+            || size > MAX_DESCRIPTION_BYTES
+        {
+            return None;
+        }
+        let mut buffer = vec![0u8; size];
+        if ((*vtbl).get_property)(
+            adapter,
+            PROPERTY_DRIVER_DESCRIPTION,
+            size,
+            buffer.as_mut_ptr() as *mut c_void,
+        ) < 0
+        {
+            return None;
+        }
+        // The description is a NUL-terminated UTF-8 string in the caller's
+        // buffer.
+        let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+        if let Ok(text) = std::str::from_utf8(&buffer[..end]) {
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+        // A system that stores the description as a `char*` property hands
+        // back the pointer instead of the characters.
+        if size == size_of::<*const u8>() {
+            let mut pointer: *const u8 = ptr::null();
+            // SAFETY: the buffer holds the property's own bytes, which are
+            // the pointer the system wrote.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buffer.as_ptr() as *const *const u8,
+                    &mut pointer as *mut *const u8,
+                    1,
+                )
+            };
+            if !pointer.is_null() {
+                let mut text = Vec::new();
+                for index in 0..MAX_DESCRIPTION_BYTES {
+                    // SAFETY: the pointer is the system's own string; the read
+                    // stops at the terminator or the bound.
+                    let byte = unsafe { *pointer.add(index) };
+                    if byte == 0 {
+                        break;
+                    }
+                    text.push(byte);
+                }
+                if let Ok(text) = String::from_utf8(text) {
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The number of engines one physical adapter publishes.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter interface that carries the
+    /// query-with-input method.
+    unsafe fn engine_count(adapter: *mut c_void, physical: u32) -> Option<u32> {
+        let vtbl = vtable::<Adapter1Vtbl>(adapter);
+        let input = AdapterEngineIndex {
+            physical_adapter_index: physical,
+            engine_index: 0,
+        };
+        let mut count: u32 = 0;
+        // SAFETY: the query reads the input size and that many bytes, and
+        // writes the count into the caller's buffer.
+        let hr = ((*vtbl).get_property_with_input)(
+            adapter,
+            PROPERTY_ADAPTER_ENGINE_COUNT,
+            size_of::<AdapterEngineIndex>(),
+            &input as *const AdapterEngineIndex as *const c_void,
+            size_of::<u32>(),
+            &mut count as *mut u32 as *mut c_void,
+        );
+        if hr >= 0 {
+            return Some(count);
+        }
+        // A system that takes the physical adapter index on its own.
+        let hr = ((*vtbl).get_property_with_input)(
+            adapter,
+            PROPERTY_ADAPTER_ENGINE_COUNT,
+            size_of::<u32>(),
+            &physical as *const u32 as *const c_void,
+            size_of::<u32>(),
+            &mut count as *mut u32 as *mut c_void,
+        );
+        if hr >= 0 {
+            Some(count)
+        } else {
+            None
+        }
+    }
+
+    /// The name of one engine.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter interface that carries the
+    /// query-with-input method.
+    unsafe fn engine_name(adapter: *mut c_void, physical: u32, index: u32) -> Option<String> {
+        let vtbl = vtable::<Adapter1Vtbl>(adapter);
+        let mut buffer = [0u16; 64];
+        let input = EngineNamePropertyInput {
+            adapter_engine_index: AdapterEngineIndex {
+                physical_adapter_index: physical,
+                engine_index: index,
+            },
+            engine_name_length: buffer.len() as u32,
+            engine_name: buffer.as_mut_ptr(),
+        };
+        let mut output = EngineNamePropertyOutput::default();
+        // SAFETY: the query reads the input size and that many bytes - the
+        // engine index and the name buffer it points at - and writes the
+        // length the system produced.
+        let hr = ((*vtbl).get_property_with_input)(
+            adapter,
+            PROPERTY_ADAPTER_ENGINE_NAME,
+            size_of::<EngineNamePropertyInput>(),
+            &input as *const EngineNamePropertyInput as *const c_void,
+            size_of::<EngineNamePropertyOutput>(),
+            &mut output as *mut EngineNamePropertyOutput as *mut c_void,
+        );
+        if hr < 0 {
+            return None;
+        }
+        let length = (output.engine_name_length as usize).min(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[..length]);
+        let text = text.trim_end_matches('\0').to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// The engines a machine-learning operator may be dispatched to.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer.
+    unsafe fn ml_engines(adapter: *mut c_void) -> Vec<MlEngine> {
+        let mut engines = Vec::new();
+        let mut adapter1: *mut c_void = ptr::null_mut();
+        let vtbl = vtable::<AdapterVtbl>(adapter);
+        // SAFETY: the query writes the interface pointer the system returns.
+        if ((*vtbl).query_interface)(adapter, &ADAPTER1, &mut adapter1) < 0 || adapter1.is_null() {
+            return engines;
+        }
+        let physical = read_property::<u32>(adapter, PROPERTY_PHYSICAL_ADAPTER_COUNT)
+            .unwrap_or(1)
+            .max(1);
+        for physical_index in 0..physical {
+            let Some(count) = engine_count(adapter1, physical_index) else {
+                continue;
+            };
+            for index in 0..count {
+                if let Some(name) = engine_name(adapter1, physical_index, index) {
+                    engines.push(MlEngine {
+                        physical: physical_index,
+                        index,
+                        name,
+                    });
+                }
+            }
+        }
+        // SAFETY: the reference this probe holds is dropped.
+        unsafe { release(adapter1) };
+        engines
+    }
+
+    /// What the system reports for one adapter.
+    struct Facts {
+        /// The adapter's identity.
+        identity: String,
+        /// The adapter's driver description.
+        name: String,
+        /// The device class, when the adapter is a hardware accelerator the
+        /// product can drive.
+        kind: Option<Kind>,
+        /// The vendor identifier.
+        vendor_id: u32,
+        /// The device identifier.
+        device_id: u32,
+        /// Dedicated device memory in bytes.
+        dedicated_bytes: u64,
+        /// Shared system memory in bytes.
+        shared_bytes: u64,
+        /// Whether the adapter is integrated with the system.
+        is_integrated: bool,
+        /// Whether the adapter carries graphics compute.
+        compute: bool,
+        /// The engines a machine-learning operator may be dispatched to.
+        engines: Vec<MlEngine>,
+    }
+
+    /// The facts the system reports for one adapter.
+    ///
+    /// # Safety
+    /// The adapter must be a live adapter pointer.
+    unsafe fn facts(adapter: *mut c_void) -> Facts {
+        let identity = identity(adapter);
+        let name = driver_description(adapter).unwrap_or_else(|| identity.clone());
+        let is_npu = attribute_supported(adapter, &ATTRIBUTE_NPU);
+        let is_gpu = attribute_supported(adapter, &ATTRIBUTE_GPU);
+        let is_hardware = read_property::<u8>(adapter, PROPERTY_IS_HARDWARE)
+            .map(|value| value != 0)
+            .unwrap_or(true);
+        let kind = match (is_hardware, is_npu, is_gpu) {
+            (true, true, _) => Some(Kind::Npu),
+            (true, false, true) => Some(Kind::Gpu),
+            _ => None,
+        };
+        let parts = read_property::<HardwareIdParts>(adapter, PROPERTY_HARDWARE_ID_PARTS);
+        Facts {
+            identity,
+            name,
+            kind,
+            vendor_id: parts.map(|parts| parts.vendor_id).unwrap_or(0),
+            device_id: parts.map(|parts| parts.device_id).unwrap_or(0),
+            dedicated_bytes: read_property::<u64>(adapter, PROPERTY_DEDICATED_ADAPTER_MEMORY).unwrap_or(0),
+            shared_bytes: read_property::<u64>(adapter, PROPERTY_SHARED_SYSTEM_MEMORY).unwrap_or(0),
+            is_integrated: read_property::<u8>(adapter, PROPERTY_IS_INTEGRATED)
+                .map(|value| value != 0)
+                .unwrap_or(false),
+            compute: attribute_supported(adapter, &ATTRIBUTE_D3D12_CORE_COMPUTE),
+            engines: ml_engines(adapter),
+        }
+    }
+
+    /// The accelerators the operating system reports.
+    pub(super) fn accelerators() -> Vec<Accelerator> {
+        let Some(factory) = adapter_factory() else {
+            return Vec::new();
+        };
+        let Some(list) = adapter_list(&factory, false) else {
+            // SAFETY: the factory reference this probe holds is dropped.
+            unsafe { release(factory.pointer) };
+            return Vec::new();
+        };
+        // The machine-learning workload list names the adapters that carry
+        // machine-learning operators.
+        let machine_learning = if factory.workload_lists {
+            match adapter_list(&factory, true) {
+                Some(workload_list) => {
+                    let identities = identities(adapters(workload_list));
+                    // SAFETY: the list reference this probe holds is dropped.
+                    unsafe { release(workload_list) };
+                    identities
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        // The system's own orderings: the compute preference and the power
+        // preference it ranks the adapters under.
+        let high_performance = sorted_identities(list, PREFERENCE_HIGH_PERFORMANCE);
+        let minimum_power = sorted_identities(list, PREFERENCE_MINIMUM_POWER);
+        let mut out = Vec::new();
+        for adapter in adapters(list) {
+            // SAFETY: the adapter is a live adapter pointer.
+            let facts = unsafe { facts(adapter) };
+            // SAFETY: the reference this probe holds is dropped.
+            unsafe { release(adapter) };
+            let Some(kind) = facts.kind else {
+                continue;
+            };
+            let preference = match (
+                high_performance.first() == Some(&facts.identity),
+                minimum_power.first() == Some(&facts.identity),
+            ) {
+                (true, false) => ComputePreference::HighPerformance,
+                (false, true) => ComputePreference::MinimumPower,
+                (true, true) => ComputePreference::HighPerformance,
+                (false, false) => ComputePreference::Unspecified,
+            };
+            let ml = if machine_learning
+                .iter()
+                .any(|identity| identity == &facts.identity)
+            {
+                Some(MlDispatch {
+                    engines: facts.engines,
+                })
+            } else {
+                None
+            };
+            out.push(Accelerator {
+                device: Device {
+                    kind,
+                    name: facts.name,
+                    path: facts.identity,
+                },
+                vendor_id: facts.vendor_id,
+                device_id: facts.device_id,
+                device_bytes: facts.dedicated_bytes,
+                shared_bytes: facts.shared_bytes,
+                unified: facts.is_integrated && facts.shared_bytes > 0,
+                compute: facts.compute,
+                preference,
+                ml,
+            });
+        }
+        // SAFETY: the list and factory references this probe holds are dropped.
+        unsafe {
+            release(list);
+            release(factory.pointer);
+        }
+        out
+    }
 }
