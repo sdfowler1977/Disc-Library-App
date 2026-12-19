@@ -1,3 +1,4 @@
+mod output_audit;
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod restore_presets;
 mod upscale_rust;
