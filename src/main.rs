@@ -117,6 +117,8 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {
         println!("{}", smart_crop::cli(&a).unwrap_or_default());
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {
         match subtitles_chapters::cli(&a) {
             Ok(s) => println!("{s}"),
