@@ -12,6 +12,7 @@ mod library;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod series;
+mod subtitles_chapters;
 #[allow(dead_code)] mod sr_engine;
 mod detail;
 mod disc;
@@ -59,6 +60,16 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {
         println!("{}", autopilot::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {
+        match subtitles_chapters::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--snapshot") {
