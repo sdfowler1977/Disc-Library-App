@@ -696,7 +696,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     }
     let fps = settings.basic.fps.clamp(5, 60);
     let keep_awake = settings.basic.keep_screen_awake;
-    let encoder = settings.advanced.encoder;
+    let encoder = settings.studio.encoder;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
     let stop_c = stop.clone();

@@ -1,6 +1,6 @@
 //! The single upscaling path both capture modes share.
 //!
-//! A Basic-mode recording and an Advanced-mode composited scene frame go
+//! A Basic-mode recording and an Studio-mode composited scene frame go
 //! through exactly the same hook: plan the target dimensions, convert the
 //! frame to RGB24, run the configured neural model when one is loaded or the
 //! built-in bicubic resize otherwise, and convert back to BGRA. No mode gets

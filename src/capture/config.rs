@@ -23,7 +23,7 @@ pub enum MonitorFocus {
     Index(u16),
 }
 
-/// Which encoder family the Advanced mode prefers.
+/// Which encoder family the Studio mode prefers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EncoderPreference {
     /// Use whatever the operating system offers, hardware first.
@@ -115,9 +115,9 @@ impl Default for BasicSettings {
     }
 }
 
-/// Studio, streaming and device choices for the Advanced mode.
+/// Studio, streaming and device choices for the Studio mode.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AdvancedSettings {
+pub struct StudioSettings {
     pub fps: u32,
     pub record: bool,
     pub stream_endpoint: String,
@@ -129,13 +129,14 @@ pub struct AdvancedSettings {
     pub upscale_target: Option<u32>,
     pub camera_effects: bool,
     pub mic_effects: bool,
-    /// DeckLink/AJA SDI device selection; empty means the first supported device.
+    /// SDI device selection by the name the driver reports; empty means the
+    /// first supported device.
     pub sdi_device: String,
     pub sdi_timecode: bool,
     pub sdi_key_fill: bool,
 }
 
-impl Default for AdvancedSettings {
+impl Default for StudioSettings {
     fn default() -> Self {
         Self {
             fps: 30,
@@ -160,7 +161,7 @@ impl Default for AdvancedSettings {
 pub struct EngineSettings {
     pub ai_enabled: bool,
     pub basic: BasicSettings,
-    pub advanced: AdvancedSettings,
+    pub studio: StudioSettings,
 }
 
 impl Default for EngineSettings {
@@ -168,7 +169,7 @@ impl Default for EngineSettings {
         Self {
             ai_enabled: true,
             basic: BasicSettings::default(),
-            advanced: AdvancedSettings::default(),
+            studio: StudioSettings::default(),
         }
     }
 }
@@ -213,7 +214,7 @@ impl EngineSettings {
         if let Some(target) = b.upscale_target {
             out.push_str(&format!("cap.basic.upscale={target}\n"));
         }
-        let a = &self.advanced;
+        let a = &self.studio;
         out.push_str(&format!("cap.adv.fps={}\n", a.fps));
         out.push_str(&format!("cap.adv.record={}\n", a.record));
         if !a.stream_endpoint.is_empty() {
@@ -270,27 +271,27 @@ impl EngineSettings {
                     self.basic.max_minutes = v.parse().unwrap_or(self.basic.max_minutes)
                 }
                 "cap.basic.upscale" => self.basic.upscale_target = v.parse().ok(),
-                "cap.adv.fps" => self.advanced.fps = v.parse().unwrap_or(self.advanced.fps),
-                "cap.adv.record" => self.advanced.record = parse_truthy(v),
-                "cap.adv.endpoint" => self.advanced.stream_endpoint = v.to_owned(),
-                "cap.adv.encoder" => self.advanced.encoder = EncoderPreference::parse(v),
+                "cap.adv.fps" => self.studio.fps = v.parse().unwrap_or(self.studio.fps),
+                "cap.adv.record" => self.studio.record = parse_truthy(v),
+                "cap.adv.endpoint" => self.studio.stream_endpoint = v.to_owned(),
+                "cap.adv.encoder" => self.studio.encoder = EncoderPreference::parse(v),
                 "cap.adv.video_kbps" => {
-                    self.advanced.video_bitrate_kbps =
-                        v.parse().unwrap_or(self.advanced.video_bitrate_kbps)
+                    self.studio.video_bitrate_kbps =
+                        v.parse().unwrap_or(self.studio.video_bitrate_kbps)
                 }
                 "cap.adv.audio_kbps" => {
-                    self.advanced.audio_bitrate_kbps =
-                        v.parse().unwrap_or(self.advanced.audio_bitrate_kbps)
+                    self.studio.audio_bitrate_kbps =
+                        v.parse().unwrap_or(self.studio.audio_bitrate_kbps)
                 }
                 "cap.adv.output_height" => {
-                    self.advanced.output_height = v.parse().unwrap_or(self.advanced.output_height)
+                    self.studio.output_height = v.parse().unwrap_or(self.studio.output_height)
                 }
-                "cap.adv.upscale" => self.advanced.upscale_target = v.parse().ok(),
-                "cap.adv.camera_effects" => self.advanced.camera_effects = parse_truthy(v),
-                "cap.adv.mic_effects" => self.advanced.mic_effects = parse_truthy(v),
-                "cap.adv.sdi_device" => self.advanced.sdi_device = v.to_owned(),
-                "cap.adv.sdi_timecode" => self.advanced.sdi_timecode = parse_truthy(v),
-                "cap.adv.sdi_key_fill" => self.advanced.sdi_key_fill = parse_truthy(v),
+                "cap.adv.upscale" => self.studio.upscale_target = v.parse().ok(),
+                "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
+                "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
+                "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
+                "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
+                "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
                 _ => {}
             }
         }
@@ -299,7 +300,7 @@ impl EngineSettings {
     /// Refuse values the engine cannot honour, so a broken or hand-edited
     /// file surfaces as a clear message instead of a bad frame later.
     pub fn validate(&self) -> R<()> {
-        for (mode, fps) in [("basic", self.basic.fps), ("advanced", self.advanced.fps)] {
+        for (mode, fps) in [("basic", self.basic.fps), ("studio", self.studio.fps)] {
             if !(5..=60).contains(&fps) {
                 return Err(format!("The {mode} capture rate must be between 5 and 60 fps"));
             }
@@ -317,18 +318,18 @@ impl EngineSettings {
             return Err("The silence timeout must be at most 3600 seconds".into());
         }
         validate_upscale("basic", self.basic.upscale_target)?;
-        validate_upscale("advanced", self.advanced.upscale_target)?;
-        if !(240..=4_320).contains(&self.advanced.output_height) || self.advanced.output_height % 2 != 0
+        validate_upscale("studio", self.studio.upscale_target)?;
+        if !(240..=4_320).contains(&self.studio.output_height) || self.studio.output_height % 2 != 0
         {
             return Err("The studio output height must be an even number between 240 and 4320".into());
         }
-        if !(500..=100_000).contains(&self.advanced.video_bitrate_kbps) {
+        if !(500..=100_000).contains(&self.studio.video_bitrate_kbps) {
             return Err("The video bitrate must be between 500 and 100000 kbps".into());
         }
-        if !(32..=512).contains(&self.advanced.audio_bitrate_kbps) {
+        if !(32..=512).contains(&self.studio.audio_bitrate_kbps) {
             return Err("The audio bitrate must be between 32 and 512 kbps".into());
         }
-        let endpoint = self.advanced.stream_endpoint.trim();
+        let endpoint = self.studio.stream_endpoint.trim();
         if !endpoint.is_empty()
             && !(endpoint.starts_with("rtmp://")
                 || endpoint.starts_with("rtmps://")
@@ -362,7 +363,7 @@ mod tests {
         assert!(settings.ai_enabled);
         assert!(settings.basic.auto_start && settings.basic.auto_stop);
         assert_eq!(settings.basic.focus, MonitorFocus::AutoDetect);
-        assert_eq!(settings.advanced.encoder, EncoderPreference::Auto);
+        assert_eq!(settings.studio.encoder, EncoderPreference::Auto);
     }
 
     #[test]
@@ -387,22 +388,22 @@ mod tests {
         assert!(s.validate().is_err());
         s.basic.upscale_target = Some(2_160);
         assert!(s.validate().is_ok());
-        s.advanced.output_height = 1_081;
+        s.studio.output_height = 1_081;
         assert!(s.validate().is_err());
-        s.advanced.output_height = 1_080;
-        s.advanced.video_bitrate_kbps = 100;
+        s.studio.output_height = 1_080;
+        s.studio.video_bitrate_kbps = 100;
         assert!(s.validate().is_err());
-        s.advanced.video_bitrate_kbps = 8_000;
-        s.advanced.audio_bitrate_kbps = 10;
+        s.studio.video_bitrate_kbps = 8_000;
+        s.studio.audio_bitrate_kbps = 10;
         assert!(s.validate().is_err());
-        s.advanced.audio_bitrate_kbps = 192;
-        s.advanced.stream_endpoint = "http://example.invalid/live".into();
+        s.studio.audio_bitrate_kbps = 192;
+        s.studio.stream_endpoint = "http://example.invalid/live".into();
         assert!(s.validate().is_err());
         for good in ["rtmp://localhost/live", "rtmps://localhost/live", "srt://localhost:1234"] {
-            s.advanced.stream_endpoint = good.into();
+            s.studio.stream_endpoint = good.into();
             assert!(s.validate().is_ok(), "{good} should validate");
         }
-        s.advanced.stream_endpoint = String::new();
+        s.studio.stream_endpoint = String::new();
         assert!(s.validate().is_ok());
     }
 
@@ -419,19 +420,19 @@ mod tests {
         s.basic.silent_seconds = 30;
         s.basic.max_minutes = 90;
         s.basic.upscale_target = Some(1_440);
-        s.advanced.fps = 60;
-        s.advanced.record = false;
-        s.advanced.stream_endpoint = "srt://stream.example:1234".into();
-        s.advanced.encoder = EncoderPreference::Hardware;
-        s.advanced.video_bitrate_kbps = 12_000;
-        s.advanced.audio_bitrate_kbps = 256;
-        s.advanced.output_height = 2_160;
-        s.advanced.upscale_target = Some(4_320);
-        s.advanced.camera_effects = false;
-        s.advanced.mic_effects = false;
-        s.advanced.sdi_device = "decklink-0".into();
-        s.advanced.sdi_timecode = false;
-        s.advanced.sdi_key_fill = false;
+        s.studio.fps = 60;
+        s.studio.record = false;
+        s.studio.stream_endpoint = "srt://stream.example:1234".into();
+        s.studio.encoder = EncoderPreference::Hardware;
+        s.studio.video_bitrate_kbps = 12_000;
+        s.studio.audio_bitrate_kbps = 256;
+        s.studio.output_height = 2_160;
+        s.studio.upscale_target = Some(4_320);
+        s.studio.camera_effects = false;
+        s.studio.mic_effects = false;
+        s.studio.sdi_device = "sdi-0".into();
+        s.studio.sdi_timecode = false;
+        s.studio.sdi_key_fill = false;
         assert!(s.validate().is_ok());
 
         let lines = s.serialize_lines();

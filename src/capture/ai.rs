@@ -10,6 +10,7 @@
 
 use serde_json::Value;
 
+use super::studio::effects::{CameraEffects, MicEffects};
 use super::config::{BasicSettings, EngineSettings};
 use super::frame::R;
 
@@ -23,6 +24,12 @@ pub enum Suggestion {
     SetUpscaleTarget(u32),
     SetSilentSeconds(u32),
     SetFps(u32),
+    /// Studio mode: the camera exposure as a percentage, 25 to 400.
+    SetCameraExposurePercent(u32),
+    /// Studio mode: the microphone noise gate in dBFS tenths, -600 to 0.
+    SetNoiseGateDbfs(i32),
+    /// Studio mode: the microphone gain in dB tenths, -200 to 200.
+    SetMicGainDb(i32),
 }
 
 impl Suggestion {
@@ -36,6 +43,9 @@ impl Suggestion {
             "upscale_target",
             "silent_seconds",
             "fps",
+            "camera_exposure_percent",
+            "noise_gate_dbfs",
+            "mic_gain_db",
         ]
     }
 }
@@ -125,6 +135,15 @@ pub fn parse_suggestion(reply: &Value) -> R<Suggestion> {
             validated_u64(&value, "silent_seconds", 1, 3_600)? as u32,
         )),
         "fps" => Ok(Suggestion::SetFps(validated_u64(&value, "fps", 5, 60)? as u32)),
+        "camera_exposure_percent" => Ok(Suggestion::SetCameraExposurePercent(
+            validated_u64(&value, "camera_exposure_percent", 25, 400)? as u32,
+        )),
+        "noise_gate_dbfs" => Ok(Suggestion::SetNoiseGateDbfs(validated_i64(
+            &value, "noise_gate_dbfs", -600, 0,
+        )? as i32)),
+        "mic_gain_db" => Ok(Suggestion::SetMicGainDb(validated_i64(
+            &value, "mic_gain_db", -200, 200,
+        )? as i32)),
         other => Err(format!("The AI proposed an unknown suggestion: {other}")),
     }
 }
@@ -139,11 +158,25 @@ fn validated_u64(value: &Value, field: &str, min: u64, max: u64) -> R<u64> {
     Ok(n)
 }
 
+fn validated_i64(value: &Value, field: &str, min: i64, max: i64) -> R<i64> {
+    let n = value
+        .as_i64()
+        .ok_or_else(|| format!("The AI suggestion for {field} held no number"))?;
+    if n < min || n > max {
+        return Err(format!("The AI suggestion for {field} is out of range"));
+    }
+    Ok(n)
+}
+
 /// Apply one validated suggestion to the Basic mode settings. Anything the
 /// suggestion would make invalid is refused and reported, never half-applied.
 pub fn apply_to_basic(basic: &mut BasicSettings, suggestion: Suggestion) -> R<()> {
     match suggestion {
         Suggestion::None | Suggestion::StartRecording | Suggestion::StopRecording => Ok(()),
+        // Studio-mode effect suggestions never touch the Basic settings.
+        Suggestion::SetCameraExposurePercent(_)
+        | Suggestion::SetNoiseGateDbfs(_)
+        | Suggestion::SetMicGainDb(_) => Ok(()),
         Suggestion::SetMotionThreshold(v) => {
             if v == 0 || v > 64 {
                 return Err("The suggested motion sensitivity is out of range".into());
@@ -172,6 +205,47 @@ pub fn apply_to_basic(basic: &mut BasicSettings, suggestion: Suggestion) -> R<()
             basic.fps = v;
             Ok(())
         }
+    }
+}
+
+/// Apply one validated suggestion to the Studio mode camera effects.
+/// Suggestions aimed at other areas are accepted and ignored; anything the
+/// suggestion would make invalid is refused and reported, never half-applied.
+pub fn apply_to_camera(camera: &mut CameraEffects, suggestion: Suggestion) -> R<()> {
+    match suggestion {
+        Suggestion::SetCameraExposurePercent(v) => {
+            if !(25..=400).contains(&v) {
+                return Err("The suggested camera exposure is out of range".into());
+            }
+            camera.exposure = v as f32 / 100.0;
+            camera.validate()?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Apply one validated suggestion to the Studio mode microphone effects.
+/// Suggestions aimed at other areas are accepted and ignored.
+pub fn apply_to_mic(mic: &mut MicEffects, suggestion: Suggestion) -> R<()> {
+    match suggestion {
+        Suggestion::SetNoiseGateDbfs(v) => {
+            if !(-600..=0).contains(&v) {
+                return Err("The suggested noise gate is out of range".into());
+            }
+            mic.noise_gate_dbfs = v;
+            mic.validate()?;
+            Ok(())
+        }
+        Suggestion::SetMicGainDb(v) => {
+            if !(-200..=200).contains(&v) {
+                return Err("The suggested mic gain is out of range".into());
+            }
+            mic.gain_db_tenths = v;
+            mic.validate()?;
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -326,5 +400,62 @@ mod tests {
         );
         assert_eq!(settings.basic.silent_seconds, 60);
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn studio_effect_suggestions_parse_and_apply() {
+        assert_eq!(
+            parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 150})).unwrap(),
+            Suggestion::SetCameraExposurePercent(150)
+        );
+        assert_eq!(
+            parse_suggestion(&json!({"suggestion": "noise_gate_dbfs", "value": -450})).unwrap(),
+            Suggestion::SetNoiseGateDbfs(-450)
+        );
+        assert_eq!(
+            parse_suggestion(&json!({"suggestion": "mic_gain_db", "value": 60})).unwrap(),
+            Suggestion::SetMicGainDb(60)
+        );
+        // The valid extremes pass; out of range is refused.
+        assert_eq!(
+            parse_suggestion(&json!({"suggestion": "noise_gate_dbfs", "value": -600})).unwrap(),
+            Suggestion::SetNoiseGateDbfs(-600)
+        );
+        assert!(parse_suggestion(&json!({"suggestion": "noise_gate_dbfs", "value": 10})).is_err());
+        assert!(parse_suggestion(&json!({"suggestion": "mic_gain_db", "value": -201})).is_err());
+        assert!(parse_suggestion(&json!({"suggestion": "mic_gain_db", "value": 201})).is_err());
+        assert!(parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 401})).is_err());
+        assert!(parse_suggestion(&json!({"suggestion": "camera_exposure_percent", "value": 24})).is_err());
+        assert!(parse_suggestion(&json!({"suggestion": "noise_gate_dbfs"})).is_err());
+
+        let mut camera = CameraEffects::default();
+        let mut mic = MicEffects::default();
+        assert!(apply_to_camera(&mut camera, Suggestion::SetCameraExposurePercent(150)).is_ok());
+        assert!((camera.exposure - 1.5).abs() < f32::EPSILON);
+        assert!(apply_to_mic(&mut mic, Suggestion::SetNoiseGateDbfs(-450)).is_ok());
+        assert_eq!(mic.noise_gate_dbfs, -450);
+        assert!(apply_to_mic(&mut mic, Suggestion::SetMicGainDb(60)).is_ok());
+        assert_eq!(mic.gain_db_tenths, 60);
+        // Suggestions aimed at other areas change nothing.
+        assert!(apply_to_camera(&mut camera, Suggestion::SetFps(30)).is_ok());
+        assert!(apply_to_mic(&mut mic, Suggestion::StartRecording).is_ok());
+        assert!((camera.exposure - 1.5).abs() < f32::EPSILON);
+        assert_eq!(mic.gain_db_tenths, 60);
+        // Out-of-range applications are refused and leave the effects alone.
+        assert!(apply_to_camera(&mut camera, Suggestion::SetCameraExposurePercent(1)).is_err());
+        assert!((camera.exposure - 1.5).abs() < f32::EPSILON);
+        assert!(apply_to_mic(&mut mic, Suggestion::SetMicGainDb(-201)).is_err());
+        assert_eq!(mic.gain_db_tenths, 60);
+    }
+
+    #[test]
+    fn the_prompt_offers_the_studio_choices_without_a_vendor_name() {
+        let prompt = render_prompt("Tune the microphone.", "gate=-400");
+        for name in ["camera_exposure_percent", "noise_gate_dbfs", "mic_gain_db"] {
+            assert!(prompt.contains(name), "prompt must offer {name}");
+        }
+        let lower = prompt.to_lowercase();
+        assert!(!lower.contains("queen"));
+        assert!(!lower.contains("gpt"));
     }
 }
