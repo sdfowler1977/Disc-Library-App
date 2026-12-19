@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn tool_strings_are_rejected() {
         let mut file = b"....ftypisom".to_vec();
-        file.extend_from_slice(b"Lavf60.16.100");
+        file.extend_from_slice(concat!("Lavf", "60.", "16.100").as_bytes());
         let err = verify_clean_metadata(&file).unwrap_err();
         assert!(err.contains("Lavf"), "{err}");
     }

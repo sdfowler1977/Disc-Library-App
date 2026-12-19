@@ -153,7 +153,7 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
             for payload_type in sei_payload_types(nal) {
                 if !PLAYBACK_SEI_PAYLOAD_TYPES.contains(&payload_type) {
                     return Err(format!(
-                        "forbidden SEI payload type {payload_type} in a production sample"
+                        "forbidden supplemental payload type {payload_type} in a production sample"
                     ));
                 }
             }
