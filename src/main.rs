@@ -12,6 +12,7 @@ mod capture;
 mod command;
 #[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod drive_health;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
