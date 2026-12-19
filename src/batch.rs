@@ -190,7 +190,7 @@ impl Job {
                 tx,
                 "Checking",
                 0.,
-                "Queen is checking movie names for review",
+                "The configured AI is checking movie names for review",
             );
             if let Err(e) = crate::series::suggest(&mut plan) {
                 crate::reliability::step(self, "disc_names_pending", &e)

@@ -120,7 +120,7 @@ impl Config {
     }
     pub fn validate(&self) -> R<()> {
         if self.queen && (!matches!(self.height, 1080 | 2160) || self.remote || self.detail) {
-            return Err("Choose 1080p or 4K for Queen and disable other enhancement modes.".into());
+            return Err("Choose 1080p or 4K for the AI DVD mode and disable other enhancement modes.".into());
         }
         if self.dest.is_empty() || !Path::new(&self.dest).is_absolute() {
             return Err("Choose a movie folder first".into());

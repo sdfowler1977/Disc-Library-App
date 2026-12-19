@@ -148,7 +148,7 @@ impl Job {
             .drive
             .clone()
             .filter(|d| d.kind == "DVD")
-            .ok_or("Queen mode requires a mounted movie DVD. Use Adaptive for a file.")?;
+            .ok_or("The AI DVD mode requires a mounted movie DVD. Use Adaptive for a file.")?;
         self.name = clean(&self.name);
         if self.name.is_empty() && self.manual.load(Ordering::Relaxed) {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
@@ -548,13 +548,13 @@ impl Job {
                         encoding=true;
                     }
                     let note = if timing { "Encoding from the verified DVD timeline" }
-                        else if software { "Software encoding with Queen settings" }
-                        else { "Applying the RLLM Queen restoration plan" };
+                        else if software { "Software encoding with the AI restoration settings" }
+                        else { "Applying the AI restoration plan" };
                     let encoder=fs::read_to_string(job.join("encoder.txt")).unwrap_or_default();
                     let label=if encoder.is_empty(){note.to_string()}else{format!("{encoder} · {note}")};
                     self.event(tx, "Converting", fraction(job,"convert.txt",self.expected*1000), &label);
                 } else if job.join("timeline.checked").exists() {
-                    self.event(tx, "Checking", 0., "Timing checked · Preparing Queen settings");
+                    self.event(tx, "Checking", 0., "Timing checked · Preparing AI restoration settings");
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -660,7 +660,7 @@ impl Job {
             cfg,
             &source,
             &format!(
-                "{}  ·  {}p  ·  RLLM Queen  ·  Stereo + original Dolby",
+                "{}  ·  {}p  ·  AI restoration  ·  Stereo + original Dolby",
                 if receipt["selection"]["wide"] == true {
                     "16:9"
                 } else {

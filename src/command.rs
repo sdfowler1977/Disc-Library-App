@@ -16,7 +16,7 @@ pub fn cli(a: &[String]) -> R<String> {
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
         let cfg=Config::load();cfg.validate()?;
-        if !cfg.queen || !j.drive.as_ref().is_some_and(|d|d.kind=="DVD" && !d.key.is_empty() && drives().contains(d)){return Err("Insert the original DVD in Queen mode".into())}
+        if !cfg.queen || !j.drive.as_ref().is_some_and(|d|d.kind=="DVD" && !d.key.is_empty() && drives().contains(d)){return Err("Insert the original DVD in the AI DVD mode".into())}
         j.trigger="retry";
         let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,true);
         let mut last=None;

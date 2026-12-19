@@ -39,10 +39,10 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => (),
                 r => {
                     self.lib.queen = None;
-                    match r.unwrap_or_else(|_| Err("Queen stopped.".into())) {
+                    match r.unwrap_or_else(|_| Err("The AI review stopped.".into())) {
                         Ok(d) => {
                             self.lib.disc = d;
-                            self.lib.note = "Check Queen's suggestions before starting.".into()
+                            self.lib.note = "Check the AI suggestions before starting.".into()
                         }
                         Err(e) => self.lib.note = e,
                     }
@@ -72,7 +72,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.lib.waiting = Some(rx);
         self.lib.note = match mode.as_str() {
-            "queen" => "Queen is checking title names…",
+            "queen" => "The configured AI is checking title names…",
             "apply" | "undo" => "Updating files and move history…",
             _ => "Checking video files…",
         }
@@ -86,7 +86,7 @@ impl App {
                     ),
                     "undo" => format!("Restored {} files.", crate::library::undo(&s)?),
                     "queen" => {
-                        "Queen suggestions start unchecked. Select the groups you want.".into()
+                        "AI suggestions start unchecked. Select the groups you want.".into()
                     }
                     _ => "Review the proposed moves below. Files are never replaced.".into(),
                 };
@@ -235,7 +235,7 @@ impl App {
             "import" => {
                 let i = selected.ok_or("Choose the disc")?;
                 if !self.cfg.queen || self.cfg != self.edit {
-                    return Err("Choose Queen and apply your settings first.".into());
+                    return Err("Choose the AI DVD mode and apply your settings first.".into());
                 }
                 self.jobs[i].approve_plan(d, &self.cfg)?;
                 self.title = clean(&self.jobs[i].title());
@@ -248,7 +248,7 @@ impl App {
             "suggest" => {
                 let (tx, rx) = mpsc::channel();
                 self.lib.queen = Some(rx);
-                self.lib.note = "Queen is checking the disc label and runtimes…".into();
+                self.lib.note = "The configured AI is checking the disc label and runtimes…".into();
                 let mut copy = d.clone();
                 thread::spawn(move || {
                     let _ = tx.send(crate::series::suggest(&mut copy).map(|_| copy));
@@ -689,7 +689,7 @@ impl App {
                 114,
                 38,
                 "lib:suggest",
-                "Ask Queen",
+                "Ask AI",
                 0,
             );
             self.btn(
@@ -767,7 +767,7 @@ impl App {
                 152,
                 36,
                 "lib:queen",
-                "Ask Queen",
+                "Ask AI",
                 0,
             );
             let count = self.lib.plan.changes.iter().filter(|x| x.enabled).count();
@@ -837,7 +837,7 @@ impl App {
                         x + span / 2,
                         y + 5,
                         span / 2,
-                        &format!("{}→  {}", if ai { "Queen  " } else { "" }, dest.display()),
+                        &format!("{}→  {}", if ai { "AI  " } else { "" }, dest.display()),
                         14,
                         false,
                         if ai { AMBER } else { SOFT },

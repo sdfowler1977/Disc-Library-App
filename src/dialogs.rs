@@ -96,7 +96,7 @@ impl App {
             let q=self.edit.quality;
             if self.edit.remote && self.edit.ai!="@paired"{
                 c.txt(x,t+98,s,"The exchange workflow sets its own final bitrate and filters.",16,true,WHITE);
-                c.txt(x,t+136,s,"Choose Standard, Adaptive or Queen to use local quality controls.",15,false,SOFT);
+                c.txt(x,t+136,s,"Choose Standard, Adaptive or AI DVD to use local quality controls.",15,false,SOFT);
                 self.btn(c,x+s-125,t+436,125,42,"close","Back",1);
                 return
             }

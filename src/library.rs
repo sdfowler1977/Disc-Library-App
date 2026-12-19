@@ -465,7 +465,7 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
     if ask && singles.len() > 1 {
         if singles.len() > 600 {
             return Err(
-                "Choose a smaller movie directory for Queen (600 titles per review).".into(),
+                "Choose a smaller movie directory for the AI review (600 titles per review).".into(),
             );
         }
         let titles = singles
@@ -512,7 +512,7 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
         }
         if plan.changes.len() == n {
             plan.issues
-                .push("Queen found no additional confirmed sequels.".into())
+                .push("The configured AI found no additional confirmed sequels.".into())
         }
     }
     Ok(plan)

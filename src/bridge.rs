@@ -314,13 +314,13 @@ impl App for Desktop {
  tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b"),
  tool("request_upscale","Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.","upload_id height:n title? engine?:adaptive|realesrgan|exchange device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("disc_programs","List programs for a DVD set, names, chapter counts and verified output IDs for validate_output and download_video.","job_id"),
- tool("review_job","Confirm or retry a job. For multi-title Queen DVD review, pass programs as a JSON string with tv (boolean), show, season, first, and items in order. Each item specifies title (listed number), name for a film, optional ranges such as 1-3,4-6. Omitted titles are skipped.","job_id title? feature?:n upload_id? programs?"),
+ tool("review_job","Confirm or retry a job. For multi-title AI DVD review, pass programs as a JSON string with tv (boolean), show, season, first, and items in order. Each item specifies title (listed number), name for a film, optional ranges such as 1-3,4-6. Omitted titles are skipped.","job_id title? feature?:n upload_id? programs?"),
  tool("dvd_recovery_info","Read gap locations, approximate times and official clip search queries for an incomplete DVD. A web-enabled agent can use the queries to look for matching scenes.","job_id"),
  tool("disc_reliability","Read per-disc automation totals and recurring failure categories without paths, titles or tokens.",""),
  tool("get_configuration","Inspect applied settings without reading secrets or directory paths.",""),
  tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?:cpu|cuda:0|cuda:1"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
- tool("plan_dvd_restoration","Ask local RLLM Queen for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
+ tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.","")
  ]
     }
@@ -470,11 +470,11 @@ impl App for Desktop {
                 if c.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && !x["feature"].is_null()
                 {
                     return Err(
-                        "Queen follows Play on a mounted DVD. Omit the feature override.".into(),
+                        "The AI DVD mode follows Play on a mounted DVD. Omit the feature override.".into(),
                     );
                 }
                 if k=="review_job" && j.batch_file().is_file(){
-                    if !c.queen||j.drive.is_none(){return Err("DVD sets require Queen and the original drive.".into())}
+                    if !c.queen||j.drive.is_none(){return Err("DVD sets require the AI DVD mode and the original drive.".into())}
                     if let Some(spec)=x["programs"].as_str(){j.review_programs(spec,&c)?}
                     else if j.pending_batch().is_some(){return Err("Use disc_programs first. Include programs when reviewing this disc.".into())}
                 }

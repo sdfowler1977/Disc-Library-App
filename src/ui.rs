@@ -220,7 +220,7 @@ impl App {
     }
     fn open_dvd_menu(&mut self, details:bool)->R<()>{
         if !self.cfg.queen || self.cfg!=self.edit {
-            return Err("Choose Queen and apply your settings to use the DVD menu.".into());
+            return Err("Choose the AI DVD mode and apply your settings to use the DVD menu.".into());
         }
         self.cfg.validate()?;
         let d=if details {
@@ -1007,7 +1007,7 @@ impl App {
         } else {
             self.edit.detail as usize
         };
-        for (i, s) in ["Standard", "Adaptive", "AI worker", "Queen"].iter().enumerate() {
+        for (i, s) in ["Standard", "Adaptive", "AI worker", "AI DVD"].iter().enumerate() {
             self.btn(
                 c,
                 x + i as i32 * 86,
@@ -1027,7 +1027,7 @@ impl App {
                 "Resize without extra sharpening.",
                 "Learn a detail filter from the current film.",
                 "Uses your selected worker in Connections.",
-                "DVD Play  /  Qwen via RLLM",
+                "DVD Play  /  configured AI",
             ][mode],
             13,
             false,

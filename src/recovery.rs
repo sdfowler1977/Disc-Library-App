@@ -612,7 +612,7 @@ impl Job {
         let key = drive.as_ref().map(|d| d.key.as_str()).unwrap_or("folder");
         let dir = self.local().join("recovery");
         if dir.join("queen.json").exists() {
-            return Err("Use Queen for this recovery or start a new job".into());
+            return Err("Use the AI DVD mode for this recovery or start a new job".into());
         }
         let path = self.rescue(tx, t, key, &dir, drive.as_ref())?;
         if let Some(path) = path {
