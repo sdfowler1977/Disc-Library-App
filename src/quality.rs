@@ -94,6 +94,9 @@ pub fn encode(
         tags: crate::media_pipeline::MediaTags::default(),
         chapters: Vec::new(),
         cleanup,
+        deinterlace: None,
+        resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+        frame_rate: None,
         detail: detail && !q.grain(),
         progress: &mut progress,
     };
