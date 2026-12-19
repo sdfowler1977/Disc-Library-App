@@ -641,8 +641,7 @@ fn check_metadata_block(path: &str, line: usize, block: &str, provenance_keys: &
 /// Queen, model and company names forbidden in user-facing labels.
 const NEUTRAL_FORBIDDEN: &[&str] = &[
     "queen", "qwen", "claude", "gpt", "gemini", "llama", "minimax", "grok", "copilot", "deepseek",
-    "realesrgan", "rllm", "dazzle",
-        "host.dazzle.universal", "alibaba", "openai", "anthropic", "google", "microsoft",
+    "realesrgan", "rllm", "dazzle", "alibaba", "openai", "anthropic", "google", "microsoft",
     "nvidia", "amd", "intel", "meta", "amazon", "apple", "xai",
 ];
 
@@ -653,9 +652,9 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// id, an encoder technology value in the internal receipt, a scene search URL
 /// template, a test output directory name, planner peer setup wording, the peer
 /// connections tool output format, the MCP tool descriptions that carry the
-/// protocol engine vocabulary, and the design widget module's own forbidden
-/// label table entries and checker test inputs (data the label checker reads,
-/// never rendered).
+/// protocol engine vocabulary, and the design and studio widget modules' own
+/// forbidden label table entries and checker test inputs (data the label
+/// checker reads, never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
     // design_widgets.rs carries the forbidden-label table as data and feeds
@@ -687,6 +686,16 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     // rule has to name them to find them; none of them is drawn.
     "dazzle.source.v3",
     "dazzle.universal-host.v1",
+    // The studio binding's declarations are written against the universal
+    // host; the identifier is a protocol constant, never rendered in UI.
+    "host.dazzle.universal",
+    // The studio binding carries the same forbidden-token table as the
+    // design widget module and feeds one vendor-named title through its own
+    // label rule as a checker test input. The rule has to name them to find
+    // them; none of them is drawn.
+    "alibaba",
+    "copilot",
+    "Dazzle Studio Scenes",
     "dazzle",
     "gpt",
     "claude",
