@@ -1,0 +1,2153 @@
+//! Colour grading, cube look up tables and the scopes that measure a picture.
+//!
+//! Everything here is plain safe Rust over the standard library. There is no
+//! external program, no third party crate and no unsafe code, and the same
+//! picture always produces the same result whichever cores happen to be free.
+//!
+//! The module holds four things:
+//!
+//! - the picture itself, as three planes of sixteen bit samples, and the
+//!   three-way grading of it: a shadow wheel, a midtone wheel and a highlight
+//!   wheel, each of which owns one channel at a time;
+//! - the tone curves of a picture, one per channel and one for the luma, as
+//!   monotone paths through control points, and the hue, saturation and
+//!   luminance keyer that corrects the colours inside a range of its own;
+//! - the cube look up table: the standard table file format, read into a one
+//!   dimensional and a three dimensional grid, and sampled by tetrahedral
+//!   interpolation;
+//! - the scopes that measure a picture without changing it: the parade of the
+//!   three channels, the luma waveform, the vectorscope and the histogram.
+//!
+//! # Precision
+//!
+//! A sample is held at sixteen bits from the moment it enters the module to
+//! the moment it leaves it. Every stage carries its arithmetic in double
+//! precision and puts the result back on the sixteen bit grid once, at the
+//! end of the stage, so a picture that passes through several stages is
+//! rounded no more times than it has stages. Nothing in the module narrows a
+//! sample to eight bits on the way through, and the measurements the scopes
+//! take are taken on the sixteen bit samples, not on a narrowed copy.
+//!
+//! # Measurement against a published boundary
+//!
+//! Where the module needs a boundary it takes one from the standard rather
+//! than choosing one: the luma coefficients of the high definition range, the
+//! divisors that carry the difference signals to full scale, the edges of the
+//! legal video range and the edge of the square the difference signals live
+//! in are all published values or are derived from them. A count or a
+//! resolution that belongs to the display rather than to the picture is a
+//! setting the caller supplies, and the module states where each one comes
+//! from.
+
+use std::path::Path;
+
+/// The result of an operation that can fail.
+pub type R<T> = Result<T, String>;
+
+/// The largest value a sample of the internal plane carries.
+pub const PEAK: u16 = u16::MAX;
+
+/// The number of distinct values a sample of the internal plane carries.
+pub const LEVELS: usize = (u16::MAX as usize) + 1;
+
+/// The number of distinct values an eight bit sample carries.
+pub const EIGHT_BIT_LEVELS: usize = 256;
+
+/// The factor that carries an eight bit sample into the internal plane.
+///
+/// Two hundred and fifty seven is the factor that carries the whole of the
+/// eight bit range onto the whole of the sixteen bit range: the largest eight
+/// bit sample times this factor is the largest sixteen bit sample.
+pub const EIGHT_BIT_SCALE: u16 = 257;
+
+/// The luma coefficients of the high definition range.
+///
+/// These are the coefficients the standard publishes for the range. They do
+/// not sum to one by accident: they are the weights that turn a linear light
+/// into the luma a picture carries.
+pub const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
+/// The divisor that carries the red difference signal to full scale.
+///
+/// A difference signal is the difference between one channel and the luma,
+/// and the luma already carries part of that channel. Dividing by twice the
+/// part the channel does not carry puts a full scale primary of that channel
+/// at one half, which is the edge of the square the difference signals live
+/// in.
+pub const RED_DIFFERENCE_SCALE: f64 = 2.0 * (1.0 - LUMA_WEIGHTS[0]);
+
+/// The divisor that carries the blue difference signal to full scale.
+pub const BLUE_DIFFERENCE_SCALE: f64 = 2.0 * (1.0 - LUMA_WEIGHTS[2]);
+
+/// The edge of the square the difference signals live in.
+///
+/// A primary at full scale lands exactly on this edge, because a difference
+/// signal is divided by twice the part of the luma its own primary does not
+/// carry. The square is therefore the boundary of what the space can produce
+/// and not a number chosen for the scope: a sample that falls outside it is
+/// outside the space the picture was made in.
+pub const CHROMA_EDGE: f64 = (1.0 - LUMA_WEIGHTS[0]) / RED_DIFFERENCE_SCALE;
+
+/// The low edge of the legal video range, as a part of full scale.
+///
+/// The video range of the standard reserves sixty four levels below black in
+/// a range of one thousand and twenty three, and the scopes measure against
+/// that boundary rather than against the edges of the sample plane.
+pub const VIDEO_LOW: f64 = 64.0 / 1023.0;
+
+/// The high edge of the legal video range, as a part of full scale.
+pub const VIDEO_HIGH: f64 = 940.0 / 1023.0;
+
+/// The mid grey the midtone wheel turns around, as a part of full scale.
+///
+/// Half of the sample range is the neutral place for a midtone control: a
+/// control that turns around it leaves black and white where they are and
+/// moves everything between them.
+pub const MID_GREY: f64 = 0.5;
+
+/// Carries a sample of the internal plane into the normalised range.
+fn unit(sample: u16) -> f64 {
+    sample as f64 / PEAK as f64
+}
+
+/// Carries a normalised value back onto the sixteen bit grid.
+///
+/// The value is rounded to the nearest sample and held inside the range the
+/// plane carries. A value that is not a number is held at black, which is
+/// the only reading a broken sample can have.
+fn sample_of(value: f64) -> u16 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let rounded = (value * PEAK as f64).round();
+    if rounded <= 0.0 {
+        0
+    } else if rounded >= PEAK as f64 {
+        PEAK
+    } else {
+        rounded as u16
+    }
+}
+
+/// The number of workers to use for a job of the given size.
+fn worker_count(asked: usize) -> usize {
+    if asked > 0 {
+        return asked;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// Cuts a plane of rows into bands of whole rows, at most one per worker.
+///
+/// The bands cover every row once and in order, so the result of a stage
+/// never depends on which worker was free.
+fn row_bands(height: usize, workers: usize) -> Vec<(usize, usize)> {
+    let workers = worker_count(workers).min(height.max(1));
+    let band = (height + workers - 1) / workers;
+    let mut bands: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < height {
+        let end = (start + band).min(height);
+        bands.push((start, end));
+        start = end;
+    }
+    bands
+}
+
+// ---------------------------------------------------------------------------
+// The picture
+// ---------------------------------------------------------------------------
+
+/// A picture as three planes of sixteen bit samples.
+///
+/// The planes are held apart rather than interleaved so that a stage that
+/// works on one channel does not touch the others, and so that a scope can
+/// read one channel without carrying the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The width of the picture in pixels.
+    pub width: usize,
+    /// The height of the picture in pixels.
+    pub height: usize,
+    /// The red samples, row by row, left to right.
+    pub red: Vec<u16>,
+    /// The green samples, row by row, left to right.
+    pub green: Vec<u16>,
+    /// The blue samples, row by row, left to right.
+    pub blue: Vec<u16>,
+}
+
+impl Frame {
+    /// A picture of the given geometry, every sample black.
+    pub fn new(width: usize, height: usize) -> R<Frame> {
+        if width == 0 || height == 0 {
+            return Err("A picture needs at least one row and one column".into());
+        }
+        Ok(Frame {
+            width,
+            height,
+            red: vec![0; width * height],
+            green: vec![0; width * height],
+            blue: vec![0; width * height],
+        })
+    }
+
+    /// A picture of the given geometry, every sample one value.
+    pub fn solid(width: usize, height: usize, value: u16) -> R<Frame> {
+        let mut frame = Frame::new(width, height)?;
+        for plane in [&mut frame.red, &mut frame.green, &mut frame.blue] {
+            plane.iter_mut().for_each(|sample| *sample = value);
+        }
+        Ok(frame)
+    }
+
+    /// A picture lifted from three eight bit planes.
+    ///
+    /// The lift carries the whole of the eight bit range onto the whole of
+    /// the sixteen bit range, so a picture that was eight bit all the way
+    /// through keeps every value it had and gains no value it did not.
+    pub fn from_eight_bit(
+        width: usize,
+        height: usize,
+        red: &[u8],
+        green: &[u8],
+        blue: &[u8],
+    ) -> R<Frame> {
+        let need = width * height;
+        for (name, plane) in [("red", red), ("green", green), ("blue", blue)] {
+            if plane.len() != need {
+                return Err(format!(
+                    "The {name} plane carries {} samples, a {} by {} picture needs {}",
+                    plane.len(),
+                    width,
+                    height,
+                    need
+                ));
+            }
+        }
+        Ok(Frame {
+            width,
+            height,
+            red: red.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
+            green: green.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
+            blue: blue.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
+        })
+    }
+
+    /// The sample at a position, as the three channels.
+    pub fn sample(&self, x: usize, y: usize) -> [u16; 3] {
+        let index = y * self.width + x;
+        [self.red[index], self.green[index], self.blue[index]]
+    }
+
+    /// Writes the sample at a position.
+    pub fn set(&mut self, x: usize, y: usize, sample: [u16; 3]) {
+        let index = y * self.width + x;
+        self.red[index] = sample[0];
+        self.green[index] = sample[1];
+        self.blue[index] = sample[2];
+    }
+
+    /// The luma of every sample of the picture, in the internal plane.
+    ///
+    /// The luma is the weighted sum of the three channels the standard
+    /// publishes for the range, carried onto the sixteen bit grid once.
+    pub fn luma(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.red.len());
+        for index in 0..self.red.len() {
+            let value = LUMA_WEIGHTS[0] * unit(self.red[index])
+                + LUMA_WEIGHTS[1] * unit(self.green[index])
+                + LUMA_WEIGHTS[2] * unit(self.blue[index]);
+            out.push(sample_of(value));
+        }
+        out
+    }
+
+    /// The picture as three eight bit planes.
+    ///
+    /// The narrowing happens here and nowhere else in the module: a picture
+    /// that is graded, keyed and passed through a table is rounded once, on
+    /// the way out, to the eight bit grid the plane it is handed to carries.
+    pub fn to_eight_bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let narrow = |plane: &Vec<u16>| -> Vec<u8> {
+            plane
+                .iter()
+                .map(|sample| {
+                    let value = (*sample as f64) * unit_of_eight();
+                    let rounded = value.round().clamp(0.0, (EIGHT_BIT_LEVELS - 1) as f64);
+                    rounded as u8
+                })
+                .collect()
+        };
+        (narrow(&self.red), narrow(&self.green), narrow(&self.blue))
+    }
+}
+
+/// The value that carries the largest sixteen bit sample onto the largest
+/// eight bit sample.
+fn unit_of_eight() -> f64 {
+    (EIGHT_BIT_LEVELS - 1) as f64 / PEAK as f64
+}
+
+/// Runs one stage of the grading over every sample of a picture.
+///
+/// The picture is cut into bands of whole rows and every band is transformed
+/// on its own worker. The bands are joined in the order they were cut, so
+/// the result does not depend on which worker was free.
+fn transform(
+    frame: &Frame,
+    workers: usize,
+    work: impl Fn(usize, usize, [u16; 3]) -> [u16; 3] + Sync,
+) -> Frame {
+    let width = frame.width;
+    let height = frame.height;
+    let work = &work;
+    let mut red = Vec::with_capacity(width * height);
+    let mut green = Vec::with_capacity(width * height);
+    let mut blue = Vec::with_capacity(width * height);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (row_start, row_end) in row_bands(height, workers) {
+            handles.push(scope.spawn(move || {
+                let mut red = Vec::with_capacity((row_end - row_start) * width);
+                let mut green = Vec::with_capacity((row_end - row_start) * width);
+                let mut blue = Vec::with_capacity((row_end - row_start) * width);
+                for y in row_start..row_end {
+                    for x in 0..width {
+                        let sample = work(x, y, frame.sample(x, y));
+                        red.push(sample[0]);
+                        green.push(sample[1]);
+                        blue.push(sample[2]);
+                    }
+                }
+                (red, green, blue)
+            }));
+        }
+        for handle in handles {
+            let (band_red, band_green, band_blue) =
+                handle.join().expect("A grading worker finished");
+            red.extend(band_red);
+            green.extend(band_green);
+            blue.extend(band_blue);
+        }
+    });
+    Frame {
+        width,
+        height,
+        red,
+        green,
+        blue,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The three-way grading
+// ---------------------------------------------------------------------------
+
+/// One colour wheel: a per-channel control over one tonal zone.
+///
+/// A wheel is called a wheel because its three controls place a point in the
+/// colour space rather than one number: pushing one channel above the other
+/// two moves the zone the wheel owns toward that channel's hue, and pushing
+/// all three together moves it along the tone. A wheel that carries zero on
+/// every channel leaves the zone alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wheel {
+    /// The control over the red samples.
+    pub red: f64,
+    /// The control over the green samples.
+    pub green: f64,
+    /// The control over the blue samples.
+    pub blue: f64,
+}
+
+impl Wheel {
+    /// A wheel that leaves every channel alone.
+    pub fn neutral() -> Wheel {
+        Wheel {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+        }
+    }
+
+    /// A wheel with the given per-channel controls.
+    pub fn new(red: f64, green: f64, blue: f64) -> Wheel {
+        Wheel { red, green, blue }
+    }
+
+    /// The control the wheel carries on one channel.
+    fn at(self, index: usize) -> f64 {
+        match index {
+            0 => self.red,
+            1 => self.green,
+            _ => self.blue,
+        }
+    }
+}
+
+/// The three-way grading of a picture: one wheel per tonal zone.
+///
+/// The three wheels own three zones of the tone and are applied in the order
+/// a grading session works them: the shadows first, then the midtones, then
+/// the highlights.
+///
+/// - The shadow wheel moves the black point. Its control is worth nothing at
+///   white and everything at black, so raising it lifts the shadows without
+///   touching the highlights, and lowering it crushes them.
+/// - The midtone wheel turns the power of the midtones around the mid grey.
+///   Black and white are left where they are and everything between them
+///   moves toward black or toward white with the sign of the control.
+/// - The highlight wheel scales the whole signal. Its effect is largest where
+///   the samples are largest, which is why it is the highlight control.
+///
+/// A grading with every wheel neutral and the mid grey at its default leaves
+/// the picture exactly as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    /// The shadow wheel.
+    pub lift: Wheel,
+    /// The midtone wheel.
+    pub gamma: Wheel,
+    /// The highlight wheel.
+    pub gain: Wheel,
+    /// The mid grey the midtone wheel turns around, as a part of full scale.
+    pub pivot: f64,
+}
+
+impl Default for Grade {
+    fn default() -> Grade {
+        Grade {
+            lift: Wheel::neutral(),
+            gamma: Wheel::neutral(),
+            gain: Wheel::neutral(),
+            pivot: MID_GREY,
+        }
+    }
+}
+
+impl Grade {
+    /// A grading that leaves the picture alone.
+    pub fn neutral() -> Grade {
+        Grade::default()
+    }
+
+    /// The controls of the three channels, in the order the stage applies
+    /// them and in the form the stage uses them.
+    fn channels(&self) -> R<[ChannelGrade; 3]> {
+        let mut out = [ChannelGrade {
+            lift: 0.0,
+            exponent: 1.0,
+            scale: 1.0,
+        }; 3];
+        for index in 0..3 {
+            let lift = self.lift.at(index);
+            let midtone = self.gamma.at(index);
+            let highlight = self.gain.at(index);
+            for (name, value) in [
+                ("shadow", lift),
+                ("midtone", midtone),
+                ("highlight", highlight),
+            ] {
+                if !value.is_finite() {
+                    let channel = ["red", "green", "blue"][index];
+                    return Err(format!(
+                        "The {name} wheel carries {value} on {channel}, which is not a number"
+                    ));
+                }
+            }
+            let exponent = 1.0 + midtone;
+            if exponent <= 0.0 {
+                let channel = ["red", "green", "blue"][index];
+                return Err(format!(
+                    "The midtone wheel carries {midtone} on {channel}, which turns the midtones \
+                     past the point where they invert"
+                ));
+            }
+            let scale = 1.0 + highlight;
+            if scale < 0.0 {
+                let channel = ["red", "green", "blue"][index];
+                return Err(format!(
+                    "The highlight wheel carries {highlight} on {channel}, which turns the \
+                     highlights past black"
+                ));
+            }
+            out[index] = ChannelGrade {
+                lift,
+                exponent,
+                scale,
+            };
+        }
+        if !(self.pivot > 0.0 && self.pivot < 1.0) {
+            return Err(format!(
+                "The midtone control turns around {}, which is not inside the range of the \
+                 picture",
+                self.pivot
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Grades a picture.
+    ///
+    /// Every sample is carried through the three wheels in the order the
+    /// shadows, the midtones and the highlights are worked, and put back on
+    /// the sixteen bit grid once at the end. The picture is cut into bands of
+    /// whole rows and every band is graded on its own worker; `workers` of
+    /// zero asks for the machine's core count.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        let channels = self.channels()?;
+        let pivot = self.pivot;
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let mut out = [0u16; 3];
+            for index in 0..3 {
+                let value = grade_sample(unit(sample[index]), &channels[index], pivot);
+                out[index] = sample_of(value);
+            }
+            out
+        }))
+    }
+}
+
+/// The controls of one channel through the three wheels, in the form the
+/// wheels use them.
+#[derive(Clone, Copy, Debug)]
+struct ChannelGrade {
+    /// The amount the black point moves.
+    lift: f64,
+    /// The power the midtones are raised to.
+    exponent: f64,
+    /// The factor the whole signal is scaled by.
+    scale: f64,
+}
+
+/// One sample of one channel through the three wheels.
+///
+/// The shadow control is worth nothing at white and everything at black, the
+/// midtone control turns around the mid grey and leaves both ends of the
+/// range where they are, and the highlight control scales the result.
+fn grade_sample(value: f64, controls: &ChannelGrade, pivot: f64) -> f64 {
+    let lifted = value + controls.lift * (1.0 - value);
+    let base = lifted.max(0.0);
+    let mid = if base <= pivot {
+        pivot * (base / pivot).powf(controls.exponent)
+    } else {
+        pivot + (1.0 - pivot) * ((base - pivot) / (1.0 - pivot)).powf(controls.exponent)
+    };
+    mid * controls.scale
+}
+
+// ---------------------------------------------------------------------------
+// The tone curves
+// ---------------------------------------------------------------------------
+
+/// One control point of a tone curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvePoint {
+    /// Where the point sits along the tonal range, from black to white.
+    pub position: f64,
+    /// The value the point maps to.
+    pub value: f64,
+}
+
+/// A tone curve: a monotone path through control points.
+///
+/// The path is a cubic through every control point with the slope at each
+/// point chosen so that the path never rises where the points fall and never
+/// falls where the points rise, and never overshoots a point it was not
+/// asked to pass. A curve that would overshoot turns a shadow into a
+/// highlight that was never in the picture, so the slope is limited to keep
+/// the path inside the values of the points around it.
+///
+/// A curve with two points is the straight line between them, and a curve
+/// through black and white with the slope of one is the line itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToneCurve {
+    /// The control points, in the order of their positions.
+    pub points: Vec<CurvePoint>,
+    /// The slope of the path at every control point.
+    tangents: Vec<f64>,
+}
+
+impl ToneCurve {
+    /// The straight line from black to white.
+    pub fn line() -> ToneCurve {
+        ToneCurve {
+            points: vec![
+                CurvePoint {
+                    position: 0.0,
+                    value: 0.0,
+                },
+                CurvePoint {
+                    position: 1.0,
+                    value: 1.0,
+                },
+            ],
+            tangents: vec![1.0, 1.0],
+        }
+    }
+
+    /// A curve through the given control points.
+    ///
+    /// The points must be at least two, must sit at places that rise, must
+    /// sit inside the range of the picture and must carry values that are
+    /// numbers.
+    pub fn through(points: Vec<CurvePoint>) -> R<ToneCurve> {
+        if points.len() < 2 {
+            return Err(format!(
+                "A tone curve carries {} control points and needs at least two",
+                points.len()
+            ));
+        }
+        for point in &points {
+            if !point.position.is_finite() || !point.value.is_finite() {
+                return Err(format!(
+                    "A tone curve carries the control point at {}, which is not a number",
+                    point.position
+                ));
+            }
+            if !(point.position >= 0.0 && point.position <= 1.0) {
+                return Err(format!(
+                    "A tone curve carries a control point at {}, which is outside the range of \
+                     the picture",
+                    point.position
+                ));
+            }
+        }
+        for index in 1..points.len() {
+            if points[index].position <= points[index - 1].position {
+                return Err(format!(
+                    "A tone curve carries the control point at {} after the one at {}, so the \
+                     path does not rise",
+                    points[index].position,
+                    points[index - 1].position
+                ));
+            }
+        }
+        let tangents = monotone_tangents(&points);
+        Ok(ToneCurve { points, tangents })
+    }
+
+    /// The value the curve maps a place of the tonal range to.
+    ///
+    /// A place inside the range the points cover is read off the cubic that
+    /// passes through them. A place outside it is read off the end segment
+    /// carried straight on, so a curve that only describes the shadows keeps
+    /// describing them below the first point and a curve that only describes
+    /// the highlights keeps describing them above the last.
+    pub fn map(&self, position: f64) -> f64 {
+        let points = &self.points;
+        let last = points.len() - 1;
+        if position <= points[0].position {
+            return points[0].value + self.tangents[0] * (position - points[0].position);
+        }
+        if position >= points[last].position {
+            return points[last].value + self.tangents[last] * (position - points[last].position);
+        }
+        let index = points
+            .partition_point(|point| point.position <= position)
+            .saturating_sub(1)
+            .min(last - 1);
+        let x0 = points[index].position;
+        let x1 = points[index + 1].position;
+        let span = x1 - x0;
+        let t = (position - x0) / span;
+        hermite(
+            points[index].value,
+            points[index + 1].value,
+            self.tangents[index],
+            self.tangents[index + 1],
+            span,
+            t,
+        )
+    }
+}
+
+/// The slope of the curve at every control point, chosen to keep the path
+/// monotone.
+///
+/// The slope at an interior point is the mean of the two slopes beside it,
+/// or nothing at all where the path changes direction, and every slope is
+/// then limited so that the cubic over a segment cannot leave the values of
+/// the two points that bound it.
+fn monotone_tangents(points: &[CurvePoint]) -> Vec<f64> {
+    let count = points.len();
+    let mut slopes = vec![0.0; count - 1];
+    for index in 0..count - 1 {
+        let span = points[index + 1].position - points[index].position;
+        slopes[index] = (points[index + 1].value - points[index].value) / span;
+    }
+    let mut tangents = vec![0.0; count];
+    tangents[0] = slopes[0];
+    tangents[count - 1] = slopes[count - 2];
+    for index in 1..count - 1 {
+        if slopes[index - 1] * slopes[index] <= 0.0 {
+            tangents[index] = 0.0;
+        } else {
+            tangents[index] = 0.5 * (slopes[index - 1] + slopes[index]);
+        }
+    }
+    for index in 0..count - 1 {
+        if slopes[index] == 0.0 {
+            tangents[index] = 0.0;
+            tangents[index + 1] = 0.0;
+            continue;
+        }
+        let first = tangents[index] / slopes[index];
+        let second = tangents[index + 1] / slopes[index];
+        let length = (first * first + second * second).sqrt();
+        if length > 3.0 {
+            let limit = 3.0 / length;
+            tangents[index] = limit * first * slopes[index];
+            tangents[index + 1] = limit * second * slopes[index];
+        }
+    }
+    tangents
+}
+
+/// The value of a cubic between two points at a place along the segment.
+///
+/// The place is a fraction of the segment and the slopes are the slopes of
+/// the curve at its two ends, so the cubic meets both points with the slope
+/// the curve was asked to have there.
+fn hermite(start: f64, end: f64, start_slope: f64, end_slope: f64, span: f64, t: f64) -> f64 {
+    let squared = t * t;
+    let cubed = squared * t;
+    let basis_start = 2.0 * cubed - 3.0 * squared + 1.0;
+    let basis_start_slope = cubed - 2.0 * squared + t;
+    let basis_end = -2.0 * cubed + 3.0 * squared;
+    let basis_end_slope = cubed - squared;
+    basis_start * start
+        + basis_start_slope * span * start_slope
+        + basis_end * end
+        + basis_end_slope * span * end_slope
+}
+
+/// The tone curves of one picture.
+///
+/// The luma curve owns the shape of the whole picture and the channel curves
+/// own the shape of each channel. The luma curve is applied first and it
+/// carries the chroma with it: a sample is scaled by the ratio of the new
+/// luma to the old, which leaves its hue and its saturation where they were
+/// and moves only how much light it carries. A sample whose luma is black is
+/// black in every channel, so the curve decides what black becomes.
+///
+/// Both curves are applied in one pass over the picture, so a sample is put
+/// back on the sixteen bit grid once and not twice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToneMaps {
+    /// The curve applied to the luma of every sample.
+    pub luma: ToneCurve,
+    /// The curve applied to the red samples.
+    pub red: ToneCurve,
+    /// The curve applied to the green samples.
+    pub green: ToneCurve,
+    /// The curve applied to the blue samples.
+    pub blue: ToneCurve,
+}
+
+impl Default for ToneMaps {
+    fn default() -> ToneMaps {
+        ToneMaps {
+            luma: ToneCurve::line(),
+            red: ToneCurve::line(),
+            green: ToneCurve::line(),
+            blue: ToneCurve::line(),
+        }
+    }
+}
+
+impl ToneMaps {
+    /// The curves that leave the picture alone.
+    pub fn neutral() -> ToneMaps {
+        ToneMaps::default()
+    }
+
+    /// Applies the tone curves to a picture.
+    ///
+    /// The picture is cut into bands of whole rows and every band is
+    /// transformed on its own worker; `workers` of zero asks for the
+    /// machine's core count.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        let luma = &self.luma;
+        let red = &self.red;
+        let green = &self.green;
+        let blue = &self.blue;
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let r = unit(sample[0]);
+            let g = unit(sample[1]);
+            let b = unit(sample[2]);
+            let y = LUMA_WEIGHTS[0] * r + LUMA_WEIGHTS[1] * g + LUMA_WEIGHTS[2] * b;
+            let (r, g, b) = if y > 0.0 {
+                let scale = luma.map(y) / y;
+                (r * scale, g * scale, b * scale)
+            } else {
+                let black = luma.map(0.0);
+                (black, black, black)
+            };
+            [
+                sample_of(red.map(r)),
+                sample_of(green.map(g)),
+                sample_of(blue.map(b)),
+            ]
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The hue, saturation and luminance keyer
+// ---------------------------------------------------------------------------
+
+/// A colour in hue, saturation and luminance.
+///
+/// The hue is the angle of the colour around the colour circle, measured in
+/// degrees from red: yellow sits at sixty, green at one hundred and twenty,
+/// cyan at one hundred and eighty, blue at two hundred and forty and magenta
+/// at three hundred. The saturation and the luminance are parts of full
+/// scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hsl {
+    /// The hue of the colour, in degrees from red.
+    pub hue: f64,
+    /// The saturation of the colour, as a part of full scale.
+    pub saturation: f64,
+    /// The luminance of the colour, as a part of full scale.
+    pub luminance: f64,
+}
+
+impl Hsl {
+    /// The colour the given channels make.
+    ///
+    /// The channels are carried in the normalised range. A colour with no
+    /// difference between its channels carries no hue and no saturation, and
+    /// its luminance is the level all three channels share.
+    pub fn from_channels(red: f64, green: f64, blue: f64) -> Hsl {
+        let high = red.max(green).max(blue);
+        let low = red.min(green).min(blue);
+        let luminance = 0.5 * (high + low);
+        let difference = high - low;
+        if difference <= 0.0 {
+            return Hsl {
+                hue: 0.0,
+                saturation: 0.0,
+                luminance,
+            };
+        }
+        let saturation = if luminance > 0.5 {
+            difference / (2.0 - high - low)
+        } else {
+            difference / (high + low)
+        };
+        let hue = if high == red {
+            (green - blue) / difference + if green < blue { 6.0 } else { 0.0 }
+        } else if high == green {
+            (blue - red) / difference + 2.0
+        } else {
+            (red - green) / difference + 4.0
+        };
+        Hsl {
+            hue: hue * 60.0,
+            saturation,
+            luminance,
+        }
+    }
+
+    /// The channels the colour is made of.
+    pub fn to_channels(self) -> [f64; 3] {
+        if self.saturation <= 0.0 {
+            let level = self.luminance.clamp(0.0, 1.0);
+            return [level, level, level];
+        }
+        let luminance = self.luminance.clamp(0.0, 1.0);
+        let saturation = self.saturation.clamp(0.0, 1.0);
+        let high = if luminance < 0.5 {
+            luminance * (1.0 + saturation)
+        } else {
+            luminance + saturation - luminance * saturation
+        };
+        let low = 2.0 * luminance - high;
+        let turn = self.hue.rem_euclid(360.0) / 360.0;
+        [
+            channel_at(low, high, turn + 1.0 / 3.0),
+            channel_at(low, high, turn),
+            channel_at(low, high, turn - 1.0 / 3.0),
+        ]
+    }
+}
+
+/// One channel of a colour, read off the ramp from the low edge of the
+/// channel to the high edge of it.
+fn channel_at(low: f64, high: f64, turn: f64) -> f64 {
+    let place = turn.rem_euclid(1.0);
+    if place < 1.0 / 6.0 {
+        return low + (high - low) * 6.0 * place;
+    }
+    if place < 0.5 {
+        return high;
+    }
+    if place < 2.0 / 3.0 {
+        return low + (high - low) * 6.0 * (2.0 / 3.0 - place);
+    }
+    low
+}
+
+/// A range of colours in hue, saturation and luminance.
+///
+/// A range holds every colour whose hue, saturation and luminance all sit
+/// inside its edges. The hue edges may wrap around the colour circle, so a
+/// range that runs from three hundred and fifty degrees to ten degrees holds
+/// the colours around red.
+///
+/// The edges are softened by the amount each softness carries: a colour that
+/// sits further than the softness from an edge is held by nothing at all, a
+/// colour that sits on an edge is held by everything, and the fall between
+/// them follows a curve that starts and ends flat. A softness of nothing
+/// makes the edge hard, and a colour on the wrong side of a hard edge is held
+/// by nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HslRange {
+    /// The low edge of the hue range, in degrees from red.
+    pub hue_low: f64,
+    /// The high edge of the hue range, in degrees from red.
+    pub hue_high: f64,
+    /// How far the hue edges are softened, in degrees.
+    pub hue_softness: f64,
+    /// The low edge of the saturation range, as a part of full scale.
+    pub saturation_low: f64,
+    /// The high edge of the saturation range, as a part of full scale.
+    pub saturation_high: f64,
+    /// How far the saturation edges are softened, as a part of full scale.
+    pub saturation_softness: f64,
+    /// The low edge of the luminance range, as a part of full scale.
+    pub luminance_low: f64,
+    /// The high edge of the luminance range, as a part of full scale.
+    pub luminance_high: f64,
+    /// How far the luminance edges are softened, as a part of full scale.
+    pub luminance_softness: f64,
+}
+
+impl HslRange {
+    /// The range that holds every colour.
+    pub fn everything() -> HslRange {
+        HslRange {
+            hue_low: 0.0,
+            hue_high: 360.0,
+            hue_softness: 0.0,
+            saturation_low: 0.0,
+            saturation_high: 1.0,
+            saturation_softness: 0.0,
+            luminance_low: 0.0,
+            luminance_high: 1.0,
+            luminance_softness: 0.0,
+        }
+    }
+
+    /// How much of a colour falls inside the range, as a part of full scale.
+    ///
+    /// The three quantities are read one at a time and multiplied together,
+    /// so a colour that falls outside any one of them is held by nothing at
+    /// all and a colour that falls inside all three is held by everything.
+    pub fn holds(&self, colour: &Hsl) -> f64 {
+        let hue = edge_weight(
+            hue_distance(colour.hue, self.hue_low, self.hue_high),
+            self.hue_softness,
+        );
+        if hue <= 0.0 {
+            return 0.0;
+        }
+        let saturation = edge_weight(
+            distance_outside(colour.saturation, self.saturation_low, self.saturation_high),
+            self.saturation_softness,
+        );
+        if saturation <= 0.0 {
+            return 0.0;
+        }
+        let luminance = edge_weight(
+            distance_outside(colour.luminance, self.luminance_low, self.luminance_high),
+            self.luminance_softness,
+        );
+        hue * saturation * luminance
+    }
+}
+
+/// How far a hue sits outside a range that runs from one edge to the other
+/// around the colour circle.
+fn hue_distance(hue: f64, low: f64, high: f64) -> f64 {
+    let raw = high - low;
+    let span = if raw >= 360.0 {
+        360.0
+    } else {
+        raw.rem_euclid(360.0)
+    };
+    let above = (hue - low).rem_euclid(360.0);
+    if above <= span {
+        return 0.0;
+    }
+    (above - span).min(360.0 - above)
+}
+
+/// How far a value sits outside the range between two edges.
+fn distance_outside(value: f64, low: f64, high: f64) -> f64 {
+    if value < low {
+        low - value
+    } else if value > high {
+        value - high
+    } else {
+        0.0
+    }
+}
+
+/// How much of a quantity a distance from an edge is worth.
+///
+/// The weight falls from everything at the edge to nothing one softness away
+/// along a curve that starts and ends flat, so a colour that sits just
+/// outside a soft edge is held by almost nothing and a colour that sits just
+/// inside it is held by almost everything.
+fn edge_weight(distance: f64, softness: f64) -> f64 {
+    if softness <= 0.0 {
+        return if distance <= 0.0 { 1.0 } else { 0.0 };
+    }
+    let place = (distance / softness).clamp(0.0, 1.0);
+    let smooth = place * place * (3.0 - 2.0 * place);
+    1.0 - smooth
+}
+
+/// What a key does inside the colours it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyCorrection {
+    /// The turn applied to the hue, in degrees.
+    pub hue_turn: f64,
+    /// The factor the saturation is scaled by.
+    pub saturation: f64,
+    /// The factor the luminance is scaled by.
+    pub luminance: f64,
+}
+
+impl Default for KeyCorrection {
+    fn default() -> KeyCorrection {
+        KeyCorrection {
+            hue_turn: 0.0,
+            saturation: 1.0,
+            luminance: 1.0,
+        }
+    }
+}
+
+impl KeyCorrection {
+    /// A correction that leaves the colours alone.
+    pub fn neutral() -> KeyCorrection {
+        KeyCorrection::default()
+    }
+}
+
+/// One key: a range of colours and the correction applied inside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    /// The colours the key holds.
+    pub range: HslRange,
+    /// The correction the key applies.
+    pub correction: KeyCorrection,
+}
+
+/// The keys of one picture.
+///
+/// The keys are applied in order and every key is applied to the picture the
+/// keys before it left, so a key that holds a colour an earlier key has
+/// already moved reads the moved colour. A key with no correction and a range
+/// that holds everything leaves the picture alone.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Keyer {
+    /// The keys, in the order they are applied.
+    pub keys: Vec<Key>,
+}
+
+impl Keyer {
+    /// A keyer with the given keys.
+    pub fn new(keys: Vec<Key>) -> Keyer {
+        Keyer { keys }
+    }
+
+    /// Applies the keys to a picture.
+    ///
+    /// Every sample is read as a colour, held by the matte of every key in
+    /// turn and blended toward the colour that key corrects it to by the
+    /// amount of the hold. The picture is cut into bands of whole rows and
+    /// every band is keyed on its own worker; `workers` of zero asks for the
+    /// machine's core count.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        for (index, key) in self.keys.iter().enumerate() {
+            for (name, value) in [
+                ("the hue turn", key.correction.hue_turn),
+                ("the saturation factor", key.correction.saturation),
+                ("the luminance factor", key.correction.luminance),
+            ] {
+                if !value.is_finite() {
+                    return Err(format!(
+                        "Key {index} carries {value} for {name}, which is not a number"
+                    ));
+                }
+            }
+            if key.correction.saturation < 0.0 || key.correction.luminance < 0.0 {
+                return Err(format!(
+                    "Key {index} carries a negative factor, which turns the colour into its \
+                     opposite rather than scaling it"
+                ));
+            }
+        }
+        let keys = &self.keys;
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let mut red = unit(sample[0]);
+            let mut green = unit(sample[1]);
+            let mut blue = unit(sample[2]);
+            for key in keys.iter() {
+                let colour = Hsl::from_channels(red, green, blue);
+                let hold = key.range.holds(&colour);
+                if hold <= 0.0 {
+                    continue;
+                }
+                let moved = Hsl {
+                    hue: (colour.hue + key.correction.hue_turn).rem_euclid(360.0),
+                    saturation: (colour.saturation * key.correction.saturation).clamp(0.0, 1.0),
+                    luminance: (colour.luminance * key.correction.luminance).clamp(0.0, 1.0),
+                };
+                let corrected = moved.to_channels();
+                red = red * (1.0 - hold) + corrected[0] * hold;
+                green = green * (1.0 - hold) + corrected[1] * hold;
+                blue = blue * (1.0 - hold) + corrected[2] * hold;
+            }
+            [sample_of(red), sample_of(green), sample_of(blue)]
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The cube look up table
+// ---------------------------------------------------------------------------
+
+/// A one dimensional cube table: one curve per channel.
+///
+/// The nodes sit at evenly spaced places across the range of the table and
+/// the value between two nodes is read off the straight line between them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveTable {
+    /// The number of nodes every channel curve carries.
+    pub size: usize,
+    /// The nodes, node by node, three channels each.
+    pub samples: Vec<[f64; 3]>,
+}
+
+impl CurveTable {
+    /// Reads the table at a place in the normalised range.
+    ///
+    /// A place outside the range is held at the nearest node, because the
+    /// table carries nothing about what lies beyond its ends.
+    pub fn map(&self, value: [f64; 3]) -> [f64; 3] {
+        let last = self.size.saturating_sub(1);
+        let place = (value[0].max(0.0) * last as f64).clamp(0.0, last as f64);
+        let whole = place.floor();
+        let index = (whole as usize).min(last);
+        let next = (index + 1).min(last);
+        let between = place - whole;
+        let low = self
+            .samples
+            .get(index)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let high = self.samples.get(next).copied().unwrap_or(low);
+        let mut out = [0.0; 3];
+        for channel in 0..3 {
+            out[channel] = low[channel] + (high[channel] - low[channel]) * between;
+        }
+        out
+    }
+}
+
+/// A cube look up table: a one dimensional table and a three dimensional grid.
+///
+/// The three dimensional grid holds one sample per node of a cube, and the
+/// order the samples are held in is the order the file format publishes: the
+/// red index runs fastest, then the green, then the blue. A file may carry a
+/// one dimensional table as well, and where it does the one dimensional table
+/// is read first and the grid second.
+///
+/// The range of input the table covers is the range the file declares. A
+/// sample that sits outside it is held at the edge of the range, because a
+/// table carries nothing about what lies beyond it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CubeLut {
+    /// The title the table file carries, when it carries one.
+    pub title: Option<String>,
+    /// The size of the three dimensional grid along one edge.
+    pub size: usize,
+    /// The grid samples, red index fastest, then green, then blue.
+    pub samples: Vec<[f64; 3]>,
+    /// The one dimensional table, when the file carries one.
+    pub one_dimensional: Option<CurveTable>,
+    /// The low edge of the range of input the table covers.
+    pub domain_low: [f64; 3],
+    /// The high edge of the range of input the table covers.
+    pub domain_high: [f64; 3],
+}
+
+impl CubeLut {
+    /// Reads a cube table from text.
+    ///
+    /// The reader takes the lines of the format the standard publishes: a
+    /// title, the size of the three dimensional grid, the size of the one
+    /// dimensional table when there is one, the range of input the table
+    /// covers, and the samples themselves. Lines that carry nothing and lines
+    /// that begin with the comment marker are passed over, and anything else
+    /// the format does not define is refused by name and by line.
+    pub fn parse(text: &str) -> R<CubeLut> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut title: Option<String> = None;
+        let mut size: Option<usize> = None;
+        let mut curve_size: Option<usize> = None;
+        let mut domain_low = [0.0; 3];
+        let mut domain_high = [1.0; 3];
+        let mut samples: Vec<[f64; 3]> = Vec::new();
+        let mut curves: Vec<[f64; 3]> = Vec::new();
+        let mut block = Block::None;
+
+        for (number, line) in text.lines().enumerate() {
+            let line_number = number + 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let first = trimmed.as_bytes()[0];
+            if first.is_ascii_alphabetic() {
+                let split = trimmed
+                    .find(char::is_whitespace)
+                    .unwrap_or(trimmed.len());
+                let (keyword, rest) = trimmed.split_at(split);
+                let rest = rest.trim();
+                match keyword {
+                    "TITLE" => title = Some(unquote(rest)),
+                    "LUT_3D_SIZE" => {
+                        if size.is_some() {
+                            return Err(format!(
+                                "The cube table carries the three dimensional size twice, on \
+                                 line {line_number}"
+                            ));
+                        }
+                        size = Some(parse_size(rest, "three dimensional", line_number)?);
+                        block = Block::ThreeDimensional;
+                    }
+                    "LUT_1D_SIZE" => {
+                        if curve_size.is_some() {
+                            return Err(format!(
+                                "The cube table carries the one dimensional size twice, on line \
+                                 {line_number}"
+                            ));
+                        }
+                        curve_size = Some(parse_size(rest, "one dimensional", line_number)?);
+                        block = Block::OneDimensional;
+                    }
+                    "DOMAIN_MIN" => domain_low = parse_triple(rest, "domain", line_number)?,
+                    "DOMAIN_MAX" => domain_high = parse_triple(rest, "domain", line_number)?,
+                    other => {
+                        return Err(format!(
+                            "The cube table carries the keyword {other:?} on line {line_number}, \
+                             which the format does not define"
+                        ))
+                    }
+                }
+                continue;
+            }
+
+            let values = parse_values(trimmed, line_number)?;
+            match block {
+                Block::None => {
+                    return Err(format!(
+                        "The cube table carries data on line {line_number} before it carries a \
+                         size"
+                    ))
+                }
+                Block::ThreeDimensional => {
+                    if values.len() != 3 {
+                        return Err(format!(
+                            "The cube table carries {} values on line {line_number}, and a grid \
+                             sample carries three",
+                            values.len()
+                        ));
+                    }
+                    samples.push([values[0], values[1], values[2]]);
+                }
+                Block::OneDimensional => {
+                    if values.len() != 3 && values.len() != 4 {
+                        return Err(format!(
+                            "The cube table carries {} values on line {line_number}, and a \
+                             curve node carries three or four",
+                            values.len()
+                        ));
+                    }
+                    curves.push([values[0], values[1], values[2]]);
+                }
+            }
+        }
+
+        let size = match size {
+            Some(size) => size,
+            None => return Err("The cube table carries no three dimensional size".into()),
+        };
+        let need = size
+            .checked_mul(size)
+            .and_then(|s| s.checked_mul(size))
+            .ok_or_else(|| format!("The cube table carries a grid of size {size} along one edge"))?;
+        if samples.len() != need {
+            return Err(format!(
+                "The cube table carries {} grid samples and a grid of size {size} along one \
+                 edge needs {need}",
+                samples.len()
+            ));
+        }
+        let one_dimensional = match curve_size {
+            Some(curve_size) => {
+                if curves.len() != curve_size {
+                    return Err(format!(
+                        "The cube table carries {} curve nodes and a one dimensional size of \
+                         {curve_size}",
+                        curves.len()
+                    ));
+                }
+                Some(CurveTable {
+                    size: curve_size,
+                    samples: curves,
+                })
+            }
+            None => None,
+        };
+        for index in 0..3 {
+            if !(domain_high[index] > domain_low[index]) {
+                return Err(format!(
+                    "The cube table covers the input {} to {} on one of its channels, which does \
+                     not rise",
+                    domain_low[index], domain_high[index]
+                ));
+            }
+        }
+        let table = CubeLut {
+            title,
+            size,
+            samples,
+            one_dimensional,
+            domain_low,
+            domain_high,
+        };
+        table.checked()?;
+        Ok(table)
+    }
+
+    /// Reads a cube table from a file.
+    pub fn read(path: &Path) -> R<CubeLut> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "The cube table at {} could not be read: {error}",
+                path.display()
+            )
+        })?;
+        CubeLut::parse(&text)
+    }
+
+    /// Checks that the table holds a grid it can be read from.
+    pub fn checked(&self) -> R<()> {
+        if self.size == 0 {
+            return Err("The cube table carries a grid of no size".into());
+        }
+        let need = self
+            .size
+            .checked_mul(self.size)
+            .and_then(|s| s.checked_mul(self.size));
+        match need {
+            Some(need) if need == self.samples.len() => {}
+            _ => {
+                return Err(format!(
+                    "The cube table carries {} grid samples and a grid of size {} along one edge \
+                     needs {}",
+                    self.samples.len(),
+                    self.size,
+                    need.unwrap_or(0)
+                ))
+            }
+        }
+        for sample in self.samples.iter() {
+            for value in sample {
+                if !value.is_finite() {
+                    return Err(format!(
+                        "The cube table carries a grid sample of {value}, which is not a number"
+                    ));
+                }
+            }
+        }
+        if let Some(curves) = &self.one_dimensional {
+            if curves.size == 0 || curves.samples.len() != curves.size {
+                return Err(format!(
+                    "The cube table carries a one dimensional table of {} nodes and {} samples",
+                    curves.size,
+                    curves.samples.len()
+                ));
+            }
+            for node in curves.samples.iter() {
+                for value in node {
+                    if !value.is_finite() {
+                        return Err(format!(
+                            "The cube table carries a curve node of {value}, which is not a number"
+                        ));
+                    }
+                }
+            }
+        }
+        for index in 0..3 {
+            if !(self.domain_high[index] > self.domain_low[index]) {
+                return Err(format!(
+                    "The cube table covers the input {} to {} on one of its channels, which does \
+                     not rise",
+                    self.domain_low[index], self.domain_high[index]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps one sample through the table.
+    ///
+    /// The sample is carried into the normalised range, moved onto the range
+    /// the table covers, read through the one dimensional table when the file
+    /// carries one, and then read off the three dimensional grid by
+    /// tetrahedral interpolation.
+    pub fn map(&self, sample: [u16; 3]) -> [f64; 3] {
+        let mut value = [0.0; 3];
+        for index in 0..3 {
+            let span = self.domain_high[index] - self.domain_low[index];
+            let place = (unit(sample[index]) - self.domain_low[index]) / span;
+            value[index] = place.clamp(0.0, 1.0);
+        }
+        if let Some(curves) = &self.one_dimensional {
+            value = curves.map(value);
+        }
+        self.grid(value)
+    }
+
+    /// Reads the three dimensional grid at a place in the normalised range.
+    ///
+    /// The place is cut into a whole node and a fraction of the step beside
+    /// it. The four grid samples that hold the fraction are the corner of the
+    /// node, that corner with one axis stepped, that corner with two axes
+    /// stepped and the opposite corner of the cell, and the fraction is read
+    /// off the tetrahedron those four samples make rather than off the box
+    /// they make. Reading the tetrahedron keeps the result on the plane
+    /// between the samples the position sits in, so a table that turns a
+    /// smooth gradient into a smooth result stays smooth across the edges of
+    /// the cells, which reading the box does not.
+    fn grid(&self, position: [f64; 3]) -> [f64; 3] {
+        let size = self.size.max(1);
+        let step = (size - 1) as f64;
+        let mut base = [0usize; 3];
+        let mut fraction = [0.0; 3];
+        for index in 0..3 {
+            let place = (position[index] * step).max(0.0);
+            let whole = place.floor();
+            base[index] = (whole as usize).min(size - 1);
+            fraction[index] = place - whole;
+        }
+
+        // The axes in the order of their fractions, largest first. The four
+        // samples of the tetrahedron are the corner of the cell, that corner
+        // with the axis of the largest fraction stepped, that corner with
+        // the two largest stepped, and the opposite corner. In that order
+        // the weight of every corner is a part of full scale between nothing
+        // and everything, so the reading stays on the plane between the four
+        // samples; stepping the smallest fraction first does not give that.
+        let mut order = [0usize, 1, 2];
+        order.sort_by(|a, b| fraction[*b].total_cmp(&fraction[*a]));
+        let (first, second, third) = (order[0], order[1], order[2]);
+        let mut stepped_one = base;
+        stepped_one[first] += 1;
+        let mut stepped_two = stepped_one;
+        stepped_two[second] += 1;
+        let mut stepped_three = stepped_two;
+        stepped_three[third] += 1;
+
+        let weights = [
+            (base, 1.0 - fraction[first]),
+            (stepped_one, fraction[first] - fraction[second]),
+            (stepped_two, fraction[second] - fraction[third]),
+            (stepped_three, fraction[third]),
+        ];
+        let fallback = self.samples.first().copied().unwrap_or([0.0; 3]);
+        let mut out = [0.0; 3];
+        for (corner, weight) in weights {
+            let index = corner[0] + size * (corner[1] + size * corner[2]);
+            let sample = self.samples.get(index).copied().unwrap_or(fallback);
+            for channel in 0..3 {
+                out[channel] += weight * sample[channel];
+            }
+        }
+        out
+    }
+
+    /// Maps a picture through the table.
+    ///
+    /// The picture is cut into bands of whole rows and every band is mapped
+    /// on its own worker; `workers` of zero asks for the machine's core
+    /// count.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        self.checked()?;
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let mapped = self.map(sample);
+            [
+                sample_of(mapped[0]),
+                sample_of(mapped[1]),
+                sample_of(mapped[2]),
+            ]
+        }))
+    }
+}
+
+/// Which block of a table file the reader is filling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    /// Nothing has been asked for yet.
+    None,
+    /// The three dimensional grid.
+    ThreeDimensional,
+    /// The one dimensional curves.
+    OneDimensional,
+}
+
+/// Reads one of the sizes a table file carries.
+fn parse_size(rest: &str, name: &str, line_number: usize) -> R<usize> {
+    let size: usize = rest.parse().map_err(|_| {
+        format!(
+            "The cube table carries the {name} size {rest:?} on line {line_number}, which is \
+             not a whole number of nodes"
+        )
+    })?;
+    if size == 0 {
+        return Err(format!(
+            "The cube table carries a {name} size of zero nodes on line {line_number}"
+        ));
+    }
+    Ok(size)
+}
+
+/// Reads one of the ranges a table file carries.
+fn parse_triple(rest: &str, name: &str, line_number: usize) -> R<[f64; 3]> {
+    let values = parse_values(rest, line_number)?;
+    if values.len() != 3 {
+        return Err(format!(
+            "The cube table carries {} values for the {name} on line {line_number}, and a range \
+             has three",
+            values.len()
+        ));
+    }
+    Ok([values[0], values[1], values[2]])
+}
+
+/// Reads the numbers on one line of a table file.
+fn parse_values(rest: &str, line_number: usize) -> R<Vec<f64>> {
+    let mut out = Vec::new();
+    for token in rest.split_whitespace() {
+        let value: f64 = token.parse().map_err(|_| {
+            format!(
+                "The cube table carries the value {token:?} on line {line_number}, which is not \
+                 a number"
+            )
+        })?;
+        if !value.is_finite() {
+            return Err(format!(
+                "The cube table carries the value {token:?} on line {line_number}, which is not \
+                 a finite number"
+            ));
+        }
+        out.push(value);
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "The cube table carries no values on line {line_number}"
+        ));
+    }
+    Ok(out)
+}
+
+/// Reads the title a table file carries, with or without its quotes.
+fn unquote(rest: &str) -> String {
+    let trimmed = rest.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// The scopes
+// ---------------------------------------------------------------------------
+
+/// The measurements a scope takes of the samples it measures.
+///
+/// The measurements are taken on the sixteen bit samples of the picture and
+/// against the published edges of the legal video range: a sample that sits
+/// below the low edge or above the high edge is counted as an excursion
+/// rather than held at the edge, so a picture that was clipped on the way in
+/// still reads as what it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeStatistics {
+    /// How many samples were measured.
+    pub count: usize,
+    /// The lowest sample measured.
+    pub low: u16,
+    /// The highest sample measured.
+    pub high: u16,
+    /// The mean of the samples measured, on the internal plane.
+    pub mean: f64,
+    /// The middle of the samples measured, on the internal plane.
+    ///
+    /// The middle is the lowest level at which at least half of the samples
+    /// sit, which is the middle of a set of counted values rather than the
+    /// mean of the two middle samples of a sorted list.
+    pub median: f64,
+    /// How many samples sit below the low edge of the legal video range.
+    pub below: usize,
+    /// How many samples sit above the high edge of the legal video range.
+    pub above: usize,
+}
+
+/// The measurements of one column of a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnTrace {
+    /// The column the trace measures.
+    pub column: usize,
+    /// The lowest sample the column carries.
+    pub low: u16,
+    /// The highest sample the column carries.
+    pub high: u16,
+    /// The mean of the samples the column carries, on the internal plane.
+    pub mean: f64,
+}
+
+/// The parade of one channel of a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelParade {
+    /// The trace of every column, in the order of the columns.
+    pub traces: Vec<ColumnTrace>,
+    /// The measurements of the channel.
+    pub statistics: ScopeStatistics,
+}
+
+/// The parade of a picture: the three channels side by side.
+///
+/// A parade draws every channel as its own waveform, one beside the other,
+/// so that a colour cast shows as three traces that do not sit together and
+/// a clipped channel shows as a trace that stops at the edge of the range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parade {
+    /// The parade of the red channel.
+    pub red: ChannelParade,
+    /// The parade of the green channel.
+    pub green: ChannelParade,
+    /// The parade of the blue channel.
+    pub blue: ChannelParade,
+}
+
+/// The waveform of a picture: the luma of every column.
+///
+/// A waveform draws the luma of the picture against time, column by column,
+/// so that the shape of a scene reads as the shape of the trace and the
+/// places a picture runs past the legal range read as excursions above or
+/// below it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waveform {
+    /// The trace of every column, in the order of the columns.
+    pub traces: Vec<ColumnTrace>,
+    /// The measurements of the luma.
+    pub statistics: ScopeStatistics,
+}
+
+/// The measurements a vectorscope takes of a picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VectorscopeStatistics {
+    /// How many samples were measured.
+    pub count: usize,
+    /// The direction of the mean chroma of the picture, in degrees.
+    ///
+    /// The direction is read off the mean of the chroma vectors of the
+    /// samples, so hues that sit on opposite sides of the colour circle
+    /// cancel instead of averaging to a hue between them, and a picture whose
+    /// mean cancels carries a chroma near nothing.
+    pub hue: f64,
+    /// How much chroma the mean chroma of the picture carries.
+    pub chroma: f64,
+    /// The largest chroma any sample of the picture carries.
+    pub peak: f64,
+    /// How many samples sit outside the square the space can produce.
+    pub outside: usize,
+}
+
+/// The vectorscope of a picture.
+///
+/// The vectorscope plots the two difference signals of every sample: the
+/// blue difference on the vertical and the red difference on the horizontal,
+/// which puts the red primary at the right of the plot and the blue primary
+/// at the top of it. The plot is held as a grid of counts over the square the
+/// space can produce, with the rows running from the bottom of the plot
+/// upward, so a renderer draws the grid as it stands.
+///
+/// The number of cells along one edge belongs to the surface the plot is
+/// drawn on rather than to the picture, so it is supplied by the caller. The
+/// extent of the plot does not: it is the square the difference signals live
+/// in, which the divisors of the standard put at one half.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vectorscope {
+    /// The number of cells along one edge of the grid.
+    pub cells: usize,
+    /// The number of samples held by every cell, row by row from the bottom.
+    pub counts: Vec<u64>,
+    /// The measurements of the picture.
+    pub statistics: VectorscopeStatistics,
+}
+
+/// The histogram of a picture.
+///
+/// A histogram counts how many samples sit at every level of the range. A
+/// caller that counts at the full precision of the sample plane passes
+/// `LEVELS` and gets one bin per sample, which loses nothing; a coarser count
+/// divides the range as evenly as the arithmetic allows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Histogram {
+    /// The number of bins along one axis.
+    pub bins: usize,
+    /// The number of red samples in every bin, in the order of the bins.
+    pub red: Vec<u64>,
+    /// The number of green samples in every bin, in the order of the bins.
+    pub green: Vec<u64>,
+    /// The number of blue samples in every bin, in the order of the bins.
+    pub blue: Vec<u64>,
+    /// The number of luma samples in every bin, in the order of the bins.
+    pub luma: Vec<u64>,
+}
+
+/// Measures the parade of a picture.
+///
+/// The picture is cut into bands of whole rows and every band is measured on
+/// its own worker; `workers` of zero asks for the machine's core count. The
+/// bands are joined in the order they were cut, so the result does not depend
+/// on which worker was free.
+pub fn measure_parade(frame: &Frame, workers: usize) -> Parade {
+    let red = measure_plane(&frame.red, frame.width, frame.height, workers);
+    let green = measure_plane(&frame.green, frame.width, frame.height, workers);
+    let blue = measure_plane(&frame.blue, frame.width, frame.height, workers);
+    Parade {
+        red: ChannelParade {
+            traces: red.0,
+            statistics: red.1,
+        },
+        green: ChannelParade {
+            traces: green.0,
+            statistics: green.1,
+        },
+        blue: ChannelParade {
+            traces: blue.0,
+            statistics: blue.1,
+        },
+    }
+}
+
+/// Measures the waveform of a picture.
+pub fn measure_waveform(frame: &Frame, workers: usize) -> Waveform {
+    let luma = frame.luma();
+    let (traces, statistics) = measure_plane(&luma, frame.width, frame.height, workers);
+    Waveform { traces, statistics }
+}
+
+/// Measures the vectorscope of a picture.
+///
+/// `cells` is the number of cells along one edge of the plot grid and must be
+/// at least one. Every sample of the picture is measured; the grid only
+/// decides at what resolution the measurement is accumulated.
+pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vectorscope> {
+    if cells == 0 {
+        return Err("A vectorscope grid needs at least one cell along one edge".into());
+    }
+    let width = frame.width;
+    let bands = measure_bands(frame.height, workers, |row_start, row_end| {
+        let mut counts = vec![0u64; cells * cells];
+        let mut blue_total = 0.0f64;
+        let mut red_total = 0.0f64;
+        let mut peak = 0.0f64;
+        let mut outside = 0usize;
+        let mut count = 0usize;
+        for y in row_start..row_end {
+            for x in 0..width {
+                let [blue_difference, red_difference] = difference_signals(frame.sample(x, y));
+                let blue_cell = cell_of(blue_difference, cells);
+                let red_cell = cell_of(red_difference, cells);
+                counts[blue_cell * cells + red_cell] += 1;
+                blue_total += blue_difference;
+                red_total += red_difference;
+                let magnitude = (blue_difference * blue_difference
+                    + red_difference * red_difference)
+                    .sqrt();
+                if magnitude > peak {
+                    peak = magnitude;
+                }
+                if blue_difference.abs() > CHROMA_EDGE || red_difference.abs() > CHROMA_EDGE {
+                    outside += 1;
+                }
+                count += 1;
+            }
+        }
+        BandChroma {
+            counts,
+            blue_total,
+            red_total,
+            peak,
+            outside,
+            count,
+        }
+    });
+
+    let mut counts = vec![0u64; cells * cells];
+    let mut blue_total = 0.0f64;
+    let mut red_total = 0.0f64;
+    let mut peak = 0.0f64;
+    let mut outside = 0usize;
+    let mut count = 0usize;
+    for band in bands {
+        for (index, held) in band.counts.iter().enumerate() {
+            counts[index] += held;
+        }
+        blue_total += band.blue_total;
+        red_total += band.red_total;
+        if band.peak > peak {
+            peak = band.peak;
+        }
+        outside += band.outside;
+        count += band.count;
+    }
+
+    let blue_mean = if count > 0 { blue_total / count as f64 } else { 0.0 };
+    let red_mean = if count > 0 { red_total / count as f64 } else { 0.0 };
+    let hue = (blue_mean.atan2(red_mean).to_degrees() + 360.0).rem_euclid(360.0);
+    let chroma = (blue_mean * blue_mean + red_mean * red_mean).sqrt();
+    Ok(Vectorscope {
+        cells,
+        counts,
+        statistics: VectorscopeStatistics {
+            count,
+            hue,
+            chroma,
+            peak,
+            outside,
+        },
+    })
+}
+
+/// Measures the histogram of a picture.
+///
+/// `bins` is the number of bins along one axis and must be at least one. A
+/// caller that passes `LEVELS` counts every sample at its own level.
+pub fn measure_histogram(frame: &Frame, bins: usize, workers: usize) -> R<Histogram> {
+    if bins == 0 {
+        return Err("A histogram needs at least one bin".into());
+    }
+    let luma = frame.luma();
+    Ok(Histogram {
+        bins,
+        red: measure_bins(&frame.red, frame.width, frame.height, bins, workers),
+        green: measure_bins(&frame.green, frame.width, frame.height, bins, workers),
+        blue: measure_bins(&frame.blue, frame.width, frame.height, bins, workers),
+        luma: measure_bins(&luma, frame.width, frame.height, bins, workers),
+    })
+}
+
+/// The chroma measurements one band of a picture carries.
+struct BandChroma {
+    /// The number of samples held by every cell of the grid.
+    counts: Vec<u64>,
+    /// The total of the blue difference signal over the band.
+    blue_total: f64,
+    /// The total of the red difference signal over the band.
+    red_total: f64,
+    /// The largest chroma any sample of the band carries.
+    peak: f64,
+    /// How many samples of the band sit outside the square.
+    outside: usize,
+    /// How many samples the band carries.
+    count: usize,
+}
+
+/// The difference signals of one sample.
+///
+/// A difference signal is the difference between one channel and the luma,
+/// divided by the divisor that carries a full scale primary of that channel
+/// to one half. The two signals together are the chroma of the sample: how
+/// far it sits from grey and in which direction.
+fn difference_signals(sample: [u16; 3]) -> [f64; 2] {
+    let red = unit(sample[0]);
+    let green = unit(sample[1]);
+    let blue = unit(sample[2]);
+    let luma = LUMA_WEIGHTS[0] * red + LUMA_WEIGHTS[1] * green + LUMA_WEIGHTS[2] * blue;
+    [
+        (blue - luma) / BLUE_DIFFERENCE_SCALE,
+        (red - luma) / RED_DIFFERENCE_SCALE,
+    ]
+}
+
+/// The cell of the plot grid one difference signal falls into.
+///
+/// The signal is carried onto the square the signals live in and the square
+/// is cut into cells. A signal that falls outside the square is held in the
+/// cell at the edge it passed, because the plot has no cell beyond its edge;
+/// the count of samples outside the square is kept beside the grid.
+fn cell_of(value: f64, cells: usize) -> usize {
+    let place = ((value + CHROMA_EDGE) / (2.0 * CHROMA_EDGE) * cells as f64).floor();
+    (place as usize).min(cells - 1)
+}
+
+/// The measurements of one plane of a picture: a trace per column and the
+/// measurements of the plane.
+fn measure_plane(
+    plane: &[u16],
+    width: usize,
+    height: usize,
+    workers: usize,
+) -> (Vec<ColumnTrace>, ScopeStatistics) {
+    let bands = measure_bands(height, workers, |row_start, row_end| {
+        let mut counts = vec![0u64; LEVELS];
+        let mut columns = vec![
+            ColumnMeasure {
+                low: u16::MAX,
+                high: 0,
+                total: 0,
+                count: 0,
+            };
+            width
+        ];
+        for y in row_start..row_end {
+            for x in 0..width {
+                let sample = plane[y * width + x];
+                counts[sample as usize] += 1;
+                let column = &mut columns[x];
+                if sample < column.low {
+                    column.low = sample;
+                }
+                if sample > column.high {
+                    column.high = sample;
+                }
+                column.total += sample as u64;
+                column.count += 1;
+            }
+        }
+        BandPlane { counts, columns }
+    });
+
+    let mut counts = vec![0u64; LEVELS];
+    let mut columns = vec![
+        ColumnMeasure {
+            low: u16::MAX,
+            high: 0,
+            total: 0,
+            count: 0,
+        };
+        width
+    ];
+    for band in bands {
+        for (index, held) in band.counts.iter().enumerate() {
+            counts[index] += held;
+        }
+        for (index, measured) in band.columns.iter().enumerate() {
+            let column = &mut columns[index];
+            column.low = column.low.min(measured.low);
+            column.high = column.high.max(measured.high);
+            column.total += measured.total;
+            column.count += measured.count;
+        }
+    }
+    let traces = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| ColumnTrace {
+            column: index,
+            low: column.low,
+            high: column.high,
+            mean: column.total as f64 / column.count.max(1) as f64,
+        })
+        .collect();
+    (traces, statistics_of(&counts))
+}
+
+/// The measurements of one band of one plane, before the bands are joined.
+struct BandPlane {
+    /// The number of samples at every level of the internal plane.
+    counts: Vec<u64>,
+    /// The measurements of every column of the band.
+    columns: Vec<ColumnMeasure>,
+}
+
+/// The measurements of one column, before the bands are joined.
+#[derive(Clone, Copy, Debug)]
+struct ColumnMeasure {
+    /// The lowest sample of the column in the band.
+    low: u16,
+    /// The highest sample of the column in the band.
+    high: u16,
+    /// The total of the samples of the column in the band.
+    total: u64,
+    /// How many samples of the column the band carries.
+    count: usize,
+}
+
+/// The number of samples of one plane in every bin of a histogram.
+fn measure_bins(
+    plane: &[u16],
+    width: usize,
+    height: usize,
+    bins: usize,
+    workers: usize,
+) -> Vec<u64> {
+    let bands = measure_bands(height, workers, |row_start, row_end| {
+        let mut counts = vec![0u64; bins];
+        for y in row_start..row_end {
+            for x in 0..width {
+                let sample = plane[y * width + x] as usize;
+                counts[(sample * bins / LEVELS).min(bins - 1)] += 1;
+            }
+        }
+        counts
+    });
+    let mut out = vec![0u64; bins];
+    for band in bands {
+        for (index, held) in band.into_iter().enumerate() {
+            out[index] += held;
+        }
+    }
+    out
+}
+
+/// The measurements a set of level counts describes.
+///
+/// The lowest and highest samples are the ends of the range the counts cover,
+/// the mean is the total of every sample over the number of samples, and the
+/// middle is the lowest level at which at least half of the samples sit. The
+/// excursions are counted against the published edges of the legal video
+/// range.
+fn statistics_of(counts: &[u64]) -> ScopeStatistics {
+    let count: usize = counts.iter().map(|held| *held as usize).sum();
+    let mut low = 0usize;
+    let mut high = 0usize;
+    let mut found = false;
+    let mut total = 0u128;
+    let mut below = 0usize;
+    let mut above = 0usize;
+    let mut running = 0u128;
+    let mut median: Option<usize> = None;
+    for (level, held) in counts.iter().enumerate() {
+        if *held == 0 {
+            continue;
+        }
+        if !found {
+            low = level;
+            found = true;
+        }
+        high = level;
+        total += *held as u128 * level as u128;
+        running += *held as u128;
+        if median.is_none() && running * 2 >= count as u128 {
+            median = Some(level);
+        }
+        let value = level as f64 / PEAK as f64;
+        if value < VIDEO_LOW {
+            below += *held as usize;
+        } else if value > VIDEO_HIGH {
+            above += *held as usize;
+        }
+    }
+    ScopeStatistics {
+        count,
+        low: low as u16,
+        high: high as u16,
+        mean: if count > 0 {
+            total as f64 / count as f64
+        } else {
+            0.0
+        },
+        median: median.unwrap_or(0) as f64,
+        below,
+        above,
+    }
+}
+
+/// Runs one measurement over every band of a picture and joins the results
+/// in the order of the bands.
+fn measure_bands<T>(
+    height: usize,
+    workers: usize,
+    work: impl Fn(usize, usize) -> T + Sync,
+) -> Vec<T>
+where
+    T: Send,
+{
+    let work = &work;
+    let mut out = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (row_start, row_end) in row_bands(height, workers) {
+            handles.push(scope.spawn(move || work(row_start, row_end)));
+        }
+        for handle in handles {
+            out.push(handle.join().expect("A measurement worker finished"));
+        }
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The grading of a whole picture
+// ---------------------------------------------------------------------------
+
+/// The grading of one picture, in the order the stages run.
+///
+/// The three-way grading shapes the picture first, the tone curves shape it
+/// second, the keys correct the colours inside the shapes the first two left,
+/// and the table maps the result through the colour space it was made for. A
+/// pipeline with nothing in it is the identity: every stage leaves the picture
+/// exactly as it was, so a picture that passes through an empty pipeline
+/// comes out sample for sample as it went in.
+#[derive(Clone, Debug, Default)]
+pub struct GradingPipeline {
+    /// The three-way grading of the picture.
+    pub grade: Grade,
+    /// The tone curves of the picture.
+    pub tone: ToneMaps,
+    /// The keys that correct colours inside the picture.
+    pub keys: Keyer,
+    /// The cube table the picture is mapped through, when there is one.
+    pub table: Option<CubeLut>,
+}
+
+impl GradingPipeline {
+    /// A pipeline that leaves the picture alone.
+    pub fn neutral() -> GradingPipeline {
+        GradingPipeline::default()
+    }
+
+    /// Runs every stage of the grading over a picture.
+    ///
+    /// The stages run in order and every stage cuts the picture into bands of
+    /// whole rows and works its bands on their own workers; `workers` of zero
+    /// asks for the machine's core count. A sample is put back on the sixteen
+    /// bit grid once per stage, so a picture that passes through a pipeline of
+    /// four stages is rounded four times and not once more.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        let graded = self.grade.apply(frame, workers)?;
+        let toned = self.tone.apply(&graded, workers)?;
+        let keyed = self.keys.apply(&toned, workers)?;
+        match &self.table {
+            Some(table) => table.apply(&keyed, workers),
+            None => Ok(keyed),
+        }
+    }
+}
