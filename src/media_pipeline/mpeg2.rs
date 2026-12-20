@@ -1,10 +1,5 @@
 //! Owned MPEG-2 video (ISO/IEC 13818-2) intra/predicted clip generator and decoder.
 
-// Parts of this module are building blocks of the engine. The paths that
-// do not reach them yet are still being moved over, so the unused parts
-// stay quiet rather than hiding the ones that matter.
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoAspect {
     Ratio4x3,
@@ -30,7 +25,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), cur: 0, bits: 0 }
+        Self {
+            out: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
     }
 
     fn write_bits(&mut self, val: u32, count: u8) {
@@ -109,10 +108,18 @@ fn dc_size(diff: i32) -> u8 {
 
 fn write_dc(bw: &mut BitWriter, diff: i32, luma: bool) {
     let size = dc_size(diff);
-    let (code, bits) = if luma { LUMA_DC_SIZE[size as usize] } else { CHROMA_DC_SIZE[size as usize] };
+    let (code, bits) = if luma {
+        LUMA_DC_SIZE[size as usize]
+    } else {
+        CHROMA_DC_SIZE[size as usize]
+    };
     bw.write_bits(code, bits);
     if size > 0 {
-        let value = if diff > 0 { diff as u32 } else { (diff + (1 << size) - 1) as u32 };
+        let value = if diff > 0 {
+            diff as u32
+        } else {
+            (diff + (1 << size) - 1) as u32
+        };
         bw.write_bits(value, size);
     }
 }
@@ -169,7 +176,12 @@ fn write_gop_header(bw: &mut BitWriter, frame_idx: u32) {
     bw.align_byte();
 }
 
-fn write_picture_header(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, temporal_ref: u32, coding_type: u32) {
+fn write_picture_header(
+    bw: &mut BitWriter,
+    spec: &Mpeg2ClipSpec,
+    temporal_ref: u32,
+    coding_type: u32,
+) {
     bw.write_start_code(0x00);
     bw.write_bits(temporal_ref & 0x3FF, 10);
     bw.write_bits(coding_type, 3);
@@ -183,9 +195,9 @@ fn write_picture_header(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, temporal_ref: 
 
     bw.write_start_code(0xB5);
     bw.write_bits(8, 4);
-    bw.write_bits(15, 4);
-    bw.write_bits(15, 4);
-    bw.write_bits(1, 4); // forward f_code 1
+    bw.write_bits(1, 4); // forward horizontal f_code
+    bw.write_bits(1, 4); // forward vertical f_code
+    bw.write_bits(15, 4); // backward vector unused
     bw.write_bits(15, 4);
     bw.write_bits(0, 2); // intra_dc_precision 8-bit
     bw.write_bits(3, 2); // frame picture
@@ -213,7 +225,13 @@ fn write_picture_header(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, temporal_ref: 
 }
 
 /// Picture content authored for one frame. Returns (Y, Cb, Cr) sample values for a macroblock.
-fn macroblock_colour(spec: &Mpeg2ClipSpec, frame: u32, row: u32, col: u32, rows: u32) -> (i32, i32, i32) {
+fn macroblock_colour(
+    spec: &Mpeg2ClipSpec,
+    frame: u32,
+    row: u32,
+    col: u32,
+    rows: u32,
+) -> (i32, i32, i32) {
     if spec.letterboxed && (row < 4 || row + 4 >= rows) {
         return (16, 128, 128);
     }
@@ -224,12 +242,8 @@ fn macroblock_colour(spec: &Mpeg2ClipSpec, frame: u32, row: u32, col: u32, rows:
     (y.clamp(16, 235), cb, cr)
 }
 
-fn write_intra_macroblock(bw: &mut BitWriter, y: i32, cb: i32, cr: i32, pred: &mut [i32; 3], first_in_slice: bool) {
-    if !first_in_slice {
-        bw.write_bits(1, 1); // macroblock_address_increment = 1
-    } else {
-        bw.write_bits(1, 1);
-    }
+fn write_intra_macroblock(bw: &mut BitWriter, y: i32, cb: i32, cr: i32, pred: &mut [i32; 3]) {
+    bw.write_bits(1, 1); // macroblock_address_increment = 1
     bw.write_bits(1, 1); // I: intra
     for _ in 0..4 {
         write_dc(bw, y - pred[0], true);
@@ -246,8 +260,12 @@ fn write_intra_macroblock(bw: &mut BitWriter, y: i32, cb: i32, cr: i32, pred: &m
 
 fn write_i_picture(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, frame: u32, temporal_ref: u32) {
     write_picture_header(bw, spec, temporal_ref, 1);
-    let rows = u32::from(spec.height / 16);
-    let cols = u32::from(spec.width / 16);
+    let rows = if spec.telecined {
+        u32::from(spec.height).div_ceil(32) * 2
+    } else {
+        u32::from(spec.height).div_ceil(16)
+    };
+    let cols = u32::from(spec.width).div_ceil(16);
     for row in 0..rows {
         bw.write_start_code((row + 1) as u8);
         bw.write_bits(8, 5); // quantiser_scale_code
@@ -255,26 +273,28 @@ fn write_i_picture(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, frame: u32, tempora
         let mut pred = [128i32; 3];
         for col in 0..cols {
             let (y, cb, cr) = macroblock_colour(spec, frame, row, col, rows);
-            write_intra_macroblock(bw, y, cb, cr, &mut pred, col == 0);
+            write_intra_macroblock(bw, y, cb, cr, &mut pred);
         }
         bw.align_byte();
     }
 }
 
-/// P picture: every macroblock is "no MC, coded" with a DC-only luminance residual,
-/// or the first picture after I when used, so motion compensation copies nothing extra
-/// because frame prediction with zero vector is the default for no-MC macroblocks.
+/// P picture with explicit zero motion and no residual.
 fn write_p_picture(bw: &mut BitWriter, spec: &Mpeg2ClipSpec, frame: u32, temporal_ref: u32) {
     write_picture_header(bw, spec, temporal_ref, 2);
-    let rows = u32::from(spec.height / 16);
-    let cols = u32::from(spec.width / 16);
+    let rows = if spec.telecined {
+        u32::from(spec.height).div_ceil(32) * 2
+    } else {
+        u32::from(spec.height).div_ceil(16)
+    };
+    let cols = u32::from(spec.width).div_ceil(16);
     for row in 0..rows {
         bw.write_start_code((row + 1) as u8);
         bw.write_bits(8, 5);
         bw.write_bits(0, 1);
         for _col in 0..cols {
             bw.write_bits(1, 1); // address increment 1
-            bw.write_bits(0b001, 3); // P: MC, not coded -> zero vector implied? 
+            bw.write_bits(0b001, 3);
             // Table B-3: '001' = MC, not coded. Motion vector follows.
             bw.write_bits(1, 1); // motion_code horizontal = 0
             bw.write_bits(1, 1); // motion_code vertical = 0
@@ -329,19 +349,20 @@ impl<'a> BitReader<'a> {
         }
         Ok(v)
     }
-    fn byte_align(&mut self) {
-        self.pos = self.pos.div_ceil(8) * 8;
+    fn peek(&self, n: u8) -> Result<u32, String> {
+        if n > 24 || self.pos + n as usize > self.data.len() * 8 {
+            return Err("truncated MPEG-2 VLC".into());
+        }
+        let mut v = 0;
+        for p in self.pos..self.pos + n as usize {
+            v = (v << 1) | u32::from((self.data[p / 8] >> (7 - p % 8)) & 1);
+        }
+        Ok(v)
     }
-    fn peek_start_code(&self) -> Option<u8> {
-        if self.pos % 8 != 0 {
-            return None;
-        }
-        let p = self.pos / 8;
-        if p + 3 < self.data.len() && self.data[p] == 0 && self.data[p + 1] == 0 && self.data[p + 2] == 1 {
-            Some(self.data[p + 3])
-        } else {
-            None
-        }
+    fn skip(&mut self, n: u8) -> Result<(), String> {
+        self.peek(n)?;
+        self.pos += n as usize;
+        Ok(())
     }
 }
 
@@ -384,283 +405,473 @@ fn read_dc_diff(br: &mut BitReader, luma: bool) -> Result<i32, String> {
     }
 }
 
-fn read_eob(br: &mut BitReader) -> Result<(), String> {
-    // intra_vlc_format = 0: EOB is '10'
-    let b = br.bits(2)?;
-    if b == 0b10 {
-        Ok(())
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+const ALTERNATE_SCAN: [usize; 64] = [
+    0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49, 41, 33, 26, 18, 3, 11, 4, 12, 19,
+    27, 34, 42, 50, 58, 35, 43, 51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45, 53,
+    61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
+];
+const DEFAULT_INTRA_MATRIX: [i32; 64] = [
+    8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38,
+    22, 22, 26, 27, 29, 34, 37, 40, 22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58,
+    26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83,
+];
+
+// MPEG-2 Table B-14 entries common to intra and non-intra blocks. The
+// first coefficient of a non-intra block has its own short code.
+const DCT_B14: &[(u32, u8, u8, u8)] = &[
+    (0b11, 2, 0, 1),
+    (0b011, 3, 1, 1),
+    (0b0100, 4, 0, 2),
+    (0b0101, 4, 2, 1),
+    (0b00101, 5, 0, 3),
+    (0b00111, 5, 3, 1),
+    (0b00110, 5, 4, 1),
+    (0b000110, 6, 1, 2),
+    (0b000111, 6, 5, 1),
+    (0b000101, 6, 6, 1),
+    (0b000100, 6, 7, 1),
+    (0b0000110, 7, 0, 4),
+    (0b0000100, 7, 2, 2),
+    (0b0000111, 7, 8, 1),
+    (0b0000101, 7, 9, 1),
+    (0b00100110, 8, 0, 5),
+    (0b00100001, 8, 0, 6),
+    (0b00100101, 8, 1, 3),
+    (0b00100100, 8, 3, 2),
+    (0b00100111, 8, 10, 1),
+    (0b00100011, 8, 11, 1),
+    (0b00100010, 8, 12, 1),
+    (0b00100000, 8, 13, 1),
+    (0b0000001010, 10, 0, 7),
+    (0b0000001100, 10, 1, 4),
+    (0b0000001011, 10, 2, 3),
+    (0b0000001111, 10, 4, 2),
+    (0b0000001001, 10, 5, 2),
+    (0b0000001110, 10, 14, 1),
+    (0b0000001101, 10, 15, 1),
+    (0b0000001000, 10, 16, 1),
+    (0b000000011101, 12, 0, 8),
+    (0b000000011000, 12, 0, 9),
+    (0b000000010011, 12, 0, 10),
+    (0b000000010000, 12, 0, 11),
+    (0b000000011011, 12, 1, 5),
+    (0b000000010100, 12, 2, 4),
+    (0b000000011100, 12, 3, 3),
+    (0b000000010010, 12, 4, 3),
+    (0b000000011110, 12, 6, 2),
+    (0b000000010101, 12, 7, 2),
+    (0b000000010001, 12, 8, 2),
+    (0b000000011111, 12, 17, 1),
+    (0b000000011010, 12, 18, 1),
+    (0b000000011001, 12, 19, 1),
+    (0b000000010111, 12, 20, 1),
+    (0b000000010110, 12, 21, 1),
+    (0b0000000011010, 13, 0, 12),
+    (0b0000000011001, 13, 0, 13),
+    (0b0000000011000, 13, 0, 14),
+    (0b0000000010111, 13, 0, 15),
+    (0b0000000010110, 13, 1, 6),
+    (0b0000000010101, 13, 1, 7),
+    (0b0000000010100, 13, 2, 5),
+    (0b0000000010011, 13, 3, 4),
+    (0b0000000010010, 13, 5, 3),
+    (0b0000000010001, 13, 9, 2),
+    (0b0000000010000, 13, 10, 2),
+    (0b0000000011111, 13, 22, 1),
+    (0b0000000011110, 13, 23, 1),
+    (0b0000000011101, 13, 24, 1),
+    (0b0000000011100, 13, 25, 1),
+    (0b0000000011011, 13, 26, 1),
+];
+const DCT_B15_CHANGES: &[(u32, u8, u8, u8)] = &[
+    (0b10, 2, 0, 1),
+    (0b010, 3, 1, 1),
+    (0b110, 3, 0, 2),
+    (0b00101, 5, 2, 1),
+    (0b0111, 4, 0, 3),
+    (0b000110, 6, 4, 1),
+    (0b00110, 5, 1, 2),
+    (0b0000110, 7, 6, 1),
+    (0b0000100, 7, 7, 1),
+    (0b11100, 5, 0, 4),
+    (0b0000111, 7, 2, 2),
+    (0b0000101, 7, 8, 1),
+    (0b1111000, 7, 9, 1),
+    (0b11101, 5, 0, 5),
+    (0b000101, 6, 0, 6),
+    (0b1111001, 7, 1, 3),
+    (0b00100110, 8, 3, 2),
+    (0b1111010, 7, 10, 1),
+    (0b00100001, 8, 11, 1),
+    (0b00100101, 8, 12, 1),
+    (0b00100100, 8, 13, 1),
+    (0b000100, 6, 0, 7),
+    (0b00100111, 8, 1, 4),
+    (0b11111100, 8, 2, 3),
+    (0b11111101, 8, 4, 2),
+    (0b000000100, 9, 5, 2),
+    (0b000000101, 9, 14, 1),
+    (0b000000111, 9, 15, 1),
+    (0b0000001101, 10, 16, 1),
+    (0b1111011, 7, 0, 8),
+    (0b1111100, 7, 0, 9),
+    (0b00100011, 8, 0, 10),
+    (0b00100010, 8, 0, 11),
+    (0b00100000, 8, 1, 5),
+    (0b0000001100, 10, 2, 4),
+    (0b11111010, 8, 0, 12),
+    (0b11111011, 8, 0, 13),
+    (0b11111110, 8, 0, 14),
+    (0b11111111, 8, 0, 15),
+];
+
+// The short run/level codes share a 13-bit prefix space. The remaining
+// 14 to 16 bit codes form contiguous ranges common to both alphabets.
+fn coefficient_prefix(table_one: bool, index: usize) -> (u8, u8, u8) {
+    type Lookup = Vec<(u8, u8, u8)>;
+    static TABLES: [std::sync::OnceLock<Lookup>; 2] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    TABLES[table_one as usize].get_or_init(|| {
+        let mut entries = vec![(0, 0, 0); 8192];
+        for &(code, n, run, level) in DCT_B14 {
+            let (c, bits, _, _) = if table_one {
+                DCT_B15_CHANGES
+                    .iter()
+                    .copied()
+                    .find(|&(_, _, r, l)| r == run && l == level)
+                    .unwrap_or((code, n, run, level))
+            } else {
+                (code, n, run, level)
+            };
+            let span = 1usize << (13 - bits);
+            entries[c as usize * span..(c as usize + 1) * span].fill((bits, run, level));
+        }
+        entries
+    })[index]
+}
+
+fn read_coefficient(
+    br: &mut BitReader,
+    first_non_intra: bool,
+    table_one: bool,
+) -> Result<Option<(usize, i32)>, String> {
+    if first_non_intra && br.peek(1)? == 1 {
+        br.skip(1)?;
+        return Ok(Some((0, if br.bit()? == 0 { 1 } else { -1 })));
+    }
+    if table_one {
+        if br.peek(4)? == 0b0110 {
+            br.skip(4)?;
+            return Ok(None);
+        }
+    } else if br.peek(2)? == 0b10 {
+        br.skip(2)?;
+        return Ok(None);
+    }
+    if br.data.len() * 8 - br.pos >= 6 && br.peek(6)? == 0b000001 {
+        br.skip(6)?;
+        let run = br.bits(6)? as usize;
+        let level = br.bits(12)? as i32;
+        let signed = if level & 0x800 != 0 {
+            level - 4096
+        } else {
+            level
+        };
+        if signed == 0 || signed == -2048 {
+            return Err("invalid DCT escape level".into());
+        }
+        return Ok(Some((run, signed)));
+    }
+    let bits = (br.data.len() * 8 - br.pos).min(13) as u8;
+    let index = (br.peek(bits)? as usize) << (13 - bits);
+    let (len, run, level) = coefficient_prefix(table_one, index);
+    if len != 0 {
+        br.skip(len)?;
+        return Ok(Some((
+            run as usize,
+            if br.bit()? == 0 {
+                level as i32
+            } else {
+                -(level as i32)
+            },
+        )));
+    }
+    for len in 14..=16u8 {
+        let code = br.peek(len)?;
+        let tail = match (len, code) {
+            (14, 16..=31) => Some((0, 47 - code as i32)),
+            (15, 25..=31) => Some((1, 39 - code as i32)),
+            (15, 16..=24) => Some((0, 56 - code as i32)),
+            (16, 27..=31) => Some(((58 - code) as usize, 1)),
+            (16, 21..=26) => Some(((37 - code) as usize, 2)),
+            (16, 20) => Some((6, 3)),
+            (16, 16..=19) => Some((1, 34 - code as i32)),
+            _ => None,
+        };
+        if let Some((run, level)) = tail {
+            br.skip(len)?;
+            return Ok(Some((run, if br.bit()? == 0 { level } else { -level })));
+        }
+    }
+    Err("invalid DCT coefficient VLC".into())
+}
+
+fn inverse_quantize(level: i32, matrix: i32, qscale: i32, intra: bool) -> i32 {
+    let magnitude = level.abs();
+    let v = if intra {
+        magnitude * matrix * qscale / 16
     } else {
-        Err(format!("expected EOB, got bits {b:02b}"))
-    }
+        (2 * magnitude + 1) * matrix * qscale / 32
+    };
+    (if level < 0 { -v } else { v }).clamp(-2048, 2047)
 }
 
-fn skip_to_next_start(br: &mut BitReader) {
-    br.byte_align();
-    while br.pos / 8 + 3 <= br.data.len() {
-        let p = br.pos / 8;
-        if p + 2 < br.data.len() && br.data[p] == 0 && br.data[p + 1] == 0 && br.data[p + 2] == 1 {
-            break;
-        }
-        br.pos += 8;
+fn idct(coeff: &[i32; 64]) -> [i16; 64] {
+    let mut out = [0i16; 64];
+    if coeff[1..63].iter().all(|&v| v == 0) && coeff[63].abs() <= 1 && coeff[0] % 8 == 0 {
+        out.fill((coeff[0] as f64 / 8.0).round().clamp(-2048.0, 2047.0) as i16);
+        return out;
     }
-}
-
-/// Fully decodes every picture in an MPEG-2 elementary stream.
-pub fn decode_mpeg2(es: &[u8]) -> Result<Vec<DecodedFrame>, String> {
-    let mut br = BitReader::new(es);
-    let mut width = 0usize;    let mut height = 0usize;
-    let mut frames: Vec<DecodedFrame> = Vec::new();
-    let mut coding_type = 0u8;
-    let mut tff = false;
-    let mut rff = false;
-    let mut current: Option<DecodedFrame> = None;
-    let mut intra_dc_precision = 0u32;
-
-    loop {
-        br.byte_align();
-        let p = br.pos / 8;
-        if p + 4 > br.data.len() {
-            break;
-        }
-        if !(br.data[p] == 0 && br.data[p + 1] == 0 && br.data[p + 2] == 1) {
-            br.pos += 8;
-            continue;
-        }
-        let code = br.data[p + 3];
-        br.pos += 32;
-        match code {
-            0xB3 => {
-                width = br.bits(12)? as usize;
-                height = br.bits(12)? as usize;
-                br.bits(4 + 4 + 18 + 1 + 10 + 1 + 1 + 1)?;
-            }
-            0xB5 => {
-                let id = br.bits(4)?;
-                if id == 8 {
-                    br.bits(16)?;
-                    intra_dc_precision = br.bits(2)?;
-                    let structure = br.bits(2)?;
-                    if structure != 3 {
-                        return Err("only frame pictures supported".into());
-                    }
-                    tff = br.bit()? == 1;
-                    let fpfd = br.bit()?;
-                    br.bits(4)?;
-                    rff = br.bit()? == 1;
-                    br.bits(3)?;
-                    if fpfd != 1 {
-                        return Err("expected frame_pred_frame_dct".into());
-                    }
-                }
-            }
-            0x00 => {
-                if let Some(f) = current.take() {
-                    frames.push(f);
-                }
-                br.bits(10)?;
-                coding_type = br.bits(3)? as u8;
-                br.bits(16)?;
-                if coding_type == 2 || coding_type == 3 {
-                    br.bits(4)?;
-                }
-                if coding_type == 3 {
-                    br.bits(4)?;
-                }
-                while br.bit()? == 1 {
-                    br.bits(8)?;
-                }
-                if width == 0 {
-                    return Err("picture before sequence header".into());
-                }
-                current = Some(DecodedFrame {
-                    coding_type,
-                    width,
-                    height,
-                    y: vec![0; width * height],
-                    cb: vec![128; width * height / 4],
-                    cr: vec![128; width * height / 4],
-                    top_field_first: tff,
-                    repeat_first_field: rff,
-                });
-            }
-            0x01..=0xAF => {
-                let frame = current.as_mut().ok_or("slice before picture")?;
-                br.bits(5)?; // quantiser_scale_code
-                while br.bit()? == 1 {
-                    br.bits(8)?;
-                }
-                let row = usize::from(code) - 1;
-                let cols = width / 16;
-                let mut pred = [128i32 << intra_dc_precision; 3];
-                let mut mb = 0usize;
-                if coding_type == 1 {
-                    while mb < cols {
-                        // address increment
-                        let inc = read_address_increment(&mut br)?;
-                        if inc != 1 {
-                            return Err(format!("unexpected address increment {inc} in I picture"));
-                        }
-                        let t = br.bit()?;
-                        if t != 1 {
-                            // intra with quant: 01
-                            if t == 0 && br.bit()? == 1 {
-                                br.bits(5)?;
-                            } else {
-                                return Err("invalid mb type in I picture".into());
-                            }
-                        }
-                        let mut ys = [0i32; 4];
-                        for (i, yv) in ys.iter_mut().enumerate() {
-                            let _ = i;
-                            pred[0] += read_dc_diff(&mut br, true)?;
-                            read_eob(&mut br)?;
-                            *yv = pred[0];
-                        }
-                        pred[1] += read_dc_diff(&mut br, false)?;
-                        read_eob(&mut br)?;
-                        pred[2] += read_dc_diff(&mut br, false)?;
-                        read_eob(&mut br)?;
-                        // blocks: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
-                        for (i, yv) in ys.iter().enumerate() {
-                            let bx = mb * 16 + (i % 2) * 8;
-                            let by = row * 16 + (i / 2) * 8;
-                            let v = (*yv).clamp(0, 255) as u8;
-                            for yy in 0..8 {
-                                for xx in 0..8 {
-                                    frame.y[(by + yy) * width + bx + xx] = v;
-                                }
-                            }
-                        }
-                        let cw = width / 2;
-                        for yy in 0..8 {
-                            for xx in 0..8 {
-                                frame.cb[(row * 8 + yy) * cw + mb * 8 + xx] = pred[1].clamp(0, 255) as u8;
-                                frame.cr[(row * 8 + yy) * cw + mb * 8 + xx] = pred[2].clamp(0, 255) as u8;
-                            }
-                        }
-                        mb += 1;
-                    }
-                } else if coding_type == 2 {
-                    let prev = frames.last().ok_or("P picture without reference")?.clone();
-                    while mb < cols {
-                        let inc = read_address_increment(&mut br)?;
-                        if inc != 1 {
-                            mb += inc - 1; // skipped macroblocks copy reference
-                            // skipped MBs in P: copy
-                            for k in (mb - (inc - 1))..mb {
-                                copy_mb(frame, &prev, row, k);
-                            }
-                            if mb >= cols {
-                                break;
-                            }
-                        }
-                        // Table B-3
-                        let mbtype = read_p_mb_type(&mut br)?;
-                        match mbtype {
-                            PMb::McNotCoded => {
-                                let mx = read_motion_code(&mut br)?;
-                                let my = read_motion_code(&mut br)?;
-                                if mx != 0 || my != 0 {
-                                    return Err("only zero motion supported".into());
-                                }
-                                copy_mb(frame, &prev, row, mb);
-                            }
-                            PMb::NoMcCoded | PMb::McCoded => {
-                                if mbtype == PMb::McCoded {
-                                    read_motion_code(&mut br)?;
-                                    read_motion_code(&mut br)?;
-                                }
-                                return Err("coded P macroblocks not generated by fixture".into());
-                            }
-                            PMb::Intra => {
-                                return Err("intra P macroblocks not generated by fixture".into());
-                            }
-                        }
-                        mb += 1;
-                    }
+    static BASIS: std::sync::OnceLock<[[f64; 8]; 8]> = std::sync::OnceLock::new();
+    let basis = BASIS.get_or_init(|| {
+        std::array::from_fn(|x| {
+            std::array::from_fn(|u| {
+                let scale = if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
                 } else {
-                    return Err(format!("unsupported coding type {coding_type}"));
-                }
-                skip_to_next_start(&mut br);
-                // skip_to_next_start leaves pos at the start code; loop reads it
+                    1.0
+                };
+                scale * (((2 * x + 1) * u) as f64 * std::f64::consts::PI / 16.0).cos() / 2.0
+            })
+        })
+    });
+    let mut tmp = [[0.0f64; 8]; 8];
+    for v in 0..8 {
+        for x in 0..8 {
+            for u in 0..8 {
+                tmp[v][x] += coeff[v * 8 + u] as f64 * basis[x][u];
             }
-            0xB7 => break,
-            _ => {}
         }
-        let _ = br.peek_start_code();
     }
-    if let Some(f) = current.take() {
-        frames.push(f);
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0f64;
+            for v in 0..8 {
+                sum += tmp[v][x] * basis[y][v];
+            }
+            out[y * 8 + x] = sum.round().clamp(-2048.0, 2047.0) as i16;
+        }
     }
-    Ok(frames)
+    out
 }
 
-fn copy_mb(dst: &mut DecodedFrame, src: &DecodedFrame, row: usize, mb: usize) {
-    let w = dst.width;
-    for yy in 0..16 {
-        for xx in 0..16 {
-            let idx = (row * 16 + yy) * w + mb * 16 + xx;
-            dst.y[idx] = src.y[idx];
+fn read_block(
+    br: &mut BitReader,
+    intra: bool,
+    luma: bool,
+    dc_pred: &mut i32,
+    dc_precision: u32,
+    matrix: &[i32; 64],
+    qscale: i32,
+    alternate: bool,
+    table_one: bool,
+) -> Result<[i16; 64], String> {
+    let mut coeff = [0i32; 64];
+    if intra {
+        *dc_pred += read_dc_diff(br, luma)?;
+        coeff[0] = *dc_pred << (3 - dc_precision);
+    }
+    coeff[0] = coeff[0].clamp(-2048, 2047);
+    let mut scan_pos = if intra { 0usize } else { usize::MAX };
+    let mut count = 0;
+    loop {
+        let Some((run, level)) = read_coefficient(br, !intra && count == 0, intra && table_one)?
+        else {
+            break;
+        };
+        scan_pos = scan_pos.wrapping_add(run + 1);
+        if scan_pos >= 64 {
+            return Err("DCT run exceeds block".into());
+        }
+        let idx = if alternate {
+            ALTERNATE_SCAN[scan_pos]
+        } else {
+            ZIGZAG[scan_pos]
+        };
+        coeff[idx] = inverse_quantize(level, matrix[idx], qscale, intra);
+        count += 1;
+        if count > 64 {
+            return Err("DCT coefficient overflow".into());
         }
     }
-    let cw = w / 2;
-    for yy in 0..8 {
-        for xx in 0..8 {
-            let idx = (row * 8 + yy) * cw + mb * 8 + xx;
-            dst.cb[idx] = src.cb[idx];
-            dst.cr[idx] = src.cr[idx];
-        }
+    // MPEG-2 mismatch control requires odd coefficient sum.
+    if coeff.iter().sum::<i32>() & 1 == 0 {
+        coeff[63] ^= 1;
     }
+    Ok(idct(&coeff))
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum PMb {
-    McNotCoded,
-    NoMcCoded,
-    McCoded,
-    Intra,
+fn read_motion_vector(br: &mut BitReader, previous: i32, f_code: u8) -> Result<i32, String> {
+    let code = read_motion_code(br)?;
+    if code == 0 {
+        return Ok(previous);
+    }
+    if !(1..=9).contains(&f_code) {
+        return Err("invalid motion f_code".into());
+    }
+    let residual_bits = f_code - 1;
+    let residual = if residual_bits == 0 {
+        0
+    } else {
+        br.bits(residual_bits)? as i32
+    };
+    let magnitude = ((code.abs() - 1) << residual_bits) + residual + 1;
+    let range = 16 << residual_bits;
+    let mut value = previous + magnitude * code.signum();
+    if value >= range {
+        value -= range * 2;
+    }
+    if value < -range {
+        value += range * 2;
+    }
+    Ok(value)
 }
 
-fn read_p_mb_type(br: &mut BitReader) -> Result<PMb, String> {
-    if br.bit()? == 1 {
-        return Ok(PMb::McCoded); // '1' MC, coded
-    }
-    if br.bit()? == 1 {
-        return Ok(PMb::NoMcCoded); // '01'
-    }
-    if br.bit()? == 1 {
-        return Ok(PMb::McNotCoded); // '001'
-    }
-    if br.bit()? == 1 {
-        if br.bit()? == 1 {
-            return Ok(PMb::Intra);
+fn read_cbp(br: &mut BitReader) -> Result<u8, String> {
+    const GROUPS: [&[u8]; 7] = [
+        &[60],
+        &[4, 8, 16, 32],
+        &[12, 48, 20, 40, 28, 44, 52, 56, 1, 61, 2, 62],
+        &[24, 36, 3, 63],
+        &[5, 9, 17, 33, 6, 10, 18, 34],
+        &[
+            7, 11, 19, 35, 13, 49, 21, 41, 14, 50, 22, 42, 15, 51, 23, 43, 25, 37, 26, 38, 29, 45,
+            53, 57, 30, 46, 54, 58,
+        ],
+        &[31, 47, 55, 59, 27, 39],
+    ];
+    const START: [u32; 7] = [7, 13, 19, 15, 23, 31, 7];
+    let mut code = 0;
+    for len in 1..=9u8 {
+        code = (code << 1) | br.bit()?;
+        if len >= 3 {
+            let group = (len - 3) as usize;
+            if code <= START[group] {
+                let offset = START[group] - code;
+                if let Some(&value) = GROUPS[group].get(offset as usize) {
+                    return Ok(value);
+                }
+            }
         }
-        return Err("quantised P macroblock not supported".into());
     }
-    Err("invalid mb type in P picture".into())
+    Err("invalid coded block pattern".into())
 }
 
 fn read_motion_code(br: &mut BitReader) -> Result<i32, String> {
-    // motion_code 0 is '1'; nonzero codes are not used by the fixture
-    if br.bit()? == 1 {
-        Ok(0)
-    } else {
-        Err("nonzero motion code not supported".into())
+    const CODES: [(u32, u8); 17] = [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (3, 6),
+        (5, 7),
+        (4, 7),
+        (3, 7),
+        (11, 9),
+        (10, 9),
+        (9, 9),
+        (17, 10),
+        (16, 10),
+        (15, 10),
+        (14, 10),
+        (13, 10),
+        (12, 10),
+    ];
+    let mut code = 0;
+    for len in 1..=10 {
+        code = (code << 1) | br.bit()?;
+        for (n, &(value, bits)) in CODES.iter().enumerate() {
+            if bits == len && value == code {
+                return if n == 0 {
+                    Ok(0)
+                } else {
+                    Ok(if br.bit()? == 0 {
+                        n as i32
+                    } else {
+                        -(n as i32)
+                    })
+                };
+            }
+        }
     }
+    Err("invalid motion code VLC".into())
 }
 
 fn read_address_increment(br: &mut BitReader) -> Result<usize, String> {
-    // Table B-1: increment 1 = '1'
-    if br.bit()? == 1 {
-        return Ok(1);
-    }
-    // '011' = 2, '010' = 3 ... handle escape not needed for small increments
-    let b2 = br.bit()?;
-    let b3 = br.bit()?;
-    match (b2, b3) {
-        (1, 1) => Ok(2),
-        (1, 0) => Ok(3),
-        _ => Err("unsupported macroblock address increment".into()),
+    const CODES: [(u32, u8); 33] = [
+        (1, 1),
+        (3, 3),
+        (2, 3),
+        (3, 4),
+        (2, 4),
+        (3, 5),
+        (2, 5),
+        (7, 7),
+        (6, 7),
+        (11, 8),
+        (10, 8),
+        (9, 8),
+        (8, 8),
+        (7, 8),
+        (6, 8),
+        (23, 10),
+        (22, 10),
+        (21, 10),
+        (20, 10),
+        (19, 10),
+        (18, 10),
+        (35, 11),
+        (34, 11),
+        (33, 11),
+        (32, 11),
+        (31, 11),
+        (30, 11),
+        (29, 11),
+        (28, 11),
+        (27, 11),
+        (26, 11),
+        (25, 11),
+        (24, 11),
+    ];
+    let mut total = 0usize;
+    loop {
+        let mut code = 0;
+        let mut found = false;
+        for len in 1..=11 {
+            code = (code << 1) | br.bit()?;
+            if len == 11 && code == 8 {
+                total += 33;
+                found = true;
+                break;
+            }
+            if len == 11 && code == 15 {
+                found = true;
+                break;
+            } // stuffing
+            for (index, &(value, bits)) in CODES.iter().enumerate() {
+                if bits == len && value == code {
+                    return Ok(total + index + 1);
+                }
+            }
+        }
+        if !found || total > 2048 {
+            return Err("invalid macroblock address increment".into());
+        }
     }
 }
 
@@ -675,7 +886,7 @@ pub struct SequenceInfo {
 }
 
 /// The frame rates MPEG-2 can signal, as numerator and denominator.
-const FRAME_RATES: [(u32, u32); 8] = [
+const FRAME_RATES: [(u32, u32); 9] = [
     (0, 1),
     (24000, 1001),
     (24, 1),
@@ -684,43 +895,920 @@ const FRAME_RATES: [(u32, u32); 8] = [
     (30, 1),
     (50, 1),
     (60000, 1001),
+    (60, 1),
 ];
 
-/// Find and read the first MPEG-2 sequence header in an elementary stream.
-pub fn find_sequence_header(es: &[u8]) -> Option<SequenceInfo> {
-    let mut i = 0usize;
-    while i + 4 <= es.len() {
-        if es[i] == 0 && es[i + 1] == 0 && es[i + 2] == 1 && es[i + 3] == 0xB3 {
-            let mut br = BitReader::new(&es[i + 4..]);
-            let width = br.bits(12).ok()? as usize;
-            let height = br.bits(12).ok()? as usize;
-            let aspect_code = br.bits(4).ok()?;
-            let rate_code = br.bits(4).ok()? as usize;
-            let (frame_rate_num, frame_rate_den) = FRAME_RATES
-                .get(rate_code)
-                .copied()
-                .unwrap_or((25, 1));
-            let aspect = match aspect_code {
-                2 => VideoAspect::Ratio4x3,
-                3 => VideoAspect::Ratio16x9,
-                _ => VideoAspect::Ratio4x3,
-            };
-            if width == 0 || height == 0 {
-                return None;
+type VideoResult<T> = Result<T, String>;
+fn prefix(data: &[u8]) -> Option<usize> {
+    data.windows(3).position(|p| p == [0, 0, 1])
+}
+
+fn matrix(br: &mut BitReader, dst: &mut [i32; 64]) -> VideoResult<()> {
+    if br.bit()? != 0 {
+        for i in ZIGZAG {
+            dst[i] = br.bits(8)? as i32;
+            if dst[i] == 0 {
+                return Err("zero quantization weight".into());
             }
-            return Some(SequenceInfo {
+        }
+    }
+    Ok(())
+}
+
+struct Sequence {
+    info: SequenceInfo,
+    progressive: bool,
+    matrices: [[i32; 64]; 2],
+}
+impl Sequence {
+    fn parse(data: &[u8]) -> VideoResult<Self> {
+        let mut b = BitReader::new(data);
+        let width = b.bits(12)? as usize;
+        let height = b.bits(12)? as usize;
+        let aspect = if b.bits(4)? == 3 {
+            VideoAspect::Ratio16x9
+        } else {
+            VideoAspect::Ratio4x3
+        };
+        let (frame_rate_num, frame_rate_den) = *FRAME_RATES
+            .get(b.bits(4)? as usize)
+            .filter(|r| r.0 != 0)
+            .ok_or("invalid frame rate")?;
+        b.skip(18)?;
+        if b.bit()? != 1 {
+            return Err("missing sequence marker".into());
+        }
+        b.skip(11)?;
+        let mut intra = DEFAULT_INTRA_MATRIX;
+        let mut inter = [16; 64];
+        matrix(&mut b, &mut intra)?;
+        matrix(&mut b, &mut inter)?;
+        Ok(Self {
+            info: SequenceInfo {
                 width,
                 height,
                 aspect,
                 frame_rate_num,
                 frame_rate_den,
-            });
-        }
-        i += 1;
+            },
+            progressive: true,
+            matrices: [intra, inter],
+        })
     }
-    None
+    fn extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
+        b.skip(8)?;
+        self.progressive = b.bit()? != 0;
+        if b.bits(2)? != 1 {
+            return Err("expected MPEG-2 4:2:0 chroma".into());
+        }
+        self.info.width |= (b.bits(2)? as usize) << 12;
+        self.info.height |= (b.bits(2)? as usize) << 12;
+        b.skip(12)?;
+        if b.bit()? != 1 {
+            return Err("missing sequence extension marker".into());
+        }
+        b.skip(9)?;
+        self.info.frame_rate_num *= 1 + b.bits(2)?;
+        self.info.frame_rate_den *= 1 + b.bits(5)?;
+        Ok(())
+    }
+    fn size(&self) -> VideoResult<(usize, usize)> {
+        let (w, h) = (self.info.width, self.info.height);
+        if w == 0 || h == 0 || w > 4096 || h > 2800 {
+            return Err("unsupported MPEG-2 dimensions".into());
+        }
+        let unit = if self.progressive { 16 } else { 32 };
+        Ok((w.next_multiple_of(16), h.next_multiple_of(unit)))
+    }
 }
 
+#[derive(Default)]
+struct Picture {
+    kind: u8,
+    time: u32,
+    f: [[u8; 2]; 2],
+    dc: u32,
+    structure: usize,
+    top: bool,
+    frame_only: bool,
+    conceal: bool,
+    nonlinear: bool,
+    table: bool,
+    alternate: bool,
+    repeat: bool,
+}
+impl Picture {
+    fn parse(data: &[u8]) -> VideoResult<Self> {
+        let mut b = BitReader::new(data);
+        let time = b.bits(10)?;
+        let kind = b.bits(3)? as u8;
+        if !(1..=3).contains(&kind) {
+            return Err("unsupported picture coding type".into());
+        }
+        b.skip(16)?;
+        for _ in 1..kind {
+            b.skip(4)?
+        }
+        while b.bit()? != 0 {
+            b.skip(8)?
+        }
+        Ok(Self {
+            time,
+            kind,
+            ..Self::default()
+        })
+    }
+    fn extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
+        for pair in &mut self.f {
+            for value in pair {
+                *value = b.bits(4)? as u8;
+            }
+        }
+        self.dc = b.bits(2)?;
+        self.structure = b.bits(2)? as usize;
+        self.top = b.bit()? != 0;
+        self.frame_only = b.bit()? != 0;
+        self.conceal = b.bit()? != 0;
+        self.nonlinear = b.bit()? != 0;
+        self.table = b.bit()? != 0;
+        self.alternate = b.bit()? != 0;
+        self.repeat = b.bit()? != 0;
+        b.skip(2)?;
+        if b.bit()? != 0 {
+            b.skip(20)?
+        }
+        Ok(())
+    }
+    fn field(&self) -> bool {
+        self.structure != 3
+    }
+    fn parity(&self) -> usize {
+        usize::from(self.structure == 2)
+    }
+    fn quant(&self, b: &mut BitReader) -> VideoResult<i32> {
+        const SCALE: [i32; 32] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52,
+            56, 64, 72, 80, 88, 96, 104, 112,
+        ];
+        let i = b.bits(5)?;
+        if i == 0 {
+            return Err("zero quantizer scale".into());
+        }
+        Ok(if self.nonlinear {
+            SCALE[i as usize]
+        } else {
+            2 * i as i32
+        })
+    }
+}
+
+const INTRA: u8 = 1;
+const PATTERN: u8 = 2;
+const FORWARD: u8 = 4;
+const BACKWARD: u8 = 8;
+const QUANT: u8 = 16;
+fn mb_type(b: &mut BitReader, kind: u8) -> VideoResult<u8> {
+    const P: &[(u32, u8, u8)] = &[
+        (1, 1, FORWARD | PATTERN),
+        (1, 2, PATTERN),
+        (1, 3, FORWARD),
+        (3, 5, INTRA),
+        (2, 5, QUANT | FORWARD | PATTERN),
+        (1, 5, QUANT | PATTERN),
+        (1, 6, QUANT | INTRA),
+    ];
+    const B: &[(u32, u8, u8)] = &[
+        (2, 2, FORWARD | BACKWARD),
+        (3, 2, FORWARD | BACKWARD | PATTERN),
+        (2, 3, BACKWARD),
+        (3, 3, BACKWARD | PATTERN),
+        (2, 4, FORWARD),
+        (3, 4, FORWARD | PATTERN),
+        (3, 5, INTRA),
+        (2, 5, QUANT | FORWARD | BACKWARD | PATTERN),
+        (3, 6, QUANT | FORWARD | PATTERN),
+        (2, 6, QUANT | BACKWARD | PATTERN),
+        (1, 6, QUANT | INTRA),
+    ];
+    let table = match kind {
+        1 => &[(1, 1, INTRA), (1, 2, INTRA | QUANT)][..],
+        2 => P,
+        _ => B,
+    };
+    let mut code = 0;
+    for n in 1..=6 {
+        code = (code << 1) | b.bit()?;
+        if let Some(&(_, _, flags)) = table.iter().find(|&&(c, l, _)| c == code && l == n) {
+            return Ok(flags);
+        }
+    }
+    Err("invalid macroblock type".into())
+}
+
+type Vector = [i32; 2];
+#[derive(Clone, Copy, Default)]
+struct Motion {
+    vectors: [[Vector; 2]; 2],
+    select: [[usize; 2]; 2],
+    delta: Vector,
+    mode: u32,
+    dirs: u8,
+}
+impl Motion {
+    fn zero(pic: &Picture) -> Self {
+        Self {
+            dirs: FORWARD,
+            select: [[pic.parity(); 2]; 2],
+            mode: if pic.field() { 1 } else { 2 },
+            ..Self::default()
+        }
+    }
+    fn read(&mut self, b: &mut BitReader, pic: &Picture, d: usize) -> VideoResult<()> {
+        let field_units = pic.field() || self.mode != 2;
+        let count = if self.mode == 1 && !pic.field() || self.mode == 2 && pic.field() {
+            2
+        } else {
+            1
+        };
+        for i in 0..count {
+            if field_units && self.mode != 3 {
+                self.select[d][i] = b.bit()? as usize
+            }
+            for axis in 0..2 {
+                let half = usize::from(axis == 1 && field_units && !pic.field());
+                let pmv = &mut self.vectors[d][i][axis];
+                *pmv = read_motion_vector(b, *pmv >> half, pic.f[d][axis])? << half;
+                if self.mode == 3 {
+                    self.delta[axis] = if b.bit()? == 0 {
+                        0
+                    } else if b.bit()? == 0 {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+            }
+        }
+        if count == 1 {
+            self.vectors[d][1] = self.vectors[d][0];
+            self.select[d][1] = self.select[d][0]
+        }
+        Ok(())
+    }
+}
+
+type Pixels = [u8; 384];
+struct Reconstruction<'a> {
+    seq: &'a Sequence,
+    pic: &'a Picture,
+    refs: [Option<&'a DecodedFrame>; 2],
+    first: Option<&'a DecodedFrame>,
+    cols: usize,
+    rows: usize,
+}
+fn planes(frame: &DecodedFrame) -> [&[u8]; 3] {
+    [&frame.y, &frame.cb, &frame.cr]
+}
+
+fn sample(plane: &[u8], width: usize, step: usize, parity: usize, x: i32, y: i32) -> u8 {
+    let stride = width * step;
+    let last = (plane.len() / stride - 1) as i32;
+    let y0 = (y >> 1).clamp(0, last) as usize * stride + parity * width;
+    let y1 = ((y >> 1) + 1).clamp(0, last) as usize * stride + parity * width;
+    let x0 = (x >> 1).clamp(0, width as i32 - 1) as usize;
+    let x1 = ((x >> 1) + 1).clamp(0, width as i32 - 1) as usize;
+    let a = plane[y0 + x0] as u16;
+    match (x & 1, y & 1) {
+        (0, 0) => a as u8,
+        (1, 0) => ((a + plane[y0 + x1] as u16 + 1) >> 1) as u8,
+        (0, 1) => ((a + plane[y1 + x0] as u16 + 1) >> 1) as u8,
+        _ => {
+            ((a + plane[y0 + x1] as u16 + plane[y1 + x0] as u16 + plane[y1 + x1] as u16 + 2) >> 2)
+                as u8
+        }
+    }
+}
+
+enum SliceError {
+    MissingReference,
+    Syntax(String),
+}
+impl From<String> for SliceError {
+    fn from(message: String) -> Self {
+        Self::Syntax(message)
+    }
+}
+impl From<&str> for SliceError {
+    fn from(message: &str) -> Self {
+        Self::Syntax(message.into())
+    }
+}
+type SliceResult<T> = Result<T, SliceError>;
+impl Reconstruction<'_> {
+    fn predict(&self, addr: usize, m: &Motion) -> SliceResult<Pixels> {
+        let mut dst = [0; 384];
+        let p = self.pic;
+        let field = p.field() || m.mode != 2;
+        let dual = m.mode == 3;
+        let mut average = false;
+        for d in 0..2 {
+            if !dual && m.dirs & (FORWARD << d) == 0 {
+                continue;
+            }
+            for (plane, offset) in [0, 256, 320].into_iter().enumerate() {
+                let scale = if plane == 0 { 1 } else { 2 };
+                let side = 16 / scale;
+                for y in 0..side {
+                    let parity = if p.field() {
+                        p.parity()
+                    } else if field {
+                        y & 1
+                    } else {
+                        0
+                    };
+                    let i = if p.field() && m.mode == 2 {
+                        y / (side / 2)
+                    } else if !p.field() && field {
+                        parity
+                    } else {
+                        0
+                    };
+                    let dir = if dual { 0 } else { d };
+                    let selected = if dual {
+                        parity ^ d
+                    } else if field {
+                        m.select[d][i]
+                    } else {
+                        0
+                    };
+                    let src =
+                        if p.field() && p.kind == 2 && selected != parity && self.first.is_some() {
+                            self.first
+                        } else {
+                            self.refs[dir]
+                        }
+                        .ok_or(SliceError::MissingReference)?;
+                    let mut mv = m.vectors[dir][i];
+                    if field && !p.field() {
+                        mv[1] >>= 1;
+                    }
+                    if dual && d == 1 {
+                        // Dual-prime derives the opposite-parity vector from the
+                        // temporal field distance, then corrects the line origin.
+                        let factor = if p.field() || p.top == (parity == 0) {
+                            1
+                        } else {
+                            3
+                        };
+                        for axis in 0..2 {
+                            mv[axis] = ((mv[axis] * factor + i32::from(mv[axis] > 0)) >> 1)
+                                + m.delta[axis];
+                        }
+                        mv[1] += 2 * parity as i32 - 1;
+                    }
+                    let step = 1 + usize::from(field);
+                    let sy =
+                        (addr / self.cols * side + y) / if field && !p.field() { 2 } else { 1 };
+                    let sx = addr % self.cols * side;
+                    let y2 = 2 * sy as i32 + mv[1] / scale as i32;
+                    let x2 = 2 * sx as i32 + mv[0] / scale as i32;
+                    let row = &mut dst[offset + y * side..][..side];
+                    for (x, v) in row.iter_mut().enumerate() {
+                        let val = sample(
+                            planes(src)[plane],
+                            src.width / scale,
+                            step,
+                            selected,
+                            x2 + 2 * x as i32,
+                            y2,
+                        );
+                        *v = if average {
+                            ((*v as u16 + val as u16 + 1) >> 1) as u8
+                        } else {
+                            val
+                        };
+                    }
+                }
+            }
+            average = true;
+        }
+        if !average {
+            return Err("missing motion direction".into());
+        }
+        Ok(dst)
+    }
+    fn slice(&self, row: usize, data: &[u8]) -> SliceResult<(usize, Vec<Pixels>)> {
+        let p = self.pic;
+        let mut b = BitReader::new(data);
+        let mut q = p.quant(&mut b)?;
+        while b.bit()? != 0 {
+            b.skip(8)?
+        }
+        let base = [128 << p.dc; 3];
+        let mut dc = base;
+        let mut m = Motion::default();
+        let start = row * self.cols + read_address_increment(&mut b)? - 1;
+        if start / self.cols != row {
+            return Err("slice starts outside row".into());
+        }
+        let mut blocks = Vec::new();
+        if row >= self.rows {
+            return Err("slice outside picture".into());
+        }
+        let limit = self.cols * (row + 1);
+        loop {
+            let addr = start + blocks.len();
+            if addr >= limit {
+                return Err("macroblock outside picture".into());
+            }
+            let flags = mb_type(&mut b, p.kind)?;
+            let intra = flags & INTRA != 0;
+            m.dirs = flags & (FORWARD | BACKWARD);
+            if m.dirs != 0 {
+                m.mode = if !p.field() && p.frame_only {
+                    2
+                } else {
+                    b.bits(2)?
+                };
+                if m.mode == 0 || m.mode == 3 && p.kind != 2 {
+                    return Err("invalid motion type".into());
+                }
+            }
+            let field_dct =
+                !p.field() && !p.frame_only && (intra || flags & PATTERN != 0) && b.bit()? != 0;
+            if flags & QUANT != 0 {
+                q = p.quant(&mut b)?
+            }
+            let mut pixels = if intra {
+                if p.conceal {
+                    m.mode = if p.field() { 1 } else { 2 };
+                    m.read(&mut b, p, 0)?;
+                    if b.bit()? == 0 {
+                        return Err("missing concealment marker".into());
+                    }
+                } else {
+                    m = Motion::default()
+                }
+                [0; 384]
+            } else {
+                dc = base;
+                if m.dirs == 0 {
+                    m = Motion::zero(p)
+                } else {
+                    for d in 0..2 {
+                        if m.dirs & (FORWARD << d) != 0 {
+                            m.read(&mut b, p, d)?
+                        }
+                    }
+                }
+                self.predict(addr, &m)?
+            };
+            let pattern = if intra {
+                63
+            } else if flags & PATTERN != 0 {
+                read_cbp(&mut b)?
+            } else {
+                0
+            };
+            for k in 0..6 {
+                if pattern & (32 >> k) == 0 {
+                    continue;
+                }
+                let plane = if k < 4 { 0 } else { k - 3 };
+                let matrix = &self.seq.matrices[usize::from(!intra)];
+                let block = read_block(
+                    &mut b,
+                    intra,
+                    k < 4,
+                    &mut dc[plane],
+                    p.dc,
+                    matrix,
+                    q,
+                    p.alternate,
+                    p.table,
+                )?;
+                let (offset, stride) = if k >= 4 {
+                    (256 + 64 * (k - 4), 8)
+                } else if field_dct {
+                    (8 * (k % 2) + 16 * (k / 2), 32)
+                } else {
+                    (8 * (k % 2) + 128 * (k / 2), 16)
+                };
+                for (y, line) in block.chunks_exact(8).enumerate() {
+                    for (x, &v) in line.iter().enumerate() {
+                        let pixel = &mut pixels[offset + stride * y + x];
+                        *pixel = (*pixel as i16 + v).clamp(0, 255) as u8
+                    }
+                }
+            }
+            blocks.push(pixels);
+            let left = data.len() * 8 - b.pos;
+            if left == 0
+                || b.peek(left.min(11) as u8)? == 0
+                    && data[b.pos.div_ceil(8)..].iter().all(|&v| v == 0)
+            {
+                break;
+            }
+            let inc = read_address_increment(&mut b)?;
+            if addr + inc >= limit {
+                return Err("invalid macroblock address".into());
+            }
+            if inc > 1 {
+                // P skips reset to zero displacement. B skips retain the last
+                // directions and predictors, with frame or same-parity sampling.
+                dc = base;
+                if p.kind == 2 {
+                    m = Motion::zero(p)
+                } else if p.kind == 1 || m.dirs == 0 {
+                    return Err("invalid skipped macroblock".into());
+                } else {
+                    m.mode = if p.field() { 1 } else { 2 };
+                    m.select = [[p.parity(); 2]; 2]
+                }
+                for i in 1..inc {
+                    blocks.push(self.predict(addr + i, &m)?)
+                }
+            }
+        }
+        Ok((start, blocks))
+    }
+
+    fn render(&self, slices: &[(usize, &[u8])], out: &mut DecodedFrame) -> SliceResult<()> {
+        let total = self.cols * self.rows;
+        if slices.is_empty() || slices.len() > total {
+            return Err("invalid number of picture slices".into());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(slices.len());
+        let mut next = 0;
+        let mut publish = |(start, blocks): (usize, Vec<Pixels>)| -> SliceResult<()> {
+            if start != next {
+                return Err(format!("slice discontinuity at {start}, expected {next}").into());
+            }
+            for mb in blocks {
+                let step = 1 + usize::from(self.pic.field());
+                for (plane, (side, offset)) in [&mut out.y, &mut out.cb, &mut out.cr]
+                    .into_iter()
+                    .zip([(16, 0), (8, 256), (8, 320)])
+                {
+                    let width = self.cols * side;
+                    let base = (next / self.cols * side * step + self.pic.parity()) * width
+                        + next % self.cols * side;
+                    for y in 0..side {
+                        plane[base + y * step * width..][..side]
+                            .copy_from_slice(&mb[offset + y * side..][..side]);
+                    }
+                }
+                next += 1;
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| -> SliceResult<()> {
+            let decode = |&(r, data): &(usize, &[u8])| {
+                self.slice(r, data).map_err(|e| match e {
+                    SliceError::Syntax(msg) => {
+                        SliceError::Syntax(format!("slice {}: {msg}", r + 1))
+                    }
+                    missing => missing,
+                })
+            };
+            let mut chunks = slices.chunks(slices.len().div_ceil(workers));
+            let local = chunks.next().unwrap();
+            let handles: Vec<_> = chunks
+                .map(|chunk| {
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let mut expected = None;
+                        chunk
+                            .iter()
+                            .map(|s| {
+                                let (start, blocks) = decode(s)?;
+                                if expected.is_some_and(|i| i != start) {
+                                    return Err("overlapping or missing slice".into());
+                                }
+                                expected = Some(start + blocks.len());
+                                Ok((start, blocks))
+                            })
+                            .collect::<SliceResult<Vec<_>>>()
+                    })
+                })
+                .collect();
+            for s in local {
+                publish(decode(s)?)?
+            }
+            for (handle, chunk) in handles
+                .into_iter()
+                .zip(slices[local.len()..].chunks(local.len()))
+            {
+                if let Ok(h) = handle {
+                    for mb in h.join().map_err(|_| "slice worker failed")?? {
+                        publish(mb)?
+                    }
+                } else {
+                    for s in chunk {
+                        publish(decode(s)?)?
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if next != total {
+            return Err(format!("incomplete picture, {next} of {total} macroblocks").into());
+        }
+        Ok(())
+    }
+}
+
+fn visible(frame: &DecodedFrame, info: SequenceInfo) -> DecodedFrame {
+    let mut out = frame.clone();
+    for (plane, scale) in [(&mut out.y, 1), (&mut out.cb, 2), (&mut out.cr, 2)] {
+        let w = info.width.div_ceil(scale);
+        let h = info.height.div_ceil(scale);
+        let stride = frame.width / scale;
+        if stride != w {
+            for y in 1..h {
+                plane.copy_within(y * stride..y * stride + w, y * w)
+            }
+        }
+        plane.truncate(w * h);
+    }
+    out.width = info.width;
+    out.height = info.height;
+    out
+}
+
+#[derive(Default)]
+struct Decoder {
+    anchor: u32,
+    seq: Option<Sequence>,
+    previous: Option<DecodedFrame>,
+    latest: Option<DecodedFrame>,
+    pending: Option<(Picture, DecodedFrame)>,
+    geometry: Option<SequenceInfo>,
+}
+impl Decoder {
+    fn flush(&mut self, out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
+        if self.pending.is_some() {
+            return Err("missing second field".into());
+        }
+        if let (Some(frame), Some(info)) = (self.latest.take(), self.geometry.take()) {
+            out.push(visible(&frame, info))
+        }
+        self.previous = None;
+        Ok(())
+    }
+    fn packet(&mut self, bytes: &[u8], out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
+        let mut pic = None;
+        let mut slices = Vec::new();
+        let mut offset = 0;
+        let mut extended = false;
+        while offset < bytes.len() {
+            let unit = bytes.get(offset + 4..).ok_or("truncated start code")?;
+            let code = bytes[offset + 3];
+            let len = prefix(unit).unwrap_or(unit.len());
+            let data = &unit[..len];
+            offset += 4 + len;
+            match code {
+                0xb8 if self.seq.is_some() => {
+                    let mut b = BitReader::new(data);
+                    b.skip(24)?;
+                    b.skip(2)?;
+                    if b.bit()? != 0 {
+                        self.flush(out)?
+                    }
+                }
+                0xb3 => self.seq = Some(Sequence::parse(data)?),
+                0xb7 => {
+                    self.flush(out)?;
+                    self.seq = None
+                }
+                0 if self.seq.is_some() => pic = Some(Picture::parse(data)?),
+                0xb5 if self.seq.is_some() => {
+                    let mut b = BitReader::new(data);
+                    let seq = self.seq.as_mut().unwrap();
+                    match b.bits(4)? {
+                        1 if !extended => {
+                            seq.extension(&mut b)?;
+                            extended = true
+                        }
+                        3 => {
+                            // Table 7-5 assigns both 4:2:0 components the luma
+                            // matrices. Consume the two chroma-only syntax slots.
+                            for weights in &mut seq.matrices {
+                                matrix(&mut b, weights)?
+                            }
+                            for _ in 0..2 {
+                                matrix(&mut b, &mut [0; 64])?
+                            }
+                        }
+                        8 => pic
+                            .as_mut()
+                            .ok_or("picture extension without picture")?
+                            .extension(&mut b)?,
+                        5 | 9 | 10 => return Err("scalable video outside Main Profile".into()),
+                        _ => {}
+                    }
+                }
+                1..=0xaf if pic.is_some() => slices.push((code as usize - 1, data)),
+                _ => {}
+            }
+        }
+        let Some(p) = pic else { return Ok(()) };
+        let seq = self.seq.as_ref().unwrap();
+        let (w, h) = seq.size()?;
+        if p.structure == 0 || seq.progressive && p.field() {
+            return Err("invalid or missing picture coding extension".into());
+        }
+        if self
+            .geometry
+            .is_some_and(|info| (info.width, info.height) != (seq.info.width, seq.info.height))
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|f| (f.width, f.height) != (w, h))
+        {
+            self.flush(out)?;
+        }
+        let seq = self.seq.as_ref().unwrap();
+        if let Some((a, old)) = &self.pending {
+            if (old.width, old.height) != (w, h) {
+                return Err("inconsistent field dimensions".into());
+            }
+            if !p.field()
+                || a.structure == p.structure
+                || a.time != p.time
+                || (p.kind == 3) != (a.kind == 3)
+            {
+                return Err("unpaired MPEG-2 fields".into());
+            }
+        }
+        if self.pending.is_none() && self.latest.is_none() && p.kind != 1 {
+            return Ok(());
+        }
+        let first = self.pending.as_ref().map(|(_, f)| f);
+        let mut frame = first.cloned().unwrap_or_else(|| DecodedFrame {
+            coding_type: p.kind,
+            width: w,
+            height: h,
+            y: vec![0; w * h],
+            cb: vec![0; w * h / 4],
+            cr: vec![0; w * h / 4],
+            top_field_first: if p.field() { p.parity() == 0 } else { p.top },
+            repeat_first_field: p.repeat,
+        });
+        let refs = if p.kind == 3 {
+            [self.previous.as_ref(), self.latest.as_ref()]
+        } else {
+            [self.latest.as_ref(), None]
+        };
+        let result = Reconstruction {
+            seq,
+            pic: &p,
+            refs,
+            first,
+            cols: w / 16,
+            rows: h / if p.field() { 32 } else { 16 },
+        }
+        .render(&slices, &mut frame);
+        match result {
+            Ok(()) => {}
+            Err(SliceError::MissingReference)
+                if p.kind == 3 && self.previous.is_none() && p.time < self.anchor =>
+            {
+                self.pending = None;
+                return Ok(());
+            }
+            Err(SliceError::MissingReference) => return Err("missing prediction reference".into()),
+            Err(SliceError::Syntax(msg)) => return Err(msg),
+        }
+        if p.field() && self.pending.is_none() {
+            self.pending = Some((p, frame));
+            return Ok(());
+        }
+        self.pending = None;
+        if p.kind == 3 {
+            out.push(visible(&frame, seq.info))
+        } else {
+            self.anchor = p.time;
+            // An anchor is displayed once all B pictures that precede it
+            // have arrived. Both padded anchors remain available for prediction.
+            self.previous = self.latest.replace(frame);
+            if let Some(prev) = &self.previous {
+                out.push(visible(prev, seq.info))
+            }
+            self.geometry = Some(seq.info);
+        }
+        Ok(())
+    }
+}
+
+/// Stateful elementary stream decoder. Reference frames stay padded internally.
+#[derive(Default)]
+pub struct Mpeg2Reader {
+    buffer: Vec<u8>,
+    decoder: Decoder,
+    eof: bool,
+    scan: usize,
+}
+impl Mpeg2Reader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes)
+    }
+    pub fn finish(&mut self) {
+        self.eof = true
+    }
+    pub fn next_pictures(&mut self) -> VideoResult<Vec<DecodedFrame>> {
+        let mut out = Vec::new();
+        let mut consumed = 0;
+        while consumed < self.buffer.len() && out.len() < 16 {
+            let buf = &self.buffer[consumed..];
+            if buf.len() < 4 || buf[..3] != [0, 0, 1] {
+                let skip = prefix(buf).unwrap_or_else(|| buf.len().saturating_sub(2));
+                if skip == 0 {
+                    if self.eof {
+                        if buf == [0, 0, 1] {
+                            return Err("truncated start code".into());
+                        }
+                        consumed = self.buffer.len()
+                    }
+                    break;
+                }
+                consumed += skip;
+                continue;
+            }
+            let mut pos = self.scan.max(4);
+            let end = if buf[3] == 0xb7 {
+                4
+            } else {
+                loop {
+                    let Some(i) = prefix(&buf[pos..]) else {
+                        break buf.len();
+                    };
+                    pos += i;
+                    match buf.get(pos + 3) {
+                        None => break buf.len(),
+                        Some(0 | 0xb3 | 0xb7 | 0xb8) => break pos,
+                        _ => pos += 4,
+                    }
+                }
+            };
+            if end == buf.len() && !self.eof && buf[3] != 0xb7 {
+                self.scan = buf.len().saturating_sub(3).max(4);
+                break;
+            }
+            self.scan = 0;
+            if let Err(e) = self.decoder.packet(&buf[..end], &mut out) {
+                self.buffer.drain(..consumed + end);
+                self.decoder = Decoder::default();
+                return Err(e);
+            }
+            consumed += end;
+        }
+        self.buffer.drain(..consumed);
+        if self.eof && self.buffer.is_empty() {
+            self.decoder.flush(&mut out)?
+        }
+        Ok(out)
+    }
+}
+
+pub fn decode_mpeg2(es: &[u8]) -> VideoResult<Vec<DecodedFrame>> {
+    let mut reader = Mpeg2Reader::new();
+    reader.push(es);
+    reader.finish();
+    let mut out = Vec::new();
+    loop {
+        let batch = reader.next_pictures()?;
+        if batch.is_empty() {
+            break;
+        }
+        out.extend(batch)
+    }
+    if out.is_empty() {
+        return Err("no decodable MPEG-2 pictures".into());
+    }
+    Ok(out)
+}
+
+pub fn find_sequence_header(es: &[u8]) -> Option<SequenceInfo> {
+    let start = es.windows(4).position(|v| v == [0, 0, 1, 0xb3])?;
+    let data = &es[start + 4..];
+    let mut seq = Sequence::parse(data).ok()?;
+    if let Some(i) = prefix(data) {
+        if data.get(i + 3) == Some(&0xb5) {
+            let mut b = BitReader::new(&data[i + 4..]);
+            if b.bits(4).ok()? == 1 {
+                seq.extension(&mut b).ok()?
+            }
+        }
+    }
+    seq.size().ok()?;
+    Some(seq.info)
+}
 /// Read the frame rate of an MPEG-2 elementary stream from its sequence header.
 pub fn frame_rate(es: &[u8]) -> Option<(u32, u32)> {
     let info = find_sequence_header(es)?;
@@ -745,122 +1833,6 @@ pub fn picture_starts(es: &[u8]) -> Vec<(usize, u8)> {
     }
     out
 }
-
-/// The bytes from the sequence header up to the first picture.
-///
-/// The decoder needs these in front of every window, because a window that
-/// starts in the middle of the stream no longer carries them.
-fn sequence_header_bytes(es: &[u8]) -> Option<Vec<u8>> {
-    let mut i = 0usize;
-    while i + 4 <= es.len() {
-        if es[i] == 0 && es[i + 1] == 0 && es[i + 2] == 1 && es[i + 3] == 0xB3 {
-            let mut j = i;
-            while j + 4 <= es.len() {
-                if es[j] == 0 && es[j + 1] == 0 && es[j + 2] == 1 && es[j + 3] == 0x00 {
-                    return Some(es[i..j].to_vec());
-                }
-                j += 1;
-            }
-            return Some(es[i..].to_vec());
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The most pictures decoded in one window.
-const MAX_WINDOW_PICTURES: usize = 60;
-
-/// Reads an MPEG-2 elementary stream in windows and yields decoded pictures.
-///
-/// A feature length rip holds gigabytes of video, so the whole stream never
-/// fits in memory. The reader buffers one group of pictures at a time and
-/// hands out the decoded pictures, keeping the memory it uses proportional to
-/// the group size rather than to the length of the film.
-pub struct Mpeg2Reader {
-    buffer: Vec<u8>,
-    header: Vec<u8>,
-    eof: bool,
-}
-
-impl Mpeg2Reader {
-    pub fn new() -> Self {
-        Self {
-            buffer: Vec::new(),
-            header: Vec::new(),
-            eof: false,
-        }
-    }
-
-    /// Add more of the elementary stream.
-    pub fn push(&mut self, bytes: &[u8]) {
-        if self.header.is_empty() {
-            if let Some(header) = sequence_header_bytes(bytes) {
-                self.header = header;
-            }
-        }
-        self.buffer.extend_from_slice(bytes);
-    }
-
-    /// Declare that no more bytes will arrive.
-    pub fn finish(&mut self) {
-        self.eof = true;
-    }
-
-    /// Decode the next group of pictures, if a complete one is buffered.
-    pub fn next_pictures(&mut self) -> Result<Vec<DecodedFrame>, String> {
-        let starts = picture_starts(&self.buffer);
-        if starts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let intra: Vec<usize> = starts
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, coding_type))| *coding_type == 1)
-            .map(|(index, _)| index)
-            .collect();
-        let Some(&first_intra) = intra.first() else {
-            return Ok(Vec::new());
-        };
-        let mut end = if intra.len() > 1 {
-            intra[1]
-        } else {
-            starts.len()
-        };
-        if end - first_intra > MAX_WINDOW_PICTURES {
-            end = first_intra + MAX_WINDOW_PICTURES;
-        }
-        if end >= starts.len() && !self.eof {
-            // The group may continue past what has arrived, so wait for more.
-            return Ok(Vec::new());
-        }
-        let byte_start = starts[first_intra].0;
-        let byte_end = if end < starts.len() {
-            starts[end].0
-        } else {
-            self.buffer.len()
-        };
-        if byte_end <= byte_start {
-            return Ok(Vec::new());
-        }
-        let mut window = Vec::with_capacity(self.header.len() + byte_end - byte_start + 4);
-        window.extend_from_slice(&self.header);
-        window.extend_from_slice(&self.buffer[byte_start..byte_end]);
-        // The decoder stops at the end of the stream marker, which lets a
-        // window end on a picture boundary.
-        window.extend_from_slice(&[0, 0, 1, 0xB7]);
-        let frames = decode_mpeg2(&window)?;
-        self.buffer.drain(..byte_end);
-        Ok(frames)
-    }
-}
-
-impl Default for Mpeg2Reader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +1862,260 @@ mod tests {
     #[test]
     fn a_stream_without_a_sequence_header_has_no_geometry() {
         assert!(find_sequence_header(&[0u8; 64]).is_none());
+    }
+
+    #[test]
+    fn generated_intra_and_predicted_pictures_decode() {
+        let frames = decode_mpeg2(&clip()).expect("generated MPEG-2");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].coding_type, 1);
+        assert_eq!(frames[1].coding_type, 2);
+        assert_eq!(frames[0].y, frames[1].y);
+        assert_eq!(frames[1].y, frames[2].y);
+    }
+
+    #[test]
+    fn coefficient_escape_and_alternate_scan_are_bounded() {
+        let mut writer = BitWriter::new();
+        writer.write_bits(1, 6);
+        writer.write_bits(2, 6);
+        writer.write_bits(5, 12);
+        writer.write_bits(2, 2);
+        let bytes = writer.finish();
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(
+            read_coefficient(&mut reader, false, false).unwrap(),
+            Some((2, 5))
+        );
+        assert_eq!(read_coefficient(&mut reader, false, false).unwrap(), None);
+        assert_eq!(ALTERNATE_SCAN[14], 57);
+    }
+
+    #[test]
+    fn both_ac_alphabets_and_signed_escape_limits() {
+        for (table, code, len, run, level) in [
+            (false, 0b11, 2, 0, 1),
+            (true, 0b10, 2, 0, 1),
+            (true, 0b11111111, 8, 0, 15),
+            (false, 0b000000011011, 12, 1, 5),
+            (true, 16, 16, 1, 18),
+            (false, 31, 16, 27, 1),
+        ] {
+            for sign in [0, 1] {
+                let mut w = BitWriter::new();
+                w.write_bits(code, len);
+                w.write_bits(sign, 1);
+                if table {
+                    w.write_bits(6, 4)
+                } else {
+                    w.write_bits(2, 2)
+                }
+                let data = w.finish();
+                let mut b = BitReader::new(&data);
+                assert_eq!(
+                    read_coefficient(&mut b, false, table).unwrap(),
+                    Some((run, if sign == 0 { level } else { -level }))
+                );
+                assert_eq!(read_coefficient(&mut b, false, table).unwrap(), None);
+            }
+        }
+        for raw in [0, 1, 2047, 2048, 2049, 4095] {
+            let data = [7, 0xf0 | (raw >> 8) as u8, raw as u8]; // escape, run 63
+            let result = read_coefficient(&mut BitReader::new(&data), false, true);
+            if raw == 0 || raw == 2048 {
+                assert!(result.is_err())
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    Some((63, if raw > 2047 { raw - 4096 } else { raw }))
+                )
+            }
+        }
+        assert_eq!(inverse_quantize(2047, 255, 112, false), 2047);
+        assert_eq!(inverse_quantize(-2047, 255, 112, true), -2048);
+    }
+
+    #[test]
+    fn scan_order_changes_spatial_orientation() {
+        let mut w = BitWriter::new();
+        write_dc(&mut w, 0, true);
+        w.write_bits(0b110, 3);
+        w.write_bits(2, 2);
+        let bytes = w.finish();
+        for alternate in [false, true] {
+            let block = read_block(
+                &mut BitReader::new(&bytes),
+                true,
+                true,
+                &mut 128,
+                0,
+                &[16; 64],
+                32,
+                alternate,
+                false,
+            )
+            .unwrap();
+            let mut expected = [0; 64];
+            expected[0] = 1024;
+            expected[if alternate { 8 } else { 1 }] = 32;
+            expected[63] = 1;
+            assert_eq!(block, idct(&expected));
+            assert_eq!(block[0] > block[56], alternate);
+        }
+    }
+
+    fn small_sequence(fields: bool) -> BitWriter {
+        let mut w = BitWriter::new();
+        write_sequence_header(
+            &mut w,
+            &Mpeg2ClipSpec {
+                width: 16,
+                height: if fields { 32 } else { 16 },
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 1,
+                telecined: fields,
+                letterboxed: false,
+                luma_level: 16,
+            },
+        );
+        w
+    }
+    fn picture(w: &mut BitWriter, kind: u32, t: u32, structure: u32) {
+        w.write_start_code(0);
+        w.write_bits(t, 10);
+        w.write_bits(kind, 3);
+        w.write_bits(65535, 16);
+        for _ in 1..kind {
+            w.write_bits(7, 4)
+        }
+        w.write_bits(0, 1);
+        w.write_start_code(0xb5);
+        w.write_bits(8, 4);
+        w.write_bits(0x1111, 16);
+        w.write_bits(0, 2);
+        w.write_bits(structure, 2);
+        w.write_bits(if structure == 3 { 0b0100000110 } else { 0 }, 10);
+        w.write_start_code(1);
+        w.write_bits(8, 5);
+        w.write_bits(0, 1);
+    }
+
+    #[test]
+    fn b_picture_directions_and_display_order() {
+        for (code, n, vectors, expected) in [(2, 4, 2, 40), (2, 3, 2, 180), (2, 2, 4, 110)] {
+            let mut w = small_sequence(false);
+            for (time, y) in [(0, 40), (2, 180)] {
+                picture(&mut w, 1, time, 3);
+                write_intra_macroblock(&mut w, y, y, y, &mut [128; 3]);
+            }
+            picture(&mut w, 3, 1, 3);
+            w.write_bits(1, 1);
+            w.write_bits(code, n);
+            w.write_bits((1 << vectors) - 1, vectors);
+            w.write_start_code(0xb7);
+            let frames = decode_mpeg2(&w.finish()).unwrap();
+            assert_eq!(
+                frames.iter().map(|f| f.y[0]).collect::<Vec<_>>(),
+                [40, expected, 180]
+            );
+            assert_eq!(frames[1].cr, [expected; 64]);
+        }
+        assert_eq!(sample(&[0, 20, 40, 80], 2, 1, 0, 1, 1), 35);
+        assert_eq!(sample(&[0, 20, 40, 80], 2, 1, 0, -1, 1), 20);
+    }
+
+    #[test]
+    fn field_pair_weaving_and_prediction_from_first_field() {
+        for top in [true, false] {
+            for predicted in [true, false] {
+                let mut w = small_sequence(true);
+                let first = if top { 1 } else { 2 };
+                picture(&mut w, 1, 0, first);
+                write_intra_macroblock(&mut w, 45, 70, 81, &mut [128; 3]);
+                picture(&mut w, if predicted { 2 } else { 1 }, 0, 3 - first);
+                if predicted {
+                    w.write_bits(0b100101, 6); // address, motion-only, field prediction
+                    w.write_bits(first - 1, 1);
+                    w.write_bits(3, 2);
+                } else {
+                    write_intra_macroblock(&mut w, 115, 130, 141, &mut [128; 3]);
+                }
+                let frames = decode_mpeg2(&w.finish()).unwrap();
+                assert_eq!(frames.len(), 1);
+                let f = &frames[0];
+                assert_eq!(f.top_field_first, top);
+                for (i, row) in f.y.chunks_exact(16).enumerate() {
+                    assert_eq!(
+                        row,
+                        [if predicted || top == (i % 2 == 0) {
+                            45
+                        } else {
+                            115
+                        }; 16]
+                    );
+                }
+                assert_eq!(
+                    f.cb[if top { 8 } else { 0 }],
+                    if predicted { 70 } else { 130 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_start_codes_and_truncated_slices() {
+        let es = clip();
+        let mut r = Mpeg2Reader::new();
+        let mut frames = Vec::new();
+        for byte in &es {
+            r.push(std::slice::from_ref(byte));
+            frames.extend(r.next_pictures().unwrap())
+        }
+        r.finish();
+        frames.extend(r.next_pictures().unwrap());
+        assert_eq!(frames.len(), 3);
+        assert!(r.next_pictures().unwrap().is_empty());
+        assert!(decode_mpeg2(&es[..es.len() - 7]).is_err());
+    }
+    #[test]
+    fn dual_prime_blends_opposite_parities() {
+        let mut w = small_sequence(true);
+        for (structure, y) in [(1, 40), (2, 180)] {
+            picture(&mut w, 1, 0, structure);
+            write_intra_macroblock(&mut w, y, y, y, &mut [128; 3]);
+        }
+        for structure in [1, 2] {
+            picture(&mut w, 2, 1, structure);
+            w.write_bits(0b100111, 6); // address, forward, dual-prime
+            w.write_bits(0b1010, 4); // zero vector and differentials
+        }
+        let frames = decode_mpeg2(&w.finish()).unwrap();
+        // The second field references the newly reconstructed first field.
+        for (i, row) in frames[1].y.chunks_exact(16).enumerate() {
+            assert_eq!(row, [if i % 2 == 0 { 110 } else { 145 }; 16]);
+        }
+    }
+    #[test]
+    fn broken_link_discards_only_unavailable_leading_predictions() {
+        for broken in [0, 1] {
+            let mut w = small_sequence(false);
+            picture(&mut w, 1, 0, 3);
+            write_intra_macroblock(&mut w, 40, 40, 40, &mut [128; 3]);
+            w.write_start_code(0xb8);
+            w.write_bits(1, 13);
+            w.write_bits(0, 13);
+            w.write_bits(broken, 1);
+            picture(&mut w, 1, 1, 3);
+            write_intra_macroblock(&mut w, 180, 180, 180, &mut [128; 3]);
+            picture(&mut w, 3, 0, 3);
+            w.write_bits(0b1101111, 7);
+            let frames = decode_mpeg2(&w.finish()).unwrap();
+            let values: Vec<_> = frames.iter().map(|f| f.y[0]).collect();
+            if broken == 1 {
+                assert_eq!(values, [40, 180]);
+            } else {
+                assert_eq!(values, [40, 110, 180]);
+            }
+        }
     }
 }
