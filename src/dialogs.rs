@@ -248,16 +248,16 @@ impl App {
         let Some(i) = self.index() else { return };
         let j = self.jobs[i].clone();
         if self.page == Page::Preview {
-            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
+            c.panel(x, t + 84, 404, 300, 0, 0x03070c, 0x03070c);
             let presented = self.viewport.present(
                 c,
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
+                crate::preview_viewport::Rect::new(x, t + 84, 404, 300),
             );
             if !presented.picture {
                 c.center(
                     x + 10,
-                    t + 231,
-                    620,
+                    t + 210,
+                    384,
                     48,
                     if self.prev_error.is_empty() {
                         "Opening video…"
@@ -269,6 +269,9 @@ impl App {
                     SOFT,
                 )
             }
+            // The scope of the picture on show, measured by the scope engine
+            // and drawn at the size of the panel.
+            self.draw_scope(c, x + 416, t + 84, 224, 300);
             c.txt(
                 x,
                 t + 472,
@@ -595,6 +598,75 @@ impl App {
         }
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
+    /// The scope of the picture on show.
+    ///
+    /// The scope is measured by the scope engine and drawn at the size of
+    /// the panel, so the window shows the same picture the command line
+    /// writes. The kind is chosen with the buttons under the panel, and the
+    /// scope that is on show is the one the timeline scopes widget carries.
+    fn draw_scope(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+        c.panel(x, y, w, h, 0, 0x03070c, 0x03070c);
+        let (width, height) = (w as usize, h as usize);
+        let picture = self.viewport.latest_picture();
+        if let Some((timestamp, size, pixels)) = picture {
+            if self.scope_timestamp != timestamp || self.scope_size != (width, height) {
+                let measured = crate::scope_report::scope_of_pixels(
+                    pixels,
+                    size.width as usize,
+                    size.height as usize,
+                    self.scope_kind,
+                    self.scope_cells,
+                    self.scope_bins,
+                    self.scope_workers,
+                    width,
+                    height,
+                );
+                match measured {
+                    Ok(drawn) => {
+                        self.scope_picture = drawn;
+                        self.scope_size = (width, height);
+                        self.scope_timestamp = timestamp;
+                    }
+                    Err(e) => c.txt(x + 8, y + 8, w - 16, &e, 12, false, SOFT),
+                }
+            }
+        }
+        if self.scope_picture.len() == width * height {
+            let picture = std::mem::take(&mut self.scope_picture);
+            c.video(x, y, w, h, width as u32, height as u32, |index| {
+                let pixel = picture[index];
+                // The scope is drawn with the red channel in the first byte;
+                // the surface keeps the blue channel in the first byte.
+                let red = (pixel >> 16) & 0xFF;
+                let green = (pixel >> 8) & 0xFF;
+                let blue = pixel & 0xFF;
+                red | (green << 8) | (blue << 16) | 0xFF00_0000
+            });
+            self.scope_picture = picture;
+        }
+        // The scope buttons are the toggles the timeline and scopes widget
+        // declares, so the window offers the controls the design of record
+        // carries and the widget holds the scope that is on.
+        let toggles = crate::dazzle_studio_mixer_widgets::declared_scope_toggles(
+            crate::dazzle_studio_mixer_widgets::timeline_scopes_declaration(),
+        );
+        let column = (w / 2).max(1);
+        for (index, toggle) in toggles.iter().enumerate() {
+            let Some(kind) = scope_of_field(&toggle.field) else {
+                continue;
+            };
+            self.btn(
+                c,
+                x + (index % 2) as i32 * column,
+                y + h + 6 + (index / 2) as i32 * 30,
+                column - 4,
+                26,
+                &format!("scope:{}", kind.id()),
+                &toggle.label,
+                if self.scope_kind == kind { 2 } else { 0 },
+            );
+        }
+    }
     fn action(&mut self, key: &str) -> R<()> {
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
@@ -610,6 +682,20 @@ impl App {
         let ii = self.index().unwrap_or(0);
         match key {
             "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
+            key if key.starts_with("scope:") => {
+                let name = key.trim_start_matches("scope:");
+                let kind = crate::color_scopes::ScopeKind::parse(name)
+                    .ok_or("That scope is not one the program draws.")?;
+                self.set_scope_kind(kind)?;
+            }
+            key if key.starts_with("delivery:") => {
+                let name = key.trim_start_matches("delivery:");
+                let catalog = crate::delivery_report::catalog();
+                let preset = catalog
+                    .get(name)
+                    .ok_or("That delivery preset is not one the program publishes.")?;
+                self.delivery_preset = preset.id.to_owned();
+            }
             "quality"=>self.page=Page::Quality,
             "quality_reset"=>self.edit.quality=Default::default(),
             "quality_done"=>{self.page=Page::Main;self.status="Press Apply to save the quality settings.".into()},

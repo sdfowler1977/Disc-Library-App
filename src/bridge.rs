@@ -78,6 +78,7 @@ use crate::{
     media,
     net::{self, field, number, tool, App, Io},
     queue::Config,
+    settings_registry::SettingsRegistry,
 };
 use serde_json::{json, Value as V};
 use std::path::Path;
@@ -955,13 +956,75 @@ pub struct State {
     /// Port chosen for the headless server (--serve [port] or the Connections Serve button).
     bind_port: Option<u16>,
 }
-#[derive(Default)]
 struct Desktop {
     jobs: Mutex<Vec<Job>>,
     cfg: Mutex<Option<Config>>,
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     changed: Mutex<Option<Config>>,
     studio: Studio,
+    settings: Mutex<SettingsRegistry>,
+}
+impl Default for Desktop {
+    fn default() -> Self {
+        Desktop {
+            jobs: Mutex::new(Vec::new()),
+            cfg: Mutex::new(None),
+            tx: Mutex::new(None),
+            changed: Mutex::new(None),
+            studio: Studio::default(),
+            settings: Mutex::new(SettingsRegistry::for_program(&home())),
+        }
+    }
+}
+impl Desktop {
+    /// The settings the session runs with.
+    ///
+    /// The registry is read in once, so the values a request sets are still
+    /// there for the requests that follow it.
+    fn settings(&self) -> std::sync::MutexGuard<'_, SettingsRegistry> {
+        self.settings.lock().unwrap()
+    }
+
+    /// The folders the user chose, which the served session may read and
+    /// write inside.
+    fn authorized_folders(&self) -> (PathBuf, PathBuf) {
+        let cfg = self.cfg.lock().unwrap().clone().unwrap_or_else(Config::load);
+        let library = crate::library::Settings::load(Path::new(&cfg.dest));
+        let movies = fs::canonicalize(&library.movies).unwrap_or_else(|_| library.movies.clone());
+        let tv = fs::canonicalize(&library.tv).unwrap_or_else(|_| library.tv.clone());
+        (movies, tv)
+    }
+
+    /// A file inside the folder the user chose, or the reason it is not.
+    ///
+    /// The served session reads only inside the folders the user chose, the
+    /// same rule every other surface of the program keeps.
+    fn authorized_read(&self, path: &Path) -> R<PathBuf> {
+        let resolved = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let (movies, tv) = self.authorized_folders();
+        if !(resolved.starts_with(&movies) || resolved.starts_with(&tv)) {
+            return Err("The path is outside the currently authorized movie folder".into());
+        }
+        Ok(resolved)
+    }
+
+    /// A file the served session may write, or the reason it may not.
+    ///
+    /// The file itself need not exist yet, but the folder it is written into
+    /// must be one the user chose.
+    fn authorized_write(&self, path: &Path) -> R<PathBuf> {
+        let name = path
+            .file_name()
+            .ok_or("The path names no file to write")?
+            .to_owned();
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+        let (movies, tv) = self.authorized_folders();
+        if !(parent.starts_with(&movies) || parent.starts_with(&tv)) {
+            return Err("The path is outside the currently authorized movie folder".into());
+        }
+        Ok(parent.join(name))
+    }
 }
 impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
@@ -1203,7 +1266,19 @@ impl App for Desktop {
  tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
- tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("scopes.describe","Read the scopes the program draws, the settings they are measured with and where each setting came from.",""),
+ tool("scopes.measure","Measure the scopes of one picture of a file in the authorized movie folder and report what they hold.","file kind?:parade|waveform|vectorscope|histogram frame?:n"),
+ tool("delivery_presets.list","List every delivery preset the program publishes with the target it is made for.",""),
+ tool("delivery_presets.estimate","Estimate the size of a delivery over a program of the given length.","preset? duration_seconds?:n"),
+ tool("delivery_presets.check","Read whether a preset is made for the target it names and why each check holds.","preset? duration_seconds?:n"),
+ tool("delivery_presets.export","Write the delivery presets out as the file they are exchanged in.","file"),
+ tool("settings.describe","Read every setting with the value it holds and the place that value came from.",""),
+ tool("settings.get","Read one setting with the value it holds and the place that value came from.","key"),
+ tool("settings.set","Change one setting for the window that is open.","key value"),
+ tool("settings.propose","Stage a proposed value for one setting. The proposal waits for the user to accept it.","key value"),
+ tool("settings.accept","Accept the staged proposal for one setting and make it the value that is used.","key"),
+ tool("settings.audit","Read the settings that carry a finding, with the reason each one carries.","")
  ]
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1400,6 +1475,111 @@ impl App for Desktop {
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
+            "scopes.describe" => {
+                let registry = self.settings();
+                let keys = [
+                    "scope.kind",
+                    "scope.workers",
+                    "scope.cells",
+                    "scope.bins",
+                    "scope.width",
+                    "scope.height",
+                    "delivery.preset",
+                    "delivery.duration",
+                ];
+                Ok(json!({
+                    "scopes": crate::color_scopes::ScopeKind::all()
+                        .iter()
+                        .map(|kind| json!({"id": kind.id(), "label": kind.label()}))
+                        .collect::<Vec<_>>(),
+                    "settings": keys
+                        .iter()
+                        .filter_map(|key| registry.view_json(key).ok())
+                        .collect::<Vec<_>>(),
+                }))
+            }
+            "scopes.measure" => {
+                let file = field(x, "file")?.to_owned();
+                let source = self.authorized_read(Path::new(&file))?;
+                let kind = x["kind"].as_str().filter(|v| !v.is_empty()).map(|v| v.to_owned());
+                let frame = x["frame"].as_u64().unwrap_or(0) as usize;
+                let settings = {
+                    let registry = self.settings();
+                    let kinds = match kind {
+                        Some(name) => Some(vec![crate::color_scopes::ScopeKind::parse(&name)
+                            .ok_or("The scope kind is not one the program draws")?]),
+                        None => None,
+                    };
+                    crate::scope_report::Settings::from_registry(&registry, frame, kinds)?
+                };
+                let report = crate::scope_report::measure(&source, &settings)?;
+                Ok(crate::scope_report::statistics_of(&report))
+            }
+            "delivery_presets.list" => Ok(crate::delivery_report::list()),
+            "delivery_presets.estimate" | "delivery_presets.check" => {
+                let catalog = crate::delivery_report::catalog();
+                let named = x["preset"].as_str().filter(|v| !v.is_empty()).map(|v| v.to_owned());
+                // A request that names a preset or a length measures that
+                // delivery for that request alone. The setting the session
+                // runs with is left as it was.
+                let (chosen, duration) = {
+                    let registry = self.settings();
+                    let named = match named {
+                        Some(name) => Some(name),
+                        None => registry
+                            .get_text("delivery.preset")
+                            .map_err(|e| e.to_string())
+                            .ok()
+                            .filter(|name| !name.is_empty()),
+                    };
+                    let duration = match x["duration_seconds"].as_u64() {
+                        Some(seconds) => seconds as f64,
+                        None => registry
+                            .get_float("delivery.duration")
+                            .map_err(|e| e.to_string())?,
+                    };
+                    (named, duration)
+                };
+                let chosen = match chosen {
+                    Some(name) => vec![crate::delivery_report::preset(&catalog, &name)?],
+                    None => catalog.presets().to_vec(),
+                };
+                let mut results = Vec::with_capacity(chosen.len());
+                for preset in &chosen {
+                    results.push(if k == "delivery_presets.estimate" {
+                        crate::delivery_report::estimate(preset, duration)?
+                    } else {
+                        crate::delivery_report::check(preset, duration)?
+                    });
+                }
+                Ok(json!({
+                    "duration_seconds": duration,
+                    "results": results,
+                    "count": results.len(),
+                }))
+            }
+            "delivery_presets.export" => {
+                let file = field(x, "file")?.to_owned();
+                let target = self.authorized_write(Path::new(&file))?;
+                let catalog = crate::delivery_report::catalog();
+                let written = crate::delivery_report::export(&catalog, &target)?;
+                Ok(json!({"written": written}))
+            }
+            "settings.describe" | "settings.get" | "settings.set" | "settings.propose"
+            | "settings.accept" | "settings.audit" => {
+                // The settings dispatcher is the one place the settings are
+                // answered, so the window, the command line and the served
+                // session read the same registry the same way.
+                let mut request = json!({"method": k});
+                if let Some(key) = x.get("key").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                    request["key"] = json!(key);
+                }
+                if let Some(value) = x.get("value").and_then(|v| v.as_str()).filter(|v| !v.is_empty())
+                {
+                    request["value"] = json!(value);
+                }
+                crate::settings_registry::rpc_dispatch(&mut self.settings(), &request)
+            }
             _ => Err("Unknown action".into()),
         }
     }

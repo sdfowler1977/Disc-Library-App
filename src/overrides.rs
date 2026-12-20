@@ -1329,23 +1329,23 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
 
 /// Environment variables and the CLI override store are process-wide; every test that
 /// reads or changes them holds this lock.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+///
+/// The lock is published so the package's integration tests, which reach this
+/// module through the library target, hold the one lock the resolvers are
+/// written against.
+pub static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+pub fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
-#[cfg(test)]
-pub(crate) struct TestDataDir {
+pub struct TestDataDir {
     previous: Option<std::ffi::OsString>,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
 }
-#[cfg(test)]
 impl TestDataDir {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let path = env::temp_dir().join(format!(
             "disc-library-test-{tag}-{}-{}",
             std::process::id(),
@@ -1360,7 +1360,6 @@ impl TestDataDir {
         Self { previous, path }
     }
 }
-#[cfg(test)]
 impl Drop for TestDataDir {
     fn drop(&mut self) {
         match &self.previous {

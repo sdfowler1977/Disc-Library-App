@@ -63,6 +63,11 @@ mod ps;
 #[path = "../src/output_audit.rs"]
 mod output_audit;
 
+// The settings resolver is the product's own module. The encoder under test
+// reaches it through `crate::overrides`, so the test crate root carries the
+// very resolver the product runs rather than a second copy of it.
+pub use disc_library::overrides;
+
 // The shipped code reaches its sibling modules through `super::`, which the
 // root inclusion above satisfies. The product's own tests and the auditor,
 // however, reach them through `crate::media_pipeline::*`. This shim

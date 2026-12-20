@@ -12,9 +12,6 @@
 //! and the compatibility estimator is proved to report every published
 //! limit in both directions.
 
-#[path = "../src/delivery_presets.rs"]
-mod delivery_presets;
-
 // The product's own metadata rule, included by path exactly as the sibling
 // interchange test includes it: the export must obey the playback-only rule
 // the product enforces on every file it writes, and the export's free text
@@ -25,7 +22,7 @@ mod types;
 #[path = "../src/media_pipeline/metadata.rs"]
 mod metadata;
 
-use delivery_presets::{
+use disc_library::delivery_presets::{
     compatibility, estimate, AudioSpec, CompatibilityCheck, CompatibilityReport, DeliveryPreset,
     DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec,
 };

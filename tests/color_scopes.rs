@@ -1,7 +1,8 @@
 //! Checks for the colour grading, the cube look up tables and the scopes.
 //!
-//! The module under test is pulled in by path because the package has no
-//! library target of its own.
+//! The module under test is the module of the product itself: the colour
+//! scopes are declared as a module of the library, so the checks here run
+//! against the code the product runs rather than against a copy of it.
 //!
 //! Every check is held against a number computed here from the published
 //! standard rather than against a number the module produced, so a check that
@@ -11,10 +12,7 @@
 //! several worker counts prove that the bands are joined in order rather than
 //! in whatever order the workers happened to finish.
 
-#[path = "../src/color_scopes.rs"]
-mod color_scopes;
-
-use color_scopes::{
+use disc_library::color_scopes::{
     CubeLut, CurvePoint, Frame, Grade, GradingPipeline, Hsl, HslRange, Key, KeyCorrection, Keyer,
     ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK,
     RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
@@ -1012,7 +1010,7 @@ fn a_table_is_read_from_its_file() {
 #[test]
 fn parade_reads_every_channel_column_by_column() {
     let frame = test_picture();
-    let parade = color_scopes::measure_parade(&frame, 4);
+    let parade = disc_library::color_scopes::measure_parade(&frame, 4);
 
     assert_eq!(parade.red.traces.len(), frame.width);
     for (index, bar) in bars().iter().enumerate() {
@@ -1039,7 +1037,7 @@ fn parade_reads_every_channel_column_by_column() {
 #[test]
 fn parade_statistics_read_the_picture() {
     let frame = test_picture();
-    let parade = color_scopes::measure_parade(&frame, 4);
+    let parade = disc_library::color_scopes::measure_parade(&frame, 4);
     let count = frame.width * frame.height;
     let bars = bars();
 
@@ -1102,7 +1100,7 @@ fn parade_statistics_read_the_picture() {
 #[test]
 fn waveform_reads_the_luma_of_every_column() {
     let frame = test_picture();
-    let waveform = color_scopes::measure_waveform(&frame, 4);
+    let waveform = disc_library::color_scopes::measure_waveform(&frame, 4);
 
     assert_eq!(waveform.traces.len(), frame.width);
     for (index, bar) in bars().iter().enumerate() {
@@ -1129,18 +1127,18 @@ fn waveform_reads_the_luma_of_every_column() {
 #[test]
 fn scopes_agree_at_every_worker_count() {
     let frame = test_picture();
-    let parade = color_scopes::measure_parade(&frame, 1);
-    let waveform = color_scopes::measure_waveform(&frame, 1);
+    let parade = disc_library::color_scopes::measure_parade(&frame, 1);
+    let waveform = disc_library::color_scopes::measure_waveform(&frame, 1);
     for workers in [2, 3, 8, 32] {
-        let again = color_scopes::measure_parade(&frame, workers);
+        let again = disc_library::color_scopes::measure_parade(&frame, workers);
         assert_eq!(again, parade, "the parade moved at {workers} workers");
-        let again = color_scopes::measure_waveform(&frame, workers);
+        let again = disc_library::color_scopes::measure_waveform(&frame, workers);
         assert_eq!(again, waveform, "the waveform moved at {workers} workers");
     }
 
-    let vectors = color_scopes::measure_vectorscope(&frame, 16, 1).expect("a vectorscope");
+    let vectors = disc_library::color_scopes::measure_vectorscope(&frame, 16, 1).expect("a vectorscope");
     for workers in [2, 8] {
-        let again = color_scopes::measure_vectorscope(&frame, 16, workers).expect("a vectorscope");
+        let again = disc_library::color_scopes::measure_vectorscope(&frame, 16, workers).expect("a vectorscope");
         assert_eq!(again.counts, vectors.counts, "the grid moved at {workers}");
         assert_eq!(again.statistics.count, vectors.statistics.count);
         assert_eq!(again.statistics.outside, vectors.statistics.outside);
@@ -1154,9 +1152,9 @@ fn scopes_agree_at_every_worker_count() {
         );
     }
 
-    let histogram = color_scopes::measure_histogram(&frame, 256, 1).expect("a histogram");
+    let histogram = disc_library::color_scopes::measure_histogram(&frame, 256, 1).expect("a histogram");
     for workers in [2, 8] {
-        let again = color_scopes::measure_histogram(&frame, 256, workers).expect("a histogram");
+        let again = disc_library::color_scopes::measure_histogram(&frame, 256, workers).expect("a histogram");
         assert_eq!(again, histogram, "the histogram moved at {workers} workers");
     }
 }
@@ -1168,7 +1166,7 @@ fn scopes_agree_at_every_worker_count() {
 fn vectorscope_puts_the_principals_at_the_edges() {
     let cells = 64;
     let frame = test_picture();
-    let scope = color_scopes::measure_vectorscope(&frame, cells, 4).expect("a vectorscope");
+    let scope = disc_library::color_scopes::measure_vectorscope(&frame, cells, 4).expect("a vectorscope");
 
     assert_eq!(scope.cells, cells);
     assert_eq!(scope.counts.len(), cells * cells);
@@ -1247,7 +1245,7 @@ fn vectorscope_puts_the_principals_at_the_edges() {
 fn the_grid_covers_the_square_and_nothing_beyond() {
     let cells = 32;
     let frame = test_picture();
-    let scope = color_scopes::measure_vectorscope(&frame, cells, 4).expect("a vectorscope");
+    let scope = disc_library::color_scopes::measure_vectorscope(&frame, cells, 4).expect("a vectorscope");
 
     // The middle of the plot is grey, and the grey of the picture sits there.
     let middle = cells / 2;
@@ -1257,7 +1255,7 @@ fn the_grid_covers_the_square_and_nothing_beyond() {
     );
 
     // A grid of one cell holds the whole picture in that one cell.
-    let one = color_scopes::measure_vectorscope(&frame, 1, 4).expect("a vectorscope");
+    let one = disc_library::color_scopes::measure_vectorscope(&frame, 1, 4).expect("a vectorscope");
     assert_eq!(one.counts.len(), 1);
     assert_eq!(
         one.counts[0] as usize,
@@ -1265,7 +1263,7 @@ fn the_grid_covers_the_square_and_nothing_beyond() {
         "the whole picture is in the one cell"
     );
     assert!(
-        color_scopes::measure_vectorscope(&frame, 0, 4).is_err(),
+        disc_library::color_scopes::measure_vectorscope(&frame, 0, 4).is_err(),
         "a grid of no cells"
     );
 }
@@ -1276,7 +1274,7 @@ fn the_grid_covers_the_square_and_nothing_beyond() {
 #[test]
 fn histogram_counts_every_sample_at_its_own_level() {
     let frame = test_picture();
-    let histogram = color_scopes::measure_histogram(&frame, LEVELS, 4).expect("a histogram");
+    let histogram = disc_library::color_scopes::measure_histogram(&frame, LEVELS, 4).expect("a histogram");
     assert_eq!(histogram.bins, LEVELS);
     assert_eq!(histogram.red.len(), LEVELS);
 
@@ -1302,12 +1300,12 @@ fn histogram_counts_every_sample_at_its_own_level() {
 
     // A coarser count still counts every sample, and a count of no bins is
     // refused.
-    let coarse = color_scopes::measure_histogram(&frame, 4, 4).expect("a histogram");
+    let coarse = disc_library::color_scopes::measure_histogram(&frame, 4, 4).expect("a histogram");
     let total: u64 = coarse.red.iter().sum();
     assert_eq!(total as usize, frame.width * frame.height);
     assert_eq!(coarse.bins, 4);
     assert!(
-        color_scopes::measure_histogram(&frame, 0, 4).is_err(),
+        disc_library::color_scopes::measure_histogram(&frame, 0, 4).is_err(),
         "a histogram of no bins"
     );
 }
@@ -1327,7 +1325,7 @@ fn excursions_are_counted_against_the_legal_video_range() {
     frame.set(2, 0, [high_edge - 1, high_edge - 1, high_edge - 1]);
     frame.set(3, 0, [high_edge, high_edge, high_edge]);
 
-    let statistics = color_scopes::measure_parade(&frame, 1).red.statistics;
+    let statistics = disc_library::color_scopes::measure_parade(&frame, 1).red.statistics;
     assert_eq!(statistics.below, 1, "the sample below the low edge");
     assert_eq!(statistics.above, 1, "the sample above the high edge");
     assert_eq!(statistics.count, 4);

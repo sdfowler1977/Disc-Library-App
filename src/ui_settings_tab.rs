@@ -192,6 +192,78 @@ impl App {
             false,
             SOFT,
         );
+        // The delivery presets: the preset that is chosen, the size of the
+        // delivery and the verdict of the compatibility check. The size and
+        // the verdict are read from the delivery engine, the same engine the
+        // command line and the served session measure a delivery with.
+        let delivery_top = top + 310;
+        if delivery_top + 150 <= bottom - 96 {
+            c.txt(x2, delivery_top, sw2, "Delivery", 15, true, WHITE);
+            let catalog = crate::delivery_report::catalog();
+            for (index, preset) in catalog.presets().iter().enumerate() {
+                self.btn(
+                    c,
+                    x2 + (index % 4) as i32 * 126,
+                    delivery_top + 28 + (index / 4) as i32 * 32,
+                    122,
+                    28,
+                    &format!("delivery:{}", preset.id),
+                    &preset.label,
+                    if self.delivery_preset == preset.id { 2 } else { 0 },
+                );
+            }
+            match crate::delivery_report::delivery_of(
+                &catalog,
+                &self.delivery_preset,
+                self.delivery_duration,
+            ) {
+                Ok((estimate, compatibility)) => {
+                    c.txt(
+                        x2,
+                        delivery_top + 96,
+                        sw2,
+                        &format!(
+                            "{}  /  {}  /  {} s of program",
+                            self.delivery_preset,
+                            size_text(estimate.total_bytes),
+                            self.delivery_duration
+                        ),
+                        14,
+                        false,
+                        WHITE,
+                    );
+                    c.txt(
+                        x2,
+                        delivery_top + 116,
+                        sw2,
+                        if compatibility.compatible {
+                            "The target carries this delivery."
+                        } else {
+                            "The target does not carry this delivery."
+                        },
+                        13,
+                        false,
+                        if compatibility.compatible { GREEN } else { AMBER },
+                    );
+                    for (index, check) in compatibility.checks.iter().take(3).enumerate() {
+                        c.txt(
+                            x2,
+                            delivery_top + 136 + index as i32 * 16,
+                            sw2,
+                            &format!(
+                                "{}  {}",
+                                if check.compatible { "carries" } else { "does not carry" },
+                                check.detail
+                            ),
+                            12,
+                            false,
+                            MUTED,
+                        );
+                    }
+                }
+                Err(e) => c.txt(x2, delivery_top + 96, sw2, &e, 13, false, AMBER),
+            }
+        }
         // Footer: revert, export and save the pending settings.
         self.btn(c, 24, bottom - 60, 89, 40, "reset", "Reset", 0);
         self.btn(c, 122, bottom - 60, 92, 40, "export", design::EXPORT, 0);
@@ -205,5 +277,21 @@ impl App {
             if active > 0 { "Job running" } else { design::APPLY },
             1,
         );
+    }
+}
+
+/// A size in bytes, as the window shows it.
+fn size_text(value: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut size = value as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value} bytes")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
     }
 }

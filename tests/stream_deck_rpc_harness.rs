@@ -287,9 +287,10 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // The thirteen shared tools, the fourteen product tools and the thirteen
-    // studio tools, all served side by side.
-    assert_eq!(tools.len(), 40, "the catalog carries every tool");
+    // The thirteen shared tools, the fourteen product tools, the thirteen
+    // studio tools and the nine scope, delivery and settings tools, all
+    // served side by side.
+    assert_eq!(tools.len(), 52, "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "get_capabilities",
@@ -332,6 +333,18 @@ fn stream_deck_rpc_harness() {
         "studio_export",
         "playbook_run",
         "studio_events",
+        "scopes.describe",
+        "scopes.measure",
+        "delivery_presets.list",
+        "delivery_presets.estimate",
+        "delivery_presets.check",
+        "delivery_presets.export",
+        "settings.describe",
+        "settings.get",
+        "settings.set",
+        "settings.propose",
+        "settings.accept",
+        "settings.audit",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -372,7 +385,7 @@ fn stream_deck_rpc_harness() {
     // The product tools still answer beside the studio tools.
     let caps = server.ok("get_capabilities", json!({}));
     assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
-    assert!(caps["tools"].as_array().expect("the tools").len() == 40);
+    assert!(caps["tools"].as_array().expect("the tools").len() == 52);
     let queue = server.ok("movie_queue", json!({}));
     let _ = queue;
     let jobs = server.ok("list_jobs", json!({"limit":5}));

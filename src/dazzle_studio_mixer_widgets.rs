@@ -33,6 +33,7 @@
 //! declarations name are the contract the bindings implement.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // The declarations
@@ -649,6 +650,31 @@ pub const WIDGET_CATALOG_SCHEMA: i64 = 2;
 
 /// The source format every widget declaration carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
+
+/// The audio mixer widget declaration, compiled into the program.
+///
+/// Panics when the declaration cannot be read, which is an authoring error
+/// the tests catch rather than a state the running surface can reach.
+pub fn audio_mixer_declaration() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse_declaration(AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_ID)
+            .unwrap_or_else(|error| panic!("the audio mixer declaration is unreadable: {error}"))
+    })
+}
+
+/// The timeline and scopes widget declaration, compiled into the program.
+///
+/// Panics when the declaration cannot be read, which is an authoring error
+/// the tests catch rather than a state the running surface can reach.
+pub fn timeline_scopes_declaration() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse_declaration(TIMELINE_SCOPES_SOURCE, TIMELINE_SCOPES_WIDGET_ID).unwrap_or_else(
+            |error| panic!("the timeline scopes declaration is unreadable: {error}"),
+        )
+    })
+}
 
 // ---------------------------------------------------------------------------
 // The declaration contract
@@ -2363,5 +2389,51 @@ impl TimelineScopes {
             scope_histogram,
             cuts,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scope toggles the declaration carries
+// ---------------------------------------------------------------------------
+
+/// One scope toggle the timeline and scopes widget declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeToggle {
+    /// The field the toggle carries.
+    pub field: String,
+    /// The label the toggle shows.
+    pub label: String,
+    /// The summary the toggle carries.
+    pub summary: String,
+}
+
+/// The scope toggles the timeline and scopes widget declares, in the order
+/// the widget declares them.
+///
+/// The window draws the toggles the declaration carries, so the controls the
+/// user reaches for are the ones the design of record declares.
+pub fn declared_scope_toggles(declaration: &Declaration) -> Vec<ScopeToggle> {
+    declaration
+        .slot_children("content")
+        .iter()
+        .filter_map(|node| {
+            let field = property_text(node, "field")?;
+            if !field.starts_with("scope_") {
+                return None;
+            }
+            Some(ScopeToggle {
+                field: field.to_owned(),
+                label: property_text(node, "label").unwrap_or_default().to_owned(),
+                summary: property_text(node, "summary").unwrap_or_default().to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// A text property a node declares.
+fn property_text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
+    match node.properties.get(key) {
+        Some(Json::Str(text)) => Some(text.as_str()),
+        _ => None,
     }
 }

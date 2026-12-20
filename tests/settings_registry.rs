@@ -6,9 +6,9 @@ mod settings_registry;
 
 use serde_json::{json, Value};
 use settings_registry::{
-    built_in_descriptors, cli_dispatch, rpc_dispatch, AuditFinding, CliOutcome, Mode, Origin,
-    Rule, SettingDescriptor, SettingValue, SettingsRegistry, Unit, UpperBound, ValueType,
-    ASSISTANT_KEY, MODE_KEY,
+    built_in_descriptors, cli_dispatch, configuration_file_path, rpc_dispatch, AuditFinding,
+    CliOutcome, Mode, Origin, Rule, SettingDescriptor, SettingValue, SettingsRegistry, Unit,
+    UpperBound, ValueType, ASSISTANT_KEY, MODE_KEY,
 };
 
 /// A key that only the basic mode shows and that no preset holds, so every
@@ -706,53 +706,97 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
 }
 
 #[test]
+fn the_program_reads_the_configuration_file_and_describes_the_settings() {
+    let scratch = std::env::temp_dir().join(format!("disc-library-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let file = configuration_file_path(&scratch);
+    std::fs::write(
+        &file,
+        "# the settings the operator wrote down\nscope.kind=vectorscope\nscope.cells=32\n",
+    )
+    .unwrap();
+
+    let registry = SettingsRegistry::for_program(&scratch);
+    // The configuration file sits above the built-in default and names the
+    // place the value came from.
+    assert_eq!(registry.get_text("scope.kind").unwrap(), "vectorscope");
+    assert_eq!(registry.get_int("scope.cells").unwrap(), 32);
+    assert_eq!(
+        registry.get_with_origin("scope.kind").unwrap().1,
+        Origin::ConfigFile
+    );
+
+    // The description carries every setting with the place it came from.
+    let described = registry.describe_json();
+    let settings = described.as_array().expect("the description is a list");
+    assert!(settings.len() > 50);
+    let one = registry.view_json("scope.kind").unwrap();
+    assert_eq!(one["key"], json!("scope.kind"));
+    assert_eq!(one["value"], json!("vectorscope"));
+    assert_eq!(one["origin"], json!("config file"));
+
+    // A name the inventory does not carry is refused, and the rest of the
+    // file is still read.
+    std::fs::write(&file, "test.nothing=4\nscope.bins=128\n").unwrap();
+    let mut registry = SettingsRegistry::for_program(&scratch);
+    assert_eq!(registry.get_int("scope.bins").unwrap(), 128);
+    let refused = registry.read_config_file(&file);
+    assert!(refused.iter().any(|error| error.to_string().contains("test.nothing")));
+
+    // The command line reads the same registry the window reads.
+    let answer = cli_dispatch(
+        &[
+            "--settings-get".to_owned(),
+            "scope.bins".to_owned(),
+        ],
+        &mut registry,
+    );
+    assert_eq!(answer.to_json()["value"], json!(128));
+
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn the_request_surface_describes_gets_and_sets() {
     let mut registry = SettingsRegistry::new();
 
-    let answered = rpc_dispatch(&mut registry, r#"{"method": "settings.describe"}"#);
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(true));
-    let settings = parsed["result"].as_array().unwrap();
+    let answered = rpc_dispatch(&mut registry, &json!({"method": "settings.describe"})).unwrap();
+    let settings = answered.as_array().unwrap();
     assert!(settings.len() > 50);
 
     let answered = rpc_dispatch(
         &mut registry,
-        r#"{"method": "settings.get", "key": "daemon.serve_port"}"#,
-    );
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(true));
-    assert_eq!(parsed["result"]["value"], json!(18767));
-    assert_eq!(parsed["result"]["key"], json!("daemon.serve_port"));
+        &json!({"method": "settings.get", "key": "daemon.serve_port"}),
+    )
+    .unwrap();
+    assert_eq!(answered["value"], json!(18767));
+    assert_eq!(answered["key"], json!("daemon.serve_port"));
 
     let answered = rpc_dispatch(
         &mut registry,
-        r#"{"method": "settings.set", "key": "daemon.serve_port", "value": 18800}"#,
-    );
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(true));
+        &json!({"method": "settings.set", "key": "daemon.serve_port", "value": 18800}),
+    )
+    .unwrap();
+    assert_eq!(answered["value"], json!(18800));
     assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18800);
 
     // A value that breaks the rule is refused, and the answer says why.
-    let answered = rpc_dispatch(
+    let refused = rpc_dispatch(
         &mut registry,
-        r#"{"method": "settings.set", "key": "daemon.serve_port", "value": 70000}"#,
-    );
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(false));
-    assert!(parsed["error"].as_str().unwrap().contains("port"));
+        &json!({"method": "settings.set", "key": "daemon.serve_port", "value": 70000}),
+    )
+    .unwrap_err();
+    assert!(refused.contains("port"));
     assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18800);
 
     // A setting the inventory does not know is refused.
-    let answered = rpc_dispatch(
+    assert!(rpc_dispatch(
         &mut registry,
-        r#"{"method": "settings.get", "key": "test.nothing"}"#,
-    );
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(false));
+        &json!({"method": "settings.get", "key": "test.nothing"})
+    )
+    .is_err());
 
     // The audit is asked for the same way.
-    let answered = rpc_dispatch(&mut registry, r#"{"method": "settings.audit"}"#);
-    let parsed: Value = serde_json::from_str(&answered).unwrap();
-    assert_eq!(parsed["ok"], json!(true));
-    assert!(parsed["result"].as_array().unwrap().is_empty());
+    let answered = rpc_dispatch(&mut registry, &json!({"method": "settings.audit"})).unwrap();
+    assert!(answered.as_array().unwrap().is_empty());
 }

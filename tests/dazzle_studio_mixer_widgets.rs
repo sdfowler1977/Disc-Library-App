@@ -13,14 +13,14 @@
 mod dazzle_studio_mixer_widgets;
 
 use dazzle_studio_mixer_widgets::{
-    canonical_json, forbidden_label, parse_declaration, parse_json, parse_json_declaration,
-    sha256_hex, version_number, Json, StudioAudioMixer, StudioMode, TimelineScopes,
-    TimelineState, AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_FILE, AUDIO_MIXER_WIDGET_ID,
-    FADER_DEFAULT_DB, MIXER_MONITOR_COMMAND, MIXER_RESET_COMMAND,
-    SYNC_OFFSET_DEFAULT_MS, TIMELINE_CUT_COMMAND, TIMELINE_RIPPLE_COMMAND,
+    canonical_json, declared_scope_toggles, forbidden_label, parse_declaration, parse_json,
+    parse_json_declaration, sha256_hex, timeline_scopes_declaration, version_number, Json,
+    StudioAudioMixer, StudioMode, TimelineScopes, TimelineState, AUDIO_MIXER_SOURCE,
+    AUDIO_MIXER_WIDGET_FILE, AUDIO_MIXER_WIDGET_ID, FADER_DEFAULT_DB, MIXER_MONITOR_COMMAND,
+    MIXER_RESET_COMMAND, SYNC_OFFSET_DEFAULT_MS, TIMELINE_CUT_COMMAND, TIMELINE_RIPPLE_COMMAND,
     TIMELINE_RESET_COMMAND, TIMELINE_SCOPES_SOURCE, TIMELINE_SCOPES_WIDGET_FILE,
-    TIMELINE_SCOPES_WIDGET_ID, WIDGET_CATALOG, WIDGET_CATALOG_NAME,
-    WIDGET_CATALOG_SCHEMA, ZOOM_DEFAULT_SCALE,
+    TIMELINE_SCOPES_WIDGET_ID, WIDGET_CATALOG, WIDGET_CATALOG_NAME, WIDGET_CATALOG_SCHEMA,
+    ZOOM_DEFAULT_SCALE,
 };
 
 /// The audio mixer declaration as this tree ships it.
@@ -137,6 +137,31 @@ fn the_timeline_scopes_declaration_parses() {
         .expect("the playhead is declared");
     assert_eq!(playhead.kind, "component.v3.control.scrub_bar");
     assert_eq!(playhead.widget_class, "scrub_bar");
+}
+
+#[test]
+fn the_timeline_scopes_widget_declares_the_scope_toggles() {
+    let declaration = timeline_scopes_declaration();
+    assert_eq!(declaration.id, TIMELINE_SCOPES_WIDGET_ID);
+    let toggles = declared_scope_toggles(declaration);
+    let fields: Vec<&str> = toggles
+        .iter()
+        .map(|toggle| toggle.field.as_str())
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            "scope_waveform",
+            "scope_rgb_parade",
+            "scope_vectorscope",
+            "scope_histogram"
+        ]
+    );
+    assert_eq!(toggles[0].label, "Waveform");
+    assert_eq!(toggles[1].label, "RGB Parade");
+    assert_eq!(toggles[3].label, "Histogram");
+    // A declaration that declares no scope carries no scope toggle.
+    assert!(declared_scope_toggles(&mixer_declaration()).is_empty());
 }
 
 #[test]

@@ -41,12 +41,12 @@ use std::{
 use ai_providers::{Capability, Registry};
 use overrides::{ExtraSettings, OverrideSource};
 
-// The settings resolvers: the real production module, pulled in by path.
-// A few of its helpers serve only the binary build, so the dead-code lint
-// is scoped off for this compilation of it.
-#[allow(dead_code)]
-#[path = "../src/overrides.rs"]
-mod overrides;
+// The settings resolvers and the JSON-RPC transport are the product's own
+// modules, reached through the library target so the resolver under test is
+// the very code the product runs and the modules it calls resolve against
+// the same tree.
+pub use disc_library::net;
+pub use disc_library::overrides;
 
 // The provider registry needs only the crate's R alias (Result<T, String>);
 // the registry logic under test is the real production module.
