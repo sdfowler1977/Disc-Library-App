@@ -12,7 +12,7 @@ use std::fs;
 use crate::queue;
 
 /// Which monitor the Basic mode watches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MonitorFocus {
     /// Follow whichever monitor currently shows playing video.
     #[default]
@@ -21,6 +21,12 @@ pub enum MonitorFocus {
     Primary,
     /// Stay on the monitor at this index in the enumerated order.
     Index(u16),
+    /// Capture every monitor at once.
+    All,
+    /// Capture the chosen monitors at once.
+    Set(Vec<u16>),
+    /// Follow the window at this identifier on the display that owns it.
+    Window(u64),
 }
 
 /// Which encoder family the Studio mode prefers.
@@ -40,17 +46,47 @@ fn parse_truthy(v: &str) -> bool {
 }
 
 impl MonitorFocus {
-    fn parse(v: &str) -> Self {
-        match v.trim() {
+    pub fn parse(v: &str) -> Self {
+        let v = v.trim();
+        match v {
             "primary" => MonitorFocus::Primary,
-            other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
+            "all" => MonitorFocus::All,
+            other => {
+                if let Some(set) = other.strip_prefix("set:") {
+                    let indices: Vec<u16> = set
+                        .split(',')
+                        .filter_map(|item| item.trim().parse::<u16>().ok())
+                        .collect();
+                    if !indices.is_empty() {
+                        return MonitorFocus::Set(indices);
+                    }
+                }
+                if let Some(window) = other.strip_prefix("window:") {
+                    if let Ok(id) = window.trim().parse::<u64>() {
+                        return MonitorFocus::Window(id);
+                    }
+                }
+                other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default()
+            }
         }
     }
-    fn serialize(&self) -> String {
+    pub fn serialize(&self) -> String {
         match self {
             MonitorFocus::AutoDetect => "auto".to_owned(),
             MonitorFocus::Primary => "primary".to_owned(),
             MonitorFocus::Index(i) => i.to_string(),
+            MonitorFocus::All => "all".to_owned(),
+            MonitorFocus::Set(indices) => {
+                let mut text = String::from("set:");
+                for (position, index) in indices.iter().enumerate() {
+                    if position > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(&index.to_string());
+                }
+                text
+            }
+            MonitorFocus::Window(id) => format!("window:{id}"),
         }
     }
 }

@@ -2093,7 +2093,7 @@ pub fn measure(frame: &Frame<'_>, settings: &MeasureSettings) -> Result<Crop, St
 // ---------------------------------------------------------------------------
 
 /// The largest share of one dimension an adviser may give up on one side.
-const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
+pub const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
 
 /// One tightened crop proposal from an adviser.
 ///

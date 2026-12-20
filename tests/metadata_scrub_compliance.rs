@@ -31,6 +31,11 @@ use std::path::Path;
 // reaches the code the way the other tests in this directory do: each file
 // is included at the root of the test crate, and the modules reach each
 // other through `super::`, exactly as they reach each other in the product.
+// The encoder module reads the compute-thread resolution from the settings
+// resolver module, so the real resolver is pulled in by path as well; it
+// carries no crate:: references of its own.
+#[path = "../src/overrides.rs"]
+mod overrides;
 #[path = "../src/media_pipeline/types.rs"]
 mod types;
 #[path = "../src/media_pipeline/metadata.rs"]

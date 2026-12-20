@@ -10,6 +10,9 @@ mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
+mod capture_select;
+mod dazzle_monitor_picker;
+mod settings_registry;
 #[allow(dead_code)] mod dazzle_audio_sub_widgets;
 #[allow(dead_code)] mod dazzle_capture_widgets;
 // The capture engine tree is reached from the product, but several of its

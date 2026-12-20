@@ -1427,6 +1427,46 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        descriptor(
+            "capture.source",
+            "Capture source",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.region",
+            "Capture region",
+            ValueType::Text,
+            Unit::Pixels,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.region_mode",
+            "Capture region mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("manual".to_owned()),
+            Rule::Choice(&["manual", "ai"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.dpi_framing",
+            "DPI-aware framing",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
     ]
 }
 
@@ -1583,6 +1623,27 @@ impl SettingsRegistry {
             return Some((value.clone(), Origin::Profile));
         }
         Some((descriptor.default.clone(), Origin::BuiltInDefault))
+    }
+
+    /// The value one layer holds for a key, for a caller that resolves the
+    /// layers in its own order. A layer that holds nothing reads as `None`;
+    /// the built-in default is a layer like any other and reads through it.
+    pub fn layer_value(&self, origin: Origin, key: &str) -> Option<SettingValue> {
+        match origin {
+            Origin::BuiltInDefault => self
+                .descriptor(key)
+                .map(|d| d.default.clone()),
+            Origin::Profile => self.profile.get(key).cloned(),
+            Origin::ModePreset => self
+                .presets
+                .get(&self.mode())
+                .and_then(|preset| preset.get(key))
+                .cloned(),
+            Origin::DeterministicRecommendation => self.recommendations.get(key).cloned(),
+            Origin::AiProposal => self.proposals.get(key).cloned(),
+            Origin::UserOverride => self.overrides.get(key).cloned(),
+            Origin::CliOrServeSession => self.session.get(key).cloned(),
+        }
     }
 
     /// The value a setting holds.

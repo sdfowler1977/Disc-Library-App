@@ -43,6 +43,187 @@ impl App {
         );
     }
 
+    /// The monitor picker: every display the desktop reports as a toggle, the
+    /// windows it carries, the manual region, the adviser's proposal and the
+    /// physical crop the selection resolves to. Every change is carried into
+    /// the product at once (see apply_cap_selection).
+    fn draw_monitor_picker(&mut self, c: &mut Canvas, top: i32, lw: i32) {
+        let left_w = 240;
+        let right_x = 48 + left_w + 12;
+        let right_w = lw - 48 - left_w - 12;
+        // The displays, one toggle row each, in enumeration order.
+        let rows: Vec<(usize, String, bool)> = self
+            .cap_displays
+            .iter()
+            .map(|display| {
+                let label: String = format!(
+                    "Display {} · {} · {}x{}",
+                    display.index,
+                    display.name,
+                    display.width,
+                    display.height
+                )
+                .chars()
+                .take(33)
+                .collect();
+                let on = self.cap_picks.get(display.index).copied().unwrap_or(false);
+                (display.index, label, on)
+            })
+            .collect();
+        let mut y = top + 44;
+        for (index, label, on) in &rows {
+            self.btn(
+                c,
+                48,
+                y,
+                left_w,
+                24,
+                &format!("cap_mon:{index}"),
+                label,
+                if *on { 2 } else { 0 },
+            );
+            y += 26;
+        }
+        if self.cap_displays.is_empty() {
+            c.txt(48, y, left_w, "No displays found. Press Refresh.", 12, false, MUTED);
+        }
+        // The windows: the arrows cycle through them and the title carries the choice.
+        let standing = self.cap_win_idx.unwrap_or(0);
+        let title: String = self
+            .cap_windows
+            .get(standing)
+            .map(|window| window.title.as_str())
+            .unwrap_or("No windows")
+            .chars()
+            .take(20)
+            .collect();
+        let row = top + 44;
+        self.btn(c, right_x, row, 26, 24, "cap_win_prev", "@back", 0);
+        self.btn(
+            c,
+            right_x + 30,
+            row,
+            right_w - 60,
+            24,
+            "cap_win_toggle",
+            &title,
+            if self.cap_win_idx.is_some() { 2 } else { 0 },
+        );
+        self.btn(c, right_x + right_w - 26, row, 26, 24, "cap_win_next", "@go", 0);
+        // The manual region and the adviser's proposal.
+        let region_y = row + 30;
+        let region = self.cap_region_text.clone();
+        self.cap_field(
+            c,
+            right_x,
+            region_y,
+            right_w - 52,
+            26,
+            "capedit:region",
+            &region,
+            "Region (whole selection)",
+        );
+        self.btn(
+            c,
+            right_x + right_w - 48,
+            region_y,
+            48,
+            26,
+            "cap_region_clear",
+            "Clear",
+            0,
+        );
+        let ai_y = region_y + 30;
+        self.btn(c, right_x, ai_y, 110, 26, "cap_ai_detect", "Detect region", 0);
+        self.btn(
+            c,
+            right_x + 114,
+            ai_y,
+            right_w - 114,
+            26,
+            "cap_ai_accept",
+            "Use proposed",
+            0,
+        );
+        // The physical crop the selection resolves to, and the standing proposal.
+        let crop_line = self.cap_crop_line();
+        c.txt(right_x, ai_y + 30, right_w, &crop_line, 12, false, SOFT);
+        if !self.cap_ai_text.is_empty() {
+            c.txt(
+                right_x,
+                ai_y + 46,
+                right_w,
+                &format!("Proposal {} · advisory", self.cap_ai_text),
+                12,
+                false,
+                AMBER,
+            );
+        }
+    }
+
+    /// The physical crop the picker's selection and region resolve to, as the
+    /// line the picker shows under the controls.
+    fn cap_crop_line(&self) -> String {
+        let selection = self.cap_selection();
+        let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+            Ok(region) => Some(region),
+            Err(_) => None,
+        };
+        let resolved = match crate::capture_select::resolve_selection(
+            &selection,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            true,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => return e,
+        };
+        let owner = match &selection {
+            crate::capture_select::SourceSelection::Monitor(index) => {
+                self.cap_displays.get(*index)
+            }
+            crate::capture_select::SourceSelection::Monitors(indices) => {
+                self.cap_displays.get(indices[0])
+            }
+            crate::capture_select::SourceSelection::Primary => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Window(id) => self
+                .cap_windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .and_then(|index| self.cap_displays.get(index))
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Auto
+            | crate::capture_select::SourceSelection::All => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+        };
+        let scale = owner
+            .map(|display| {
+                if display.bounds_are_logical {
+                    display.scale_percent.max(1)
+                } else {
+                    100
+                }
+            })
+            .unwrap_or(100);
+        format!(
+            "Crop {}x{} at {},{} · {}% scaling",
+            resolved.width,
+            resolved.height,
+            resolved.grab.x,
+            resolved.grab.y,
+            scale
+        )
+    }
+
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let advanced = self.edit.extra.capture_mode == "advanced";
@@ -102,36 +283,11 @@ impl App {
         let lw = 552;
         let rx = 24 + lw + 48;
         let rw = w - rx - 24;
-        // Left column: capture source, title, library and the record control (both modes).
+        // Left column: the monitor picker, title, library and the record control (both modes).
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        c.txt(48, top + 14, 300, "Capture source", 15, true, WHITE);
+        c.txt(48, top + 14, 300, "Monitor picker", 15, true, WHITE);
         self.btn(c, 24 + lw - 120, top + 10, 96, 28, "capture_refresh", "Refresh", 0);
-        let show_n = self.cap_sources.len().min(4);
-        for i in 0..show_n {
-            let src = &self.cap_sources[i];
-            let label: String = src.label.chars().take(52).collect();
-            self.btn(
-                c,
-                48,
-                top + 46 + i as i32 * 32,
-                lw - 48,
-                28,
-                &format!("cap_src:{i}"),
-                &label,
-                if i == self.cap_idx { 2 } else { 0 },
-            );
-        }
-        if show_n == 0 {
-            c.txt(
-                48,
-                top + 50,
-                lw - 48,
-                "No capture sources found. Press Refresh.",
-                13,
-                false,
-                MUTED,
-            );
-        }
+        self.draw_monitor_picker(c, top, lw);
         // Capture-engine mode: what the recording engine follows. It sits beside the source
         // list because it decides how the selected source is captured.
         c.txt(48, top + 178, 90, "Mode", 14, true, WHITE);

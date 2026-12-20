@@ -1203,7 +1203,13 @@ impl App for Desktop {
  tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
- tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("display_list","List every display the desktop reports: position in the virtual desktop, reported and physical size, scale, density and the primary flag. A layout path reads a described desktop instead of the live one.","layout?"),
+ tool("window_list","List every window the desktop reports with bounds, title, owning display index and visibility.",""),
+ tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region?"),
+ tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b"),
+ tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region"),
+ tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing - and the command-line, environment, config or GUI layer each came from.","")
  ]
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1400,6 +1406,91 @@ impl App for Desktop {
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
+            "display_list" => {
+                let registry = crate::capture_select::load_registry();
+                let dpi_framing = crate::capture_select::capture_setting(
+                    &registry,
+                    crate::capture_select::DPI_FRAMING_KEY,
+                )
+                .0
+                .as_bool()
+                .unwrap_or(true);
+                let displays = match x["layout"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(path) => crate::capture_select::read_layout(std::path::Path::new(path))?,
+                    None => crate::capture_select::list_displays(),
+                };
+                Ok(
+                    json!({"displays":displays.iter().map(|d|d.to_json(dpi_framing)).collect::<Vec<_>>()}),
+                )
+            }
+            "window_list" => Ok(
+                json!({"windows":crate::capture_select::list_windows().iter().map(crate::capture_select::WindowRecord::to_json).collect::<Vec<_>>()}),
+            ),
+            "capture_select_source" => {
+                let selection = crate::capture_select::SourceSelection::parse(field(x, "source")?)?;
+                let mut registry = crate::capture_select::load_registry();
+                crate::capture_select::set_setting(
+                    &mut registry,
+                    crate::capture_select::SOURCE_KEY,
+                    &selection.serialize(),
+                )?;
+                if let Some(region) = x["region"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    let (x0, y0, width, height) = crate::capture_select::parse_region(region)?;
+                    crate::capture_select::set_setting(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        &format!("{x0},{y0},{width},{height}"),
+                    )?;
+                }
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
+            "capture_region_detect" => {
+                let registry = crate::capture_select::load_registry();
+                let settings = crate::capture_select::load_capture_settings(&registry)?;
+                let selection = match x["source"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                {
+                    Some(spec) => crate::capture_select::SourceSelection::parse(spec)?,
+                    None => settings.source.clone(),
+                };
+                let assist = x["ai"].as_bool().unwrap_or(true);
+                let displays = crate::capture_select::list_displays();
+                let windows = crate::capture_select::list_windows();
+                let resolved = crate::capture_select::resolve_selection(
+                    &selection,
+                    &displays,
+                    &windows,
+                    settings.region,
+                    settings.dpi_framing,
+                )?;
+                let frame = crate::capture_select::grab_frame(&resolved.grab)?;
+                let detection = crate::capture_select::detect_region(&frame, assist)?;
+                let mut value = detection.to_json();
+                value["resolved"] = resolved.to_json();
+                Ok(value)
+            }
+            "capture_region_set" => {
+                let region = x["region"].as_str().unwrap_or("").trim();
+                let mut registry = crate::capture_select::load_registry();
+                if region.is_empty() {
+                    crate::capture_select::set_setting(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        "",
+                    )?;
+                } else {
+                    let (x0, y0, width, height) = crate::capture_select::parse_region(region)?;
+                    crate::capture_select::set_setting(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        &format!("{x0},{y0},{width},{height}"),
+                    )?;
+                }
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
+            "capture_settings" => {
+                let registry = crate::capture_select::load_registry();
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
             _ => Err("Unknown action".into()),
         }
     }

@@ -80,8 +80,22 @@ struct App {
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
-    /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
+    /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting;
+    /// "region" edits the monitor picker's manual capture region.
     cap_editing: String,
+    /// The displays the monitor picker enumerated, each with the physical facts the capture
+    /// resolves against.
+    cap_displays: Vec<crate::capture_select::DisplayRecord>,
+    /// The windows the monitor picker enumerated, each with the display that carries it.
+    cap_windows: Vec<crate::capture_select::WindowRecord>,
+    /// Which display the monitor picker carries, by enumeration index.
+    cap_picks: Vec<bool>,
+    /// The index of the window the monitor picker points at, when a window is chosen.
+    cap_win_idx: Option<usize>,
+    /// The manual capture region the monitor picker draws, as x,y,w,h in physical pixels.
+    cap_region_text: String,
+    /// The region the assistant proposed for the chosen source, as x,y,w,h text.
+    cap_ai_text: String,
     adv_open: bool,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
@@ -91,6 +105,9 @@ impl App {
         let cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
+        let cap_displays = crate::capture_select::list_displays();
+        let cap_picks = vec![false; cap_displays.len()];
+        let cap_windows = crate::capture_select::list_windows();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -143,12 +160,19 @@ impl App {
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
+            cap_displays,
+            cap_windows,
+            cap_picks,
+            cap_win_idx: None,
+            cap_region_text: String::new(),
+            cap_ai_text: String::new(),
             adv_open: false,
             serve: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
         }
+        a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
         a

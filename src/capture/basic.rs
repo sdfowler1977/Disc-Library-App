@@ -70,15 +70,18 @@ pub const MIN_OVERLAY_PIXELS: u64 = 16;
 /// "overlay" is a frozen scene and reconstruction would erase real content.
 pub const MAX_OVERLAY_FRACTION: f32 = 0.5;
 
-/// Resolve the monitor focus choice to a monitor index. AutoDetect returns
-/// None: the engine then captures the union of all monitors and the motion
-/// detector decides which display carries the playback.
+/// Resolve the monitor focus choice to a monitor index. AutoDetect and All
+/// return None: the engine then captures the union of the monitors in scope
+/// and the motion detector decides which display carries the playback. A
+/// multi-monitor set returns None as well; `resolve_capture_region` takes the
+/// union of the chosen monitors itself. A window resolves to the display that
+/// owns it.
 pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option<usize>> {
     if monitors.is_empty() {
         return Err("No monitors were enumerated".into());
     }
     match focus {
-        MonitorFocus::AutoDetect => Ok(None),
+        MonitorFocus::AutoDetect | MonitorFocus::All => Ok(None),
         MonitorFocus::Primary => monitors
             .iter()
             .position(|m| m.primary)
@@ -95,41 +98,103 @@ pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option
                 ))
             }
         }
+        MonitorFocus::Set(indices) => {
+            if indices.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            if indices.len() == 1 {
+                let i = indices[0] as usize;
+                if i < monitors.len() {
+                    return Ok(Some(i));
+                }
+                return Err(format!(
+                    "Monitor {} is not among the {} enumerated",
+                    indices[0],
+                    monitors.len()
+                ));
+            }
+            Ok(None)
+        }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let index = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .ok_or_else(|| format!("Window {id} is not among the enumerated windows"))?;
+            Ok(Some(index))
+        }
     }
 }
 
 /// The virtual-screen rectangle the Basic mode grabs for one focus choice.
-/// A pinned focus resolves to that monitor's bounds; AutoDetect takes the
-/// union of every monitor so the detector can follow playback anywhere.
+/// A pinned focus resolves to that monitor's bounds; a set resolves to the
+/// union of the chosen monitors; a window resolves to the window's own
+/// bounds; AutoDetect and All take the union of every monitor so the detector
+/// can follow playback anywhere.
 pub fn resolve_capture_region(
     focus: &MonitorFocus,
     monitors: &[MonitorInfo],
 ) -> R<CaptureRect> {
-    match resolve_focus(focus, monitors)? {
-        Some(index) => {
-            let b = &monitors[index].bounds;
-            Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
-        }
-        None => {
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
-            for monitor in monitors {
-                let b = &monitor.bounds;
-                min_x = min_x.min(b.x);
-                min_y = min_y.min(b.y);
-                max_x = max_x.max(b.x + b.width as i32);
-                max_y = max_y.max(b.y + b.height as i32);
+    match focus {
+        MonitorFocus::Set(indices) if indices.len() > 1 => {
+            let chosen: Vec<&MonitorInfo> = monitors
+                .iter()
+                .filter(|monitor| indices.contains(&(monitor.index as u16)))
+                .collect();
+            if chosen.is_empty() {
+                return Err(
+                    "None of the chosen monitors is among the enumerated".to_string()
+                );
             }
-            Ok(CaptureRect::new(
-                min_x,
-                min_y,
-                (max_x - min_x) as u32,
-                (max_y - min_y) as u32,
-            ))
+            Ok(union_bounds(chosen.iter().map(|monitor| &monitor.bounds)))
         }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let window = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .ok_or_else(|| {
+                    format!("Window {id} is not among the enumerated windows")
+                })?;
+            Ok(window.bounds)
+        }
+        _ => match resolve_focus(focus, monitors)? {
+            Some(index) => {
+                let b = &monitors[index].bounds;
+                Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
+            }
+            None => Ok(union_bounds(
+                monitors.iter().map(|monitor| &monitor.bounds),
+            )),
+        },
     }
+}
+
+/// The smallest virtual-screen rectangle that covers every rectangle it is
+/// given. An empty iterator is refused; a caller never unions nothing.
+fn union_bounds<'a>(bounds: impl Iterator<Item = &'a CaptureRect>) -> CaptureRect {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut count = 0usize;
+    for b in bounds {
+        min_x = min_x.min(b.x);
+        min_y = min_y.min(b.y);
+        max_x = max_x.max(b.x + b.width as i32);
+        max_y = max_y.max(b.y + b.height as i32);
+        count += 1;
+    }
+    if count == 0 {
+        return CaptureRect::new(0, 0, 0, 0);
+    }
+    CaptureRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    )
 }
 
 /// Whether the bounds the desktop reports are the pixels of the display
@@ -1055,7 +1120,7 @@ impl CaptureDevice {
         let monitors = cd::enumerate_monitors();
         let region = resolve_capture_region(focus, &monitors)?;
         Ok(Self {
-            focus: *focus,
+            focus: focus.clone(),
             region,
         })
     }
@@ -1620,6 +1685,7 @@ mod tests {
             bounds: CaptureRect::new(x, y, w, h),
             primary,
             scale_percent: scale,
+            dpi_x1000: scale * 960,
         }
     }
 

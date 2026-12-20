@@ -514,6 +514,187 @@ impl App {
             _ => Page::Main,
         }
     }
+    /// Enumerates the desktop for the monitor picker and carries the persisted
+    /// selection into the picker.
+    fn refresh_cap_picker(&mut self) {
+        self.cap_displays = crate::capture_select::list_displays();
+        self.cap_windows = crate::capture_select::list_windows();
+        self.load_cap_selection();
+    }
+    /// Carries the persisted capture selection into the picker: the picker
+    /// shows what the product really runs with.
+    fn load_cap_selection(&mut self) {
+        let registry = crate::capture_select::load_registry();
+        let (source, _) =
+            crate::capture_select::capture_setting(&registry, crate::capture_select::SOURCE_KEY);
+        let (region, _) =
+            crate::capture_select::capture_setting(&registry, crate::capture_select::REGION_KEY);
+        self.cap_picks = vec![false; self.cap_displays.len()];
+        self.cap_win_idx = None;
+        if let Ok(selection) =
+            crate::capture_select::SourceSelection::parse(source.as_text().unwrap_or("auto"))
+        {
+            match selection {
+                crate::capture_select::SourceSelection::Monitor(index) => {
+                    if let Some(slot) = self.cap_picks.get_mut(index) {
+                        *slot = true;
+                    }
+                }
+                crate::capture_select::SourceSelection::Monitors(indices) => {
+                    for index in indices {
+                        if let Some(slot) = self.cap_picks.get_mut(index) {
+                            *slot = true;
+                        }
+                    }
+                }
+                crate::capture_select::SourceSelection::All => {
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = true;
+                    }
+                }
+                crate::capture_select::SourceSelection::Window(id) => {
+                    self.cap_win_idx = self.cap_windows.iter().position(|window| window.id == id);
+                }
+                _ => {}
+            }
+        }
+        self.cap_region_text = region.as_text().unwrap_or("").trim().to_owned();
+        self.cap_ai_text.clear();
+    }
+    /// The picker's selection as the source selection the product carries.
+    fn cap_selection(&self) -> crate::capture_select::SourceSelection {
+        if let Some(index) = self.cap_win_idx {
+            if let Some(window) = self.cap_windows.get(index) {
+                return crate::capture_select::SourceSelection::Window(window.id);
+            }
+        }
+        let chosen: Vec<usize> = self
+            .cap_picks
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .map(|(index, _)| index)
+            .collect();
+        match chosen.len() {
+            0 => crate::capture_select::SourceSelection::Auto,
+            1 => crate::capture_select::SourceSelection::Monitor(chosen[0]),
+            _ => crate::capture_select::SourceSelection::Monitors(chosen),
+        }
+    }
+    /// Carries the picker's selection into the product: the settings the
+    /// command line and the served session read (the config layer, so the
+    /// command line and the environment still outrank it), the source the
+    /// window capture opens and the focus the capture engine opens.
+    fn apply_cap_selection(&mut self) {
+        let selection = self.cap_selection();
+        let region = self.cap_region_text.trim().to_owned();
+        if !region.is_empty() && crate::capture_select::parse_region(&region).is_err() {
+            self.status = "The region is x,y,w,h in physical pixels.".into();
+            return;
+        }
+        let mode = if !self.cap_ai_text.is_empty() && region == self.cap_ai_text {
+            "ai"
+        } else {
+            "manual"
+        };
+        let mut registry = crate::capture_select::load_registry();
+        let carried: [(&str, String); 3] = [
+            (crate::capture_select::SOURCE_KEY, selection.serialize()),
+            (crate::capture_select::REGION_KEY, region),
+            (crate::capture_select::REGION_MODE_KEY, mode.to_owned()),
+        ];
+        for (key, text) in carried {
+            let Some(descriptor) = registry.descriptor(key) else {
+                continue;
+            };
+            match crate::settings_registry::parse_text_value(descriptor.kind, &text) {
+                Ok(value) => {
+                    if let Err(e) = registry.set_profile(key, value) {
+                        self.status = format!("{key} cannot be saved: {e}");
+                    }
+                }
+                Err(e) => self.status = format!("{key} refuses '{text}': {e}"),
+            }
+        }
+        if let Err(e) = crate::capture_select::save_registry(&registry) {
+            self.status = e;
+        }
+        // The window capture path opens one of the enumerated sources.
+        let wanted = match &selection {
+            crate::capture_select::SourceSelection::Monitor(index) => format!("monitor:{index}"),
+            crate::capture_select::SourceSelection::Window(id) => format!("hwnd:{id}"),
+            _ => String::new(),
+        };
+        if !wanted.is_empty() {
+            if let Some(position) = self.cap_sources.iter().position(|src| src.id == wanted) {
+                self.cap_idx = position;
+            }
+        }
+        // The capture engine opens the focus written to the capture settings.
+        let mut rows = crate::overrides::load_capture_rows();
+        let focus = selection.to_monitor_focus().serialize();
+        match rows.iter_mut().find(|row| row.0 == "cap.basic.focus") {
+            Some(row) => row.1 = focus,
+            None => rows.push(("cap.basic.focus".to_owned(), focus)),
+        }
+        if let Err(e) = crate::overrides::save_capture_rows(&rows) {
+            self.status = e;
+        }
+    }
+    /// Measures the content region of the chosen source and lets the adviser
+    /// propose a tighter one. The proposal is advisory: it stands until the
+    /// operator accepts it or the measured region stands in its place.
+    fn detect_cap_region(&mut self) {
+        let selection = self.cap_selection();
+        let region = if self.cap_region_text.trim().is_empty() {
+            None
+        } else {
+            match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+                Ok(region) => Some(region),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+        };
+        let resolved = match crate::capture_select::resolve_selection(
+            &selection,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            true,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let frame = match crate::capture_select::grab_frame(&resolved.grab) {
+            Ok(frame) => frame,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        match crate::capture_select::detect_region(&frame, true) {
+            Ok(detection) => {
+                let proposed = detection.proposed;
+                self.cap_ai_text = format!(
+                    "{},{},{},{}",
+                    resolved.grab.x + proposed.left,
+                    resolved.grab.y + proposed.top,
+                    proposed.width(),
+                    proposed.height()
+                );
+                self.status = format!(
+                    "Advisory proposal {} · {} · the measured crop stands on its own",
+                    self.cap_ai_text, detection.source
+                );
+            }
+            Err(e) => self.status = e,
+        }
+    }
     fn input(&mut self, s: &str) {
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Capture && self.capture.is_none() {
@@ -527,6 +708,7 @@ impl App {
                 "bitrate" => &mut self.edit.extra.capture_video_bitrate_kbps,
                 "fps" => &mut self.edit.extra.capture_fps,
                 "audio_tracks" => &mut self.edit.extra.capture_audio_tracks,
+                "region" => &mut self.cap_region_text,
                 _ => &mut self.cap_title,
             };
             for ch in s.chars() {
@@ -683,6 +865,7 @@ impl App {
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
                 }
+                self.refresh_cap_picker();
                 self.page = Page::Capture;
             }
             "capmode:basic" => {
@@ -730,6 +913,61 @@ impl App {
                 self.cap_sources = crate::capture::list_sources();
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
+                }
+                self.refresh_cap_picker();
+            }
+            // The monitor picker: the displays, the windows, the manual region and
+            // the adviser's proposal. Every change is carried into the product at
+            // once, so the selection reaches the capture that starts from it.
+            k if k.starts_with("cap_mon:") => {
+                let index: usize = k["cap_mon:".len()..].parse().unwrap_or(usize::MAX);
+                if let Some(slot) = self.cap_picks.get_mut(index) {
+                    *slot = !*slot;
+                    self.cap_win_idx = None;
+                }
+                self.apply_cap_selection();
+            }
+            "cap_win_toggle" => {
+                if self.cap_win_idx.is_some() {
+                    self.cap_win_idx = None;
+                } else if !self.cap_windows.is_empty() {
+                    self.cap_win_idx = Some(0);
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = false;
+                    }
+                }
+                self.apply_cap_selection();
+            }
+            "cap_win_prev" | "cap_win_next" => {
+                if !self.cap_windows.is_empty() {
+                    let next = match self.cap_win_idx {
+                        None => 0,
+                        Some(index) if key == "cap_win_next" => {
+                            (index + 1) % self.cap_windows.len()
+                        }
+                        Some(index) => (index + self.cap_windows.len() - 1)
+                            % self.cap_windows.len(),
+                    };
+                    self.cap_win_idx = Some(next);
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = false;
+                    }
+                    self.apply_cap_selection();
+                }
+            }
+            "cap_region_clear" => {
+                self.cap_region_text.clear();
+                self.cap_editing.clear();
+                self.apply_cap_selection();
+            }
+            "cap_ai_detect" => self.detect_cap_region(),
+            "cap_ai_accept" => {
+                if crate::capture_select::parse_region(self.cap_ai_text.trim()).is_ok() {
+                    self.cap_region_text = self.cap_ai_text.trim().to_owned();
+                    self.apply_cap_selection();
+                    self.status = "The proposed region stands; edit it to override.".into();
+                } else {
+                    self.status = "Detect the region first.".into();
                 }
             }
             "cap_cat:movie" => {
@@ -819,6 +1057,10 @@ impl App {
                             } else {
                                 candidate
                             };
+                            // The picker's selection is carried into the product
+                            // before the capture starts, so the source the capture
+                            // opens is the one the picker shows.
+                            self.apply_cap_selection();
                             let src = self
                                 .cap_sources
                                 .get(self.cap_idx)
@@ -1088,12 +1330,7 @@ fn capture_engine_settings_from(
             "cap.basic.inpaint_overlays" => out.basic.inpaint_overlays = capture_row_truthy(v),
             "cap.basic.keep_screen_awake" => out.basic.keep_screen_awake = capture_row_truthy(v),
             "cap.basic.suppress_hotkeys" => out.basic.suppress_hotkeys = capture_row_truthy(v),
-            "cap.basic.focus" => {
-                out.basic.focus = match v.trim() {
-                    "primary" => MonitorFocus::Primary,
-                    other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
-                }
-            }
+            "cap.basic.focus" => out.basic.focus = MonitorFocus::parse(v),
             "cap.basic.fps" => out.basic.fps = v.parse().unwrap_or(out.basic.fps),
             "cap.basic.motion_threshold" => {
                 out.basic.motion_threshold = v.parse().unwrap_or(out.basic.motion_threshold)
