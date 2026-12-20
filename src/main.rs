@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod output_audit;
+mod accelerator;
+mod frame_bench;
 mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
@@ -17,12 +19,15 @@ mod capture;
 #[allow(dead_code)]
 mod screen_capture;
 mod replay_buffer;
+#[cfg(test)]
+#[path = "../tests/support/live_replay.rs"]
+mod live_replay;
 #[allow(dead_code)] mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
 #[allow(dead_code)] mod crash_safe_mp4;
-#[allow(dead_code)] mod dazzle_queue_widgets;
+mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod drive_health;
@@ -78,14 +83,13 @@ mod net;
 mod paint;
 mod snapshot_png;
 mod quality;
-mod quality_guard;
 mod recipe_history;
 mod restoration;
 mod vhs_restore;
 mod vhs_tbc;
-#[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
-use disc_library::*;
+mod footage;
+mod legacy_footage;
 mod edit;
 mod sound;
 mod picture;
@@ -94,7 +98,7 @@ mod stream;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
-#[allow(dead_code)] mod dvd_nav;
+mod dvd_nav;
 mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;
@@ -102,11 +106,28 @@ mod picture_clock;
 mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
+use disc_library::{streaming_outputs, dazzle_studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
 mod ui;
+#[cfg(test)]
+#[path = "../tests/support/container_input.rs"]
+mod container_input;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     overrides::apply_env_aliases();
-    let a: Vec<_> = std::env::args().collect();
+    let mut a: Vec<_> = std::env::args().collect();
+    if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {
+        match command::cli(&a) {
+            Ok(result) => println!("{result}"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
+    a = match frame_bench::configure_and_strip(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     if a.get(1).is_some_and(|s| s == "--serve") {
         let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
         if let Some(p) = cli_port {

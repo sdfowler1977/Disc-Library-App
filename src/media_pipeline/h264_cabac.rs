@@ -1,11 +1,6 @@
 //! ITU-T H.264 §9.3 CABAC (Context-based Adaptive Binary Arithmetic Coding)
 //! encoder, decoder, and syntax-element binarization for Main/High Profile.
 
-// Parts of this module are building blocks of the engine. The paths that
-// do not reach them yet are still being moved over, so the unused parts
-// stay quiet rather than hiding the ones that matter.
-#![allow(dead_code)]
-
 /// The context index of the first motion vector difference context.
 ///
 /// ITU-T H.264 Table 9-11 gives the motion vector difference of the first
@@ -442,6 +437,17 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[16], 0);
     }
 
+    /// P-slice sub-macroblock type (8x8, 8x4, 4x8, or 4x4).
+    pub fn encode_sub_mb_type_p(&mut self, ctx: &mut [CabacCtx; 460], kind: u8) {
+        self.encode_decision(&mut ctx[21], u8::from(kind == 0));
+        if kind != 0 {
+            self.encode_decision(&mut ctx[22], u8::from(kind >= 2));
+            if kind >= 2 {
+                self.encode_decision(&mut ctx[23], u8::from(kind == 2));
+            }
+        }
+    }
+
     /// Code the type of a macroblock in a B picture.
     ///
     /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
@@ -501,6 +507,22 @@ impl CabacEncoder {
             } else {
                 self.encode_decision(&mut ctx[67], 1);
                 self.encode_decision(&mut ctx[67], u8::from(mode >= 3));
+            }
+        }
+    }
+
+    /// Code an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    pub fn encode_intra4x4_pred_mode(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        predicted: u8,
+        mode: u8,
+    ) {
+        self.encode_decision(&mut ctx[68], u8::from(mode == predicted));
+        if mode != predicted {
+            let rem = if mode < predicted { mode } else { mode - 1 };
+            for shift in (0..3).rev() {
+                self.encode_decision(&mut ctx[69], (rem >> shift) & 1);
             }
         }
     }
@@ -882,6 +904,20 @@ impl<'a> CabacDecoder<'a> {
         Ok(5 + 1 + pred_mode + 4 * cbp_chroma + 12 * cbp_luma)
     }
 
+
+    /// P-slice sub-macroblock type (8x8, 8x4, 4x8, or 4x4).
+    pub fn decode_sub_mb_type_p(&mut self, ctx: &mut [CabacCtx; 460]) -> u8 {
+        if self.decode_decision(&mut ctx[21]) != 0 {
+            0
+        } else if self.decode_decision(&mut ctx[22]) == 0 {
+            1
+        } else if self.decode_decision(&mut ctx[23]) != 0 {
+            2
+        } else {
+            3
+        }
+    }
+
     /// Read the type of a macroblock in a B picture and return the reference
     /// list it is predicted from.
     ///
@@ -916,6 +952,24 @@ impl<'a> CabacDecoder<'a> {
         } else {
             3
         }
+    }
+
+
+    /// Decode an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    /// The predicted mode is the lesser of the available left and upper modes.
+    pub fn decode_intra4x4_pred_mode(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        predicted: u8,
+    ) -> u8 {
+        if self.decode_decision(&mut ctx[68]) != 0 {
+            return predicted;
+        }
+        let mut rem = 0u8;
+        for _ in 0..3 {
+            rem = (rem << 1) | self.decode_decision(&mut ctx[69]);
+        }
+        if rem < predicted { rem } else { rem + 1 }
     }
 
     /// Read a motion vector difference.
@@ -1224,6 +1278,41 @@ impl<'a> CabacDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_prediction_modes_roundtrip() {
+        let mut enc = CabacEncoder::new();
+        let mut ectx = init_cabac_contexts(CabacSliceType::I, 27);
+        let pairs = [(2, 2), (2, 0), (2, 8), (8, 7), (0, 0), (0, 1)];
+        for (predicted, mode) in pairs {
+            enc.encode_intra4x4_pred_mode(&mut ectx, predicted, mode);
+        }
+        enc.encode_terminate(1);
+        let bytes = enc.into_bytes();
+        let mut dec = CabacDecoder::new(&bytes);
+        let mut dctx = init_cabac_contexts(CabacSliceType::I, 27);
+        for (predicted, mode) in pairs {
+            assert_eq!(dec.decode_intra4x4_pred_mode(&mut dctx, predicted), mode);
+        }
+        assert_eq!(dec.decode_terminate(), 1);
+    }
+
+    #[test]
+    fn p_sub_macroblock_types_roundtrip() {
+        let mut enc = CabacEncoder::new();
+        let mut ectx = init_cabac_contexts(CabacSliceType::P, 27);
+        for kind in [0, 1, 2, 3, 0, 2] {
+            enc.encode_sub_mb_type_p(&mut ectx, kind);
+        }
+        enc.encode_terminate(1);
+        let bytes = enc.into_bytes();
+        let mut dec = CabacDecoder::new(&bytes);
+        let mut dctx = init_cabac_contexts(CabacSliceType::P, 27);
+        for kind in [0, 1, 2, 3, 0, 2] {
+            assert_eq!(dec.decode_sub_mb_type_p(&mut dctx), kind);
+        }
+        assert_eq!(dec.decode_terminate(), 1);
+    }
 
     #[test]
     fn cabac_syntax_elements_roundtrip_all_types() {

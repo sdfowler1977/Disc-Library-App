@@ -31,7 +31,7 @@ use std::fs;
 use std::path::Path;
 
 /// The readable format marker every persisted profile file carries.
-pub const FORMAT_MARKER: &str = "disc-hotkey-macro-profile";
+pub const FORMAT_MARKER: &str = "hotkey-macro-profile";
 
 /// The number of minutes in one day. A scheduled window is expressed in
 /// minutes since midnight.
@@ -104,7 +104,7 @@ impl KeyStroke {
         let mut modifiers: Vec<Modifier> = Vec::new();
         for token in &parts[..parts.len() - 1] {
             let token = token.trim();
-            let modifier = Modifier::from_token(token).ok_or_else(|| {
+            let modifier = Modifier::from_token(&token.to_ascii_lowercase()).ok_or_else(|| {
                 format!(
                     "the key stroke {text:?} carries the unrecognized modifier {token:?}"
                 )
@@ -170,6 +170,42 @@ pub enum Operation {
     ToggleStreaming,
     /// Run another macro by name.
     RunMacro { name: String },
+}
+
+/// A fully expanded macro step delivered to a live operation handler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExpandedAction {
+    SwitchScene { scene: String },
+    ToggleSourceMute,
+    FlushReplayBuffer,
+    ToggleRecording,
+    ToggleStreaming,
+}
+
+impl ExpandedAction {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::SwitchScene { scene } => Operation::SwitchScene { scene: scene.clone() }.to_json(),
+            Self::ToggleSourceMute => Operation::ToggleSourceMute.to_json(),
+            Self::FlushReplayBuffer => Operation::FlushReplayBuffer.to_json(),
+            Self::ToggleRecording => Operation::ToggleRecording.to_json(),
+            Self::ToggleStreaming => Operation::ToggleStreaming.to_json(),
+        }
+    }
+}
+
+impl TryFrom<Operation> for ExpandedAction {
+    type Error = String;
+    fn try_from(operation: Operation) -> Result<Self, Self::Error> {
+        Ok(match operation {
+            Operation::SwitchScene { scene } => Self::SwitchScene { scene },
+            Operation::ToggleSourceMute => Self::ToggleSourceMute,
+            Operation::FlushReplayBuffer => Self::FlushReplayBuffer,
+            Operation::ToggleRecording => Self::ToggleRecording,
+            Operation::ToggleStreaming => Self::ToggleStreaming,
+            Operation::RunMacro { name } => return Err(format!("Macro {name:?} was not expanded")),
+        })
+    }
 }
 
 impl Operation {
@@ -655,7 +691,7 @@ impl Profile {
             .get("format")
             .and_then(Value::as_str)
             .ok_or("the profile file carries no format marker")?;
-        if format != FORMAT_MARKER {
+        if format != FORMAT_MARKER && format != "disc-hotkey-macro-profile" {
             return Err(format!(
                 "the profile file carries the unrecognized format marker {format:?}"
             ));

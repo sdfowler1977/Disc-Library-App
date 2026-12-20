@@ -800,19 +800,14 @@ fn derive_policy(settings: &BasicSettings) -> AutomationPolicy {
 
 /// Plan the output file for one recording: the capture folder, a sanitised
 /// episode slug and a wall-clock stamp, with a collision suffix when the same
-/// name is already taken. The recording is written into the container the
-/// runtime settings chose.
+/// name is already taken. New recordings use MP4.
 pub fn plan_output_path(
     directory: &Path,
     episode_title: Option<&str>,
     started: SystemTime,
-    container: &str,
+    _container: &str,
 ) -> PathBuf {
-    let ext = if container.eq_ignore_ascii_case("wmv") {
-        "wmv"
-    } else {
-        "mp4"
-    };
+    let ext = "mp4";
     let slug = sanitize_title(episode_title.unwrap_or("capture"));
     let secs = started
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1999,9 +1994,9 @@ mod tests {
             .to_string_lossy()
             .contains("-3.mp4"));
 
-        // The container the runtime settings chose names the file.
+        // Legacy selections do not change the new output format.
         let wmv = plan_output_path(&dir, Some("Show S01E02"), started, "wmv");
-        assert_eq!(wmv.extension().unwrap(), "wmv");
+        assert_eq!(wmv.extension().unwrap(), "mp4");
         // An unknown container falls back to the product's own.
         let odd = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
         assert_eq!(odd.extension().unwrap(), "mp4");

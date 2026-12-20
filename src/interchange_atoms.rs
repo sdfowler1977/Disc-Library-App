@@ -100,8 +100,12 @@ fn read_box_payload<'a>(bytes: &'a [u8], expected: &[u8; 4]) -> R<&'a [u8]> {
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
                 bytes[15],
             ]);
-            let size = usize::try_from(wide)
-                .map_err(|_| format!("The {} box claims a size of {wide} bytes", String::from_utf8_lossy(&tag)))?;
+            let size = usize::try_from(wide).map_err(|_| {
+                format!(
+                    "The {} box claims a size of {wide} bytes",
+                    String::from_utf8_lossy(&tag)
+                )
+            })?;
             if size < 16 {
                 return Err(format!(
                     "The {} box claims a size of {size} bytes, short of its own header",
@@ -366,10 +370,12 @@ impl Timecode {
         self.validate(rate)?;
         let fps = i64::from(rate.nominal_fps());
         if !self.drop_frame {
-            return Ok((((i64::from(self.hours) * 60 + i64::from(self.minutes)) * 60
-                + i64::from(self.seconds))
-                * fps)
-                + i64::from(self.frames));
+            return Ok(
+                (((i64::from(self.hours) * 60 + i64::from(self.minutes)) * 60
+                    + i64::from(self.seconds))
+                    * fps)
+                    + i64::from(self.frames),
+            );
         }
         let fpm = 60 * fps;
         let drops = i64::from(rate.drops_per_minute()?);
@@ -532,7 +538,9 @@ pub fn parse_timecode_description(bytes: &[u8]) -> R<TimecodeDescription> {
     }
     let reserved = read_u32(body, 0)?;
     if reserved != 0 {
-        return Err(format!("The tmcd box carries a reserved value of {reserved}"));
+        return Err(format!(
+            "The tmcd box carries a reserved value of {reserved}"
+        ));
     }
     let flags = read_u32(body, 4)?;
     if flags & !1 != 0 {
@@ -555,6 +563,36 @@ pub struct PixelAspectRatio {
     pub h_spacing: u32,
     /// The vertical spacing of the samples.
     pub v_spacing: u32,
+}
+
+/// Video field order carried by the sample entry field information box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldOrder {
+    pub fields: u8,
+    pub detail: u8,
+}
+
+pub fn write_field_order(order: &FieldOrder) -> R<Vec<u8>> {
+    if !matches!(order.fields, 1 | 2)
+        || (order.fields == 1 && order.detail != 0)
+        || (order.fields == 2 && !matches!(order.detail, 1 | 6 | 9 | 14))
+    {
+        return Err("Invalid field order".into());
+    }
+    write_box(b"fiel", &[order.fields, order.detail])
+}
+
+pub fn parse_field_order(bytes: &[u8]) -> R<FieldOrder> {
+    let body = read_box_payload(bytes, b"fiel")?;
+    if body.len() != 2 {
+        return Err("Invalid field order size".into());
+    }
+    let order = FieldOrder {
+        fields: body[0],
+        detail: body[1],
+    };
+    write_field_order(&order)?;
+    Ok(order)
 }
 
 /// Write the pixel aspect ratio as a `pasp` box.
@@ -592,6 +630,67 @@ pub fn parse_pixel_aspect_ratio(bytes: &[u8]) -> R<PixelAspectRatio> {
         ));
     }
     Ok(ratio)
+}
+
+/// Clean aperture dimensions and offsets, each represented as an exact rational.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanAperture {
+    pub width: (u32, u32),
+    pub height: (u32, u32),
+    pub horizontal_offset: (i32, u32),
+    pub vertical_offset: (i32, u32),
+}
+
+pub fn write_clean_aperture(aperture: &CleanAperture) -> R<Vec<u8>> {
+    let denominators = [
+        aperture.width.1,
+        aperture.height.1,
+        aperture.horizontal_offset.1,
+        aperture.vertical_offset.1,
+    ];
+    if aperture.width.0 == 0 || aperture.height.0 == 0 || denominators.contains(&0) {
+        return Err("Invalid clean aperture rational".into());
+    }
+    let mut body = Vec::with_capacity(32);
+    for value in [
+        aperture.width.0,
+        aperture.width.1,
+        aperture.height.0,
+        aperture.height.1,
+        aperture.horizontal_offset.0 as u32,
+        aperture.horizontal_offset.1,
+        aperture.vertical_offset.0 as u32,
+        aperture.vertical_offset.1,
+    ] {
+        body.extend_from_slice(&value.to_be_bytes());
+    }
+    write_box(b"clap", &body)
+}
+
+pub fn parse_clean_aperture(bytes: &[u8]) -> R<CleanAperture> {
+    let body = read_box_payload(bytes, b"clap")?;
+    if body.len() != 32 {
+        return Err("Invalid clean aperture size".into());
+    }
+    let aperture = CleanAperture {
+        width: (read_u32(body, 0)?, read_u32(body, 4)?),
+        height: (read_u32(body, 8)?, read_u32(body, 12)?),
+        horizontal_offset: (read_u32(body, 16)? as i32, read_u32(body, 20)?),
+        vertical_offset: (read_u32(body, 24)? as i32, read_u32(body, 28)?),
+    };
+    if aperture.width.0 == 0
+        || aperture.height.0 == 0
+        || [
+            aperture.width.1,
+            aperture.height.1,
+            aperture.horizontal_offset.1,
+            aperture.vertical_offset.1,
+        ]
+        .contains(&0)
+    {
+        return Err("Invalid clean aperture rational".into());
+    }
+    Ok(aperture)
 }
 
 /// A set of colour primaries, named as the product's profiler names them.
@@ -982,7 +1081,9 @@ pub fn parse_chpl(bytes: &[u8]) -> R<Vec<Chapter>> {
     }
     let reserved = read_u32(body, 0)?;
     if reserved != 0 {
-        return Err(format!("The chpl box carries a reserved value of {reserved}"));
+        return Err(format!(
+            "The chpl box carries a reserved value of {reserved}"
+        ));
     }
     let count = body[4] as usize;
     let mut at = 5;
@@ -1044,7 +1145,11 @@ pub fn write_chapter_track(track: &ChapterTrack) -> R<Vec<u8>> {
         }
         let label = chapter.label.as_bytes();
         body.extend_from_slice(&chapter.start_ms.saturating_mul(10_000).to_be_bytes());
-        body.extend_from_slice(&(end_ms - chapter.start_ms).saturating_mul(10_000).to_be_bytes());
+        body.extend_from_slice(
+            &(end_ms - chapter.start_ms)
+                .saturating_mul(10_000)
+                .to_be_bytes(),
+        );
         body.extend_from_slice(&(label.len() as u32).to_be_bytes());
         body.extend_from_slice(label);
     }
@@ -1068,9 +1173,7 @@ pub fn parse_chapter_track(bytes: &[u8]) -> R<ChapterTrack> {
     let mut previous: Option<u64> = None;
     for index in 0..count {
         if at + 20 > body.len() {
-            return Err(format!(
-                "The ctra box ends in the middle of sample {index}"
-            ));
+            return Err(format!("The ctra box ends in the middle of sample {index}"));
         }
         let start_100ns = read_u64(body, at)?;
         let dur_100ns = read_u64(body, at + 8)?;
@@ -1214,20 +1317,8 @@ pub const FORBIDDEN_PROVENANCE_BOXES: &[&[u8; 4]] = &[
 
 /// The ISO base media boxes whose payload holds child boxes.
 const CONTAINER_BOXES: &[&[u8; 4]] = &[
-    b"moov",
-    b"trak",
-    b"mdia",
-    b"minf",
-    b"stbl",
-    b"edts",
-    b"udta",
-    b"dinf",
-    b"mvex",
-    b"moof",
-    b"traf",
-    b"mfra",
-    b"sinf",
-    b"schi",
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"dinf", b"mvex", b"moof",
+    b"traf", b"mfra", b"sinf", b"schi",
 ];
 
 /// Walk the boxes of a stream and hand each tag to `visit`.
@@ -1239,7 +1330,12 @@ fn walk_boxes(bytes: &[u8], start: usize, end: usize, visit: &mut dyn FnMut(&[u8
     while pos + 8 <= end {
         let size32 =
             u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let tag = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let tag = [
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ];
         let (header_len, box_size) = match size32 {
             1 => {
                 if pos + 16 > end {

@@ -105,8 +105,8 @@ impl CaptureMode {
     /// Basic and a Professional button, and the label names the button.
     pub fn label(self) -> &'static str {
         match self {
-            CaptureMode::Basic => "Basic",
-            CaptureMode::Professional => "Professional",
+            CaptureMode::Basic => "Basic Mode",
+            CaptureMode::Professional => "Professional Mode",
         }
     }
 
@@ -871,8 +871,8 @@ mod tests {
 
     #[test]
     fn the_modes_carry_their_labels() {
-        assert_eq!(CaptureMode::Basic.label(), "Basic");
-        assert_eq!(CaptureMode::Professional.label(), "Professional");
+        assert_eq!(CaptureMode::Basic.label(), "Basic Mode");
+        assert_eq!(CaptureMode::Professional.label(), "Professional Mode");
         assert_eq!(CaptureMode::all(), [CaptureMode::Basic, CaptureMode::Professional]);
     }
 

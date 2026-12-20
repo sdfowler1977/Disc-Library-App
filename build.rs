@@ -3,7 +3,6 @@ fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let dir = root.join("design");
     println!("cargo:rerun-if-changed=design");
-    println!("cargo:rustc-env=DISC_INTERNAL_BUILD=0.4.41-int.7");
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
     }
@@ -49,4 +48,25 @@ fn main() {
         code,
     )
     .unwrap();
+
+    // The optional product-owned module runs on the DSP, independent of
+    // the Windows host CPU. Discovery still requires a matching driver.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let source = root.join("crates/disc-os-ffi/dsp/disc_signal.so");
+        println!("cargo:rerun-if-changed={}", source.display());
+        if source.is_file() {
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let profile = out
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == "build"))
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| out.ancestors().nth(3).expect("Cargo output profile"));
+            fs::copy(&source, profile.join("disc_signal.so"))
+                .expect("copy DSP kernel beside Windows executable");
+            let deps = profile.join("deps");
+            if deps.is_dir() {
+                let _ = fs::copy(&source, deps.join("disc_signal.so"));
+            }
+        }
+    }
 }

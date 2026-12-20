@@ -12,7 +12,65 @@
 //! unsafe code; it depends on no crate beyond the standard library and the
 //! crate's own result type.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
+
+/// Processing policy shared by the UI, command line, and frame API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Off, Remove, Preserve, Synthesize }
+
+impl Mode {
+    pub fn parse(value: &str) -> R<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "remove" => Ok(Self::Remove),
+            "preserve" => Ok(Self::Preserve),
+            "synthesize" => Ok(Self::Synthesize),
+            _ => Err(format!("Unknown denoise grain mode: {value}")),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Off => "off", Self::Remove => "remove", Self::Preserve => "preserve", Self::Synthesize => "synthesize" }
+    }
+}
+
+/// Treat interleaved RGB pixels. Geometry and buffer length must agree.
+pub fn process_rgb24(width: usize, height: usize, rgb: &mut [u8], mode: Mode) -> R<()> {
+    process_interleaved(width, height, rgb, 3, mode)
+}
+
+/// Treat interleaved RGBA pixels without changing alpha.
+pub fn process_rgba(width: usize, height: usize, rgba: &mut [u8], mode: Mode) -> R<()> {
+    process_interleaved(width, height, rgba, 4, mode)
+}
+
+fn process_interleaved(width: usize, height: usize, pixels: &mut [u8], stride: usize, mode: Mode) -> R<()> {
+    let count = width.checked_mul(height).ok_or("Image dimensions overflow")?;
+    let expected = count.checked_mul(stride).ok_or("Image buffer size overflow")?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err(format!("Expected {width}x{height} image with {expected} bytes, received {}", pixels.len()));
+    }
+    if mode == Mode::Off { return Ok(()); }
+    let mut frame = YuvFrame::new(width, height);
+    for (index, pixel) in pixels.chunks_exact(stride).enumerate() {
+        frame.luma[index] = ((77u32 * pixel[0] as u32 + 150u32 * pixel[1] as u32 + 29u32 * pixel[2] as u32 + 128) >> 8) as u8;
+    }
+    frame.cb.fill(128);
+    frame.cr.fill(128);
+    let filtered = denoise(&frame, None, &DenoiseSettings::default())?;
+    let result = match mode {
+        Mode::Remove => filtered,
+        Mode::Preserve | Mode::Synthesize => apply_grain(&filtered, &frame, &GrainSettings {
+            policy: if mode == Mode::Preserve { GrainPolicy::Preserve } else { GrainPolicy::Synthesize },
+            ..GrainSettings::default()
+        })?,
+        Mode::Off => unreachable!(),
+    };
+    for (index, pixel) in pixels.chunks_exact_mut(stride).enumerate() {
+        let delta = result.luma[index] as i16 - frame.luma[index] as i16;
+        for channel in &mut pixel[..3] { *channel = (*channel as i16 + delta).clamp(0, 255) as u8; }
+    }
+    Ok(())
+}
 
 /// A decoded picture: 8-bit luma plus the two chroma planes of a 4:2:0
 /// layout, each subsampled by two in both directions.
@@ -348,6 +406,7 @@ pub fn denoise(
             ));
         }
     }
+    // Spatial luma filtering remains deterministic for the CPU baseline.
     let spatial_luma = bilateral_self(
         &frame.luma,
         frame.width,

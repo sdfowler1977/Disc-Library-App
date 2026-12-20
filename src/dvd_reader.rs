@@ -52,6 +52,8 @@ pub struct ExtractOptions {
     pub max_duration_ms: Option<u64>,
     pub keep_all_audio: bool,
     pub selected_audio_substream: Option<u8>,
+    /// Selected DVD subpicture substream (0x20..=0x3f); none keeps subtitles off.
+    pub selected_subpicture_substream: Option<u8>,
     pub angle_cells: Option<Vec<usize>>,
     pub max_sector_retries: usize,
     pub max_consecutive_skips: usize,
@@ -66,6 +68,7 @@ impl Default for ExtractOptions {
             max_duration_ms: None,
             keep_all_audio: true,
             selected_audio_substream: None,
+            selected_subpicture_substream: None,
             angle_cells: None,
             max_sector_retries: 3,
             max_consecutive_skips: 256,
@@ -259,9 +262,8 @@ fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>
         let sub_pos = pos + 9 + hdr_len;
         if sub_pos < sector.len() {
             let sub_id = sector[sub_pos];
-            // Always drop DVD subpicture (SPU) streams (0x20..=0x3F), matching 0.4.41 :no-spu.
             if (0x20..=0x3F).contains(&sub_id) {
-                return (false, None);
+                return (opts.selected_subpicture_substream == Some(sub_id), Some(sub_id));
             }
             if (0x80..=0x8F).contains(&sub_id) || (0xA0..=0xA7).contains(&sub_id) {
                 if !opts.keep_all_audio {
@@ -596,7 +598,7 @@ fn scan_plaintext_title_key(
 
 /// Core pure-Rust VOB extractor operating over any `SectorSource`.
 /// Handles bulk reads, single-sector retry, skip/splice on bad sectors, CSS auth + known-plaintext
-/// fallback descrambling, audio/SPU filtering, and guarantees 0 scrambled packs in output.
+/// fallback descrambling, selected audio/subpicture filtering, and guarantees 0 scrambled packs in output.
 pub fn extract_from_source(
     source: &mut dyn SectorSource,
     pgc: &IfoPgc,
@@ -944,7 +946,7 @@ mod tests {
             } else if i == 4 {
                 make_pack(0xBD, Some(0x81), false) // AC-3 track 1 (filter out)
             } else if i == 5 {
-                make_pack(0xBD, Some(0x20), false) // SPU subtitle (always strip)
+                make_pack(0xBD, Some(0x20), false) // SPU subtitle (off by default)
             } else {
                 make_pack(0xE0, None, i == 0) // video (sector 0 has padding for known-plaintext fallback)
             };

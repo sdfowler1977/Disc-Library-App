@@ -733,6 +733,24 @@ pub struct SpuSubPicture {
 }
 
 impl SpuSubPicture {
+    /// Render DVD palette and four-bit opacity to straight RGBA pixels.
+    pub fn paint_rgba(&self, clut: &Clut) -> Result<Vec<u8>, String> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or("subpicture dimensions overflow")?;
+        if self.bitmap.len() != expected {
+            return Err("subpicture bitmap size does not match display area".into());
+        }
+        let mut pixels = Vec::with_capacity(expected.checked_mul(4).ok_or("subpicture image size overflow")?);
+        for &value in &self.bitmap {
+            let color = usize::from(value & 3);
+            let opacity = self.alpha[color] * 17;
+            let rgb = if opacity == 0 { [0, 0, 0] } else { clut.rgb(usize::from(self.colormap[color]))? };
+            pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], opacity]);
+        }
+        Ok(pixels)
+    }
+
     /// Render the subpicture through a color table: each pixel's color value
     /// selects a table entry through the control-sequence colormap, the entry
     /// converts from YCbCr to RGB, and a pixel whose alpha is zero renders
@@ -803,7 +821,7 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
 
     let mut colormap = [0u8; 4];
     let mut alpha = [0xFFu8; 4];
-    let mut out = Vec::new();
+    let mut out: Vec<SpuSubPicture> = Vec::new();
     let mut carried_start: u64 = 0;
     let mut carried_end: u64 = 0;
     let mut carried_highlight = false;
@@ -905,6 +923,13 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
 
         let start = start_ms.unwrap_or(carried_start);
         let end = end_ms.unwrap_or(carried_end);
+        if end_ms.is_some() {
+            if let Some(displayed) = out.last_mut() {
+                if displayed.end_ms <= displayed.start_ms && end >= displayed.start_ms {
+                    displayed.end_ms = end;
+                }
+            }
+        }
         carried_start = start;
         carried_end = end;
         if highlighted {

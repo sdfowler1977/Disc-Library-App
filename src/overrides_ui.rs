@@ -97,11 +97,11 @@ impl App {
         let s = width - 48;
         c.panel(l, t, width, ht, 16, PANEL, 0x2c4259);
         let heading = match self.page {
-            Page::Main | Page::Settings => "Professional  —  Data, Engines, Processing & Actions",
-            Page::Connections => "Professional  —  Providers, Node & Headless Server",
-            Page::Details => "Professional  —  Recovery",
-            Page::Library => "Professional  —  Titles & Library Scan",
-            _ => "Professional",
+            Page::Main | Page::Settings => "Professional Mode  —  Data, Engines, Processing & Actions",
+            Page::Connections => "Professional Mode  —  Providers, Node & Headless Server",
+            Page::Details => "Professional Mode  —  Recovery",
+            Page::Library => "Professional Mode  —  Titles & Library Scan",
+            _ => "Professional Mode",
         };
         c.txt(x, t + 18, s - 110, heading, 19, true, WHITE);
         self.btn(c, x + s - 96, t + 14, 96, 32, "adv:close", "Done", 1);
@@ -477,7 +477,112 @@ impl App {
         }
     }
 
+    fn commit_accelerator_edit(&mut self) -> R<()> {
+        let Some((field, draft)) = self.accelerator_editing.as_ref() else { return Ok(()); };
+        let value = draft.trim();
+        match *field {
+            "tile" => {
+                let number = value.parse::<usize>().map_err(|_| "Tile size must be a positive whole number")?;
+                if number == 0 || number > i64::MAX as usize { return Err("Tile size exceeds the supported range".into()); }
+                self.edit.extra.accelerator_tile = number;
+                self.edit.extra.clear_invalid_policy_row("adv.accelerator_tile");
+            }
+            "halo" => {
+                let number = value.parse::<usize>().map_err(|_| "Tile halo must be a whole number")?;
+                if number > i64::MAX as usize { return Err("Tile halo exceeds the supported range".into()); }
+                self.edit.extra.accelerator_halo = number;
+                self.edit.extra.clear_invalid_policy_row("adv.accelerator_halo");
+            }
+            "budget" => {
+                let number = value.parse::<f64>().map_err(|_| "Frame budget must be a positive number of milliseconds")?;
+                if !number.is_finite() || number <= 0.0 { return Err("Frame budget must be finite and positive".into()); }
+                self.edit.extra.accelerator_budget_ms = number;
+                self.edit.extra.clear_invalid_policy_row("adv.accelerator_budget_ms");
+            }
+            _ => unreachable!(),
+        }
+        self.accelerator_editing = None;
+        self.all = false;
+        self.status = "Picture accelerator value changed. Press Apply to save.".into();
+        Ok(())
+    }
+
     fn handle_advanced_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(field) = key.strip_suffix(":edit").filter(|field| matches!(*field, "tile" | "halo" | "budget")) {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            if self.accelerator_editing.as_ref().is_some_and(|(active, _)| *active == field) {
+                return Some(self.commit_accelerator_edit());
+            }
+            if let Err(error) = self.commit_accelerator_edit() { return Some(Err(error)); }
+            let current = match field {
+                "tile" => self.edit.extra.accelerator_tile.to_string(),
+                "halo" => self.edit.extra.accelerator_halo.to_string(),
+                _ => self.edit.extra.accelerator_budget_ms.to_string(),
+            };
+            self.accelerator_editing = Some((match field { "tile" => "tile", "halo" => "halo", _ => "budget" }, current));
+            self.all = true;
+            self.status = format!("Editing {field}. Type a value, then press Enter or Apply.");
+            return Some(Ok(()));
+        }
+        if let Some(mode) = key.strip_prefix("grain:") {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            if !matches!(mode, "off" | "remove" | "preserve" | "synthesize") { return Some(Err("Unknown grain mode".into())); }
+            self.edit.extra.denoise_grain_mode = mode.into();
+            self.edit.extra.clear_invalid_policy_row("adv.denoise_grain_mode");
+            return Some(Ok(()));
+        }
+        if matches!(key, "tile:less" | "tile:more" | "halo:less" | "halo:more" | "budget:less" | "budget:more") {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            if let Err(error) = self.commit_accelerator_edit() { return Some(Err(error)); }
+            match key {
+                "tile:less" => self.edit.extra.accelerator_tile = (self.edit.extra.accelerator_tile / 2).max(1),
+                "tile:more" => {
+                    let Some(next) = self.edit.extra.accelerator_tile.checked_mul(2) else {
+                        return Some(Err("Tile size exceeds the supported integer range".into()));
+                    };
+                    if next > i64::MAX as usize { return Some(Err("Tile size exceeds the supported integer range".into())); }
+                    self.edit.extra.accelerator_tile = next;
+                }
+                "halo:less" => self.edit.extra.accelerator_halo = self.edit.extra.accelerator_halo.saturating_sub(1),
+                "halo:more" => {
+                    let Some(next) = self.edit.extra.accelerator_halo.checked_add(1) else {
+                        return Some(Err("Tile halo exceeds the supported integer range".into()));
+                    };
+                    if next > i64::MAX as usize { return Some(Err("Tile halo exceeds the supported integer range".into())); }
+                    self.edit.extra.accelerator_halo = next;
+                }
+                "budget:less" => {
+                    let current = self.edit.extra.accelerator_budget_ms;
+                    let next = if current > 1.0 { current - 1.0 } else { current / 2.0 };
+                    if next == 0.0 { return Some(Err("Frame budget cannot be reduced further".into())); }
+                    self.edit.extra.accelerator_budget_ms = next;
+                }
+                "budget:more" => {
+                    let current = self.edit.extra.accelerator_budget_ms;
+                    let next = if current < 1.0 { (current * 2.0).min(1.0) } else { current + 1.0 };
+                    if !next.is_finite() { return Some(Err("Frame budget exceeds the supported range".into())); }
+                    self.edit.extra.accelerator_budget_ms = next;
+                }
+                _ => unreachable!(),
+            }
+            let policy_key = if key.starts_with("tile:") { "adv.accelerator_tile" }
+                else if key.starts_with("halo:") { "adv.accelerator_halo" }
+                else { "adv.accelerator_budget_ms" };
+            self.edit.extra.clear_invalid_policy_row(policy_key);
+            return Some(Ok(()));
+        }
+        if let Some(selection) = key.strip_prefix("accel:") {
+            if self.locked(key) {
+                return Some(Err("Settings unlock when all jobs finish or stop.".into()));
+            }
+            if !["auto", "npu", "gpu", "cpu", "dsp"].contains(&selection) {
+                return Some(Err("Unknown accelerator selection".into()));
+            }
+            self.edit.extra.accelerator = selection.into();
+            self.edit.extra.clear_invalid_policy_row("adv.accelerator");
+            self.status = "Picture accelerator selected. Press Apply to save.".into();
+            return Some(Ok(()));
+        }
         match key {
             "adv:tip" => Some(Ok(())),
             "adv:open" => {

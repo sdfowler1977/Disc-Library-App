@@ -363,15 +363,9 @@ impl SettleDetector {
                 continue;
             }
             let size = metadata.len();
-            let modified_ms = metadata
-                .modified()
-                .ok()
-                .map(ms_of)
-                .unwrap_or_default();
+            let modified_ms = metadata.modified().ok().map(ms_of).unwrap_or_default();
             let observation = match self.observed.get(&path) {
-                Some(previous)
-                    if previous.size == size && previous.modified_ms == modified_ms =>
-                {
+                Some(previous) if previous.size == size && previous.modified_ms == modified_ms => {
                     *previous
                 }
                 _ => Observation {
@@ -473,6 +467,10 @@ pub struct RenderJob {
     /// The message of the most recent failure, or the reason the job was
     /// called off.
     pub last_error: Option<String>,
+    /// Last measured completion fraction, persisted for status readers.
+    pub progress: f64,
+    /// Verified media frames in the completed output.
+    pub frames: Option<u64>,
 }
 
 impl RenderJob {
@@ -508,6 +506,8 @@ impl RenderJob {
             "started_ms": self.started_ms,
             "finished_ms": self.finished_ms,
             "last_error": self.last_error,
+            "progress": self.progress,
+            "frames": self.frames,
         })
     }
 }
@@ -530,14 +530,13 @@ fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     let tmp = temporary_path(path);
     let result = (|| -> Result<(), String> {
-        let mut file = File::create_new(&tmp)
-            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut file =
+            File::create_new(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
         file.write_all(data)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         file.sync_all()
             .map_err(|e| format!("flush {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("checkpoint {}: {e}", path.display()))?;
         sync_directory(path.parent().unwrap_or(Path::new(".")));
         Ok(())
     })();
@@ -653,10 +652,7 @@ impl RenderQueue {
     /// file that is not there is created with the empty queue. A file that
     /// carries no recognizable format marker is refused rather than guessed
     /// at, and the refused file is left untouched.
-    pub fn open(
-        path: impl Into<PathBuf>,
-        policy: RenderPolicy,
-    ) -> Result<RenderQueue, String> {
+    pub fn open(path: impl Into<PathBuf>, policy: RenderPolicy) -> Result<RenderQueue, String> {
         let path = path.into();
         policy.validate()?;
         clean_stale_temporaries(&path);
@@ -735,6 +731,8 @@ impl RenderQueue {
             started_ms: None,
             finished_ms: None,
             last_error: None,
+            progress: 0.0,
+            frames: None,
         };
         self.jobs.insert(id, job);
         self.checkpoint()?;
@@ -750,6 +748,41 @@ impl RenderQueue {
         presets: &[RenderPreset],
         priority: i32,
     ) -> Result<Vec<u64>, String> {
+        let mut destinations = BTreeMap::new();
+        for preset in presets {
+            let destination = RenderJob {
+                id: 0,
+                source: source.to_path_buf(),
+                preset: preset.clone(),
+                priority,
+                state: JobState::Queued,
+                attempts: 0,
+                retry_after_ms: None,
+                submitted_ms: 0,
+                started_ms: None,
+                finished_ms: None,
+                last_error: None,
+                progress: 0.0,
+                frames: None,
+            }
+            .output_path();
+            if destinations.insert(destination.clone(), ()).is_some() {
+                return Err(format!(
+                    "render presets share output {}",
+                    destination.display()
+                ));
+            }
+            if self
+                .jobs
+                .values()
+                .any(|job| !job.state.terminal() && job.output_path() == destination)
+            {
+                return Err(format!(
+                    "unfinished render already owns output {}",
+                    destination.display()
+                ));
+            }
+        }
         let mut ids = Vec::with_capacity(presets.len());
         for preset in presets {
             ids.push(self.enqueue(source, preset.clone(), priority)?);
@@ -757,12 +790,9 @@ impl RenderQueue {
         Ok(ids)
     }
 
-    /// Ingest the sources a watch scan just settled: every source with no
-    /// non-terminal work of its own is fanned out to the presets, and a
-    /// source that already has work of its own is skipped, so ingesting the
-    /// same settled source twice adds nothing while its work is pending. A
-    /// source whose work has all finished is ingested again, because a
-    /// settled file can be replaced by a new version.
+    /// Ingest each settled source into the profiles whose output is neither
+    /// present nor owned by unfinished work. A newly added profile can run
+    /// even when another profile of the same source has already completed.
     pub fn ingest_settled(
         &mut self,
         sources: &[PathBuf],
@@ -771,14 +801,36 @@ impl RenderQueue {
     ) -> Result<Vec<u64>, String> {
         let mut added = Vec::new();
         for source in sources {
-            let pending = self
-                .jobs
-                .values()
-                .any(|job| job.source == *source && !job.state.terminal());
-            if pending {
-                continue;
+            let eligible: Vec<RenderPreset> = presets
+                .iter()
+                .filter(|preset| {
+                    let destination = RenderJob {
+                        id: 0,
+                        source: source.clone(),
+                        preset: (*preset).clone(),
+                        priority,
+                        state: JobState::Queued,
+                        attempts: 0,
+                        retry_after_ms: None,
+                        submitted_ms: 0,
+                        started_ms: None,
+                        finished_ms: None,
+                        last_error: None,
+                        progress: 0.0,
+                        frames: None,
+                    }
+                    .output_path();
+                    !destination.exists()
+                        && !self
+                            .jobs
+                            .values()
+                            .any(|job| !job.state.terminal() && job.output_path() == destination)
+                })
+                .cloned()
+                .collect();
+            if !eligible.is_empty() {
+                added.extend(self.enqueue_fanout(source, &eligible, priority)?);
             }
-            added.extend(self.enqueue_fanout(source, presets, priority)?);
         }
         Ok(added)
     }
@@ -793,6 +845,14 @@ impl RenderQueue {
     /// the jobs and books the slots. The pool runs what it admits, on its
     /// workers, and reports the result back here.
     pub fn dispatch(&mut self, now: SystemTime) -> Result<Vec<u64>, String> {
+        self.dispatch_matching(now, None)
+    }
+
+    fn dispatch_matching(
+        &mut self,
+        now: SystemTime,
+        allowed: Option<&[u64]>,
+    ) -> Result<Vec<u64>, String> {
         let now_ms = ms_of(now);
         let running = self
             .jobs
@@ -806,6 +866,7 @@ impl RenderQueue {
         let mut candidates: Vec<&RenderJob> = self
             .jobs
             .values()
+            .filter(|job| allowed.is_none_or(|ids| ids.contains(&job.id)))
             .filter(|job| match job.state {
                 JobState::Queued => true,
                 JobState::Waiting => job
@@ -841,12 +902,7 @@ impl RenderQueue {
 
     /// Report one running job as finished successfully, with the duration the
     /// render took. The telemetry absorbs the duration.
-    pub fn complete(
-        &mut self,
-        id: u64,
-        now: SystemTime,
-        duration: Duration,
-    ) -> Result<(), String> {
+    pub fn complete(&mut self, id: u64, now: SystemTime, duration: Duration) -> Result<(), String> {
         let now_ms = ms_of(now);
         let job = self
             .jobs
@@ -890,19 +946,16 @@ impl RenderQueue {
             .get_mut(&id)
             .ok_or_else(|| format!("the queue carries no job {id}"))?;
         if job.state != JobState::Running {
-            return Err(format!(
-                "job {id} is {} and cannot fail",
-                job.state.label()
-            ));
+            return Err(format!("job {id} is {} and cannot fail", job.state.label()));
         }
         job.attempts += 1;
         job.last_error = Some(message);
         job.started_ms = None;
         if self.policy.can_retry(job.attempts) {
             job.state = JobState::Waiting;
-            job.retry_after_ms = Some(now_ms.saturating_add(
-                self.policy.delay_after(job.attempts).as_millis() as u64,
-            ));
+            job.retry_after_ms = Some(
+                now_ms.saturating_add(self.policy.delay_after(job.attempts).as_millis() as u64),
+            );
         } else {
             job.state = JobState::DeadLettered;
             job.finished_ms = Some(now_ms);
@@ -916,7 +969,12 @@ impl RenderQueue {
     /// both become cancelled jobs; a job that has already finished cannot be
     /// called off. The reason is kept with the job so that the consumer can
     /// show why the work stopped.
-    pub fn cancel(&mut self, id: u64, now: SystemTime, reason: impl Into<String>) -> Result<(), String> {
+    pub fn cancel(
+        &mut self,
+        id: u64,
+        now: SystemTime,
+        reason: impl Into<String>,
+    ) -> Result<(), String> {
         let now_ms = ms_of(now);
         let reason = reason.into();
         let job = self
@@ -1028,7 +1086,11 @@ impl RenderQueue {
             .values()
             .filter(|job| job.state == JobState::Waiting)
             .filter_map(|job| job.retry_after_ms)
-            .map(|deadline| deadline.saturating_sub(now_ms).saturating_add(average_ms as u64))
+            .map(|deadline| {
+                deadline
+                    .saturating_sub(now_ms)
+                    .saturating_add(average_ms as u64)
+            })
             .max()
             .unwrap_or(0) as u128;
         let total_ms = scheduled_ms.max(bound_ms);
@@ -1069,9 +1131,9 @@ impl RenderQueue {
             job.last_error = Some("Interrupted by restart".into());
             if self.policy.can_retry(job.attempts) {
                 job.state = JobState::Waiting;
-                job.retry_after_ms = Some(now_ms.saturating_add(
-                    self.policy.delay_after(job.attempts).as_millis() as u64,
-                ));
+                job.retry_after_ms = Some(
+                    now_ms.saturating_add(self.policy.delay_after(job.attempts).as_millis() as u64),
+                );
             } else {
                 job.state = JobState::DeadLettered;
                 job.finished_ms = Some(now_ms);
@@ -1087,8 +1149,7 @@ impl RenderQueue {
 /// fields are ignored so a newer file still loads, and every field the queue
 /// needs is required with a readable error.
 fn load(path: &Path, policy: RenderPolicy) -> Result<RenderQueue, String> {
-    let text =
-        fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let document: Value = serde_json::from_str(&text)
         .map_err(|e| format!("parse the render queue file {}: {e}", path.display()))?;
     let format = document
@@ -1114,7 +1175,9 @@ fn load(path: &Path, policy: RenderPolicy) -> Result<RenderQueue, String> {
         let job = parse_job(value, index)?;
         let id = job.id;
         if jobs.insert(id, job).is_some() {
-            return Err(format!("the render queue file carries the duplicate job id {id}"));
+            return Err(format!(
+                "the render queue file carries the duplicate job id {id}"
+            ));
         }
     }
     let next_id = u64_field(&document, "next_id")?;
@@ -1153,9 +1216,10 @@ fn parse_job(value: &Value, index: usize) -> Result<RenderJob, String> {
             format!("job {label} in the render queue file carries no {name:?} field")
         })
     };
-    let preset = value.get("preset").and_then(Value::as_object).ok_or_else(|| {
-        format!("job {label} in the render queue file carries no preset object")
-    })?;
+    let preset = value
+        .get("preset")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("job {label} in the render queue file carries no preset object"))?;
     let name = preset
         .get("name")
         .and_then(Value::as_str)
@@ -1173,12 +1237,12 @@ fn parse_job(value: &Value, index: usize) -> Result<RenderJob, String> {
             settings.insert(key.clone(), entry.to_owned());
         }
     }
-    let source = field("source")?.as_str().ok_or_else(|| {
-        format!("job {label} in the render queue file carries no source string")
-    })?;
-    let state = field("state")?.as_str().ok_or_else(|| {
-        format!("job {label} in the render queue file carries no state string")
-    })?;
+    let source = field("source")?
+        .as_str()
+        .ok_or_else(|| format!("job {label} in the render queue file carries no source string"))?;
+    let state = field("state")?
+        .as_str()
+        .ok_or_else(|| format!("job {label} in the render queue file carries no state string"))?;
     Ok(RenderJob {
         id: u64_field(value, "id")?,
         source: PathBuf::from(source),
@@ -1195,6 +1259,8 @@ fn parse_job(value: &Value, index: usize) -> Result<RenderJob, String> {
         started_ms: optional_u64_field(value, "started_ms")?,
         finished_ms: optional_u64_field(value, "finished_ms")?,
         last_error: optional_string_field(value, "last_error")?,
+        progress: value.get("progress").and_then(Value::as_f64).unwrap_or(0.0),
+        frames: value.get("frames").and_then(Value::as_u64),
     })
 }
 // ---------------------------------------------------------------------------
@@ -1221,6 +1287,8 @@ pub struct JobContext {
     cancel_path: PathBuf,
     progress: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    queue: Arc<Mutex<RenderQueue>>,
+    id: u64,
 }
 
 impl JobContext {
@@ -1244,6 +1312,20 @@ impl JobContext {
         let fraction = fraction.clamp(0.0, 1.0);
         self.progress
             .store((fraction * 1000.0).round() as u64, Ordering::Relaxed);
+        let mut queue = lock(&self.queue);
+        if let Some(job) = queue.jobs.get_mut(&self.id) {
+            job.progress = fraction;
+            let _ = queue.checkpoint();
+        }
+    }
+
+    /// Persist the frame count checked directly against the produced media.
+    pub fn report_frames(&self, frames: usize) {
+        let mut queue = lock(&self.queue);
+        if let Some(job) = queue.jobs.get_mut(&self.id) {
+            job.frames = Some(frames as u64);
+            let _ = queue.checkpoint();
+        }
     }
 
     /// Whether the job has been called off.
@@ -1355,6 +1437,7 @@ pub struct RenderExecutor {
     handlers: Arc<Mutex<HandlerRegistry>>,
     shared: Arc<Pool>,
     workers: Vec<JoinHandle<()>>,
+    allowed: Option<Arc<Vec<u64>>>,
 }
 
 impl RenderExecutor {
@@ -1380,7 +1463,12 @@ impl RenderExecutor {
                 ready: Condvar::new(),
             }),
             workers: Vec::new(),
+            allowed: None,
         })
+    }
+
+    pub fn restrict_to(&mut self, ids: Vec<u64>) {
+        self.allowed = Some(Arc::new(ids));
     }
 
     /// The handler for one preset.
@@ -1411,9 +1499,10 @@ impl RenderExecutor {
             let shared = Arc::clone(&self.shared);
             let queue = Arc::clone(&self.queue);
             let handlers = Arc::clone(&self.handlers);
+            let allowed = self.allowed.clone();
             let handle = thread::Builder::new()
                 .name(format!("render-worker-{index}"))
-                .spawn(move || worker(shared, queue, handlers))
+                .spawn(move || worker(shared, queue, handlers, allowed))
                 .map_err(|error| format!("start the render worker {index}: {error}"))?;
             self.workers.push(handle);
         }
@@ -1430,10 +1519,40 @@ impl RenderExecutor {
         lock(&self.queue).enqueue(source, preset, priority)
     }
 
+    /// Add every selected output profile for each newly settled source.
+    pub fn ingest_settled(
+        &self,
+        sources: &[PathBuf],
+        presets: &[RenderPreset],
+        priority: i32,
+    ) -> Result<Vec<u64>, String> {
+        lock(&self.queue).ingest_settled(sources, presets, priority)
+    }
+
+    /// Current depth and measurements from the same state as dispatch.
+    pub fn telemetry(&self) -> Value {
+        let queue = lock(&self.queue);
+        let counts = queue.counts();
+        json!({
+            "queued": counts.queued,
+            "running": counts.running,
+            "waiting": counts.waiting,
+            "completed": counts.completed,
+            "dead_lettered": counts.dead_lettered,
+            "cancelled": counts.cancelled,
+            "depth": counts.queued + counts.running + counts.waiting,
+            "throughput_per_hour": queue.throughput_per_hour(),
+            "eta_ms": queue.eta(SystemTime::now()).map(|duration| duration.as_millis() as u64),
+        })
+    }
+
     /// Admit the work that is due and hand it to the workers. The identities
     /// of the jobs that were admitted are returned.
     pub fn dispatch(&self) -> Result<Vec<u64>, String> {
-        let admitted = lock(&self.queue).dispatch(SystemTime::now())?;
+        let admitted = lock(&self.queue).dispatch_matching(
+            SystemTime::now(),
+            self.allowed.as_deref().map(Vec::as_slice),
+        )?;
         hand_over(&self.shared, &admitted);
         Ok(admitted)
     }
@@ -1453,6 +1572,11 @@ impl RenderExecutor {
         let queue = lock(&self.queue);
         let pending = queue.pending();
         pending.into_iter().cloned().collect()
+    }
+
+    /// All recorded jobs, including outputs already completed.
+    pub fn jobs(&self) -> Vec<RenderJob> {
+        lock(&self.queue).jobs.values().cloned().collect()
     }
 
     /// How far a job has come, from nothing to all of it. None when the job
@@ -1520,7 +1644,11 @@ impl RenderExecutor {
             let waiting = {
                 let queue = lock(&self.queue);
                 let pending = queue.pending();
-                !pending.is_empty()
+                pending.iter().any(|job| {
+                    self.allowed
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&job.id))
+                })
             };
             if !busy && !waiting {
                 return true;
@@ -1574,9 +1702,10 @@ fn worker(
     shared: Arc<Pool>,
     queue: Arc<Mutex<RenderQueue>>,
     handlers: Arc<Mutex<HandlerRegistry>>,
+    allowed: Option<Arc<Vec<u64>>>,
 ) {
     loop {
-        let id = match take_job(&shared, &queue) {
+        let id = match take_job(&shared, &queue, allowed.as_deref().map(Vec::as_slice)) {
             Some(id) => id,
             None => {
                 if !wait_for_work(&shared, &queue) {
@@ -1591,7 +1720,11 @@ fn worker(
 
 /// Take the next job to run: the one the pool was handed, or, when none
 /// waits, the one the queue says is due.
-fn take_job(shared: &Arc<Pool>, queue: &Arc<Mutex<RenderQueue>>) -> Option<u64> {
+fn take_job(
+    shared: &Arc<Pool>,
+    queue: &Arc<Mutex<RenderQueue>>,
+    allowed: Option<&[u64]>,
+) -> Option<u64> {
     {
         let mut state = lock(&shared.state);
         if state.stopping {
@@ -1603,7 +1736,7 @@ fn take_job(shared: &Arc<Pool>, queue: &Arc<Mutex<RenderQueue>>) -> Option<u64> 
     }
     // The pool admits nothing the queue would not admit: the queue's own
     // dispatch chooses the jobs and the order they go in.
-    let admitted = match lock(queue).dispatch(SystemTime::now()) {
+    let admitted = match lock(queue).dispatch_matching(SystemTime::now(), allowed) {
         Ok(admitted) => admitted,
         Err(_) => Vec::new(),
     };
@@ -1646,12 +1779,10 @@ fn run_job(
     };
     let handles = {
         let state = lock(&shared.state);
-        state.running.get(&id).map(|work| {
-            (
-                Arc::clone(&work.progress),
-                Arc::clone(&work.cancelled),
-            )
-        })
+        state
+            .running
+            .get(&id)
+            .map(|work| (Arc::clone(&work.progress), Arc::clone(&work.cancelled)))
     };
     let (progress, cancelled) = match handles {
         Some(handles) => handles,
@@ -1665,6 +1796,8 @@ fn run_job(
         cancel_path: cancel_path(lock(queue).path(), id),
         progress,
         cancelled,
+        queue: Arc::clone(queue),
+        id,
     };
     let handler = lock(handlers).get(&job.preset.name);
     let started = Instant::now();
@@ -1685,15 +1818,19 @@ fn run_job(
         if running {
             match outcome {
                 Ok(outcome) => {
-                    if context.is_cancelled() { let _ = queue.cancel(id, SystemTime::now(), "Cancelled by the consumer"); }
-                    else {
+                    if context.is_cancelled() {
+                        let _ = queue.cancel(id, SystemTime::now(), "Cancelled by the consumer");
+                    } else {
                         let _ = queue.complete(id, SystemTime::now(), duration);
                         remember(shared, id, outcome);
                     }
                 }
                 Err(message) => {
-                    if context.is_cancelled() { let _ = queue.cancel(id, SystemTime::now(), message); }
-                    else { let _ = queue.fail(id, SystemTime::now(), message); }
+                    if context.is_cancelled() {
+                        let _ = queue.cancel(id, SystemTime::now(), message);
+                    } else {
+                        let _ = queue.fail(id, SystemTime::now(), message);
+                    }
                 }
             }
         }
@@ -1760,15 +1897,14 @@ pub fn cancel_path(checkpoint: &Path, id: u64) -> PathBuf {
     checkpoint.with_file_name(format!("render-cancel-{id}"))
 }
 
-/// The manifest that records what one job did. The manifest names the job,
-/// the preset, the paths, the size and the digest of the output, and nothing
-/// else: no machine, no person and no creation time.
+/// The manifest records media types and output measurements without source
+/// or destination file names.
 pub fn manifest_text(job: &RenderJob, output_path: &Path, output: &[u8], frames: usize) -> String {
     json!({
         "job": job.id,
         "preset": job.preset.name,
-        "source": job.source.to_string_lossy(),
-        "output": output_path.to_string_lossy(),
+        "source": job.source.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
+        "output": output_path.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
         (if job.preset.name == "audio" { "audio_frames" } else { "video_frames" }): frames,
         "output_bytes": output.len(),
         "output_sha256": digest_hex(output),

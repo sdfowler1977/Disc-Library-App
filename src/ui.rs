@@ -83,7 +83,9 @@ struct App {
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
     /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
     cap_editing: String,
+    accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
+    accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
@@ -145,7 +147,9 @@ impl App {
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
+            accelerator_editing: None,
             adv_open: false,
+            accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
         };
@@ -522,7 +526,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -641,7 +645,7 @@ impl App {
         c.txt(78, 24, 240, "Disc Library", 25, true, WHITE);
         c.line(246, 29, 246, 57, 1., LINE);
         self.btn(c,261,24,92,38,"disc_log","Disc log",0);
-        self.btn(c,361,24,92,38,"lib:open","Library",2);
+        self.btn(c,361,24,92,38,"lib:open","Library",if self.page==Page::Library{2}else{0});
         self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
         self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
         if right >= 790 { self.btn(c, right - 120, 24, 110, 38, "operations_page", "Operations", if self.page==Page::Operations{2}else{0}); }
@@ -1293,6 +1297,21 @@ mod ui_tests {
             "size1080",
             "size2160",
             "quality",
+            "accel:auto",
+            "accel:npu",
+            "accel:gpu",
+            "accel:cpu",
+            "accel:dsp",
+            "grain:off",
+            "grain:remove",
+            "grain:preserve",
+            "grain:synthesize",
+            "tile:less",
+            "tile:more",
+            "halo:less",
+            "halo:more",
+            "budget:less",
+            "budget:more",
             "auto",
             "eject",
             "hw",
@@ -1319,6 +1338,90 @@ mod ui_tests {
     }
 
     #[test]
+    fn accelerator_choice_saves_and_reloads() {
+        if std::env::var_os("DISC_ACCELERATOR_UI_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("ui::ui_tests::accelerator_choice_saves_and_reloads")
+                .arg("--nocapture")
+                .env("DISC_ACCELERATOR_UI_CHILD", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("accelerator-choice");
+        let mut app = App::new(start(true));
+        app.page = Page::Settings;
+        app.edit.dest.clear();
+        app.edit.auto = !app.cfg.auto;
+        assert!(app.action("apply").is_err());
+        app.edit.auto = app.cfg.auto;
+        app.action("accel:cpu").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for key in ["tile:more", "halo:more", "budget:more", "grain:preserve"] {
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing visible control");
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("control has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator, "cpu");
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(app.edit.extra.denoise_grain_mode, "preserve");
+        for (less, more) in [("tile:less", "tile:more"), ("halo:less", "halo:more"), ("budget:less", "budget:more")] {
+            app.action(less).unwrap();
+            app.action(more).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        app.action("apply").unwrap();
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 512);
+        assert_eq!(saved.accelerator_halo, 17);
+        assert!((saved.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 512, 17, 17.667));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+        app.page = Page::Settings;
+        app.draw(&mut canvas);
+        let budget = 8.25_f64.to_string();
+        for (field, replacement) in [("tile", "192"), ("halo", "12"), ("budget", budget.as_str())] {
+            let key = format!("{field}:edit");
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing numeric entry");
+            assert!(hit.w >= 24 && hit.h >= 24);
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("entry has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+            let original_len = app.accelerator_editing.as_ref().unwrap().1.len();
+            for _ in 0..original_len { app.input("\u{8}"); }
+            app.input(replacement);
+            app.action(&key).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 192);
+        assert_eq!(app.edit.extra.accelerator_halo, 12);
+        assert_eq!(app.edit.extra.accelerator_budget_ms, 8.25);
+        app.action("apply").unwrap();
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 192);
+        assert_eq!(saved.accelerator_halo, 12);
+        assert_eq!(saved.accelerator_budget_ms, 8.25);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
     fn basic_and_advanced_capture_modes_share_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-modes");
@@ -1330,7 +1433,7 @@ mod ui_tests {
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
         assert!(keys.iter().any(|k| k == "capmode:basic"));
-        assert!(keys.iter().any(|k| k == "capmode:advanced"));
+        assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
             "capautorec",
@@ -1372,8 +1475,8 @@ mod ui_tests {
             );
         }
         // Switch to Advanced mode and back.
-        a.action("capmode:advanced").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "advanced");
+        a.action("capmode:professional").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "professional");
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         for k in [

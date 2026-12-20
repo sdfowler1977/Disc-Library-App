@@ -129,7 +129,11 @@ pub enum SpeedProfile {
     /// The same speed for the whole segment.
     Constant(f64),
     /// A speed that runs from one value to another in the given shape.
-    Ramp { from: f64, to: f64, shape: RampShape },
+    Ramp {
+        from: f64,
+        to: f64,
+        shape: RampShape,
+    },
 }
 
 /// The four coefficients of the cubic a smooth speed curve is written as.
@@ -408,9 +412,7 @@ impl SpeedRamp {
                     return Err(invalid("a stretch of the source needs a finite place"));
                 }
                 if end <= start {
-                    return Err(invalid(
-                        "a stretch of the source must end after it starts",
-                    ));
+                    return Err(invalid("a stretch of the source must end after it starts"));
                 }
                 if !profile.mean().is_finite() || profile.mean() <= 0.0 {
                     return Err(invalid(
@@ -763,16 +765,17 @@ impl Picture {
 
     /// The brightness of a colour, between nothing and everything.
     fn luma(colour: Colour) -> f64 {
-        (0.299 * f64::from(colour.r)
-            + 0.587 * f64::from(colour.g)
-            + 0.114 * f64::from(colour.b))
+        (0.299 * f64::from(colour.r) + 0.587 * f64::from(colour.g) + 0.114 * f64::from(colour.b))
             / 65535.0
     }
 
     /// The brightness of every pixel of the picture, between nothing and
     /// everything.
     pub fn brightness(&self) -> Vec<f64> {
-        self.pixels.iter().map(|colour| Picture::luma(*colour)).collect()
+        self.pixels
+            .iter()
+            .map(|colour| Picture::luma(*colour))
+            .collect()
     }
 }
 
@@ -970,7 +973,11 @@ fn pyramid(luma: Vec<f64>, width: u32, height: u32) -> Vec<Level> {
         height,
         luma,
     }];
-    while levels.last().map(|level| level.width >= 8 && level.height >= 8) == Some(true) {
+    while levels
+        .last()
+        .map(|level| level.width >= 8 && level.height >= 8)
+        == Some(true)
+    {
         let reduced = reduce(levels.last().expect("the last level is there"));
         levels.push(reduced);
     }
@@ -1039,11 +1046,7 @@ pub fn estimate_motion(
 }
 
 /// The motion through a pyramid of two pictures.
-fn estimate_through_levels(
-    first: &[Level],
-    second: &[Level],
-    settings: MotionSettings,
-) -> Flow {
+fn estimate_through_levels(first: &[Level], second: &[Level], settings: MotionSettings) -> Flow {
     let coarsest = first.len() - 1;
     let mut motion =
         vec![(0.0f64, 0.0f64); (first[coarsest].width * first[coarsest].height) as usize];
@@ -1148,8 +1151,8 @@ fn measure_level(
         for x in 0..width {
             let column = (((x - window) as f64 / step as f64).round() as i64)
                 .clamp(0, columns as i64 - 1) as usize;
-            let row = (((y - window) as f64 / step as f64).round() as i64)
-                .clamp(0, rows as i64 - 1) as usize;
+            let row = (((y - window) as f64 / step as f64).round() as i64).clamp(0, rows as i64 - 1)
+                as usize;
             let index = y as usize * width as usize + x as usize;
             motion[index] = (
                 block_horizontal[row * columns + column],
@@ -1161,7 +1164,15 @@ fn measure_level(
         for x in window..width - window {
             let index = y as usize * width as usize + x as usize;
             let mut displacement = motion[index];
-            refine_pixel(first, second, x, y, window, settings.refinements, &mut displacement);
+            refine_pixel(
+                first,
+                second,
+                x,
+                y,
+                window,
+                settings.refinements,
+                &mut displacement,
+            );
             motion[index] = displacement;
         }
     }
@@ -1196,7 +1207,15 @@ fn match_block(
     let mut best = (base_x as f64, base_y as f64);
     let mut best_cost = f64::INFINITY;
     for (dx, dy) in candidates {
-        let cost = block_cost(first, second, centre_x, centre_y, base_x + dx, base_y + dy, window);
+        let cost = block_cost(
+            first,
+            second,
+            centre_x,
+            centre_y,
+            base_x + dx,
+            base_y + dy,
+            window,
+        );
         if cost < best_cost {
             best_cost = cost;
             best = ((base_x + dx) as f64, (base_y + dy) as f64);
@@ -1265,7 +1284,7 @@ fn refine_pixel(
     if trace <= 0.0 || determinant <= f64::EPSILON * trace * trace {
         return;
     }
-    for _ in 0..refinements.max(1) {
+    for _ in 0..refinements {
         let mut bx = 0.0;
         let mut by = 0.0;
         for j in -window..=window {
@@ -1274,7 +1293,8 @@ fn refine_pixel(
                 let py = y + j;
                 let ix = 0.5 * (first.at(px + 1, py) - first.at(px - 1, py));
                 let iy = 0.5 * (first.at(px, py + 1) - first.at(px, py - 1));
-                let warped = second.at_point(px as f64 + displacement.0, py as f64 + displacement.1);
+                let warped =
+                    second.at_point(px as f64 + displacement.0, py as f64 + displacement.1);
                 let Some(warped) = warped else { continue };
                 let residual = warped - first.at(px, py);
                 bx -= ix * residual;
@@ -1516,21 +1536,9 @@ pub fn synthesize(
                 let first_colour = first_colour.unwrap_or_default();
                 let second_colour = second_colour.unwrap_or_default();
                 Colour {
-                    r: mix(
-                        first_colour.r,
-                        second_colour.r,
-                        second_weight / total,
-                    ),
-                    g: mix(
-                        first_colour.g,
-                        second_colour.g,
-                        second_weight / total,
-                    ),
-                    b: mix(
-                        first_colour.b,
-                        second_colour.b,
-                        second_weight / total,
-                    ),
+                    r: mix(first_colour.r, second_colour.r, second_weight / total),
+                    g: mix(first_colour.g, second_colour.g, second_weight / total),
+                    b: mix(first_colour.b, second_colour.b, second_weight / total),
                 }
             } else if let Some(colour) = first_colour {
                 colour
@@ -1588,6 +1596,28 @@ pub fn render_frames(
     output_rate: f64,
     method: Interpolation,
 ) -> Result<Vec<Picture>, TimeRemapError> {
+    let first = pictures
+        .first()
+        .ok_or_else(|| invalid("the source must hold at least one picture"))?;
+    render_frames_with_settings(
+        pictures,
+        layout,
+        source_rate,
+        output_rate,
+        method,
+        MotionSettings::for_picture(first.width(), first.height()),
+    )
+}
+
+/// Render with caller-selected motion search and refinement settings.
+pub fn render_frames_with_settings(
+    pictures: &[Picture],
+    layout: &RampLayout,
+    source_rate: f64,
+    output_rate: f64,
+    method: Interpolation,
+    settings: MotionSettings,
+) -> Result<Vec<Picture>, TimeRemapError> {
     if pictures.is_empty() {
         return Err(invalid("the source must hold at least one picture"));
     }
@@ -1601,7 +1631,6 @@ pub fn render_frames(
         }
     }
     let samples = sample_frames(layout, pictures.len() as u64, source_rate, output_rate)?;
-    let settings = MotionSettings::for_picture(width, height);
     let mut measured: HashMap<(u64, u64), MotionPair> = HashMap::new();
     let mut rendered = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -1688,7 +1717,9 @@ pub fn plan_stretch(
     search: usize,
 ) -> Result<StretchPlan, TimeRemapError> {
     if !ratio.is_finite() || ratio <= 0.0 {
-        return Err(invalid("the stretch must be a positive share of the source"));
+        return Err(invalid(
+            "the stretch must be a positive share of the source",
+        ));
     }
     if frame < 2 {
         return Err(invalid("a frame must hold at least two samples"));
@@ -1892,7 +1923,9 @@ pub fn plan_phase_stretch(
     frame: usize,
 ) -> Result<PhasePlan, TimeRemapError> {
     if !ratio.is_finite() || ratio <= 0.0 {
-        return Err(invalid("the stretch must be a positive share of the source"));
+        return Err(invalid(
+            "the stretch must be a positive share of the source",
+        ));
     }
     if frame < 4 || !frame.is_power_of_two() {
         return Err(invalid(
@@ -1944,7 +1977,10 @@ pub fn synthesize_phase_stretch(input: &[f64], plan: &PhasePlan) -> Vec<f64> {
     let mut first = true;
     for frame in plan.frames() {
         for index in 0..length {
-            let sample = input.get(frame.source_offset + index).copied().unwrap_or(0.0);
+            let sample = input
+                .get(frame.source_offset + index)
+                .copied()
+                .unwrap_or(0.0);
             real[index] = sample * window[index];
             imaginary[index] = 0.0;
         }

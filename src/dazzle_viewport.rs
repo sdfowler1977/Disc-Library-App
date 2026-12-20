@@ -28,6 +28,15 @@
 //! shown as it is, and every other picture is mapped through a table measured
 //! with the product's own conversion, so the preview stays real time.
 
+/// Layout shared by the Operations page and its live media preview.
+pub(crate) fn operations_page() -> &'static serde_json::Value {
+    static PAGE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        serde_json::from_str(include_str!("../design/pages/page.disc-library.operations.dzv3"))
+            .expect("Operations page declaration")
+    })
+}
+
 use crate::dazzle_capture_widgets::{
     viewport, Declaration, FramingGuides, Rect as PictureRect, SCENE_NODE,
 };
@@ -36,6 +45,11 @@ use crate::native::Canvas;
 use crate::paint::CYAN;
 use crate::preview_viewport::{Rect, Size};
 use crate::smart_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
+
+/// Current image compute selection, shared with the preview settings surface.
+pub fn accelerator_status() -> serde_json::Value {
+    crate::accelerator::status()
+}
 
 // ---------------------------------------------------------------------------
 // The picture that travels from the decoder to the surface

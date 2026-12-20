@@ -1,11 +1,102 @@
-//! File transfer over the owned reliable UDP link.
+//! File transfer and encoded live packets over the owned reliable UDP link.
 
 use crate::transport_srt::{FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig};
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// One encoded access unit of a live program. Payload bytes are already
+/// encoded by the capture pipeline; the transport never substitutes a frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePacket {
+    pub kind: u8,
+    pub pts_ms: u64,
+    pub payload: Vec<u8>,
+}
+
+/// A live program link. The caller decides when to reconnect by opening a
+/// new link; no old sequence or cipher state survives that operation.
+pub struct LiveLink {
+    socket: SocketLink,
+}
+
+impl LiveLink {
+    pub fn open(
+        role: PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        passphrase: &str,
+        config: TransportConfig,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        if passphrase.is_empty() {
+            return Err("live link requires a passphrase".into());
+        }
+        if matches!(role, PeerRole::Caller | PeerRole::Rendezvous) && peer.is_none() {
+            return Err("peer address required for this role".into());
+        }
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|e| format!("random link identity: {e}"))?;
+        let mut options = SocketOptions::new(
+            role,
+            bind,
+            u32::from_be_bytes(random[..4].try_into().map_err(|_| "identity")?),
+            u32::from_be_bytes(random[4..].try_into().map_err(|_| "identity")?),
+        );
+        if let Some(peer) = peer {
+            options = options.with_peer(peer);
+        }
+        let mut socket = if role == PeerRole::Caller {
+            SocketLink::connect(options, config)?
+        } else {
+            SocketLink::bind(options, config)?
+        };
+        socket.handshake(timeout)?;
+        socket.negotiate_passphrase(passphrase, timeout)?;
+        Ok(Self { socket })
+    }
+
+    pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
+        // Pump acknowledgements and loss requests even on a one-way output.
+        self.socket.receive(Duration::from_millis(1))?;
+        let mut bytes = Vec::with_capacity(9 + packet.payload.len());
+        bytes.push(packet.kind);
+        bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
+        bytes.extend_from_slice(&packet.payload);
+        let sent = self.socket.send_message(&bytes)?;
+        self.socket.receive(Duration::from_millis(1))?;
+        Ok(sent)
+    }
+
+    pub fn receive(&mut self, timeout: Duration) -> Result<Vec<LivePacket>, String> {
+        self.socket
+            .receive(timeout)?
+            .into_iter()
+            .map(|message| {
+                if message.payload.len() < 9 {
+                    return Err("short live packet".into());
+                }
+                Ok(LivePacket {
+                    kind: message.payload[0],
+                    pts_ms: u64::from_be_bytes(
+                        message.payload[1..9].try_into().map_err(|_| "timestamp")?,
+                    ),
+                    payload: message.payload[9..].to_vec(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, String> {
+        self.socket.local_addr()
+    }
+    pub fn peer_is_idle(&self) -> bool {
+        self.socket.peer_is_idle()
+    }
+}
 
 fn field<'a>(x: &'a Value, name: &str) -> Result<&'a str, String> {
     x.get(name)
@@ -201,6 +292,9 @@ fn receive(
 /// Transfer one file across a caller, listener, or rendezvous link.
 pub fn operation(x: &Value) -> Result<Value, String> {
     let action = field(x, "action")?;
+    if matches!(action, "live-send" | "live-receive") {
+        return live_operation(x, action);
+    }
     let role = match x
         .get("role")
         .and_then(Value::as_str)
@@ -241,8 +335,15 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         FecMatrix::new(2, 2)?,
         window as usize,
     )?;
+    let authentication_bytes = if x.get("passphrase").and_then(Value::as_str).is_some() {
+        16
+    } else {
+        0
+    };
     let chunk_size = config
         .max_payload_size()
+        .checked_sub(authentication_bytes)
+        .ok_or("datagram too small for protected transfer")?
         .checked_sub(9)
         .filter(|s| *s > 0)
         .ok_or("datagram too small")?;
@@ -281,6 +382,9 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         .checked_add(timeout)
         .ok_or("timeout_ms is too large")?;
     link.handshake(remaining(deadline)?)?;
+    if let Some(passphrase) = x.get("passphrase").and_then(Value::as_str) {
+        link.negotiate_passphrase(passphrase, remaining(deadline)?)?;
+    }
     deadline = Instant::now()
         .checked_add(timeout)
         .ok_or("timeout_ms is too large")?;
@@ -300,4 +404,100 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         "peer_addr": link.peer_addr().map(|a| a.to_string()), "datagrams_sent": link.datagrams_sent(),
         "datagrams_received": link.datagrams_received()}),
     )
+}
+
+/// CLI/RPC surface for encoded live packets. A capture packet sink and a
+/// listener source use the same LiveLink wire path as this operation.
+fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
+    let role = match x
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or(if action == "live-send" {
+            "caller"
+        } else {
+            "listener"
+        }) {
+        "caller" => PeerRole::Caller,
+        "listener" => PeerRole::Listener,
+        "rendezvous" => PeerRole::Rendezvous,
+        _ => return Err("invalid role".into()),
+    };
+    let bind =
+        address(x, "bind")?.unwrap_or("0.0.0.0:0".parse().map_err(|e| format!("bind: {e}"))?);
+    let peer = address(x, "peer")?;
+    let passphrase = field(x, "passphrase")?;
+    if passphrase.is_empty() {
+        return Err("SRT passphrase is not configured".into());
+    }
+    let timeout_ms = x
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let latency = u32::try_from(x.get("latency_ms").and_then(Value::as_u64).unwrap_or(200))
+        .map_err(|_| "invalid latency_ms")?;
+    let mtu = usize::try_from(x.get("mtu").and_then(Value::as_u64).unwrap_or(1400))
+        .map_err(|_| "invalid mtu")?;
+    let window = usize::try_from(
+        x.get("window_packets")
+            .and_then(Value::as_u64)
+            .unwrap_or(256),
+    )
+    .map_err(|_| "invalid window_packets")?;
+    let config = TransportConfig::new(latency, timeout_ms, mtu, 0, FecMatrix::new(2, 2)?, window)?;
+    let mut link = LiveLink::open(role, bind, peer, passphrase, config, timeout)?;
+    if action == "live-send" {
+        let packets = x
+            .get("packets")
+            .and_then(Value::as_array)
+            .ok_or("packets array required")?;
+        let mut datagrams = 0usize;
+        for packet in packets {
+            let kind = packet
+                .get("kind")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or("invalid packet kind")?;
+            let pts_ms = packet
+                .get("pts_ms")
+                .and_then(Value::as_u64)
+                .ok_or("missing pts_ms")?;
+            let payload = base64::engine::general_purpose::STANDARD
+                .decode(
+                    packet
+                        .get("payload_base64")
+                        .and_then(Value::as_str)
+                        .ok_or("missing payload_base64")?,
+                )
+                .map_err(|e| format!("invalid payload encoding: {e}"))?;
+            datagrams += link.send(&LivePacket {
+                kind,
+                pts_ms,
+                payload,
+            })?;
+        }
+        Ok(json!({"packets": packets.len(), "datagrams": datagrams,
+            "local_addr": link.local_addr()?.to_string()}))
+    } else {
+        let count = x
+            .get("count")
+            .and_then(Value::as_u64)
+            .ok_or("count required")?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout is too large")?;
+        let mut packets = Vec::new();
+        let count = usize::try_from(count).map_err(|_| "count exceeds host address space")?;
+        while packets.len() < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("live receive timed out".into());
+            }
+            for packet in link.receive(left.min(Duration::from_millis(20)))? {
+                packets.push(json!({"kind": packet.kind, "pts_ms": packet.pts_ms,
+                    "payload_base64": base64::engine::general_purpose::STANDARD.encode(packet.payload)}));
+            }
+        }
+        Ok(json!({"packets": packets, "local_addr": link.local_addr()?.to_string()}))
+    }
 }

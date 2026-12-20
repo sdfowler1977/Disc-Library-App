@@ -83,7 +83,7 @@ pub fn encoder_families() -> Vec<EncoderFamily> {
 
 #[link(name = "dl")]
 extern "C" {
-    fn dlopen(n: *const i8, f: i32) -> P;
+    fn dlopen(n: *const std::ffi::c_char, f: i32) -> P;
     fn dlsym(lib: P, n: *const u8) -> P;
 }
 
@@ -424,8 +424,8 @@ fn graphics_interface_families() -> Vec<EncoderFamily> {
     // SAFETY: the instance was created by the interface and every entry
     // point is looked up in it.
     unsafe {
-        let enumerate = get_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr());
-        let capabilities = get_proc(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr());
+        let enumerate = get_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr().cast());
+        let capabilities = get_proc(instance, c"vkGetPhysicalDeviceVideoCapabilitiesKHR".as_ptr().cast());
         if enumerate.is_null() || capabilities.is_null() {
             destroy_instance(instance, null_mut());
             return Vec::new();
@@ -499,7 +499,7 @@ fn open_instance(create_instance: VkCreateInstance) -> Option<P> {
         enabled_layer_count: 0,
         enabled_layer_names: null(),
         enabled_extension_count: 1,
-        enabled_extension_names: names.as_ptr(),
+        enabled_extension_names: names.as_ptr().cast(),
     };
     let mut instance = null_mut();
     // SAFETY: the description is live for the call and the instance is

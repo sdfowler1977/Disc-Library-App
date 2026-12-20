@@ -1,0 +1,1109 @@
+//! Measured compute selection and tiled image execution.
+
+use crate::memory_budget::{BudgetPolicy, ResourceMode};
+use crate::npu_scheduler::{
+    ComputeRequest, ComputeRouter, DeviceProfile, Engine, QuantizationDescriptor, Scheduler,
+    TensorShape, TensorSpec, TileShape, FORMAT_FLOAT16,
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub accelerator: String,
+    pub tile: usize,
+    pub halo: usize,
+    pub budget_ms: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            accelerator: "auto".into(),
+            tile: 256,
+            halo: 16,
+            budget_ms: 16.667,
+        }
+    }
+}
+
+struct State {
+    configuration_error: Option<String>,
+    options: Options,
+    registry: SettingsRegistry,
+    npu_ms: VecDeque<f64>,
+    frame_ms: VecDeque<f64>,
+    frame_geometry: Option<(usize, usize)>,
+    last_retry: Instant,
+    last_execution: Option<(String, usize, usize)>,
+    last_operators: Vec<Value>,
+    last_backend_tiles: (usize, usize, usize, usize),
+    last_fallback_reason: Option<String>,
+    selection_epoch: u64,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static COMPUTE: OnceLock<disc_os_ffi::compute::Report> = OnceLock::new();
+static SIGNAL: OnceLock<disc_os_ffi::signal::Report> = OnceLock::new();
+fn compute_report() -> &'static disc_os_ffi::compute::Report {
+    COMPUTE.get_or_init(disc_os_ffi::compute::probe)
+}
+fn signal_report() -> &'static disc_os_ffi::signal::Report {
+    SIGNAL.get_or_init(disc_os_ffi::signal::probe)
+}
+fn state() -> &'static Mutex<State> {
+    STATE.get_or_init(|| {
+        let mut registry = SettingsRegistry::new();
+        let loaded = crate::overrides::accelerator_options().and_then(
+            |(accelerator, tile, halo, budget)| {
+                let values = [
+                    ("accelerator", SettingValue::Text(accelerator)),
+                    (
+                        "accelerator_tile",
+                        SettingValue::Int(tile.try_into().map_err(|_| "Invalid stored tile")?),
+                    ),
+                    (
+                        "accelerator_halo",
+                        SettingValue::Int(halo.try_into().map_err(|_| "Invalid stored halo")?),
+                    ),
+                    ("accelerator_budget_ms", SettingValue::Float(budget)),
+                ];
+                for (key, value) in values {
+                    registry.set_user(key, value).map_err(|e| e.to_string())?;
+                }
+                read_options(&registry)
+            },
+        );
+        let configuration_error = loaded.as_ref().err().cloned();
+        // UI drafts remain editable on malformed input. Execution checks the
+        // stored error before using a policy or publishing any replacement.
+        let resolved = loaded.unwrap_or_default();
+        Mutex::new(State {
+            configuration_error,
+            options: resolved,
+            registry,
+            npu_ms: VecDeque::new(),
+            frame_ms: VecDeque::new(),
+            frame_geometry: None,
+            last_retry: Instant::now(),
+            last_execution: None,
+            last_operators: Vec::new(),
+            last_backend_tiles: (0, 0, 0, 0),
+            last_fallback_reason: None,
+            selection_epoch: 0,
+        })
+    })
+}
+
+fn read_options(registry: &SettingsRegistry) -> Result<Options, String> {
+    let accelerator = registry
+        .get("accelerator")
+        .map_err(|e| e.to_string())?
+        .as_text()
+        .ok_or("accelerator type")?
+        .to_string();
+    let tile = registry
+        .get("accelerator_tile")
+        .map_err(|e| e.to_string())?
+        .as_int()
+        .ok_or("tile type")?
+        .try_into()
+        .map_err(|_| "negative tile")?;
+    let halo = registry
+        .get("accelerator_halo")
+        .map_err(|e| e.to_string())?
+        .as_int()
+        .ok_or("halo type")?
+        .try_into()
+        .map_err(|_| "negative halo")?;
+    let budget_ms = registry
+        .get("accelerator_budget_ms")
+        .map_err(|e| e.to_string())?
+        .as_float()
+        .ok_or("budget type")?;
+    Ok(Options {
+        accelerator,
+        tile,
+        halo,
+        budget_ms,
+    })
+}
+
+fn job_options(mut options: Options) -> Options {
+    disc_os_ffi::compute::JOB_DEVICE.with_borrow(|id| {
+        if let Some(id) = id {
+            options.accelerator = id
+                .split_once(':')
+                .map_or(id.as_str(), |(backend, _)| backend)
+                .into();
+        }
+    });
+    options
+}
+
+pub fn options() -> Options {
+    job_options(state().lock().unwrap().options.clone())
+}
+
+pub fn configuration_check() -> Result<(), String> {
+    match &state().lock().unwrap().configuration_error {
+        Some(error) => Err(format!("accelerator configuration: {error}")),
+        None => Ok(()),
+    }
+}
+
+pub fn configure(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+) -> Result<(), String> {
+    configure_inner(accelerator, tile, halo, budget_ms, false)
+}
+
+pub fn configure_persistent(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+) -> Result<(), String> {
+    configure_inner(accelerator, tile, halo, budget_ms, true)
+}
+
+fn configure_inner(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+    persistent: bool,
+) -> Result<(), String> {
+    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+        return Err("unknown accelerator".into());
+    }
+    if tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+        return Err("invalid tile or budget".into());
+    }
+    let mut guard = state().lock().unwrap();
+    let mut next = guard.registry.clone();
+    next.set_session("accelerator", SettingValue::Text(accelerator.into()))
+        .map_err(|e| e.to_string())?;
+    next.set_session(
+        "accelerator_tile",
+        SettingValue::Int(
+            tile.try_into()
+                .map_err(|_| "tile exceeds registry integer range")?,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    next.set_session(
+        "accelerator_halo",
+        SettingValue::Int(
+            halo.try_into()
+                .map_err(|_| "halo exceeds registry integer range")?,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    next.set_session("accelerator_budget_ms", SettingValue::Float(budget_ms))
+        .map_err(|e| e.to_string())?;
+    let resolved = read_options(&next)?;
+    if persistent {
+        crate::overrides::save_accelerator_options(accelerator, tile, halo, budget_ms)?;
+    }
+    guard.options = resolved;
+    guard.configuration_error = None;
+    guard.registry = next;
+    guard.npu_ms.clear();
+    guard.frame_ms.clear();
+    guard.frame_geometry = None;
+    guard.last_retry = Instant::now();
+    guard.last_execution = None;
+    guard.last_operators.clear();
+    guard.last_backend_tiles = (0, 0, 0, 0);
+    guard.last_fallback_reason = None;
+    guard.selection_epoch = guard.selection_epoch.wrapping_add(1);
+    Ok(())
+}
+
+fn percentile(values: &VecDeque<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<_> = values.iter().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    Some(sorted[((sorted.len() * 95).div_ceil(100)).saturating_sub(1)])
+}
+
+fn frame_estimate(tile_p95: Option<f64>, tiles: usize, channels: usize) -> Option<f64> {
+    tile_p95.map(|ms| ms * tiles as f64 * channels as f64)
+}
+
+fn selection(
+    o: &Options,
+    compute: Option<&disc_os_ffi::compute::Report>,
+    signal: Option<&disc_os_ffi::signal::Report>,
+    p95: Option<f64>,
+) -> (&'static str, String) {
+    let npu = compute.is_some_and(|c| c.npu.is_ok());
+    let gpu = compute.is_some_and(|c| c.gpu.is_ok());
+    let dsp = signal.is_some_and(|s| s.unsigned.is_ok());
+    let unavailable = |name: &str, result: Option<&Result<String, String>>| match result {
+        Some(Err(error)) => format!("{name}: {error}"),
+        _ => format!("{name} unavailable"),
+    };
+    match o.accelerator.as_str() {
+        "cpu" => ("cpu", "CPU requested".into()),
+        "npu" if npu => ("npu", "NPU available".into()),
+        "npu" if gpu => ("gpu", unavailable("NPU", compute.map(|c| &c.npu))),
+        "gpu" if gpu => ("gpu", "GPU available".into()),
+        "dsp" if dsp => ("dsp", "DSP available".into()),
+        "auto" if npu && p95.is_none_or(|p| p <= o.budget_ms) => {
+            ("npu", "NPU available within measured frame budget".into())
+        }
+        "auto" if gpu && npu => ("gpu", "NPU exceeded the measured frame budget".into()),
+        "auto" if gpu => ("gpu", "GPU available".into()),
+        "auto" if npu => (
+            "cpu",
+            "NPU exceeded measured frame budget; CPU fallback".into(),
+        ),
+        "auto" => (
+            "cpu",
+            format!(
+                "{}. {}",
+                unavailable("NPU", compute.map(|c| &c.npu)),
+                unavailable("GPU", compute.map(|c| &c.gpu))
+            ),
+        ),
+        "npu" => ("cpu", unavailable("NPU", compute.map(|c| &c.npu))),
+        "gpu" => ("cpu", unavailable("GPU", compute.map(|c| &c.gpu))),
+        "dsp" => ("cpu", unavailable("DSP", signal.map(|s| &s.unsigned))),
+        _ => (
+            "cpu",
+            "requested accelerator unavailable; CPU fallback".into(),
+        ),
+    }
+}
+
+pub fn probe() -> Value {
+    let c = compute_report();
+    let s = if options().accelerator == "dsp" {
+        Some(signal_report())
+    } else {
+        SIGNAL.get()
+    };
+    report(Some(c), s)
+}
+
+pub fn devices() -> Vec<Value> {
+    inventory(Some(compute_report()), SIGNAL.get())
+}
+
+fn inventory(
+    compute: Option<&disc_os_ffi::compute::Report>,
+    signal: Option<&disc_os_ffi::signal::Report>,
+) -> Vec<Value> {
+    let memory = crate::memory_budget::measure();
+    let mut listed = vec![
+        json!({"id":"cpu","name":"CPU","backend":"cpu","available":true,
+        "dedicated_bytes":null,"shared_bytes":memory.system_total}),
+    ];
+    if signal.is_some_and(|s| s.unsigned.is_ok()) {
+        listed.push(
+            json!({"id":"dsp","name":"Signal processor","backend":"dsp","available":true,
+            "dedicated_bytes":null,"shared_bytes":null}),
+        );
+    }
+    let Some(report) = compute else { return listed };
+    for device in &report.devices {
+        let verified = match device.backend.as_str() {
+            "npu" => report.npu.is_ok(),
+            "gpu" => report.gpu.is_ok(),
+            _ => false,
+        };
+        let available = verified;
+        listed.push(
+            json!({"id":format!("{}:{}",device.backend, device.id),"name":device.name,
+            "backend":device.backend,"available":available,"dedicated_bytes":device.dedicated_bytes,
+            "shared_bytes":device.shared_bytes}),
+        );
+    }
+    listed
+}
+
+pub fn status() -> Value {
+    report(COMPUTE.get(), SIGNAL.get())
+}
+
+fn report(
+    c: Option<&disc_os_ffi::compute::Report>,
+    s: Option<&disc_os_ffi::signal::Report>,
+) -> Value {
+    let guard = state().lock().unwrap();
+    let options = job_options(guard.options.clone());
+    let frame_p95 = guard
+        .frame_geometry
+        .and_then(|(tiles, channels)| frame_estimate(percentile(&guard.npu_ms), tiles, channels));
+    let (selected, reason) =
+        if c.is_none() && !matches!(options.accelerator.as_str(), "cpu" | "dsp") {
+            ("cpu", "Accelerator probe pending; CPU baseline".to_string())
+        } else {
+            selection(&options, c, s, frame_p95)
+        };
+    json!({"requested":options.accelerator,"selected":selected,"reason":reason,
+        "configuration_error":guard.configuration_error,
+        "devices":inventory(c,s),"device_operators":guard.last_operators,
+        "npu_tiles":guard.last_backend_tiles.0,"gpu_tiles":guard.last_backend_tiles.1,
+        "dsp_tiles":guard.last_backend_tiles.2,"cpu_tiles":guard.last_backend_tiles.3,
+        "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| (selected != options.accelerator && (options.accelerator != "auto" || selected == "cpu")).then_some(&reason)),
+        "tiles":guard.last_execution.as_ref().map_or(0,|r| r.1+r.2),
+        "active_backend":guard.last_execution.as_ref().map(|r|r.0.as_str()).unwrap_or("none"),
+        "device_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.1),
+        "cpu_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.2),
+        "adapters":c.map(|r|&r.adapters),"direct_ml":c.map(|r|result_status(&r.direct_ml)),"npu":c.map(|r|result_status(&r.npu)),"gpu":c.map(|r|result_status(&r.gpu)),
+        "file":s.map(|r|result_status(&r.file)),"library":s.map(|r|result_status(&r.library)),"shell":s.map(|r|result_status(&r.shell)),
+        "request":s.map(|r|r.request),"session":s.map(|r|result_status(&r.session)),"queue":s.map(|r|result_status(&r.queue)),"transport":s.map(|r|result_status(&r.transport)),"unsigned":s.map(|r|result_status(&r.unsigned)),
+        "tile":guard.options.tile,"halo":guard.options.halo,"budget_ms":guard.options.budget_ms,
+        "p95_ms":percentile(&guard.npu_ms),"p95_tile_ms":percentile(&guard.npu_ms),"p95_estimated_frame_ms":frame_p95})
+}
+
+fn result_status(value: &Result<String, String>) -> &str {
+    match value {
+        Ok(s) | Err(s) => s,
+    }
+}
+
+pub fn hardware_selected() -> bool {
+    // Eligibility keeps the production filter in the path while an NPU is
+    // temporarily shed to CPU. `status().selected` reports the active route.
+    match options().accelerator.as_str() {
+        "cpu" => false,
+        "dsp" => signal_report().unsigned.is_ok(),
+        "gpu" => compute_report().gpu.is_ok(),
+        "npu" | "auto" => {
+            let report = compute_report();
+            report.npu.is_ok() || report.gpu.is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn sample(src: &[f32], w: usize, h: usize, x: isize, y: isize) -> f32 {
+    let xx = x.clamp(0, w as isize - 1) as usize;
+    let yy = y.clamp(0, h as isize - 1) as usize;
+    src[yy * w + xx]
+}
+
+fn cpu(src: &[f32], w: usize, h: usize, scale: usize, parallel: bool) -> Vec<f32> {
+    let mut out = vec![0.0; w * h * scale * scale];
+    let workers = if !parallel {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(h)
+    };
+    let rows = h.div_ceil(workers);
+    let run = |band: usize, part: &mut [f32]| {
+        let y_start = band * rows;
+        for y in y_start..(y_start + rows).min(h) {
+            for x in 0..w {
+                for py in 0..scale {
+                    for px in 0..scale {
+                        // Scale 1 keeps the [1,6,1] kernel. Scale 2 uses the
+                        // same normalized Catmull-Rom phases as the device
+                        // kernels, over the four taps either side of the
+                        // source sample.
+                        let taps: usize = if scale == 1 { 3 } else { 5 };
+                        let axis = |phase: usize| -> Vec<f32> {
+                            if scale == 1 {
+                                return vec![1.0, 6.0, 1.0];
+                            }
+                            let center =
+                                (phase as f64 + 0.5) / scale as f64 - 0.5;
+                            let mut weights: Vec<f32> = (0..taps)
+                                .map(|k| {
+                                    crate::accel_kernels::kernel_weight(
+                                        crate::accel_kernels::KernelKind::Bicubic,
+                                        k as f64 - 2.0 - center,
+                                    ) as f32
+                                })
+                                .collect();
+                            let sum: f32 = weights.iter().sum();
+                            for weight in &mut weights {
+                                *weight /= sum;
+                            }
+                            weights
+                        };
+                        let wx = axis(px);
+                        let wy = axis(py);
+                        let radius = (taps / 2) as isize;
+                        let mut value = 0.0;
+                        for (ky, &ay) in wy.iter().enumerate() {
+                            for (kx, &ax) in wx.iter().enumerate() {
+                                value += sample(
+                                    src,
+                                    w,
+                                    h,
+                                    x as isize + kx as isize - radius,
+                                    y as isize + ky as isize - radius,
+                                ) * ax
+                                    * ay;
+                            }
+                        }
+                        let norm = if scale == 1 { 64.0 } else { 1.0 };
+                        part[((y - y_start) * scale + py) * (w * scale) + (x * scale + px)] =
+                            (value / norm).max(0.0);
+                    }
+                }
+            }
+        }
+    };
+    if workers == 1 {
+        run(0, &mut out);
+    } else {
+        std::thread::scope(|scope| {
+            for (band, part) in out.chunks_mut(rows * w * scale * scale).enumerate() {
+                let run = &run;
+                scope.spawn(move || run(band, part));
+            }
+        });
+    }
+    out
+}
+
+fn cpu_tiled(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    rects: &[crate::accel_kernels::TileRect],
+) -> Result<Vec<f32>, String> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(rects.len());
+    let chunk = rects.len().div_ceil(workers);
+    let parts = std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for group in rects.chunks(chunk) {
+            jobs.push(scope.spawn(move || {
+                let mut done = Vec::new();
+                for rect in group {
+                    let x = rect.x as usize;
+                    let y = rect.y as usize;
+                    let w = rect.width as usize;
+                    let h = rect.height as usize;
+                    // The tile carries the kernel radius on every side: one
+                    // source sample for scale 1, two for the scale 2 cubic.
+                    let halo = if scale == 1 { 1 } else { 2 };
+                    let iw = w + 2 * halo;
+                    let ih = h + 2 * halo;
+                    let mut input = Vec::with_capacity(iw * ih);
+                    for yy in 0..ih {
+                        for xx in 0..iw {
+                            input.push(sample(
+                                pixels,
+                                width,
+                                height,
+                                x as isize + xx as isize - halo as isize,
+                                y as isize + yy as isize - halo as isize,
+                            ));
+                        }
+                    }
+                    let all = cpu(&input, iw, ih, scale, rects.len() == 1);
+                    let mut core = Vec::with_capacity(w * h * scale * scale);
+                    for yy in 0..h * scale {
+                        let start = ((yy + halo * scale) * iw + halo) * scale;
+                        core.extend_from_slice(&all[start..start + w * scale]);
+                    }
+                    done.push((*rect, core));
+                }
+                done
+            }));
+        }
+        jobs.into_iter()
+            .map(|j| j.join().map_err(|_| "CPU worker panicked".to_string()))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut output = vec![0.0; width * height * scale * scale];
+    for group in parts {
+        for (rect, core) in group {
+            let x = rect.x as usize;
+            let y = rect.y as usize;
+            let w = rect.width as usize;
+            let h = rect.height as usize;
+            for yy in 0..h * scale {
+                let dst = ((y * scale + yy) * width + x) * scale;
+                let src = yy * w * scale;
+                output[dst..dst + w * scale].copy_from_slice(&core[src..src + w * scale]);
+            }
+        }
+    }
+    Ok(output)
+}
+
+pub fn process_channels(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    channels: usize,
+) -> Result<(Vec<f32>, Value), String> {
+    if channels == 0 {
+        return Err("channel count must be positive".into());
+    }
+    if width == 0 || height == 0 || scale == 0 {
+        return Err("invalid image dimensions or scale".into());
+    }
+    let (o, selection_epoch) = {
+        let guard = state().lock().unwrap();
+        if let Some(error) = &guard.configuration_error {
+            return Err(format!("accelerator configuration: {error}"));
+        }
+        (job_options(guard.options.clone()), guard.selection_epoch)
+    };
+    let frame_started = Instant::now();
+    let plane = width
+        .checked_mul(height)
+        .ok_or("image dimensions overflow")?;
+    if plane.checked_mul(channels) != Some(pixels.len()) {
+        return Err("planar channel length mismatch".into());
+    }
+    let out_width = width.checked_mul(scale).ok_or("output width overflow")?;
+    let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
+    let capacity = out_width
+        .checked_mul(out_height)
+        .and_then(|n| n.checked_mul(channels))
+        .ok_or("output length overflow")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(capacity)
+        .map_err(|e| e.to_string())?;
+    let mut receipts = Vec::with_capacity(channels);
+    for (channel, source) in pixels.chunks_exact(plane).enumerate() {
+        let (result, mut receipt) = process_plane(source, width, height, scale, channels, &o)?;
+        receipt["channel"] = json!(channel);
+        if let Some(operators) = receipt["device_operators"].as_array_mut() {
+            for op in operators {
+                op["channel"] = json!(channel);
+            }
+        }
+        output.extend(result);
+        receipts.push(receipt);
+    }
+    let first = &receipts[0];
+    let backend = if receipts.iter().all(|r| r["backend"] == first["backend"]) {
+        first["backend"].as_str().unwrap_or("mixed")
+    } else {
+        "mixed"
+    };
+    let sum = |key: &str| {
+        receipts
+            .iter()
+            .map(|r| r[key].as_u64().unwrap_or(0))
+            .sum::<u64>()
+    };
+    let errors: Vec<Value> = receipts
+        .iter()
+        .flat_map(|r| r["fallback_errors"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let operators: Vec<Value> = receipts
+        .iter()
+        .flat_map(|r| {
+            r["device_operators"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let frame_elapsed_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
+    let frame_p95 = {
+        let mut g = state().lock().unwrap();
+        g.frame_ms.push_back(frame_elapsed_ms);
+        if g.frame_ms.len() > 32 {
+            g.frame_ms.pop_front();
+        }
+        percentile(&g.frame_ms)
+    };
+    let device_tiles = sum("npu_tiles") + sum("gpu_tiles") + sum("dsp_tiles");
+    let cpu_tiles = sum("cpu_tiles");
+    let fallback = if scale > 2 && o.accelerator != "cpu" {
+        Some(format!(
+            "No device kernel for scale {scale}. CPU bicubic executed."
+        ))
+    } else if !errors.is_empty() {
+        Some(format!(
+            "Device dispatch failed. Actual backend: {backend}. {}",
+            errors[0]
+        ))
+    } else {
+        receipts
+            .iter()
+            .find_map(|r| r["fallback_reason"].as_str().map(str::to_owned))
+    };
+    let receipt = json!({"backend":backend,"active_backend":backend,"requested":first["requested"],"selected":first["selected"],
+        "elapsed_us":sum("elapsed_us"),"tiles":sum("tiles"),"cpu_tiles":sum("cpu_tiles"),"npu_tiles":sum("npu_tiles"),
+        "device_tile_count":device_tiles,"cpu_tile_count":cpu_tiles,
+        "gpu_tiles":sum("gpu_tiles"),"dsp_tiles":sum("dsp_tiles"),"fallback_errors":errors,
+        "device_operators":operators,"fallback_reason":fallback,
+        "p95_tile_ms":receipts.last().unwrap()["p95_tile_ms"],"p95_estimated_frame_ms":receipts.last().unwrap()["p95_estimated_frame_ms"],
+        "p95_ms":receipts.last().unwrap()["p95_ms"],"p95_frame_elapsed_ms":frame_p95,"channels":channels,"planes":receipts});
+    let mut guard = state().lock().unwrap();
+    if guard.selection_epoch == selection_epoch
+        && guard.options.accelerator == o.accelerator
+        && guard.options.tile == o.tile
+        && guard.options.halo == o.halo
+        && guard.options.budget_ms == o.budget_ms
+    {
+        guard.last_execution = Some((
+            backend.to_string(),
+            device_tiles as usize,
+            cpu_tiles as usize,
+        ));
+        guard.last_operators = operators;
+        guard.last_backend_tiles = (
+            sum("npu_tiles") as usize,
+            sum("gpu_tiles") as usize,
+            sum("dsp_tiles") as usize,
+            cpu_tiles as usize,
+        );
+        guard.last_fallback_reason = receipt["fallback_reason"].as_str().map(str::to_owned);
+    }
+    Ok((output, receipt))
+}
+
+fn process_plane(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    channels: usize,
+    o: &Options,
+) -> Result<(Vec<f32>, Value), String> {
+    if width == 0 || height == 0 || scale == 0 {
+        return Err("invalid image dimensions or scale".into());
+    }
+    let len = width
+        .checked_mul(height)
+        .ok_or("image dimensions overflow")?;
+    let output_len = len
+        .checked_mul(scale)
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or("output dimensions overflow")?;
+    if pixels.len() != len
+        || pixels
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+    {
+        return Err("invalid pixel buffer".into());
+    }
+    // Keep the scheduler's tile unit (one region of one colour plane)
+    // even when only the host can run the requested scale.
+    if scale > 2 {
+        let started = Instant::now();
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(output_len)
+            .map_err(|e| e.to_string())?;
+        output.resize(output_len, 0.0);
+        let tile = o.tile.min(width.max(height));
+        let rows = height.div_ceil(tile);
+        let count = width.div_ceil(tile) * rows;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(rows);
+        let band_height = rows.div_ceil(workers) * tile.min(height);
+        let stride = width * scale;
+        std::thread::scope(|scope| {
+            for (band, dst) in output
+                .chunks_mut(band_height.min(height) * scale * stride)
+                .enumerate()
+            {
+                scope.spawn(move || {
+                    let start = band * band_height;
+                    for y in (start..(start + band_height).min(height)).step_by(tile) {
+                        let th = tile.min(height - y);
+                        for x in (0..width).step_by(tile) {
+                            let tw = tile.min(width - x);
+                            let part = crate::sr_engine::bicubic_tile_chw(
+                                pixels, width, height, scale, x, y, tw, th,
+                            );
+                            for (row, samples) in part.chunks_exact(tw * scale).enumerate() {
+                                let i = ((y - start) * scale + row) * stride + x * scale;
+                                dst[i..i + samples.len()].copy_from_slice(samples);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        return Ok((
+            output,
+            json!({
+                "requested":o.accelerator, "selected":"cpu", "backend":"cpu", "active_backend":"cpu",
+                "operator":"bicubic", "elapsed_us":started.elapsed().as_micros(), "tiles":count,
+                "cpu_tiles":count, "cpu_tile_count":count, "device_tile_count":0,
+                "npu_tiles":0, "gpu_tiles":0, "dsp_tiles":0, "device_operators":[],
+                "fallback_errors":[], "p95_ms":null, "p95_tile_ms":null, "p95_estimated_frame_ms":null
+            }),
+        ));
+    }
+    let c = if o.accelerator == "cpu" {
+        None
+    } else {
+        Some(compute_report())
+    };
+    let s = if o.accelerator == "dsp" {
+        Some(signal_report())
+    } else {
+        None
+    };
+    let halo = o.halo.max(if scale == 2 { 2 } else { 1 });
+    let tile = TileShape::new(
+        o.tile
+            .min(width)
+            .try_into()
+            .map_err(|_| "image width exceeds scheduler geometry")?,
+        o.tile
+            .min(height)
+            .try_into()
+            .map_err(|_| "image height exceeds scheduler geometry")?,
+    )?;
+    let mut profiles = Vec::new();
+    if let Some(report) = c {
+        if report.npu.is_ok() && o.accelerator != "gpu" && o.accelerator != "cpu" {
+            profiles.push(DeviceProfile::accelerator(
+                Engine::HexagonNpu,
+                FORMAT_FLOAT16,
+                0,
+                true,
+            ));
+        }
+        if report.gpu.is_ok() && o.accelerator != "cpu" {
+            profiles.push(DeviceProfile::accelerator(
+                Engine::DirectMl,
+                FORMAT_FLOAT16,
+                0,
+                true,
+            ));
+        }
+    }
+    profiles.push(DeviceProfile::cpu());
+    let scheduler = Scheduler::new(
+        ComputeRouter::new(
+            profiles,
+            BudgetPolicy::new(ResourceMode::Standard, crate::memory_budget::measure()),
+        ),
+        tile,
+        halo.min(width.max(height))
+            .try_into()
+            .map_err(|_| "halo exceeds scheduler geometry")?,
+    );
+    let spec = TensorSpec::new(
+        TensorShape::new(vec![
+            width
+                .try_into()
+                .map_err(|_| "width exceeds scheduler geometry")?,
+            height
+                .try_into()
+                .map_err(|_| "height exceeds scheduler geometry")?,
+        ]),
+        QuantizationDescriptor::float16(),
+    );
+    let plan = scheduler.tile_plan(&spec).map_err(|e| format!("{e:?}"))?;
+    let tile_w = (tile.width as usize)
+        .saturating_add(halo.min(width).saturating_mul(2))
+        .min(width.saturating_add(2));
+    let tile_h = (tile.height as usize)
+        .saturating_add(halo.min(height).saturating_mul(2))
+        .min(height.saturating_add(2));
+    let input_tile = TensorSpec::new(
+        TensorShape::new(vec![
+            tile_w
+                .try_into()
+                .map_err(|_| "tile width exceeds scheduler geometry")?,
+            tile_h
+                .try_into()
+                .map_err(|_| "tile height exceeds scheduler geometry")?,
+        ]),
+        QuantizationDescriptor::float16(),
+    );
+    let output_tile = TensorSpec::new(
+        TensorShape::new(vec![
+            tile_w
+                .checked_mul(scale)
+                .ok_or("output tile width overflow")?
+                .try_into()
+                .map_err(|_| "output tile width exceeds scheduler geometry")?,
+            tile_h
+                .checked_mul(scale)
+                .ok_or("output tile height overflow")?
+                .try_into()
+                .map_err(|_| "output tile height exceeds scheduler geometry")?,
+        ]),
+        QuantizationDescriptor::float16(),
+    );
+    let requested_engine = match o.accelerator.as_str() {
+        "npu" => Some(Engine::HexagonNpu),
+        "gpu" => Some(Engine::DirectMl),
+        "cpu" => Some(Engine::Cpu),
+        _ => None,
+    };
+    let compute_request = ComputeRequest {
+        id: 0,
+        input: input_tile,
+        output: output_tile,
+        max_batch: 1,
+        preferred: requested_engine,
+    };
+    let routing = scheduler
+        .plan(&compute_request)
+        .map_err(|e| format!("{e:?}"))?;
+    let count = (plan.columns as usize)
+        .checked_mul(plan.rows as usize)
+        .ok_or("tile count overflow")?;
+    {
+        let mut g = state().lock().unwrap();
+        g.frame_geometry = Some((count, channels));
+    }
+    let rects = crate::accel_kernels::TileRect::grid(width as u32, height as u32, plan.tile);
+    if rects.len() != count {
+        return Err("kernel grid differs from scheduler plan".into());
+    }
+    let (initial_selected, selection_reason) = selection(&o, c, s, {
+        let g = state().lock().unwrap();
+        frame_estimate(percentile(&g.npu_ms), count, channels)
+    });
+    let recovery_due = o.accelerator == "auto"
+        && initial_selected == "cpu"
+        && routing.engine != Engine::Cpu
+        && c.is_some_and(|r| r.npu.is_ok())
+        && {
+            let g = state().lock().unwrap();
+            g.last_retry.elapsed().as_secs_f64() * 1000.0 >= o.budget_ms * 60.0
+        };
+    if !recovery_due
+        && ((routing.engine == Engine::Cpu && o.accelerator != "dsp") || initial_selected == "cpu")
+    {
+        let started = Instant::now();
+        let output = cpu_tiled(pixels, width, height, scale, &rects)?;
+        let elapsed = started.elapsed();
+        let p95_tile_ms = {
+            let g = state().lock().unwrap();
+            percentile(&g.npu_ms)
+        };
+        return Ok((
+            output,
+            json!({"backend":"cpu","active_backend":"cpu","selected":"cpu","requested":o.accelerator,
+            "fallback_reason": if o.accelerator == "cpu" { None } else if initial_selected == "cpu" { Some(selection_reason.as_str()) } else { Some("Device tile exceeds the scheduler memory budget") },
+            "device_tile_count":0,"cpu_tile_count":count,
+            "elapsed_us":elapsed.as_micros(),"tiles":count,"cpu_tiles":count,"npu_tiles":0,"gpu_tiles":0,"dsp_tiles":0,
+            "p95_tile_ms":p95_tile_ms,"p95_estimated_frame_ms":frame_estimate(p95_tile_ms,count,channels),"p95_ms":p95_tile_ms,"tile_budget_ms":o.budget_ms/(count as f64*channels as f64),"fallback_errors":[]}),
+        ));
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|e| e.to_string())?;
+    output.resize(output_len, 0.0);
+    let started = Instant::now();
+    let mut actual = Vec::with_capacity(count);
+    let mut fallback_errors = Vec::<String>::new();
+    let mut npu_count = 0usize;
+    let mut gpu_count = 0usize;
+    let mut cpu_count = 0usize;
+    let mut dsp_count = 0usize;
+    let mut device_operators = Vec::new();
+    let per_tile_budget = o.budget_ms / (count as f64 * channels as f64);
+    let requested = o.accelerator.clone();
+    let mut first_selected = "cpu";
+    let mut fallback_reason = None;
+    for rect in rects {
+        let (p95, retry) = {
+            let mut g = state().lock().unwrap();
+            let retry = g.last_retry.elapsed().as_secs_f64() * 1000.0 >= o.budget_ms * 60.0;
+            if retry {
+                g.last_retry = Instant::now();
+            }
+            (percentile(&g.npu_ms), retry)
+        };
+        let (mut selected, reason) = selection(&o, c, s, frame_estimate(p95, count, channels));
+        if o.accelerator == "auto"
+            && (selected == "gpu" || selected == "cpu")
+            && c.is_some_and(|r| r.npu.is_ok())
+            && retry
+        {
+            selected = "npu";
+        }
+        if (o.accelerator != "auto" && selected != o.accelerator)
+            || (o.accelerator == "auto" && selected != "npu" && c.is_some_and(|r| r.npu.is_ok()))
+        {
+            fallback_reason.get_or_insert(reason);
+        }
+        if actual.is_empty() {
+            first_selected = selected;
+        }
+        let x = rect.x as usize;
+        let y = rect.y as usize;
+        let cw = rect.width as usize;
+        let ch = rect.height as usize;
+        // The support radius is included even for a smaller user halo.
+        let left = halo.min(x);
+        let top = halo.min(y);
+        let right = halo.min(width - x - cw);
+        let bottom = halo.min(height - y - ch);
+        let ox = x - left;
+        let oy = y - top;
+        let ow = cw
+            .checked_add(left)
+            .and_then(|n| n.checked_add(right))
+            .and_then(|n| n.checked_add(2))
+            .ok_or("tile width overflow")?;
+        let oh = ch
+            .checked_add(top)
+            .and_then(|n| n.checked_add(bottom))
+            .and_then(|n| n.checked_add(2))
+            .ok_or("tile height overflow")?;
+        // One explicit replicated border makes hardware zero padding immaterial.
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(ow.checked_mul(oh).ok_or("tile overflow")?)
+            .map_err(|e| e.to_string())?;
+        for yy in 0..oh {
+            for xx in 0..ow {
+                input.push(sample(
+                    pixels,
+                    width,
+                    height,
+                    ox as isize + xx as isize - 1,
+                    oy as isize + yy as isize - 1,
+                ));
+            }
+        }
+        let dispatch_started = Instant::now();
+        let result = match selected {
+            "npu" => {
+                disc_os_ffi::compute::dispatch(true, &input, ow, oh, scale).map(|v| (v, "npu"))
+            }
+            "gpu" => {
+                disc_os_ffi::compute::dispatch(false, &input, ow, oh, scale).map(|v| (v, "gpu"))
+            }
+            "dsp" => disc_os_ffi::signal::dispatch(&input, ow, oh, scale).map(|v| (v, "dsp")),
+            _ => Ok((cpu(&input, ow, oh, scale, true), "cpu")),
+        };
+        let expected = ow
+            .checked_mul(oh)
+            .and_then(|n| n.checked_mul(scale))
+            .and_then(|n| n.checked_mul(scale))
+            .ok_or("tile output overflow")?;
+        let valid = |v: &Vec<f32>| v.len() == expected && v.iter().all(|x| x.is_finite());
+        let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
+        let primary_error = result
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "invalid output".into());
+        let (tile_out, backend) = match result {
+            Ok((v, b)) if valid(&v) => {
+                if b == "npu" {
+                    let mut g = state().lock().unwrap();
+                    g.npu_ms.push_back(dispatch_ms);
+                    if g.npu_ms.len() > 32 {
+                        g.npu_ms.pop_front();
+                    }
+                }
+                (v, b)
+            }
+            _ if selected == "npu" && c.is_some_and(|r| r.gpu.is_ok()) => {
+                fallback_errors.push(format!("tile {}: NPU: {primary_error}", actual.len()));
+                match disc_os_ffi::compute::dispatch(false, &input, ow, oh, scale) {
+                    Ok(v) if valid(&v) => (v, "gpu"),
+                    Err(e) => {
+                        fallback_errors.push(format!("tile {}: GPU: {e}", actual.len()));
+                        (cpu(&input, ow, oh, scale, true), "cpu")
+                    }
+                    _ => {
+                        fallback_errors.push(format!(
+                            "tile {}: GPU returned invalid output",
+                            actual.len()
+                        ));
+                        (cpu(&input, ow, oh, scale, true), "cpu")
+                    }
+                }
+            }
+            Err(e) => {
+                fallback_errors.push(format!("tile {}: {selected}: {e}", actual.len()));
+                (cpu(&input, ow, oh, scale, true), "cpu")
+            }
+            _ => {
+                fallback_errors.push(format!(
+                    "tile {}: {selected} returned invalid output",
+                    actual.len()
+                ));
+                (cpu(&input, ow, oh, scale, true), "cpu")
+            }
+        };
+        match backend {
+            "npu" => npu_count += 1,
+            "gpu" => gpu_count += 1,
+            "dsp" => dsp_count += 1,
+            _ => cpu_count += 1,
+        }
+        if backend != "cpu" {
+            device_operators.push(json!({"tile":actual.len(),"backend":backend,"operator":if scale == 1 { "denoise" } else { "bicubic" },"input_width":ow,"input_height":oh,"scale":scale}));
+        }
+        actual.push(backend);
+        for yy in 0..ch * scale {
+            let src = (((top + 1) * scale + yy) * ow + left + 1) * scale;
+            let dst = ((y * scale + yy) * width + x) * scale;
+            output[dst..dst + cw * scale].copy_from_slice(&tile_out[src..src + cw * scale]);
+        }
+    }
+    let elapsed = started.elapsed();
+    let p95 = {
+        let g = state().lock().unwrap();
+        percentile(&g.npu_ms)
+    };
+    let backend = if actual.iter().all(|b| *b == actual[0]) {
+        actual[0]
+    } else {
+        "mixed"
+    };
+    Ok((
+        output,
+        json!({"backend":backend,"active_backend":backend,"selected":first_selected,"requested":requested,"elapsed_us":elapsed.as_micros(),"tiles":count,
+            "device_tile_count":npu_count+gpu_count+dsp_count,"cpu_tile_count":cpu_count,
+            "p95_tile_ms":p95,"p95_estimated_frame_ms":frame_estimate(p95,count,channels),"p95_ms":p95,
+            "fallback_errors":fallback_errors,"fallback_reason":fallback_reason,"device_operators":device_operators,"npu_tiles":npu_count,"gpu_tiles":gpu_count,"cpu_tiles":cpu_count,"dsp_tiles":dsp_count,"tile_budget_ms":per_tile_budget,"channels":channels}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tiled_cpu_matches_full_plane() {
+        let pixels: Vec<f32> = (0..77).map(|i| i as f32 / 76.0).collect();
+        for scale in [1, 2] {
+            for side in [1, 2, 4, 11] {
+                let rects = crate::accel_kernels::TileRect::grid(
+                    11,
+                    7,
+                    TileShape::new(side, side).unwrap(),
+                );
+                assert_eq!(
+                    cpu_tiled(&pixels, 11, 7, scale, &rects).unwrap(),
+                    cpu(&pixels, 11, 7, scale, false)
+                );
+            }
+        }
+    }
+    #[test]
+    fn frame_budget_accounts_for_all_channels_and_missing_history() {
+        assert_eq!(frame_estimate(None, 8, 3), None);
+        assert!(frame_estimate(Some(1.0), 8, 1).unwrap() < 16.667);
+        assert!(frame_estimate(Some(1.0), 8, 3).unwrap() > 16.667);
+    }
+}
