@@ -450,6 +450,14 @@ pub fn read_source(request: &EditRequest) -> R<AudioBuffer> {
     }
 }
 
+/// The name an output carries for its source: the file name, not the
+/// private absolute path of the machine the output was made on.
+fn source_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 /// The peak envelope of a block of sound, one pair of levels per bucket.
 ///
 /// A selection marks the buckets it covers, so the window can show where the
@@ -501,20 +509,22 @@ pub fn peak_envelope(buffer: &AudioBuffer, buckets: usize, selection: Option<Reg
 }
 
 /// The levels of a region, as the report carries them.
-fn report_of(buffer: &AudioBuffer) -> Value {
-    match measure(buffer) {
-        Ok(report) => json!({
-            "integrated_lufs": report.integrated_lufs,
-            "max_momentary_lufs": report.max_momentary_lufs,
-            "max_short_term_lufs": report.max_short_term_lufs,
-            "true_peak_dbfs": report.true_peak_dbfs,
-            "sample_peak_dbfs": report.sample_peak_dbfs,
-            "rms_dbfs": report.rms_dbfs,
-            "frames": report.frames,
-            "seconds": report.seconds,
-        }),
-        Err(error) => json!({ "error": error }),
-    }
+///
+/// A measurement that fails is the failure of the request, so it propagates
+/// and the process exits non-zero rather than carrying an error inside an
+/// otherwise successful report.
+fn report_of(buffer: &AudioBuffer) -> R<Value> {
+    let report = measure(buffer)?;
+    Ok(json!({
+        "integrated_lufs": report.integrated_lufs,
+        "max_momentary_lufs": report.max_momentary_lufs,
+        "max_short_term_lufs": report.max_short_term_lufs,
+        "true_peak_dbfs": report.true_peak_dbfs,
+        "sample_peak_dbfs": report.sample_peak_dbfs,
+        "rms_dbfs": report.rms_dbfs,
+        "frames": report.frames,
+        "seconds": report.seconds,
+    }))
 }
 
 /// The regions of a span, as the report carries them.
@@ -555,12 +565,13 @@ fn cut_json(cut: &Mp3Cut) -> Value {
     })
 }
 
-/// Write the finished sound.
-fn write_output(request: &EditRequest, buffer: &AudioBuffer, format: OutputFormat) -> R<Value> {
-    let path = request
-        .output
-        .as_ref()
-        .ok_or("the request names no file to write")?;
+/// Write the finished sound to the named destination.
+fn write_output(
+    request: &EditRequest,
+    buffer: &AudioBuffer,
+    format: OutputFormat,
+    path: &Path,
+) -> R<Value> {
     match format {
         OutputFormat::Mp3 => {
             let bytes = mpeg_audio::encode(
@@ -765,7 +776,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
 
     // The settings the caller did not name are read from the layers: the
     // command line, the environment, the settings file and the window.
-    let sources = crate::feature_settings::Sources::load();
+    let sources = crate::feature_settings::Sources::load()?;
     let mut settings = json!({});
     let mut fade_curve = request.fade_curve;
     if fade_curve.is_none() && (request.fade_in_ms.is_some() || request.fade_out_ms.is_some()) {
@@ -778,7 +789,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
                     "linear" | "equal-power" | "exponential" | "s-curve"
                 )
             },
-        );
+        )?;
         if let Ok(curve) = CurveName::parse(&setting.value) {
             settings["fade_curve"] = json!({
                 "value": curve.name(),
@@ -800,7 +811,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
             (crate::settings_registry::AUDIO_FADE_IN_KEY, "fade_in_ms"),
             (crate::settings_registry::AUDIO_FADE_OUT_KEY, "fade_out_ms"),
         ] {
-            let Some(setting) = sources.number(key, None) else {
+            let Some(setting) = sources.number(key, None)? else {
                 continue;
             };
             let Some(milliseconds) = setting.number() else {
@@ -824,7 +835,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
     let mut loudness_target = request.normalize_loudness_lufs;
     if loudness_target.is_none() && request.normalize_loudness {
         if let Some(setting) =
-            sources.number(crate::settings_registry::AUDIO_LOUDNESS_TARGET_KEY, None)
+            sources.number(crate::settings_registry::AUDIO_LOUDNESS_TARGET_KEY, None)?
         {
             if let Some(target) = setting.number() {
                 settings["loudness_target_lufs"] = json!({
@@ -838,7 +849,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
     let mut silence = request.silence;
     if request.remove_silence {
         if let Some(setting) =
-            sources.number(crate::settings_registry::AUDIO_SILENCE_THRESHOLD_KEY, None)
+            sources.number(crate::settings_registry::AUDIO_SILENCE_THRESHOLD_KEY, None)?
         {
             if let Some(threshold) = setting.number() {
                 silence.threshold_dbfs = threshold;
@@ -849,7 +860,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
             }
         }
         if let Some(setting) =
-            sources.number(crate::settings_registry::AUDIO_SILENCE_MINIMUM_KEY, None)
+            sources.number(crate::settings_registry::AUDIO_SILENCE_MINIMUM_KEY, None)?
         {
             if let Some(minimum) = setting.number() {
                 silence.minimum_silence_ms = minimum;
@@ -1026,26 +1037,7 @@ pub fn run(request: &EditRequest) -> R<Value> {
     }
 
     if request.measure {
-        match request.measure_region {
-            Some((start_ms, end_ms)) => {
-                let region = region_for(&programme, start_ms, end_ms)?;
-                report["measure"] = measure_region(&programme, region)
-                    .map(|r| {
-                        json!({
-                            "integrated_lufs": r.integrated_lufs,
-                            "max_momentary_lufs": r.max_momentary_lufs,
-                            "max_short_term_lufs": r.max_short_term_lufs,
-                            "true_peak_dbfs": r.true_peak_dbfs,
-                            "sample_peak_dbfs": r.sample_peak_dbfs,
-                            "rms_dbfs": r.rms_dbfs,
-                            "frames": r.frames,
-                            "seconds": r.seconds,
-                        })
-                    })
-                    .unwrap_or_else(|error| json!({ "error": error }));
-            }
-            None => report["measure"] = report_of(&programme),
-        }
+        report["measure"] = measure_report(&programme, request.measure_region)?;
     }
 
     if let Some((start_ms, end_ms)) = request.sound_regions {
@@ -1061,26 +1053,9 @@ pub fn run(request: &EditRequest) -> R<Value> {
         report["kept_regions"] = regions_json(&regions);
     }
 
-    if let Some(path) = request.peaks.as_ref() {
+    if request.peaks.is_some() {
         let selection = editor.selection().map(|selection| selection.region());
-        let peaks = peak_envelope(&programme, request.peak_buckets, selection);
-        let body = json!({
-            "source": request.input.display().to_string(),
-            "buckets": peaks.len(),
-            "peaks": peaks
-                .iter()
-                .map(|peak| json!({
-                    "start_ms": peak.start_ms,
-                    "length_ms": peak.length_ms,
-                    "peak_dbfs": peak.peak_dbfs,
-                    "rms_dbfs": peak.rms_dbfs,
-                    "selected": peak.selected,
-                }))
-                .collect::<Vec<_>>(),
-        });
-        fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default())
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        report["peaks"] = json!({ "path": path.display().to_string(), "buckets": peaks.len() });
+        report["peaks"] = peaks_to_file(request, &programme, selection)?;
     }
 
     let format = request
@@ -1094,8 +1069,24 @@ pub fn run(request: &EditRequest) -> R<Value> {
         .unwrap_or(OutputFormat::Wave16);
 
     if request.output.is_some() && request.ringtone_ms.is_none() {
-        let written = write_output(request, &programme, format)?;
-        report["output"] = written;
+        let base = request.output.as_ref().expect("the request named an output");
+        if editor.segment_count() > 1 {
+            // A split timeline writes every part to its own file; the report
+            // names them all, and the first keeps the plain output slot.
+            let mut outputs = Vec::with_capacity(editor.segment_count());
+            for (index, segment) in editor.segments().iter().enumerate() {
+                let path = segment_output_path(base, index);
+                let written = write_output(request, segment, format, &path)?;
+                if index == 0 {
+                    report["output"] = written.clone();
+                }
+                outputs.push(written);
+            }
+            report["outputs"] = json!(outputs);
+        } else {
+            let written = write_output(request, &programme, format, base)?;
+            report["output"] = written;
+        }
         report["output_format"] = json!(format.name());
     }
 
@@ -1109,10 +1100,10 @@ pub fn run(request: &EditRequest) -> R<Value> {
         let window = choose_ringtone_window(&programme, &settings)?;
         report["ringtone_window"] = ringtone_json(&window);
         report["ringtone"] = ringtone_json(&window);
-        if request.output.is_some() {
+        if let Some(path) = request.output.as_ref() {
             let region = Region::new(window.start_frame, window.start_frame + window.frames)?;
             let cut = programme.slice(region)?;
-            let written = write_output(request, &cut, format)?;
+            let written = write_output(request, &cut, format, path)?;
             report["output"] = written;
             report["output_format"] = json!(format.name());
         }
@@ -1121,8 +1112,23 @@ pub fn run(request: &EditRequest) -> R<Value> {
     Ok(report)
 }
 
+/// The destination one part of a split timeline is written to.
+fn segment_output_path(base: &Path, index: usize) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("output");
+    let extension = base
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_default();
+    base.with_file_name(format!("{stem}-{}{extension}", index + 1))
+}
+
 /// Check all named destinations before any side effect, including peak export.
-/// The editor currently has one media output even when its timeline is split.
+/// A split timeline writes one file per part, each named from the destination
+/// the request carries.
 fn guard_audio_paths(request: &EditRequest) -> R<()> {
     let mut sources: Vec<&Path> = vec![&request.input];
     if let Some(path) = request.paste.as_deref() {
@@ -1197,7 +1203,19 @@ fn same_audio_file(left: &Path, right: &Path) -> R<bool> {
     Ok(false)
 }
 
-fn sample_edit_requested(request: &EditRequest) -> bool {
+/// The flags that ask for the sound reports: the measurement, the peak
+/// envelope and the region maps. These are the only sample-domain requests
+/// a decoded container sound can answer.
+fn sample_reports_requested(request: &EditRequest) -> bool {
+    request.measure
+        || request.measure_region.is_some()
+        || request.sound_regions.is_some()
+        || request.kept_regions.is_some()
+        || request.peaks.is_some()
+}
+
+/// The flags that reshape the sound itself.
+fn sample_shape_requested(request: &EditRequest) -> bool {
     request.split_ms.is_some()
         || request.join
         || request.select.is_some()
@@ -1220,11 +1238,180 @@ fn sample_edit_requested(request: &EditRequest) -> bool {
         || request.remove_silence
         || request.undo
         || request.redo
-        || request.measure
-        || request.measure_region.is_some()
-        || request.sound_regions.is_some()
-        || request.kept_regions.is_some()
-        || request.peaks.is_some()
+}
+
+fn sample_edit_requested(request: &EditRequest) -> bool {
+    sample_reports_requested(request) || sample_shape_requested(request)
+}
+
+/// Whether a container request carries only the reports the decoded sound
+/// can answer, with no reshaping that needs the editor.
+fn container_reports_only(request: &EditRequest) -> bool {
+    sample_reports_requested(request)
+        && !sample_shape_requested(request)
+        && request.ringtone_ms.is_none()
+}
+
+/// Decode the first audio track of a container into sound, so the reports
+/// the sample-domain path answers can run on compressed media.
+///
+/// The decode follows the delivery pipeline: an AAC track is decoded with
+/// the product's own decoder, an AC-3 track with the Dolby decoder, and any
+/// other codec is refused by name.
+fn decode_container_audio(request: &EditRequest) -> R<AudioBuffer> {
+    use crate::media_pipeline::mp4;
+    let mut file = fs::File::open(&request.input)
+        .map_err(|error| format!("{}: {error}", request.input.display()))?;
+    let tracks = mp4::read_tracks(&request.input)?;
+    let track = tracks
+        .iter()
+        .find(|track| track.handler == *b"soun")
+        .ok_or("the container has no audio tracks")?;
+    let mut samples = Vec::with_capacity(track.sizes.len());
+    for index in 0..track.sizes.len() {
+        samples.push(mp4::read_sample(&mut file, track, index)?);
+    }
+    let (pcm, channels) = if track.codec == "mp4a" {
+        let channels = usize::from(track.channels);
+        let pcm = crate::media_pipeline::decode_audio(&samples, channels)?;
+        (pcm, channels)
+    } else if track.is_ac3 {
+        let decoded = crate::media_pipeline::ac3::decode_pcm(&samples.concat())?;
+        let planes = decoded.planes.len();
+        let frames = decoded
+            .planes
+            .iter()
+            .map(|plane| plane.len())
+            .min()
+            .unwrap_or(0);
+        let mut interleaved = Vec::with_capacity(frames * planes);
+        for frame in 0..frames {
+            for plane in &decoded.planes {
+                interleaved.push(f32::from(plane[frame]) / 32768.0);
+            }
+        }
+        (interleaved, planes)
+    } else {
+        return Err(format!(
+            "the container's audio track carries the codec {}, which the reports do not decode",
+            track.codec
+        ));
+    };
+    AudioBuffer::from_f32(&pcm, channels, track.sample_rate)
+}
+
+/// The measurement the report carries, over the whole programme or a region.
+///
+/// A measurement that fails is the failure of the request: the error
+/// propagates and the process exits non-zero, rather than an error sitting
+/// inside an otherwise successful report.
+fn measure_report(programme: &AudioBuffer, region_request: Option<(u64, u64)>) -> R<Value> {
+    match region_request {
+        Some((start_ms, end_ms)) => {
+            let region = region_for(programme, start_ms, end_ms)?;
+            let r = measure_region(programme, region)?;
+            Ok(json!({
+                "integrated_lufs": r.integrated_lufs,
+                "max_momentary_lufs": r.max_momentary_lufs,
+                "max_short_term_lufs": r.max_short_term_lufs,
+                "true_peak_dbfs": r.true_peak_dbfs,
+                "sample_peak_dbfs": r.sample_peak_dbfs,
+                "rms_dbfs": r.rms_dbfs,
+                "frames": r.frames,
+                "seconds": r.seconds,
+            }))
+        }
+        None => report_of(programme),
+    }
+}
+
+/// Write the peak envelope of a block of sound to the named file, and the
+/// report entry that names it.
+fn peaks_to_file(
+    request: &EditRequest,
+    programme: &AudioBuffer,
+    selection: Option<Region>,
+) -> R<Value> {
+    let path = request
+        .peaks
+        .as_ref()
+        .ok_or("the request names no peak file")?;
+    let peaks = peak_envelope(programme, request.peak_buckets, selection);
+    let body = json!({
+        "source": source_name(&request.input),
+        "buckets": peaks.len(),
+        "peaks": peaks
+            .iter()
+            .map(|peak| json!({
+                "start_ms": peak.start_ms,
+                "length_ms": peak.length_ms,
+                "peak_dbfs": peak.peak_dbfs,
+                "rms_dbfs": peak.rms_dbfs,
+                "selected": peak.selected,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    fs::write(path, serde_json::to_vec_pretty(&body).unwrap_or_default())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(json!({ "path": path.display().to_string(), "buckets": peaks.len() }))
+}
+
+/// The reports a decoded container sound answers: the measurement, the peak
+/// envelope and the region maps, over the whole track or a trimmed window.
+fn container_reports(request: &EditRequest, decoded: &AudioBuffer) -> R<Value> {
+    let programme = if request.trim_start_ms.is_some() || request.trim_end_ms.is_some() {
+        let start = request.trim_start_ms.unwrap_or(0);
+        let end = request
+            .trim_end_ms
+            .unwrap_or_else(|| decoded.duration().as_millis() as u64);
+        let region = region_for(decoded, start, end)?;
+        decoded.slice(region)?
+    } else {
+        decoded.clone()
+    };
+    let mut report = json!({
+        "input": request.input.display().to_string(),
+        "input_format": "container",
+        "sample_rate": json!(decoded.sample_rate()),
+        "channels": json!(decoded.channels()),
+        "sample_format": json!(decoded.format().name()),
+        "input_frames": json!(decoded.frames()),
+        "input_duration_ms": json!(decoded.duration().as_millis() as u64),
+        "segments": json!(1),
+        "frames": json!(programme.frames()),
+        "duration_ms": json!(programme.duration().as_millis() as u64),
+        "source_frames": json!(decoded.frames()),
+        "source_duration_ms": json!(decoded.duration().as_millis() as u64),
+        "segment_frames": json!([programme.frames()]),
+    });
+    if request.measure {
+        report["measure"] = measure_report(&programme, request.measure_region)?;
+    }
+    if let Some((start_ms, end_ms)) = request.sound_regions {
+        let region = region_for(&programme, start_ms, end_ms)?;
+        let regions =
+            crate::audio_waveform_editor::sound_regions(&programme, region, &request.silence)?;
+        report["sound_regions"] = regions_json(&regions);
+    }
+    if let Some((start_ms, end_ms)) = request.kept_regions {
+        let region = region_for(&programme, start_ms, end_ms)?;
+        let regions =
+            crate::audio_waveform_editor::kept_regions(&programme, region, &request.silence)?;
+        report["kept_regions"] = regions_json(&regions);
+    }
+    if request.peaks.is_some() {
+        report["peaks"] = peaks_to_file(request, &programme, None)?;
+    }
+    if let Some(path) = request.output.as_ref() {
+        let format = request
+            .output_format
+            .or_else(|| OutputFormat::from_path(path))
+            .unwrap_or(OutputFormat::Wave16);
+        let written = write_output(request, &programme, format, path)?;
+        report["output"] = written;
+        report["output_format"] = json!(format.name());
+    }
+    Ok(report)
 }
 
 fn compressed_span(request: &EditRequest, total_ms: u64) -> R<(u64, u64)> {
@@ -1298,6 +1485,13 @@ fn run_mp3(request: &EditRequest) -> R<Value> {
 }
 
 fn run_container(request: &EditRequest) -> R<Value> {
+    if container_reports_only(request) {
+        // The measurement, the peak envelope and the region maps are the
+        // reports the decoded sound answers; a request that also reshapes
+        // the sound still needs the decoder this path does not have.
+        let decoded = decode_container_audio(request)?;
+        return container_reports(request, &decoded);
+    }
     if sample_edit_requested(request) {
         return Err("sample-domain editing of MP4 audio requires a decoder".to_string());
     }
@@ -1485,8 +1679,68 @@ fn option_selection(a: &[String], flag: &str) -> R<Option<(usize, u64, u64)>> {
     }
 }
 
+/// The flags the audio surface reads. A flag outside this list is refused
+/// rather than carried past in silence.
+const KNOWN_FLAGS: &[&str] = &[
+    "--out",
+    "--input-format",
+    "--input-rate",
+    "--input-channels",
+    "--output-format",
+    "--trim-start",
+    "--trim-end",
+    "--split",
+    "--join",
+    "--select",
+    "--select-all",
+    "--clear-selection",
+    "--extract-selection",
+    "--remove-selection",
+    "--paste",
+    "--insert-at",
+    "--fade-in",
+    "--fade-out",
+    "--fade-curve",
+    "--gain",
+    "--remove-dc",
+    "--normalize-peak",
+    "--normalize-true-peak",
+    "--normalize-loudness",
+    "--normalize-rms",
+    "--remove-silence",
+    "--silence-threshold",
+    "--silence-min",
+    "--silence-margin",
+    "--undo",
+    "--redo",
+    "--measure",
+    "--measure-region",
+    "--sound-regions",
+    "--kept-regions",
+    "--peaks",
+    "--peak-buckets",
+    "--ringtone",
+    "--ringtone-start",
+    "--mpeg-frames",
+    "--audio-frames",
+    "--audio-rate",
+    "--audio-channels",
+];
+
+fn reject_unknown_flags(a: &[String]) -> R<()> {
+    for value in a.iter().skip(2) {
+        if value.starts_with("--") && !KNOWN_FLAGS.contains(&value.as_str()) {
+            return Err(format!(
+                "unknown audio-edit flag {value:?}, expected one of --out, --input-format, --input-rate, --input-channels, --output-format, --trim-start, --trim-end, --split, --join, --select, --select-all, --clear-selection, --extract-selection, --remove-selection, --paste, --insert-at, --fade-in, --fade-out, --fade-curve, --gain, --remove-dc, --normalize-peak, --normalize-true-peak, --normalize-loudness, --normalize-rms, --remove-silence, --silence-threshold, --silence-min, --silence-margin, --undo, --redo, --measure, --measure-region, --sound-regions, --kept-regions, --peaks, --peak-buckets, --ringtone, --ringtone-start, --mpeg-frames, --audio-frames, --audio-rate or --audio-channels"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the request the command line describes.
 pub fn request_from_cli(a: &[String]) -> R<EditRequest> {
+    reject_unknown_flags(a)?;
     let input = a.get(2).ok_or("Give the file to edit")?.to_string();
     let mut request = EditRequest {
         input: PathBuf::from(&input),

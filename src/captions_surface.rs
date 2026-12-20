@@ -421,7 +421,7 @@ pub fn run(request: &CaptionRequest) -> R<Value> {
 
     // The settings the caller did not name are read from the layers: the
     // command line, the environment, the settings file and the window.
-    let sources = crate::feature_settings::Sources::load();
+    let sources = crate::feature_settings::Sources::load()?;
     let mut settings_report = json!({});
 
     let (mut cues, source_format, header) = match request.input.as_ref() {
@@ -461,7 +461,7 @@ pub fn run(request: &CaptionRequest) -> R<Value> {
             crate::settings_registry::CAPTIONS_FRAME_RATE_KEY,
             None,
             &|label| FrameRate::from_label(label).is_some(),
-        );
+        )?;
         if let Some(rate) = FrameRate::from_label(&setting.value) {
             settings_report["frame_rate"] = json!({
                 "value": rate.label(),
@@ -507,7 +507,7 @@ pub fn run(request: &CaptionRequest) -> R<Value> {
     // the one the settings hold.
     let mut layout = request.layout;
     if layout.is_none() && request.layout_pass {
-        let setting = sources.text(crate::settings_registry::CAPTIONS_LAYOUT_KEY, None);
+        let setting = sources.text(crate::settings_registry::CAPTIONS_LAYOUT_KEY, None)?;
         layout = Some(LayoutRequest::parse(&setting.value)?);
         settings_report["layout"] = json!({
             "value": setting.value,
@@ -553,7 +553,7 @@ pub fn run(request: &CaptionRequest) -> R<Value> {
                         "srt" | "vtt" | "ass" | "scc" | "mcc" | "ttml"
                     )
                 },
-            );
+            )?;
             let configured = if setting.layer != crate::feature_settings::Layer::Default {
                 settings_report["format"] = json!({
                     "value": setting.value,
@@ -769,8 +769,38 @@ fn flag_present(a: &[String], flag: &str) -> bool {
     a.iter().any(|value| value == flag)
 }
 
+/// The flags the caption surface reads. A flag outside this list is refused
+/// rather than carried past in silence.
+const KNOWN_FLAGS: &[&str] = &[
+    "--out",
+    "--format",
+    "--shift",
+    "--from-rate",
+    "--conform",
+    "--resolve-overlaps",
+    "--layout",
+    "--style",
+    "--extract-608",
+    "--extract-708",
+    "--extract-text",
+    "--caption-channel",
+    "--service",
+];
+
+fn reject_unknown_flags(a: &[String]) -> R<()> {
+    for value in a.iter().skip(2) {
+        if value.starts_with("--") && !KNOWN_FLAGS.contains(&value.as_str()) {
+            return Err(format!(
+                "unknown caption flag {value:?}, expected one of --out, --format, --shift, --from-rate, --conform, --resolve-overlaps, --layout, --style, --extract-608, --extract-708, --extract-text, --caption-channel or --service"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the request the command line describes.
 pub fn request_from_cli(a: &[String]) -> R<CaptionRequest> {
+    reject_unknown_flags(a)?;
     let mut request = CaptionRequest {
         input: a
             .get(2)

@@ -540,9 +540,15 @@ impl App {
     }
 
     fn saved_caption_export() -> crate::captions_surface::CaptionFormat {
+        // The window constructor carries no error channel, so a broken
+        // settings document shows the built-in format here; the request
+        // surfaces refuse the same document.
         let value = crate::feature_settings::Sources::load()
-            .text(crate::settings_registry::CAPTIONS_FORMAT_KEY, None)
-            .value;
+            .and_then(|sources| {
+                sources.text(crate::settings_registry::CAPTIONS_FORMAT_KEY, None)
+            })
+            .map(|setting| setting.value)
+            .unwrap_or_default();
         crate::captions_surface::CaptionFormat::parse(&value)
             .unwrap_or(crate::captions_surface::CaptionFormat::Srt)
     }

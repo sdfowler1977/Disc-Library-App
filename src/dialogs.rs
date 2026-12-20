@@ -376,11 +376,16 @@ impl App {
                         false,
                         SOFT,
                     );
-                    let curve = crate::feature_settings::Sources::load().text(
-                        crate::settings_registry::AUDIO_FADE_CURVE_KEY,
-                        None,
-                    );
-                    let curve_label = match curve.value.as_str() {
+                    // The overlay carries no error channel, so a broken
+                    // settings document shows the built-in label here; the
+                    // request surfaces refuse the same document.
+                    let curve = crate::feature_settings::Sources::load()
+                        .and_then(|sources| {
+                            sources.text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)
+                        })
+                        .map(|setting| setting.value)
+                        .unwrap_or_default();
+                    let curve_label = match curve.as_str() {
                         "equal-power" => "Equal power",
                         "exponential" => "Exponential",
                         "s-curve" => "S-curve",
@@ -1235,8 +1240,8 @@ impl App {
                 // The choice is kept beside the settings file, so the command
                 // line reads it as well.
                 let names = ["linear", "equal-power", "exponential", "s-curve"];
-                let current = crate::feature_settings::Sources::load()
-                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)
+                let current = crate::feature_settings::Sources::load()?
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)?
                     .value;
                 let next = match names.iter().position(|name| *name == current) {
                     Some(index) => names[(index + 1) % names.len()],
@@ -1259,8 +1264,8 @@ impl App {
                 // The window names the curve and the lengths of the fades
                 // come from the settings, so the window and the command line
                 // fade the sound the same way.
-                let curve = crate::feature_settings::Sources::load()
-                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None);
+                let curve = crate::feature_settings::Sources::load()?
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)?;
                 let curve = crate::audio_edit_surface::CurveName::parse(&curve.value)?;
                 let request = crate::audio_edit_surface::EditRequest {
                     input: sound,

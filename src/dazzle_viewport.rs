@@ -794,10 +794,8 @@ impl CaptionPanel {
         cues: Vec<crate::captions_engine::Cue>,
         path: PathBuf,
     ) -> crate::disc::R<Self> {
-        let layout = crate::feature_settings::Sources::load().text(
-            crate::settings_registry::CAPTIONS_LAYOUT_KEY,
-            None,
-        );
+        let layout = crate::feature_settings::Sources::load()?
+            .text(crate::settings_registry::CAPTIONS_LAYOUT_KEY, None)?;
         let settings = crate::captions_surface::LayoutRequest::parse(&layout.value)?.settings()?;
         Ok(CaptionPanel {
             path,

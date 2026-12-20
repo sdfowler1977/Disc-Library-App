@@ -6,8 +6,8 @@
 //! back to, and the registry holds it, so a setting is named in one place.
 //!
 //! The layers are read in that order. A layer that holds a value the
-//! setting cannot carry is passed over and the next layer is read: one
-//! broken value never stops the program.
+//! setting cannot carry is refused with the reason: a broken setting is
+//! reported, never quietly replaced by the layer below it.
 //!
 //! The environment names a setting by its own key with the product's prefix:
 //! `audio.fade_curve` is `DISC_AUDIO_FADE_CURVE`. The settings file holds
@@ -118,24 +118,35 @@ fn studio_choices(registry: &SettingsRegistry) -> BTreeMap<String, SettingValue>
     choices
 }
 
-fn feature_registry() -> SettingsRegistry {
-    let mut registry = SettingsRegistry::load_file(&registry_path()).unwrap_or_default();
+/// The registry document, with the window's choices carried into it.
+///
+/// A document the program cannot read is refused: the file is the window's
+/// record, and a broken one is reported instead of quietly replaced by the
+/// built-in defaults. A file that is not there yet is the first run.
+fn feature_registry() -> crate::disc::R<SettingsRegistry> {
+    let path = registry_path();
+    let mut registry = if path.exists() {
+        SettingsRegistry::load_file(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        SettingsRegistry::new()
+    };
     for (key, value) in studio_choices(&registry) {
         let _ = registry.set_user(&key, value);
     }
-    registry
+    Ok(registry)
 }
 
 pub fn get_feature(key: &str) -> crate::disc::R<Value> {
     feature_key(key)?;
-    let registry = feature_registry();
+    let registry = feature_registry()?;
     registry.view(key).map(|view| crate::settings_registry::view_to_json(&view)).map_err(|e| e.to_string())
 }
 
-pub fn describe_features() -> Value {
-    let registry = feature_registry();
-    Value::Array(FEATURE_KEYS.iter().filter_map(|key| registry.view(key).ok())
-        .map(|view| crate::settings_registry::view_to_json(&view)).collect())
+pub fn describe_features() -> crate::disc::R<Value> {
+    let registry = feature_registry()?;
+    Ok(Value::Array(FEATURE_KEYS.iter().filter_map(|key| registry.view(key).ok())
+        .map(|view| crate::settings_registry::view_to_json(&view)).collect()))
 }
 
 /// Save one scoped value while preserving every unrelated Studio document key.
@@ -144,7 +155,7 @@ pub fn set_feature(key: &str, value: SettingValue) -> crate::disc::R<Value> {
     if value.as_float().is_some_and(|number| !number.is_finite()) {
         return Err(format!("{key} requires a finite number"));
     }
-    let mut registry = feature_registry();
+    let mut registry = feature_registry()?;
     registry.set_user(key, value.clone()).map_err(|e| e.to_string())?;
     let path = studio_path();
     let dir = crate::queue::home();
@@ -167,7 +178,7 @@ pub fn set_feature(key: &str, value: SettingValue) -> crate::disc::R<Value> {
 
 pub fn rpc(method: &str, args: &Value) -> crate::disc::R<Value> {
     match method {
-        "settings.describe" => Ok(describe_features()),
+        "settings.describe" => describe_features(),
         "settings.get" => get_feature(args["key"].as_str().ok_or("Provide a setting key")?),
         "settings.set" => {
             let key = args["key"].as_str().ok_or("Provide a setting key")?;
@@ -192,9 +203,19 @@ pub fn env_name(key: &str) -> String {
 
 impl Sources {
     /// Read the settings file and the window's choices.
-    pub fn load() -> Self {
+    ///
+    /// A registry document the program cannot read is refused here, so a
+    /// broken settings file stops the request instead of silently replacing
+    /// every value with the built-in default.
+    pub fn load() -> crate::disc::R<Self> {
         let config = crate::queue::Config::load().extra;
-        let registry = SettingsRegistry::load_file(&registry_path()).unwrap_or_default();
+        let path = registry_path();
+        let registry = if path.exists() {
+            SettingsRegistry::load_file(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+        } else {
+            SettingsRegistry::new()
+        };
         let studio = studio_choices(&registry);
         let mut gui = BTreeMap::new();
         let mut defaults = BTreeMap::new();
@@ -207,33 +228,39 @@ impl Sources {
                 gui.insert(descriptor.key.to_owned(), value);
             }
         }
-        Sources {
+        Ok(Sources {
             config,
             studio,
             gui,
             defaults,
-        }
+        })
     }
 
     /// The value of a setting, and the layer it came from.
     ///
     /// The command line is read first and its value is taken as it is: the
     /// caller has already refused a value it cannot carry. Every other layer
-    /// is checked, and a value that is not one the setting can hold is passed
-    /// over so the next layer is read.
+    /// is checked, and a layer that holds a value the setting cannot carry
+    /// is refused with the reason instead of being passed over.
     fn resolve(
         &self,
         key: &str,
         cli: Option<&str>,
         valid: &dyn Fn(&str) -> bool,
-    ) -> Option<(String, Layer)> {
+    ) -> crate::disc::R<Option<(String, Layer)>> {
         if let Some(value) = cli.map(str::trim).filter(|value| !value.is_empty()) {
-            return Some((value.to_owned(), Layer::Cli));
+            return Ok(Some((value.to_owned(), Layer::Cli)));
         }
         if let Ok(value) = env::var(env_name(key)) {
             let value = value.trim();
-            if !value.is_empty() && valid(value) {
-                return Some((value.to_owned(), Layer::Env));
+            if !value.is_empty() {
+                if !valid(value) {
+                    return Err(format!(
+                        "{} holds {value:?}, which {key} cannot carry",
+                        env_name(key)
+                    ));
+                }
+                return Ok(Some((value.to_owned(), Layer::Env)));
             }
         }
         if let Some(value) = self.studio.get(key) {
@@ -241,12 +268,22 @@ impl Sources {
                 SettingValue::Text(text) => text.trim().to_owned(),
                 other => other.as_float().map(number_text).unwrap_or_default(),
             };
-            if !text.is_empty() && valid(&text) { return Some((text, Layer::Config)); }
+            if !text.is_empty() {
+                if !valid(&text) {
+                    return Err(format!(
+                        "studio.json holds {text:?} for {key}, which this setting cannot carry"
+                    ));
+                }
+                return Ok(Some((text, Layer::Config)));
+            }
         }
         if let Some(value) = self.config_value(key) {
-            if valid(&value) {
-                return Some((value, Layer::Config));
+            if !valid(&value) {
+                return Err(format!(
+                    "the settings file holds {value:?} for {key}, which this setting cannot carry"
+                ));
             }
+            return Ok(Some((value, Layer::Config)));
         }
         if let Some(value) = self.gui.get(key) {
             let text = match value {
@@ -256,15 +293,20 @@ impl Sources {
                     None => String::new(),
                 },
             };
-            if !text.is_empty() && valid(&text) {
-                return Some((text, Layer::Gui));
+            if !text.is_empty() {
+                if !valid(&text) {
+                    return Err(format!(
+                        "the window holds {text:?} for {key}, which this setting cannot carry"
+                    ));
+                }
+                return Ok(Some((text, Layer::Gui)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// The value of a setting that holds a name or a path.
-    pub fn text(&self, key: &str, cli: Option<&str>) -> Setting {
+    pub fn text(&self, key: &str, cli: Option<&str>) -> crate::disc::R<Setting> {
         self.text_checked(key, cli, &|_| true)
     }
 
@@ -275,46 +317,47 @@ impl Sources {
         key: &str,
         cli: Option<&str>,
         valid: &dyn Fn(&str) -> bool,
-    ) -> Setting {
-        if let Some((value, layer)) = self.resolve(key, cli, valid) {
-            return Setting { value, layer };
+    ) -> crate::disc::R<Setting> {
+        if let Some((value, layer)) = self.resolve(key, cli, valid)? {
+            return Ok(Setting { value, layer });
         }
         let default = self
             .defaults
             .get(key)
             .and_then(|value| value.as_text())
             .unwrap_or_default();
-        Setting {
+        Ok(Setting {
             value: default.to_owned(),
             layer: Layer::Default,
-        }
+        })
     }
 
     /// The value of a setting that holds a number.
     ///
-    /// A value that is not a number is passed over and the next layer is
-    /// read, so a setting that was written badly does not stop the program.
-    pub fn number(&self, key: &str, cli: Option<f64>) -> Option<Setting> {
+    /// A layer that holds a value that is not a number is refused with the
+    /// reason, so a setting that was written badly is reported instead of
+    /// quietly falling back to the default.
+    pub fn number(&self, key: &str, cli: Option<f64>) -> crate::disc::R<Option<Setting>> {
         if let Some(number) = cli {
-            return Some(Setting {
+            return Ok(Some(Setting {
                 value: number_text(number),
                 layer: Layer::Cli,
-            });
+            }));
         }
         let number = |value: &str| value.trim().parse::<f64>().is_ok();
-        if let Some((value, layer)) = self.resolve(key, None, &number) {
+        if let Some((value, layer)) = self.resolve(key, None, &number)? {
             if let Ok(number) = value.trim().parse::<f64>() {
-                return Some(Setting {
+                return Ok(Some(Setting {
                     value: number_text(number),
                     layer,
-                });
+                }));
             }
         }
-        let default = self.defaults.get(key).and_then(|value| value.as_float())?;
-        Some(Setting {
-            value: number_text(default),
+        let default = self.defaults.get(key).and_then(|value| value.as_float());
+        Ok(default.map(|value| Setting {
+            value: number_text(value),
             layer: Layer::Default,
-        })
+        }))
     }
 
     /// The value the settings file holds for a setting.
