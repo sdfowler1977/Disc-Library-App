@@ -98,7 +98,7 @@ impl App {
             1,
         );
         let top = 118;
-        let ph = 384;
+        let ph = 320;
         let lw = 552;
         let rx = 24 + lw + 48;
         let rw = w - rx - 24;
@@ -113,9 +113,9 @@ impl App {
             self.btn(
                 c,
                 48,
-                top + 50 + i as i32 * 36,
+                top + 46 + i as i32 * 32,
                 lw - 48,
-                32,
+                28,
                 &format!("cap_src:{i}"),
                 &label,
                 if i == self.cap_idx { 2 } else { 0 },
@@ -124,7 +124,7 @@ impl App {
         if show_n == 0 {
             c.txt(
                 48,
-                top + 54,
+                top + 50,
                 lw - 48,
                 "No capture sources found. Press Refresh.",
                 13,
@@ -134,29 +134,29 @@ impl App {
         }
         // Capture-engine mode: what the recording engine follows. It sits beside the source
         // list because it decides how the selected source is captured.
-        c.txt(48, top + 200, 90, "Mode", 14, true, WHITE);
+        c.txt(48, top + 178, 90, "Mode", 14, true, WHITE);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
             self.btn(
                 c,
                 150 + i as i32 * 136,
-                top + 194,
+                top + 174,
                 130,
-                32,
+                28,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
                 engine_mode.label(),
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(48, top + 238, 90, "Title", 14, true, WHITE);
+        c.txt(48, top + 210, 90, "Title", 14, true, WHITE);
         let title = self.cap_title.clone();
-        self.cap_field(c, 150, top + 232, lw - 150, 34, "capedit:", &title, "Stream Capture");
-        c.txt(48, top + 284, 90, "Library", 14, true, WHITE);
+        self.cap_field(c, 150, top + 206, lw - 150, 28, "capedit:", &title, "Stream Capture");
+        c.txt(48, top + 242, 90, "Library", 14, true, WHITE);
         self.btn(
             c,
             150,
-            top + 278,
+            top + 238,
             120,
-            32,
+            28,
             "cap_cat:movie",
             "Movies",
             if !self.cap_is_tv { 2 } else { 0 },
@@ -164,9 +164,9 @@ impl App {
         self.btn(
             c,
             278,
-            top + 278,
+            top + 238,
             120,
-            32,
+            28,
             "cap_cat:tv",
             "TV Shows",
             if self.cap_is_tv { 2 } else { 0 },
@@ -184,13 +184,13 @@ impl App {
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(48, top + 322, lw - 48, &status_line, 12, false, SOFT);
+        c.txt(48, top + 274, lw - 48, &status_line, 12, false, SOFT);
         self.btn(
             c,
             48,
-            top + 338,
+            top + 288,
             lw - 48,
-            40,
+            28,
             "capture_toggle",
             if self.capture.is_some() {
                 "Stop capture"
@@ -204,50 +204,50 @@ impl App {
         if advanced {
             let fw = rw - 48;
             c.txt(rx + 24, top + 14, fw, "Studio", 15, true, WHITE);
-            c.txt(rx + 24, top + 40, 200, "Scene", 13, true, WHITE);
+            c.txt(rx + 24, top + 34, 200, "Scene", 13, true, WHITE);
             let scene = self.edit.extra.capture_scene.clone();
             self.cap_field(
                 c,
                 rx + 24,
-                top + 58,
+                top + 50,
                 fw,
-                30,
+                28,
                 "capedit:scene",
                 &scene,
                 "Main scene",
             );
-            c.txt(rx + 24, top + 96, 200, "Source layers", 13, true, WHITE);
+            c.txt(rx + 24, top + 84, 200, "Source layers", 13, true, WHITE);
             let layers = self.edit.extra.capture_layers.clone();
             self.cap_field(
                 c,
                 rx + 24,
-                top + 114,
+                top + 100,
                 fw,
-                30,
+                28,
                 "capedit:layers",
                 &layers,
                 "Screen;Audio;Camera",
             );
-            c.txt(rx + 24, top + 152, 200, "Stream output", 13, true, WHITE);
+            c.txt(rx + 24, top + 134, 200, "Stream output", 13, true, WHITE);
             let stream = self.edit.extra.capture_stream.clone();
             self.cap_field(
                 c,
                 rx + 24,
-                top + 170,
+                top + 150,
                 fw,
-                30,
+                28,
                 "capedit:stream",
                 &stream,
                 "Local file only",
             );
-            c.txt(rx + 24, top + 208, 200, "Capture card", 13, true, WHITE);
+            c.txt(rx + 24, top + 184, 200, "Capture card", 13, true, WHITE);
             let card = self.edit.extra.capture_card.clone();
-            self.cap_field(c, rx + 24, top + 226, fw, 30, "capedit:card", &card, "Any input device");
+            self.cap_field(c, rx + 24, top + 200, fw, 28, "capedit:card", &card, "Any input device");
             let hw2 = (fw - 8) / 2;
             self.toggle(
                 c,
                 rx + 24,
-                top + 264,
+                top + 236,
                 hw2,
                 "cap_camfx",
                 "AI camera effects",
@@ -256,13 +256,13 @@ impl App {
             self.toggle(
                 c,
                 rx + 24 + hw2 + 8,
-                top + 264,
+                top + 236,
                 hw2,
                 "cap_micfx",
                 "AI microphone effects",
                 mic_fx,
             );
-            c.txt(rx + 24, top + 308, 200, "Encoder tuning", 13, true, WHITE);
+            c.txt(rx + 24, top + 276, 200, "Encoder tuning", 13, true, WHITE);
             let bw = (fw - 18) / 4;
             for (i, s) in ["Auto", "Speed", "Quality", "Low latency"]
                 .iter()
@@ -271,7 +271,7 @@ impl App {
                 self.btn(
                     c,
                     rx + 24 + i as i32 * (bw + 6),
-                    top + 326,
+                    top + 292,
                     bw,
                     26,
                     &format!("tune{i}"),
@@ -279,15 +279,6 @@ impl App {
                     if tune_sel == i { 2 } else { 0 },
                 );
             }
-            c.txt(
-                rx + 24,
-                top + 358,
-                rw - 48,
-                "Live studio workspace: scenes, layers and streaming outputs.",
-                12,
-                false,
-                SOFT,
-            );
         } else {
             c.txt(rx + 24, top + 14, rw - 48, "Basic Capture", 15, true, WHITE);
             c.txt(rx + 24, top + 52, rw - 48, "Records played video hands-free.", 13, false, SOFT);
@@ -310,6 +301,139 @@ impl App {
                 SOFT,
             );
         }
+        // The recording settings every capture mode runs with. The rate, the
+        // frame rate, the rate control, the codec, the keyframe timing and
+        // the audio tracks are all runtime values: the controls carry them
+        // through uncapped, and the command line outranks whatever is chosen
+        // here.
+        let band_y = top + ph + 4;
+        let band_h = 64;
+        c.panel(24, band_y, w - 48, band_h, 14, PANEL, LINE);
+        c.txt(
+            40,
+            band_y + 4,
+            500,
+            "RECORDING SETTINGS — EVERY CAPTURE MODE",
+            12,
+            true,
+            SOFT,
+        );
+        // The recording settings the capture will really run with: the GUI's
+        // choices promoted over the persisted settings, so the buttons show
+        // what the recording uses.
+        let mut cap_settings = crate::screen_capture::config::EngineSettings::load();
+        crate::screen_capture::settings::promote_extra(&mut cap_settings, &self.edit.extra);
+        let rc_sel = cap_settings.basic.rate_control.trim().to_lowercase();
+        let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
+        let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
+        let container_sel = cap_settings.basic.container.trim().to_lowercase();
+        let row_y = band_y + 34;
+        c.txt(40, band_y + 20, 130, "Bitrate (kbps)", 12, true, WHITE);
+        let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
+        self.cap_field(c, 40, row_y, 120, 28, "capedit:bitrate", &bitrate, "8000");
+        c.txt(172, band_y + 20, 130, "Frame rate (fps)", 12, true, WHITE);
+        let fps = self.edit.extra.capture_fps.clone();
+        self.cap_field(c, 172, row_y, 64, 28, "capedit:fps", &fps, "30");
+        c.txt(248, band_y + 20, 140, "Rate control", 12, true, WHITE);
+        self.btn(c, 248, row_y, 46, 26, "caprc:cbr", "CBR", if rc_sel == "cbr" { 2 } else { 0 });
+        self.btn(c, 298, row_y, 46, 26, "caprc:vbr", "VBR", if rc_sel == "vbr" { 2 } else { 0 });
+        self.btn(c, 348, row_y, 46, 26, "caprc:cqp", "CQP", if rc_sel == "cqp" { 2 } else { 0 });
+        self.btn(
+            c,
+            398,
+            row_y,
+            100,
+            26,
+            "caprc:lossless",
+            "Lossless",
+            if rc_sel == "lossless" { 2 } else { 0 },
+        );
+        c.txt(510, band_y + 20, 120, "Codec", 12, true, WHITE);
+        self.btn(
+            c,
+            510,
+            row_y,
+            68,
+            26,
+            "capcodec:h264",
+            "H.264",
+            if codec_sel == "h264" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            582,
+            row_y,
+            56,
+            26,
+            "capcodec:hevc",
+            "HEVC",
+            if codec_sel == "hevc" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            642,
+            row_y,
+            48,
+            26,
+            "capcodec:av1",
+            "AV1",
+            if codec_sel == "av1" { 2 } else { 0 },
+        );
+        c.txt(702, band_y + 20, 100, "Timing", 12, true, WHITE);
+        self.btn(
+            c,
+            702,
+            row_y,
+            46,
+            26,
+            "captiming:cfr",
+            "CFR",
+            if timing_sel == "cfr" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            752,
+            row_y,
+            46,
+            26,
+            "captiming:vfr",
+            "VFR",
+            if timing_sel == "vfr" { 2 } else { 0 },
+        );
+        c.txt(810, band_y + 20, 120, "Container", 12, true, WHITE);
+        self.btn(
+            c,
+            810,
+            row_y,
+            46,
+            26,
+            "capcontainer:mp4",
+            "MP4",
+            if container_sel == "mp4" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            860,
+            row_y,
+            46,
+            26,
+            "capcontainer:wmv",
+            "WMV",
+            if container_sel == "wmv" { 2 } else { 0 },
+        );
+        c.txt(918, band_y + 20, 260, "Audio tracks", 12, true, WHITE);
+        let tracks = self.edit.extra.capture_audio_tracks.clone();
+        self.cap_field(
+            c,
+            918,
+            row_y,
+            (w - 40) - 918,
+            28,
+            "capedit:audio_tracks",
+            &tracks,
+            "aac:48000:2:16:192",
+        );
+
         // Shared control strip: automation, AI assistance and the upscaling pipeline.
         // Anchored above the status bar, below the two content columns.
         let strip_y = h - 242;

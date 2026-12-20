@@ -21,10 +21,19 @@ use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 
 use super::super::analysis::AudioChunk;
 use super::super::config::EngineSettings;
+#[cfg(windows)]
+use super::super::engine::EngineMode;
 use super::super::frame::{Frame, R};
+#[cfg(windows)]
+use super::super::settings;
 use super::encoder::{Packet, PacketSink};
 #[cfg(windows)]
 use super::encoder::PacketKind;
+#[cfg(windows)]
+use disc_os_ffi::encode_settings::{
+    cfr_frame_duration_hns, cfr_frame_timestamp_hns, AudioTrackSettings, EncodePixelFormat,
+    EncodeVideoCodec, VideoEncodeSettings,
+};
 use super::scene::{Layer, SourceSpec};
 use super::sources::{FrameSource, SourceKind};
 use super::stream::{Endpoint, RtmpStreamSink, SrtStreamSink, StreamTracks};
@@ -213,7 +222,7 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file.
-    let recording = open_recording(&mut session, &out_dir, name)?;
+    let recording = open_recording(&mut session, settings, &out_dir, name)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     session.add_sink(recording.sink);
@@ -245,7 +254,9 @@ fn run(
         backend.push_str(&format!("; sound stream to {endpoint_text}"));
     }
 
-    let fps = settings.studio.fps.clamp(5, 60);
+    // The frame rate is a runtime value: any positive rate works and the
+    // machine and the encoder bound it, never a product ceiling.
+    let fps = settings.studio.fps;
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
@@ -377,6 +388,14 @@ struct Mp4Sink {
     width: usize,
     height: usize,
     frame_dur_hns: i64,
+    /// The frame rate the constant frame rate timeline is computed from.
+    fps: u32,
+    /// Whether the recording holds a constant frame rate timeline; a false
+    /// value stamps each picture from the wall clock instead.
+    cfr: bool,
+    /// The index of the next picture, the constant frame rate timeline's
+    /// input.
+    frame_index: u64,
     nv12: Vec<u8>,
     picture: Vec<u8>,
     audio_samples: u64,
@@ -390,6 +409,7 @@ impl Mp4Sink {
         width: usize,
         height: usize,
         fps: u32,
+        cfr: bool,
     ) -> Self {
         Self {
             writer,
@@ -397,6 +417,9 @@ impl Mp4Sink {
             width,
             height,
             frame_dur_hns: 10_000_000 / fps.max(1) as i64,
+            fps,
+            cfr,
+            frame_index: 0,
             nv12: vec![0u8; width * height * 3 / 2],
             picture: Vec::new(),
             audio_samples: 0,
@@ -429,11 +452,21 @@ impl PacketSink for Mp4Sink {
                     self.height as u32,
                     &mut self.picture,
                 )?;
-                self.writer.write_video(
-                    &self.picture,
-                    video_timing(packet.pts_ms),
-                    self.frame_dur_hns,
-                )
+                // A constant frame rate recording stamps each picture from
+                // its index and the frame rate, so the timeline is
+                // deterministic and a reader can reconstruct the whole
+                // recording from the frame rate alone; a variable frame rate
+                // recording stamps each picture from the wall clock instead.
+                let (v_ts, v_dur) = if self.cfr {
+                    (
+                        cfr_frame_timestamp_hns(self.frame_index, self.fps),
+                        cfr_frame_duration_hns(self.frame_index, self.fps),
+                    )
+                } else {
+                    (video_timing(packet.pts_ms), self.frame_dur_hns)
+                };
+                self.frame_index += 1;
+                self.writer.write_video(&self.picture, v_ts, v_dur)
             }
             PacketKind::Audio => {
                 // 16-bit stereo: four bytes per sample frame.
@@ -457,32 +490,47 @@ impl PacketSink for Mp4Sink {
 /// Open the recording: the platform's own encoder writes the composited
 /// picture into a real media file.
 ///
-/// The writer is given the codec the negotiation settled on and the picture
-/// in the format that depth names. A writer that will not take that
-/// combination falls back to the baseline codec at eight bits, and the
-/// change is recorded so the receipt keeps naming what was really used.
+/// The writer is configured from the resolved runtime settings - the rate,
+/// the frame rate, the rate control, the codec, the keyframe interval and
+/// the audio tracks are all values the user, the environment or the command
+/// line chose, carried through uncapped - at the picture format the
+/// negotiation settled on, so the fed picture keeps the profile's bit depth.
+/// A writer that will not take that combination falls back to the baseline
+/// codec at eight bits, and the change is recorded so the receipt keeps
+/// naming what was really used.
 #[cfg(windows)]
-fn open_recording(session: &mut StudioSession, out_dir: &Path, name: &str) -> R<Recording> {
+fn open_recording(
+    session: &mut StudioSession,
+    settings: &EngineSettings,
+    out_dir: &Path,
+    name: &str,
+) -> R<Recording> {
     use std::time::SystemTime;
 
     use crate::hw_encoder_tuning::{CodecAdjustment, PixelFormat, VideoCodec};
 
     let config = *session.encoder_config();
-    let output = super::super::basic::plan_output_path(out_dir, Some(name), SystemTime::now());
-    let (writer, profile, change) = match open_writer(
-        &output,
-        config.preference,
-        config.profile.codec,
-        config.profile.pixel_format,
-        config.width as usize,
-        config.height as usize,
-        config.fps,
-    ) {
+    let output = super::super::basic::plan_output_path(
+        out_dir,
+        Some(name),
+        SystemTime::now(),
+        &settings.studio.container,
+    );
+    let mut video = settings::video_settings(
+        settings,
+        EngineMode::Studio,
+        config.width,
+        config.height,
+        map_pixel_format(config.profile.pixel_format),
+    );
+    let audio = settings::audio_tracks(settings, EngineMode::Studio);
+    let cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
+    let (writer, profile, change) = match open_writer(&output, config.preference, &video, &audio) {
         Ok(writer) => (writer, config.profile, None),
         Err(first) => {
             // The writer that refused already holds a stream it cannot use,
             // so a fresh one takes the baseline codec at eight bits.
-            let fallback = super::encoder::EncoderProfile {
+            let fallback_profile = super::encoder::EncoderProfile {
                 codec: VideoCodec::H264,
                 pixel_format: PixelFormat::Nv12,
                 bit_depth: 8,
@@ -491,19 +539,13 @@ fn open_recording(session: &mut StudioSession, out_dir: &Path, name: &str) -> R<
                 lookahead_frames: 0,
                 ..config.profile
             };
-            let writer = open_writer(
-                &output,
-                config.preference,
-                fallback.codec,
-                fallback.pixel_format,
-                config.width as usize,
-                config.height as usize,
-                config.fps,
-            )
-            .map_err(|_| first)?;
+            video.codec = EncodeVideoCodec::H264;
+            video.pixel_format = EncodePixelFormat::Nv12;
+            let writer =
+                open_writer(&output, config.preference, &video, &audio).map_err(|_| first)?;
             (
                 writer,
-                fallback,
+                fallback_profile,
                 Some(CodecAdjustment::CarryPath {
                     asked: config.profile.codec,
                     allowed: VideoCodec::H264,
@@ -529,26 +571,34 @@ fn open_recording(session: &mut StudioSession, out_dir: &Path, name: &str) -> R<
             profile,
             config.width as usize,
             config.height as usize,
-            config.fps,
+            video.fps,
+            cfr,
         )),
         output,
         backend,
     })
 }
 
+/// The picture format the negotiation settled on, as the runtime encode
+/// settings name it.
+#[cfg(windows)]
+fn map_pixel_format(format: crate::hw_encoder_tuning::PixelFormat) -> EncodePixelFormat {
+    match format {
+        crate::hw_encoder_tuning::PixelFormat::Nv12 => EncodePixelFormat::Nv12,
+        crate::hw_encoder_tuning::PixelFormat::P010 => EncodePixelFormat::P010,
+    }
+}
+
 /// A writer that is ready to take the picture and the sound.
 ///
-/// The writer is asked for the codec and the picture format the product
-/// negotiated, and it refuses the ones the platform will not carry.
+/// The writer is configured from the runtime encode settings and the runtime
+/// audio tracks, and it refuses the ones the platform will not carry.
 #[cfg(windows)]
 fn open_writer(
     output: &Path,
     preference: super::super::config::EncoderPreference,
-    codec: crate::hw_encoder_tuning::VideoCodec,
-    format: crate::hw_encoder_tuning::PixelFormat,
-    width: usize,
-    height: usize,
-    fps: u32,
+    video: &VideoEncodeSettings,
+    audio: &[AudioTrackSettings],
 ) -> R<disc_os_ffi::capture_win::Mp4SinkWriter> {
     let mut writer = disc_os_ffi::capture_win::Mp4SinkWriter::create()?;
     match preference {
@@ -561,14 +611,8 @@ fn open_writer(
         }
     }
     writer.open_url(output)?;
-    writer.configure_video(
-        width,
-        height,
-        fps,
-        crate::media::platform_codec(codec),
-        crate::media::platform_format(format),
-    )?;
-    writer.configure_audio()?;
+    writer.configure_video(video)?;
+    writer.configure_audio_tracks(audio)?;
     writer.begin_writing()?;
     Ok(writer)
 }
@@ -576,7 +620,12 @@ fn open_writer(
 /// Open the recording: without a platform video encoder there is no way to
 /// write a media file, and the studio says so instead of pretending.
 #[cfg(not(windows))]
-fn open_recording(_session: &mut StudioSession, _out_dir: &Path, _name: &str) -> R<Recording> {
+fn open_recording(
+    _session: &mut StudioSession,
+    _settings: &EngineSettings,
+    _out_dir: &Path,
+    _name: &str,
+) -> R<Recording> {
     Err("Studio capture recording needs the Windows capture path (display region grab, WASAPI \
          loopback and the Media Foundation MP4 writer); this platform has no video encoder yet"
         .into())

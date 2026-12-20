@@ -460,10 +460,11 @@ impl GopProfile {
     /// The group the product asks for at a picture rate.
     ///
     /// A key picture every two seconds keeps a disc easy to seek and gives
-    /// the rate control a fresh start after a scene change.
+    /// the rate control a fresh start after a scene change. The cadence holds
+    /// at every frame rate: no ceiling shortens it.
     pub fn for_format(format: PictureFormat) -> Self {
         Self {
-            keyframe_interval_frames: (format.rate() * 2).clamp(1, 240),
+            keyframe_interval_frames: (format.rate() * 2).max(1),
             max_b_frames: 2,
             reference_frames: 2,
             scene_cut_keyframes: true,
@@ -1718,6 +1719,16 @@ mod tests {
         assert_eq!(
             GopProfile::for_format(PictureFormat::new(1920, 1080, 60)).keyframe_interval_frames,
             120
+        );
+        // The two second cadence holds at rates no former ceiling allowed:
+        // 120 fps and 240 fps still place a key picture two seconds apart.
+        assert_eq!(
+            GopProfile::for_format(PictureFormat::new(3840, 2160, 120)).keyframe_interval_frames,
+            240
+        );
+        assert_eq!(
+            GopProfile::for_format(PictureFormat::new(3840, 2160, 240)).keyframe_interval_frames,
+            480
         );
     }
 

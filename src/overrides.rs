@@ -206,6 +206,34 @@ pub struct ExtraSettings {
     pub ai_assist: bool,
     // Row 80: Capture automation - start recording automatically when a source is detected
     pub capture_auto_record: bool,
+    // Row 81: Runtime capture - video bitrate in kbps, uncapped
+    // (DISC_CAPTURE_BITRATE / --capture-bitrate)
+    pub capture_video_bitrate_kbps: String,
+    // Row 82: Runtime capture - frames per second, uncapped
+    // (DISC_CAPTURE_FPS / --capture-fps)
+    pub capture_fps: String,
+    // Row 83: Runtime capture - rate control mode: cbr, vbr, cqp or lossless
+    pub capture_rate_control: String,
+    // Row 84: Runtime capture - video codec: h264, hevc or av1
+    pub capture_codec: String,
+    // Row 85: Runtime capture - keyframe interval in frames (0 = encoder default)
+    pub capture_keyframes: String,
+    // Row 86: Runtime capture - B-frames
+    pub capture_bframes: String,
+    // Row 87: Runtime capture - lookahead frames
+    pub capture_lookahead: String,
+    // Row 88: Runtime capture - frame timing: cfr (default) or vfr
+    pub capture_timing: String,
+    // Row 89: Runtime capture - container: mp4 (default) or wmv
+    pub capture_container: String,
+    // Row 90: Runtime capture - semicolon-separated audio track list
+    pub capture_audio_tracks: String,
+    // Row 91: Runtime capture - default audio track sample rate in Hz
+    pub capture_audio_hz: String,
+    // Row 92: Runtime capture - default audio track channel count
+    pub capture_audio_channels: String,
+    // Row 93: Runtime capture - default audio track bitrate in kbps
+    pub capture_audio_bitrate_kbps: String,
 }
 
 impl Default for ExtraSettings {
@@ -247,6 +275,19 @@ impl Default for ExtraSettings {
             capture_encoder_tune: String::new(),
             ai_assist: false,
             capture_auto_record: false,
+            capture_video_bitrate_kbps: String::new(),
+            capture_fps: String::new(),
+            capture_rate_control: String::new(),
+            capture_codec: String::new(),
+            capture_keyframes: String::new(),
+            capture_bframes: String::new(),
+            capture_lookahead: String::new(),
+            capture_timing: String::new(),
+            capture_container: String::new(),
+            capture_audio_tracks: String::new(),
+            capture_audio_hz: String::new(),
+            capture_audio_channels: String::new(),
+            capture_audio_bitrate_kbps: String::new(),
         }
     }
 }
@@ -295,6 +336,19 @@ impl ExtraSettings {
                 "adv.capture_encoder_tune" => self.capture_encoder_tune = v.to_owned(),
                 "adv.ai_assist" => self.ai_assist = parse_truthy(v),
                 "adv.capture_auto_record" => self.capture_auto_record = parse_truthy(v),
+                "adv.capture_video_bitrate_kbps" => self.capture_video_bitrate_kbps = v.to_owned(),
+                "adv.capture_fps" => self.capture_fps = v.to_owned(),
+                "adv.capture_rate_control" => self.capture_rate_control = v.to_owned(),
+                "adv.capture_codec" => self.capture_codec = v.to_owned(),
+                "adv.capture_keyframes" => self.capture_keyframes = v.to_owned(),
+                "adv.capture_bframes" => self.capture_bframes = v.to_owned(),
+                "adv.capture_lookahead" => self.capture_lookahead = v.to_owned(),
+                "adv.capture_timing" => self.capture_timing = v.to_owned(),
+                "adv.capture_container" => self.capture_container = v.to_owned(),
+                "adv.capture_audio_tracks" => self.capture_audio_tracks = v.to_owned(),
+                "adv.capture_audio_hz" => self.capture_audio_hz = v.to_owned(),
+                "adv.capture_audio_channels" => self.capture_audio_channels = v.to_owned(),
+                "adv.capture_audio_bitrate_kbps" => self.capture_audio_bitrate_kbps = v.to_owned(),
                 _ => {}
             }
         }
@@ -367,6 +421,19 @@ impl ExtraSettings {
         if self.capture_auto_record {
             out.push_str("adv.capture_auto_record=true\n");
         }
+        push_str(&mut out, "adv.capture_video_bitrate_kbps", &self.capture_video_bitrate_kbps);
+        push_str(&mut out, "adv.capture_fps", &self.capture_fps);
+        push_str(&mut out, "adv.capture_rate_control", &self.capture_rate_control);
+        push_str(&mut out, "adv.capture_codec", &self.capture_codec);
+        push_str(&mut out, "adv.capture_keyframes", &self.capture_keyframes);
+        push_str(&mut out, "adv.capture_bframes", &self.capture_bframes);
+        push_str(&mut out, "adv.capture_lookahead", &self.capture_lookahead);
+        push_str(&mut out, "adv.capture_timing", &self.capture_timing);
+        push_str(&mut out, "adv.capture_container", &self.capture_container);
+        push_str(&mut out, "adv.capture_audio_tracks", &self.capture_audio_tracks);
+        push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
+        push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
+        push_str(&mut out, "adv.capture_audio_bitrate_kbps", &self.capture_audio_bitrate_kbps);
         out
     }
 }
@@ -1117,6 +1184,19 @@ mod tests {
             capture_encoder_tune: "quality".into(),
             ai_assist: true,
             capture_auto_record: true,
+            capture_video_bitrate_kbps: "60000".into(),
+            capture_fps: "120".into(),
+            capture_rate_control: "cbr".into(),
+            capture_codec: "hevc".into(),
+            capture_keyframes: "120".into(),
+            capture_bframes: "4".into(),
+            capture_lookahead: "8".into(),
+            capture_timing: "cfr".into(),
+            capture_container: "mp4".into(),
+            capture_audio_tracks: "aac:48000:2:16:256;pcm:48000:2:16:0".into(),
+            capture_audio_hz: "48000".into(),
+            capture_audio_channels: "2".into(),
+            capture_audio_bitrate_kbps: "256".into(),
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -1134,6 +1214,21 @@ mod tests {
         assert_eq!(def.capture_encoder_tune, "");
         assert!(!def.ai_assist);
         assert!(!def.capture_auto_record);
+        // The runtime capture rows 81-93 are additive too: a default file
+        // holds no runtime choice, so the engine's own defaults stand.
+        assert_eq!(def.capture_video_bitrate_kbps, "");
+        assert_eq!(def.capture_fps, "");
+        assert_eq!(def.capture_rate_control, "");
+        assert_eq!(def.capture_codec, "");
+        assert_eq!(def.capture_keyframes, "");
+        assert_eq!(def.capture_bframes, "");
+        assert_eq!(def.capture_lookahead, "");
+        assert_eq!(def.capture_timing, "");
+        assert_eq!(def.capture_container, "");
+        assert_eq!(def.capture_audio_tracks, "");
+        assert_eq!(def.capture_audio_hz, "");
+        assert_eq!(def.capture_audio_channels, "");
+        assert_eq!(def.capture_audio_bitrate_kbps, "");
     }
 
     #[test]
@@ -1261,6 +1356,19 @@ mod tests {
             capture_encoder_tune: "quality".into(),
             ai_assist: true,
             capture_auto_record: true,
+            capture_video_bitrate_kbps: "60000".into(),
+            capture_fps: "120".into(),
+            capture_rate_control: "cbr".into(),
+            capture_codec: "hevc".into(),
+            capture_keyframes: "120".into(),
+            capture_bframes: "4".into(),
+            capture_lookahead: "8".into(),
+            capture_timing: "cfr".into(),
+            capture_container: "mp4".into(),
+            capture_audio_tracks: "aac:48000:2:16:256;pcm:48000:2:16:0".into(),
+            capture_audio_hz: "48000".into(),
+            capture_audio_channels: "2".into(),
+            capture_audio_bitrate_kbps: "256".into(),
         };
 
         // CLI overrides win over GUI & env for every key
@@ -1293,6 +1401,24 @@ mod tests {
         set_cli_override("capture_mode", "--capture-mode", "basic");
         set_cli_override("ai_assist", "--ai-assist", "false");
         set_cli_override("capture_auto_record", "--capture-auto-record", "false");
+        // The runtime capture rows 81-93 answer to the command line too.
+        set_cli_override("capture_video_bitrate_kbps", "--capture-bitrate", "80000");
+        set_cli_override("capture_fps", "--capture-fps", "240");
+        set_cli_override("capture_rate_control", "--capture-rate-control", "lossless");
+        set_cli_override("capture_codec", "--capture-codec", "av1");
+        set_cli_override("capture_keyframes", "--capture-keyframes", "480");
+        set_cli_override("capture_bframes", "--capture-bframes", "4");
+        set_cli_override("capture_lookahead", "--capture-lookahead", "8");
+        set_cli_override("capture_timing", "--capture-timing", "cfr");
+        set_cli_override("capture_container", "--capture-container", "wmv");
+        set_cli_override(
+            "capture_audio_tracks",
+            "--capture-audio-tracks",
+            "aac:48000:2:16:320;pcm:48000:2:16:0;aac:48000:6:24:384;pcm:96000:8:24:0;aac:44100:2:16:256;pcm:48000:2:16:0",
+        );
+        set_cli_override("capture_audio_hz", "--capture-audio-hz", "96000");
+        set_cli_override("capture_audio_channels", "--capture-audio-channels", "6");
+        set_cli_override("capture_audio_bitrate_kbps", "--capture-audio-bitrate", "320");
 
         assert_eq!(resolve_data_dir(&extra).value, PathBuf::from("C:\\cli_data"));
         assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "C:\\cli\\enc.exe");
@@ -1324,6 +1450,34 @@ mod tests {
         assert_eq!(resolve_capture_mode(&extra).value, "basic");
         assert!(!resolve_ai_assist(&extra).value);
         assert!(!resolve_capture_auto_record(&extra).value);
+        // The runtime capture rows carry the command line's choices whole.
+        assert_eq!(
+            get_cli_override("capture_video_bitrate_kbps").map(|(_, v)| v),
+            Some("80000".to_string())
+        );
+        assert_eq!(
+            get_cli_override("capture_fps").map(|(_, v)| v),
+            Some("240".to_string())
+        );
+        assert_eq!(
+            get_cli_override("capture_rate_control").map(|(_, v)| v),
+            Some("lossless".to_string())
+        );
+        assert_eq!(
+            get_cli_override("capture_codec").map(|(_, v)| v),
+            Some("av1".to_string())
+        );
+        assert_eq!(
+            get_cli_override("capture_container").map(|(_, v)| v),
+            Some("wmv".to_string())
+        );
+        assert_eq!(
+            get_cli_override("capture_audio_tracks").map(|(_, v)| v),
+            Some(
+                "aac:48000:2:16:320;pcm:48000:2:16:0;aac:48000:6:24:384;pcm:96000:8:24:0;aac:44100:2:16:256;pcm:48000:2:16:0"
+                    .to_string()
+            )
+        );
 
         clear_cli_overrides();
     }

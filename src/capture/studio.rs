@@ -702,8 +702,15 @@ mod tests {
     #[test]
     fn session_construction_refuses_bad_inputs() {
         let mut settings = EngineSettings::default();
-        settings.studio.fps = 4;
+        settings.studio.fps = 0;
         assert!(StudioSession::new(&settings, SceneSet::default_set()).is_err());
+        // Any positive rate works: the old 5..=60 ceiling is gone, so the
+        // rates it refused - 4 fps - and the ones beyond it - 240 fps - are
+        // admitted with no product ceiling.
+        settings.studio.fps = 4;
+        assert!(StudioSession::new(&settings, SceneSet::default_set()).is_ok());
+        settings.studio.fps = 240;
+        assert!(StudioSession::new(&settings, SceneSet::default_set()).is_ok());
         settings.studio.fps = 30;
         let mut scenes = SceneSet::default_set();
         scenes.scenes[0].width = 1_921;

@@ -632,10 +632,8 @@ fn plan_target(named: Option<u32>, native_height: u32) -> R<Option<u32>> {
             720
         }
     };
-    if !(240..=4_320).contains(&target) || target % 2 != 0 {
-        return Err(format!(
-            "The upscale target {target} must be an even number between 240 and 4320"
-        ));
+    if target == 0 || target % 2 != 0 {
+        return Err(format!("The upscale target {target} must be a positive even number"));
     }
     Ok(Some(target))
 }
@@ -1524,12 +1522,14 @@ mod tests {
     }
 
     #[test]
-    fn an_odd_upscale_target_is_refused() {
+    fn the_upscale_target_has_no_ceiling_and_odd_is_refused() {
         let problem = plan_target(Some(241), 480).expect_err("241 is not even");
         assert!(problem.contains("even number"), "{problem}");
         assert!(plan_target(Some(241), 480).is_err());
-        assert_eq!(plan_target(Some(4_000), 480).expect("4000 is in range"), Some(4_000));
-        assert!(plan_target(Some(5_000), 480).is_err());
+        assert!(plan_target(Some(5_001), 480).is_err());
+        // There is no floor and no ceiling: any positive even target works.
+        assert_eq!(plan_target(Some(4_000), 480).expect("4000 is fine"), Some(4_000));
+        assert_eq!(plan_target(Some(8_640), 480).expect("8640 is fine"), Some(8_640));
         assert_eq!(plan_target(Some(720), 480).expect("720 is fine"), Some(720));
     }
 

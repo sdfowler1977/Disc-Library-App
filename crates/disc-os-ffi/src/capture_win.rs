@@ -26,7 +26,9 @@ pub struct CaptureSummary { pub output: PathBuf, pub frames: u64, pub duration_m
 
 use std::ffi::c_void;
 
-use crate::media_mf::{PixelFormat, VideoCodec};
+use crate::encode_settings::{
+    AudioTrackSettings, EncodeAudioCodec, EncodeRateControl, EncodeVideoCodec, VideoEncodeSettings,
+};
 
 pub(crate) type H = isize;
 pub(crate) type P = *mut c_void;
@@ -66,7 +68,18 @@ const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
 const VID: G = kind(0x73646976);
 const AUD: G = kind(0x73647561);
 const PCM: G = kind(1);
-const AAC: G = kind(0x1610);
+// Encoder configuration attributes: the profile and level the encoder is
+// held to, the largest spacing between two key pictures, and the H.264 rate
+// control modes attribute the product's own encoder path carries. The GUIDs
+// are the same ones media_mf and the re-encode path use.
+const PROFILE: G = g(0xad76a80b2d5c4e0bb37564e520137036);
+const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
+const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
+const RC_VARIABLE: u32 = 0x01;
+const RC_CONSTANT: u32 = 0x02;
+// H.264 High profile (profile_idc 100): the profile an editor takes without
+// a transcode, so a capture records into a Premiere-safe stream.
+const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
 const IID_IDXGIDEVICE: G = g(0x54ec77fa137744e68c3288fd5f44c84c);
@@ -1466,12 +1479,14 @@ impl Drop for MfSession {
     }
 }
 
-/// Media Foundation MP4 sink writer with one H.264 video stream and one AAC audio stream.
+/// Media Foundation MP4 sink writer: one video stream and any number of
+/// audio tracks, every one of them configured from runtime settings rather
+/// than from a constant baked into the writer.
 pub struct Mp4SinkWriter {
     attr: Com,
     writer: Com,
     v_stream: u32,
-    a_stream: u32,
+    a_streams: Vec<u32>,
 }
 
 fn wide_path(out: &std::path::Path) -> Vec<u16> {
@@ -1485,7 +1500,7 @@ impl Mp4SinkWriter {
         let mut attr = Com::default();
         // SAFETY: attr.0 is a valid out pointer for the new attributes object.
         ck(unsafe { MFCreateAttributes(&mut attr.0, 2) }, "MFCreateAttributes")?;
-        Ok(Self { attr, writer: Com::default(), v_stream: 0, a_stream: 0 })
+        Ok(Self { attr, writer: Com::default(), v_stream: 0, a_streams: Vec::new() })
     }
     pub fn enable_hardware_transforms(&self) -> R<()> {
         set_u32(&self.attr, HW, 1)
@@ -1504,59 +1519,108 @@ impl Mp4SinkWriter {
         ck(unsafe { MFCreateMediaType(&mut t.0) }, ctx)?;
         Ok(t)
     }
-    /// Add the video output stream and set the picture type the encoder is fed.
+    /// Add the video output stream and set the picture type the encoder is
+    /// fed, entirely from the runtime settings.
     ///
-    /// The codec and the picture format are the ones the product negotiated:
-    /// the encoder is asked for the compressed type of that codec and it is
-    /// fed pictures in the format that the negotiated depth names.
-    pub fn configure_video(
-        &mut self,
-        w: usize,
-        h: usize,
-        fps: u32,
-        codec: VideoCodec,
-        format: PixelFormat,
-    ) -> R<()> {
+    /// Nothing here is a constant: the rate, the frame rate, the picture
+    /// size, the keyframe interval, the rate control mode and the codec are
+    /// all values the runtime settings carry, so a recording at any rate the
+    /// machine and the encoder allow is a runtime choice, never a product
+    /// ceiling. The picture is held progressive, which is what makes a
+    /// constant frame rate recording an editor-safe one, and an H.264 stream
+    /// is held at the High profile so an editor takes it without a transcode.
+    pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
-        set_guid(&v_out, SUB, kind(codec.fourcc()))?;
-        set_u32(&v_out, BPS, 8_000_000)?;
+        set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
+        set_u32(&v_out, BPS, settings.bitrate_attr())?;
         set_u32(&v_out, INT, 2)?;
-        set_pair(&v_out, SIZE, w as u32, h as u32)?;
-        set_pair(&v_out, RATE, fps, 1)?;
+        set_pair(&v_out, SIZE, settings.width, settings.height)?;
+        set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
+        // The rate control mode the runtime settings chose. The platform's
+        // H.264 encoder carries a constant or a variable mode; a quantizer
+        // or lossless target is carried as the variable mode at the rate the
+        // settings name, which is what the encoder can hold of it.
+        let modes = match settings.rate_control {
+            EncodeRateControl::ConstantBitrate => RC_CONSTANT,
+            EncodeRateControl::VariableBitrate
+            | EncodeRateControl::ConstantQuantizer
+            | EncodeRateControl::Lossless => RC_VARIABLE,
+        };
+        set_u32(&v_out, RC_MODES, modes)?;
+        // The keyframe interval the runtime settings chose; zero leaves the
+        // interval to the encoder.
+        if settings.keyframe_interval_frames > 0 {
+            set_u32(&v_out, KEYFRAME, settings.keyframe_interval_frames)?;
+        }
+        // An H.264 stream is held at the High profile, the profile an editor
+        // takes without a transcode. The other codecs carry their own profile
+        // signalling and are left to the encoder.
+        if settings.codec == EncodeVideoCodec::H264 {
+            set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
+        }
         let mut v_stream = 0u32;
         ck(vcall!(self.writer, 3, P => v_out.0, *mut u32 => &mut v_stream), "AddStream v")?;
         self.v_stream = v_stream;
         let v_in = Self::media_type("MFCreateMediaType v_in")?;
         set_guid(&v_in, MAJOR, VID)?;
-        set_guid(&v_in, SUB, kind(format.fourcc()))?;
+        set_guid(&v_in, SUB, kind(settings.pixel_format.fourcc()))?;
         set_u32(&v_in, INT, 2)?;
-        set_pair(&v_in, SIZE, w as u32, h as u32)?;
-        set_pair(&v_in, RATE, fps, 1)?;
+        set_pair(&v_in, SIZE, settings.width, settings.height)?;
+        set_pair(&v_in, RATE, settings.fps, 1)?;
         set_pair(&v_in, PAR, 1, 1)?;
         ck(vcall!(self.writer, 4, u32 => v_stream, P => v_in.0, P => nil()), "SetInputMediaType v")
     }
-    /// Add the AAC 48 kHz stereo output stream and set the PCM input type.
-    pub fn configure_audio(&mut self) -> R<()> {
-        let a_out = Self::media_type("MFCreateMediaType a_out")?;
-        set_guid(&a_out, MAJOR, AUD)?;
-        set_guid(&a_out, SUB, AAC)?;
-        set_u32(&a_out, CHANNELS, 2)?;
-        set_u32(&a_out, HZ, 48000)?;
-        set_u32(&a_out, BITS, 16)?;
-        set_u32(&a_out, BYTES, 24000)?;
-        let mut a_stream = 0u32;
-        ck(vcall!(self.writer, 3, P => a_out.0, *mut u32 => &mut a_stream), "AddStream a")?;
-        self.a_stream = a_stream;
-        let a_in = Self::media_type("MFCreateMediaType a_in")?;
-        set_guid(&a_in, MAJOR, AUD)?;
-        set_guid(&a_in, SUB, PCM)?;
-        set_u32(&a_in, CHANNELS, 2)?;
-        set_u32(&a_in, HZ, 48000)?;
-        set_u32(&a_in, BITS, 16)?;
-        set_u32(&a_in, BYTES, 48000 * 4)?;
-        ck(vcall!(self.writer, 4, u32 => a_stream, P => a_in.0, P => nil()), "SetInputMediaType a")
+    /// Add one output stream per audio track and set the PCM input type each
+    /// takes.
+    ///
+    /// Every track carries its own codec, sample rate, channel count, depth
+    /// and rate, all from the runtime settings; the number of tracks is a
+    /// runtime value, never a fixed ceiling. The input type of every track is
+    /// the captured PCM, so the same audio feeds every track and each track's
+    /// own encoder holds it at the rate and codec that track names.
+    pub fn configure_audio_tracks(&mut self, tracks: &[AudioTrackSettings]) -> R<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        for track in tracks {
+            let a_out = Self::media_type("MFCreateMediaType a_out")?;
+            set_guid(&a_out, MAJOR, AUD)?;
+            set_guid(&a_out, SUB, kind(track.codec.fourcc()))?;
+            set_u32(&a_out, CHANNELS, track.channels)?;
+            set_u32(&a_out, HZ, track.sample_rate)?;
+            // A compressed track carries sixteen bit samples; an uncompressed
+            // track carries the depth the runtime settings name.
+            let bits = match track.codec {
+                EncodeAudioCodec::Aac => 16,
+                EncodeAudioCodec::Pcm => track.bits_per_sample,
+            };
+            set_u32(&a_out, BITS, bits)?;
+            set_u32(&a_out, BYTES, u32::try_from(track.bytes_per_second()).unwrap_or(u32::MAX))?;
+            let mut a_stream = 0u32;
+            ck(
+                vcall!(self.writer, 3, P => a_out.0, *mut u32 => &mut a_stream),
+                "AddStream a",
+            )?;
+            self.a_streams.push(a_stream);
+            // The input type is the captured PCM itself - two channels at
+            // forty eight kHz sixteen bits - whatever the track holds it at:
+            // the same audio feeds every track, and each track's own encoder
+            // resamples and holds it at the rate and codec that track names.
+            let a_in = Self::media_type("MFCreateMediaType a_in")?;
+            set_guid(&a_in, MAJOR, AUD)?;
+            set_guid(&a_in, SUB, PCM)?;
+            set_u32(&a_in, CHANNELS, 2)?;
+            set_u32(&a_in, HZ, 48000)?;
+            set_u32(&a_in, BITS, 16)?;
+            set_u32(&a_in, BYTES, 48000 * 4)?;
+            ck(
+                vcall!(self.writer, 4, u32 => a_stream, P => a_in.0, P => nil()),
+                "SetInputMediaType a",
+            )?;
+        }
+        Ok(())
     }
     pub fn begin_writing(&self) -> R<()> {
         ck(vcall!(self.writer, 5), "BeginWriting")
@@ -1589,9 +1653,19 @@ impl Mp4SinkWriter {
         let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
         ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
     }
+    /// Write one block of captured PCM to every audio track.
+    ///
+    /// The same audio feeds every track; each track's own encoder holds it at
+    /// the rate, codec and channel count that track was configured with.
     pub fn write_audio(&self, pcm: &[u8], ts: i64, dur: i64) -> R<()> {
-        let sample = Self::sample_from_bytes(pcm, ts, dur, "a")?;
-        ck(vcall!(self.writer, 6, u32 => self.a_stream, P => sample.0), "WriteSample a")
+        for (i, stream) in self.a_streams.iter().enumerate() {
+            let sample = Self::sample_from_bytes(pcm, ts, dur, &format!("a{i}"))?;
+            ck(
+                vcall!(self.writer, 6, u32 => *stream, P => sample.0),
+                &format!("WriteSample a{i}"),
+            )?;
+        }
+        Ok(())
     }
     pub fn finalize(&self) -> R<()> {
         ck(vcall!(self.writer, 11), "Finalize capture MP4")

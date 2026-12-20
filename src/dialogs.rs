@@ -524,6 +524,9 @@ impl App {
                 "layers" => &mut self.edit.extra.capture_layers,
                 "stream" => &mut self.edit.extra.capture_stream,
                 "card" => &mut self.edit.extra.capture_card,
+                "bitrate" => &mut self.edit.extra.capture_video_bitrate_kbps,
+                "fps" => &mut self.edit.extra.capture_fps,
+                "audio_tracks" => &mut self.edit.extra.capture_audio_tracks,
                 _ => &mut self.cap_title,
             };
             for ch in s.chars() {
@@ -698,6 +701,19 @@ impl App {
                 self.edit.extra.capture_camera_fx = !self.edit.extra.capture_camera_fx;
             }
             "cap_micfx" => self.edit.extra.capture_mic_fx = !self.edit.extra.capture_mic_fx,
+            // The recording settings the capture runs with: every choice is a
+            // runtime value, carried through uncapped and persisted.
+            "caprc:cbr" => self.edit.extra.capture_rate_control = "cbr".into(),
+            "caprc:vbr" => self.edit.extra.capture_rate_control = "vbr".into(),
+            "caprc:cqp" => self.edit.extra.capture_rate_control = "cqp".into(),
+            "caprc:lossless" => self.edit.extra.capture_rate_control = "lossless".into(),
+            "capcodec:h264" => self.edit.extra.capture_codec = "h264".into(),
+            "capcodec:hevc" => self.edit.extra.capture_codec = "hevc".into(),
+            "capcodec:av1" => self.edit.extra.capture_codec = "av1".into(),
+            "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
+            "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
+            "capcontainer:mp4" => self.edit.extra.capture_container = "mp4".into(),
+            "capcontainer:wmv" => self.edit.extra.capture_container = "wmv".into(),
             k if k.starts_with("capedit:") => {
                 self.cap_editing = k["capedit:".len()..].into();
             }
@@ -784,9 +800,22 @@ impl App {
                     let base_name = if safe_title.is_empty() { "Stream Capture".to_string() } else { safe_title };
                     match self.cap_mode {
                         crate::capture::CaptureMode::Window => {
-                            let candidate = out_dir.join(format!("{base_name}.mp4"));
+                            // The recording runs on the resolved runtime
+                            // settings: the GUI's choices promoted over the
+                            // persisted settings, then the command line and
+                            // the environment over those - all uncapped.
+                            let mut settings = crate::screen_capture::config::EngineSettings::load();
+                            crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_overrides(&mut settings);
+                            settings.validate()?;
+                            let ext = if settings.basic.container.eq_ignore_ascii_case("wmv") {
+                                "wmv"
+                            } else {
+                                "mp4"
+                            };
+                            let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
-                                out_dir.join(format!("{base_name}-{}.mp4", id()))
+                                out_dir.join(format!("{base_name}-{}.{ext}", id()))
                             } else {
                                 candidate
                             };
@@ -799,19 +828,47 @@ impl App {
                                     label: "Primary Display — DXGI".into(),
                                     hwnd: 0,
                                 });
-                            let handle = crate::capture::start_capture(&src, out_file, 30)?;
+                            // The picture size follows the source; the rate,
+                            // the frame rate, the rate control, the codec,
+                            // the keyframe interval and the audio tracks are
+                            // the runtime settings, carried through uncapped.
+                            let video = crate::screen_capture::settings::video_settings(
+                                &settings,
+                                crate::screen_capture::engine::EngineMode::Basic,
+                                0,
+                                0,
+                                disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
+                            );
+                            let audio = crate::screen_capture::settings::audio_tracks(
+                                &settings,
+                                crate::screen_capture::engine::EngineMode::Basic,
+                            );
+                            let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
+                            let handle = crate::capture::start_capture_with(
+                                &src,
+                                out_file,
+                                video,
+                                audio,
+                                cfr,
+                            )?;
                             self.capture = Some(crate::capture::ActiveCapture::Window(handle));
                             self.status = format!("Capturing {} [{}]...", src.label, src.id);
                         }
                         mode => {
                             let engine_mode = mode.engine_mode().ok_or("This capture mode has no engine mode")?;
-                            let settings = crate::screen_capture::config::EngineSettings::load();
+                            let mut settings = crate::screen_capture::config::EngineSettings::load();
                             let settings_path = crate::screen_capture::config::EngineSettings::settings_path();
                             // The first capture writes the settings file so the
                             // studio choices have a home the user can edit.
                             if !settings_path.exists() {
                                 let _ = settings.save();
                             }
+                            // The GUI's capture choices and the command line
+                            // and the environment are resolved over the stored
+                            // settings here, so every recording runs on the
+                            // settings the user chose - uncapped.
+                            crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_overrides(&mut settings);
                             let handle = crate::screen_capture::engine::start_capture(
                                 engine_mode,
                                 &settings,

@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use disc_os_ffi::encode_settings::{
+    cfr_frame_duration_hns, cfr_frame_timestamp_hns, AudioTrackSettings, VideoEncodeSettings,
+};
+
 #[derive(Clone, Debug)]
 pub struct CaptureSource {
     pub id: String,
@@ -195,7 +200,13 @@ pub fn list_sources() -> Vec<CaptureSource> {
 }
 
 #[cfg(not(windows))]
-pub fn start_capture(_source: &CaptureSource, _out: PathBuf, _fps: u32) -> R<CaptureHandle> {
+pub fn start_capture_with(
+    _source: &CaptureSource,
+    _out: PathBuf,
+    _video: disc_os_ffi::encode_settings::VideoEncodeSettings,
+    _audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
+    _cfr: bool,
+) -> R<CaptureHandle> {
     Err("DXGI/WASAPI stream capture requires Windows".into())
 }
 
@@ -217,14 +228,32 @@ fn tag_captured_mp4(path: &std::path::Path) {
         }],
     );
 }
+
+/// Start a direct capture of one source, configured from the runtime encode
+/// settings and the runtime audio tracks.
+///
+/// The picture size follows the source; the rate, the frame rate, the rate
+/// control, the codec, the keyframe interval and the audio tracks are the
+/// runtime settings, carried through uncapped. A constant frame rate
+/// recording stamps each picture from its index and the frame rate; a
+/// variable frame rate recording stamps each picture as it arrives.
 #[cfg(windows)]
-pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<CaptureHandle> {
+pub fn start_capture_with(
+    source: &CaptureSource,
+    out: PathBuf,
+    video: VideoEncodeSettings,
+    audio: Vec<AudioTrackSettings>,
+    cfr: bool,
+) -> R<CaptureHandle> {
     use disc_os_ffi::capture_win as ffi;
-    let fps = fps.clamp(5, 60);
     let hwnd = source.hwnd;
     let (raw_w, raw_h) = ffi::source_dimensions(hwnd);
     let w = (raw_w as usize) & !1;
     let h = (raw_h as usize) & !1;
+    let mut video = video;
+    video.width = w as u32;
+    video.height = h as u32;
+    let fps = video.fps;
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
@@ -257,21 +286,17 @@ pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<Captur
         sink.enable_hardware_transforms()?;
         sink.open_url(&out_c)?;
 
-        // Output video stream (H.264) and input video stream (NV12)
-        sink.configure_video(
-            w,
-            h,
-            fps,
-            disc_os_ffi::media_mf::VideoCodec::H264,
-            disc_os_ffi::media_mf::PixelFormat::Nv12,
-        )?;
-        // Output audio stream (AAC 48kHz stereo 192kbps) and input audio stream (PCM 48kHz 16-bit stereo)
-        sink.configure_audio()?;
+        // The encoder is configured from the runtime settings: the rate, the
+        // frame rate, the rate control, the codec, the keyframe interval and
+        // the audio tracks are all values the user, the environment or the
+        // command line chose, carried through uncapped.
+        sink.configure_video(&video)?;
+        sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
 
         let mut bgra = vec![0u8; w * h * 4];
         let mut nv12 = vec![0u8; w * h * 3 / 2];
-        let frame_dur_hns: i64 = 10_000_000 / fps as i64;
+        let frame_dur_hns: i64 = video.frame_duration_hns();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
         let timeout_ms = (1000 / fps).clamp(8, 33);
         let freq = ffi::qpc_freq();
@@ -314,17 +339,29 @@ pub fn start_capture(source: &CaptureSource, out: PathBuf, fps: u32) -> R<Captur
                 ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
             }
 
-            // Stamp EVERY video frame with real QPC wall-clock HNS timestamp!
+            // A constant frame rate recording stamps each picture from its
+            // index and the frame rate, so the timeline is deterministic and
+            // a reader can reconstruct the whole recording from the frame
+            // rate alone; a variable frame rate recording stamps each picture
+            // from the wall clock instead.
             let now_hns = qpc_delta_to_hns(ffi::qpc_now() - qpc_start, freq);
-            let v_ts = if v_idx == 0 {
-                0
+            let (v_ts, v_dur) = if cfr {
+                (
+                    cfr_frame_timestamp_hns(v_idx, fps),
+                    cfr_frame_duration_hns(v_idx, fps),
+                )
             } else {
-                now_hns.max(last_v_ts + 1)
+                let ts = if v_idx == 0 {
+                    0
+                } else {
+                    now_hns.max(last_v_ts + 1)
+                };
+                last_v_ts = ts;
+                (ts, frame_dur_hns)
             };
-            last_v_ts = v_ts;
 
             bgra_to_nv12(&bgra, w, h, &mut nv12);
-            sink.write_video(&nv12, v_ts, frame_dur_hns)?;
+            sink.write_video(&nv12, v_ts, v_dur)?;
 
             // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to QPC wall-clock
             let mut pcm = if let Some(ref wa) = wasapi {

@@ -1,7 +1,7 @@
 //! Release gates for the shipped product.
 //!
 //! Lane 6 (cross-machine build and test gates) enforces the product's release
-//! invariants against the current tree. Five gates, one per invariant:
+//! invariants against the current tree. Six gates, one per invariant:
 //!
 //! 1. `release_gate_settings_resolve_to_0_4_41_defaults` — every persisted
 //!    setting of the 67-row settings inventory resolves to its 0.4.41 default.
@@ -36,11 +36,23 @@
 //!    displays a version number, the version macros never reach a UI module,
 //!    and the compiled design labels carry no version.
 //!
+//! 6. `release_gate_capture_settings_carry_no_cap` — the capture settings
+//!    carry no artificial ceiling. The shipped binary's own `--capture-test`
+//!    surface is the observable: values every removed ceiling used to refuse
+//!    (250,000 kbps against the old 100,000 kbps cap, 240 fps against the old
+//!    60 fps cap, six audio tracks, lossless rate control) reach the capture
+//!    backend uncapped, while a genuinely invalid value is still refused, so
+//!    the missing refusal is a removed ceiling and not a skipped check. A
+//!    source scan backs it up: none of the removed ceilings returns to the
+//!    capture, encoder or settings paths, and the hardcoded 8 Mbps and
+//!    192 kbps single-track fallbacks are gone.
+//!
 //! Scope: the package has no lib target, so integration tests cannot use
 //! `crate::` paths; the gates run the real binary and scan the source tree as
-//! text. Gates 2-5 scan product sources (src, tools and build.rs); tests/ is
-//! scanned for gate 2 only, because this gate file's own allowlist data would
-//! be noise for the text gates.
+//! text. Gates 2-5 scan product sources (src, tools and build.rs); gate 6
+//! scans the capture, encoder and settings paths. tests/ is scanned for gate 2
+//! only, because this gate file's own allowlist data would be noise for the
+//! text gates.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -998,4 +1010,174 @@ fn version_adjacent_digit(lit: &str) -> bool {
         i = after;
     }
     false
+}
+
+/// Gate 6: the capture settings carry no artificial ceiling.
+///
+/// The directive's proof is the shipped binary's own resolution chain. Every
+/// value the removed ceilings used to refuse - 250,000 kbps against the old
+/// 100,000 kbps cap, 240 fps against the old 60 fps cap, six audio tracks
+/// against the old single track, lossless rate control - is carried through
+/// `--capture-test` to the capture backend uncapped. On a machine without the
+/// Windows capture stack the run fails at the backend with the platform error
+/// rather than at the settings, which is the proof the settings passed
+/// resolution and validation uncapped. A positive control shows validation is
+/// alive, so the missing refusal is a removed ceiling and not a skipped
+/// check. The source scan backs it up: none of the removed ceilings returns
+/// to the capture, encoder or settings paths.
+#[test]
+fn release_gate_capture_settings_carry_no_cap() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let tmp = TempDir::new("gate6");
+    let data = tmp.path.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let six_tracks = vec!["aac:48000:2:16:192"; 6].join(",");
+
+    // The two rates and two frame rates the directive names, crossed with the
+    // rate-control modes and both timing modes. None of these values survives
+    // the old ceilings: 250,000 kbps overran 100,000 and 240 fps overran 60.
+    let runs = [
+        ("60000", "120", "cbr", "h264", "cfr"),
+        ("250000", "240", "lossless", "av1", "cfr"),
+        ("60000", "240", "vbr", "hevc", "vfr"),
+        ("250000", "120", "cqp", "h264", "cfr"),
+    ];
+    for (bitrate, fps, rate_control, codec, timing) in runs {
+        let out = tmp.path.join(format!("proof-{bitrate}-{fps}.mp4"));
+        let run = Command::new(bin)
+            .env_clear()
+            .env("DISC_LIBRARY_DATA", &data)
+            .arg("--capture-test")
+            .arg(&out)
+            .arg("1")
+            .arg("--capture-bitrate")
+            .arg(bitrate)
+            .arg("--capture-fps")
+            .arg(fps)
+            .arg("--capture-rate-control")
+            .arg(rate_control)
+            .arg("--capture-codec")
+            .arg(codec)
+            .arg("--capture-timing")
+            .arg(timing)
+            .arg("--capture-container")
+            .arg("mp4")
+            .arg("--capture-audio-tracks")
+            .arg(&six_tracks)
+            .output()
+            .expect("run disc-library --capture-test");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        // No removed ceiling may refuse the uncapped settings, and no
+        // settings-layer refusal of any kind may appear: the settings reached
+        // the capture backend.
+        for refused in [
+            "between 5 and 60",
+            "between 500 and 100000",
+            "between 32 and 512",
+            "must be",
+            "out of range",
+        ] {
+            assert!(
+                !text.contains(refused),
+                "the uncapped settings {bitrate} kbps at {fps} fps were refused \
+                 by {refused:?}: {text}"
+            );
+        }
+        if run.status.success() {
+            assert!(
+                text.contains("Captured"),
+                "the recording must report itself: {text}"
+            );
+        } else {
+            // The only acceptable failure is the capture backend's own
+            // platform error on a machine without the Windows capture stack.
+            assert!(
+                text.contains("requires Windows"),
+                "the uncapped settings failed somewhere other than the \
+                 capture backend: {text}"
+            );
+        }
+    }
+
+    // The positive control: validation is alive, so the missing ceiling
+    // refusals above prove the ceilings are gone and not that the check was
+    // skipped.
+    let bad = Command::new(bin)
+        .env_clear()
+        .env("DISC_LIBRARY_DATA", &data)
+        .arg("--capture-test")
+        .arg(tmp.path.join("proof-bad.mp4"))
+        .arg("1")
+        .arg("--capture-rate-control")
+        .arg("bogus")
+        .output()
+        .expect("run disc-library --capture-test");
+    let bad_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        !bad.status.success() && bad_text.contains("must be cbr, vbr, cqp or lossless"),
+        "a genuinely invalid value must still be refused: {bad_text}"
+    );
+
+    // The source scan: none of the removed ceilings returns to the capture,
+    // encoder or settings paths. The scan reads the code with every literal
+    // and comment blanked, so a comment naming an old ceiling - the studio
+    // module's note that the old 5..=60 ceiling is gone - is not a hit.
+    let owned = [
+        "src/capture.rs",
+        "src/settings.rs",
+        "src/hw_encoder_tuning.rs",
+        "src/capture/config.rs",
+        "src/capture/basic.rs",
+        "src/capture/studio.rs",
+        "src/capture/studio/recorder.rs",
+        "src/capture/studio/encoder.rs",
+        "src/capture/upscale.rs",
+        "src/capture/e2e.rs",
+        "src/capture/ai.rs",
+        "crates/disc-os-ffi/src/capture_win.rs",
+    ];
+    // The removed ceilings as code tokens, with whitespace normalized away so
+    // the formatting cannot hide them. The paren around the keyframe-interval
+    // range keeps the gamma knob's 0.1..=10.0 scale out of the pattern.
+    let ceilings = [
+        "5..=60",
+        "500..=100_000",
+        "500..=100000",
+        "32..=512",
+        "(1..=10)",
+        "clamp(1,240)",
+        "240..=4_320",
+    ];
+    for file in owned {
+        let code = scan(&read(&root().join(file))).code;
+        let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for ceiling in ceilings {
+            assert!(
+                !squashed.contains(ceiling),
+                "{file} carries the removed ceiling {ceiling:?} again"
+            );
+        }
+    }
+
+    // The two hardcoded fallbacks the directive named are gone: the Windows
+    // capture writer carries no 8 Mbps default of its own, and the capture
+    // module carries no 8 Mbps or 192 kbps single-track baseline recording.
+    let capture_win = scan(&read(&root().join("crates/disc-os-ffi/src/capture_win.rs"))).code;
+    assert!(
+        !capture_win.contains("8_000_000"),
+        "crates/disc-os-ffi/src/capture_win.rs carries the hardcoded 8 Mbps default again"
+    );
+    let capture = scan(&read(&root().join("src/capture.rs"))).code;
+    assert!(
+        !capture.contains("8_000_000") && !capture.contains("192_000"),
+        "src/capture.rs carries a hardcoded bitrate or single-track fallback again"
+    );
 }

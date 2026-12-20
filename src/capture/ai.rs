@@ -129,12 +129,14 @@ pub fn parse_suggestion(reply: &Value) -> R<Suggestion> {
             validated_u64(&value, "motion_threshold", 1, 64)? as u8,
         )),
         "upscale_target" => Ok(Suggestion::SetUpscaleTarget(validated_u64(
-            &value, "upscale_target", 240, 4_320,
+            &value, "upscale_target", 1, u32::MAX as u64,
         )? as u32)),
         "silent_seconds" => Ok(Suggestion::SetSilentSeconds(
             validated_u64(&value, "silent_seconds", 1, 3_600)? as u32,
         )),
-        "fps" => Ok(Suggestion::SetFps(validated_u64(&value, "fps", 5, 60)? as u32)),
+        "fps" => Ok(Suggestion::SetFps(
+            validated_u64(&value, "fps", 1, u32::MAX as u64)? as u32,
+        )),
         "camera_exposure_percent" => Ok(Suggestion::SetCameraExposurePercent(
             validated_u64(&value, "camera_exposure_percent", 25, 400)? as u32,
         )),
@@ -185,8 +187,8 @@ pub fn apply_to_basic(basic: &mut BasicSettings, suggestion: Suggestion) -> R<()
             Ok(())
         }
         Suggestion::SetUpscaleTarget(v) => {
-            if v < 240 || v > 4_320 || v % 2 != 0 {
-                return Err("The suggested upscale target is out of range".into());
+            if v == 0 || v % 2 != 0 {
+                return Err("The suggested upscale target must be a positive even number".into());
             }
             basic.upscale_target = Some(v);
             Ok(())
@@ -199,8 +201,8 @@ pub fn apply_to_basic(basic: &mut BasicSettings, suggestion: Suggestion) -> R<()
             Ok(())
         }
         Suggestion::SetFps(v) => {
-            if !(5..=60).contains(&v) {
-                return Err("The suggested capture rate is out of range".into());
+            if v == 0 {
+                return Err("The suggested capture rate must be positive".into());
             }
             basic.fps = v;
             Ok(())
@@ -319,19 +321,28 @@ mod tests {
         assert!(parse_suggestion(&json!("no json here")).is_err());
         assert!(parse_suggestion(&json!({"suggestion": "rename_everything"})).is_err());
         assert!(parse_suggestion(&json!({"suggestion": "fps"})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "fps", "value": 4})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "fps", "value": 61})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "upscale_target", "value": 100})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "silent_seconds", "value": 99_999})).is_err());
-        assert!(parse_suggestion(&json!({"suggestion": "motion_threshold", "value": 0})).is_err());
+        // Only zero is refused: any positive frame rate passes, so the full
+        // useful and hardware range - 120, 144, 240 fps and beyond - is
+        // admitted with no ceiling.
+        assert!(parse_suggestion(&json!({"suggestion": "fps", "value": 0})).is_err());
+        assert!(
+            parse_suggestion(&json!({"suggestion": "silent_seconds", "value": 99_999})).is_err()
+        );
+        assert!(
+            parse_suggestion(&json!({"suggestion": "motion_threshold", "value": 0})).is_err()
+        );
         // Valid extremes pass.
         assert_eq!(
-            parse_suggestion(&json!({"suggestion": "fps", "value": 5})).unwrap(),
-            Suggestion::SetFps(5)
+            parse_suggestion(&json!({"suggestion": "fps", "value": 120})).unwrap(),
+            Suggestion::SetFps(120)
         );
         assert_eq!(
-            parse_suggestion(&json!({"suggestion": "fps", "value": 60})).unwrap(),
-            Suggestion::SetFps(60)
+            parse_suggestion(&json!({"suggestion": "fps", "value": 240})).unwrap(),
+            Suggestion::SetFps(240)
+        );
+        assert_eq!(
+            parse_suggestion(&json!({"suggestion": "upscale_target", "value": 216})).unwrap(),
+            Suggestion::SetUpscaleTarget(216)
         );
         assert_eq!(
             parse_suggestion(&json!({"suggestion": "stop"})).unwrap(),
@@ -356,11 +367,20 @@ mod tests {
         assert!(apply_to_basic(&mut basic, Suggestion::StopRecording).is_ok());
         assert!(apply_to_basic(&mut basic, Suggestion::None).is_ok());
         assert_eq!(basic, before);
-        // Out-of-range values are refused and leave the settings untouched.
-        assert!(apply_to_basic(&mut basic, Suggestion::SetFps(200)).is_err());
-        assert_eq!(basic.fps, 24);
+        // Any positive frame rate is admitted; only zero is refused and
+        // leaves the settings untouched.
+        assert!(apply_to_basic(&mut basic, Suggestion::SetFps(240)).is_ok());
+        assert_eq!(basic.fps, 240);
+        assert!(apply_to_basic(&mut basic, Suggestion::SetFps(0)).is_err());
+        assert_eq!(basic.fps, 240);
+        // An odd or zero upscale target is refused; any positive even
+        // target is admitted with no ceiling.
         assert!(apply_to_basic(&mut basic, Suggestion::SetUpscaleTarget(1_081)).is_err());
         assert_eq!(basic.upscale_target, Some(2_160));
+        assert!(apply_to_basic(&mut basic, Suggestion::SetUpscaleTarget(8_640)).is_ok());
+        assert_eq!(basic.upscale_target, Some(8_640));
+        assert!(apply_to_basic(&mut basic, Suggestion::SetUpscaleTarget(216)).is_ok());
+        assert_eq!(basic.upscale_target, Some(216));
     }
 
     #[test]

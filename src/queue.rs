@@ -1382,7 +1382,20 @@ mod settings_default_tests {
         row!(78, ex.capture_encoder_tune.is_empty());
         row!(79, !ex.ai_assist);
         row!(80, !ex.capture_auto_record);
-        assert_eq!(checked.len(), 45, "{case}");
+        row!(81, ex.capture_video_bitrate_kbps.is_empty());
+        row!(82, ex.capture_fps.is_empty());
+        row!(83, ex.capture_rate_control.is_empty());
+        row!(84, ex.capture_codec.is_empty());
+        row!(85, ex.capture_keyframes.is_empty());
+        row!(86, ex.capture_bframes.is_empty());
+        row!(87, ex.capture_lookahead.is_empty());
+        row!(88, ex.capture_timing.is_empty());
+        row!(89, ex.capture_container.is_empty());
+        row!(90, ex.capture_audio_tracks.is_empty());
+        row!(91, ex.capture_audio_hz.is_empty());
+        row!(92, ex.capture_audio_channels.is_empty());
+        row!(93, ex.capture_audio_bitrate_kbps.is_empty());
+        assert_eq!(checked.len(), 58, "{case}");
     }
 
     #[test]
@@ -1449,6 +1462,19 @@ mod settings_default_tests {
         c.extra.capture_encoder_tune = "quality".into();
         c.extra.ai_assist = true;
         c.extra.capture_auto_record = true;
+        c.extra.capture_video_bitrate_kbps = "250000".into();
+        c.extra.capture_fps = "240".into();
+        c.extra.capture_rate_control = "cqp".into();
+        c.extra.capture_codec = "hevc".into();
+        c.extra.capture_keyframes = "300".into();
+        c.extra.capture_bframes = "4".into();
+        c.extra.capture_lookahead = "8".into();
+        c.extra.capture_timing = "cfr".into();
+        c.extra.capture_container = "mp4".into();
+        c.extra.capture_audio_tracks = "aac:48000:2:16:192;pcm:48000:2:16:0".into();
+        c.extra.capture_audio_hz = "48000".into();
+        c.extra.capture_audio_channels = "2".into();
+        c.extra.capture_audio_bitrate_kbps = "256".into();
         fs::write(dir.path.join("settings"), c.data()).unwrap();
         assert_eq!(
             Config::load(),
