@@ -215,7 +215,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "audio_capture_suite"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -582,6 +585,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "audio_capture_suite" {
+                "status"
             } else {
                 "render"
             };
@@ -698,6 +703,11 @@ impl App {
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
+                "schedule" => "schedule",
+                "encode" => "encode",
+                "segment" => "segment",
+                "resample" => "resample",
+                "match" => "match",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());

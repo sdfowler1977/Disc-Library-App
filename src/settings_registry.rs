@@ -2340,6 +2340,7 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    ("audio_capture_suite", "Audio capture suite (actions status, schedule, encode, segment, resample or match; inputs array or source path, output, format, sample_rate, target_rate, streams, threshold_db, min_silence_ms, min_segment_ms, title, artist, album, match_title, match_artist, wishes)", "{}"),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -2543,6 +2544,58 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::None,
             SettingValue::Int(value),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "audio_capture.streams",
+            "Capture streams per schedule",
+            // Matches CaptureScheduler::DEFAULT_STREAMS: this file is
+            // compiled standalone and cannot reference the module.
+            16,
+            Rule::Positive,
+        ),
+        (
+            "audio_capture.min_silence_ms",
+            "Minimum silence run in milliseconds",
+            250,
+            Rule::NonNegative,
+        ),
+        (
+            "audio_capture.min_segment_ms",
+            "Shortest kept segment in milliseconds",
+            0,
+            Rule::NonNegative,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "audio_capture.threshold_db",
+            "Silence segmentation threshold in decibels",
+            -48.0,
+            Rule::SoundLevel,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(value),
+            rule,
             BOTH_MODES,
             1,
         ));

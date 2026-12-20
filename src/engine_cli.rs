@@ -2710,6 +2710,9 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
+         --audio-capture-encode OUTPUT SOURCE [SOURCE ...] [--rate N] [--title T] [--artist A] [--album B]\n\
+         --audio-capture-segment INPUT MANIFEST [THRESHOLD_DB] [MIN_SILENCE_MS] [MIN_SEGMENT_MS]\n\
+         --audio-capture-schedule [--streams N] [--out FILE] [SOURCE ...]\n\
          --accelerator auto|npu|gpu|cpu|dsp [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
@@ -2739,7 +2742,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, audio_capture.streams, audio_capture.threshold_db, audio_capture.min_silence_ms, audio_capture.min_segment_ms.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2915,6 +2918,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_capture_suite" => Some("audio_capture."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -2974,6 +2978,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "audio_capture_suite" => audio_capture_suite_operation(&x),
         _ => Err("Unknown operation".into()),
     }
 }
@@ -3104,4 +3109,761 @@ pub fn playbook_limits(options: &Value) -> R<crate::capture_playbooks::PlaybookL
         .map(crate::capture_playbooks::PlaybookLimits::from_json)
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+// ---------------------------------------------------------------------------
+// Audio capture suite
+// ---------------------------------------------------------------------------
+
+/// One integer audio capture setting for a command line run: an explicit
+/// command line value wins, then the environment override, then the saved
+/// studio setting, then the built-in default. Nothing caps the value.
+fn audio_capture_int(key: &str, explicit: Option<i64>) -> R<i64> {
+    if let Some(value) = explicit {
+        return Ok(value);
+    }
+    if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
+        return raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|e| format!("{variable}: expected a whole number: {e}"));
+    }
+    runtime_settings()?.get_int(key).map_err(|e| e.to_string())
+}
+
+/// One floating point audio capture setting for a command line run, with the
+/// same precedence as [`audio_capture_int`].
+fn audio_capture_float(key: &str, explicit: Option<f64>) -> R<f64> {
+    if let Some(value) = explicit {
+        return Ok(value);
+    }
+    if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
+        return raw
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| format!("{variable}: expected a number: {e}"));
+    }
+    runtime_settings()?.get_float(key).map_err(|e| e.to_string())
+}
+
+/// The absolute sample value one decibel level below full scale at the given
+/// bit depth: the threshold the silence segmenter compares against.
+fn audio_capture_threshold_samples(decibels: f64, bit_depth: u8) -> i32 {
+    let full_scale = (1i64 << (i64::from(bit_depth) - 1)) as f64;
+    let value = full_scale * 10f64.powf(decibels / 20.0);
+    value.round().clamp(0.0, full_scale) as i32
+}
+
+/// The lower case extension of a path, used to select the output format.
+fn audio_capture_extension(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// The hexadecimal MD5 of a rendered file, reported so a run can be checked
+/// against another.
+fn audio_capture_md5_hex(bytes: &[u8]) -> String {
+    crate::audio_capture_suite::md5_digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The duration of one capture in whole milliseconds.
+fn audio_capture_duration_ms(
+    samples: &[i32],
+    format: &crate::audio_capture_suite::StreamFormat,
+) -> u64 {
+    let channels = usize::from(format.channels).max(1);
+    let frames = (samples.len() / channels) as u64;
+    frames * 1000 / u64::from(format.sample_rate).max(1)
+}
+
+/// Reads one capture source as a WAV file and, when a rate is requested and
+/// differs, resamples it to that rate.
+fn audio_capture_read_source(
+    path: &str,
+    target_rate: Option<u32>,
+) -> R<(crate::audio_capture_suite::StreamFormat, Vec<i32>)> {
+    use crate::audio_capture_suite::{parse_wav, resample_interleaved, StreamFormat};
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let wav = parse_wav(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    match target_rate {
+        Some(target) if target != wav.format.sample_rate => {
+            let samples = resample_interleaved(&wav.samples, &wav.format, target);
+            Ok((
+                StreamFormat::new(target, wav.format.channels, wav.format.bit_depth),
+                samples,
+            ))
+        }
+        _ => Ok((wav.format, wav.samples)),
+    }
+}
+
+/// Collects the `--flag VALUE` pairs a command line carries and returns them
+/// with the remaining positional arguments.
+fn audio_capture_split_flags(
+    args: &[String],
+    flags: &[&str],
+) -> R<(std::collections::HashMap<String, String>, Vec<String>)> {
+    let mut values = std::collections::HashMap::new();
+    let mut positional = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        match flags.iter().find(|flag| args[index].as_str() == **flag) {
+            Some(flag) => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{} requires a value", flag))?
+                    .clone();
+                values.insert((*flag).to_string(), value);
+                index += 2;
+            }
+            None => {
+                positional.push(args[index].clone());
+                index += 1;
+            }
+        }
+    }
+    Ok((values, positional))
+}
+
+/// The capture file paths one request carries: an array under "inputs", a
+/// single path under "source", or a semicolon separated list under either.
+fn audio_capture_input_paths(x: &Value) -> R<Vec<String>> {
+    let mut paths = Vec::new();
+    for key in ["inputs", "source"] {
+        let Some(value) = x.get(key) else { continue };
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    let text = item
+                        .as_str()
+                        .ok_or_else(|| format!("{key} entries must be file paths"))?;
+                    paths.push(text.to_string());
+                }
+            }
+            Value::String(text) => {
+                for part in text.split(';') {
+                    let part = part.trim();
+                    if !part.is_empty() {
+                        paths.push(part.to_string());
+                    }
+                }
+            }
+            _ => return Err(format!("{key} must be a file path or a list of file paths")),
+        }
+    }
+    Ok(paths)
+}
+
+/// The playback metadata one request carries, or none when no metadata flag
+/// is set.
+fn audio_capture_song(x: &Value) -> Option<crate::audio_capture_suite::SongMetadata> {
+    use crate::audio_capture_suite::SongMetadata;
+    let title = x.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    let artist = x.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
+    let album = x.get("album").and_then(Value::as_str).unwrap_or("").to_string();
+    if title.is_empty() && artist.is_empty() && album.is_empty() {
+        return None;
+    }
+    Some(SongMetadata {
+        title,
+        artist,
+        album,
+        lyrics: None,
+        artwork: None,
+    })
+}
+
+/// The capture streams one schedule seeds: one stream per source file when
+/// sources are given, otherwise the requested count with the default capture
+/// format. The count is a caller and settings parameter; nothing caps it.
+fn audio_capture_schedule_streams(
+    sources: &[String],
+    count: i64,
+) -> R<Vec<crate::audio_capture_suite::CaptureStream>> {
+    use crate::audio_capture_suite::{parse_wav, CaptureStream, StreamFormat};
+    let mut streams = Vec::new();
+    if sources.is_empty() {
+        let count = usize::try_from(count)
+            .map_err(|_| "The stream count must not be negative".to_string())?;
+        if count == 0 {
+            return Err("The stream count must be positive".to_string());
+        }
+        for index in 0..count {
+            streams.push(CaptureStream {
+                id: format!("stream-{index}"),
+                format: StreamFormat::default(),
+            });
+        }
+        return Ok(streams);
+    }
+    for (index, source) in sources.iter().enumerate() {
+        let bytes = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+        let wav = parse_wav(&bytes).map_err(|e| format!("{source}: {e}"))?;
+        streams.push(CaptureStream {
+            id: format!("stream-{index}"),
+            format: wav.format,
+        });
+    }
+    Ok(streams)
+}
+
+/// The schedule manifest of one scheduler: the stream count, the total bytes
+/// per second and one entry per stream.
+fn audio_capture_schedule_manifest(
+    scheduler: &crate::audio_capture_suite::CaptureScheduler,
+) -> Value {
+    json!({
+        "stream_count": scheduler.stream_count(),
+        "total_bytes_per_second": scheduler.total_bytes_per_second(),
+        "streams": scheduler.streams().iter().map(|stream| json!({
+            "id": stream.id,
+            "sample_rate": stream.format.sample_rate,
+            "channels": stream.format.channels,
+            "bit_depth": stream.format.bit_depth,
+            "bytes_per_second": u64::from(stream.format.sample_rate)
+                * u64::from(stream.format.channels)
+                * u64::from(stream.format.bytes_per_sample() as u32),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Encodes real audio captures. Every source is read as a WAV file, decoded
+/// and, when a rate is requested, resampled; the output extension selects
+/// the format: MP4 carries one ALAC track per source, FLAC and WAV carry a
+/// single capture. The metadata flags write playback metadata into the
+/// container.
+pub fn audio_capture_encode(args: &[String]) -> R<String> {
+    use crate::audio_capture_suite::{
+        pack_samples, render_alac_mp4_multi, render_flac, render_wav, AlacTrack,
+        MetadataPolicy,
+    };
+    let (flags, positional) =
+        audio_capture_split_flags(args, &["--rate", "--title", "--artist", "--album"])?;
+    if positional.len() < 2 {
+        return Err(
+            "usage: --audio-capture-encode OUTPUT SOURCE [SOURCE ...] [--rate N] [--title T] [--artist A] [--album B]"
+                .into(),
+        );
+    }
+    let output = positional[0].clone();
+    let sources = &positional[1..];
+    let rate = match flags.get("--rate") {
+        Some(value) => Some(
+            value
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| format!("--rate: expected a sample rate: {e}"))?,
+        ),
+        None => None,
+    };
+    let mut decoded = Vec::with_capacity(sources.len());
+    for source in sources {
+        decoded.push(audio_capture_read_source(source, rate)?);
+    }
+    let song = {
+        let title = flags.get("--title").cloned().unwrap_or_default();
+        let artist = flags.get("--artist").cloned().unwrap_or_default();
+        let album = flags.get("--album").cloned().unwrap_or_default();
+        if title.is_empty() && artist.is_empty() && album.is_empty() {
+            None
+        } else {
+            Some(crate::audio_capture_suite::SongMetadata {
+                title,
+                artist,
+                album,
+                lyrics: None,
+                artwork: None,
+            })
+        }
+    };
+    let extension = audio_capture_extension(&output);
+    let bytes = match extension.as_str() {
+        "mp4" | "m4a" => {
+            let tracks: Vec<AlacTrack<'_>> = decoded
+                .iter()
+                .map(|(format, samples)| AlacTrack {
+                    format,
+                    samples,
+                    song: song.as_ref(),
+                })
+                .collect();
+            render_alac_mp4_multi(&tracks, &MetadataPolicy::enabled())
+        }
+        "flac" => {
+            if sources.len() != 1 {
+                return Err("a FLAC output carries one capture; give one source".into());
+            }
+            render_flac(
+                &decoded[0].0,
+                &decoded[0].1,
+                &MetadataPolicy::enabled(),
+                song.as_ref(),
+            )
+        }
+        "wav" => {
+            if sources.len() != 1 {
+                return Err("a WAV output carries one capture; give one source".into());
+            }
+            render_wav(
+                &decoded[0].0,
+                &pack_samples(decoded[0].0.bit_depth, &decoded[0].1),
+            )
+        }
+        other => {
+            return Err(format!(
+                "the output extension {other:?} selects no capture format; use .mp4, .flac or .wav"
+            ))
+        }
+    };
+    std::fs::write(&output, &bytes).map_err(|e| format!("{output}: {e}"))?;
+    Ok(json!({
+        "action": "encode",
+        "output": output,
+        "format": extension,
+        "bytes": bytes.len(),
+        "md5": audio_capture_md5_hex(&bytes),
+        "tracks": decoded.len(),
+        "sources": sources,
+        "captures": decoded.iter().map(|(format, samples)| json!({
+            "sample_rate": format.sample_rate,
+            "channels": format.channels,
+            "bit_depth": format.bit_depth,
+            "duration_ms": audio_capture_duration_ms(samples, format),
+        })).collect::<Vec<_>>(),
+    }).to_string())
+}
+
+/// Splits one real capture at runs of silence and writes the segment
+/// manifest. The threshold, the minimum silence and the minimum segment
+/// length come from the command line, the environment, the saved studio
+/// settings or the built-in defaults, in that order.
+pub fn audio_capture_segment(args: &[String]) -> R<String> {
+    use crate::audio_capture_suite::{
+        parse_wav, segment_boundaries, segment_silence, SilenceSegmenter,
+    };
+    if args.len() < 2 {
+        return Err(
+            "usage: --audio-capture-segment INPUT MANIFEST [THRESHOLD_DB] [MIN_SILENCE_MS] [MIN_SEGMENT_MS]"
+                .into(),
+        );
+    }
+    let input = args[0].clone();
+    let manifest = args[1].clone();
+    let threshold_db = audio_capture_float(
+        "audio_capture.threshold_db",
+        args.get(2)
+            .map(|value| value.trim().parse::<f64>())
+            .transpose()
+            .map_err(|e| format!("THRESHOLD_DB: expected a number: {e}"))?,
+    )?;
+    let min_silence_ms = audio_capture_int(
+        "audio_capture.min_silence_ms",
+        args.get(3)
+            .map(|value| value.trim().parse::<i64>())
+            .transpose()
+            .map_err(|e| format!("MIN_SILENCE_MS: expected a whole number: {e}"))?,
+    )?;
+    let min_segment_ms = audio_capture_int(
+        "audio_capture.min_segment_ms",
+        args.get(4)
+            .map(|value| value.trim().parse::<i64>())
+            .transpose()
+            .map_err(|e| format!("MIN_SEGMENT_MS: expected a whole number: {e}"))?,
+    )?;
+    if min_silence_ms < 0 || min_segment_ms < 0 {
+        return Err("The silence and segment lengths must not be negative".into());
+    }
+    let bytes = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
+    let wav = parse_wav(&bytes).map_err(|e| format!("{input}: {e}"))?;
+    let format = wav.format;
+    let channels = usize::from(format.channels).max(1);
+    let rate = u64::from(format.sample_rate).max(1);
+    let threshold = audio_capture_threshold_samples(threshold_db, format.bit_depth);
+    let segmenter = SilenceSegmenter {
+        threshold,
+        min_silence_frames: (min_silence_ms.max(0) as u64 * rate / 1000) as usize,
+        min_segment_frames: (min_segment_ms.max(0) as u64 * rate / 1000) as usize,
+    };
+    let boundaries = segment_boundaries(&wav.samples, channels, &segmenter);
+    let segments = segment_silence(&wav.samples, channels, &segmenter);
+    let segment_rows: Vec<Value> = boundaries
+        .iter()
+        .enumerate()
+        .map(|(index, &(start, end))| {
+            json!({
+                "index": index,
+                "start_sample": start,
+                "end_sample": end,
+                "start_ms": (start as u64) * 1000 / rate,
+                "end_ms": (end as u64) * 1000 / rate,
+                "duration_ms": ((end - start) as u64) * 1000 / rate,
+                "peak": segments
+                    .get(index)
+                    .map(|segment| segment.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0))
+                    .unwrap_or(0),
+            })
+        })
+        .collect();
+    let document = json!({
+        "action": "segment",
+        "source": input,
+        "sample_rate": format.sample_rate,
+        "channels": format.channels,
+        "bit_depth": format.bit_depth,
+        "total_samples": wav.samples.len() / channels,
+        "total_ms": (wav.samples.len() / channels) as u64 * 1000 / rate,
+        "threshold_db": threshold_db,
+        "threshold": threshold,
+        "min_silence_ms": min_silence_ms,
+        "min_segment_ms": min_segment_ms,
+        "segment_count": segments.len(),
+        "segments": segment_rows,
+    });
+    std::fs::write(&manifest, document.to_string())
+        .map_err(|e| format!("{manifest}: {e}"))?;
+    Ok(json!({
+        "action": "segment",
+        "source": input,
+        "manifest": manifest,
+        "segment_count": segments.len(),
+        "threshold_db": threshold_db,
+    }).to_string())
+}
+
+/// Seeds the multi-stream capture scheduler and writes its schedule
+/// manifest. With source files, every file seeds one stream whose format is
+/// read from the file; without them the requested stream count seeds the
+/// default capture format. Nothing caps the stream count.
+pub fn audio_capture_schedule(args: &[String]) -> R<String> {
+    use crate::audio_capture_suite::CaptureScheduler;
+    let (flags, positional) = audio_capture_split_flags(args, &["--streams", "--out"])?;
+    let count = audio_capture_int(
+        "audio_capture.streams",
+        flags
+            .get("--streams")
+            .map(|value| value.trim().parse::<i64>())
+            .transpose()
+            .map_err(|e| format!("--streams: expected a whole number: {e}"))?,
+    )?;
+    let streams = audio_capture_schedule_streams(&positional, count)?;
+    let scheduler = CaptureScheduler::with_streams(streams);
+    let output = flags
+        .get("--out")
+        .cloned()
+        .unwrap_or_else(|| "audio_capture_schedule.json".to_string());
+    let manifest = audio_capture_schedule_manifest(&scheduler);
+    std::fs::write(&output, manifest.to_string()).map_err(|e| format!("{output}: {e}"))?;
+    Ok(json!({
+        "action": "schedule",
+        "output": output,
+        "stream_count": scheduler.stream_count(),
+        "total_bytes_per_second": scheduler.total_bytes_per_second(),
+    }).to_string())
+}
+
+/// The audio capture suite operation: one JSON document in, one out. The
+/// status action reports the scheduler, the segmenter and the metadata
+/// policy; schedule seeds the scheduler; encode, segment and resample read
+/// real capture files and write real output files; match ranks a capture
+/// against wish-list entries.
+fn audio_capture_suite_operation(x: &Value) -> R<Value> {
+    use crate::audio_capture_suite::{
+        parse_wav, resample_interleaved, segment_boundaries, segment_silence, CaptureScheduler,
+        CaptureStream, StreamFormat,
+    };
+    let action = x.get("action").and_then(Value::as_str).unwrap_or("status");
+    match action {
+        "status" => {
+            let count = x
+                .get("streams")
+                .and_then(Value::as_u64)
+                .unwrap_or(CaptureScheduler::DEFAULT_STREAMS as u64)
+                as usize;
+            let streams: Vec<CaptureStream> = (0..count)
+                .map(|index| CaptureStream {
+                    id: format!("stream-{index}"),
+                    format: StreamFormat::default(),
+                })
+                .collect();
+            let scheduler = CaptureScheduler::with_streams(streams);
+            let default_format = StreamFormat::default();
+            let threshold_db = audio_capture_float(
+                "audio_capture.threshold_db",
+                x.get("threshold_db").and_then(Value::as_f64),
+            )?;
+            let min_silence_ms = audio_capture_int(
+                "audio_capture.min_silence_ms",
+                x.get("min_silence_ms").and_then(Value::as_u64).map(|value| value as i64),
+            )?;
+            let min_segment_ms = audio_capture_int(
+                "audio_capture.min_segment_ms",
+                x.get("min_segment_ms").and_then(Value::as_u64).map(|value| value as i64),
+            )?;
+            Ok(json!({
+                "action": "status",
+                "stream_count": scheduler.stream_count(),
+                "total_bytes_per_second": scheduler.total_bytes_per_second(),
+                "default_format": {
+                    "sample_rate": default_format.sample_rate,
+                    "channels": default_format.channels,
+                    "bit_depth": default_format.bit_depth,
+                },
+                "threshold_db": threshold_db,
+                "min_silence_ms": min_silence_ms,
+                "min_segment_ms": min_segment_ms,
+                "metadata_policy": {
+                    "enabled": crate::audio_capture_suite::MetadataPolicy::default().enabled,
+                },
+            }))
+        }
+        "schedule" => {
+            let sources = audio_capture_input_paths(x)?;
+            let count = x
+                .get("streams")
+                .and_then(Value::as_u64)
+                .map(|value| value as i64)
+                .unwrap_or(CaptureScheduler::DEFAULT_STREAMS as i64);
+            let streams = audio_capture_schedule_streams(&sources, count)?;
+            let scheduler = CaptureScheduler::with_streams(streams);
+            let mut manifest = audio_capture_schedule_manifest(&scheduler);
+            manifest["action"] = json!("schedule");
+            if let Some(output) = x.get("output").and_then(Value::as_str) {
+                std::fs::write(output, manifest.to_string())
+                    .map_err(|e| format!("{output}: {e}"))?;
+                manifest["output"] = json!(output);
+            }
+            Ok(manifest)
+        }
+        "encode" => {
+            use crate::audio_capture_suite::{
+                pack_samples, render_alac_mp4_multi, render_flac, render_wav, AlacTrack,
+                MetadataPolicy,
+            };
+            let sources = audio_capture_input_paths(x)?;
+            if sources.is_empty() {
+                return Err("An encode action needs at least one source file".into());
+            }
+            let output = x.get("output").and_then(Value::as_str).map(str::to_string);
+            let format = match x
+                .get("format")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase)
+                .or_else(|| output.as_deref().map(audio_capture_extension))
+            {
+                Some(format) => format,
+                None => return Err("An encode action needs a format or an output path".into()),
+            };
+            let rate = x
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .map(|value| value as u32);
+            let mut decoded = Vec::with_capacity(sources.len());
+            for source in &sources {
+                decoded.push(audio_capture_read_source(source, rate)?);
+            }
+            let song = audio_capture_song(x);
+            let bytes = match format.as_str() {
+                "mp4" | "m4a" => {
+                    let tracks: Vec<AlacTrack<'_>> = decoded
+                        .iter()
+                        .map(|(track_format, samples)| AlacTrack {
+                            format: track_format,
+                            samples,
+                            song: song.as_ref(),
+                        })
+                        .collect();
+                    render_alac_mp4_multi(&tracks, &MetadataPolicy::enabled())
+                }
+                "flac" => {
+                    if sources.len() != 1 {
+                        return Err("a FLAC output carries one capture; give one source".into());
+                    }
+                    render_flac(
+                        &decoded[0].0,
+                        &decoded[0].1,
+                        &MetadataPolicy::enabled(),
+                        song.as_ref(),
+                    )
+                }
+                "wav" => {
+                    if sources.len() != 1 {
+                        return Err("a WAV output carries one capture; give one source".into());
+                    }
+                    render_wav(
+                        &decoded[0].0,
+                        &pack_samples(decoded[0].0.bit_depth, &decoded[0].1),
+                    )
+                }
+                other => {
+                    return Err(format!(
+                        "the format {other:?} selects no capture format; use mp4, flac or wav"
+                    ))
+                }
+            };
+            let mut result = json!({
+                "action": "encode",
+                "format": format,
+                "bytes": bytes.len(),
+                "md5": audio_capture_md5_hex(&bytes),
+                "tracks": decoded.len(),
+                "sources": sources,
+            });
+            if let Some(output) = output.as_deref() {
+                std::fs::write(output, &bytes).map_err(|e| format!("{output}: {e}"))?;
+                result["output"] = json!(output);
+            }
+            Ok(result)
+        }
+        "segment" => {
+            let sources = audio_capture_input_paths(x)?;
+            let Some(source) = sources.first() else {
+                return Err("A segment action needs one source file".into());
+            };
+            let bytes = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+            let wav = parse_wav(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            let format = wav.format;
+            let channels = usize::from(format.channels).max(1);
+            let rate = u64::from(format.sample_rate).max(1);
+            let threshold_db = audio_capture_float(
+                "audio_capture.threshold_db",
+                x.get("threshold_db").and_then(Value::as_f64),
+            )?;
+            let min_silence_ms = audio_capture_int(
+                "audio_capture.min_silence_ms",
+                x.get("min_silence_ms").and_then(Value::as_i64),
+            )?;
+            let min_segment_ms = audio_capture_int(
+                "audio_capture.min_segment_ms",
+                x.get("min_segment_ms").and_then(Value::as_i64),
+            )?;
+            let threshold = audio_capture_threshold_samples(threshold_db, format.bit_depth);
+            let segmenter = crate::audio_capture_suite::SilenceSegmenter {
+                threshold,
+                min_silence_frames: (min_silence_ms.max(0) as u64 * rate / 1000) as usize,
+                min_segment_frames: (min_segment_ms.max(0) as u64 * rate / 1000) as usize,
+            };
+            let boundaries = segment_boundaries(&wav.samples, channels, &segmenter);
+            let segments = segment_silence(&wav.samples, channels, &segmenter);
+            let segment_rows: Vec<Value> = boundaries
+                .iter()
+                .enumerate()
+                .map(|(index, &(start, end))| {
+                    json!({
+                        "index": index,
+                        "start_sample": start,
+                        "end_sample": end,
+                        "start_ms": (start as u64) * 1000 / rate,
+                        "end_ms": (end as u64) * 1000 / rate,
+                        "duration_ms": ((end - start) as u64) * 1000 / rate,
+                        "peak": segments
+                            .get(index)
+                            .map(|segment| segment.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0))
+                            .unwrap_or(0),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "action": "segment",
+                "source": source,
+                "sample_rate": format.sample_rate,
+                "channels": format.channels,
+                "bit_depth": format.bit_depth,
+                "total_samples": wav.samples.len() / channels,
+                "threshold_db": threshold_db,
+                "threshold": threshold,
+                "min_silence_ms": min_silence_ms,
+                "min_segment_ms": min_segment_ms,
+                "segment_count": segments.len(),
+                "segments": segment_rows,
+            }))
+        }
+        "resample" => {
+            use crate::audio_capture_suite::{pack_samples, render_wav};
+            let sources = audio_capture_input_paths(x)?;
+            let Some(source) = sources.first() else {
+                return Err("A resample action needs one source file".into());
+            };
+            let target = x
+                .get("target_rate")
+                .and_then(Value::as_u64)
+                .ok_or("A resample action needs a target rate")? as u32;
+            if target == 0 {
+                return Err("The target rate must be non-zero".into());
+            }
+            let bytes = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+            let wav = parse_wav(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            let resampled = resample_interleaved(&wav.samples, &wav.format, target);
+            let out_format =
+                StreamFormat::new(target, wav.format.channels, wav.format.bit_depth);
+            let mut result = json!({
+                "action": "resample",
+                "source": source,
+                "source_rate": wav.format.sample_rate,
+                "target_rate": target,
+                "samples_in": wav.samples.len(),
+                "samples_out": resampled.len(),
+                "duration_ms": audio_capture_duration_ms(&resampled, &out_format),
+            });
+            if let Some(output) = x.get("output").and_then(Value::as_str) {
+                let rendered =
+                    render_wav(&out_format, &pack_samples(out_format.bit_depth, &resampled));
+                std::fs::write(output, &rendered).map_err(|e| format!("{output}: {e}"))?;
+                result["output"] = json!(output);
+                result["bytes"] = json!(rendered.len());
+                result["md5"] = json!(audio_capture_md5_hex(&rendered));
+            }
+            Ok(result)
+        }
+        "match" => {
+            use crate::audio_capture_suite::{WishEntry, WishMatcher};
+            let title = x
+                .get("match_title")
+                .and_then(Value::as_str)
+                .or_else(|| x.get("title").and_then(Value::as_str))
+                .unwrap_or("");
+            let artist = x
+                .get("match_artist")
+                .and_then(Value::as_str)
+                .or_else(|| x.get("artist").and_then(Value::as_str))
+                .unwrap_or("");
+            let mut entries = Vec::new();
+            if let Some(wishes) = x.get("wishes").and_then(Value::as_array) {
+                for (index, wish) in wishes.iter().enumerate() {
+                    let wish_title = wish.get("title").and_then(Value::as_str).unwrap_or("");
+                    let wish_artist = wish.get("artist").and_then(Value::as_str).unwrap_or("");
+                    let id = wish.get("id").and_then(Value::as_str).unwrap_or("");
+                    let id = if id.is_empty() {
+                        format!("wish-{index}")
+                    } else {
+                        id.to_string()
+                    };
+                    let terms: Vec<String> = [wish_title, wish_artist]
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|term| !term.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !terms.is_empty() {
+                        entries.push(WishEntry { id, terms });
+                    }
+                }
+            }
+            let matches = WishMatcher::new(entries).match_capture(title, artist);
+            Ok(json!({
+                "action": "match",
+                "title": title,
+                "artist": artist,
+                "matches": matches.iter().map(|m| json!({
+                    "entry_id": m.entry_id,
+                    "score": m.score,
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        other => Err(format!("Unknown audio capture action {other:?}")),
+    }
 }
