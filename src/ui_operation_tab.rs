@@ -1,4 +1,5 @@
 use serde_json::Value as OperationValue;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
@@ -9,6 +10,15 @@ fn operation_widget() -> &'static OperationValue {
         serde_json::from_str(OPERATION_WIDGET).expect("Operations widget declaration")
     })
 }
+/// The operations the tab offers, in the order the declaration lists them.
+fn operation_kinds() -> Vec<&'static str> {
+    operation_widget()["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(OperationValue::as_str)
+        .collect()
+}
 fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     operation_widget()["controls"][kind][key]
         .as_array()
@@ -18,21 +28,57 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// How one field of an operation carries its value into the request.
+///
+/// A number is stated as a whole number, an object is stated as JSON and
+/// inserted under the field's own name, and a merge is stated as a JSON object
+/// whose entries join the request beside the declared fields.
+#[derive(Clone, Copy, PartialEq)]
+enum FieldKind {
+    Text,
+    Number,
+    Object,
+    Merge,
+}
+
+/// One field the declaration states for an operation.
+struct OperationField<'a> {
+    key: &'a str,
+    label: &'a str,
+    kind: FieldKind,
+}
+
+/// The fields one operation states, in the order the declaration lists them.
+fn operation_fields(kind: &str) -> Vec<OperationField<'static>> {
+    operation_widget()["controls"][kind]["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let key = field["key"].as_str()?;
+            let kind = match field["type"].as_str().unwrap_or("text") {
+                "number" => FieldKind::Number,
+                "object" => FieldKind::Object,
+                "merge" => FieldKind::Merge,
+                _ => FieldKind::Text,
+            };
+            Some(OperationField {
+                key,
+                label: field["label"].as_str().unwrap_or(key),
+                kind,
+            })
+        })
+        .collect()
+}
+
 struct OperationPanel {
-    kind: &'static str,
-    action: &'static str,
-    role: &'static str,
-    source: String,
-    output: String,
-    bind: String,
-    peer: String,
-    id: String,
-    workers: String,
-    bitrate: String,
-    height: String,
-    timeout: String,
-    extra: String,
-    editing: &'static str,
+    kind: String,
+    action: String,
+    role: String,
+    /// What was typed into each field, kept across operation switches so a
+    /// source named for one operation is still named for the next.
+    values: BTreeMap<String, String>,
+    editing: String,
     result: String,
     running: bool,
     preview: Option<PathBuf>,
@@ -41,21 +87,21 @@ struct OperationPanel {
 }
 impl Default for OperationPanel {
     fn default() -> Self {
+        let mut values = BTreeMap::new();
+        for kind in operation_kinds() {
+            for field in operation_fields(kind) {
+                values.entry(field.key.to_owned()).or_default();
+            }
+        }
+        // The additional input starts as an empty object, which is the request
+        // a caller states when it states no additional input.
+        values.insert("extra".to_owned(), "{}".to_owned());
         Self {
-            kind: "transport_srt",
-            action: "send",
-            role: "caller",
-            source: String::new(),
-            output: String::new(),
-            bind: String::new(),
-            peer: String::new(),
-            id: String::new(),
-            workers: String::new(),
-            bitrate: String::new(),
-            height: String::new(),
-            timeout: String::new(),
-            extra: "{}".into(),
-            editing: "",
+            kind: "transport_srt".to_owned(),
+            action: "send".to_owned(),
+            role: "caller".to_owned(),
+            values,
+            editing: String::new(),
             result: String::new(),
             running: false,
             preview: None,
@@ -65,38 +111,12 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
-    fn field(&self, key: &str) -> &str {
-        match key {
-            "source" => &self.source,
-            "output" => &self.output,
-            "bind" => &self.bind,
-            "peer" => &self.peer,
-            "id" => &self.id,
-            "workers" => &self.workers,
-            "bitrate_kbps" => &self.bitrate,
-            "height" => &self.height,
-            "timeout_ms" => &self.timeout,
-            "extra" => &self.extra,
-            _ => "",
-        }
+    fn value(&self, key: &str) -> &str {
+        self.values.get(key).map(String::as_str).unwrap_or("")
     }
-    fn field_mut(&mut self, key: &str) -> Option<&mut String> {
-        match key {
-            "source" => Some(&mut self.source),
-            "output" => Some(&mut self.output),
-            "bind" => Some(&mut self.bind),
-            "peer" => Some(&mut self.peer),
-            "id" => Some(&mut self.id),
-            "workers" => Some(&mut self.workers),
-            "bitrate_kbps" => Some(&mut self.bitrate),
-            "height" => Some(&mut self.height),
-            "timeout_ms" => Some(&mut self.timeout),
-            "extra" => Some(&mut self.extra),
-            _ => None,
-        }
-    }
+    /// Carry the characters a caller typed into the field it last clicked.
     fn input(&mut self, s: &str) {
-        if let Some(field) = self.field_mut(self.editing) {
+        if let Some(field) = self.values.get_mut(&self.editing) {
             for ch in s.chars() {
                 if ch == '\u{8}' {
                     field.pop();
@@ -107,42 +127,47 @@ impl OperationPanel {
         }
     }
     fn payload(&self) -> Result<String, String> {
-        let mut values =
-            match serde_json::from_str::<OperationValue>(&self.extra).map_err(|e| e.to_string())? {
-                OperationValue::Object(v) => v,
-                _ => return Err("Additional input must be a JSON object".into()),
-            };
-        values.insert("action".into(), self.action.into());
+        let mut values = serde_json::Map::new();
+        for field in operation_fields(&self.kind) {
+            let stated = self.value(field.key);
+            if stated.is_empty() {
+                continue;
+            }
+            match field.kind {
+                FieldKind::Merge => {
+                    let joined = serde_json::from_str::<OperationValue>(stated)
+                        .map_err(|e| e.to_string())?;
+                    let OperationValue::Object(entries) = joined else {
+                        return Err(format!("{} must be a JSON object", field.key));
+                    };
+                    values.extend(entries);
+                }
+                FieldKind::Object => {
+                    let parsed = serde_json::from_str::<OperationValue>(stated)
+                        .map_err(|e| format!("{}: {e}", field.key))?;
+                    values.insert(field.key.to_owned(), parsed);
+                }
+                FieldKind::Number => {
+                    values.insert(
+                        field.key.to_owned(),
+                        OperationValue::Number(
+                            stated
+                                .parse::<u64>()
+                                .map_err(|_| {
+                                    format!("{} must be a non-negative integer", field.key)
+                                })?
+                                .into(),
+                        ),
+                    );
+                }
+                FieldKind::Text => {
+                    values.insert(field.key.to_owned(), OperationValue::String(stated.to_owned()));
+                }
+            }
+        }
+        values.insert("action".to_owned(), OperationValue::String(self.action.clone()));
         if self.kind == "transport_srt" {
-            values.insert("role".into(), self.role.into());
-        }
-        let network = self.kind == "transport_srt";
-        for key in if network {
-            &["source", "output", "bind", "peer"][..]
-        } else {
-            &["source", "output"][..]
-        } {
-            let v = self.field(key);
-            if !v.is_empty() {
-                values.insert((*key).into(), v.into());
-            }
-        }
-        for key in if network {
-            &["timeout_ms"][..]
-        } else {
-            &["id", "workers", "bitrate_kbps", "height"][..]
-        } {
-            let v = self.field(key);
-            if !v.is_empty() {
-                values.insert(
-                    (*key).into(),
-                    OperationValue::Number(
-                        v.parse::<u64>()
-                            .map_err(|_| format!("{key} must be a non-negative integer"))?
-                            .into(),
-                    ),
-                );
-            }
+            values.insert("role".to_owned(), OperationValue::String(self.role.clone()));
         }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
@@ -158,61 +183,50 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:kind:") {
-            self.operation.kind = if value == "transport_srt" {
-                "transport_srt"
-            } else {
-                "render_queue"
-            };
-            self.operation.action = if value == "transport_srt" {
-                self.operation.role = "caller";
-                "send"
-            } else {
-                "render"
-            };
+            if !operation_kinds().contains(&value) {
+                return Err("Unknown operation".into());
+            }
+            self.operation.kind = value.to_owned();
+            self.operation.action = widget_list(value, "actions")
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_owned();
+            if value == "transport_srt" {
+                self.operation.role = "caller".to_owned();
+            }
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
-            match value {
-                "listen" => self.operation.role = "listener",
-                "send" => self.operation.role = "caller",
-                _ => {}
+            if !widget_list(&self.operation.kind, "actions").contains(&value) {
+                return Err("Unknown action".into());
             }
-            self.operation.action = match value {
-                "send" => "send",
-                "receive" => "receive",
-                "listen" => "listen",
-                "render" => "render",
-                "submit" => "submit",
-                "run" => "run",
-                "status" => "status",
-                "cancel" => "cancel",
-                _ => return Err("Unknown action".into()),
-            };
+            if self.operation.kind == "transport_srt" {
+                let role = match value {
+                    "listen" => "listener",
+                    "send" => "caller",
+                    _ => self.operation.role.as_str(),
+                };
+                self.operation.role = role.to_owned();
+            }
+            self.operation.action = value.to_owned();
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
-            self.operation.role = match value {
-                "caller" => "caller",
-                "listener" => "listener",
-                "rendezvous" => "rendezvous",
-                _ => return Err("Unknown role".into()),
-            };
+            if !widget_list(&self.operation.kind, "roles").contains(&value) {
+                return Err("Unknown role".into());
+            }
+            self.operation.role = value.to_owned();
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:field:") {
-            self.operation.editing = match value {
-                "source" => "source",
-                "output" => "output",
-                "bind" => "bind",
-                "peer" => "peer",
-                "id" => "id",
-                "workers" => "workers",
-                "bitrate_kbps" => "bitrate_kbps",
-                "height" => "height",
-                "timeout_ms" => "timeout_ms",
-                "extra" => "extra",
-                _ => return Err("Unknown field".into()),
-            };
+            if !operation_fields(&self.operation.kind)
+                .iter()
+                .any(|field| field.key == value)
+            {
+                return Err("Unknown field".into());
+            }
+            self.operation.editing = value.to_owned();
             return Ok(());
         }
         if key == "op:preview" && self.operation.preview.is_some() {
@@ -228,7 +242,7 @@ impl App {
                     return Ok(());
                 }
             };
-            let name = self.operation.kind.to_string();
+            let name = self.operation.kind.clone();
             let (tx, rx) = mpsc::channel();
             self.operation.preview = None;
             self.operation.receiver = Some(rx);
@@ -241,17 +255,17 @@ impl App {
         }
         Err("Unknown operation control".into())
     }
-    fn operation_field(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, key: &str, label: &str) {
-        c.txt(x, y, w, label, 14, true, SOFT);
-        let active = self.operation.editing == key;
-        let value = self.operation.field(key).to_string();
+    fn operation_field(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, field: &OperationField) {
+        c.txt(x, y, w, field.label, 14, true, SOFT);
+        let active = self.operation.editing == field.key;
+        let value = self.operation.value(field.key).to_string();
         self.btn(
             c,
             x,
             y + 22,
             w,
             35,
-            &format!("op:field:{key}"),
+            &format!("op:field:{}", field.key),
             if value.is_empty() {
                 "Click to enter"
             } else {
@@ -273,18 +287,35 @@ impl App {
                 self.operation.running = false;
                 self.operation.result = match result {
                     Ok(v) => {
-                        let job = v["jobs"]
+                        // The job a run finished last, whether the operation
+                        // reports a list of them or the one it ran.
+                        let job = v["converted"]
                             .as_array()
-                            .and_then(|jobs| jobs.iter().find(|j| j["state"] == "completed"))
-                            .unwrap_or(&v);
-                        if job["state"] == "completed" {
-                            self.operation.preview =
-                                job["output"].as_str().map(PathBuf::from).filter(|p| {
-                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                            .into_iter()
+                            .flatten()
+                            .chain(v["jobs"].as_array().into_iter().flatten())
+                            .find(|job| {
+                                job["state"] == "done" || job["state"] == "completed"
+                            })
+                            .or_else(|| {
+                                (v["state"] == "done" || v["state"] == "completed")
+                                    .then_some(&v)
+                            });
+                        if let Some(job) = job {
+                            self.operation.preview = job["output"]
+                                .as_str()
+                                .map(PathBuf::from)
+                                .filter(|p| {
+                                    p.extension()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
                                 });
-                        }
-                        if let Some(id) = job["id"].as_u64() {
-                            self.operation.id = id.to_string();
+                            let id = match job["id"].as_str() {
+                                Some(id) => Some(id.to_owned()),
+                                None => job["id"].as_u64().map(|id| id.to_string()),
+                            };
+                            if let Some(id) = id {
+                                self.operation.values.insert("id".to_owned(), id);
+                            }
                         }
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
@@ -306,29 +337,30 @@ impl App {
             false,
             SOFT,
         );
-        for (i, kind) in ["transport_srt", "render_queue"].iter().enumerate() {
+        let kinds = operation_kinds();
+        let step = ((width - 48) / kinds.len().max(1) as i32).max(120);
+        for (i, kind) in kinds.iter().enumerate() {
             let label = operation_widget()["controls"][*kind]["label"]
                 .as_str()
                 .unwrap_or(kind);
             self.btn(
                 c,
-                x + 24 + i as i32 * 163,
+                x + 24 + i as i32 * step,
                 169,
-                155,
+                step - 8,
                 37,
                 &format!("op:kind:{kind}"),
                 label,
                 if self.operation.kind == *kind { 2 } else { 0 },
             );
         }
-        for (i, a) in widget_list(self.operation.kind, "actions")
-            .iter()
-            .enumerate()
-        {
+        let actions = widget_list(&self.operation.kind, "actions");
+        let per_row = ((width - 48) / 112).max(1) as usize;
+        for (i, a) in actions.iter().enumerate() {
             self.btn(
                 c,
-                x + 24 + i as i32 * 112,
-                216,
+                x + 24 + (i % per_row) as i32 * 112,
+                216 + (i / per_row) as i32 * 46,
                 105,
                 36,
                 &format!("op:action:{a}"),
@@ -336,56 +368,33 @@ impl App {
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
-        if self.operation.kind == "transport_srt" {
-            for (i, role) in widget_list("transport_srt", "roles").iter().enumerate() {
-                self.btn(
-                    c,
-                    x + 24 + i as i32 * 145,
-                    262,
-                    138,
-                    36,
-                    &format!("op:role:{role}"),
-                    role,
-                    if self.operation.role == *role { 2 } else { 0 },
-                );
-            }
+        let mut below = 216 + (actions.len().div_ceil(per_row)) as i32 * 46;
+        let roles = widget_list(&self.operation.kind, "roles");
+        for (i, role) in roles.iter().enumerate() {
+            self.btn(
+                c,
+                x + 24 + i as i32 * 145,
+                below,
+                138,
+                36,
+                &format!("op:role:{role}"),
+                role,
+                if self.operation.role == *role { 2 } else { 0 },
+            );
         }
-        let top = if self.operation.kind == "transport_srt" {
-            316
-        } else {
-            274
-        };
+        if !roles.is_empty() {
+            below += 54;
+        }
+        let top = below + if roles.is_empty() { 12 } else { 0 };
         let col = (width - 64) / 3;
-        let fields: &[(&str, &str)] = if self.operation.kind == "transport_srt" {
-            &[
-                ("source", "Source file"),
-                ("output", "Output file"),
-                ("peer", "Peer address"),
-                ("bind", "Bind address"),
-                ("timeout_ms", "Timeout (ms)"),
-                ("extra", "Additional JSON input"),
-            ]
-        } else {
-            &[
-                ("source", "Source file"),
-                ("output", "Output file"),
-                ("id", "Queue ID"),
-                ("workers", "Workers"),
-                ("bitrate_kbps", "Bitrate (kbps)"),
-                ("height", "Height"),
-                ("extra", "Additional JSON input"),
-            ]
-        };
-        for (i, (key, label)) in fields.iter().enumerate() {
-            let row = i / 3;
-            let column = i % 3;
+        let fields = operation_fields(&self.operation.kind);
+        for (i, field) in fields.iter().enumerate() {
             self.operation_field(
                 c,
-                x + 24 + column as i32 * (col + 8),
-                top + row as i32 * 70,
+                x + 24 + (i % 3) as i32 * (col + 8),
+                top + (i / 3) as i32 * 70,
                 col,
-                key,
-                label,
+                field,
             );
         }
         let submit_y = (top + ((fields.len() + 2) / 3) as i32 * 70 + 10).min(h - 122);
@@ -447,6 +456,7 @@ impl App {
 mod operation_tests {
     use super::*;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    use std::path::Path;
     fn execute(app: &mut App, canvas: &mut Canvas) {
         app.action("op:execute").unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -471,8 +481,10 @@ mod operation_tests {
             "op:action:listen",
             "op:role:rendezvous",
             "op:kind:render_queue",
+            "op:kind:batch_convert",
+            "op:kind:ab_compare",
         ] {
-            assert!(app.hits.iter().any(|h| h.action == control));
+            assert!(app.hits.iter().any(|h| h.action == control), "{control}");
         }
         app.action("op:action:listen").unwrap();
         assert_eq!(app.operation.role, "listener");
@@ -551,5 +563,146 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+
+    /// Write a real movie with the product's own encoders, so a conversion and
+    /// a comparison carried out in the tab measure media that was really
+    /// encoded rather than a number a caller stated.
+    fn movie(path: &Path, luma: u8) {
+        use crate::media_pipeline::ac3;
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+        use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+        use crate::media_pipeline::types::MemoryPolicy;
+        use crate::media_pipeline::MediaTags;
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 25, 400));
+        let mut writer = Mp4Writer::create(
+            path,
+            64,
+            32,
+            25,
+            &MediaTags {
+                title: "Reference".into(),
+                ..MediaTags::default()
+            },
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(encoder.avcc_record());
+        let sound = writer.add_audio(AudioTrackSpec::ac3("Sound", *b"eng", 48_000, 2));
+        writer.set_audio_frame_samples(sound, 1536);
+        let frames = ac3::split_syncframes(&ac3::generate_ac3_stream(3, ac3::Ac3Role::Main));
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        for index in 0..8u64 {
+            let luma_plane = vec![luma; 64 * 32];
+            let chroma_plane = vec![128u8; 64 * 32 / 4];
+            let (sample, _) = encoder.encode_yuv420p(
+                &topology,
+                &luma_plane,
+                &chroma_plane,
+                &chroma_plane,
+                index * 40_000,
+                index == 0,
+            );
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        for frame in frames.frames {
+            writer.write_audio_sample(sound, &frame).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn the_conversion_tab_carries_a_movie_and_measures_a_real_comparison() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("operations-batch");
+        let reference = data.path.join("reference.mp4");
+        let candidate = data.path.join("candidate.mp4");
+        movie(&reference, 64);
+        movie(&candidate, 176);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:kind:batch_convert").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.draw(&mut canvas);
+        for control in [
+            "op:action:add",
+            "op:action:run",
+            "op:action:clear-finished",
+            "op:field:source",
+            "op:field:target",
+            "op:field:output_dir",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == control), "{control}");
+        }
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:action:send"),
+            "the transport actions are still drawn"
+        );
+        let delivery = data.path.join("delivery");
+        fs::create_dir_all(&delivery).unwrap();
+        for (key, value) in [
+            ("source", reference.to_str().unwrap()),
+            (
+                "target",
+                r#"{"format":"mp4","video":{"codec":"h264"},"audio_codec":"ac3","audio_tracks":{"all":true}}"#,
+            ),
+            ("output_dir", delivery.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:action:add").unwrap();
+        execute(&mut app, &mut canvas);
+        let added: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(added["job"]["phase"], "queued", "{added}");
+        app.action("op:action:run").unwrap();
+        execute(&mut app, &mut canvas);
+        let run: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(run["converted"][0]["state"], "done", "{run}");
+        let written = PathBuf::from(run["converted"][0]["output"].as_str().unwrap());
+        assert_eq!(written.parent(), Some(delivery.as_path()));
+        let tracks = crate::media_pipeline::mp4::read_tracks(&written).unwrap();
+        assert!(tracks.iter().any(|t| t.is_video() && t.sizes.len() == 8));
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:preview"),
+            "a written movie offers no preview"
+        );
+
+        app.action("op:kind:ab_compare").unwrap();
+        assert_eq!(app.operation.action, "compare");
+        app.draw(&mut canvas);
+        for control in [
+            "op:action:compare",
+            "op:field:reference",
+            "op:field:candidate",
+            "op:field:window_ms",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == control), "{control}");
+        }
+        for (key, value) in [
+            ("reference", reference.to_str().unwrap()),
+            ("candidate", candidate.to_str().unwrap()),
+            ("window_ms", "100"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let measured: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        let metrics = &measured["metrics"];
+        let structure = metrics["ssim"].as_f64().expect("a measured structure");
+        assert!(structure > 0.0 && structure < 1.0, "{metrics}");
+        let ratio = metrics["psnr_db"].as_f64().expect("a measured ratio");
+        assert!(ratio.is_finite() && ratio > 0.0, "{metrics}");
+        assert_eq!(measured["windows"], 1, "{measured}");
     }
 }

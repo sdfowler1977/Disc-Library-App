@@ -51,7 +51,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             a.page = Page::Settings
         } else if screen == "operations" || screen == "operations-render" {
             a.page = Page::Operations;
-            if screen == "operations-render" {a.operation.kind="render_queue";a.operation.action="render";}
+            if screen == "operations-render" {a.operation.kind="render_queue".into();a.operation.action="render".into();}
         } else if screen == "capture" || screen == "capture-advanced" {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();

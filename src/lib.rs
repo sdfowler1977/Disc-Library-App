@@ -10,6 +10,7 @@ pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
+pub mod media_batch_converter;
 pub mod media_organizer;
 pub mod settings_registry;
 pub mod scene_transitions;

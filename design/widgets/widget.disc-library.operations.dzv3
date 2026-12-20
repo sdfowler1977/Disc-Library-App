@@ -1,20 +1,211 @@
 {
-  "format": "dazzle.source.v3",
-  "declaration_kind": "widget",
-  "id": "widget.disc-library.operations",
-  "surface_identity": "page.disc-library.operations",
-  "title": "Operations",
   "controls": {
-    "transport_srt": {
-      "label": "SRT transport",
-      "actions": ["send", "receive", "listen"],
-      "roles": ["caller", "listener", "rendezvous"],
-      "fields": ["source", "output", "peer", "bind", "timeout_ms", "extra"]
+    "ab_compare": {
+      "actions": [
+        "compare",
+        "probe"
+      ],
+      "fields": [
+        {
+          "key": "reference",
+          "label": "Reference file",
+          "type": "text"
+        },
+        {
+          "key": "candidate",
+          "label": "Candidate file",
+          "type": "text"
+        },
+        {
+          "key": "offset_ms",
+          "label": "Offset (ms)",
+          "type": "number"
+        },
+        {
+          "key": "window_ms",
+          "label": "Window (ms)",
+          "type": "number"
+        },
+        {
+          "key": "stride_ms",
+          "label": "Stride (ms)",
+          "type": "number"
+        },
+        {
+          "key": "extra",
+          "label": "Additional JSON input",
+          "type": "merge"
+        }
+      ],
+      "label": "A/B compare"
+    },
+    "batch_convert": {
+      "actions": [
+        "status",
+        "add",
+        "run",
+        "actions",
+        "hold",
+        "release",
+        "priority",
+        "pause",
+        "resume",
+        "remove",
+        "clear-finished",
+        "probe",
+        "checkpoint"
+      ],
+      "fields": [
+        {
+          "key": "source",
+          "label": "Source file",
+          "type": "text"
+        },
+        {
+          "key": "target",
+          "label": "Target profile",
+          "type": "object"
+        },
+        {
+          "key": "title",
+          "label": "Title",
+          "type": "text"
+        },
+        {
+          "key": "id",
+          "label": "Queue ID",
+          "type": "text"
+        },
+        {
+          "key": "priority",
+          "label": "Priority",
+          "type": "number"
+        },
+        {
+          "key": "output_dir",
+          "label": "Output directory",
+          "type": "text"
+        },
+        {
+          "key": "concurrency",
+          "label": "Concurrent jobs",
+          "type": "number"
+        },
+        {
+          "key": "attempts",
+          "label": "Retry attempts",
+          "type": "number"
+        },
+        {
+          "key": "extra",
+          "label": "Additional JSON input",
+          "type": "merge"
+        }
+      ],
+      "label": "Batch conversion"
     },
     "render_queue": {
-      "label": "Render queue",
-      "actions": ["render", "submit", "run", "status", "cancel"],
-      "fields": ["source", "output", "id", "workers", "bitrate_kbps", "height", "extra"]
+      "actions": [
+        "render",
+        "submit",
+        "run",
+        "status",
+        "cancel"
+      ],
+      "fields": [
+        {
+          "key": "source",
+          "label": "Source file",
+          "type": "text"
+        },
+        {
+          "key": "output",
+          "label": "Output file",
+          "type": "text"
+        },
+        {
+          "key": "id",
+          "label": "Queue ID",
+          "type": "number"
+        },
+        {
+          "key": "workers",
+          "label": "Workers",
+          "type": "number"
+        },
+        {
+          "key": "bitrate_kbps",
+          "label": "Bitrate (kbps)",
+          "type": "number"
+        },
+        {
+          "key": "height",
+          "label": "Height",
+          "type": "number"
+        },
+        {
+          "key": "extra",
+          "label": "Additional JSON input",
+          "type": "merge"
+        }
+      ],
+      "label": "Render queue"
+    },
+    "transport_srt": {
+      "actions": [
+        "send",
+        "receive",
+        "listen"
+      ],
+      "fields": [
+        {
+          "key": "source",
+          "label": "Source file",
+          "type": "text"
+        },
+        {
+          "key": "output",
+          "label": "Output file",
+          "type": "text"
+        },
+        {
+          "key": "peer",
+          "label": "Peer address",
+          "type": "text"
+        },
+        {
+          "key": "bind",
+          "label": "Bind address",
+          "type": "text"
+        },
+        {
+          "key": "timeout_ms",
+          "label": "Timeout (ms)",
+          "type": "number"
+        },
+        {
+          "key": "extra",
+          "label": "Additional JSON input",
+          "type": "merge"
+        }
+      ],
+      "label": "SRT transport",
+      "roles": [
+        "caller",
+        "listener",
+        "rendezvous"
+      ]
     }
-  }
+  },
+  "declaration_kind": "widget",
+  "format": "dazzle.source.v3",
+  "id": "widget.disc-library.operations",
+  "operations": [
+    "transport_srt",
+    "render_queue",
+    "batch_convert",
+    "ab_compare"
+  ],
+  "surface_identity": "page.disc-library.operations",
+  "title": "Operations"
 }

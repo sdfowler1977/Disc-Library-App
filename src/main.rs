@@ -35,6 +35,7 @@ mod dvd_reader;
 mod library;
 #[allow(dead_code)] mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
+mod media_batch_ops;
 mod media_pipeline;
 mod scene_chapters;
 mod scene_qc;
