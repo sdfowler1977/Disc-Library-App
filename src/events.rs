@@ -150,7 +150,14 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                 0x100 => {
                     dirty = true;
                     match msg.wp {
+                        27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                            a.accelerator_editing = None;
+                            a.all = false;
+                        }
                         27 => a.close(),
+                        13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                            if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
+                        }
                         9 => {
                             let len = a.hits.len().max(1);
                             a.focus = if get_key_state(16) < 0 {
@@ -191,7 +198,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if a.page != Page::Main {
+                        } else if !matches!(a.page, Page::Main | Page::Settings) {
                             a.page = Page::Main
                         }
                     }

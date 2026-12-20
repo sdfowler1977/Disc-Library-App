@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod output_audit;
+mod accelerator;
+mod frame_bench;
 mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
@@ -83,7 +85,6 @@ mod recipe_history;
 mod restoration;
 mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
-#[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
 use disc_library::*;
 mod edit;
@@ -106,7 +107,18 @@ mod ui;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     overrides::apply_env_aliases();
-    let a: Vec<_> = std::env::args().collect();
+    let mut a: Vec<_> = std::env::args().collect();
+    if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {
+        match command::cli(&a) {
+            Ok(result) => println!("{result}"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
+    a = match frame_bench::configure_and_strip(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     if a.get(1).is_some_and(|s| s == "--serve") {
         let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
         if let Some(p) = cli_port {

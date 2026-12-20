@@ -1,6 +1,14 @@
 use crate::{disc::*, media, queue::*};
 use std::{fs, path::Path, sync::mpsc};
 
+fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
+    if value.starts_with("--") { return Err("--weights requires a file path".into()); }
+    let path = std::path::absolute(value).msg()?;
+    if !path.is_file() { return Err(format!("Weight file does not exist or is not a regular file: {}", path.display())); }
+    fs::File::open(&path).map_err(|e| format!("Cannot read weight file {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// The runtime capture overrides the command line carries. Every flag names
 /// a setting the capture engine resolves at the top of the precedence chain,
 /// above the environment, the config file and the GUI; any positive value
@@ -40,6 +48,8 @@ fn capture_cli_overrides(a: &[String]) {
 
 pub fn cli(a: &[String]) -> R<String> {
     capture_cli_overrides(a);
+    if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(a); }
+    if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(a); }
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     let mut a: Vec<String> = a.to_vec();
     if guided_dvd {
@@ -182,9 +192,17 @@ pub fn cli(a: &[String]) -> R<String> {
      let mut backend=crate::overrides::resolve_upscale_ai_backend(ex).value;
      let mut denoise=crate::overrides::resolve_upscale_denoise(ex).value;
      let mut sharpen=crate::overrides::resolve_upscale_sharpen(ex).value;
+     if let Some(i)=a.iter().position(|s|s=="--grain-mode") {
+         let mode=crate::denoise_grain::Mode::parse(arg(i+1)?)?;
+         crate::overrides::set_cli_override("denoise_grain_mode", "--grain-mode", mode.label());
+     }
      if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
      for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
-     let weights=std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value);
+     let weights=if let Some(i)=a.iter().position(|s|s=="--weights") {
+         explicit_weights(arg(i+1)?)?
+     } else {
+         std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value)
+     };
      crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
  },
  "--pipeline"=>{
@@ -206,7 +224,7 @@ pub fn cli(a: &[String]) -> R<String> {
          request.soundtrack=if value.eq_ignore_ascii_case("source"){pipeline::SoundtrackSource::FromSource}else{pipeline::SoundtrackSource::Wave(std::path::absolute(value).msg()?)};
      }
      if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
-     if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(std::path::absolute(arg(i+1)?).msg()?);}
+     if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(explicit_weights(arg(i+1)?)?);}
      let report=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note))?;
      Ok(serde_json::json!({
          "output":output.display().to_string(),
@@ -258,13 +276,14 @@ pub fn cli(a: &[String]) -> R<String> {
  "--content-match"=>crate::engine_cli::content_match(&a[2..]),
  "--detail-reconstruct"=>crate::engine_cli::detail_reconstruct(&a[2..]),
  "--grain-analyse"=>crate::engine_cli::grain_analyse(&a[2..]),
+ "--denoise-grain"=>crate::engine_cli::denoise_grain_file(&a[2..]),
  "--hdr-dynamic-meta"=>crate::engine_cli::hdr_dynamic_meta(&a[2..]),
  "--hdr-gainmap"=>crate::engine_cli::hdr_gainmap(&a[2..]),
  "--overlay-detect"=>crate::engine_cli::overlay_detect(&a[2..]),
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT or --dvd-nav --subpicture PACKET PALETTE. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT or --dvd-nav --subpicture PACKET PALETTE. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
  }
 }
 

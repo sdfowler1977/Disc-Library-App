@@ -726,6 +726,18 @@ fn bound_for(rule: &Rule) -> UpperBound {
 /// default stays the value every layer above it falls back to.
 pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
     let mut entries = vec![
+        descriptor("accelerator", "Picture accelerator", ValueType::Text,
+            Unit::Choice, SettingValue::Text("auto".into()),
+            Rule::Choice(&["auto", "npu", "gpu", "cpu", "dsp"]), BOTH_MODES, 2),
+        descriptor("accelerator_tile", "Picture tile size", ValueType::Int,
+            Unit::None, SettingValue::Int(256), Rule::Positive, BOTH_MODES, 2),
+        descriptor("accelerator_halo", "Picture tile halo", ValueType::Int,
+            Unit::None, SettingValue::Int(16), Rule::NonNegative, BOTH_MODES, 2),
+        descriptor("accelerator_budget_ms", "Picture frame budget", ValueType::Float,
+            Unit::None, SettingValue::Float(16.667), Rule::Positive, BOTH_MODES, 2),
+        descriptor("denoise_grain.mode", "Grain handling", ValueType::Text,
+            Unit::Choice, SettingValue::Text("off".into()),
+            Rule::Choice(&["off", "remove", "preserve", "synthesize"]), BOTH_MODES, 2),
         // The registry itself.
         descriptor(
             MODE_KEY,
