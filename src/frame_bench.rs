@@ -30,8 +30,8 @@ fn token(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
 }
 
 pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
-    if scale != 1 && scale != 2 {
-        return Err("Scale must be 1 or 2".into());
+    if scale < 1 {
+        return Err("Scale must be at least 1".into());
     }
     let meta = input.symlink_metadata().map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {

@@ -742,10 +742,10 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     "RLLM/RLLM-Desktop-linux-x86_64",
     ".local/bin/RLLM-Desktop-linux-x86_64",
     "/usr/local/bin/rllm",
-    "height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?:cpu|cuda:0|cuda:1",
-    "upload_id height:n title? engine?:adaptive|realesrgan|exchange device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain",
-    "upload_id width:n height:n engine:standard|adaptive|realesrgan device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain",
-    "upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b",
+    "height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?",
+    "upload_id height:n title? engine?:adaptive|realesrgan|exchange device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain",
+    "upload_id width:n height:n engine:standard|adaptive|realesrgan device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain",
+    "upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b",
     "Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.",
     "Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.",
     // The studio widget binding names the universal host identifier its
@@ -1179,5 +1179,42 @@ fn release_gate_capture_settings_carry_no_cap() {
     assert!(
         !capture.contains("8_000_000") && !capture.contains("192_000"),
         "src/capture.rs carries a hardcoded bitrate or single-track fallback again"
+    );
+}
+
+#[test]
+fn release_gate_compute_runs_on_every_windows_architecture() {
+    // The compute path is gated on `windows` alone, so the DirectML and
+    // DXCore execution compiled for Windows x64 is the same code the ARM64
+    // builds carry. An `all(windows, target_arch = ...)` gate anywhere in
+    // the compute module would hide the path from one of the two Windows
+    // targets. The scan reads the code with every literal and comment
+    // blanked, so only real gates are hits.
+    let owned = [
+        "crates/disc-os-ffi/src/compute.rs",
+        "crates/disc-os-ffi/src/compute/graph.rs",
+        "crates/disc-os-ffi/src/compute/execution.rs",
+        "crates/disc-os-ffi/src/compute/half.rs",
+        "crates/disc-os-ffi/src/compute/adapters.rs",
+    ];
+    for file in owned {
+        let code = scan(&read(&root().join(file))).code;
+        assert!(
+            !code.contains("target_arch"),
+            "{file} gates the compute path on a CPU architecture again"
+        );
+    }
+    let compute = scan(&read(&root().join("crates/disc-os-ffi/src/compute.rs"))).code;
+    assert!(
+        compute.contains("#[cfg(windows)]"),
+        "crates/disc-os-ffi/src/compute.rs no longer gates the Windows compute path"
+    );
+    // The control: the DSP signal path really is architecture-limited, so
+    // the scan above would find such a gate had one appeared in the compute
+    // module.
+    let signal = scan(&read(&root().join("crates/disc-os-ffi/src/signal.rs"))).code;
+    assert!(
+        signal.contains("target_arch"),
+        "the control file lost its architecture gate, so the scan proves nothing"
     );
 }

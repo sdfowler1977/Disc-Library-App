@@ -2,7 +2,7 @@
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
     fn start_settings_accelerator_probe(&mut self) {
-        if !cfg!(all(windows, target_arch = "aarch64")) {
+        if !cfg!(windows) {
             return;
         }
         let requested = crate::accelerator::options().accelerator;
@@ -245,6 +245,14 @@ impl App {
             self.btn(c, x2 + i as i32 * (sw2 / 4), top + 338, sw2 / 4 - 8, 32,
                 &format!("grain:{value}"), label,
                 if self.edit.extra.denoise_grain_mode == *value { 2 } else { 0 });
+        }
+        c.txt(x2, top + 390, sw2, "Device", 15, true, WHITE);
+        let devices = crate::settings_registry::device_choices();
+        let stride = sw2 / devices.len() as i32;
+        for (i, (label, value)) in devices.iter().enumerate() {
+            self.btn(c, x2 + i as i32 * stride, top + 416, stride - 8, 32,
+                &format!("dev:{value}"), label,
+                if self.edit.device == *value { 2 } else { 0 });
         }
         // Footer: revert, export and save the pending settings.
         self.btn(c, 24, bottom - 60, 89, 40, "reset", "Reset", 0);

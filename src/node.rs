@@ -112,7 +112,10 @@ fn probe(p: &Path) -> R<V> {
             "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}")}),
     )
 }
-static LANES: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
+/// One serialization lane per requested device, created on first use. The
+/// device string is the key, so every adapter gets its own lane and the
+/// device vocabulary needs no fixed ceiling.
+static LANES: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 fn process(
     task: &Task,
     input: &Path,
@@ -123,14 +126,15 @@ fn process(
     let mode = field(params, "engine")?;
     let quality = quality_request(params)?;
     let device = field(params, "device")?;
-    let lane = match device {
-        "cuda:0" => 1,
-        "cuda:1" => 2,
-        _ => 0,
-    };
+    let lane = LANES
+        .lock()
+        .unwrap()
+        .entry(device.to_owned())
+        .or_default()
+        .clone();
     let _permit = loop {
         task.check()?;
-        if let Ok(g) = LANES[lane].try_lock() {
+        if let Ok(g) = lane.try_lock() {
             break g;
         }
         thread::sleep(Duration::from_millis(250))
@@ -267,9 +271,9 @@ impl Node {
             }
         }
         let device = x["device"].as_str().unwrap_or("cpu");
-        if !matches!(device,"cpu"|"cuda:0"|"cuda:1"){return Err("Unknown device".into())}
-        if mode != "realesrgan" && device != "cpu" {
-            return Err("Choose CPU for non-neural scaling".into());
+        disc_library::settings_registry::validate_device(device)?;
+        if mode != "realesrgan" && device != "cpu" && device != "auto" {
+            return Err("Choose CPU or auto for non-neural scaling".into());
         }
         let id = net::random();
         let dir = self.root.join("jobs").join(&id);
@@ -340,7 +344,7 @@ impl App for Node {
     }
     fn tools(&self) -> Vec<V> {
         vec![
- tool("request_upscale","Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.","upload_id width:n height:n engine:standard|adaptive|realesrgan device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
+ tool("request_upscale","Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.","upload_id width:n height:n engine:standard|adaptive|realesrgan device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("start_conversion","Convert an uploaded movie to H.264/AAC using the requested dimensions.","upload_id width:n height:n bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("get_configuration","Inspect processing limits and available engines.",""),
  tool("discover_services","Browse local DNS-SD for three seconds. Pair a trusted endpoint explicitly.","")
@@ -360,7 +364,7 @@ impl App for Node {
             "list_upscalers" | "get_configuration" => {
                 let neural = self.neural() || ai_backend_configured();
                 Ok(
-                    json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","optional_devices":["cuda:0","cuda:1"],"gpu_status":"Only accessed for explicitly requested GPU jobs","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
+                    json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","optional_devices":disc_library::settings_registry::device_choices().into_iter().map(|(_,value)|value).filter(|value|*value!="cpu").collect::<Vec<_>>(),"gpu_status":"Only accessed for explicitly requested GPU jobs","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
                 )
             }
             "request_upscale" => self.begin(x),

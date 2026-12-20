@@ -160,25 +160,25 @@ impl App {
                     0
                 },
             );
-            for (i, (label, d)) in [("CPU", "cpu"), ("GPU 0", "cuda:0"), ("GPU 1", "cuda:1")]
-                .iter()
-                .enumerate()
-            {
+            let devices = crate::settings_registry::device_choices();
+            let stride = s / devices.len() as i32;
+            for (i, (label, d)) in devices.iter().enumerate() {
+                let key = format!("dev:{d}");
                 self.btn(
                     c,
-                    x + i as i32 * 110,
+                    x + i as i32 * stride,
                     t + 259,
-                    101,
+                    stride - 6,
                     34,
-                    if selected { d } else { "" },
+                    if selected { key.as_str() } else { "" },
                     label,
                     if self.edit.device == *d { 2 } else { 0 },
                 )
             }
             c.txt(
-                x + 332,
-                t + 265,
-                s - 332,
+                x,
+                t + 320,
+                s,
                 "Real-ESRGAN   /   4× model",
                 14,
                 false,
@@ -685,7 +685,7 @@ impl App {
  thread::spawn(move||{let r=if test{crate::net::Client::load(&home().join("worker.peer")).and_then(|p|p.negotiate().map(|v|format!("{}   •   {}",p.addr,v["engines"])))}
  else{crate::net::discover().map(|v|if v["peers"].as_array().is_some_and(|a|a.is_empty()){"No local broadcasts found. Pair directly across Tailscale.".into()}else{v["peers"].as_array().unwrap().iter().filter_map(|x|x["url"].as_str()).collect::<Vec<_>>().join("   ")})};
  let _=tx.send(r.unwrap_or_else(|e|e));});},
- "cpu"|"cuda:0"|"cuda:1"=>self.edit.device=key.into(),
+ k if k.starts_with("dev:")=>self.edit.device=k[4..].into(),
  "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set(false);fs::create_dir_all(home()).msg()?;save(&home().join("harness-v2.key"),&crate::net::random())?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),

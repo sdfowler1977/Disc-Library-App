@@ -55,8 +55,8 @@ pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usi
     if width == 0 || height == 0 || frame.len() != count.checked_mul(3).ok_or("filter size overflow")? {
         return Err("filter input is not an RGB24 frame".into());
     }
-    if scale != 1 && scale != 2 {
-        return Err("filter scale must be one or two".into());
+    if scale < 1 {
+        return Err("the filter scale must be at least one".into());
     }
     let output_count = count.checked_mul(scale * scale).ok_or("filter output overflows")?;
     let output_bytes = output_count.checked_mul(3).ok_or("filter output overflows")?;
@@ -79,15 +79,16 @@ pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usi
     Ok((output, receipt["backend"].as_str().unwrap_or("unknown").to_owned()))
 }
 
-/// Try the selected accelerator for exact 2x enlargement. The fixed kernel is
-/// accepted only when its receipt confirms hardware executed every plane.
-/// A CPU fallback within the accelerator layer is left to the caller's own
-/// upscale path, which retains its existing interpolation or model semantics.
-pub fn hardware_upscale_rgb24_report(frame: &[u8], width: usize, height: usize) -> R<Option<(Vec<u8>, String)>> {
+/// Try the selected accelerator for an exact integer enlargement at any
+/// scale of one or greater. The fixed kernel is accepted only when its
+/// receipt confirms hardware executed every plane. A CPU fallback within the
+/// accelerator layer is left to the caller's own upscale path, which retains
+/// its existing interpolation or model semantics.
+pub fn hardware_upscale_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usize) -> R<Option<(Vec<u8>, String)>> {
     if !crate::accelerator::hardware_selected() {
         return Ok(None);
     }
-    let (pixels, backend) = filter_rgb24_report(frame, width, height, 2)?;
+    let (pixels, backend) = filter_rgb24_report(frame, width, height, scale)?;
     if matches!(backend.as_str(), "cpu" | "mixed" | "unknown") {
         return Ok(None);
     }
@@ -2126,16 +2127,10 @@ impl RecurrentSrEngine {
             Some(model) => {
                 model.upscale_rgb24_report(&last.frame, width, height, out_width, out_height)?.0
             }
-            None => {
-                if factor == 2 {
-                    match hardware_upscale_rgb24_report(&last.frame, width, height) {
-                        Ok(Some((pixels, _))) => pixels,
-                        _ => bicubic_enlarge(&last.frame, width, height, factor)?,
-                    }
-                } else {
-                    bicubic_enlarge(&last.frame, width, height, factor)?
-                }
-            }
+            None => match hardware_upscale_rgb24_report(&last.frame, width, height, factor) {
+                Ok(Some((pixels, _))) => pixels,
+                _ => bicubic_enlarge(&last.frame, width, height, factor)?,
+            },
         };
         Ok(SrSequenceOutput {
             frame,

@@ -359,6 +359,8 @@ pub enum Rule {
     SoundLevel,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
+    /// A compute device: an engine name or an indexed adapter.
+    Device,
     /// A free name, an address or a path.
     Text,
 }
@@ -436,9 +438,50 @@ impl Rule {
                 Some(_) => Err(format!("use one of: {}", names.join(", "))),
                 None => Err("the value must be a name".to_owned()),
             },
+            Rule::Device => match value.as_text() {
+                Some(text) => validate_device(text),
+                None => Err("the value must be a name".to_owned()),
+            },
             Rule::Text => Ok(()),
         }
     }
+}
+
+/// The compute-device vocabulary every configuration surface accepts: an
+/// engine name (`auto`, `cpu`, `npu`, `gpu`, `dsp`) or an indexed adapter
+/// (`cuda:<n>`, `vulkan:<n>`, `gpu:<n>`). Only the shape is checked here;
+/// whether the named device actually exists is answered by the probe at use
+/// time, so a machine without that accelerator still falls back honestly
+/// instead of being refused at configuration time.
+pub fn validate_device(device: &str) -> Result<(), String> {
+    if matches!(device, "auto" | "cpu" | "npu" | "gpu" | "dsp") {
+        return Ok(());
+    }
+    for prefix in ["cuda:", "vulkan:", "gpu:"] {
+        if let Some(index) = device.strip_prefix(prefix) {
+            if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "the device must be auto, cpu, npu, gpu, dsp, cuda:<n>, vulkan:<n> or gpu:<n>, not \"{device}\""
+    ))
+}
+
+/// The device choices the shipped UI offers, as (label, value) pairs. The
+/// value space is wider than this list — `validate_device` accepts any
+/// indexed adapter — but the buttons stay a curated, readable set.
+pub fn device_choices() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Auto", "auto"),
+        ("CPU", "cpu"),
+        ("NPU", "npu"),
+        ("GPU", "gpu"),
+        ("DSP", "dsp"),
+        ("GPU 0", "cuda:0"),
+        ("GPU 1", "cuda:1"),
+    ]
 }
 
 /// The largest value a setting may hold, when the world imposes one.
@@ -1118,7 +1161,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("cpu".to_owned()),
-            Rule::Choice(&["cpu", "cuda:0", "cuda:1"]),
+            Rule::Device,
             BOTH_MODES,
             3,
         ),

@@ -75,34 +75,35 @@ fn reference(
     scale: usize,
     channel: usize,
 ) -> u8 {
-    let phase_x = x % scale;
-    let phase_y = y % scale;
-    let cx = x / scale;
-    let cy = y / scale;
-    let wx = if scale == 1 {
-        [1, 6, 1]
-    } else if phase_x == 0 {
-        [1, 3, 0]
-    } else {
-        [0, 3, 1]
+    // The product's filter computed independently: every output subpixel
+    // blends the three source samples around its cell with bilinear taps
+    // centred on the subpixel phase (p + 0.5) / scale - 0.5. The taps are
+    // scaled by four so their pairwise products sum to sixteen at every
+    // scale above one, and to the historical sixty-four at scale one.
+    let taps = |phase: usize| -> [f64; 3] {
+        if scale == 1 {
+            return [1.0, 6.0, 1.0];
+        }
+        let offset = (phase as f64 + 0.5) / scale as f64 - 0.5;
+        std::array::from_fn(|k| {
+            let distance = k as f64 - 1.0 - offset;
+            (1.0 - distance.abs()).max(0.0) * 4.0
+        })
     };
-    let wy = if scale == 1 {
-        [1, 6, 1]
-    } else if phase_y == 0 {
-        [1, 3, 0]
-    } else {
-        [0, 3, 1]
-    };
-    let denom = if scale == 1 { 64 } else { 16 };
-    let mut sum = 0usize;
+    let wx = taps(x % scale);
+    let wy = taps(y % scale);
+    let denom = if scale == 1 { 64.0 } else { 16.0 };
+    let mut sum = 0.0f64;
     for (dy, &ay) in wy.iter().enumerate() {
         for (dx, &ax) in wx.iter().enumerate() {
-            let sx = (cx as isize + dx as isize - 1).clamp(0, width as isize - 1) as usize;
-            let sy = (cy as isize + dy as isize - 1).clamp(0, height as isize - 1) as usize;
-            sum += src[(sy * width + sx) * 3 + channel] as usize * ax * ay;
+            let sx = (x / scale) as isize + dx as isize - 1;
+            let sy = (y / scale) as isize + dy as isize - 1;
+            let sx = sx.clamp(0, width as isize - 1) as usize;
+            let sy = sy.clamp(0, height as isize - 1) as usize;
+            sum += src[(sy * width + sx) * 3 + channel] as f64 * ax * ay;
         }
     }
-    ((sum + denom / 2) / denom) as u8
+    (sum / denom).round().clamp(0.0, 255.0) as u8
 }
 
 fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usize) {
@@ -182,7 +183,7 @@ fn cli_frame_cpu_fallback_and_configuration() {
     let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
     assert_eq!(probe["selected"], "cpu");
     assert_eq!(probe["tile"], 32);
-    for scale in [1, 2] {
+    for scale in [1, 2, 3, 4] {
         let out = data.join(format!("scale-{scale}"));
         let run = Command::new(binary())
             .args([
@@ -458,7 +459,11 @@ fn direct_rpc_catalog_color_planes_and_tile_determinism() {
     assert!(second["result"]["tiles"].as_u64().unwrap() < plane_tiles);
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+// On Windows the compute path is compiled for every architecture and a
+// DirectX device may answer, so "no accelerator answers" is no longer a
+// property of the platform; the identical-CPU-output property is proved on
+// the platforms where the probe always falls back.
+#[cfg(not(windows))]
 #[test]
 fn unavailable_accelerators_use_identical_cpu_output() {
     let data = data_dir();
@@ -596,7 +601,7 @@ fn host_probe_and_execution_receipts_are_truthful() {
         assert_eq!(probe["cpu_tile_count"], 0);
         let selected = probe["selected"].as_str().expect("selected backend");
         assert!(matches!(selected, "cpu" | "npu" | "gpu" | "dsp"));
-        for scale in [1, 2] {
+        for scale in [1, 2, 3, 4] {
             let out = data.join(format!("{mode}-{scale}"));
             let run = Command::new(binary())
                 .args([
@@ -689,4 +694,43 @@ fn host_probe_and_execution_receipts_are_truthful() {
             check_frame(&out.join("frame.ppm"), &source, 35, 29, scale);
         }
     }
+}
+
+#[test]
+fn serve_device_vocabulary_is_accepted_and_persisted() {
+    let data = data_dir();
+    let movies = data.join("Movies");
+    fs::create_dir_all(&movies).unwrap();
+    // The 16-row base layout with a real movie folder and MCP enabled: a
+    // settings change through the running server validates the whole
+    // configuration, and the headless server only starts with MCP on.
+    fs::write(
+        data.join("settings"),
+        format!(
+            "{}\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\nnormal\noff\n",
+            movies.display()
+        ),
+    )
+    .unwrap();
+    let server = Server::start(&data);
+    for device in ["auto", "cpu", "npu", "gpu", "dsp", "cuda:0", "vulkan:1", "gpu:2"] {
+        let set = server.call("set_configuration", json!({"device": device}));
+        assert_ne!(set["isError"], true, "{device}: {set}");
+        assert_eq!(set["structuredContent"]["device"], device);
+        let config = server.call("get_configuration", json!({}));
+        assert_eq!(config["structuredContent"]["device"], device);
+    }
+    let refused = server.call("set_configuration", json!({"device": "metal"}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    drop(server);
+    // The last accepted device survives a restart of the server process.
+    let rows: Vec<String> = fs::read_to_string(data.join("settings"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(rows[12], "gpu:2");
+    let restarted = Server::start(&data);
+    let config = restarted.call("get_configuration", json!({}));
+    assert_eq!(config["structuredContent"]["device"], "gpu:2");
 }

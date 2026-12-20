@@ -183,7 +183,8 @@ fn tensor(sizes: &[u32; 4]) -> Result<BufferTensor, String> {
     })
 }
 
-/// Compiles a convolution with a fused ReLU, followed by spatial shuffle for scale two.
+/// Compiles a convolution with a fused ReLU, followed by a spatial shuffle
+/// that assembles the output at any integer scale of one or greater.
 /// `d3d_device` must be a live ID3D12Device on the selected adapter.
 pub(super) fn compile(
     d3d_device: Raw,
@@ -212,6 +213,26 @@ pub(super) fn compile_convolution(
     )
 }
 
+/// The three bilinear taps that place one sub-pixel phase of a scale-N block.
+///
+/// The centre of phase `phase` inside its block sits at
+/// `((phase + 0.5) / scale) - 0.5` source pixels from the block's lower-left
+/// source pixel, which is at most half a pixel away, so exactly two of the
+/// three window taps carry non-zero bilinear weights. Scale one keeps the
+/// dedicated mild-smoothing kernel; scale two reproduces the historical
+/// quarter / three-quarters split bit for bit.
+fn subpixel_taps(phase: u32, scale: u32) -> [f32; 3] {
+    if scale == 1 {
+        return [0.125, 0.75, 0.125];
+    }
+    let offset = (phase as f32 + 0.5) / scale as f32 - 0.5;
+    if offset < 0.0 {
+        [-offset, 1.0 + offset, 0.0]
+    } else {
+        [0.0, 1.0 - offset, offset]
+    }
+}
+
 fn compile_inner(
     d3d_device: Raw,
     width: u32,
@@ -226,7 +247,7 @@ fn compile_inner(
         || height == 0
         || input_channels == 0
         || output_channels == 0
-        || !matches!(scale, 1 | 2)
+        || scale < 1
     {
         return Err("invalid DirectML graph inputs".into());
     }
@@ -288,7 +309,7 @@ fn compile_inner(
     let shuffle = DepthToSpace {
         input: &conv_output,
         output: &final_output,
-        block_size: 2,
+        block_size: scale,
     };
     let shuffle_desc = Operator {
         kind: 69,
@@ -350,7 +371,7 @@ fn compile_inner(
         return Err(format!("DirectML convolution creation failed: {hr:#x}"));
     }
     let mut shuffle_op = null_mut();
-    if scale == 2 {
+    if scale > 1 {
         // SAFETY: The spatial shuffle descriptor and its tensors are live.
         let hr = unsafe { create_op(dml_device, &shuffle_desc, &IID_OPERATOR, &mut shuffle_op) };
         if hr < 0 || shuffle_op.is_null() {
@@ -409,7 +430,7 @@ fn compile_inner(
         },
     ];
     let output_desc = OutputEdge {
-        from_node: if scale == 2 { 1 } else { 0 },
+        from_node: if scale > 1 { 1 } else { 0 },
         from_output: 0,
         graph_output: 0,
         name: null(),
@@ -432,14 +453,14 @@ fn compile_inner(
     let graph = Graph {
         input_count: 2,
         output_count: 1,
-        node_count: if scale == 2 { 2 } else { 1 },
+        node_count: if scale > 1 { 2 } else { 1 },
         nodes: nodes.as_ptr(),
         input_edge_count: 2,
         inputs: inputs.as_ptr(),
         output_edge_count: 1,
         outputs: outputs.as_ptr(),
-        intermediate_edge_count: u32::from(scale == 2),
-        intermediates: if scale == 2 { middle.as_ptr() } else { null() },
+        intermediate_edge_count: u32::from(scale > 1),
+        intermediates: if scale > 1 { middle.as_ptr() } else { null() },
     };
     let compile_graph: unsafe extern "system" fn(
         Raw,
@@ -471,20 +492,8 @@ fn compile_inner(
         for phase in 0..channels {
             let x = phase % scale;
             let y = phase / scale;
-            let horizontal: [f32; 3] = if scale == 1 {
-                [0.125, 0.75, 0.125]
-            } else if x == 0 {
-                [0.25, 0.75, 0.0]
-            } else {
-                [0.0, 0.75, 0.25]
-            };
-            let vertical: [f32; 3] = if scale == 1 {
-                [0.125, 0.75, 0.125]
-            } else if y == 0 {
-                [0.25, 0.75, 0.0]
-            } else {
-                [0.0, 0.75, 0.25]
-            };
+            let horizontal = subpixel_taps(x, scale);
+            let vertical = subpixel_taps(y, scale);
             for row in vertical {
                 for col in horizontal {
                     filters.push(super::half::to_f16(row * col));
@@ -501,4 +510,57 @@ fn compile_inner(
         filters,
         library,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subpixel_taps;
+
+    /// Scale one keeps the dedicated mild-smoothing kernel.
+    #[test]
+    fn scale_one_taps_are_the_smoothing_kernel() {
+        assert_eq!(subpixel_taps(0, 1), [0.125, 0.75, 0.125]);
+    }
+
+    /// Scale two reproduces the historical quarter / three-quarters split bit
+    /// for bit, which the device impulse probe measures.
+    #[test]
+    fn scale_two_taps_match_the_historical_split_exactly() {
+        assert_eq!(subpixel_taps(0, 2), [0.25, 0.75, 0.0]);
+        assert_eq!(subpixel_taps(1, 2), [0.0, 0.75, 0.25]);
+    }
+
+    /// Every scale places each sub-pixel phase with exact bilinear weights:
+    /// three non-negative taps summing to one, with at most two non-zero.
+    #[test]
+    fn every_scale_places_each_phase_with_exact_bilinear_weights() {
+        for scale in 1..=8u32 {
+            for phase in 0..scale {
+                let taps = subpixel_taps(phase, scale);
+                let sum: f32 = taps.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-6, "scale {scale} phase {phase} sum {sum}");
+                assert!(taps.iter().all(|w| *w >= 0.0), "scale {scale} phase {phase}");
+                let nonzero = taps.iter().filter(|w| **w > 0.0).count();
+                assert!(nonzero <= 2, "scale {scale} phase {phase} has {nonzero} taps");
+            }
+        }
+    }
+
+    /// A larger scale splits a phase across two neighbouring source pixels in
+    /// proportion to the sub-pixel offset, never across three.
+    #[test]
+    fn scale_three_phases_are_exact_thirds() {
+        // Phase 0 sits one third of a pixel below the block's source pixel.
+        let low = subpixel_taps(0, 3);
+        assert!((low[0] - 1.0 / 3.0).abs() < 1e-6);
+        assert!((low[1] - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(low[2], 0.0);
+        // Phase 1 sits exactly on its source pixel.
+        assert_eq!(subpixel_taps(1, 3), [0.0, 1.0, 0.0]);
+        // Phase 2 sits two thirds of a pixel above it.
+        let high = subpixel_taps(2, 3);
+        assert_eq!(high[0], 0.0);
+        assert!((high[1] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((high[2] - 1.0 / 3.0).abs() < 1e-6);
+    }
 }

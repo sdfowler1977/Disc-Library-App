@@ -146,6 +146,7 @@ impl Config {
                 return Err("Use separate movie, intake and AI folders".into());
             }
         }
+        crate::settings_registry::validate_device(&self.device)?;
         Ok(())
     }
 }

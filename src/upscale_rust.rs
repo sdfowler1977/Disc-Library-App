@@ -712,12 +712,31 @@ impl Engine {
                 }
             }
         }
-        if self.plan.ow == self.plan.sw.saturating_mul(2)
-            && self.plan.oh == self.plan.sh.saturating_mul(2)
-        {
-            match sr_engine::hardware_upscale_rgb24_report(frame, self.plan.sw, self.plan.sh) {
+        // A uniform integer enlargement runs in one hardware pass at the
+        // exact scale. Every other enlargement chains hardware 2x passes
+        // until the frame is at least the target, then resamples to it. The
+        // software baseline stays the honest fallback for both.
+        if let Some(scale) = self.uniform_scale() {
+            match sr_engine::hardware_upscale_rgb24_report(
+                frame,
+                self.plan.sw,
+                self.plan.sh,
+                scale,
+            ) {
                 Ok(Some((filtered, backend))) => {
-                    self.note = format!("2x enlargement ran on {backend}");
+                    self.note = format!("{scale}x enlargement ran on {backend}");
+                    self.enlargement_backend = Some(backend);
+                    return Ok(filtered);
+                }
+                Ok(None) => {}
+                Err(error) => self.note = format!("hardware enlargement failed: {error}"),
+            }
+        } else if self.plan.ow > self.plan.sw || self.plan.oh > self.plan.sh {
+            match self.chained_hardware_enlarge(frame) {
+                Ok(Some((filtered, backend))) => {
+                    self.note = format!(
+                        "{backend} enlarged the frame, then the software baseline refined it"
+                    );
                     self.enlargement_backend = Some(backend);
                     return Ok(filtered);
                 }
@@ -730,6 +749,55 @@ impl Engine {
             self.note.push_str("; the software baseline took the frame");
         }
         Ok(output)
+    }
+
+    /// The uniform integer scale of the plan, when both destination axes
+    /// are the same integer multiple of their source axes. Returns `None`
+    /// for any anisotropic or non-integer enlargement.
+    fn uniform_scale(&self) -> Option<usize> {
+        let sw = self.plan.sw;
+        let sh = self.plan.sh;
+        if sw == 0 || sh == 0 || self.plan.ow % sw != 0 || self.plan.oh % sh != 0 {
+            return None;
+        }
+        let scale = self.plan.ow / sw;
+        if scale != self.plan.oh / sh {
+            return None;
+        }
+        Some(scale)
+    }
+
+    /// Chain hardware 2x passes until the frame is at least the target in
+    /// both axes, then resample the intermediate to the exact destination.
+    /// `Ok(None)` means the accelerator declined and the caller's software
+    /// baseline should take the frame.
+    fn chained_hardware_enlarge(&self, frame: &[u8]) -> R<Option<(Vec<u8>, String)>> {
+        let mut current = frame.to_vec();
+        let mut width = self.plan.sw;
+        let mut height = self.plan.sh;
+        let mut backend: Option<String> = None;
+        while width < self.plan.ow || height < self.plan.oh {
+            match sr_engine::hardware_upscale_rgb24_report(&current, width, height, 2) {
+                Ok(Some((next, name))) => {
+                    current = next;
+                    width *= 2;
+                    height *= 2;
+                    backend = Some(name);
+                }
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let backend =
+            backend.ok_or_else(|| "the accelerator declined the enlargement".to_string())?;
+        let intermediate = Plan {
+            sw: width,
+            sh: height,
+            ow: self.plan.ow,
+            oh: self.plan.oh,
+        };
+        let out = resample(&current, &intermediate)?;
+        Ok(Some((out, backend)))
     }
 
     /// A one-line truthful report of the plan, the route, the configured

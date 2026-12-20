@@ -1170,9 +1170,7 @@ fn change(c: &mut Config, x: &V) -> R<()> {
         }
     }
     if let Some(device) = x["device"].as_str() {
-        if !matches!(device, "cpu" | "cuda:0" | "cuda:1") {
-            return Err("Choose CPU, CUDA 0 or CUDA 1".into());
-        }
+        crate::settings_registry::validate_device(device)?;
         c.device = device.into()
     }
     c.validate()
@@ -1243,14 +1241,14 @@ impl App for Desktop {
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
- tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b"),
- tool("request_upscale","Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.","upload_id height:n title? engine?:adaptive|realesrgan|exchange device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
+ tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b"),
+ tool("request_upscale","Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.","upload_id height:n title? engine?:adaptive|realesrgan|exchange device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("disc_programs","List programs for a DVD set, names, chapter counts and verified output IDs for validate_output and download_video.","job_id"),
  tool("review_job","Confirm or retry a job. For multi-title AI DVD review, pass programs as a JSON string with tv (boolean), show, season, first, and items in order. Each item specifies title (listed number), name for a film, optional ranges such as 1-3,4-6. Omitted titles are skipped.","job_id title? feature?:n upload_id? programs?"),
  tool("dvd_recovery_info","Read gap locations, approximate times and official clip search queries for an incomplete DVD. A web-enabled agent can use the queries to look for matching scenes.","job_id"),
  tool("disc_reliability","Read per-disc automation totals and recurring failure categories without paths, titles or tokens.",""),
  tool("get_configuration","Inspect applied settings without reading secrets or directory paths.",""),
- tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?:cpu|cuda:0|cuda:1"),
+ tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control. Device accepts auto, cpu, npu, gpu, dsp or an indexed adapter (cuda:<n>, vulkan:<n>, gpu:<n>).","height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
@@ -1534,7 +1532,7 @@ mod tests {
                 for bitrate in crate::quality::RATES {
                     for cleanup in crate::quality::TEXTURES {
                         for hardware in [true,false] {
-                            for device in ["cpu","cuda:0","cuda:1"] {
+                            for device in ["cpu","npu","gpu","dsp","cuda:0"] {
                                 let mut c=base.clone();
                                 let args=json!({ "engine":engine, "height":height, "bitrate":bitrate,
                                     "cleanup":cleanup, "hardware":hardware, "device":device });
@@ -1554,7 +1552,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count,540);
+        assert_eq!(count,900);
         for mask in 0..32 {
             let mut c=base.clone();
             c.auto=mask&1!=0;
@@ -1566,7 +1564,7 @@ mod tests {
             assert_eq!(Config::load(),c);
         }
         crate::queue::save(&home().join("settings"),"").unwrap();
-        for x in [json!({"height":720}),json!({"device":"gpu"}),json!({"engine":"other"}),
+        for x in [json!({"height":720}),json!({"device":"metal"}),json!({"engine":"other"}),
                   json!({"bitrate":"ultra"}),json!({"cleanup":"ultra"})] {
             assert!(change(&mut base.clone(),&x).is_err());
         }

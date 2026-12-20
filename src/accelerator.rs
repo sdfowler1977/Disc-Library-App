@@ -314,7 +314,7 @@ fn cpu(src: &[f32], w: usize, h: usize, scale: usize, parallel: bool) -> Vec<f32
                         let wx = if scale == 1 {
                             [1.0, 6.0, 1.0]
                         } else {
-                            let phase = if px == 0 { -0.25 } else { 0.25 };
+                            let phase = (px as f64 + 0.5) / scale as f64 - 0.5;
                             std::array::from_fn(|k| {
                                 crate::accel_kernels::kernel_weight(
                                     crate::accel_kernels::KernelKind::Bilinear,
@@ -326,7 +326,7 @@ fn cpu(src: &[f32], w: usize, h: usize, scale: usize, parallel: bool) -> Vec<f32
                         let wy = if scale == 1 {
                             [1.0, 6.0, 1.0]
                         } else {
-                            let phase = if py == 0 { -0.25 } else { 0.25 };
+                            let phase = (py as f64 + 0.5) / scale as f64 - 0.5;
                             std::array::from_fn(|k| {
                                 crate::accel_kernels::kernel_weight(
                                     crate::accel_kernels::KernelKind::Bilinear,
@@ -455,7 +455,7 @@ pub fn process_channels(
     if channels == 0 {
         return Err("channel count must be positive".into());
     }
-    if width == 0 || height == 0 || !matches!(scale, 1 | 2) {
+    if width == 0 || height == 0 || scale < 1 {
         return Err("invalid image dimensions or scale".into());
     }
     let (o, selection_epoch) = {
@@ -534,7 +534,7 @@ fn process_plane(
     channels: usize,
     o: &Options,
 ) -> Result<(Vec<f32>, Value), String> {
-    if width == 0 || height == 0 || !matches!(scale, 1 | 2) {
+    if width == 0 || height == 0 || scale < 1 {
         return Err("invalid image dimensions or scale".into());
     }
     let len = width
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn tiled_cpu_matches_full_plane() {
         let pixels: Vec<f32> = (0..77).map(|i| i as f32 / 76.0).collect();
-        for scale in [1, 2] {
+        for scale in [1, 2, 3, 4] {
             for side in [1, 2, 4, 11] {
                 let rects = crate::accel_kernels::TileRect::grid(
                     11,
