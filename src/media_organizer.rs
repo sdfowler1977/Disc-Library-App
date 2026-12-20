@@ -45,18 +45,28 @@ use std::time::Duration;
 /// The readable format marker every persisted catalog file carries (R21). A
 /// reader that does not know the marker refuses the file rather than
 /// guessing at it.
-pub const CATALOG_FORMAT: &str = "disc-media-catalog";
+pub const CATALOG_FORMAT: &str = "media-catalog";
 
 /// The media file extensions the organizer recognizes.
-const MEDIA_EXTENSIONS: [&str; 16] = [
+const MEDIA_EXTENSIONS: [&str; 18] = [
     "mp4", "mkv", "avi", "m4v", "mov", "mpg", "mpeg", "ts", "webm", "wmv", "flac", "mp3", "m4a",
-    "aac", "ogg", "opus",
+    "aac", "ogg", "opus", "wav", "m2v",
 ];
 
 /// The audio marker words the title drops: they name the audio track, not
 /// the title.
 const AUDIO_MARKER_WORDS: [&str; 11] = [
-    "ddp", "dd", "eac3", "ac3", "aac", "dts", "dtsx", "truehd", "atmos", "ma", "dolbydigital",
+    "ddp",
+    "dd",
+    "eac3",
+    "ac3",
+    "aac",
+    "dts",
+    "dtsx",
+    "truehd",
+    "atmos",
+    "ma",
+    "dolbydigital",
 ];
 
 /// The fixed codec efficiency ranking the product uses to break quality
@@ -79,6 +89,20 @@ pub fn is_media(path: &Path) -> bool {
         .map_or(false, |extension| {
             MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         })
+}
+
+/// Enumerate recognized regular files in a recording folder for batch ingest.
+pub fn media_in_folder(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_file() && is_media(&entry.path()) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 // ---------------------------------------------------------------------------
@@ -458,9 +482,14 @@ fn scan_year(tokens: &[Token]) -> Option<(u32, usize, usize)> {
     for token in tokens {
         if token.0.len() == 4 && token.0.chars().all(|c| c.is_ascii_digit()) {
             let bytes = token.0.as_bytes();
-            let starts = (bytes[0] == b'1' && bytes[1] == b'9') || (bytes[0] == b'2' && bytes[1] == b'0');
+            let starts =
+                (bytes[0] == b'1' && bytes[1] == b'9') || (bytes[0] == b'2' && bytes[1] == b'0');
             if starts {
-                return token.0.parse::<u32>().ok().map(|year| (year, token.1, token.2));
+                return token
+                    .0
+                    .parse::<u32>()
+                    .ok()
+                    .map(|year| (year, token.1, token.2));
             }
         }
     }
@@ -474,7 +503,8 @@ fn scan_resolution(tokens: &[Token]) -> Option<(u32, usize, usize)> {
     for token in tokens {
         let lower = token.0.to_ascii_lowercase();
         if let Some(digits) = lower.strip_suffix('p') {
-            if (digits.len() == 3 || digits.len() == 4) && digits.chars().all(|c| c.is_ascii_digit())
+            if (digits.len() == 3 || digits.len() == 4)
+                && digits.chars().all(|c| c.is_ascii_digit())
             {
                 if let Ok(height) = digits.parse::<u32>() {
                     if height > 0 {
@@ -632,7 +662,11 @@ fn bracket_spans(stem: &str) -> Vec<(usize, usize)> {
 /// when it is alphabetic, stands behind a `-` separator, is not itself a
 /// tag word, and the name states at least one tag before it. Returns the
 /// token's byte span.
-fn trailing_release_group(stem: &str, tokens: &[Token], removals: &[(usize, usize)]) -> Option<(usize, usize)> {
+fn trailing_release_group(
+    stem: &str,
+    tokens: &[Token],
+    removals: &[(usize, usize)],
+) -> Option<(usize, usize)> {
     let last = tokens.last()?;
     if removals.is_empty() {
         return None;
@@ -640,7 +674,10 @@ fn trailing_release_group(stem: &str, tokens: &[Token], removals: &[(usize, usiz
     if !last.0.chars().all(|c| c.is_alphabetic()) {
         return None;
     }
-    if removals.iter().any(|(start, end)| last.1 >= *start && last.1 < *end) {
+    if removals
+        .iter()
+        .any(|(start, end)| last.1 >= *start && last.1 < *end)
+    {
         return None;
     }
     // The character behind the token, across any spaces, must be `-`.
@@ -737,9 +774,7 @@ fn track_number(segment: &str) -> Option<u32> {
 
 /// True when the word is one to `max` digits, all of them.
 fn is_pure_number(word: &str, max: usize) -> bool {
-    !word.is_empty()
-        && word.len() <= max
-        && word.chars().all(|c| c.is_ascii_digit())
+    !word.is_empty() && word.len() <= max && word.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The canonical name the organizer builds for one set of tags: the
@@ -871,22 +906,17 @@ pub fn identity_key(tags: &MediaTags) -> String {
     let canonical = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
         tags.kind.as_str(),
-        tags.title
-            .as_deref()
-            .unwrap_or("-")
-            .to_lowercase(),
-        tags.season.map_or_else(|| "-".to_owned(), |value| value.to_string()),
-        tags.episode.map_or_else(|| "-".to_owned(), |value| value.to_string()),
-        tags.artist
-            .as_deref()
-            .unwrap_or("-")
-            .to_lowercase(),
-        tags.album
-            .as_deref()
-            .unwrap_or("-")
-            .to_lowercase(),
-        tags.track.map_or_else(|| "-".to_owned(), |value| value.to_string()),
-        tags.year.map_or_else(|| "-".to_owned(), |value| value.to_string()),
+        tags.title.as_deref().unwrap_or("-").to_lowercase(),
+        tags.season
+            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+        tags.episode
+            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+        tags.artist.as_deref().unwrap_or("-").to_lowercase(),
+        tags.album.as_deref().unwrap_or("-").to_lowercase(),
+        tags.track
+            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+        tags.year
+            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
     );
     format!("{:x}", Sha256::digest(canonical.as_bytes()))
 }
@@ -919,7 +949,9 @@ pub struct QualityFacts {
 pub fn compare_quality(left: &QualityFacts, right: &QualityFacts) -> Ordering {
     optional_higher_first(left.height, right.height)
         .then_with(|| optional_higher_first(hdr_rank(left.hdr), hdr_rank(right.hdr)))
-        .then_with(|| optional_higher_first(codec_rank(left.video_codec), codec_rank(right.video_codec)))
+        .then_with(|| {
+            optional_higher_first(codec_rank(left.video_codec), codec_rank(right.video_codec))
+        })
         .then_with(|| optional_higher_first(left.audio_channels, right.audio_channels))
         .then_with(|| optional_higher_first(left.bitrate_kbps, right.bitrate_kbps))
         .then_with(|| left.size_bytes.cmp(&right.size_bytes))
@@ -1028,7 +1060,9 @@ impl MediaCatalog {
     /// Removes one copy by identity key and file name. Returns whether a
     /// copy stood there.
     pub fn remove(&mut self, key: &str, file_name: &str) -> bool {
-        self.entries.remove(&(key.to_owned(), file_name.to_owned())).is_some()
+        self.entries
+            .remove(&(key.to_owned(), file_name.to_owned()))
+            .is_some()
     }
 
     /// Every entry, ordered by identity key and file name.
@@ -1071,7 +1105,10 @@ impl MediaCatalog {
                     .cmp(&entry_quality_rank(left))
                     .then_with(|| left.file_name.cmp(&right.file_name))
             });
-            out.push(DuplicateGroup { key, entries: copies });
+            out.push(DuplicateGroup {
+                key,
+                entries: copies,
+            });
         }
         out
     }
@@ -1114,15 +1151,14 @@ impl MediaCatalog {
     /// stated key does not match the identity its tags state is refused;
     /// unknown extra fields are ignored, so a newer file still loads.
     pub fn load(path: &Path) -> Result<MediaCatalog, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let document: Value = serde_json::from_str(&text)
             .map_err(|e| format!("parse the media catalog file: {e}"))?;
         let format = document
             .get("format")
             .and_then(Value::as_str)
             .ok_or("the media catalog file carries no format marker")?;
-        if format != CATALOG_FORMAT {
+        if format != CATALOG_FORMAT && format != "disc-media-catalog" {
             return Err(format!(
                 "the media catalog file carries the unrecognized format marker {format:?}"
             ));
@@ -1178,7 +1214,9 @@ fn validate_file_name(file_name: &str) -> Result<(), String> {
     }
     match Path::new(file_name).file_name() {
         Some(name) if name.to_string_lossy() == file_name => Ok(()),
-        _ => Err(format!("the catalog entry name {file_name:?} carries a directory")),
+        _ => Err(format!(
+            "the catalog entry name {file_name:?} carries a directory"
+        )),
     }
 }
 

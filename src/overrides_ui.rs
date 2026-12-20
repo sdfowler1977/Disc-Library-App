@@ -97,11 +97,11 @@ impl App {
         let s = width - 48;
         c.panel(l, t, width, ht, 16, PANEL, 0x2c4259);
         let heading = match self.page {
-            Page::Main | Page::Settings => "Professional  —  Data, Engines, Processing & Actions",
-            Page::Connections => "Professional  —  Providers, Node & Headless Server",
-            Page::Details => "Professional  —  Recovery",
-            Page::Library => "Professional  —  Titles & Library Scan",
-            _ => "Professional",
+            Page::Main | Page::Settings => "Professional Mode  —  Data, Engines, Processing & Actions",
+            Page::Connections => "Professional Mode  —  Providers, Node & Headless Server",
+            Page::Details => "Professional Mode  —  Recovery",
+            Page::Library => "Professional Mode  —  Titles & Library Scan",
+            _ => "Professional Mode",
         };
         c.txt(x, t + 18, s - 110, heading, 19, true, WHITE);
         self.btn(c, x + s - 96, t + 14, 96, 32, "adv:close", "Done", 1);

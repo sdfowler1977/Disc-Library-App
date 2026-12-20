@@ -1,5 +1,5 @@
 
-//! PNG output for --snapshot captures, with tEXt metadata (build id, screen, capture time).
+//! PNG output for --snapshot captures, with screen and capture-time metadata.
 use std::io::Write;
 
 fn crc32(data: &[u8]) -> u32 {
@@ -105,12 +105,30 @@ pub fn encode(w: usize, h: usize, pixels: &[u32], texts: &[(&str, String)]) -> V
     out
 }
 
-pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> std::io::Result<()> {
-    let texts = [
-        ("Build", env!("DISC_INTERNAL_BUILD").to_string()),
+fn capture_texts(screen: &str) -> [(&'static str, String); 2] {
+    [
         ("Screen", screen.to_string()),
         ("Captured", capture_timestamp()),
-    ];
+    ]
+}
+
+pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> std::io::Result<()> {
+    let texts = capture_texts(screen);
     let mut f = std::fs::File::create(path)?;
     f.write_all(&encode(w, h, pixels, &texts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_metadata_has_screen_and_time_only() {
+        let metadata = capture_texts("review");
+        assert_eq!(metadata[0].0, "Screen");
+        assert_eq!(metadata[0].1, "review");
+        assert_eq!(metadata[1].0, "Captured");
+        assert!(!metadata[1].1.is_empty());
+        assert!(metadata.iter().all(|(key, _)| *key != "Build"));
+    }
 }

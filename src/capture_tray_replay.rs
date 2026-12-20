@@ -1558,7 +1558,7 @@ mod tests {
         // repository root.
         let root = Path::new(option_env!("CARGO_MANIFEST_DIR").unwrap_or("."));
         let path = root
-            .join("target")
+            .join("bloat/tmp")
             .join("capture-tray-replay-scratch")
             .join(format!(
                 "{label}-{}-{}",

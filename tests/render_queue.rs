@@ -3,7 +3,10 @@
 //! writer is still growing, the preset fan-out of one source, and the
 //! crash-safe checkpoint round-trip with its telemetry.
 
-use disc_library::render_queue::{
+#[path = "../src/render_queue.rs"]
+mod render_queue;
+
+use render_queue::{
     CHECKPOINT_FILE, FORMAT_MARKER, HandlerRegistry, JobState, RenderExecutor,
     RenderPreset, RenderPolicy, RenderQueue,
     SettleDetector, WatchPolicy,

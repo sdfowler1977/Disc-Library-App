@@ -19,8 +19,8 @@ pub fn yuv420p_to_rgb24(
     width: usize,
     height: usize,
 ) -> R<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return Err("The picture has no size".into());
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
     }
     if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
         return Err("The picture does not hold the planes it needs".into());
@@ -33,10 +33,11 @@ pub fn yuv420p_to_rgb24(
             let luma = i32::from(y[row * width + column]);
             let blue = i32::from(cb[chroma]) - 128;
             let red = i32::from(cr[chroma]) - 128;
-            let luma = (luma - 16).max(0) * 255 / 219;
-            let r = (luma + red * 180 / 128).clamp(0, 255);
-            let g = (luma - blue * 43 / 128 - red * 85 / 128).clamp(0, 255);
-            let b = (luma + blue * 454 / 128).clamp(0, 255);
+            // Limited-range BT.601. Round only after combining components.
+            let luma = (luma - 16) * 298 + 128;
+            let r = ((luma + red * 409) >> 8).clamp(0, 255);
+            let g = ((luma - blue * 100 - red * 208) >> 8).clamp(0, 255);
+            let b = ((luma + blue * 516) >> 8).clamp(0, 255);
             let at = (row * width + column) * 3;
             out[at] = r as u8;
             out[at + 1] = g as u8;
@@ -55,8 +56,8 @@ pub fn rgb24_to_yuv420p(
     width: usize,
     height: usize,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    if width == 0 || height == 0 {
-        return Err("The picture has no size".into());
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
     }
     if rgb.len() < width * height * 3 {
         return Err("The picture does not hold the colour it needs".into());
@@ -73,17 +74,15 @@ pub fn rgb24_to_yuv420p(
             let r = i32::from(rgb[at]);
             let g = i32::from(rgb[at + 1]);
             let b = i32::from(rgb[at + 2]);
-            y[row * width + column] = ((16 + (r * 66 + g * 129 + b * 25) / 256).clamp(0, 255)) as u8;
+            y[row * width + column] = (16 + ((r * 66 + g * 129 + b * 25 + 128) >> 8)) as u8;
             let chroma = (row / 2) * chroma_width + column / 2;
-            blue_total[chroma] += i64::from(b - g);
-            red_total[chroma] += i64::from(r - g);
+            blue_total[chroma] += i64::from(112 * b - 38 * r - 74 * g);
+            red_total[chroma] += i64::from(112 * r - 94 * g - 18 * b);
         }
     }
     for index in 0..cb.len() {
-        let blue = (blue_total[index] / 4).clamp(-128, 127) as i32;
-        let red = (red_total[index] / 4).clamp(-128, 127) as i32;
-        cb[index] = (128 + blue / 2).clamp(0, 255) as u8;
-        cr[index] = (128 + red / 2).clamp(0, 255) as u8;
+        cb[index] = (128 + ((blue_total[index] + 512) >> 10)) as u8;
+        cr[index] = (128 + ((red_total[index] + 512) >> 10)) as u8;
     }
     Ok((y, cb, cr))
 }
@@ -91,6 +90,15 @@ pub fn rgb24_to_yuv420p(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_primary_colours_keep_the_full_chroma_range() {
+        for rgb in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]] {
+            let (y, cb, cr) = rgb24_to_yuv420p(&rgb.repeat(4), 2, 2).unwrap();
+            let pixels = yuv420p_to_rgb24(&y, &cb, &cr, 2, 2).unwrap();
+            assert!(pixels.iter().zip(rgb.repeat(4)).all(|(x, y)| x.abs_diff(y) <= 2));
+        }
+    }
 
     #[test]
     fn a_grey_picture_stays_grey() {

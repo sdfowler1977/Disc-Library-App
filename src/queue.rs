@@ -372,7 +372,7 @@ impl Job {
             // Append small stage records separately from the current job.
             // A subsequent retry must not erase the previous failure.
             let record = serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"), "internal_build": env!("DISC_INTERNAL_BUILD"), "phase": phase, "message": note,
+                "phase": phase, "message": note,
                 "time": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
             });
             if let Ok(mut history) = fs::OpenOptions::new().create(true).append(true)
@@ -560,7 +560,9 @@ impl Job {
         self.check_destination(tx,cfg)?;
         self.persist()?;
         let dir = self.local();
-        if self.preserve_source(tx,cfg,&dir)? {
+        let steps = crate::planner::pipeline_steps(None)?;
+        let editing = steps.as_array().is_some_and(|s| !s.is_empty());
+        if !editing && self.preserve_source(tx,cfg,&dir)? {
             self.clean_recovery();
             if self.source!=self.ready && self.ready.parent()==Some(&dir) &&
                 self.ready.file_name().is_some_and(|n|n.to_string_lossy().starts_with("source-")){
@@ -587,7 +589,7 @@ impl Job {
         let match_key = rows.next() == Some(key.as_str());
         let name = rows.next().unwrap_or("");
         let cached = dir.join(name);
-        let resume = match_key
+        let resume = !editing && match_key
             && name.starts_with("render-")
             && name.ends_with(".mp4")
             && name
@@ -599,7 +601,7 @@ impl Job {
         if resume {
             local = cached;
         }
-        let info = media::probe(&self.ready)?;
+        let mut info = media::probe(&self.ready)?;
         if self.expected > 0
             && info.ticks > 0
             && (self.expected as f64 - info.ticks as f64 / 1e7).abs()
@@ -610,6 +612,16 @@ impl Job {
                     .into(),
             );
         }
+        let edited = if editing {
+            fs::create_dir_all(&dir).msg()?;
+            let working = crate::unified_pipeline::Intermediate::new(&local)?;
+            let path = working.path("mp4");
+            self.event(tx, "Editing", 0.0, "Processing media operations");
+            crate::unified_pipeline::studio(&self.ready, &path, &steps)?;
+            self.check()?;
+            info = media::probe(&path)?;
+            Some(working)
+        } else { None };
         let h = if cfg.remote { 0 } else { cfg.height };
         self.event(
             tx,
@@ -645,7 +657,7 @@ impl Job {
                     .saturating_mul(plan.reservation_bitrate_kbps() as u64 * 140 + 100_000),
             )?;
             let mut note = String::new();
-            let input = self.ready.clone();
+            let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
             let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
@@ -705,7 +717,7 @@ impl Job {
                     }
                 }
             }
-            save(
+            if !editing { save(
                 &receipt,
                 &format!(
                     "{}\n{}\n{}\n{}",
@@ -714,7 +726,7 @@ impl Job {
                     local.metadata().msg()?.len(),
                     note
                 ),
-            )?;
+            )?; }
             note
         };
         self.check()?;
@@ -816,7 +828,7 @@ impl Job {
             let _ = fs::remove_file(src.with_extension("transfer"));
         }
         let _ = fs::remove_file(local);
-        let _ = fs::remove_file(receipt);
+        if !editing { let _ = fs::remove_file(receipt); }
         Ok(())
     }
     pub(crate) fn deliver(

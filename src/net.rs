@@ -138,6 +138,50 @@ fn catalog(a: &dyn App) -> Vec<V> {
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(a.tools());
+    // Direct RPC fields and the local form share one declaration. File pickers
+    // resolve documents locally, so their wire fields carry the contents.
+    static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
+    let form = FORM.get_or_init(|| serde_json::from_str(
+        include_str!("../design/widgets/widget.disc-library.operations.dzv3")
+    ).expect("Operations form"));
+    for entry in &mut t {
+        let name = entry["name"].as_str().unwrap_or_default().to_owned();
+        let fields = &form["controls"][&name];
+        let props = &mut entry["inputSchema"]["properties"];
+        if name == "capture_stop" || name == "render_queue" {
+            props["steps"] = json!({"type":"array","items":{"type":"object","required":["operation"]}});
+            props["output"] = json!({"type":"string"});
+        }
+        if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if props.get("input").is_none() { continue; }
+        for (key, options) in [("action","actions"), ("role","roles")] {
+            if let Some(choices) = fields[options].as_array() {
+                props[key] = json!({"type":"string","enum":choices});
+            }
+        }
+        for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
+            let mut parts = field.split(':');
+            let key = parts.next().unwrap_or_default();
+            let kind = parts.next().unwrap_or_default();
+            match key {
+                "text_file" => props["text"] = json!({"type":"string"}),
+                "template_file" => props["template"] = json!({"type":"object"}),
+                "bindings_file" => props["bindings"] = json!({"type":"object"}),
+                "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
+                "shortcut" | "scene" | "preset" => continue,
+                _ => props[key] = match kind {
+                    "uint" => json!({"type":"integer","minimum":0}),
+                    "int" => json!({"type":"integer"}),
+                    "float" => json!({"type":"number"}),
+                    "bool" => json!({"type":"boolean"}),
+                    "secret" => json!({"type":"string","writeOnly":true}),
+                    "list" => json!({"type":"array","items":{"type":"object"}}),
+                    "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
+                    _ => json!({"type":"string"}),
+                },
+            }
+        }
+    }
     t
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
@@ -265,6 +309,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("integer") => v.is_u64(),
             Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
             Some("boolean") => v.is_boolean(),
+            Some("array") => v.is_array(),
+            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
+                Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                Some("number") => v.is_number(),
+                _ => false,
+            })),
             _ => false,
         };
         if !ok

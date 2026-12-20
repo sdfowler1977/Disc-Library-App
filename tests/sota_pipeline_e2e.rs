@@ -117,6 +117,8 @@ mod media_pipeline {
     pub mod quality;
     #[path = "../../src/media_pipeline/scale.rs"]
     pub mod scale;
+    #[path = "../../src/media_pipeline/transport.rs"]
+    pub mod transport;
     #[path = "../../src/media_pipeline/source.rs"]
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
@@ -650,7 +652,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
         SourceKind::ProgramStream => encode_program_stream(request),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => remux_mp4(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::TransportStream | SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
@@ -691,7 +693,7 @@ pub fn transcode(request: &mut EncodeRequest) -> R<String> {
         SourceKind::Mp4 => encode_movie(request),
         SourceKind::ProgramStream => encode_program_stream(request),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::TransportStream | SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
