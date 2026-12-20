@@ -1671,11 +1671,17 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
     Ok(Soundtrack::new(rate, channels, samples))
 }
 
-/// Write a wave file.
+/// Write a wave file. The destination has to read as a wave unless the
+/// caller has already chosen the format by name.
 pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
     if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
         return Err("Wave output requires a .wav destination".into());
     }
+    write_wave_to(path, track, format)
+}
+
+/// Write a wave file to a destination the caller has already named.
+pub fn write_wave_to(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
     let frames = track.frames();
     let stride = format.stride();
     let body_len = frames * track.channels * stride;

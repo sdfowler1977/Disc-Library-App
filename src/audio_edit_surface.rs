@@ -18,7 +18,7 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{Value, json};
 
-use crate::audio_mastering::{Soundtrack, WaveFormat, read_wave, write_wave};
+use crate::audio_mastering::{Soundtrack, WaveFormat, read_wave, write_wave, write_wave_to};
 use crate::audio_waveform_editor::{
     AacConfig, AudioBuffer, FadeCurve, FadeDirection, Mp3Cut, Mp3Frame, Mp4AudioTrack, Region,
     RingtoneSettings, RingtoneWindow, SilenceSettings, WaveformEditor, choose_ringtone_window,
@@ -583,7 +583,13 @@ fn write_output(request: &EditRequest, buffer: &AudioBuffer, format: OutputForma
                 OutputFormat::Wave32 => WaveFormat::Pcm32,
                 _ => WaveFormat::Float32,
             };
-            write_wave(path, &track, wave)?;
+            // A format the caller named by alias chooses the destination; a
+            // format read from the file name still has to read as a wave.
+            if request.output_format.is_some() {
+                write_wave_to(path, &track, wave)?;
+            } else {
+                write_wave(path, &track, wave)?;
+            }
             Ok(
                 json!({ "path": path.display().to_string(), "bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0) }),
             )
