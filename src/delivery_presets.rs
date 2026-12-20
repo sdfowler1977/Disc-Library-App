@@ -894,65 +894,19 @@ impl PresetCatalog {
     }
 }
 
-/// The presets the product publishes: one per delivery category, with the
-/// optical category carrying one preset per disc format.
+/// The presets the product publishes: the file deliveries carry the MP4
+/// shape the players and the networks expect, and the optical category
+/// carries one preset per disc format.
 ///
-/// The Archival Master holds a full picture at a mezzanine rate with a
-/// 24-bit five-channel soundtrack. Broadcast Mastering delivers a broadcast
-/// picture at the broadcast rate with a one-second picture group and a
-/// 24-bit stereo soundtrack. Web Streaming delivers a network picture with
-/// a two-second picture group and a stereo soundtrack. Mobile Playback
-/// delivers a small picture with a one-second picture group for touch
-/// seeking and a stereo soundtrack. The DVD preset delivers the picture
-/// rate, the codec and the soundtrack rate a DVD-Video title carries, and
-/// the Blu-ray preset the picture rate, the codec and the high-bitrate
-/// soundtrack a Blu-ray title carries. The Editing Intermediate delivers an
-/// all-intra picture: its picture group is one picture at the frame rate,
-/// so every picture is a key frame.
+/// Web Streaming delivers a network picture with a two-second picture
+/// group and a stereo soundtrack. Mobile Playback delivers a small picture
+/// with a one-second picture group for touch seeking and a stereo
+/// soundtrack. The DVD preset delivers the picture rate, the codec and the
+/// soundtrack rate a DVD-Video title carries, and the Blu-ray preset the
+/// picture rate, the codec and the high-bitrate soundtrack a Blu-ray title
+/// carries.
 fn builtins() -> Vec<DeliveryPreset> {
     vec![
-        DeliveryPreset {
-            id: "archival-master".to_owned(),
-            label: "Archival Master".to_owned(),
-            target: DeliveryTarget::File,
-            container: "mov".to_owned(),
-            video: VideoSpec {
-                width: 3_840,
-                height: 2_160,
-                frame_rate: FrameRate::new(24, 1),
-                codec: "hevc".to_owned(),
-                bitrate_bps: 160_000_000,
-                gop_seconds: 10.0,
-            },
-            audio: AudioSpec {
-                codec: "pcm".to_owned(),
-                channels: 6,
-                sample_rate_hz: 48_000,
-                // 24-bit, 48 kilohertz, five point one channels.
-                bitrate_bps: 6_912_000,
-            },
-        },
-        DeliveryPreset {
-            id: "broadcast-mastering".to_owned(),
-            label: "Broadcast Mastering".to_owned(),
-            target: DeliveryTarget::File,
-            container: "mxf".to_owned(),
-            video: VideoSpec {
-                width: 1_920,
-                height: 1_080,
-                frame_rate: FrameRate::new(25, 1),
-                codec: "mpeg2".to_owned(),
-                bitrate_bps: 50_000_000,
-                gop_seconds: 1.0,
-            },
-            audio: AudioSpec {
-                codec: "pcm".to_owned(),
-                channels: 2,
-                sample_rate_hz: 48_000,
-                // 24-bit, 48 kilohertz, stereo.
-                bitrate_bps: 2_304_000,
-            },
-        },
         DeliveryPreset {
             id: "web-streaming".to_owned(),
             label: "Web Streaming".to_owned(),
@@ -1032,30 +986,6 @@ fn builtins() -> Vec<DeliveryPreset> {
                 sample_rate_hz: 48_000,
                 // 24-bit, 48 kilohertz, five point one channels.
                 bitrate_bps: 5_760_000,
-            },
-        },
-        DeliveryPreset {
-            id: "editing-intermediate".to_owned(),
-            label: "Editing Intermediate".to_owned(),
-            target: DeliveryTarget::File,
-            container: "mov".to_owned(),
-            video: VideoSpec {
-                width: 1_920,
-                height: 1_080,
-                frame_rate: FrameRate::new(25, 1),
-                codec: "hevc".to_owned(),
-                bitrate_bps: 100_000_000,
-                // One picture at the frame rate: every picture is a key
-                // frame, which is what an intermediate for the edit suite
-                // carries.
-                gop_seconds: 0.04,
-            },
-            audio: AudioSpec {
-                codec: "pcm".to_owned(),
-                channels: 2,
-                sample_rate_hz: 48_000,
-                // 24-bit, 48 kilohertz, stereo.
-                bitrate_bps: 2_304_000,
             },
         },
     ]

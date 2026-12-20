@@ -89,6 +89,17 @@ impl Pixels {
         }
     }
 
+    /// The packed samples, when the picture is held packed.
+    ///
+    /// A picture that was taken on a scaled display arrives as four bytes
+    /// per pixel and is read one pixel at a time.
+    pub fn packed(&self) -> Option<&[u32]> {
+        match self {
+            Pixels::RedFirst(packed) => Some(packed),
+            Pixels::BlueFirst(_) => None,
+        }
+    }
+
     /// The address of the first byte of the picture's buffer.
     ///
     /// The address is where the decoder wrote the picture. A change in it
@@ -845,6 +856,17 @@ impl ViewportBridge {
     /// The tone map the picture is shown with.
     pub fn tone(&self) -> ToneMapPlan {
         self.tone
+    }
+
+    /// The picture that is on show, with the timestamp it arrived with.
+    ///
+    /// The picture is lent as it is, so the caller measures it without a
+    /// copy of it. A picture that was taken on a scaled display is not lent,
+    /// because it is not held packed.
+    pub fn latest_picture(&self) -> Option<(i64, Size, &[u32])> {
+        let frame = self.ring.latest()?;
+        let pixels = frame.pixels().packed()?;
+        Some((frame.timestamp_ms(), frame.size(), pixels))
     }
 
     /// Set the colour the picture carries and choose the tone map again.

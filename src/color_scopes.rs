@@ -2108,6 +2108,365 @@ where
 // The grading of a whole picture
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// The scopes a picture is measured and drawn with
+// ---------------------------------------------------------------------------
+
+/// The scope a picture is measured with.
+///
+/// The four scopes read a picture four ways: the parade reads the three
+/// channels side by side, the waveform reads the luma against time, the
+/// vectorscope reads the two difference signals against each other, and the
+/// histogram reads how the levels are spread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// The three channels of the picture side by side.
+    Parade,
+    /// The luma of the picture against time.
+    Waveform,
+    /// The two difference signals of the picture against each other.
+    Vectorscope,
+    /// The spread of the levels of the picture.
+    Histogram,
+}
+
+impl ScopeKind {
+    /// Every scope the product measures, in the order the surfaces show them.
+    pub fn all() -> [ScopeKind; 4] {
+        [
+            ScopeKind::Parade,
+            ScopeKind::Waveform,
+            ScopeKind::Vectorscope,
+            ScopeKind::Histogram,
+        ]
+    }
+
+    /// The stable identifier of the scope.
+    pub fn id(self) -> &'static str {
+        match self {
+            ScopeKind::Parade => "parade",
+            ScopeKind::Waveform => "waveform",
+            ScopeKind::Vectorscope => "vectorscope",
+            ScopeKind::Histogram => "histogram",
+        }
+    }
+
+    /// The name of the scope as it is shown.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScopeKind::Parade => "Parade",
+            ScopeKind::Waveform => "Waveform",
+            ScopeKind::Vectorscope => "Vectorscope",
+            ScopeKind::Histogram => "Histogram",
+        }
+    }
+
+    /// The name of the scope as it is shown on a narrow control.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ScopeKind::Parade => "Parade",
+            ScopeKind::Waveform => "Wave",
+            ScopeKind::Vectorscope => "Vector",
+            ScopeKind::Histogram => "Levels",
+        }
+    }
+
+    /// The scope an identifier or a name names, or None when no scope
+    /// carries it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let wanted = text.trim().to_ascii_lowercase();
+        ScopeKind::all()
+            .into_iter()
+            .find(|kind| kind.id() == wanted || kind.label().to_ascii_lowercase() == wanted)
+    }
+}
+
+/// The measurements of one scope.
+///
+/// The measurements are held in the shape the scope reads a picture in, so a
+/// renderer draws the scope without knowing how it was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scope {
+    /// The parade of the picture.
+    Parade(Parade),
+    /// The waveform of the picture.
+    Waveform(Waveform),
+    /// The vectorscope of the picture.
+    Vectorscope(Vectorscope),
+    /// The histogram of the picture.
+    Histogram(Histogram),
+}
+
+impl Scope {
+    /// The scope the measurements were taken with.
+    pub fn kind(&self) -> ScopeKind {
+        match self {
+            Scope::Parade(_) => ScopeKind::Parade,
+            Scope::Waveform(_) => ScopeKind::Waveform,
+            Scope::Vectorscope(_) => ScopeKind::Vectorscope,
+            Scope::Histogram(_) => ScopeKind::Histogram,
+        }
+    }
+}
+
+/// Measures a picture with the scope named.
+///
+/// `cells` is the number of cells along one edge of the vectorscope grid and
+/// `bins` is the number of bins along one axis of the histogram; neither
+/// scope uses the other number. `workers` of zero asks for the machine's
+/// core count.
+pub fn measure(
+    kind: ScopeKind,
+    frame: &Frame,
+    cells: usize,
+    bins: usize,
+    workers: usize,
+) -> R<Scope> {
+    Ok(match kind {
+        ScopeKind::Parade => Scope::Parade(measure_parade(frame, workers)),
+        ScopeKind::Waveform => Scope::Waveform(measure_waveform(frame, workers)),
+        ScopeKind::Vectorscope => Scope::Vectorscope(measure_vectorscope(frame, cells, workers)?),
+        ScopeKind::Histogram => Scope::Histogram(measure_histogram(frame, bins, workers)?),
+    })
+}
+
+/// The colour the surface of a scope is drawn on.
+const SCOPE_BACKGROUND: u32 = 0x0000_0000;
+/// The colour the grid of a scope is drawn in.
+const SCOPE_GRID: u32 = 0x0020_2820;
+/// The colour the parade draws the red channel in.
+const SCOPE_RED: u32 = 0x00E0_3030;
+/// The colour the parade draws the green channel in.
+const SCOPE_GREEN: u32 = 0x0030_E030;
+/// The colour the parade draws the blue channel in.
+const SCOPE_BLUE: u32 = 0x0030_60E0;
+/// The colour the waveform draws the luma in.
+const SCOPE_LUMA: u32 = 0x00C8_C8_C8;
+/// The colour the histogram draws the luma in.
+const SCOPE_HISTOGRAM_LUMA: u32 = 0x0050_5050;
+
+/// A surface a scope is drawn on.
+struct Surface {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+impl Surface {
+    fn new(width: usize, height: usize) -> Self {
+        Surface {
+            width,
+            height,
+            pixels: vec![SCOPE_BACKGROUND; width * height],
+        }
+    }
+
+    /// Paints one pixel.
+    fn put(&mut self, x: usize, y: usize, rgb: u32) {
+        if x < self.width && y < self.height {
+            self.pixels[y * self.width + x] = rgb;
+        }
+    }
+
+    /// Adds light to one pixel, so that a trace that crosses itself reads as
+    /// the brighter of the two.
+    fn add(&mut self, x: usize, y: usize, rgb: u32, amount: f64) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let index = y * self.width + x;
+        let current = self.pixels[index];
+        let mut out = 0u32;
+        for shift in [0u32, 8, 16] {
+            let held = ((current >> shift) & 0xFF) as f64;
+            let added = ((rgb >> shift) & 0xFF) as f64 * amount;
+            let value = (held + added).min(255.0).round() as u32;
+            out |= value << shift;
+        }
+        self.pixels[index] = out;
+    }
+
+    /// Draws a horizontal rule.
+    fn rule(&mut self, y: usize, rgb: u32) {
+        for x in 0..self.width {
+            self.put(x, y, rgb);
+        }
+    }
+
+    /// Draws a vertical rule.
+    fn column(&mut self, x: usize, rgb: u32) {
+        for y in 0..self.height {
+            self.put(x, y, rgb);
+        }
+    }
+}
+
+/// Draws a scope into a picture of the given size.
+///
+/// The pixels are the top-down zero padded red green blue the picture writer
+/// of the product takes. A surface of no width or no height draws nothing.
+pub fn render(scope: &Scope, width: usize, height: usize) -> Vec<u32> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut surface = Surface::new(width, height);
+    match scope {
+        Scope::Parade(parade) => draw_parade(&mut surface, parade),
+        Scope::Waveform(waveform) => draw_waveform(&mut surface, waveform),
+        Scope::Vectorscope(vectorscope) => draw_vectorscope(&mut surface, vectorscope),
+        Scope::Histogram(histogram) => draw_histogram(&mut surface, histogram),
+    }
+    surface.pixels
+}
+
+/// The row a sample of the range is drawn on, the highest sample at the top.
+fn scope_row(value: f64, height: usize) -> usize {
+    let unit = (value / PEAK as f64).clamp(0.0, 1.0);
+    (height.saturating_sub(1) as f64 * (1.0 - unit)).round() as usize
+}
+
+/// Draws the three channels of a picture side by side.
+fn draw_parade(surface: &mut Surface, parade: &Parade) {
+    let width = surface.width;
+    let height = surface.height;
+    let panel = width / 3;
+    // The grid of the legal range: the low edge, the middle and the high edge.
+    for edge in [VIDEO_LOW, MID_GREY, VIDEO_HIGH] {
+        let row = scope_row(edge * PEAK as f64, height);
+        surface.rule(row, SCOPE_GRID);
+    }
+    let channels: [(usize, &ChannelParade, u32); 3] = [
+        (0, &parade.red, SCOPE_RED),
+        (panel, &parade.green, SCOPE_GREEN),
+        (panel * 2, &parade.blue, SCOPE_BLUE),
+    ];
+    for (offset, channel, colour) in channels {
+        if offset >= width {
+            continue;
+        }
+        let panel_width = if offset + panel <= width { panel } else { width - offset };
+        if panel_width == 0 {
+            continue;
+        }
+        for trace in &channel.traces {
+            let x = offset + trace.column * panel_width / channel.traces.len().max(1);
+            let top = scope_row(trace.high as f64, height);
+            let bottom = scope_row(trace.low as f64, height);
+            for y in top..=bottom {
+                surface.add(x, y, colour, 1.0);
+            }
+        }
+        if offset > 0 {
+            surface.column(offset - 1, SCOPE_GRID);
+        }
+    }
+}
+
+/// Draws the luma of a picture against time.
+fn draw_waveform(surface: &mut Surface, waveform: &Waveform) {
+    let width = surface.width;
+    let height = surface.height;
+    for edge in [VIDEO_LOW, MID_GREY, VIDEO_HIGH] {
+        let row = scope_row(edge * PEAK as f64, height);
+        surface.rule(row, SCOPE_GRID);
+    }
+    for trace in &waveform.traces {
+        let x = trace.column * width / waveform.traces.len().max(1);
+        let top = scope_row(trace.high as f64, height);
+        let bottom = scope_row(trace.low as f64, height);
+        for y in top..=bottom {
+            surface.add(x, y, SCOPE_LUMA, 1.0);
+        }
+    }
+}
+
+/// Draws the two difference signals of a picture against each other.
+fn draw_vectorscope(surface: &mut Surface, vectorscope: &Vectorscope) {
+    let width = surface.width;
+    let height = surface.height;
+    let cells = vectorscope.cells.max(1);
+    // The square the difference signals live in is drawn in the middle of the
+    // surface, with the red primary to the right and the blue primary at the
+    // top, which is the way the plot reads.
+    let side = width.min(height);
+    let left = (width - side) / 2;
+    let top = (height - side) / 2;
+    for edge in 0..=side {
+        surface.put(left + edge, top, SCOPE_GRID);
+        surface.put(left + edge, top + side, SCOPE_GRID);
+        surface.put(left, top + edge, SCOPE_GRID);
+        surface.put(left + side, top + edge, SCOPE_GRID);
+    }
+    let peak = vectorscope.counts.iter().copied().max().unwrap_or(0).max(1);
+    for blue_cell in 0..cells {
+        for red_cell in 0..cells {
+            let held = vectorscope.counts[blue_cell * cells + red_cell];
+            if held == 0 {
+                continue;
+            }
+            // The brightness follows the square root of the count, so that a
+            // cell holding many samples does not swallow the plot.
+            let amount = (held as f64 / peak as f64).sqrt();
+            let cell_width = ((side * (red_cell + 1)) / cells - (side * red_cell) / cells).max(1);
+            let cell_height = ((side * (blue_cell + 1)) / cells - (side * blue_cell) / cells).max(1);
+            let x = left + (side * red_cell) / cells;
+            let y = top + side - (side * (blue_cell + 1)) / cells;
+            for dy in 0..cell_height {
+                for dx in 0..cell_width {
+                    surface.add(x + dx, y + dy, SCOPE_LUMA, amount);
+                }
+            }
+        }
+    }
+}
+
+/// Draws the spread of the levels of a picture.
+fn draw_histogram(surface: &mut Surface, histogram: &Histogram) {
+    let width = surface.width;
+    let height = surface.height;
+    let bins = histogram.bins.max(1);
+    let peak = histogram
+        .luma
+        .iter()
+        .chain(histogram.red.iter())
+        .chain(histogram.green.iter())
+        .chain(histogram.blue.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let baseline = height - 1;
+    surface.rule(baseline, SCOPE_GRID);
+    for bin in 0..bins {
+        let left = bin * width / bins;
+        let right = ((bin + 1) * width / bins).max(left + 1);
+        let luma = histogram.luma[bin] as f64 / peak as f64;
+        let red = histogram.red[bin] as f64 / peak as f64;
+        let green = histogram.green[bin] as f64 / peak as f64;
+        let blue = histogram.blue[bin] as f64 / peak as f64;
+        // The luma is drawn as the body of the column and the three channels
+        // are laid over it, so a column reads as the three channels it holds.
+        let body = ((baseline as f64) * luma).round() as usize;
+        for y in baseline.saturating_sub(body)..=baseline {
+            for x in left..right.min(width) {
+                surface.put(x, y, SCOPE_HISTOGRAM_LUMA);
+            }
+        }
+        for (amount, colour) in [
+            (red, SCOPE_RED),
+            (green, SCOPE_GREEN),
+            (blue, SCOPE_BLUE),
+        ] {
+            let bar = ((baseline as f64) * amount).round() as usize;
+            for y in baseline.saturating_sub(bar)..=baseline {
+                for x in left..right.min(width) {
+                    surface.add(x, y, colour, 1.0);
+                }
+            }
+        }
+    }
+}
+
 /// The grading of one picture, in the order the stages run.
 ///
 /// The three-way grading shapes the picture first, the tone curves shape it

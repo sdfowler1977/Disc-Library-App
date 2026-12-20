@@ -19,6 +19,31 @@ impl App {
     }
     fn draw_settings_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
         self.start_settings_accelerator_probe();
+        // The receipt of the delivery the window started arrives on its
+        // channel; reading it here reports the delivery on the status line
+        // and frees the Deliver button for the next one.
+        if let Some(rx) = &self.delivery_run {
+            let receipt = match rx.try_recv() {
+                Ok(receipt) => Some(receipt),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                    "The delivery stopped before reporting a receipt".to_string(),
+                )),
+            };
+            if let Some(receipt) = receipt {
+                self.delivery_run = None;
+                self.status = match receipt {
+                    Ok(value) => format!(
+                        "Delivered {} as the {} preset: {} pictures, {} sound tracks.",
+                        value["output"].as_str().unwrap_or_default(),
+                        value["preset"].as_str().unwrap_or_default(),
+                        value["picture"]["frames"].as_u64().unwrap_or(0),
+                        value["sound"]["tracks"].as_u64().unwrap_or(0),
+                    ),
+                    Err(e) => format!("Delivery refused: {e}"),
+                };
+            }
+        }
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
             let a = self.cfg.data();
@@ -255,6 +280,92 @@ impl App {
                 &format!("grain:{value}"), label,
                 if self.edit.extra.denoise_grain_mode == *value { 2 } else { 0 });
         }
+        // The delivery presets: the preset that is chosen, the size of the
+        // delivery and the verdict of the compatibility check. The size and
+        // the verdict are read from the delivery engine, the same engine the
+        // command line and the served session measure a delivery with. The
+        // section sits under the grain controls and carries the verdict with
+        // the reason it was refused, so the whole section stays inside the
+        // panel at the size of the reference window.
+        let delivery_top = top + 386;
+        if delivery_top + 94 <= bottom - 96 {
+            c.txt(x2, delivery_top, sw2, "Delivery", 15, true, WHITE);
+            let catalog = crate::delivery_report::catalog();
+            for (index, preset) in catalog.presets().iter().enumerate() {
+                self.btn(
+                    c,
+                    x2 + (index % 4) as i32 * 126,
+                    delivery_top + 22 + (index / 4) as i32 * 32,
+                    122,
+                    28,
+                    &format!("delivery:{}", preset.id),
+                    &preset.label,
+                    if self.delivery_preset == preset.id { 2 } else { 0 },
+                );
+            }
+            match crate::delivery_report::delivery_of(
+                &catalog,
+                &self.delivery_preset,
+                self.delivery_duration,
+            ) {
+                Ok((estimate, compatibility)) => {
+                    c.txt(
+                        x2,
+                        delivery_top + 56,
+                        sw2,
+                        &format!(
+                            "{}  /  {}  /  {} s of program",
+                            self.delivery_preset,
+                            size_text(estimate.total_bytes),
+                            self.delivery_duration
+                        ),
+                        14,
+                        false,
+                        WHITE,
+                    );
+                    let failed = compatibility.checks.iter().find(|check| !check.compatible);
+                    let verdict = match failed {
+                        Some(check) => {
+                            format!("The target does not carry this delivery: {}", check.detail)
+                        }
+                        None => "The target carries this delivery.".to_string(),
+                    };
+                    c.txt(
+                        x2,
+                        delivery_top + 74,
+                        sw2 - 140,
+                        &verdict,
+                        13,
+                        false,
+                        if compatibility.compatible { GREEN } else { AMBER },
+                    );
+                    // The button that makes the delivery: the selected movie
+                    // is rendered by the same engine the command line and the
+                    // served session use, and the finished file is read back
+                    // before it is called done. The button is held out while
+                    // a delivery is already running.
+                    self.btn(
+                        c,
+                        x2 + sw2 - 132,
+                        delivery_top + 66,
+                        132,
+                        28,
+                        if self.delivery_run.is_some() {
+                            ""
+                        } else {
+                            "delivery_execute"
+                        },
+                        if self.delivery_run.is_some() {
+                            "Delivering…"
+                        } else {
+                            "Deliver"
+                        },
+                        1,
+                    );
+                }
+                Err(e) => c.txt(x2, delivery_top + 56, sw2, &e, 13, false, AMBER),
+            }
+        }
         // Footer: revert, export and save the pending settings.
         self.btn(c, 24, bottom - 60, 89, 40, "reset", "Reset", 0);
         self.btn(c, 122, bottom - 60, 92, 40, "export", design::EXPORT, 0);
@@ -268,5 +379,21 @@ impl App {
             if active > 0 { "Job running" } else { design::APPLY },
             1,
         );
+    }
+}
+
+/// A size in bytes, as the window shows it.
+fn size_text(value: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut size = value as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value} bytes")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
     }
 }

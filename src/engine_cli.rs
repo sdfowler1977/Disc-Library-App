@@ -2738,18 +2738,24 @@ fn remove_unified_overrides(document: &mut Value) {
 
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     use crate::settings_registry::SettingsRegistry;
+    // The program's layers: the environment and the configuration file are
+    // read the way every other surface reads them, and the saved document
+    // layers the values the user chose over them.
+    let mut settings = SettingsRegistry::for_program(&crate::queue::home());
     let path = crate::queue::home().join("studio.json");
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let mut document: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
-            SettingsRegistry::from_json_value(&document)
-                .map_err(|e| format!("{}: {e}", path.display()))
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+            settings
+                .absorb_saved(&document)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     }
+    Ok(settings)
 }
 
 // Consult the unified picture store only for requested values. An invalid

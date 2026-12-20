@@ -18,5 +18,7 @@ pub mod motion_graphics;
 pub mod audio_restoration;
 pub mod render_queue;
 pub mod denoise_grain;
+pub mod color_scopes;
+pub mod delivery_presets;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

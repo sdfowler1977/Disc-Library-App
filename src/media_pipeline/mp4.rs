@@ -942,6 +942,23 @@ fn build_ftyp() -> Vec<u8> {
 }
 
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
+/// The three letters of the language a track header names.
+///
+/// A track header holds the code as three five-bit values over the letters,
+/// the way the code is written into the file, so a code that holds no
+/// letters reads as the unknown code.
+fn unpack_iso639_2(code: u16) -> [u8; 3] {
+    let letter = |shift: u16| -> u8 {
+        let value = (code >> shift) & 0x1F;
+        if (1..=26).contains(&value) {
+            value as u8 + b'a' - 1
+        } else {
+            b'u'
+        }
+    };
+    [letter(10), letter(5), letter(0)]
+}
+
 fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
     let norm = |b: u8| -> u16 {
@@ -1133,6 +1150,10 @@ pub struct Mp4Track {
     pub avcc_record: Vec<u8>,
     pub audio_specific_config: [u8; 2],
     pub is_ac3: bool,
+    /// The language the track header names, as three lowercase letters.
+    pub language: [u8; 3],
+    /// The name the track header carries, or the empty name when it has none.
+    pub name: String,
     pub timescale: u32,
     pub sample_delta: u32,
     /// The length of the track in the units of its clock.
@@ -1254,6 +1275,15 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let mut handler = [0u8; 4];
     let hdlr = find_box(mdia, b"hdlr")?;
     handler.copy_from_slice(&hdlr[8..12]);
+    // The name of the track sits after the twelve reserved bytes of the
+    // handler header, and the file ends it with a null byte.
+    let name = match hdlr.get(24..) {
+        Some(bytes) => {
+            let end = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        }
+        None => String::new(),
+    };
     let mdhd = find_box(mdia, b"mdhd")?;
     let mdhd_version = mdhd[0];
     let (timescale, _duration) = if mdhd_version == 1 {
@@ -1269,6 +1299,11 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64,
         )
     };
+    let language = unpack_iso639_2(if mdhd_version == 1 {
+        u16::from_be_bytes([mdhd[32], mdhd[33]])
+    } else {
+        u16::from_be_bytes([mdhd[20], mdhd[21]])
+    });
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
@@ -1431,6 +1466,8 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         avcc_record,
         audio_specific_config,
         is_ac3,
+        language,
+        name,
         timescale,
         sample_delta,
         duration_ticks,

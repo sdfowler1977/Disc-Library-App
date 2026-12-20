@@ -12,9 +12,6 @@
 //! and the compatibility estimator is proved to report every published
 //! limit in both directions.
 
-#[path = "../src/delivery_presets.rs"]
-mod delivery_presets;
-
 // The product's own metadata rule, included by path exactly as the sibling
 // interchange test includes it: the export must obey the playback-only rule
 // the product enforces on every file it writes, and the export's free text
@@ -25,6 +22,12 @@ mod types;
 #[path = "../src/media_pipeline/metadata.rs"]
 mod metadata;
 
+// The delivery preset catalog is a module of the product itself. The library
+// crate keeps the small shared engines only, so the test includes the module
+// by path the way it includes the metadata rule above.
+#[path = "../src/delivery_presets.rs"]
+mod delivery_presets;
+
 use delivery_presets::{
     compatibility, estimate, AudioSpec, CompatibilityCheck, CompatibilityReport, DeliveryPreset,
     DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec,
@@ -32,16 +35,14 @@ use delivery_presets::{
 use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
 
-/// The seven published presets, in catalog order: one per delivery
-/// category, with the optical category carrying one preset per disc format.
-const PUBLISHED: [(&str, &str); 7] = [
-    ("archival-master", "Archival Master"),
-    ("broadcast-mastering", "Broadcast Mastering"),
+/// The four published presets, in catalog order: the file deliveries carry
+/// the MP4 shape, with the optical category carrying one preset per disc
+/// format.
+const PUBLISHED: [(&str, &str); 4] = [
     ("web-streaming", "Web Streaming"),
     ("mobile-playback", "Mobile Playback"),
     ("optical-dvd", "Optical Disc DVD"),
     ("optical-bluray", "Optical Disc Blu-ray"),
-    ("editing-intermediate", "Editing Intermediate"),
 ];
 
 /// Build one valid preset of the shape the catalog carries, with the given
@@ -436,7 +437,7 @@ fn the_compatibility_estimator_reports_every_published_limit() {
     assert!(group.compatible);
     assert!(group.detail.contains("no picture group limit"), "{}", group.detail);
     // A file target publishes no limit on any field.
-    let archival = catalog.get("archival-master").expect("the preset").clone();
+    let archival = catalog.get("web-streaming").expect("the preset").clone();
     let report = compatibility(&archival, &estimate(&archival, 100.0).expect("the estimate"));
     assert!(report.compatible);
     assert_eq!(report.checks.len(), 9);

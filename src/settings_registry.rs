@@ -7,7 +7,7 @@
 //!
 //! # The layers
 //!
-//! A value can come from seven places. They are ordered, and the highest
+//! A value can come from nine places. They are ordered, and the highest
 //! layer that holds a value for a key wins:
 //!
 //! 1. the built-in default,
@@ -16,7 +16,15 @@
 //! 4. a deterministic recommendation,
 //! 5. a proposal from the assistant,
 //! 6. a user override,
-//! 7. a value the command line or a served session set.
+//! 7. a value a configuration file holds,
+//! 8. a value an environment variable holds,
+//! 9. a value the command line or a served session set.
+//!
+//! The layers above the user override are the ones that stand outside the
+//! program: a configuration file is read at startup, an environment variable
+//! is set for one run, and the command line names one run outright. That is
+//! why they outrank the choice the user made in the window: a run that was
+//! asked for outright keeps the value it was asked for.
 //!
 //! The proposal layer is the one exception. A proposal is staged for the user
 //! to look at and is never the value the program runs with: the assistant
@@ -254,6 +262,10 @@ pub enum Origin {
     AiProposal,
     /// A value the user chose.
     UserOverride,
+    /// A value a configuration file holds.
+    ConfigFile,
+    /// A value an environment variable holds.
+    Environment,
     /// A value the command line or a served session set.
     CliOrServeSession,
 }
@@ -268,6 +280,8 @@ impl Origin {
             Origin::DeterministicRecommendation => "recommendation",
             Origin::AiProposal => "proposal",
             Origin::UserOverride => "user override",
+            Origin::ConfigFile => "config file",
+            Origin::Environment => "environment",
             Origin::CliOrServeSession => "session",
         }
     }
@@ -1439,9 +1453,118 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // The scope engine: the picture measurements the window draws.
+        descriptor(
+            "scope.kind",
+            "Scope shown",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("waveform".to_owned()),
+            Rule::Choice(&["parade", "waveform", "vectorscope", "histogram"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "scope.workers",
+            "Scope workers",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "scope.cells",
+            "Vectorscope cells",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(64),
+            Rule::Positive,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "scope.bins",
+            "Histogram bins",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(256),
+            Rule::Positive,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "scope.width",
+            "Scope width",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(640),
+            Rule::Positive,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "scope.height",
+            "Scope height",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(360),
+            Rule::Positive,
+            BOTH_MODES,
+            3,
+        ),
+        // The delivery presets: the deliveries the program publishes and
+        // measures.
+        descriptor(
+            "delivery.preset",
+            "Delivery preset",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("web-streaming".to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "delivery.duration",
+            "Delivery length",
+            ValueType::Float,
+            Unit::Seconds,
+            SettingValue::Float(60.0),
+            Rule::Positive,
+            BOTH_MODES,
+            3,
+        ),
     ];
     studio_entries(&mut entries);
     entries
+}
+
+/// The environment variable a setting reads, when it reads one.
+///
+/// A setting that is not named here reads no environment variable, and the
+/// environment never carries a value for it.
+fn environment_variable(key: &str) -> Option<&'static str> {
+    match key {
+        "scope.kind" => Some("DISC_SCOPE_KIND"),
+        "scope.workers" => Some("DISC_SCOPE_WORKERS"),
+        "scope.cells" => Some("DISC_SCOPE_CELLS"),
+        "scope.bins" => Some("DISC_SCOPE_BINS"),
+        "scope.width" => Some("DISC_SCOPE_WIDTH"),
+        "scope.height" => Some("DISC_SCOPE_HEIGHT"),
+        "delivery.preset" => Some("DISC_DELIVERY_PRESET"),
+        "delivery.duration" => Some("DISC_DELIVERY_DURATION"),
+        _ => None,
+    }
+}
+
+/// The file the configuration layer is read from.
+///
+/// The file lives beside the program's other settings files and holds one
+/// `name=value` line per setting.
+pub fn configuration_file_path(home_dir: &Path) -> std::path::PathBuf {
+    home_dir.join("scopes.txt")
 }
 
 /// The values each mode starts from. A preset sits above a saved profile and
@@ -1487,6 +1610,8 @@ pub struct SettingsRegistry {
     recommendations: BTreeMap<String, SettingValue>,
     proposals: BTreeMap<String, SettingValue>,
     overrides: BTreeMap<String, SettingValue>,
+    config: BTreeMap<String, SettingValue>,
+    environment: BTreeMap<String, SettingValue>,
     session: BTreeMap<String, SettingValue>,
 }
 
@@ -1507,6 +1632,8 @@ impl SettingsRegistry {
             recommendations: BTreeMap::new(),
             proposals: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            config: BTreeMap::new(),
+            environment: BTreeMap::new(),
             session: BTreeMap::new(),
         }
     }
@@ -1528,6 +1655,8 @@ impl SettingsRegistry {
             recommendations: BTreeMap::new(),
             proposals: BTreeMap::new(),
             overrides: BTreeMap::new(),
+            config: BTreeMap::new(),
+            environment: BTreeMap::new(),
             session: BTreeMap::new(),
         }
     }
@@ -1583,6 +1712,12 @@ impl SettingsRegistry {
         let descriptor = self.descriptor(key)?;
         if let Some(value) = self.session.get(key) {
             return Some((value.clone(), Origin::CliOrServeSession));
+        }
+        if let Some(value) = self.environment.get(key) {
+            return Some((value.clone(), Origin::Environment));
+        }
+        if let Some(value) = self.config.get(key) {
+            return Some((value.clone(), Origin::ConfigFile));
         }
         if let Some(value) = self.overrides.get(key) {
             return Some((value.clone(), Origin::UserOverride));
@@ -1784,6 +1919,119 @@ impl SettingsRegistry {
         Ok(())
     }
 
+    /// Read the environment layer.
+    ///
+    /// Every setting that names an environment variable takes the variable's
+    /// value when the variable holds one. A value that is not the kind the
+    /// setting holds, or that breaks the rule the setting carries, is
+    /// refused with the reason and the layer keeps what it had.
+    pub fn read_environment(&mut self) -> Vec<RegistryError> {
+        let mut refused = Vec::new();
+        for descriptor in self.descriptors.clone() {
+            let Some(variable) = environment_variable(descriptor.key) else {
+                continue;
+            };
+            let Ok(raw) = std::env::var(variable) else {
+                continue;
+            };
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = parse_text_value(descriptor.kind, raw.trim()) else {
+                refused.push(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: format!("the environment variable {variable} does not hold a value of that kind"),
+                });
+                continue;
+            };
+            if let Err(reason) = descriptor.rule.check(descriptor.kind, &value) {
+                refused.push(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: format!("the environment variable {variable} breaks the rule: {reason}"),
+                });
+                continue;
+            }
+            self.environment.insert(descriptor.key.to_owned(), value);
+        }
+        refused
+    }
+
+    /// Read the configuration file layer.
+    ///
+    /// The file holds one `name=value` line per setting, and a line that
+    /// starts with `#` is a comment. A name the inventory does not know, a
+    /// value that is not the kind the setting holds and a value that breaks
+    /// the rule the setting carries are all refused with the reason; the rest
+    /// of the file is read.
+    pub fn read_config_file(&mut self, path: &Path) -> Vec<RegistryError> {
+        let mut refused = Vec::new();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return refused;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, raw)) = line.split_once('=') else {
+                refused.push(RegistryError::Malformed {
+                    reason: format!("the line {line:?} in the configuration file is not name=value"),
+                });
+                continue;
+            };
+            let name = name.trim();
+            let Some(descriptor) = self.descriptor(name) else {
+                refused.push(RegistryError::UnknownKey {
+                    key: name.to_owned(),
+                });
+                continue;
+            };
+            let raw = raw.trim();
+            let Ok(value) = parse_text_value(descriptor.kind, raw) else {
+                refused.push(RegistryError::Refused {
+                    key: name.to_owned(),
+                    reason: "the configuration file does not hold a value of that kind".to_owned(),
+                });
+                continue;
+            };
+            if let Err(reason) = descriptor.rule.check(descriptor.kind, &value) {
+                refused.push(RegistryError::Refused {
+                    key: name.to_owned(),
+                    reason: format!("the configuration file breaks the rule: {reason}"),
+                });
+                continue;
+            }
+            self.config.insert(name.to_owned(), value);
+        }
+        refused
+    }
+
+    /// The registry the program runs with.
+    ///
+    /// It holds the built-in inventory, the environment layer and the
+    /// configuration file layer the program's home directory holds. The
+    /// values the user chose in the window are read in on top of it.
+    pub fn for_program(home_dir: &Path) -> SettingsRegistry {
+        let mut registry = SettingsRegistry::new();
+        registry.read_environment();
+        registry.read_config_file(&configuration_file_path(home_dir));
+        registry
+    }
+
+    /// Every setting, as the command line and the served session print it.
+    pub fn describe_json(&self) -> Value {
+        json!(self
+            .describe()
+            .iter()
+            .map(view_to_json)
+            .collect::<Vec<_>>())
+    }
+
+    /// One setting, as the command line and the served session print it.
+    pub fn view_json(&self, key: &str) -> Result<Value, String> {
+        self.view(key).map(|view| view_to_json(&view)).map_err(|e| e.to_string())
+    }
+
     /// Put a value into a layer without the check on the running mode. A
     /// saved document holds the values of every mode, so it is read back the
     /// way it was written.
@@ -1803,6 +2051,12 @@ impl SettingsRegistry {
             }
             Origin::UserOverride => {
                 self.overrides.insert(key.to_owned(), value);
+            }
+            Origin::ConfigFile => {
+                self.config.insert(key.to_owned(), value);
+            }
+            Origin::Environment => {
+                self.environment.insert(key.to_owned(), value);
             }
             Origin::CliOrServeSession => {
                 self.session.insert(key.to_owned(), value);
@@ -1977,6 +2231,8 @@ impl SettingsRegistry {
             ("recommendation".to_owned(), &self.recommendations),
             ("proposal".to_owned(), &self.proposals),
             ("override".to_owned(), &self.overrides),
+            ("config file".to_owned(), &self.config),
+            ("environment".to_owned(), &self.environment),
             ("session".to_owned(), &self.session),
         ];
         for (mode, preset) in &self.presets {
@@ -2043,12 +2299,24 @@ impl SettingsRegistry {
 
     /// Read a registry from a document.
     pub fn from_json_value(document: &Value) -> Result<Self, RegistryError> {
+        let mut registry = SettingsRegistry::new();
+        registry.absorb_saved(document)?;
+        Ok(registry)
+    }
+
+    /// Layer a saved document over the registry the program already holds.
+    ///
+    /// The saved document carries the running mode, the saved profile, the
+    /// user overrides and the staged proposals. The environment and the
+    /// configuration file layers the registry already holds are left
+    /// untouched: the saved values take their own layers, and the registry
+    /// resolves the layers in the order it holds them.
+    pub fn absorb_saved(&mut self, document: &Value) -> Result<(), RegistryError> {
         let object = document
             .as_object()
             .ok_or_else(|| RegistryError::Malformed {
                 reason: "the document is not an object".to_owned(),
             })?;
-        let mut registry = SettingsRegistry::new();
 
         // The running mode. The earlier builds saved it under another name
         // and under another name for the professional mode; both are read
@@ -2064,7 +2332,7 @@ impl SettingsRegistry {
             let mode = Mode::parse(text).ok_or_else(|| RegistryError::Malformed {
                 reason: format!("the saved capture mode {text:?} is not a mode this program knows"),
             })?;
-            registry.set_mode(mode);
+            self.set_mode(mode);
         }
 
         for (section, origin) in [
@@ -2079,14 +2347,14 @@ impl SettingsRegistry {
             })?;
             for (key, value) in values {
                 let key = canonical_key(key);
-                let descriptor = registry
+                let descriptor = self
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
                 let parsed = SettingValue::from_json(value, descriptor.kind)?;
-                registry.check_value(descriptor, &parsed)?;
-                registry.write_layer(key, parsed, origin);
+                self.check_value(descriptor, &parsed)?;
+                self.write_layer(key, parsed, origin);
             }
         }
 
@@ -2096,18 +2364,18 @@ impl SettingsRegistry {
             })?;
             for (key, value) in values {
                 let key = canonical_key(key);
-                let descriptor = registry
+                let descriptor = self
                     .descriptor(key)
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
                 let parsed = SettingValue::from_json(value, descriptor.kind)?;
-                registry.check_value(descriptor, &parsed)?;
-                registry.proposals.insert(key.to_owned(), parsed);
+                self.check_value(descriptor, &parsed)?;
+                self.proposals.insert(key.to_owned(), parsed);
             }
         }
 
-        Ok(registry)
+        Ok(())
     }
 
     /// Read a registry from a file.
@@ -2244,6 +2512,20 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
     }
 }
 
+impl CliOutcome {
+    /// The answer as the command line prints it.
+    pub fn to_json(&self) -> Value {
+        match self {
+            CliOutcome::Described(views) => json!({
+                "settings": views.iter().map(view_to_json).collect::<Vec<_>>(),
+                "count": views.len(),
+            }),
+            CliOutcome::Got(view) | CliOutcome::Set(view) => view_to_json(view),
+            CliOutcome::Failed(reason) => json!({"ok": false, "error": reason}),
+        }
+    }
+}
+
 /// The JSON one setting is described by.
 pub fn view_to_json(view: &SettingView) -> Value {
     json!({
@@ -2263,17 +2545,28 @@ pub fn view_to_json(view: &SettingView) -> Value {
 /// Answer a request about the settings.
 ///
 /// The request names a method and, where the method needs one, a key and a
-/// value. The answer holds `ok` and either a result or the reason the
-/// request was refused.
-pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
-    let parsed: Value = match serde_json::from_str(request) {
-        Ok(value) => value,
-        Err(e) => return rpc_error(&format!("the request is not a settings request: {e}")),
+/// value. The value is carried as the text the reader typed, or as the
+/// typed value itself. The answer holds the result the method produced; a
+/// request that was refused carries the reason it was refused.
+pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &Value) -> Result<Value, String> {
+    let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let key = request.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = || {
+        registry
+            .descriptor(key)
+            .map(|descriptor| descriptor.kind)
+            .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())
     };
-    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
-
-    let result: Result<Value, String> = match method {
+    let value = |kind: ValueType| -> Result<SettingValue, String> {
+        let raw = request
+            .get("value")
+            .ok_or_else(|| "the request needs a value".to_owned())?;
+        match raw {
+            Value::String(text) => parse_text_value(kind, text),
+            typed => SettingValue::from_json(typed, kind).map_err(|e| e.to_string()),
+        }
+    };
+    match method {
         "settings.describe" => Ok(json!(registry
             .describe()
             .iter()
@@ -2283,60 +2576,43 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             .view(key)
             .map(|view| view_to_json(&view))
             .map_err(|e| e.to_string()),
-        "settings.set" => (|| -> Result<Value, String> {
-            let kind = registry
-                .descriptor(key)
-                .map(|d| d.kind)
-                .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
-            let value = parsed
-                .get("value")
-                .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+        "settings.set" => {
+            let kind = kind()?;
+            let value = value(kind)?;
             registry
-                .set(key, value, Origin::UserOverride)
+                .set(key, value, Origin::CliOrServeSession)
                 .map_err(|e| e.to_string())?;
             registry
                 .view(key)
                 .map(|view| view_to_json(&view))
                 .map_err(|e| e.to_string())
-        })(),
-        "settings.propose" => (|| -> Result<Value, String> {
-            let kind = registry
-                .descriptor(key)
-                .map(|d| d.kind)
-                .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
-            let value = parsed
-                .get("value")
-                .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+        }
+        "settings.propose" => {
+            let kind = kind()?;
+            let value = value(kind)?;
             registry
                 .stage_ai_proposal(key, value)
                 .map_err(|e| e.to_string())?;
-            Ok(json!(key))
-        })(),
-        "settings.accept" => registry
-            .accept_ai_proposal(key)
-            .map(|_| json!(key))
-            .map_err(|e| e.to_string()),
+            registry
+                .view(key)
+                .map(|view| view_to_json(&view))
+                .map_err(|e| e.to_string())
+        }
+        "settings.accept" => {
+            registry.accept_ai_proposal(key).map_err(|e| e.to_string())?;
+            registry
+                .view(key)
+                .map(|view| view_to_json(&view))
+                .map_err(|e| e.to_string())
+        }
         "settings.audit" => Ok(json!(registry
             .audit()
             .iter()
-            .map(|f| json!({"key": f.key, "reason": f.reason}))
+            .map(|finding| json!({"key": finding.key, "reason": finding.reason}))
             .collect::<Vec<_>>())),
         other => Err(format!("the settings request does not know {other:?}")),
-    };
-
-    match result {
-        Ok(value) => json!({"ok": true, "result": value}).to_string(),
-        Err(reason) => rpc_error(&reason),
     }
 }
-
-/// The answer to a request that was refused.
-fn rpc_error(reason: &str) -> String {
-    json!({"ok": false, "error": reason}).to_string()
-}
-
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[

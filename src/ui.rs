@@ -86,6 +86,26 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    /// The scope controls of the studio, held by the timeline scopes widget.
+    scopes: crate::dazzle_studio_mixer_widgets::TimelineScopes,
+    /// The scope the window draws.
+    scope_kind: crate::color_scopes::ScopeKind,
+    /// The scope that was drawn last, the size it was drawn at and the
+    /// picture it was measured on.
+    scope_picture: Vec<u32>,
+    scope_size: (usize, usize),
+    scope_timestamp: i64,
+    /// How the scope engine measures: the workers, the grid and the bins.
+    scope_workers: usize,
+    scope_cells: usize,
+    scope_bins: usize,
+    /// The delivery preset the window offers.
+    delivery_preset: String,
+    /// The length of the program the delivery is measured over.
+    delivery_duration: f64,
+    /// The delivery the window is making, with the channel its receipt
+    /// arrives on. Only one delivery runs at a time.
+    delivery_run: Option<Receiver<Result<serde_json::Value, String>>>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
@@ -152,7 +172,51 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            scopes: crate::dazzle_studio_mixer_widgets::TimelineScopes::new(),
+            scope_kind: crate::color_scopes::ScopeKind::Parade,
+            scope_picture: Vec::new(),
+            scope_size: (0, 0),
+            scope_timestamp: -1,
+            scope_workers: 0,
+            scope_cells: 64,
+            scope_bins: 256,
+            delivery_preset: "web-streaming".into(),
+            delivery_duration: 60.0,
+            delivery_run: None,
         };
+        // The scope and the delivery settings the program runs with, read
+        // from the settings registry. The window, the command line and the
+        // served session read the same settings the same way.
+        let registry = crate::settings_registry::SettingsRegistry::for_program(&home());
+        if let Some(kind) = registry
+            .get_text("scope.kind")
+            .ok()
+            .and_then(|text| crate::color_scopes::ScopeKind::parse(&text))
+        {
+            a.scope_kind = kind;
+        }
+        if let Ok(workers) = registry.get_int("scope.workers") {
+            a.scope_workers = workers.max(0) as usize;
+        }
+        if let Ok(cells) = registry.get_int("scope.cells") {
+            a.scope_cells = cells.max(1) as usize;
+        }
+        if let Ok(bins) = registry.get_int("scope.bins") {
+            a.scope_bins = bins.max(1) as usize;
+        }
+        if let Ok(preset) = registry.get_text("delivery.preset") {
+            if !preset.is_empty() {
+                a.delivery_preset = preset;
+            }
+        }
+        if let Ok(seconds) = registry.get_float("delivery.duration") {
+            if seconds > 0.0 {
+                a.delivery_duration = seconds;
+            }
+        }
+        if let Err(reason) = a.set_scope_kind(a.scope_kind) {
+            a.status = reason;
+        }
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
         }
@@ -160,8 +224,52 @@ impl App {
         a.connect();
         a
     }
-    fn connect(&mut self) {
-        if self.search != self.cfg.watch {
+    /// The scope the window draws, held by the timeline scopes widget.
+    ///
+    /// The widget carries one scope at a time, so the kind that is chosen
+    /// turns the scope it names on and the others off. The parade, the
+    /// vectorscope and the histogram are the controls of the professional
+    /// mode; the waveform is carried in both modes. Leaving the professional
+    /// mode puts the scopes of that mode out while the mode still carries
+    /// them, so the basic mode is left with the scopes it carries.
+    fn set_scope_kind(&mut self, kind: crate::color_scopes::ScopeKind) -> Result<(), String> {
+        use crate::color_scopes::ScopeKind;
+        use crate::dazzle_studio_mixer_widgets::{StudioMode, TimelineError};
+        if !self.adv_open {
+            for scope in professional_scopes() {
+                if scope_carried(&self.scopes, scope) {
+                    let _ = set_scope_carried(&mut self.scopes, scope, false);
+                }
+            }
+        }
+        self.scopes.set_mode(if self.adv_open {
+            StudioMode::Professional
+        } else {
+            StudioMode::Basic
+        });
+        for scope in ScopeKind::all() {
+            if scope == kind {
+                continue;
+            }
+            if scope_carried(&self.scopes, scope) {
+                let _ = set_scope_carried(&mut self.scopes, scope, false);
+            }
+        }
+        let refusal = set_scope_carried(&mut self.scopes, kind, true).err();
+        if let Some(refusal) = refusal {
+            return Err(match refusal {
+                TimelineError::RequiresProfessionalMode { control } => format!(
+                    "The {control} scope is a control of the professional mode. Open the Professional toggle in Settings to use it."
+                ),
+                other => format!("{other:?}"),
+            });
+        }
+        self.scope_kind = kind;
+        // The scope is measured again on the next picture.
+        self.scope_timestamp = -1;
+        Ok(())
+    }
+    fn connect(&mut self) {        if self.search != self.cfg.watch {
             self.watch_live.store(false, Ordering::Relaxed);
             self.watch_live = Arc::new(AtomicBool::new(true));
             self.search = self.cfg.watch.clone();
@@ -1027,6 +1135,64 @@ impl App {
             self.draw_advanced(c, w, h)
         }
     }
+}
+
+/// The scope a declared toggle field names.
+fn scope_of_field(field: &str) -> Option<crate::color_scopes::ScopeKind> {
+    use crate::color_scopes::ScopeKind;
+    match field {
+        "scope_waveform" => Some(ScopeKind::Waveform),
+        "scope_rgb_parade" => Some(ScopeKind::Parade),
+        "scope_vectorscope" => Some(ScopeKind::Vectorscope),
+        "scope_histogram" => Some(ScopeKind::Histogram),
+        _ => None,
+    }
+}
+
+/// Whether the timeline scopes widget carries the scope.
+fn scope_carried(
+    scopes: &crate::dazzle_studio_mixer_widgets::TimelineScopes,
+    kind: crate::color_scopes::ScopeKind,
+) -> bool {
+    use crate::color_scopes::ScopeKind;
+    match kind {
+        ScopeKind::Waveform => scopes.scope_waveform(),
+        ScopeKind::Parade => scopes.scope_rgb_parade(),
+        ScopeKind::Vectorscope => scopes.scope_vectorscope(),
+        ScopeKind::Histogram => scopes.scope_histogram(),
+    }
+}
+
+/// Turn the scope on or off in the timeline scopes widget.
+///
+/// The widget is the authority: the scopes of the professional mode are
+/// refused in the basic mode, and the refusal names the control that was
+/// refused.
+fn set_scope_carried(
+    scopes: &mut crate::dazzle_studio_mixer_widgets::TimelineScopes,
+    kind: crate::color_scopes::ScopeKind,
+    on: bool,
+) -> Result<(), crate::dazzle_studio_mixer_widgets::TimelineError> {
+    use crate::color_scopes::ScopeKind;
+    match kind {
+        ScopeKind::Waveform => {
+            scopes.set_scope_waveform(on);
+            Ok(())
+        }
+        ScopeKind::Parade => scopes.set_scope_rgb_parade(on),
+        ScopeKind::Vectorscope => scopes.set_scope_vectorscope(on),
+        ScopeKind::Histogram => scopes.set_scope_histogram(on),
+    }
+}
+
+/// The scopes the professional mode carries.
+fn professional_scopes() -> [crate::color_scopes::ScopeKind; 3] {
+    use crate::color_scopes::ScopeKind;
+    [
+        ScopeKind::Parade,
+        ScopeKind::Vectorscope,
+        ScopeKind::Histogram,
+    ]
 }
 include!("dialogs.rs");
 include!("overrides_ui.rs");

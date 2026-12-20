@@ -872,13 +872,12 @@ fn collect_rs_named(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 
 /// Product string literals that legitimately carry a version number: the
 /// queue.rs test assertion messages that name the 0.4.41 default baseline, the
-/// ffconcat file format declaration, and the build script's internal build
-/// identifier definition (the single source of the version).
+/// ffconcat file format declaration, and the widget binding's label-rule test
+/// vectors.
 const VERSION_ALLOWLIST: &[&str] = &[
     "0.4.41 default for a missing settings file is eject Off",
     "{case}: inventory row {} differs from the 0.4.41 default",
     "ffconcat version 1.0\\n",
-    "cargo:rustc-env=DISC_INTERNAL_BUILD=0.4.41-int.7",
     // The widget binding's label-rule test vectors: the test names a version
     // so that it can prove the rule finds one. The versions are never drawn.
     "1.0.0",

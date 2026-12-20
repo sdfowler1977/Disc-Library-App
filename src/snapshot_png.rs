@@ -107,7 +107,6 @@ pub fn encode(w: usize, h: usize, pixels: &[u32], texts: &[(&str, String)]) -> V
 
 pub fn write(path: &str, w: usize, h: usize, pixels: &[u32], screen: &str) -> std::io::Result<()> {
     let texts = [
-        ("Build", env!("DISC_INTERNAL_BUILD").to_string()),
         ("Screen", screen.to_string()),
         ("Captured", capture_timestamp()),
     ];

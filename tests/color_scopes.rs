@@ -1,7 +1,9 @@
 //! Checks for the colour grading, the cube look up tables and the scopes.
 //!
-//! The module under test is pulled in by path because the package has no
-//! library target of its own.
+//! The module under test is the module of the product itself: the colour
+//! scopes are included by path from the product's own source, so the checks
+//! here run against the code the product runs rather than against a copy of
+//! it.
 //!
 //! Every check is held against a number computed here from the published
 //! standard rather than against a number the module produced, so a check that
@@ -11,6 +13,9 @@
 //! several worker counts prove that the bands are joined in order rather than
 //! in whatever order the workers happened to finish.
 
+// The colour scopes are a module of the product itself. The library crate
+// keeps the small shared engines only, so the test includes the module by
+// path the way the sibling interchange tests include theirs.
 #[path = "../src/color_scopes.rs"]
 mod color_scopes;
 

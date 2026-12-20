@@ -307,9 +307,16 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // The thirteen shared tools, the fourteen product tools, the thirteen
+    // studio tools, the four accelerator tools, the thirteen scope, delivery
+    // and settings tools, plus the registered file operations, all served
+    // side by side.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(
+        tools.len(),
+        13 + 14 + 13 + 4 + 13 + operations.len(),
+        "the catalog carries every tool"
+    );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -357,6 +364,19 @@ fn stream_deck_rpc_harness() {
         "studio_export",
         "playbook_run",
         "studio_events",
+        "scopes.describe",
+        "scopes.measure",
+        "delivery_presets.list",
+        "delivery_presets.estimate",
+        "delivery_presets.check",
+        "delivery_presets.export",
+        "delivery_presets.execute",
+        "settings.describe",
+        "settings.get",
+        "settings.set",
+        "settings.propose",
+        "settings.accept",
+        "settings.audit",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }

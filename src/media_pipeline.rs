@@ -1026,26 +1026,35 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
-    let sound = tracks.iter().find(|t| !t.is_video());
-    let audio_track = sound.map(|track| {
+    // Every sound track of the source is carried across unchanged, so the
+    // delivery keeps all of its sound. Each track keeps the name and the
+    // language its own track header carries, and the writer places the
+    // English stereo track first.
+    let mut sound_tracks = Vec::new();
+    for track in tracks.iter().filter(|t| !t.is_video()) {
+        let name = if track.name.is_empty() {
+            "Stereo"
+        } else {
+            track.name.as_str()
+        };
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
-                "Stereo",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
         } else {
             AudioTrackSpec::aac(
-                "Stereo",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
                 track.audio_specific_config,
             )
         };
-        writer.add_audio(spec)
-    });
+        sound_tracks.push((writer.add_audio(spec), track));
+    }
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
@@ -1080,7 +1089,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
-    if let (Some(track_index), Some(track)) = (audio_track, sound) {
+    for (track_index, track) in &sound_tracks {
         let samples_per_frame = if track.is_ac3 {
             1536
         } else {
@@ -1088,8 +1097,8 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         };
         for index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, index)?;
-            writer.set_audio_frame_samples(track_index, samples_per_frame);
-            writer.write_audio_sample(track_index, &sample)?;
+            writer.set_audio_frame_samples(*track_index, samples_per_frame);
+            writer.write_audio_sample(*track_index, &sample)?;
         }
     }
     writer.finish()?;
@@ -1109,7 +1118,6 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         .iter()
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
-    let audio = tracks.iter().find(|t| !t.is_video());
     let fps = if video.sample_delta == 0 {
         25
     } else {
@@ -1126,25 +1134,35 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(video.avcc_record.clone());
-    let audio_track = audio.map(|track| {
+    // Every sound track of the source is copied across unchanged, so the
+    // delivery keeps all of its sound. Each track keeps the name and the
+    // language its own track header carries, and the writer places the
+    // English stereo track first.
+    let mut sound_tracks = Vec::new();
+    for track in tracks.iter().filter(|t| !t.is_video()) {
+        let name = if track.name.is_empty() {
+            "English"
+        } else {
+            track.name.as_str()
+        };
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
-                "English",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
         } else {
             AudioTrackSpec::aac(
-                "English",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
                 track.audio_specific_config,
             )
         };
-        writer.add_audio(spec)
-    });
+        sound_tracks.push((writer.add_audio(spec), track));
+    }
 
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot open the source: {e}"))?;
@@ -1158,7 +1176,7 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
             request.progress(index as f32 / total as f32)?;
         }
     }
-    if let (Some(track_index), Some(track)) = (audio_track, audio) {
+    for (track_index, track) in &sound_tracks {
         let spf = if track.is_ac3 {
             1536
         } else {
@@ -1166,8 +1184,8 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         };
         for sample_index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, sample_index)?;
-            writer.set_audio_frame_samples(track_index, spf);
-            writer.write_audio_sample(track_index, &sample)?;
+            writer.set_audio_frame_samples(*track_index, spf);
+            writer.write_audio_sample(*track_index, &sample)?;
         }
     }
     writer.finish()?;

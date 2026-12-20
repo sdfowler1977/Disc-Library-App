@@ -246,16 +246,16 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
-            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
+            c.panel(x, t + 84, 404, 300, 0, 0x03070c, 0x03070c);
             let presented = self.viewport.present(
                 c,
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
+                crate::preview_viewport::Rect::new(x, t + 84, 404, 300),
             );
             if !presented.picture {
                 c.center(
                     x + 10,
-                    t + 231,
-                    620,
+                    t + 210,
+                    384,
                     48,
                     if self.prev_error.is_empty() {
                         "Opening video…"
@@ -267,6 +267,9 @@ impl App {
                     SOFT,
                 )
             }
+            // The scope of the picture on show, measured by the scope engine
+            // and drawn at the size of the panel.
+            self.draw_scope(c, x + 416, t + 84, 224, 300);
             c.txt(
                 x,
                 t + 472,
@@ -643,6 +646,75 @@ impl App {
         }
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
+    /// The scope of the picture on show.
+    ///
+    /// The scope is measured by the scope engine and drawn at the size of
+    /// the panel, so the window shows the same picture the command line
+    /// writes. The kind is chosen with the buttons under the panel, and the
+    /// scope that is on show is the one the timeline scopes widget carries.
+    fn draw_scope(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+        c.panel(x, y, w, h, 0, 0x03070c, 0x03070c);
+        let (width, height) = (w as usize, h as usize);
+        let picture = self.viewport.latest_picture();
+        if let Some((timestamp, size, pixels)) = picture {
+            if self.scope_timestamp != timestamp || self.scope_size != (width, height) {
+                let measured = crate::scope_report::scope_of_pixels(
+                    pixels,
+                    size.width as usize,
+                    size.height as usize,
+                    self.scope_kind,
+                    self.scope_cells,
+                    self.scope_bins,
+                    self.scope_workers,
+                    width,
+                    height,
+                );
+                match measured {
+                    Ok(drawn) => {
+                        self.scope_picture = drawn;
+                        self.scope_size = (width, height);
+                        self.scope_timestamp = timestamp;
+                    }
+                    Err(e) => c.txt(x + 8, y + 8, w - 16, &e, 12, false, SOFT),
+                }
+            }
+        }
+        if self.scope_picture.len() == width * height {
+            let picture = std::mem::take(&mut self.scope_picture);
+            c.video(x, y, w, h, width as u32, height as u32, |index| {
+                let pixel = picture[index];
+                // The scope is drawn with the red channel in the first byte;
+                // the surface keeps the blue channel in the first byte.
+                let red = (pixel >> 16) & 0xFF;
+                let green = (pixel >> 8) & 0xFF;
+                let blue = pixel & 0xFF;
+                red | (green << 8) | (blue << 16) | 0xFF00_0000
+            });
+            self.scope_picture = picture;
+        }
+        // The scope buttons are the toggles the timeline and scopes widget
+        // declares, so the window offers the controls the design of record
+        // carries and the widget holds the scope that is on.
+        let toggles = crate::dazzle_studio_mixer_widgets::declared_scope_toggles(
+            crate::dazzle_studio_mixer_widgets::timeline_scopes_declaration(),
+        );
+        let column = (w / 2).max(1);
+        for (index, toggle) in toggles.iter().enumerate() {
+            let Some(kind) = scope_of_field(&toggle.field) else {
+                continue;
+            };
+            self.btn(
+                c,
+                x + (index % 2) as i32 * column,
+                y + h + 6 + (index / 2) as i32 * 30,
+                column - 4,
+                26,
+                &format!("scope:{}", kind.id()),
+                &toggle.label,
+                if self.scope_kind == kind { 2 } else { 0 },
+            );
+        }
+    }
     fn action(&mut self, key: &str) -> R<()> {
         if key == "reset" { self.accelerator_editing = None; }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
@@ -660,6 +732,76 @@ impl App {
         let ii = self.index().unwrap_or(0);
         match key {
             "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
+            key if key.starts_with("scope:") => {
+                let name = key.trim_start_matches("scope:");
+                let kind = crate::color_scopes::ScopeKind::parse(name)
+                    .ok_or("That scope is not one the program draws.")?;
+                self.set_scope_kind(kind)?;
+            }
+            key if key.starts_with("delivery:") => {
+                let name = key.trim_start_matches("delivery:");
+                let catalog = crate::delivery_report::catalog();
+                let preset = catalog
+                    .get(name)
+                    .ok_or("That delivery preset is not one the program publishes.")?;
+                self.delivery_preset = preset.id.to_owned();
+            }
+            "delivery_execute" => {
+                if self.delivery_run.is_some() {
+                    self.status = "A delivery is already running.".into();
+                    return Ok(());
+                }
+                // The window delivers the movie that is selected: the file
+                // the job saved, and the prepared or source file while it
+                // saved nothing yet. The delivery is made by the same engine
+                // the command line and the served session make it with, and
+                // the finished file is read back before it is called done.
+                let source = self
+                    .index()
+                    .and_then(|index| self.jobs.get(index))
+                    .map(|job| {
+                        [job.saved.clone(), job.ready.clone(), job.source.clone()]
+                            .into_iter()
+                            .find(|path| path.is_file())
+                    })
+                    .flatten();
+                let Some(source) = source else {
+                    self.status = "Select a movie that holds a file to deliver.".into();
+                    return Ok(());
+                };
+                let catalog = crate::delivery_report::catalog();
+                let Some(chosen) = catalog.get(&self.delivery_preset).cloned() else {
+                    self.status = format!(
+                        "The catalog carries no preset named {:?}.",
+                        self.delivery_preset
+                    );
+                    return Ok(());
+                };
+                // The delivery lands beside its source, named after the
+                // preset, so it never overwrites the movie it was made from.
+                let stem = source
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("delivery");
+                let output = source.with_file_name(format!("{stem}-{}.mp4", chosen.id));
+                if output.exists() {
+                    self.status = format!(
+                        "The delivery {} already exists; remove it to deliver again.",
+                        output.display()
+                    );
+                    return Ok(());
+                }
+                let (tx, rx) = mpsc::channel();
+                self.delivery_run = Some(rx);
+                self.status = format!(
+                    "Delivering {} as the {} preset…",
+                    source.display(),
+                    chosen.id
+                );
+                thread::spawn(move || {
+                    let _ = tx.send(crate::delivery_report::execute(&source, &output, &chosen));
+                });
+            }
             "quality"=>self.page=Page::Quality,
             "quality_reset"=>self.edit.quality=Default::default(),
             "quality_done"=>{self.page=Page::Main;self.status="Press Apply to save the quality settings.".into()},

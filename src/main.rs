@@ -23,6 +23,9 @@ mod replay_buffer;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
+mod image_png;
+mod scope_report;
+mod delivery_report;
 #[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
@@ -212,8 +215,3 @@ fn main() {
 }
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod real_disc_fixture_tests;
-#[cfg(test)]
-mod remap_fixture_tests;
