@@ -86,6 +86,12 @@ impl JobHandler for MediaRender {
             context.report_progress(f64::from(fraction));
             Ok(())
         };
+        // The grade the program was last told to use is applied to the
+        // picture that is written, when the grade is turned on.
+        let grade = crate::color_grade::grade_from_settings(&crate::engine_cli::runtime_settings()?)?;
+        let mut apply_grade = |rgb: &[u8], width: usize, height: usize| {
+            crate::color_grade::grade_rgb24(&grade, rgb, width, height)
+        };
         let mut request = crate::media_pipeline::EncodeRequest {
             source: &job.source,
             output: &output_path,
@@ -104,6 +110,12 @@ impl JobHandler for MediaRender {
             audio_stream: None,
             audio_out: None,
             neural: None,
+            grade: if grade.enabled {
+                Some(&mut apply_grade as &mut dyn FnMut(&[u8], usize, usize) -> Result<Vec<u8>, String>)
+            } else {
+                None
+            },
+            colour: None,
             progress: &mut progress,
         };
         crate::media_pipeline::transcode(&mut request)?;

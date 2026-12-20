@@ -1,0 +1,1998 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The primary correction of the picture is offered, from the exposure to the vibrance.",
+        "Each control carries the range it may take."
+      ],
+      "id": "acceptance.widget.color-grade.primary_correction_is_offered",
+      "statement": "The primary correction of the picture is offered."
+    },
+    {
+      "expected": [
+        "The shadow, midtone and highlight wheels are offered, one control for each channel.",
+        "The grey the midtone wheel turns around is offered."
+      ],
+      "id": "acceptance.widget.color-grade.wheels_are_offered",
+      "statement": "The three-way wheels of the picture are offered."
+    },
+    {
+      "expected": [
+        "The curve of the luma is offered as its control points.",
+        "A control point is added to the curve and a control point is taken from it."
+      ],
+      "id": "acceptance.widget.color-grade.curve_is_edited",
+      "statement": "The tone curve of the picture is edited."
+    },
+    {
+      "expected": [
+        "The table the picture is mapped through is named by its path.",
+        "The strength of the table and the way the table is read are offered."
+      ],
+      "id": "acceptance.widget.color-grade.table_is_offered",
+      "statement": "The cube table of the picture is offered."
+    },
+    {
+      "expected": [
+        "The keys of the picture are offered with their ranges.",
+        "A key that corrects one hue of the picture is added."
+      ],
+      "id": "acceptance.widget.color-grade.keys_are_offered",
+      "statement": "The secondary keys of the picture are offered."
+    },
+    {
+      "expected": [
+        "Whether a high dynamic range picture is brought down is offered.",
+        "The operator, the peak light of the source and the peak light of the target are offered."
+      ],
+      "id": "acceptance.widget.color-grade.tone_mapping_is_offered",
+      "statement": "The tone mapping of the picture is offered."
+    },
+    {
+      "expected": [
+        "The grade is applied to the picture that is named and the graded picture is written.",
+        "The grade is written out as a table of the cube format."
+      ],
+      "id": "acceptance.widget.color-grade.grade_is_applied_and_written",
+      "statement": "The grade is applied and written out."
+    },
+    {
+      "expected": [
+        "Every control of the widget is reachable by keyboard.",
+        "The focus order is the order the controls appear in the declaration.",
+        "No control traps the keyboard."
+      ],
+      "id": "acceptance.widget.color-grade.keyboard_focus_order",
+      "statement": "Every control of the widget is reachable by keyboard."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.color-grade"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "data_contracts": [
+      "codec.hdr_color.colour_description",
+      "codec.hdr_color.light_levels",
+      "codec.hdr_color.verdict"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "remote_web": {
+      "authorized_projection": "prohibited"
+    },
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "content_digest": "sha256:cad7af5bb1770b99a33bb3f568d720f361b40462a7398f07f4166ad8ef6e9b81",
+  "declaration_kind": "widget",
+  "description": "The grade of a picture: the primary correction, the three-way wheels, the tone curves, the secondary keys, the cube table and the tone mapping of a high dynamic range picture.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.color-grade"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.color-grade",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false,
+    "web_policy": "policy_required"
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.enabled",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "switch",
+              "enabled": true,
+              "field": "enabled",
+              "label": "Grade applied to the picture",
+              "off_state": "Grade applied to the picture off",
+              "on_state": "Grade applied to the picture on",
+              "summary": "Applies the grade to the picture that is written.",
+              "title": "Grade applied to the picture",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Applies the grade to the picture that is written.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Grade applied to the picture",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a70de300-5bd4-498c-b87a-b2207f43da72",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.exposure",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "exposure",
+              "label": "Exposure in stops",
+              "maximum": 4.0,
+              "minimum": -4.0,
+              "title": "Exposure in stops",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The light the picture is given.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Exposure in stops",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "1bb241ee-b728-4435-b35f-8b86a95bc3dd",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.contrast",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "contrast",
+              "label": "Contrast",
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "title": "Contrast",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The spread of the tones around the mid grey.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Contrast",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "fa95374a-5501-407e-b034-60212e688278",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.highlights",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "highlights",
+              "label": "Highlights",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Highlights",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The lightest tones of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Highlights",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f1f95ccf-6c91-4695-b287-ef866e080752",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.shadows",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "shadows",
+              "label": "Shadows",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Shadows",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The darkest tones of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Shadows",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "3de35042-a4f0-4f2d-8161-88f673527981",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.whites",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "whites",
+              "label": "Whites",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Whites",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The white point of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Whites",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f8d1f130-6dc1-4d61-b415-583879fe54c3",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.blacks",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 6,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "blacks",
+              "label": "Blacks",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Blacks",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The black point of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Blacks",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "8882d465-52ec-4b85-90da-878e6adf2ac0",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.temperature",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 7,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "temperature",
+              "label": "White balance temperature",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "White balance temperature",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The warmth of the white of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "White balance temperature",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6939e177-9270-47f7-b36f-ad0f690384ee",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.tint",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "tint",
+              "label": "White balance tint",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "White balance tint",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The green of the white of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "White balance tint",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a6c988d2-ffad-4505-a8c7-1a4867f2ee7d",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.saturation",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 9,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "saturation",
+              "label": "Saturation",
+              "maximum": 4.0,
+              "minimum": 0.0,
+              "title": "Saturation",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The colour of the picture.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Saturation",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "643d0406-4a0a-4381-a082-5d385aac0500",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.vibrance",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 10,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "vibrance",
+              "label": "Vibrance",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Vibrance",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The colour of the tones that carry little colour.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Vibrance",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "b86ddb71-c308-4081-b18b-ee916070ef48",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lift_red",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 11,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "lift_red",
+              "label": "Red of the shadow wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Red of the shadow wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The red the shadow wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Red of the shadow wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5fe8991c-04ef-473e-b43e-39a7abfccf92",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lift_green",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 12,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "lift_green",
+              "label": "Green of the shadow wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Green of the shadow wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The green the shadow wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Green of the shadow wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "824829aa-0ce6-4b3b-9bb2-9d42d3091cee",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lift_blue",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 13,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "lift_blue",
+              "label": "Blue of the shadow wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Blue of the shadow wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The blue the shadow wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Blue of the shadow wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "f9c1d57f-a0c8-4b77-b5ee-f19d12164ece",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gamma_red",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 14,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gamma_red",
+              "label": "Red of the midtone wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Red of the midtone wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The red the midtone wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Red of the midtone wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "b39250e6-8c58-4373-bef3-aaff379896b4",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gamma_green",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 15,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gamma_green",
+              "label": "Green of the midtone wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Green of the midtone wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The green the midtone wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Green of the midtone wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "cb63c6c1-b8e8-446d-a76d-3ebff5afaa3a",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gamma_blue",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 16,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gamma_blue",
+              "label": "Blue of the midtone wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Blue of the midtone wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The blue the midtone wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Blue of the midtone wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2e8fc201-90ab-44e5-bbac-0685f1df2bf7",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gain_red",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 17,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gain_red",
+              "label": "Red of the highlight wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Red of the highlight wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The red the highlight wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Red of the highlight wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7ad659ff-2b8b-4db4-9291-9b957fff02f0",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gain_green",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 18,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gain_green",
+              "label": "Green of the highlight wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Green of the highlight wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The green the highlight wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Green of the highlight wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "a99df3dd-fee4-4383-aad9-a9f92c3f9003",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.gain_blue",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 19,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "gain_blue",
+              "label": "Blue of the highlight wheel",
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "title": "Blue of the highlight wheel",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The blue the highlight wheel moves.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Blue of the highlight wheel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "3ebc2eca-9b9e-416a-89e8-dcf3ed3846d2",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.pivot",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 20,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "pivot",
+              "label": "Mid grey the midtone wheel turns around",
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "title": "Mid grey the midtone wheel turns around",
+              "unit": "position"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The grey the midtone wheel turns around.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Mid grey the midtone wheel turns around",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7d32dc1b-112f-4d54-aff0-4d9b6e194eee",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.curve_luma",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 21,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "curve_luma",
+              "label": "Tone curve of the luma",
+              "summary": "Every control point of the curve, one pair of position and value.",
+              "title": "Tone curve of the luma",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The control points of the curve of the luma, as pairs of position and value.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone curve of the luma",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "8b88c008-0a6f-44ae-a206-97813fa0d26b",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.curve_red",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 22,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "curve_red",
+              "label": "Tone curve of the red channel",
+              "summary": "Every control point of the curve, one pair of position and value.",
+              "title": "Tone curve of the red channel",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The control points of the curve of the red channel, as pairs of position and value.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone curve of the red channel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5a75ae35-cad3-4f2e-9497-94db024ee08d",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.curve_green",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 23,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "curve_green",
+              "label": "Tone curve of the green channel",
+              "summary": "Every control point of the curve, one pair of position and value.",
+              "title": "Tone curve of the green channel",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The control points of the curve of the green channel, as pairs of position and value.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone curve of the green channel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "b0e909c4-ff26-4084-b68c-a7e302413e2e",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.curve_blue",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 24,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "curve_blue",
+              "label": "Tone curve of the blue channel",
+              "summary": "Every control point of the curve, one pair of position and value.",
+              "title": "Tone curve of the blue channel",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The control points of the curve of the blue channel, as pairs of position and value.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone curve of the blue channel",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "c7164d43-4bd1-4604-912f-117875d9a741",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.hsl_keys",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 25,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "hsl_keys",
+              "label": "Secondary keys",
+              "summary": "Every key of the picture, with its range and its correction.",
+              "title": "Secondary keys",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The keys of the picture, each with the range it takes and the correction it makes.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Secondary keys",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "e6e3c8aa-d9fa-4245-afd2-edad50599266",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lut_path",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 26,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "text_field",
+              "default": "",
+              "enabled": true,
+              "field": "lut_path",
+              "label": "Cube table the picture is mapped through",
+              "summary": "The path of the table the picture is mapped through.",
+              "title": "Cube table the picture is mapped through",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The table of the picture, in the cube format.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Cube table the picture is mapped through",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "ecf2c09f-7713-401a-9319-b5e559a5a366",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lut_intensity",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 27,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "lut_intensity",
+              "label": "Strength of the cube table",
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "title": "Strength of the cube table",
+              "unit": "amount"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "How much of the table the picture takes.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Strength of the cube table",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "13743b51-05b5-46d4-826c-7cf0436d4227",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.lut_interpolation",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 28,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "option_list",
+              "default": "tetrahedral",
+              "enabled": true,
+              "field": "lut_interpolation",
+              "label": "Way the cube table is read",
+              "options": [
+                "tetrahedral",
+                "trilinear"
+              ],
+              "title": "Way the cube table is read",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The way the table between its control points is read.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Way the cube table is read",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5af3b735-e652-4d1a-aecf-0d06e4c8f59a",
+            "type": "component.v3.control.option_list",
+            "widget_class": "option_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.hdr_enabled",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 29,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "option_list",
+              "default": "auto",
+              "enabled": true,
+              "field": "hdr_enabled",
+              "label": "Tone mapping of a high dynamic range picture",
+              "options": [
+                "auto",
+                "on",
+                "off"
+              ],
+              "title": "Tone mapping of a high dynamic range picture",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Whether a picture that carries a light above the range of the target is brought down.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone mapping of a high dynamic range picture",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "cbcfd280-e4b8-41b4-8a91-c55284480b8a",
+            "type": "component.v3.control.option_list",
+            "widget_class": "option_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.hdr_operator",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 30,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "option_list",
+              "default": "reinhard",
+              "enabled": true,
+              "field": "hdr_operator",
+              "label": "Tone mapping operator",
+              "options": [
+                "reinhard",
+                "aces",
+                "hable",
+                "bt2390",
+                "mobius"
+              ],
+              "title": "Tone mapping operator",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The operator that brings the picture down into the range of the target.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Tone mapping operator",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "49af0470-6cd1-4931-82cb-1e92ddd78ca7",
+            "type": "component.v3.control.option_list",
+            "widget_class": "option_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.hdr_source_peak_nits",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 31,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "hdr_source_peak_nits",
+              "label": "Peak light of the source",
+              "maximum": 4000.0,
+              "minimum": 1.0,
+              "title": "Peak light of the source",
+              "unit": "nits"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The brightest light the source is said to carry.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Peak light of the source",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6a7d2905-3c98-4c2c-9512-cef91ec82082",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.hdr_target_peak_nits",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 32,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "field": "hdr_target_peak_nits",
+              "label": "Peak light of the target",
+              "maximum": 1000.0,
+              "minimum": 1.0,
+              "title": "Peak light of the target",
+              "unit": "nits"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The brightest light the target carries.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Peak light of the target",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4760f1b2-1e54-4fe9-b1cb-e04f7716be73",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.color-grade.content.source_range",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 320,
+              "order": 33,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "state_readout",
+              "enabled": true,
+              "field": "source_range",
+              "label": "Range the source carries",
+              "state_source": "authoritative_host_binding",
+              "title": "Range the source carries",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The range and the colour the source declares, and what was done with it.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Range the source carries",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "1f579cad-c14f-42d2-848b-5871da09d4e5",
+            "type": "component.v3.control.state_readout",
+            "widget_class": "state_readout"
+          }
+        ],
+        "id": "widget.disc-library.color-grade.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 320,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Colour and Grading",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The grade of a picture: the primary correction, the three-way wheels, the tone curves, the secondary keys, the cube table and the tone mapping of a high dynamic range picture.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Colour and Grading",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "c53de405-c399-45f4-8b88-1b0b250699f0",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 320,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "state_readout",
+          "enabled": true,
+          "field": "result",
+          "label": "Result",
+          "state_source": "authoritative_host_binding",
+          "title": "Result",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "What the last grading did.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Result",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "ee8cf269-1155-419b-957e-0acb9b57d75a",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.actions.apply_grade",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 140,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "color_grade_apply",
+          "icon": "controls",
+          "label": "Apply Grade"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Grades the picture that is named and writes the graded picture.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Apply Grade",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "da0b73ee-f99a-4e4d-a03a-9a742b12db6f",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.actions.export_table",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 140,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "color_grade_export_lut",
+          "icon": "controls",
+          "label": "Export Table"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Writes the grade out as a table of the cube format.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Export Table",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "d8032ce1-ff85-448b-8242-dce938864713",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.actions.add_control_point",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 140,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "color_grade_add_control_point",
+          "icon": "controls",
+          "label": "Add Control Point"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Adds a control point to the tone curve of the luma.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add Control Point",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "dc6ee8ff-d8fc-4452-8f6a-2a726eb35e73",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.actions.remove_control_point",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 140,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "color_grade_remove_control_point",
+          "icon": "controls",
+          "label": "Remove Control Point"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Removes the last control point of the tone curve of the luma.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Remove Control Point",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "9bbd37e0-9c6a-4fca-a6c8-6c351333bbe4",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.color-grade.actions.add_key",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 140,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "command": "color_grade_add_key",
+          "icon": "controls",
+          "label": "Add Secondary Key"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Adds a key that corrects one hue of the picture.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add Secondary Key",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "eab15852-66e8-4f1b-9977-e8fcd18bc11b",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.color-grade",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 200,
+      "minimum_width_dip": 320,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Colour and Grading",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The grade of a picture: the primary correction, the three-way wheels, the tone curves, the secondary keys, the cube table and the tone mapping of a high dynamic range picture.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Colour and Grading",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "986bef8c-7928-439c-8b87-9d4deb5e4dc6",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "schema_version": 2,
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "986bef8c-7928-439c-8b87-9d4deb5e4dc6",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "unreported",
+    "declared",
+    "high_dynamic_range"
+  ],
+  "surface_class": "widget",
+  "surface_identity": "Disc Library",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "backdrop": "0x03070c",
+    "inactive": "line",
+    "selected": "foreground",
+    "status": "foreground"
+  },
+  "title": "Colour and Grading"
+}

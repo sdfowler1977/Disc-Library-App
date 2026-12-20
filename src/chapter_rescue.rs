@@ -716,6 +716,8 @@ impl Job {
                         audio_out: None,
                         pad: None,
                         neural: None,
+                        grade: None,
+                        colour: None,
                         progress: report,
                     };
                     crate::media_pipeline::encode(&mut request).map(|_| ())

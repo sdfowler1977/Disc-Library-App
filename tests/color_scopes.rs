@@ -16,8 +16,8 @@ mod color_scopes;
 
 use color_scopes::{
     CubeLut, CurvePoint, Frame, Grade, GradingPipeline, Hsl, HslRange, Key, KeyCorrection, Keyer,
-    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK,
-    RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
+    LutInterpolation, PrimaryCorrection, ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE,
+    CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK, RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
 };
 
 /// The width of one bar of the test picture, in columns.
@@ -1415,4 +1415,151 @@ fn a_pipeline_reports_the_stage_that_is_not_sound() {
         .apply(&frame, 1)
         .expect_err("an inverting midtone wheel is refused");
     assert!(error.contains("invert"), "the refusal says why: {error}");
+}
+/// The primary correction leaves the picture exactly as it was while it is
+/// neutral, one stop of exposure doubles the light of the picture, and a
+/// correction that carries a broken number never reaches a picture.
+#[test]
+fn the_primary_correction_is_neutral_until_it_is_used() {
+    let mut picture = Frame::new(4, 4).expect("a picture");
+    for y in 0..4 {
+        for x in 0..4 {
+            picture.set(x, y, [16384, 32768, 8192]);
+        }
+    }
+    let neutral = PrimaryCorrection::neutral();
+    assert!(neutral.is_neutral(), "the correction leaves the picture alone");
+    neutral.checked().expect("the correction carries numbers");
+    let untouched = neutral
+        .apply(&picture, 2)
+        .expect("the picture is corrected");
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                untouched.sample(x, y),
+                picture.sample(x, y),
+                "the sample at {x},{y} is the sample that was there"
+            );
+        }
+    }
+    // A stop is a doubling of the light, so one stop of exposure doubles
+    // every channel of the picture.
+    let exposure = PrimaryCorrection {
+        exposure: 1.0,
+        ..PrimaryCorrection::neutral()
+    };
+    assert!(!exposure.is_neutral(), "the correction changes the picture");
+    let lifted = exposure
+        .apply(&picture, 2)
+        .expect("the picture is corrected");
+    let before = picture.sample(0, 0);
+    let after = lifted.sample(0, 0);
+    for channel in 0..3 {
+        let wanted = ((before[channel] as f64 / PEAK as f64) * 2.0 * PEAK as f64).round() as i64;
+        let got = after[channel] as i64;
+        assert!(
+            (got - wanted).abs() <= 2,
+            "the channel {channel} of the sample is {got} against {wanted}"
+        );
+    }
+    // A correction that carries a broken number is refused before it reaches
+    // a picture.
+    let broken = PrimaryCorrection {
+        exposure: f64::NAN,
+        ..PrimaryCorrection::neutral()
+    };
+    assert!(broken.checked().is_err(), "a broken number is refused");
+    assert!(
+        broken.apply(&picture, 1).is_err(),
+        "a broken number never reaches a picture"
+    );
+}
+
+/// A table that is straight in every channel is read the same line by both
+/// of the ways a table can be read, because a straight line reads the same
+/// from any of the samples that bound it.
+#[test]
+fn both_ways_of_reading_a_table_read_the_same_straight_line() {
+    let mut samples = vec![[0.0; 3]; 8];
+    for blue in 0..2 {
+        for green in 0..2 {
+            for red in 0..2 {
+                samples[red + 2 * green + 4 * blue] =
+                    [0.5 * red as f64, green as f64, blue as f64];
+            }
+        }
+    }
+    let table = CubeLut {
+        title: None,
+        size: 2,
+        samples,
+        one_dimensional: None,
+        domain_low: [0.0; 3],
+        domain_high: [1.0; 3],
+    };
+    assert_eq!(
+        LutInterpolation::default(),
+        LutInterpolation::Tetrahedral,
+        "a table is read as a tetrahedron unless the caller names another way"
+    );
+    assert_eq!(LutInterpolation::Tetrahedral.label(), "tetrahedral");
+    assert_eq!(LutInterpolation::Trilinear.label(), "trilinear");
+    assert_eq!(
+        LutInterpolation::from_name("trilinear"),
+        Some(LutInterpolation::Trilinear)
+    );
+    assert_eq!(LutInterpolation::from_name("nothing"), None);
+    for sample in [
+        [0u16, 0, 0],
+        [1, 2, 3],
+        [16384, 32768, 8192],
+        [50000, 20000, 10000],
+        [PEAK, PEAK, PEAK],
+    ] {
+        let tetrahedral = table.sample_interpolated(sample, LutInterpolation::Tetrahedral);
+        let trilinear = table.sample_interpolated(sample, LutInterpolation::Trilinear);
+        for channel in 0..3 {
+            let place = sample[channel] as f64 / PEAK as f64;
+            let wanted = match channel {
+                0 => 0.5 * place,
+                _ => place,
+            };
+            assert!(
+                (tetrahedral[channel] - wanted).abs() < 1e-9,
+                "the channel {channel} of the sample is {} against {wanted}",
+                tetrahedral[channel]
+            );
+            assert!(
+                (tetrahedral[channel] - trilinear[channel]).abs() < 1e-9,
+                "the channel {channel} reads {} as a box and {} as a tetrahedron",
+                tetrahedral[channel],
+                trilinear[channel]
+            );
+        }
+    }
+    // A strength of zero leaves the picture alone, and a strength of one
+    // sends every sample through the table.
+    let mut picture = Frame::new(2, 2).expect("a picture");
+    picture.set(0, 0, [16384, 32768, 8192]);
+    let untouched = table
+        .apply_with(&picture, 1, 0.0, LutInterpolation::Tetrahedral)
+        .expect("the picture is mapped");
+    assert_eq!(
+        untouched.sample(0, 0),
+        picture.sample(0, 0),
+        "a strength of zero leaves the picture alone"
+    );
+    let mapped = table
+        .apply_with(&picture, 1, 1.0, LutInterpolation::Tetrahedral)
+        .expect("the picture is mapped");
+    let wanted = [8192u16, 32768, 8192];
+    let got = mapped.sample(0, 0);
+    for channel in 0..3 {
+        assert!(
+            (got[channel] as i64 - wanted[channel] as i64).abs() <= 2,
+            "the channel {channel} of the sample is {} against {}",
+            got[channel],
+            wanted[channel]
+        );
+    }
 }

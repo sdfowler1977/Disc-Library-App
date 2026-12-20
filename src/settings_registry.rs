@@ -345,6 +345,12 @@ pub enum Rule {
     Positive,
     /// A number of zero or more.
     NonNegative,
+    /// A number of either sign.
+    ///
+    /// A control that moves a picture up or down carries a value that may
+    /// be negative. The rule names no floor, because the control has none:
+    /// the picture itself is the limit of what the control may do.
+    Signed,
     /// A picture size: larger than zero and even, because the frame is
     /// carried on a 4:2:0 grid.
     PictureSize,
@@ -393,6 +399,7 @@ impl Rule {
                 }
                 _ => Ok(()),
             },
+            Rule::Signed => Ok(()),
             Rule::PictureSize => match value {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the picture size must be larger than zero".to_owned())
@@ -2329,6 +2336,16 @@ fn rpc_error(reason: &str) -> String {
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "color_grade",
+        "Colour grading of a picture (source, output, exposure, wheels, curves, keys, table, tone map)",
+        r#"{}"#,
+    ),
+    (
+        "hdr_tone_map",
+        "Tone mapping of a high dynamic range picture (source, output, operator, peaks)",
+        r#"{}"#,
+    ),
+    (
         "timeline_edl",
         "WAV timeline cuts (text, fps, denominator)",
         r#"{"fps":25,"denominator":1}"#,
@@ -2396,6 +2413,322 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "render_queue",
         "Render queue (action render, submit, run, status or cancel; id, workers, height, bitrate_kbps)",
         r#"{}"#,
+    ),
+];
+
+/// The settings that hold the colour grade.
+///
+/// Every row names the key the setting is stored under, the field of the
+/// grade the setting holds, the name the program shows, the kind of value
+/// the setting holds, the unit it counts in, the value the setting starts
+/// from and the rule the value has to hold to. The command line, the bridge
+/// and the studio all read the grade out of these settings, and the table is
+/// the one place that says what each of them is.
+pub const GRADE_SETTINGS: &[(
+    &str,
+    &str,
+    &str,
+    ValueType,
+    Unit,
+    &str,
+    Rule,
+)] = &[
+    (
+        "grade.enabled",
+        "enabled",
+        "Grade applied to the picture",
+        ValueType::Bool,
+        Unit::None,
+        "true",
+        Rule::Boolean,
+    ),
+    (
+        "grade.exposure",
+        "exposure",
+        "Exposure in stops",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.contrast",
+        "contrast",
+        "Contrast around the mid grey",
+        ValueType::Float,
+        Unit::Level,
+        "1.0",
+        Rule::NonNegative,
+    ),
+    (
+        "grade.highlights",
+        "highlights",
+        "Highlights",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.shadows",
+        "shadows",
+        "Shadows",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.whites",
+        "whites",
+        "Whites",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.blacks",
+        "blacks",
+        "Blacks",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.temperature",
+        "temperature",
+        "White balance temperature",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.tint",
+        "tint",
+        "White balance tint",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.saturation",
+        "saturation",
+        "Saturation",
+        ValueType::Float,
+        Unit::Level,
+        "1.0",
+        Rule::NonNegative,
+    ),
+    (
+        "grade.vibrance",
+        "vibrance",
+        "Vibrance",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.pivot",
+        "pivot",
+        "Mid grey the midtone wheel turns around",
+        ValueType::Float,
+        Unit::Fraction,
+        "0.5",
+        Rule::Fraction,
+    ),
+    (
+        "grade.lift_red",
+        "lift_red",
+        "Red of the shadow wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.lift_green",
+        "lift_green",
+        "Green of the shadow wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.lift_blue",
+        "lift_blue",
+        "Blue of the shadow wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gamma_red",
+        "gamma_red",
+        "Red of the midtone wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gamma_green",
+        "gamma_green",
+        "Green of the midtone wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gamma_blue",
+        "gamma_blue",
+        "Blue of the midtone wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gain_red",
+        "gain_red",
+        "Red of the highlight wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gain_green",
+        "gain_green",
+        "Green of the highlight wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.gain_blue",
+        "gain_blue",
+        "Blue of the highlight wheel",
+        ValueType::Float,
+        Unit::Level,
+        "0.0",
+        Rule::Signed,
+    ),
+    (
+        "grade.curve_luma",
+        "curve_luma",
+        "Tone curve of the luma",
+        ValueType::Text,
+        Unit::None,
+        "[[0.0,0.0],[1.0,1.0]]",
+        Rule::Text,
+    ),
+    (
+        "grade.curve_red",
+        "curve_red",
+        "Tone curve of the red channel",
+        ValueType::Text,
+        Unit::None,
+        "[[0.0,0.0],[1.0,1.0]]",
+        Rule::Text,
+    ),
+    (
+        "grade.curve_green",
+        "curve_green",
+        "Tone curve of the green channel",
+        ValueType::Text,
+        Unit::None,
+        "[[0.0,0.0],[1.0,1.0]]",
+        Rule::Text,
+    ),
+    (
+        "grade.curve_blue",
+        "curve_blue",
+        "Tone curve of the blue channel",
+        ValueType::Text,
+        Unit::None,
+        "[[0.0,0.0],[1.0,1.0]]",
+        Rule::Text,
+    ),
+    (
+        "grade.hsl_keys",
+        "hsl_keys",
+        "Secondary keys",
+        ValueType::Text,
+        Unit::None,
+        "[]",
+        Rule::Text,
+    ),
+    (
+        "grade.lut_path",
+        "lut_path",
+        "Cube table the picture is mapped through",
+        ValueType::Text,
+        Unit::Folder,
+        "",
+        Rule::Text,
+    ),
+    (
+        "grade.lut_intensity",
+        "lut_intensity",
+        "Strength of the cube table",
+        ValueType::Float,
+        Unit::Fraction,
+        "1.0",
+        Rule::Fraction,
+    ),
+    (
+        "grade.lut_interpolation",
+        "lut_interpolation",
+        "Way the cube table is read",
+        ValueType::Text,
+        Unit::Choice,
+        "tetrahedral",
+        Rule::Choice(&["tetrahedral", "trilinear"]),
+    ),
+    (
+        "grade.hdr_enabled",
+        "hdr_enabled",
+        "Tone mapping of a high dynamic range picture",
+        ValueType::Text,
+        Unit::Choice,
+        "auto",
+        Rule::Choice(&["auto", "on", "off"]),
+    ),
+    (
+        "grade.hdr_operator",
+        "hdr_operator",
+        "Tone mapping operator",
+        ValueType::Text,
+        Unit::Choice,
+        "aces",
+        Rule::Choice(&["reinhard", "aces", "hable", "bt2390", "mobius"]),
+    ),
+    (
+        "grade.hdr_source_peak_nits",
+        "hdr_source_peak_nits",
+        "Peak light of the source",
+        ValueType::Float,
+        Unit::Level,
+        "1000.0",
+        Rule::Positive,
+    ),
+    (
+        "grade.hdr_target_peak_nits",
+        "hdr_target_peak_nits",
+        "Peak light of the target",
+        ValueType::Float,
+        Unit::Level,
+        "100.0",
+        Rule::Positive,
     ),
 ];
 
@@ -2480,6 +2813,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for &(key, _field, label, kind, unit, default, rule) in GRADE_SETTINGS {
+        let value = match kind {
+            ValueType::Bool => SettingValue::Bool(default == "true"),
+            ValueType::Int => SettingValue::Int(default.parse().unwrap_or_default()),
+            ValueType::Float => SettingValue::Float(default.parse().unwrap_or_default()),
+            ValueType::Text => SettingValue::Text(default.to_owned()),
+        };
+        entries.push(descriptor(key, label, kind, unit, value, rule, BOTH_MODES, 1));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

@@ -157,6 +157,23 @@ use ps::{EsKind, PsDemuxer};
 
 type R<T> = Result<T, String>;
 
+/// Apply the colour grade to a picture.
+///
+/// The grade works in colour, so the picture is turned into colour for it
+/// and turned back again afterwards.
+fn apply_grade(
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    grade: &mut dyn FnMut(&[u8], usize, usize) -> R<Vec<u8>>,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let rgb = color::yuv420p_to_rgb24(luma, cb, cr, width, height)?;
+    let graded = grade(&rgb, width, height)?;
+    color::rgb24_to_yuv420p(&graded, width, height)
+}
+
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
     /// The file to read.
@@ -214,6 +231,18 @@ pub struct EncodeRequest<'a> {
     /// source, and returns the picture that is encoded. The picture it
     /// returns sets the size of the output.
     pub neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    /// The colour grade to apply to the pictures.
+    ///
+    /// The grade is given each picture in colour, at the size the picture
+    /// is written at, and returns the picture that is encoded.
+    pub grade: Option<&'a mut dyn FnMut(&[u8], usize, usize) -> R<Vec<u8>>>,
+    /// The colour the written picture carries.
+    ///
+    /// The colour is written into the sample description of the video
+    /// track, so a player reads the primaries and the curve of the picture
+    /// from the file itself. A request that names no colour carries the
+    /// colour of the source across instead.
+    pub colour: Option<mp4::ColourSignalling>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -282,6 +311,7 @@ struct PictureState<'a> {
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    grade: Option<&'a mut dyn FnMut(&[u8], usize, usize) -> R<Vec<u8>>>,
 }
 
 impl<'a> PictureState<'a> {
@@ -292,6 +322,7 @@ impl<'a> PictureState<'a> {
             detail_enabled: detail,
             grain,
             neural,
+            grade: None,
         }
     }
 }
@@ -384,7 +415,11 @@ fn prepare(
         // returns sets the size of the output.
         let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
         let raised = neural(&rgb, source_width, source_height, width, height)?;
-        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
+        let graded = match state.grade.as_deref_mut() {
+            Some(grade) => grade(&raised, width, height)?,
+            None => raised,
+        };
+        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&graded, width, height)?;
         return Ok((ny, ncb, ncr));
     }
     let (luma, cb, cr) = if source_width == width && source_height == height {
@@ -408,6 +443,12 @@ fn prepare(
     // leaves before the picture is fitted into its frame.
     let (luma, cb, cr) = match state.grain.take() {
         Some(settings) => break_up_bands(width, height, &luma, &cb, &cr, &settings)?,
+        None => (luma, cb, cr),
+    };
+    // The grade is applied to the delivered picture, so the colour of the
+    // picture is graded at the size it is written at.
+    let (luma, cb, cr) = match state.grade.as_deref_mut() {
+        Some(grade) => apply_grade(&luma, &cb, &cr, width, height, grade)?,
         None => (luma, cb, cr),
     };
     match pad {
@@ -842,6 +883,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
 
     let mut reader = Mpeg2Reader::new();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    state.grade = request.grade.take();
     let mut pictures = Pictures::new(request.deinterlace);
     let mut audio_pending: Vec<u8> = Vec::new();
     let mut audio_file = match request.audio_out {
@@ -988,6 +1030,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 
     let mut reader = Mpeg2Reader::new();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    state.grade = request.grade.take();
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -1112,6 +1155,16 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
+    // The colour of the picture that comes out of the grade is the colour
+    // the caller names, and a caller that names none carries the colour of
+    // the source across.
+    let colour = match request.colour {
+        Some(colour) => Some(colour),
+        None => video.colour,
+    };
+    if let Some(colour) = colour {
+        writer.set_video_colour(colour);
+    }
     let sound = tracks.iter().find(|t| !t.is_video());
     let audio_track = sound.map(|track| {
         let spec = if track.is_ac3 {
@@ -1136,6 +1189,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    state.grade = request.grade.take();
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     for index in 0..video.sizes.len() {

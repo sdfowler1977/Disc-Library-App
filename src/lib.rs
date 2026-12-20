@@ -2,6 +2,7 @@
 pub mod timeline_edl;
 pub mod video_filters;
 pub mod capture_playbooks;
+pub mod color_scopes;
 pub mod transport_srt;
 pub mod multicam_sync;
 pub mod studio_audio_mixer;

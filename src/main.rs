@@ -19,6 +19,8 @@ mod screen_capture;
 mod replay_buffer;
 #[allow(dead_code)] mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
+mod color_grade;
+mod dazzle_color_grade_widgets;
 mod command;
 mod content_match;
 #[allow(dead_code)] mod crash_safe_mp4;

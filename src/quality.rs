@@ -41,6 +41,8 @@ pub fn encode(
         cleanup,
         target: None,
         neural: None,
+        grade: None,
+        colour: None,
         deinterlace: None,
         resampler: crate::media_pipeline::scale::Resampler::Bicubic,
         frame_rate: None,

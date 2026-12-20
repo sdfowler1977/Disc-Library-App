@@ -1,0 +1,24 @@
+{
+  "declaration_kind": "main_page",
+  "description": "The colour grade of a picture: the primary correction, the wheels, the curves, the keys, the table and the tone mapping.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": ["title_action", "primary_work", "live_config", "evidence_status", "overlay_stack", "context_support", "breakaway_registry"],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.grading"
+  },
+  "id": "page.disc-library.grading",
+  "stable_id": "f4c2a1d9-6b30-4e77-9d18-3a5e0c2b7f44",
+  "surface_class": "main_page",
+  "title": "Colour and Grading",
+  "web_policy": {"authorizes_web": false, "html_webview": false}
+}

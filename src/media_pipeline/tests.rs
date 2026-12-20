@@ -100,6 +100,8 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         cleanup: Cleanup::default(),
         target: None,
         neural: None,
+        grade: None,
+        colour: None,
         deinterlace: None,
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,

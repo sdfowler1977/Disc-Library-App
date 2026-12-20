@@ -500,6 +500,8 @@ impl ToneMapPlan {
             ToneMapper::Bt2390 => "Bt2390",
             ToneMapper::Reinhard { .. } => "Reinhard",
             ToneMapper::Hable => "Hable",
+            ToneMapper::AcesFilmic => "AcesFilmic",
+            ToneMapper::Mobius { .. } => "Mobius",
         };
         format!("{range} with {mapper}")
     }

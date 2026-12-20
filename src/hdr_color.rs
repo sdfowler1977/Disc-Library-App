@@ -28,6 +28,12 @@ use crate::hevc_av1::{
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
 
+/// The luma coefficients of the high definition range.
+///
+/// These are the weights the standard publishes for the range, and they are
+/// the weights the tone mapping operators use to find the light of a colour.
+const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
 // ---------------------------------------------------------------------------
 // Colour spaces
 // ---------------------------------------------------------------------------
@@ -69,6 +75,11 @@ pub enum ColourSpace {
     /// The colour space of the high definition range.
     HighDefinition,
     /// The colour space of the wide range.
+    ///
+    /// The primaries of the wide range are the primaries of the wide
+    /// television range, so a picture made in this space and shown in the
+    /// high definition range is brought down in gamut by the matrix the two
+    /// spaces give.
     WideGamut,
 }
 
@@ -485,6 +496,31 @@ impl TransferFunction {
     pub fn carries_absolute_light(self) -> bool {
         matches!(self, TransferFunction::PerceptualQuantiser)
     }
+
+    /// Whether the curve carries a light that a high dynamic range picture
+    /// is made of.
+    ///
+    /// The quantiser curve carries an absolute light and the logarithmic
+    /// curve carries a light relative to a scene; the power curves of the
+    /// two standard ranges carry neither, and a picture made of them is a
+    /// standard dynamic range picture.
+    pub fn is_hdr(self) -> bool {
+        matches!(
+            self,
+            TransferFunction::PerceptualQuantiser | TransferFunction::HybridLogarithmic
+        )
+    }
+
+    /// The name the settings and the command line use for the curve.
+    pub fn from_label(name: &str) -> Option<TransferFunction> {
+        match name {
+            "bt709" | "high_definition" => Some(TransferFunction::HighDefinition),
+            "bt601" | "standard_definition" => Some(TransferFunction::StandardDefinition),
+            "pq" | "perceptual_quantiser" => Some(TransferFunction::PerceptualQuantiser),
+            "hlg" | "hybrid_logarithmic" => Some(TransferFunction::HybridLogarithmic),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for TransferFunction {
@@ -535,6 +571,48 @@ fn filmic_curve(value: f64) -> f64 {
     ((value * (A * value + C * B) + D * E) / (value * (A * value + B) + D * F) - E) / F
 }
 
+/// The curve of the reference implementation of the filmic tone mapping.
+///
+/// The curve is the published fit of the reference rendering transform and
+/// the output transform: the light is raised to a rational function that
+/// approaches one as the light grows, which is the shape that keeps the
+/// highlights of a bright picture from turning into a flat white.
+fn aces_curve(value: f64) -> f64 {
+    let numerator = value * (value + 0.0245786) - 0.000090537;
+    let denominator = value * (0.983729 * value + 0.4329510) + 0.238081;
+    if denominator <= 0.0 {
+        0.0
+    } else {
+        (numerator / denominator).max(0.0)
+    }
+}
+
+/// The light the Mobius operator sends to the target for one light.
+///
+/// The operator of the published form lifts the light of the sample by the
+/// inner weight and scales the colour around it by the outer weight, and
+/// the whole of it is raised to the gamma.
+fn mobius_light(light: f64, inner: f64, outer: f64, gamma: f64) -> f64 {
+    if light <= 0.0 {
+        return 0.0;
+    }
+    let inner = inner.clamp(0.0, 0.999);
+    let offset = light * inner / (1.0 - inner);
+    (offset + light * (outer - 1.0)).max(0.0).powf(gamma)
+}
+
+/// The place of a value between the black of a curve and its white.
+///
+/// A curve that does not begin at black is measured from its own black, so
+/// that the black of the picture stays the black of the target.
+fn between(black: f64, white: f64, value: f64) -> f64 {
+    let span = white - black;
+    if span.abs() <= f64::EPSILON {
+        return 0.0;
+    }
+    ((value - black) / span).clamp(0.0, 1.0)
+}
+
 /// The curve that turns a light into the light of a target, with the light of
 /// the target as the unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -557,9 +635,60 @@ pub enum ToneMapper {
     /// The curve of the reference, with the shape of the standard definition
     /// range and the peak of the picture on the peak of the target.
     Bt2390,
+    /// The curve of the reference implementation of the filmic tone mapping.
+    ///
+    /// The curve is the published fit of the reference rendering transform
+    /// and the output transform, normalised so that the peak of the picture
+    /// lands on the peak of the target.
+    AcesFilmic,
+    /// The Mobius operator of the published form.
+    ///
+    /// The operator lifts the light of the sample by the inner weight and
+    /// scales the colour around it by the outer weight, and the whole of it
+    /// is raised to the gamma. As a light alone the operator is a gamma of
+    /// the published value; the character of it is in the way it treats the
+    /// colour, which `map_colour` carries.
+    Mobius {
+        /// The weight of the light of the sample.
+        inner: f64,
+        /// The weight of the colour around the light of the sample.
+        outer: f64,
+        /// The gamma the curve is raised to.
+        gamma: f64,
+    },
 }
 
 impl ToneMapper {
+    /// The name of the operator.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToneMapper::Reinhard { .. } => "reinhard",
+            ToneMapper::Hable => "hable",
+            ToneMapper::Bt2390 => "bt2390",
+            ToneMapper::AcesFilmic => "aces",
+            ToneMapper::Mobius { .. } => "mobius",
+        }
+    }
+
+    /// The operator, named as the caller names it.
+    ///
+    /// The names are the ones the settings and the command line use, and
+    /// every operator of the module has one.
+    pub fn from_label(name: &str) -> Option<ToneMapper> {
+        match name {
+            "reinhard" => Some(ToneMapper::Reinhard { white_point: 1.0 }),
+            "hable" => Some(ToneMapper::Hable),
+            "bt2390" => Some(ToneMapper::Bt2390),
+            "aces" => Some(ToneMapper::AcesFilmic),
+            "mobius" => Some(ToneMapper::Mobius {
+                inner: 0.92,
+                outer: 1.04,
+                gamma: 1.2,
+            }),
+            _ => None,
+        }
+    }
+
     /// The light the curve sends to the target, in candelas per square metre.
     ///
     /// The curve is defined between the peak of the picture and the peak of
@@ -570,21 +699,71 @@ impl ToneMapper {
         if source_peak <= 0.0 || target_peak <= 0.0 || luminance <= 0.0 {
             return 0.0;
         }
+        // The curve is read over the range of the picture: the light of the
+        // picture is a part of the peak of the picture, and the curve sends
+        // the peak of the picture to the peak of the target. The curve is
+        // therefore read where its shoulder is, and the highlights of the
+        // picture roll off instead of turning into a flat white.
         let edge = (luminance / source_peak).clamp(0.0, 1.0);
-        let ratio = source_peak / target_peak;
         let curve = match self {
             ToneMapper::Reinhard { white_point } => {
-                // The operator is normalised so that the peak of the picture
-                // lands on the peak of the target whatever white point the
-                // curve is given.
-                let white = ratio * white_point.max(1e-6);
+                let white = white_point.max(1e-6);
                 let shape = |value: f64| value * (1.0 + value / (white * white)) / (1.0 + value);
-                shape(ratio * edge) / shape(ratio)
+                between(shape(0.0), shape(1.0), shape(edge))
             }
-            ToneMapper::Hable => filmic_curve(ratio * edge) / filmic_curve(ratio),
-            ToneMapper::Bt2390 => standard_curve(ratio * edge) / standard_curve(ratio),
+            ToneMapper::Hable => between(filmic_curve(0.0), filmic_curve(1.0), filmic_curve(edge)),
+            ToneMapper::Bt2390 => between(
+                standard_curve(0.0),
+                standard_curve(1.0),
+                standard_curve(edge),
+            ),
+            ToneMapper::AcesFilmic => between(
+                aces_curve(0.0),
+                aces_curve(1.0),
+                aces_curve(edge),
+            ),
+            ToneMapper::Mobius { inner, outer, gamma } => between(
+                mobius_light(0.0, inner, outer, gamma),
+                mobius_light(1.0, inner, outer, gamma),
+                mobius_light(edge, inner, outer, gamma),
+            ),
         };
         target_peak * curve.clamp(0.0, 1.0)
+    }
+
+    /// Maps the colour of a picture into the range of the target.
+    ///
+    /// The colour is given as three parts of the peak of the source and the
+    /// answer is three parts of the peak of the target. The operator that
+    /// works on a light alone keeps the shape of the colour and moves its
+    /// light; the operator that works on a colour treats the colour itself.
+    pub fn map_colour(self, rgb: [f64; 3], source_peak: f64, target_peak: f64) -> [f64; 3] {
+        if source_peak <= 0.0 || target_peak <= 0.0 {
+            return [0.0; 3];
+        }
+        let luma = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+        match self {
+            ToneMapper::Mobius { inner, outer, gamma } => {
+                let inner = inner.clamp(0.0, 0.999);
+                let peak = mobius_light(1.0, inner, outer, gamma).max(1e-12);
+                let mut out = [0.0f64; 3];
+                for channel in 0..3 {
+                    let light = mobius_light(rgb[channel].max(0.0), inner, outer, gamma);
+                    let colour = (rgb[channel] - luma) * outer;
+                    out[channel] = ((light + colour) / peak).max(0.0);
+                }
+                out
+            }
+            _ => {
+                let mapped = self.map(luma * source_peak, source_peak, target_peak);
+                let scale = if luma > 0.0 {
+                    mapped / target_peak / luma
+                } else {
+                    0.0
+                };
+                [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]
+            }
+        }
     }
 }
 
@@ -770,6 +949,59 @@ pub fn convert_picture(
         };
         for channel in 0..3 {
             let value = signal_for_light(&target, converted[channel] * scale * target.white);
+            out.push(value.clamp(0.0, 1.0) as f32);
+        }
+    }
+    Ok(out)
+}
+
+/// Brings a high dynamic range picture down into the range of a standard
+/// dynamic range display.
+///
+/// The samples are the colour values of the picture, three per pixel, with
+/// the red value first. The curve of the source is read first, so the light
+/// of every sample is known, and the colour of the source is brought into
+/// the colour space of the target. The tone mapping operator then sends that
+/// colour into the range of the target, and the curve of the target carries
+/// the result.
+///
+/// Unlike `convert_picture`, which keeps the light of the picture where it
+/// can, this conversion always tone maps: the picture is made of a light
+/// that is above the range of the target, and the operator is what decides
+/// how much of it survives.
+pub fn tone_map_to_sdr(
+    samples: &[f32],
+    source: PictureSettings,
+    target: PictureSettings,
+    tone_map: ToneMapper,
+) -> R<Vec<f32>> {
+    if samples.len() % 3 != 0 {
+        return Err("the picture does not hold whole colour values".to_string());
+    }
+    if source.white <= 0.0 || target.white <= 0.0 {
+        return Err("the picture needs a reference white".to_string());
+    }
+    if source.content_peak <= 0.0 || target.content_peak <= 0.0 {
+        return Err("the picture needs a peak light".to_string());
+    }
+    let source_xyz = rgb_to_xyz(&source.space.primaries())?;
+    let target_rgb = rgb_to_xyz(&target.space.primaries())?.invert()?;
+    let mut out = Vec::with_capacity(samples.len());
+    for pixel in samples.chunks(3) {
+        // The light of every channel of the source, as a part of the peak of
+        // the source. A signal that stands for a light above the peak of the
+        // source stays above one, and the operator decides what happens to
+        // it.
+        let mut relative = [0.0; 3];
+        for channel in 0..3 {
+            let signal = pixel[channel] as f64;
+            relative[channel] = absolute_light(&source, signal) / source.content_peak;
+        }
+        let tristimulus = source_xyz.apply(relative);
+        let converted = target_rgb.apply(tristimulus);
+        let mapped = tone_map.map_colour(converted, source.content_peak, target.content_peak);
+        for channel in 0..3 {
+            let value = signal_for_light(&target, mapped[channel] * target.content_peak);
             out.push(value.clamp(0.0, 1.0) as f32);
         }
     }

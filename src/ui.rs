@@ -24,6 +24,7 @@ enum Page {
     Capture,
     Settings,
     Operations,
+    Grading,
 }
 #[derive(Default)]
 struct Hit {
@@ -87,6 +88,8 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    /// The colour grade the panel carries.
+    grading: GradingPanel,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -148,6 +151,7 @@ impl App {
             adv_open: false,
             serve: None,
             operation: OperationPanel::default(),
+            grading: GradingPanel::default(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -624,7 +628,10 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
+        let is_full_page = matches!(
+            self.page,
+            Page::Settings | Page::Capture | Page::Operations | Page::Grading
+        );
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -633,6 +640,7 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
+            Page::Grading => design::PAGE_GRADING,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -825,6 +833,18 @@ impl App {
             design::DISC_FOLDER,
             0,
         );
+        // The colour grade of a picture is reached from the import page: the tab bar of the
+        // window holds no room for another page at the smallest window.
+        self.btn(
+            c,
+            ax + 430,
+            top + 178,
+            150,
+            44,
+            "grading_page",
+            "Colour grade",
+            0,
+        );
         let yy = 354;
         c.panel(left, yy, wide, bottom - yy, 17, PANEL, LINE);
         c.icon(ax + 8, yy + 34, "queue", CYAN);
@@ -1000,6 +1020,8 @@ impl App {
             self.draw_settings_tab(c, w, h);
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
+        } else if self.page == Page::Grading {
+            self.draw_grading_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
         }
@@ -1028,6 +1050,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("ui_grading_tab.rs");
 include!("ui_capture_tab.rs");
 include!("events.rs");
 
@@ -1316,6 +1339,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    // The colour grade of a picture is reached from the import page and left again.
+    #[test]
+    fn the_grading_page_is_reached_from_the_import_page() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("grading-entry");
+        let mut a = App::new(start(true));
+        let mut c = Canvas::new(1200, 750);
+        a.page = Page::Main;
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"grading_page"),
+            "The import page carries no colour grade control"
+        );
+        a.action("grading_page").unwrap();
+        assert!(matches!(a.page, Page::Grading));
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in ["grade:source", "grade:output", "grade:apply", "grade:export"] {
+            assert!(keys.contains(&k), "The grading page is missing the control {k}");
+        }
+        // The page is left again through its own control.
+        a.action("close").unwrap();
+        assert!(matches!(a.page, Page::Main));
     }
 
     #[test]

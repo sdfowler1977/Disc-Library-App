@@ -129,6 +129,7 @@ pub struct Mp4Writer {
     height: u32,
     fps: u32,
     avcc_record: Vec<u8>,
+    colour: Option<ColourSignalling>,
     video: VideoState,
     audio: Vec<AudioState>,
     tags: MediaTags,
@@ -171,6 +172,7 @@ impl Mp4Writer {
                 composition_offsets: Vec::new(),
             },
             audio: Vec::new(),
+            colour: None,
             tags: tags.clone(),
             chapters: chapters.to_vec(),
         })
@@ -179,6 +181,15 @@ impl Mp4Writer {
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
         self.avcc_record = avcc_record;
+    }
+
+    /// Declare the colour of the picture the video track carries.
+    ///
+    /// The colour is written into the sample description of the track, so
+    /// a player reads the primaries and the curve of the picture from the
+    /// file itself instead of guessing them.
+    pub fn set_video_colour(&mut self, colour: ColourSignalling) {
+        self.colour = Some(colour);
     }
 
     /// Declare an audio track. Every track must be declared before the first
@@ -627,6 +638,9 @@ impl Mp4Writer {
         avc1_body.extend_from_slice(&0x0018u16.to_be_bytes());
         avc1_body.extend_from_slice(&(-1i16).to_be_bytes());
         avc1_body.extend_from_slice(&avcc);
+        if let Some(colour) = self.colour {
+            avc1_body.extend_from_slice(&colour_box(colour));
+        }
         let avc1 = box_wrap(b"avc1", &avc1_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -941,6 +955,20 @@ fn build_ftyp() -> Vec<u8> {
     box_wrap(b"ftyp", &body)
 }
 
+/// Write the box that names the colour of the picture.
+///
+/// The box names the primaries, the curve and the matrix of the picture,
+/// and says whether the picture carries the whole range of the code values.
+fn colour_box(colour: ColourSignalling) -> Vec<u8> {
+    let mut body = Vec::with_capacity(11);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&colour.primaries.to_be_bytes());
+    body.extend_from_slice(&colour.transfer.to_be_bytes());
+    body.extend_from_slice(&colour.matrix.to_be_bytes());
+    body.push(u8::from(colour.full_range));
+    box_wrap(b"colr", &body)
+}
+
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
 fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
@@ -1121,6 +1149,37 @@ fn identity_matrix() -> [u8; 36] {
     m
 }
 
+/// The colour signalling of a video track.
+///
+/// The signalling says which primaries the picture is made in, which curve
+/// it carries and which matrix it is made with, and whether it carries the
+/// whole range of the code values. A track that carries no signalling says
+/// nothing about its colour, and the reader of the picture has to fall back
+/// on what the picture looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourSignalling {
+    /// The colour primaries of the picture.
+    pub primaries: u16,
+    /// The transfer characteristics of the picture.
+    pub transfer: u16,
+    /// The matrix coefficients of the picture.
+    pub matrix: u16,
+    /// Whether the picture carries the whole range of the code values.
+    pub full_range: bool,
+}
+
+impl ColourSignalling {
+    /// The signalling of a picture made in the high definition range.
+    pub fn high_definition() -> ColourSignalling {
+        ColourSignalling {
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+            full_range: false,
+        }
+    }
+}
+
 /// One track of an existing MP4 file, read back from its sample tables.
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
@@ -1148,6 +1207,12 @@ pub struct Mp4Track {
     /// The list is empty when the track shows its samples in the order they
     /// are decoded.
     pub composition_offsets: Vec<i32>,
+    /// The colour signalling of the track, when it carries any.
+    pub colour: Option<ColourSignalling>,
+    /// The language of the track, as the media header names it.
+    pub language: [u8; 3],
+    /// The name of the track, as the handler names it.
+    pub name: String,
 }
 
 impl Mp4Track {
@@ -1272,8 +1337,19 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
-        read_stsd(stsd)?;
+    let (
+        codec,
+        width,
+        height,
+        avcc_record,
+        audio_specific_config,
+        is_ac3,
+        channels,
+        sample_rate,
+        colour,
+    ) = read_stsd(stsd)?;
+    let language = read_language(mdhd);
+    let name = read_handler_name(hdlr);
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -1438,6 +1514,9 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         offsets,
         sync_samples,
         composition_offsets,
+        colour,
+        language,
+        name,
     })
 }
 
@@ -1474,6 +1553,43 @@ fn sample_offsets(
     offsets
 }
 
+/// Read the name of a track out of its handler.
+///
+/// The handler carries the name of the track after the type it handles, and
+/// the name runs to the end of the box.
+fn read_handler_name(hdlr: &[u8]) -> String {
+    let name = hdlr.get(24..).unwrap_or(&[]);
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
+/// Read the language of a track out of its media header.
+///
+/// The media header carries the language as two bytes of packed
+/// characters, each of which holds five bits of the character and one bit
+/// that is not part of it. A header that carries no language at all is read
+/// as undetermined.
+fn read_language(mdhd: &[u8]) -> [u8; 3] {
+    let version = mdhd.first().copied().unwrap_or(0);
+    let offset = if version == 1 { 32 } else { 20 };
+    let Some(bytes) = mdhd.get(offset..offset + 2) else {
+        return *b"und";
+    };
+    let packed = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let mut language = [0u8; 3];
+    for index in 0..3 {
+        let shift = 10 - 5 * index;
+        let code = ((packed >> shift) & 0x1f) as u8;
+        if !(1..=26).contains(&code) {
+            // A header that carries no language at all is read as
+            // undetermined.
+            return *b"und";
+        }
+        language[index] = b'a' + code - 1;
+    }
+    language
+}
+
 /// Read the sample description of a track.
 type StsdInfo = (
     String,
@@ -1484,6 +1600,7 @@ type StsdInfo = (
     bool,
     u16,
     u32,
+    Option<ColourSignalling>,
 );
 
 fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
@@ -1500,11 +1617,15 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
+    let mut colour = None;
     if &code == b"avc1" || &code == b"avc3" {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
         if let Some(avcc) = find_child_box(body, 78, b"avcC") {
             avcc_record = avcc.to_vec();
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            colour = read_colour_signalling(colr);
         }
     } else if &code == b"mp4a" || &code == b"ac-3" {
         is_ac3 = &code == b"ac-3";
@@ -1525,7 +1646,31 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         is_ac3,
         channels,
         sample_rate,
+        colour,
     ))
+}
+
+/// Read the colour signalling out of a `colr` box.
+///
+/// The box names the colour primaries, the transfer characteristics and
+/// the matrix coefficients of the picture, and whether the picture carries
+/// the whole range of the code values. A box that names a profile rather
+/// than the values themselves carries nothing this reader can use, and is
+/// passed over.
+fn read_colour_signalling(body: &[u8]) -> Option<ColourSignalling> {
+    if body.len() < 9 {
+        return None;
+    }
+    let kind = u16::from_be_bytes([body[0], body[1]]);
+    if kind > 1 {
+        return None;
+    }
+    Some(ColourSignalling {
+        primaries: u16::from_be_bytes([body[2], body[3]]),
+        transfer: u16::from_be_bytes([body[4], body[5]]),
+        matrix: u16::from_be_bytes([body[6], body[7]]),
+        full_range: body[8] != 0,
+    })
 }
 
 /// Pull the two byte AudioSpecificConfig out of an `esds` box.

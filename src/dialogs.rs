@@ -517,6 +517,7 @@ impl App {
     }
     fn input(&mut self, s: &str) {
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Grading {self.grading_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Capture && self.capture.is_none() {
             // Keyboard input routes to the capture title, or to the Advanced capture
@@ -599,6 +600,7 @@ impl App {
     }
     fn action(&mut self, key: &str) -> R<()> {
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if key == "grading_page" || key.starts_with("grade:") {return self.grading_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }

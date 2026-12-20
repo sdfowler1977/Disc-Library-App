@@ -34,9 +34,9 @@ pub fn yuv420p_to_rgb24(
             let blue = i32::from(cb[chroma]) - 128;
             let red = i32::from(cr[chroma]) - 128;
             let luma = (luma - 16).max(0) * 255 / 219;
-            let r = (luma + red * 180 / 128).clamp(0, 255);
-            let g = (luma - blue * 43 / 128 - red * 85 / 128).clamp(0, 255);
-            let b = (luma + blue * 454 / 128).clamp(0, 255);
+            let r = (luma + red * 408 / 256).clamp(0, 255);
+            let g = (luma - blue * 100 / 256 - red * 208 / 256).clamp(0, 255);
+            let b = (luma + blue * 517 / 256).clamp(0, 255);
             let at = (row * width + column) * 3;
             out[at] = r as u8;
             out[at + 1] = g as u8;
@@ -75,15 +75,15 @@ pub fn rgb24_to_yuv420p(
             let b = i32::from(rgb[at + 2]);
             y[row * width + column] = ((16 + (r * 66 + g * 129 + b * 25) / 256).clamp(0, 255)) as u8;
             let chroma = (row / 2) * chroma_width + column / 2;
-            blue_total[chroma] += i64::from(b - g);
-            red_total[chroma] += i64::from(r - g);
+            blue_total[chroma] += i64::from(-38 * r - 74 * g + 112 * b);
+            red_total[chroma] += i64::from(112 * r - 94 * g - 18 * b);
         }
     }
     for index in 0..cb.len() {
-        let blue = (blue_total[index] / 4).clamp(-128, 127) as i32;
-        let red = (red_total[index] / 4).clamp(-128, 127) as i32;
-        cb[index] = (128 + blue / 2).clamp(0, 255) as u8;
-        cr[index] = (128 + red / 2).clamp(0, 255) as u8;
+        let blue = (blue_total[index] / 1024).clamp(-128, 127) as i32;
+        let red = (red_total[index] / 1024).clamp(-128, 127) as i32;
+        cb[index] = (128 + blue).clamp(0, 255) as u8;
+        cr[index] = (128 + red).clamp(0, 255) as u8;
     }
     Ok((y, cb, cr))
 }
@@ -116,6 +116,36 @@ mod tests {
         let cr = vec![150u8; width * height / 4];
         let rgb = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
         assert!(rgb[0] > rgb[2], "the picture should be warm, got {rgb:?}");
+    }
+
+    #[test]
+    fn a_saturated_colour_comes_back_as_it_was() {
+        let width = 2;
+        let height = 2;
+        for colour in [
+            [205u8, 0, 0],
+            [0, 205, 0],
+            [0, 0, 205],
+            [205, 205, 0],
+            [0, 205, 205],
+            [205, 0, 205],
+            [128, 64, 192],
+        ] {
+            let mut rgb = Vec::new();
+            for _ in 0..width * height {
+                rgb.extend_from_slice(&colour);
+            }
+            let (y, cb, cr) = rgb24_to_yuv420p(&rgb, width, height).expect("planes");
+            let back = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
+            for pixel in back.chunks(3) {
+                for channel in 0..3 {
+                    assert!(
+                        pixel[channel].abs_diff(colour[channel]) <= 4,
+                        "{colour:?} came back as {pixel:?}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
