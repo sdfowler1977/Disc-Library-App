@@ -1,5 +1,5 @@
 //! Direct HTP graph execution for padded NHWC half precision tiles.
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_void};
 use std::io::Write;
 use std::ptr::{null, null_mut};
 
@@ -187,40 +187,37 @@ const _: () = {
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
 
-unsafe extern "C" {
-    fn vsnprintf(buffer: *mut c_char, count: usize, fmt: *const c_char, args: *mut c_void)
-        -> c_int;
-}
-
 /// Renders one QNN log message to stderr, keeping the CLI's stdout as pure
-/// JSON. The QNN runtime may call this from several threads; vsnprintf and
-/// the stderr lock are re-entrant.
+/// JSON. The QNN runtime may call this from several threads; every message is
+/// written as one line under the stderr lock, so lines never interleave.
+///
+/// The line carries the message's own format string. The C `vsnprintf` that
+/// would expand the message arguments is an inline wrapper on the MSVC
+/// universal CRT and is not exported to the linker, so this logger names no
+/// C symbol at all and writes the text the runtime supplies.
 ///
 /// # Safety
-/// The runtime supplies a NUL-terminated format string and the va_list that
-/// belongs to it; Windows aarch64 passes both as pointers.
+/// The runtime supplies the format string: a null pointer is reported as a
+/// null marker instead of being read, and a non-null pointer is the
+/// NUL-terminated string the runtime's contract supplies. The va_list that
+/// belongs to the format is passed but not consumed here.
 unsafe extern "C" fn log_to_stderr(
     fmt: *const c_char,
     level: u32,
-    _timestamp: u64,
-    args: *mut c_void,
+    timestamp: u64,
+    _args: *mut c_void,
 ) {
-    const LIMIT: usize = 512;
-    let mut buffer = [0 as c_char; LIMIT];
-    // SAFETY: vsnprintf writes at most LIMIT - 1 characters and NUL-terminates
-    // the buffer even when the formatted message is longer than it.
-    unsafe { vsnprintf(buffer.as_mut_ptr(), LIMIT, fmt, args) };
-    // SDK log levels: ERROR=1, WARN=2, INFO=3, VERBOSE=4.
-    let tag = match level {
-        1 => 'E',
-        2 => 'W',
-        3 => 'I',
-        4 => 'V',
-        _ => '?',
+    // SDK log levels: ERROR=1, WARN=2, INFO=3, VERBOSE=4, DEBUG=5.
+    // SAFETY: a null format has no string to read; a non-null one is the
+    // NUL-terminated string the runtime supplies.
+    let text = if fmt.is_null() {
+        String::from("(null)")
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(fmt) }
+            .to_string_lossy()
+            .into_owned()
     };
-    // SAFETY: vsnprintf NUL-terminated the buffer, or it remains all zeros.
-    let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
-    let _ = writeln!(std::io::stderr(), " <{tag}> {text}");
+    let _ = writeln!(std::io::stderr(), "[qnn level={level} ts={timestamp}] {text}");
 }
 
 struct Handles {
