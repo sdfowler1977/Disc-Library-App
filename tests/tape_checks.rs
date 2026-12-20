@@ -19,11 +19,11 @@ mod comb;
 mod line_refine;
 
 // The VHS TBC engine and the production chain it reaches through the crate
-// root: the two disc types the restoration borrows, the media-pipeline
-// cleanup it shares, the clip types it corrects, and the engine itself.
-// Every production module is loaded through its path declaration, so the
-// end-to-end checks below run the engine the product binary runs, on the
-// 16-bit internal planes.
+// root: the two disc types the restoration borrows, the clip types it
+// corrects, and the engine itself. The media-pipeline modules the restoration
+// reaches through are declared below. Every production module is loaded
+// through its path declaration, so the end-to-end checks below run the engine
+// the product binary runs, on the 16-bit internal planes.
 mod disc {
     // The error type and the IO conversion the restoration borrows from the
     // disc catalogue, copied from the production definition: the engine
@@ -38,13 +38,85 @@ mod disc {
         }
     }
 }
+// The media-pipeline modules the restoration reaches through once it writes a
+// real video container and reads a real video file: the owned picture encoder,
+// the owned audio encoder, the MP4 writer, the source probe that tells a real
+// video file from a capture, and the decoder that reads the pictures back.
+// Every one is loaded through its path declaration, so the checks below run
+// the pipeline the product binary runs.
 mod media_pipeline {
+    #[path = "../../src/media_pipeline/types.rs"]
+    #[allow(dead_code)]
+    pub mod types;
+    #[path = "../../src/media_pipeline/compute.rs"]
+    #[allow(dead_code)]
+    pub mod compute;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
     #[allow(dead_code)]
     pub mod h264_deblock;
+    #[path = "../../src/media_pipeline/h264_cabac.rs"]
+    #[allow(dead_code)]
+    pub mod h264_cabac;
+    #[path = "../../src/media_pipeline/h264.rs"]
+    #[allow(dead_code)]
+    pub mod h264;
+    #[path = "../../src/media_pipeline/metadata.rs"]
+    #[allow(dead_code)]
+    pub mod metadata;
+    #[path = "../../src/media_pipeline/mp4.rs"]
+    #[allow(dead_code)]
+    pub mod mp4;
+    #[path = "../../src/media_pipeline/aac_lc.rs"]
+    #[allow(dead_code)]
+    pub mod aac_lc;
+    #[path = "../../src/media_pipeline/aac.rs"]
+    #[allow(dead_code)]
+    pub mod aac;
+    #[path = "../../src/media_pipeline/transport.rs"]
+    #[allow(dead_code)]
+    pub mod transport;
+    #[path = "../../src/media_pipeline/mpeg2.rs"]
+    #[allow(dead_code)]
+    pub mod mpeg2;
+    #[path = "../../src/media_pipeline/ac3.rs"]
+    #[allow(dead_code)]
+    pub mod ac3;
+    #[path = "../../src/media_pipeline/ps.rs"]
+    #[allow(dead_code)]
+    pub mod ps;
+    #[path = "../../src/media_pipeline/legacy.rs"]
+    #[allow(dead_code)]
+    pub mod legacy;
+    #[path = "../../src/media_pipeline/profile.rs"]
+    #[allow(dead_code)]
+    pub mod profile;
+    #[path = "../../src/media_pipeline/containers.rs"]
+    #[allow(dead_code)]
+    pub mod containers;
+    #[path = "../../src/media_pipeline/source.rs"]
+    #[allow(dead_code)]
+    pub mod source;
+    #[path = "../../src/media_pipeline/analysis.rs"]
+    #[allow(dead_code)]
+    pub mod analysis;
     #[path = "../../src/media_pipeline/cleanup.rs"]
     #[allow(dead_code)]
     pub mod cleanup;
+
+    /// A scratch directory for a test, emptied before the test uses it. The
+    /// production definition, copied from `media_pipeline` so the included
+    /// source compiles here: an included module's own tests reach for it.
+    #[cfg(test)]
+    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
 }
 // The runtime configuration the restoration's time-base knobs resolve
 // through. The module stands on its own, so it compiles here unchanged.

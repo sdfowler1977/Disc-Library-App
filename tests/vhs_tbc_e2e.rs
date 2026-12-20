@@ -1,8 +1,10 @@
 //! End-to-end wiring of the VHS time-base correction engine: the shipped
 //! binary restores a degraded capture from the command line, the served
-//! JSON-RPC surface lists and runs the operation, the time-base knobs
-//! resolve through the runtime configuration chain, and the Dazzle widget
-//! declaration carries the contract the product surface dispatches.
+//! JSON-RPC surface lists and runs the operation, a real video file is read
+//! back through the native media pipeline and never spoofs the container it
+//! is written under, the time-base knobs resolve through the runtime
+//! configuration chain, and the Dazzle widget declaration carries the
+//! contract the product surface dispatches.
 //!
 //! Every check runs the real binary or the production modules compiled
 //! through path declarations - no mocks and no re-implementation. The
@@ -206,6 +208,19 @@ fn write_container_file(path: &Path, w: usize, h: usize, luma: &[u8], cb: &[u8],
     out.extend_from_slice(cb);
     out.extend_from_slice(cr);
     std::fs::write(path, out).expect("the container is written");
+}
+
+/// The container a written file holds, named by the bytes it carries rather
+/// than by the name it was given: R5 is about the bytes, never the label.
+fn container_of(path: &Path) -> &'static str {
+    let bytes = std::fs::read(path).expect("the written file exists");
+    if bytes.starts_with(b"DISCTAPE1") {
+        "tape capture"
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        "MP4"
+    } else {
+        "neither a tape capture nor an MP4"
+    }
 }
 
 /// Read the luma plane back out of a written container.
@@ -789,6 +804,198 @@ fn the_served_surface_lists_and_runs_the_vhs_tbc_operation() {
     assert!(
         explicit_output.is_file(),
         "the explicit pass writes its output"
+    );
+}
+
+/// A real video file is restored and never spoofs the container it is written
+/// under. The binary reads an MP4 the media pipeline wrote, the owned decoder
+/// feeds the engine with the pictures it holds, and the bytes written always
+/// match the container the destination names: an MP4 under `.mp4`, a tape
+/// capture under `.bin`, and a clean refusal that leaves no file behind for a
+/// container this path does not write. The served surface holds the same
+/// contract, so neither route can pass off one container's bytes as another's.
+#[test]
+fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
+    let dir = scratch("video");
+    let (luma, cb, cr, _base) = degraded_planes(96, 64);
+    let capture = dir.join("capture.bin");
+    write_container_file(&capture, 96, 64, &luma, &cb, &cr);
+
+    // The binary reads the tape capture and writes a real MP4: the owned
+    // encoder codes the pictures and the owned muxer writes the file.
+    let movie = dir.join("tape.mp4");
+    let result = run_restore(None, &[], &[
+        capture.to_str().unwrap(),
+        movie.to_str().unwrap(),
+        "--tracking",
+        "0",
+        "--head-switch",
+        "off",
+    ]);
+    assert!(
+        result.status.success(),
+        "the pass succeeds: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = std::fs::read(&movie).expect("the MP4 is written");
+    assert_eq!(
+        container_of(&movie),
+        "MP4",
+        "an MP4 destination holds an MP4, not a tape capture"
+    );
+    assert_eq!(
+        &bytes[4..8],
+        b"ftyp",
+        "the file carries the ISO base media brand box every MP4 opens with"
+    );
+    assert!(
+        !bytes.starts_with(b"DISCTAPE1"),
+        "no capture bytes are written under an MP4 name"
+    );
+
+    // The same file read back. The owned decoder feeds the engine, so the
+    // report carries the engine's own measurements over a decoded picture and
+    // the decoded pictures still carry the tape's time-base error.
+    let again = dir.join("again.mp4");
+    let report_path = dir.join("again.json");
+    let result = run_restore(None, &[], &[
+        movie.to_str().unwrap(),
+        again.to_str().unwrap(),
+        "--tracking",
+        "0",
+        "--head-switch",
+        "off",
+        "--report",
+        report_path.to_str().unwrap(),
+    ]);
+    assert!(
+        result.status.success(),
+        "a real video file is restored: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = read_report(&report_path);
+    assert_eq!(report["frames"], json!(1), "the decoded picture is restored");
+    assert_eq!(
+        report["tbc"]["frames"],
+        json!(1),
+        "the engine runs over the decoded picture"
+    );
+    assert!(
+        report["tbc"]["before"]["jitter"]
+            .as_f64()
+            .expect("the time-base error is measured")
+            > 0.0,
+        "the decoded pictures carry the time-base error the capture was written with"
+    );
+    assert_eq!(container_of(&again), "MP4");
+
+    // R5 in the other direction: a decoded video file written back under a
+    // tape capture name holds a tape capture, never MP4 bytes, and the
+    // pictures that survive the round trip are the pictures that went in.
+    let back = dir.join("back.bin");
+    let result = run_restore(None, &[], &[
+        movie.to_str().unwrap(),
+        back.to_str().unwrap(),
+        "--tracking",
+        "0",
+        "--head-switch",
+        "off",
+    ]);
+    assert!(
+        result.status.success(),
+        "the pass succeeds: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        container_of(&back),
+        "tape capture",
+        "a capture destination holds a capture, not MP4 bytes"
+    );
+    let round_tripped = read_container_luma(&back);
+    assert!(
+        mae(&round_tripped, &luma) < 40.0,
+        "the decoded pictures are the pictures the capture held: {}",
+        mae(&round_tripped, &luma)
+    );
+
+    // R5 in the refusal: every video container this path does not write is
+    // refused with a clean message and leaves no file behind.
+    for extension in ["mkv", "mov", "avi", "webm"] {
+        let target = dir.join(format!("refuse.{extension}"));
+        let result = run_restore(None, &[], &[
+            capture.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "--tracking",
+            "0",
+            "--head-switch",
+            "off",
+        ]);
+        assert!(
+            !result.status.success(),
+            "the {extension} destination is refused, not filled with another container"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr).to_string();
+        assert!(
+            stderr.contains("MP4") && stderr.contains(extension),
+            "the refusal names what was asked for: {stderr}"
+        );
+        assert!(
+            !target.exists(),
+            "a refused pass leaves no {extension} file behind"
+        );
+    }
+
+    // The served surface holds the same contract on both sides.
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("the data directory is created");
+    // The tenth row is the MCP switch this harness turns on.
+    std::fs::write(data.join("settings"), base_rows(true))
+        .expect("the settings file is written");
+    let server = Harness::start(&data);
+    server.initialize();
+
+    let served = dir.join("served.mp4");
+    let report = server.ok(
+        "vhs_tbc",
+        json!({"input": {
+            "source": movie.to_str().unwrap(),
+            "output": served.to_str().unwrap(),
+            "field_order": "progressive",
+        }}),
+    );
+    assert_eq!(
+        report["frames"],
+        json!(1),
+        "the served pass restores the real video file"
+    );
+    assert_eq!(
+        container_of(&served),
+        "MP4",
+        "the served MP4 destination holds an MP4"
+    );
+
+    let refused = dir.join("served.mkv");
+    let answer = server.post(&json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {"name": "vhs_tbc", "arguments": {"input": {
+            "source": capture.to_str().unwrap(),
+            "output": refused.to_str().unwrap(),
+            "field_order": "progressive",
+        }}}
+    }));
+    let result = &answer["result"];
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "the served refusal answers as an error: {result}"
+    );
+    assert!(
+        result.to_string().contains("mkv"),
+        "the served refusal names the container that was asked for: {result}"
+    );
+    assert!(
+        !refused.exists(),
+        "a served refusal leaves no file behind"
     );
 }
 

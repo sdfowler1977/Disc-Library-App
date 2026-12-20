@@ -1163,6 +1163,18 @@ impl App {
                 if self.operation.kind == *kind { 2 } else { 0 },
             );
         }
+        // The tab strip is full at the smallest window, so the restoration
+        // workspace is entered from here and left through its own Back button.
+        self.btn(
+            c,
+            x + width - 300,
+            102,
+            172,
+            38,
+            "restore:page",
+            "VHS restore",
+            0,
+        );
         self.btn(
             c,
             x + width - 120,

@@ -24,6 +24,8 @@ enum Page {
     Capture,
     Settings,
     Operations,
+    Restore,
+    RestorePresets,
 }
 #[derive(Default)]
 struct Hit {
@@ -89,6 +91,8 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    restore: RestorePanel,
+    presets: RestorePresetsPanel,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -152,6 +156,8 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            restore: RestorePanel::default(),
+            presets: RestorePresetsPanel::default(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -628,7 +634,10 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
+        let is_full_page = matches!(
+            self.page,
+            Page::Settings | Page::Capture | Page::Operations | Page::Restore | Page::RestorePresets
+        );
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -637,6 +646,7 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
+            Page::Restore | Page::RestorePresets => design::PAGE_OPERATIONS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -1006,6 +1016,10 @@ impl App {
             self.draw_operations_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
+        } else if self.page == Page::Restore {
+            self.draw_restore_tab(c, w, h);
+        } else if self.page == Page::RestorePresets {
+            self.draw_restore_presets_tab(c, w, h);
         }
         c.dot(34, h - 27, 4, if changes > 0 { AMBER } else { CYAN });
         c.txt(51, h - 39, w - 220, &self.status, 14, false, SOFT);
@@ -1032,6 +1046,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("events.rs");
 

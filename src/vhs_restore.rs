@@ -1401,6 +1401,114 @@ pub fn write_container(path: &Path, tape: &Container) -> R<()> {
     Ok(())
 }
 
+/// The picture rate a restored capture is written at when the capture itself
+/// records none. A tape carries no picture rate of its own, so a video
+/// container is written at this rate.
+pub const TAPE_PICTURE_RATE: u32 = 25;
+
+/// The video containers the product reads and this path cannot write.
+///
+/// A destination naming one of these is refused rather than filled with the
+/// bytes of another container, so a file is never named for a container it
+/// does not hold.
+const UNWRITTEN_VIDEO_CONTAINERS: [&str; 12] = [
+    "mkv", "mov", "avi", "wmv", "ts", "m2ts", "vob", "ogv", "webm", "flv", "3gp", "mpg",
+];
+
+/// Write one restored capture to `path`, in the container its name asks for.
+///
+/// The bytes always match the name. An MP4 destination holds a real MP4 whose
+/// pictures are encoded with the owned encoder and whose sound is encoded with
+/// the owned audio encoder. A destination naming a video container this path
+/// does not write is refused before anything is created, so a refused run
+/// leaves no file behind. Every other destination holds the capture container
+/// [`write_container`] writes.
+pub fn write_restore_output(path: &Path, tape: &Container, fps: u32) -> R<()> {
+    let requested = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if requested == "mp4" {
+        return write_video_container(path, tape, fps);
+    }
+    if UNWRITTEN_VIDEO_CONTAINERS.contains(&requested.as_str()) {
+        return Err(format!(
+            "A restored capture is written as a tape capture or as MP4, and {requested} was asked for"
+        ));
+    }
+    write_container(path, tape)
+}
+
+/// Encode a restored capture into a real MP4.
+fn write_video_container(path: &Path, tape: &Container, fps: u32) -> R<()> {
+    use crate::media_pipeline::{
+        aac::{AacEncoder, AacPcmStream},
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        mp4::{AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+    if tape.frames.is_empty() {
+        return Err("The capture holds no pictures".into());
+    }
+    let width = tape.frames[0].width as u32;
+    let height = tape.frames[0].height as u32;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 5_000);
+    let mut movie = Mp4Writer::create(
+        path,
+        width,
+        height,
+        fps.max(1),
+        &MediaTags::default(),
+        &[],
+    )?;
+    movie.set_video_config(encoder.avcc_record());
+    for (index, frame) in tape.frames.iter().enumerate() {
+        let pts = (index as u64 * 1_000_000) / u64::from(fps.max(1));
+        let (picture, _) =
+            encoder.encode_yuv420p(&topology, &frame.luma, &frame.cb, &frame.cr, pts, index == 0);
+        movie.write_video_sample(&picture.avcc_sample, picture.keyframe)?;
+    }
+    for (picture, _) in encoder.flush_pictures(&topology) {
+        movie.write_video_sample(&picture.avcc_sample, picture.keyframe)?;
+    }
+    if tape.channels > 0 && !tape.samples.is_empty() {
+        let rate = if tape.sample_rate == 0 { 48_000 } else { tape.sample_rate };
+        let channels = tape.channels as u16;
+        let sound = AacEncoder::new(rate, channels, 192);
+        let track = movie.add_audio(AudioTrackSpec::aac(
+            "sound",
+            *b"und",
+            rate,
+            channels,
+            sound.audio_specific_config(),
+        ));
+        let mut stream = AacPcmStream::new(sound);
+        for chunk in tape.samples.chunks(tape.channels * 4_096) {
+            for coded in stream.push(&interleave(chunk)) {
+                movie.set_audio_frame_samples(track, coded.samples_per_channel as u32);
+                movie.write_audio_sample(track, &coded.data)?;
+            }
+        }
+        for coded in stream.finish() {
+            movie.set_audio_frame_samples(track, coded.samples_per_channel as u32);
+            movie.write_audio_sample(track, &coded.data)?;
+        }
+    }
+    movie.finish()?;
+    Ok(())
+}
+
+/// Widen the f32 samples of a capture into the signed 16 bit form the audio
+/// encoder takes, keeping every channel of one frame together.
+fn interleave(samples: &[f32]) -> Vec<i16> {
+    samples
+        .iter()
+        .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+        .collect()
+}
+
 fn take_u32(bytes: &[u8], at: &mut usize) -> R<u32> {
     let end = *at + 4;
     if end > bytes.len() {
@@ -2309,7 +2417,7 @@ pub fn operation(input: &Value) -> R<Value> {
     settings.tbc = tbc_settings_from_json(input)?;
     let mut tape = load(source, None, order)?;
     let report = restore_tape(&mut tape, &settings, None)?;
-    write_container(Path::new(destination), &tape)?;
+    write_restore_output(Path::new(destination), &tape, TAPE_PICTURE_RATE)?;
     Ok(report_json(&report))
 }
 
@@ -2404,12 +2512,24 @@ fn tbc_switch_value(flag: &str, value: &str) -> R<String> {
     }
 }
 
-/// Read a capture from a container file or from raw planar 4:2:0 pictures.
-fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Container> {
+/// Read a capture from a container file, from a real video file, or from raw
+/// planar 4:2:0 pictures.
+///
+/// A tape capture is read as recorded. A file the media pipeline writes is
+/// decoded with the owned decoder, so a restoration runs on a real video file
+/// as well as on a capture, and carries its own geometry: [`size`] describes a
+/// raw planar 4:2:0 file and nothing else.
+pub fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Container> {
     let file = Path::new(path);
     let bytes = std::fs::read(file).msg()?;
     if bytes.starts_with(&CONTAINER_MAGIC) {
         return read_container(file);
+    }
+    if matches!(
+        crate::media_pipeline::source::detect(file),
+        Ok(crate::media_pipeline::source::SourceKind::Mp4)
+    ) {
+        return read_video(file, order);
     }
     let (w, h) = size.ok_or_else(|| {
         format!("{path} is a raw picture file. Give --size WIDTHxHEIGHT.")
@@ -2435,6 +2555,45 @@ fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Contai
     Ok(Container {
         width: w,
         height: h,
+        channels: 0,
+        sample_rate: 0,
+        frames,
+        samples: Vec::new(),
+    })
+}
+
+/// Read the pictures a real video file holds as a capture.
+///
+/// The file is decoded with the owned decoder, so no outside program reads it.
+/// A file that holds no picture track, or whose pictures cannot be decoded, is
+/// reported rather than counted.
+fn read_video(file: &Path, order: FieldOrder) -> R<Container> {
+    let track = crate::media_pipeline::analysis::decode_video(file)?;
+    if track.frames.is_empty() {
+        return Err(format!("{} holds no pictures", file.display()));
+    }
+    let width = track.frames[0].width;
+    let height = track.frames[0].height;
+    if width % 2 != 0 || height % 2 != 0 || width < 2 || height < 2 {
+        return Err("Tape pictures use even 4:2:0 geometry".into());
+    }
+    let mut frames = Vec::with_capacity(track.frames.len());
+    for picture in &track.frames {
+        if picture.width != width || picture.height != height {
+            return Err("Every picture of a file shares one geometry".into());
+        }
+        frames.push(Clip {
+            width,
+            height,
+            luma: picture.y.clone(),
+            cb: picture.u.clone(),
+            cr: picture.v.clone(),
+            field_order: order,
+        });
+    }
+    Ok(Container {
+        width,
+        height,
         channels: 0,
         sample_rate: 0,
         frames,
@@ -2603,7 +2762,7 @@ pub fn run(args: &[String]) -> R<String> {
         None => None,
     };
     let report = restore_tape(&mut tape, &settings, advisor.as_ref().map(|a| a as &dyn TuningAdvisor))?;
-    write_container(Path::new(output), &tape)?;
+    write_restore_output(Path::new(output), &tape, TAPE_PICTURE_RATE)?;
     if let Some(path) = report_path {
         let text = serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())?;
         std::fs::write(Path::new(&path), format!("{text}\n")).msg()?;

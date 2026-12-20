@@ -110,6 +110,17 @@ pub fn declared_commands(declaration: &Declaration) -> Vec<(String, String)> {
     out
 }
 
+/// True when a command is both implemented by the widget and carried by a
+/// control of the declaration the widget reads. A command either list leaves
+/// out is never dispatched, so the declaration stays the only route a control
+/// has to the engine.
+fn dispatchable(declaration: &Declaration, commands: &[&str], command: &str) -> bool {
+    commands.contains(&command)
+        && declared_commands(declaration)
+            .iter()
+            .any(|(_, declared)| declared == command)
+}
+
 /// The index of one node of a declaration, by its identifier.
 fn node_index(declaration: &Declaration, id: &str) -> Option<usize> {
     declaration.nodes.iter().position(|node| node.id == id)
@@ -173,6 +184,18 @@ impl RestorePresetsSurface {
     /// The declaration the surface reads.
     pub fn declaration(&self) -> &'static Declaration {
         self.declaration
+    }
+
+    /// The field and the label the catalog control carries, read from the
+    /// declaration's own catalog node, so a workspace labels the picker with
+    /// the declaration's text and not with its own.
+    pub fn catalog_control(&self) -> Option<(String, String)> {
+        let node = node_index(self.declaration, CATALOG_NODE_ID)
+            .and_then(|index| self.declaration.nodes.get(index))?;
+        Some((
+            node.text("field")?.to_owned(),
+            node.text("label")?.to_owned(),
+        ))
     }
 
     /// Every preset of the catalog, in catalog order.
@@ -281,6 +304,7 @@ impl RestorePresetsSurface {
         let plan = self.plan.ok_or("There is no plan to export yet")?;
         let preset = self.preset();
         self.exported = Some(json!({
+            "widget": RESTORE_PRESETS_ID,
             "preset": preset.id,
             "label": preset.label,
             "source_width": plan.sw,
@@ -309,6 +333,11 @@ impl RestorePresetsSurface {
 
     /// Dispatch one command the widget declares.
     pub fn run(&mut self, command: &str) -> R<()> {
+        if !dispatchable(self.declaration, &RESTORE_PRESETS_COMMANDS, command) {
+            return Err(format!(
+                "The restore presets widget does not dispatch {command}"
+            ));
+        }
         match command {
             "apply_preset" => {
                 let source = self.source;
@@ -363,6 +392,22 @@ impl VhsRestoreSurface {
     /// The captured pictures the surface holds.
     pub fn frames(&self) -> &[Clip] {
         &self.frames
+    }
+
+    /// Take the pictures of another capture to restore, dropping any report
+    /// the previous capture left.
+    pub fn set_frames(&mut self, frames: Vec<Clip>) -> R<()> {
+        if let Some(first) = frames.first() {
+            for frame in frames.iter().skip(1) {
+                if frame.width != first.width || frame.height != first.height {
+                    return Err("Every picture of a capture shares one geometry".into());
+                }
+            }
+        }
+        self.frames = frames;
+        self.report = None;
+        self.exported = None;
+        Ok(())
     }
 
     /// Set the field order every captured picture carries.
@@ -572,7 +617,11 @@ impl VhsRestoreSurface {
     /// after, and the time-base correction outcome the pass reports.
     pub fn export(&mut self) -> R<&Value> {
         let report = self.report.as_ref().ok_or("There is no report to export yet")?;
-        self.exported = Some(vhs_restore::report_json(report));
+        let mut document = vhs_restore::report_json(report);
+        if let Some(object) = document.as_object_mut() {
+            object.insert("widget".to_owned(), json!(VHS_RESTORE_ID));
+        }
+        self.exported = Some(document);
         Ok(self.exported.as_ref().expect("the export was just built"))
     }
 
@@ -586,6 +635,9 @@ impl VhsRestoreSurface {
     /// declaration names; a switch carries the value the host gives it, not
     /// the field the declaration names.
     pub fn run(&mut self, command: &str, field: &str) -> R<()> {
+        if !dispatchable(self.declaration, &VHS_RESTORE_COMMANDS, command) {
+            return Err(format!("The VHS restore widget does not dispatch {command}"));
+        }
         match command {
             "select_field_order" => self.set_field_order(field),
             "select_deinterlace" => self.set_deinterlace(field),
