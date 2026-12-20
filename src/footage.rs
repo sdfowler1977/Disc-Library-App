@@ -113,6 +113,15 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
 }
 
 fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> {
+    read_mp4_clock(path, decode_sound, false).map(|(clip, _)| clip)
+}
+
+pub(crate) fn read_mp4_timed(path: &Path, decode_sound: bool) -> Result<(Clip, Option<PictureTiming>), String> {
+    read_mp4_clock(path, decode_sound, true)
+}
+
+fn read_mp4_clock(path: &Path, decode_sound: bool, capture_timing: bool) -> Result<(Clip, Option<PictureTiming>), String> {
+    let mut timing = None;
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -161,6 +170,10 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
             return Err("The movie contains no decodable pictures".into());
         }
         timed.sort_by_key(|(tick, index, _)| (*tick, *index));
+        if capture_timing {
+            let last_index = timed.last().ok_or("Missing picture timestamp")?.1;
+            timing = Some(PictureTiming::from_ticks(video.timescale, &timed.iter().map(|item| item.0).collect::<Vec<_>>(), video.sample_durations[last_index])?);
+        }
         let frames = timed.into_iter().map(|(_, _, picture)| picture).collect();
         let uniform = video
             .sample_durations
@@ -235,13 +248,13 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
     if frames.is_empty() && audio.is_empty() {
         return Err("The file has no decodable picture or sound track".into());
     }
-    Ok(Clip {
+    Ok((Clip {
         width,
         height,
         fps,
         frames,
         audio,
-    })
+    }, timing))
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
@@ -412,6 +425,10 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
 }
 
 fn read_transport_tracks(tracks: &[transport::Track], decode_sound: bool) -> Result<Clip, String> {
+    read_transport_tracks_timed(tracks, decode_sound).map(|(clip, _)| clip)
+}
+
+fn read_transport_tracks_timed(tracks: &[transport::Track], decode_sound: bool) -> Result<(Clip, Option<PictureTiming>), String> {
     let mut video = None;
     let mut audio = Vec::new();
     for track in tracks {
@@ -451,20 +468,36 @@ fn read_transport_tracks(tracks: &[transport::Track], decode_sound: bool) -> Res
             return Err("Picture dimensions change within the source".into());
         }
         timed.sort_by_key(|frame| (frame.0, frame.1));
-        Ok(Clip { width, height, fps, frames: timed.into_iter().map(|frame| frame.4).collect(), audio })
+        let ticks: Vec<_> = timed.iter().map(|frame| i128::from(frame.0)).collect();
+        let nominal = if let Some((num, den)) = transport::avc_picture_rate(&video.bytes)? {
+            let ticks = 90_000u64.checked_mul(u64::from(den)).ok_or("Transport picture duration overflow")?;
+            u32::try_from((ticks + u64::from(num) / 2) / u64::from(num)).map_err(|_| "Transport picture duration exceeds output precision")?
+        } else {
+            let mut intervals: Vec<_> = ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            intervals.sort_unstable();
+            u32::try_from(*intervals.get(intervals.len() / 2).ok_or("Transport final picture duration is unavailable")?).map_err(|_| "Transport picture duration exceeds output precision")?
+        };
+        let timing = PictureTiming::from_ticks(90_000, &ticks, nominal)?;
+        Ok((Clip { width, height, fps, frames: timed.into_iter().map(|frame| frame.4).collect(), audio }, Some(timing)))
     } else {
         let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video.bytes)
             .ok_or("Transport stream has no MPEG-2 sequence header")?;
-        decode_mpeg_video(&video.bytes, (sequence.frame_rate_num, sequence.frame_rate_den), audio)
+        decode_mpeg_video(&video.bytes, (sequence.frame_rate_num, sequence.frame_rate_den), audio).map(|clip| (clip, None))
     }
 }
 
+#[cfg(test)]
 pub(crate) fn transport_movie(path: &Path) -> Result<(Clip, Option<Vec<CompressedAudioTrack>>), String> {
+    transport_movie_timed(path).map(|(clip, audio, _)| (clip, audio))
+}
+
+pub(crate) fn transport_movie_timed(path: &Path) -> Result<(Clip, Option<Vec<CompressedAudioTrack>>, Option<PictureTiming>), String> {
     let tracks = transport::demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
     if tracks.iter().any(|track| track.codec == transport::Codec::Ac3) {
-        return Ok((read_transport_tracks(&tracks, true)?, None));
+        let (clip, timing) = read_transport_tracks_timed(&tracks, true)?;
+        return Ok((clip, None, timing));
     }
-    let clip = read_transport_tracks(&tracks, false)?;
+    let (clip, timing) = read_transport_tracks_timed(&tracks, false)?;
     let mut compressed = Vec::new();
     for track in tracks.iter().filter(|track| track.codec == transport::Codec::Aac) {
         let (asc, samples) = adts_samples(&track.bytes)?;
@@ -482,7 +515,7 @@ pub(crate) fn transport_movie(path: &Path) -> Result<(Clip, Option<Vec<Compresse
         });
     }
     compressed.sort_by_key(|track| if track.spec.language_iso639_2.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
-    Ok((clip, if compressed.is_empty() { None } else { Some(compressed) }))
+    Ok((clip, if compressed.is_empty() { None } else { Some(compressed) }, timing))
 }
 
 
@@ -623,10 +656,46 @@ pub fn write_with_tags(
     write_with_audio(path, clip, bitrate_kbps, tags, None)
 }
 
+pub(crate) struct PictureTiming {
+    timescale: u32,
+    durations: Vec<u32>,
+}
+
+impl PictureTiming {
+    fn from_ticks(timescale: u32, ticks: &[i128], last_duration: u32) -> Result<Self, String> {
+        if timescale == 0 || ticks.is_empty() || last_duration == 0 {
+            return Err("Invalid picture presentation clock".into());
+        }
+        let mut durations = Vec::with_capacity(ticks.len());
+        for pair in ticks.windows(2) {
+            let difference = pair[1].checked_sub(pair[0]).filter(|value| *value > 0)
+                .ok_or("Picture presentation timestamps are not strictly increasing")?;
+            durations.push(u32::try_from(difference).map_err(|_| "Picture duration exceeds output precision")?);
+        }
+        durations.push(last_duration);
+        durations.iter().try_fold(0u64, |sum, value| sum.checked_add(u64::from(*value)))
+            .ok_or("Picture timeline overflow")?;
+        Ok(Self { timescale, durations })
+    }
+}
+
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
 ) -> Result<(), String> {
+    write_with_audio_timed(path, clip, bitrate_kbps, tags, compressed, None)
+}
+
+pub(crate) fn write_with_audio_timed(
+    path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>, timing: Option<&PictureTiming>,
+) -> Result<(), String> {
+    if let Some(clock) = timing {
+        if clock.timescale == 0 || clock.durations.len() != clip.frames.len()
+            || clock.durations.iter().any(|duration| *duration == 0) {
+            return Err("The picture times do not match the pictures".into());
+        }
+    }
     if path.exists() {
         return Err("The output already exists".into());
     }
@@ -689,7 +758,11 @@ pub(crate) fn write_with_audio(
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut writer =
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
-    writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
+    if let Some(clock) = timing {
+        writer.set_picture_rate(clock.timescale, clock.durations[0])?;
+    } else {
+        writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
+    }
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
     for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
@@ -720,13 +793,24 @@ pub(crate) fn write_with_audio(
             writer.set_audio_media_start(index, track.media_start)?;
         }
     }
+    let mut display_tick = 0u64;
     for (index, rgb) in clip.frames.iter().enumerate() {
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
-        let pts =
-            (index as u128 * 1_000_000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+        let stamp = if let Some(clock) = timing {
+            u128::from(display_tick) * 1_000_000 / u128::from(clock.timescale)
+        } else {
+            (index as u128).checked_mul(1_000_000).and_then(|value| value.checked_mul(u128::from(clip.fps.1)))
+                .ok_or("Picture timestamp overflow")? / u128::from(clip.fps.0)
+        };
+        let pts = u64::try_from(stamp).map_err(|_| "Picture timestamp exceeds encoder precision")?;
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        if let Some(clock) = timing {
+            display_tick = display_tick.checked_add(u64::from(clock.durations[index]))
+                .ok_or("Picture timeline overflow")?;
+        }
     }
+    if let Some(clock) = timing { writer.set_video_durations(&clock.durations)?; }
     for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
         let mut pcm: Vec<i16> = sound
             .samples

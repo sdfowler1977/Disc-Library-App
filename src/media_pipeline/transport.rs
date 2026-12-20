@@ -215,6 +215,10 @@ pub fn avc_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok(sequence(bytes)?.0)
 }
 
+pub(crate) fn avc_picture_rate(bytes: &[u8]) -> Result<Option<(u32, u32)>, String> {
+    Ok(sequence(bytes)?.1)
+}
+
 pub fn picture_rate(track: &Track) -> Result<(u32, u32), String> {
     let mut timestamps: Vec<_> = track.samples.iter().filter_map(|(pts, _)| *pts).collect();
     timestamps.sort_unstable();

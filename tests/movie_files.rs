@@ -110,8 +110,9 @@ fn delivery(
         server.call("movie_probe", json!({"source":source}))["structuredContent"],
         probe
     );
-    let cli = root.join(format!("{}.mp4", expected.0));
-    let rpc = root.join(format!("{}-served.mp4", expected.0));
+    let name = source.file_name().unwrap().to_string_lossy();
+    let cli = root.join(format!("{name}.mp4"));
+    let rpc = root.join(format!("{name}-served.mp4"));
     let result = success(
         command(root)
             .arg("--transcode")
@@ -495,6 +496,74 @@ fn intra_hevc_and_predicted_avi() {
 }
 
 #[test]
+#[ignore = "Needs the recorded AVC sequence in MP4 and transport packets in bloat/samples"]
+fn recorded_avc_delivery() {
+    fn presentation_times(path: &Path) -> Vec<i64> {
+        let decoded = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:90000",
+                "-f",
+                "framecrc",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        String::from_utf8(decoded.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split(',').nth(2).unwrap().trim().parse().unwrap())
+            .collect()
+    }
+    let root = workspace();
+    let server = Server::start(&root);
+    success(
+        command(&root)
+            .args(["--settings-set", "movie.bitrate_kbps=4500"])
+            .output()
+            .unwrap(),
+    );
+    for (name, container) in [
+        ("camera.mp4", "mp4"),
+        ("camera.m2ts", "m2ts"),
+        ("packets.ts", "mpegts"),
+        ("variable.mp4", "mp4"),
+    ] {
+        let source = Path::new("bloat/samples").join(name);
+        delivery(
+            &root,
+            &source,
+            &server,
+            (container, "h264"),
+            10,
+            (320, 240),
+            &[],
+        );
+        // This recording has a longer display interval in both transports.
+        // Comparing only frame count and average rate misses a shifted picture.
+        let source_times = presentation_times(&source);
+        assert_eq!(source_times.len(), 10);
+        assert_eq!(
+            presentation_times(&root.join(format!("{name}.mp4"))),
+            source_times,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "Needs the recorded VC-1 intra pictures with both soundtracks in bloat/samples"]
 fn recorded_asf_delivery() {
     let root = workspace();
@@ -536,6 +605,9 @@ fn real_movie_corpus() {
     );
     for (file, container, codec, frames, width, height) in [
         ("high.mp4", "mp4", "h264", 5, 64, 48),
+        ("camera.mp4", "mp4", "h264", 10, 320, 240),
+        ("camera.m2ts", "m2ts", "h264", 10, 320, 240),
+        ("packets.ts", "mpegts", "h264", 10, 320, 240),
         ("complex.mp4", "mp4", "hevc", 5, 64, 48),
         ("filtered.mp4", "mp4", "hevc", 5, 64, 48),
         ("main.mp4", "mp4", "hevc", 5, 64, 48),

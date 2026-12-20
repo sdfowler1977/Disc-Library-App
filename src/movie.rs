@@ -211,13 +211,19 @@ fn deliver(
         None => disc_library::movie_bitrate(&crate::engine_cli::runtime_settings()?)?,
     };
     let mut result = probe(source)?;
-    let (mut clip, compressed) = match result["container"].as_str() {
+    let (mut clip, compressed, timing) = match result["container"].as_str() {
         Some("mp4") => match crate::footage::mp4_compressed_audio(source)? {
-            Some(audio) => (crate::footage::read_picture_only(source)?, Some(audio)),
-            None => (crate::footage::read(source)?, None),
+            Some(audio) => {
+                let (clip, timing) = crate::footage::read_mp4_timed(source, false)?;
+                (clip, Some(audio), timing)
+            },
+            None => {
+                let (clip, timing) = crate::footage::read_mp4_timed(source, true)?;
+                (clip, None, timing)
+            },
         },
-        Some("m2ts" | "mpegts") => crate::footage::transport_movie(source)?,
-        _ => (crate::footage::read(source)?, None),
+        Some("m2ts" | "mpegts") => crate::footage::transport_movie_timed(source)?,
+        _ => (crate::footage::read(source)?, None, None),
     };
     if clip.frames.is_empty() {
         return Err("No decoded movie pictures".into());
@@ -233,12 +239,13 @@ fn deliver(
     fs::create_dir(&dir).map_err(|e| format!("Cannot stage movie: {e}"))?;
     let stage = Stage(dir);
     let part = stage.0.join("movie.mp4");
-    crate::footage::write_with_audio(
+    crate::footage::write_with_audio_timed(
         &part,
         &clip,
         rate,
         &Default::default(),
         compressed.as_deref(),
+        timing.as_ref(),
     )?;
     let tracks = mp4::read_tracks(&part)?;
     let video = tracks
