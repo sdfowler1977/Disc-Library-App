@@ -624,6 +624,7 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         target:Some(plan.scaled),
         pad:Some(plan.output),
         detail:false,
+        grain:None,
         audio_stream:Some(audio_pid),
         // The sound of a cut title sits in its own file, so it is carried
         // over by hand.

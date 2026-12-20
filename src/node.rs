@@ -7,6 +7,7 @@ use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
+#[allow(dead_code)] mod grain_dither;
 #[allow(dead_code)] mod media_pipeline;
 #[allow(dead_code)] mod upscale_rust;
 #[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
@@ -196,6 +197,7 @@ fn process(
         frame_rate: Some((info.fps.0.max(1), info.fps.1.max(1))),
         target: Some((ow, oh)),
         detail: mode == "adaptive" && !quality.cleanup(),
+        grain: None,
         audio_stream: None,
         audio_out: None,
         pad: None,

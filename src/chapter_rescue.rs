@@ -711,6 +711,7 @@ impl Job {
                         frame_rate: Some((rate_n, rate_d)),
                         target: Some((w, h)),
                         detail: false,
+                        grain: None,
                         audio_stream: Some(audio as u8),
                         audio_out: None,
                         pad: None,

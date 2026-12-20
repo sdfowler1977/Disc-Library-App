@@ -156,6 +156,22 @@ pub fn cli(a: &[String]) -> R<String> {
          "resident_system":report.resident_system,
          "ceiling_system":report.ceiling_system,
          "metadata_clean":report.metadata_clean,
+         "quality":report.quality.as_ref().map(|guard|serde_json::json!({
+             "psnr_db":guard.measurement.psnr_db,
+             "ssim":guard.measurement.ssim,
+             "banding":guard.measurement.banding,
+             "distortion":guard.measurement.distortion,
+             "meets":guard.meets,
+             "shortfalls":guard.shortfalls,
+         })),
+         "recipe_history":report.history.as_ref().map(|history|serde_json::json!({
+             "warm_start_height":history.warm_start.height,
+             "warm_start_bitrate_kbps":history.warm_start.bitrate_kbps,
+             "warm_start_denoise":history.warm_start.denoise,
+             "warm_start_sharpen":history.warm_start.sharpen,
+             "basis":format!("{:?}",history.basis),
+             "recorded":history.recorded,
+         })),
      }).to_string())
  },
  "--drive-health"=>crate::engine_cli::drive_health(&a[2..]),
@@ -166,8 +182,16 @@ pub fn cli(a: &[String]) -> R<String> {
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
  "--batch-queue-status"=>crate::engine_cli::batch_queue_status(&a[2..]),
  "--scene-qc-summary"=>crate::engine_cli::scene_qc_summary(&a[2..]),
+ "--content-match"=>crate::engine_cli::content_match(&a[2..]),
+ "--detail-reconstruct"=>crate::engine_cli::detail_reconstruct(&a[2..]),
+ "--grain-analyse"=>crate::engine_cli::grain_analyse(&a[2..]),
+ "--hdr-dynamic-meta"=>crate::engine_cli::hdr_dynamic_meta(&a[2..]),
+ "--hdr-gainmap"=>crate::engine_cli::hdr_gainmap(&a[2..]),
+ "--overlay-detect"=>crate::engine_cli::overlay_detect(&a[2..]),
+ "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
+ "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT.".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE.".into())
  }
 }
 

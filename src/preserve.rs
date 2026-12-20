@@ -152,6 +152,7 @@ impl Job {
                     frame_rate: None,
                     target: None,
                     detail: false,
+                    grain: None,
                     audio_stream: None,
                     audio_out: None,
                     pad: None,
