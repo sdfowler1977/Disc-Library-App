@@ -2,6 +2,11 @@
 //! name normalization, duplicate and quality-upgrade detection, a
 //! watch-folder ingest scheduler and a batch transcode preset matrix.
 //!
+//! Media recognition is configured, not hardcoded: the recognized
+//! extension list is a value the product owns and may replace, and a
+//! magic-byte content probe recognizes a legacy disc, rip or tape by the
+//! content of its container even when the file carries no extension.
+//!
 //! The organizer reads what a file name states and nothing else. A file
 //! name is parsed by fixed rules into the identity it claims - movie,
 //! series, season, episode, music artist, album, track, year - and the
@@ -39,18 +44,32 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The readable format marker every persisted catalog file carries (R21). A
 /// reader that does not know the marker refuses the file rather than
 /// guessing at it.
-pub const CATALOG_FORMAT: &str = "disc-media-catalog";
+pub const CATALOG_FORMAT: &str = "media-catalog";
 
-/// The media file extensions the organizer recognizes.
-const MEDIA_EXTENSIONS: [&str; 16] = [
+/// The marker an earlier build wrote, before the legacy prefix came off the
+/// catalog format. The reader knows it, so a catalog saved under it still
+/// loads; the marker a newly saved file carries is [`CATALOG_FORMAT`].
+const LEGACY_CATALOG_FORMAT: &str = "disc-media-catalog";
+
+/// The media file extensions the organizer recognizes: every container and
+/// audio format the legacy library, pressed discs, rips and tapes carry.
+/// The list is the product's default; the product configures its own list
+/// through [`is_media_with`].
+pub const MEDIA_EXTENSIONS: [&str; 36] = [
     "mp4", "mkv", "avi", "m4v", "mov", "mpg", "mpeg", "ts", "webm", "wmv", "flac", "mp3", "m4a",
     "aac", "ogg", "opus",
+    // The legacy containers and formats: DVD video objects and their
+    // information files, AVCHD and camera transport streams, game movie
+    // archives, RealMedia, legacy codecs and legacy audio.
+    "vob", "ifo", "bup", "m2ts", "mts", "vro", "bik", "bk2", "asf", "rm", "rmvb", "divx", "flv",
+    "3gp", "ogv", "wav", "aif", "aiff", "wma", "ape",
 ];
 
 /// The audio marker words the title drops: they name the audio track, not
@@ -72,13 +91,195 @@ const CODEC_EFFICIENCY_ORDER: [VideoCodec; 7] = [
     VideoCodec::Divx,
 ];
 
-/// Whether a path names a media file the organizer recognizes.
+/// The number of leading bytes the content probe reads from a file.
+const PROBE_BYTES: u64 = 4096;
+
+/// The header object GUID that opens an Advanced Streaming Format file.
+const ASF_HEADER_OBJECT: [u8; 16] = [
+    0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce,
+    0x6c,
+];
+
+/// Whether a path names a media file the organizer recognizes: its
+/// extension names one under the product's default list, or the content of
+/// its leading bytes carries a media signature when the extension does
+/// not. A legacy disc, rip or tape is recognized by its content even when
+/// it carries no extension at all.
 pub fn is_media(path: &Path) -> bool {
-    path.extension()
+    is_media_with(path, &MEDIA_EXTENSIONS)
+}
+
+/// Whether a path names a media file under a configured extension list.
+/// The list replaces the product's default; the magic-byte content probe
+/// still falls back on it, so a file whose extension names nothing is
+/// recognized by its content.
+pub fn is_media_with(path: &Path, extensions: &[impl AsRef<str>]) -> bool {
+    let named = path
+        .extension()
         .and_then(|extension| extension.to_str())
         .map_or(false, |extension| {
-            MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        })
+            let lower = extension.to_ascii_lowercase();
+            extensions
+                .iter()
+                .any(|candidate| candidate.as_ref().eq_ignore_ascii_case(&lower))
+        });
+    if named {
+        return true;
+    }
+    probe_media_file(path).is_some()
+}
+
+/// Recognize a file by the content of its leading bytes. The read stops at
+/// the probe window; a file that cannot be opened or read leaves the
+/// answer open.
+pub fn probe_media_file(path: &Path) -> Option<&'static str> {
+    let file = fs::File::open(path).ok()?;
+    let mut head: Vec<u8> = Vec::new();
+    match file.take(PROBE_BYTES).read_to_end(&mut head) {
+        Ok(_) => probe_media_format(&head),
+        Err(_) => None,
+    }
+}
+
+/// Recognize a media format by the magic bytes a container or codec
+/// carries. Every signature below is one the legacy library, pressed
+/// discs, rips and tapes carry; the answer is the canonical format the
+/// file's extension would have named. A byte sequence that matches no
+/// signature leaves the answer open, and the caller decides what an open
+/// answer means.
+pub fn probe_media_format(bytes: &[u8]) -> Option<&'static str> {
+    // RIFF and FORM containers: the fourcc at offset eight names the
+    // content - AVI video, WAV audio, Bink2 movies, AIFF audio. The Bink2
+    // fourcc is matched on its three significant bytes.
+    if bytes.len() >= 12 {
+        if &bytes[0..4] == b"RIFF" {
+            if &bytes[8..12] == b"AVI " {
+                return Some("avi");
+            }
+            if &bytes[8..12] == b"WAVE" {
+                return Some("wav");
+            }
+            if &bytes[8..11] == b"BK2" {
+                return Some("bk2");
+            }
+        }
+        if &bytes[0..4] == b"FORM" {
+            if &bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC" {
+                return Some("aiff");
+            }
+            if &bytes[8..11] == b"BK2" {
+                return Some("bk2");
+            }
+        }
+    }
+    // Bink movies: the Bink header.
+    if bytes.len() >= 3 && &bytes[0..3] == b"BIK" {
+        return Some("bik");
+    }
+    // Advanced Streaming Format: the header object GUID. Windows Media
+    // Video and Windows Media Audio files carry it; the family answers
+    // asf.
+    if bytes.len() >= 16 && bytes[0..16] == ASF_HEADER_OBJECT {
+        return Some("asf");
+    }
+    // RealMedia: the .RMF resource header covers Real and RealMedia
+    // Variable Bit Rate files.
+    if bytes.len() >= 4 && &bytes[0..4] == b".RMF" {
+        return Some("rm");
+    }
+    // Flash Video.
+    if bytes.len() >= 4 && &bytes[0..3] == b"FLV" && bytes[3] == 0x01 {
+        return Some("flv");
+    }
+    // ISO base media file format: the `ftyp` box names the family.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        let format = if brand.starts_with(b"3gp") || brand.starts_with(b"3ge") {
+            "3gp"
+        } else if brand == b"qt  " {
+            "mov"
+        } else if brand == b"M4V " {
+            "m4v"
+        } else if brand == b"M4A " {
+            "m4a"
+        } else {
+            "mp4"
+        };
+        return Some(format);
+    }
+    // Matroska family: the EBML header. The document type inside it names
+    // WebM or OGV; anything else in the family is Matroska.
+    if bytes.len() >= 4 && &bytes[0..4] == b"\x1a\x45\xdf\xa3" {
+        return Some(ebml_doc_type(bytes).unwrap_or("mkv"));
+    }
+    // MPEG program stream: the pack or sequence header opens a DVD video
+    // object, a DVD information file, its backup, a DVD-VR recording and
+    // an MPEG program stream alike.
+    if bytes.len() >= 4
+        && (&bytes[0..4] == b"\x00\x00\x01\xba" || &bytes[0..4] == b"\x00\x00\x01\xb3")
+    {
+        return Some("mpeg-ps");
+    }
+    // MPEG transport stream: the 0x47 sync byte opens every 188-byte or
+    // 204-byte packet, which covers transport streams, AVCHD streams and
+    // camera streams alike.
+    if bytes.first() == Some(&0x47)
+        && ((bytes.len() > 188 && bytes[188] == 0x47)
+            || (bytes.len() > 204 && bytes[204] == 0x47))
+    {
+        return Some("mpeg-ts");
+    }
+    // Free Lossless Audio Codec.
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return Some("flac");
+    }
+    // MPEG audio: an ID3 tag or a frame sync opens an MP3 file. The 12-bit
+    // sync of an ADTS file separates from the 11-bit sync of an MPEG
+    // frame by its layer bits, which are zero in ADTS and never zero in
+    // an MPEG frame.
+    if bytes.len() >= 3 && &bytes[0..3] == b"ID3" {
+        return Some("mp3");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0 {
+        if (bytes[1] & 0xf0) == 0xf0 && (bytes[1] & 0x06) == 0x00 {
+            return Some("aac");
+        }
+        return Some("mp3");
+    }
+    // The Ogg container: an Opus head names the codec inside it.
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        let window = &bytes[..bytes.len().min(512)];
+        if window.windows(8).any(|head| head == b"OpusHead") {
+            return Some("opus");
+        }
+        return Some("ogg");
+    }
+    // Monkey's Audio.
+    if bytes.len() >= 4 && &bytes[0..4] == b"MAC " {
+        return Some("ape");
+    }
+    None
+}
+
+/// Read the Matroska document type out of an EBML header. The header
+/// states the type as one of the family names in its first bytes; the
+/// name that appears first in the window is the answer - encoders differ
+/// in how they write the type's element size, so the name itself is the
+/// signature - and a window that carries no name leaves the family answer
+/// open rather than guessing.
+fn ebml_doc_type(bytes: &[u8]) -> Option<&'static str> {
+    let window = &bytes[..bytes.len().min(256)];
+    let family_names: [(&[u8], &str); 3] =
+        [(b"matroska", "mkv"), (b"webm", "webm"), (b"ogv", "ogv")];
+    let mut earliest: Option<(usize, &'static str)> = None;
+    for (name, format) in family_names {
+        if let Some(at) = window.windows(name.len()).position(|head| head == name) {
+            if earliest.map_or(true, |(previous, _)| at < previous) {
+                earliest = Some((at, format));
+            }
+        }
+    }
+    earliest.map(|(_, format)| format)
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,7 +1323,7 @@ impl MediaCatalog {
             .get("format")
             .and_then(Value::as_str)
             .ok_or("the media catalog file carries no format marker")?;
-        if format != CATALOG_FORMAT {
+        if format != CATALOG_FORMAT && format != LEGACY_CATALOG_FORMAT {
             return Err(format!(
                 "the media catalog file carries the unrecognized format marker {format:?}"
             ));

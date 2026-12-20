@@ -31,7 +31,12 @@ use std::fs;
 use std::path::Path;
 
 /// The readable format marker every persisted profile file carries.
-pub const FORMAT_MARKER: &str = "disc-hotkey-macro-profile";
+pub const FORMAT_MARKER: &str = "hotkey-macro-profile";
+
+/// The marker an earlier build wrote, before the legacy prefix came off
+/// the profile format. The reader knows it, so a profile saved under it
+/// still loads; the marker a newly saved file carries is [`FORMAT_MARKER`].
+const LEGACY_FORMAT_MARKER: &str = "disc-hotkey-macro-profile";
 
 /// The number of minutes in one day. A scheduled window is expressed in
 /// minutes since midnight.
@@ -655,7 +660,7 @@ impl Profile {
             .get("format")
             .and_then(Value::as_str)
             .ok_or("the profile file carries no format marker")?;
-        if format != FORMAT_MARKER {
+        if format != FORMAT_MARKER && format != LEGACY_FORMAT_MARKER {
             return Err(format!(
                 "the profile file carries the unrecognized format marker {format:?}"
             ));

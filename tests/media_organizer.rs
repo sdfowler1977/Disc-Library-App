@@ -10,9 +10,13 @@
 //! facts, so the higher quality copy is the upgrade; the watch scheduler
 //! enqueues a file only after it is unchanged across the stability window,
 //! honours the poll interval, drops changed and gone files, and caps
-//! nothing; the batch matrix plans one job per keeper per unmet preset; and
-//! the catalog round-trips through a readable format marker while carrying
-//! no host, user, machine, author or clock field and no path at all.
+//! nothing; the batch matrix plans one job per keeper per unmet preset; the
+//! recognized extension list covers the legacy containers and formats and
+//! is user-configurable, and a magic-byte content probe recognizes a legacy
+//! disc, rip or tape by its content even without an extension; and the
+//! catalog round-trips through a readable format marker that carries no
+//! legacy prefix while the file carries no host, user, machine, author or
+//! clock field and no path at all.
 //!
 //! The module is included by path so it is tested standalone, exactly as it
 //! ships, without the product's module tree.
@@ -21,10 +25,11 @@
 mod media_organizer;
 
 use media_organizer::{
-    auto_tag, auto_tag_stem, canonical_stem, compare_quality, identity_key, is_media, is_upgrade,
-    normalized_file_name, plan_batch, preset_satisfies, CATALOG_FORMAT, HdrFormat,
-    IngestScheduler, MediaCatalog, MediaKind, ObservedFile, Preset, QualityFacts, VideoCodec,
-    WatchFolder, WatchPolicy,
+    auto_tag, auto_tag_stem, canonical_stem, compare_quality, identity_key, is_media,
+    is_media_with, is_upgrade, normalized_file_name, plan_batch, preset_satisfies,
+    probe_media_file, probe_media_format, CATALOG_FORMAT, HdrFormat, IngestScheduler, MediaCatalog,
+    MediaKind, ObservedFile, Preset, QualityFacts, VideoCodec, WatchFolder, WatchPolicy,
+    MEDIA_EXTENSIONS,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -206,6 +211,158 @@ fn movie_names_auto_tag_title_year_resolution_hdr_codec_and_channels() {
     assert!(is_media(Path::new("a.flac")));
     assert!(!is_media(Path::new("notes.txt")));
     assert!(!is_media(Path::new("a.exe")));
+
+    // The legacy containers and formats the library, pressed discs, rips
+    // and tapes carry are recognized by their extension, whatever its
+    // case.
+    for extension in [
+        "vob", "ifo", "bup", "m2ts", "mts", "vro", "bik", "bk2", "asf", "rm", "rmvb", "divx",
+        "flv", "3gp", "ogv", "wav", "aif", "aiff", "wma", "ape",
+    ] {
+        assert!(
+            is_media(&Path::new(&format!("legacy.{extension}"))),
+            "{extension}"
+        );
+        assert!(
+            is_media(&Path::new(&format!("LEGACY.{}", extension.to_uppercase()))),
+            "{extension}"
+        );
+    }
+    // The full default list is recognized, every entry of it.
+    assert_eq!(MEDIA_EXTENSIONS.len(), 36);
+    for extension in MEDIA_EXTENSIONS {
+        assert!(is_media(&Path::new(&format!("file.{extension}"))), "{extension}");
+    }
+}
+
+#[test]
+fn the_extension_list_is_user_configurable() {
+    // A configured list replaces the default: an extension it names is
+    // recognized, and one it does not name falls through to the content
+    // probe, which leaves an unreadable file unrecognized.
+    let configured = ["xyz"];
+    assert!(is_media_with(Path::new("a.xyz"), &configured));
+    assert!(!is_media_with(Path::new("a.mp4"), &configured));
+    // A configured list is matched whatever its case, on both sides.
+    assert!(is_media_with(Path::new("a.XYZ"), &["xyz"]));
+    assert!(is_media_with(Path::new("a.xyz"), &["XYZ"]));
+    // The default list is one configuration of the same rule.
+    assert!(is_media_with(
+        Path::new("a.vob"),
+        &media_organizer::MEDIA_EXTENSIONS
+    ));
+    assert!(!is_media_with(Path::new("a.vob"), &["mp4"]));
+}
+
+#[test]
+fn the_content_probe_recognizes_legacy_containers_by_their_magic_bytes() {
+    // The probe reads the signature every container or codec carries and
+    // answers the canonical format the extension would have named.
+    let mut mp4 = vec![0, 0, 0, 24];
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.extend_from_slice(&[0; 8]);
+    assert_eq!(probe_media_format(&mp4), Some("mp4"));
+    let mut mov = vec![0, 0, 0, 12];
+    mov.extend_from_slice(b"ftypqt  ");
+    assert_eq!(probe_media_format(&mov), Some("mov"));
+    let mut m4v = vec![0, 0, 0, 12];
+    m4v.extend_from_slice(b"ftypM4V ");
+    assert_eq!(probe_media_format(&m4v), Some("m4v"));
+    let mut m4a = vec![0, 0, 0, 12];
+    m4a.extend_from_slice(b"ftypM4A ");
+    assert_eq!(probe_media_format(&m4a), Some("m4a"));
+    let mut gp3 = vec![0, 0, 0, 12];
+    gp3.extend_from_slice(b"ftyp3gp4");
+    assert_eq!(probe_media_format(&gp3), Some("3gp"));
+    // The Matroska family: the EBML header carries the family name in
+    // its first bytes.
+    let mut mkv = vec![0x1a, 0x45, 0xdf, 0xa3, 0x01, 0, 0, 0, 0, 0, 0, 0x10];
+    mkv.extend_from_slice(b"\x42\x82\x88matroska");
+    assert_eq!(probe_media_format(&mkv), Some("mkv"));
+    let mut webm = vec![0x1a, 0x45, 0xdf, 0xa3, 0x01, 0, 0, 0, 0, 0, 0, 0x10];
+    webm.extend_from_slice(b"\x42\x82\x85webm\x00");
+    assert_eq!(probe_media_format(&webm), Some("webm"));
+    let mut ogv = vec![0x1a, 0x45, 0xdf, 0xa3, 0x01, 0, 0, 0, 0, 0, 0, 0x10];
+    ogv.extend_from_slice(b"\x42\x82\x83ogv\x00");
+    assert_eq!(probe_media_format(&ogv), Some("ogv"));
+    // RIFF and FORM containers.
+    assert_eq!(probe_media_format(b"RIFF\x24\x00\x00\x00AVI "), Some("avi"));
+    assert_eq!(probe_media_format(b"RIFF\x24\x00\x00\x00WAVE"), Some("wav"));
+    assert_eq!(probe_media_format(b"FORM\x10\x00\x00\x00AIFF"), Some("aiff"));
+    assert_eq!(probe_media_format(b"FORM\x10\x00\x00\x00AIFC"), Some("aiff"));
+    assert_eq!(probe_media_format(b"FORM\x10\x00\x00\x00BK2\x00"), Some("bk2"));
+    assert_eq!(probe_media_format(b"RIFF\x10\x00\x00\x00BK2 "), Some("bk2"));
+    // Bink, ASF and RealMedia.
+    assert_eq!(probe_media_format(b"BIK\x01\x00\x00\x00"), Some("bik"));
+    let mut asf = Vec::new();
+    asf.extend_from_slice(&[
+        0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62,
+        0xce, 0x6c,
+    ]);
+    asf.extend_from_slice(&[0; 16]);
+    assert_eq!(probe_media_format(&asf), Some("asf"));
+    assert_eq!(probe_media_format(b".RMF\x02\x00\x00\x00"), Some("rm"));
+    // Flash Video.
+    assert_eq!(probe_media_format(b"FLV\x01\x05\x00\x00\x00\x09"), Some("flv"));
+    // MPEG program stream: the pack header opens a DVD video object, a
+    // DVD information file, its backup and a DVD-VR recording alike.
+    assert_eq!(
+        probe_media_format(b"\x00\x00\x01\xba\x44\x00\x04\x00"),
+        Some("mpeg-ps")
+    );
+    // MPEG transport stream: the 0x47 sync byte opens every packet.
+    let mut ts = vec![0x47u8; 376];
+    ts[0] = 0x47;
+    assert_eq!(probe_media_format(&ts), Some("mpeg-ts"));
+    // Lossless and lossy audio containers.
+    assert_eq!(probe_media_format(b"fLaC\x00\x00\x00\x22"), Some("flac"));
+    assert_eq!(probe_media_format(b"ID3\x04\x00\x00\x00\x00\x00\x00"), Some("mp3"));
+    assert_eq!(probe_media_format(&[0xff, 0xfb, 0x92, 0x00]), Some("mp3"));
+    assert_eq!(probe_media_format(&[0xff, 0xf1, 0x50, 0x80]), Some("aac"));
+    assert_eq!(probe_media_format(&[0xff, 0xf9, 0x50, 0x80]), Some("aac"));
+    let mut ogg = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00".to_vec();
+    ogg.extend_from_slice(b"\x01OpusHead");
+    assert_eq!(probe_media_format(&ogg), Some("opus"));
+    assert_eq!(probe_media_format(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"), Some("ogg"));
+    // Monkey's Audio.
+    assert_eq!(probe_media_format(b"MAC \x03\x01\x00"), Some("ape"));
+    // A byte sequence that carries no media signature leaves the answer
+    // open.
+    assert_eq!(probe_media_format(b"PK\x03\x04\x14\x00\x00\x00"), None);
+    assert_eq!(probe_media_format(b""), None);
+}
+
+#[test]
+fn a_legacy_disc_or_rip_without_an_extension_is_recognized_by_its_content() {
+    let temp = TempDir::new("probe");
+
+    // A DVD video object with no extension at all.
+    let vob = temp.file("VIDEO_TS_000001");
+    let mut bytes = b"\x00\x00\x01\xba\x44\x00\x04\x00".to_vec();
+    bytes.extend_from_slice(&[0u8; 64]);
+    fs::write(&vob, &bytes).unwrap();
+    assert_eq!(probe_media_file(&vob), Some("mpeg-ps"));
+    assert!(is_media(&vob));
+
+    // A rip whose extension names nothing, recognized by its container.
+    let rip = temp.file("movie.bin");
+    let mut mp4 = vec![0, 0, 0, 24];
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.extend_from_slice(&[0; 64]);
+    fs::write(&rip, &mp4).unwrap();
+    assert_eq!(probe_media_file(&rip), Some("mp4"));
+    assert!(is_media(&rip));
+
+    // A tape capture with no extension and no signature.
+    let notes = temp.file("notes.txt");
+    fs::write(&notes, b"just text").unwrap();
+    assert_eq!(probe_media_file(&notes), None);
+    assert!(!is_media(&notes));
+
+    // A file that cannot be opened leaves the answer open. The extension
+    // names nothing here, so the open answer is the whole answer.
+    assert_eq!(probe_media_file(&temp.path().join("missing.bin")), None);
+    assert!(!is_media(&temp.path().join("missing.bin")));
 }
 
 #[test]
@@ -929,11 +1086,13 @@ fn the_catalog_round_trips_through_a_readable_format_marker() {
     assert_eq!(loaded.entries(), catalog.entries());
     assert_eq!(loaded.duplicate_groups().len(), catalog.duplicate_groups().len());
 
-    // The stored document carries the readable format marker and nothing
-    // but the format and the entries.
+    // The stored document carries the current readable format marker -
+    // without the legacy prefix - and nothing but the format and the
+    // entries. The saved file carries no legacy string anywhere.
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.contains(CATALOG_FORMAT));
     let document: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["format"].as_str(), Some(CATALOG_FORMAT));
+    assert!(!text.contains("disc-"), "{text}");
     let keys: Vec<&str> = document
         .as_object()
         .unwrap()
@@ -1022,6 +1181,40 @@ fn the_catalog_reader_refuses_an_unknown_marker_and_a_false_key() {
     let entry = loaded.entry(&key, "a.mkv").unwrap();
     assert_eq!(entry.tags, tags);
     assert!(entry.facts.is_none());
+}
+
+#[test]
+fn a_catalog_saved_before_the_marker_lost_its_legacy_prefix_still_loads() {
+    let temp = TempDir::new("legacy-marker");
+
+    // The reader knows the marker an earlier build wrote, so a catalog
+    // saved under it still loads instead of being refused.
+    let tags = auto_tag_stem("A");
+    let key = identity_key(&tags);
+    let path = temp.file("legacy.json");
+    let document = json!({
+        "format": "disc-media-catalog",
+        "entries": [
+            {
+                "key": key,
+                "file_name": "a.mkv",
+                "tags": {"kind": "movie", "title": "A"},
+            }
+        ]
+    });
+    fs::write(&path, serde_json::to_string(&document).unwrap()).unwrap();
+    let loaded = MediaCatalog::load(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    let entry = loaded.entry(&key, "a.mkv").unwrap();
+    assert_eq!(entry.tags, tags);
+
+    // Saving the loaded catalog rewrites the marker to the current one,
+    // and the saved file carries no legacy string anywhere.
+    loaded.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let document: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["format"].as_str(), Some(CATALOG_FORMAT));
+    assert!(!text.contains("disc-"), "{text}");
 }
 
 #[test]

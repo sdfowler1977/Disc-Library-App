@@ -846,11 +846,13 @@ fn profiles_round_trip_through_the_persisted_file() {
 
     profile.save(&path).unwrap();
 
-    // The file carries the readable format marker and a trailing newline.
+    // The file carries the readable format marker - without the legacy
+    // prefix - and a trailing newline; no legacy string appears anywhere.
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.ends_with('\n'));
     let document: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(document["format"].as_str(), Some(FORMAT_MARKER));
+    assert!(!text.contains("disc-"), "{text}");
 
     // The round trip is lossless.
     let loaded = Profile::load(&path).unwrap();
@@ -963,6 +965,42 @@ fn a_foreign_format_marker_is_refused() {
     fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
     let error = Profile::load(&path).unwrap_err();
     assert!(error.contains("unrecognized format marker"), "{error}");
+}
+
+#[test]
+fn a_profile_saved_before_the_marker_lost_its_legacy_prefix_still_loads() {
+    let temp = TempDir::new("legacy-marker");
+    let path = temp.file("profile.json");
+
+    // An earlier build wrote the marker with the legacy prefix; the reader
+    // still knows it, so the stored profile loads instead of being refused.
+    let document = json!({
+        "format": "disc-hotkey-macro-profile",
+        "bindings": [],
+        "macros": [],
+        "rules": [
+            {
+                "id": "r",
+                "priority": 1,
+                "scene": "S",
+                "hold_ms": 0,
+                "release_ms": 0,
+                "trigger": {"kind": "idle_at_least", "millis": 1000},
+            }
+        ],
+    });
+    fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = Profile::load(&path).unwrap();
+    assert_eq!(loaded.rules.len(), 1);
+    assert_eq!(loaded.rules[0].id, "r");
+
+    // Re-saving carries the current marker, and the saved file carries no
+    // legacy string anywhere.
+    loaded.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let document: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["format"].as_str(), Some(FORMAT_MARKER));
+    assert!(!text.contains("disc-"), "{text}");
 }
 
 #[test]

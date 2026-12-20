@@ -1,4 +1,5 @@
-//! Bounded Markdown playbooks: a parser, a runner and an expression engine.
+//! Markdown playbooks under runtime-configurable bounds: a parser, a runner
+//! and an expression engine.
 //!
 //! A playbook is a Markdown file that describes capture automation. It
 //! carries a title, a table that names the variables the automation uses,
@@ -24,8 +25,12 @@
 //! calls, so every evaluation is one walk of a finite tree. The walk is
 //! bounded a second time by a step counter, and the tree itself is bounded
 //! by the source length, the nesting depth and the variable and string
-//! sizes. The result of a given expression over a given variable table is
-//! always the same, on every run and on every platform.
+//! sizes. Every one of those bounds is a field of [`PlaybookLimits`], a
+//! runtime-configurable struct: the defaults are the product's starting
+//! point, the product sets any bound to any value before parsing, and no
+//! artificial upper ceiling stands above a bound itself. The result of a
+//! given expression over a given variable table is always the same, on
+//! every run and on every platform.
 //!
 //! Validation errors carry the line that caused them. A malformed playbook
 //! fails only itself: parsing returns an error for that file and touches
@@ -41,41 +46,65 @@ use std::fmt;
 // Bounds
 // ---------------------------------------------------------------------------
 
-/// The largest playbook file the parser reads, in bytes.
-pub const MAX_PLAYBOOK_BYTES: usize = 1 << 20;
+/// Every bound a parse or an evaluation consults, as one
+/// runtime-configurable struct.
+///
+/// The defaults are the product's starting point; they are not fixed
+/// ceilings. The product sets any bound to any value before parsing - a
+/// library that needs larger playbooks, more variables, deeper expressions
+/// or a larger evaluation budget raises its configured limits - and no
+/// artificial upper ceiling stands above a bound itself. A parse that runs
+/// under the defaults is [`Playbook::parse`]; a parse under configured
+/// bounds is [`Playbook::parse_with`], and an evaluation takes its bounds
+/// from [`Expression::eval_with`] and [`interpolate_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybookLimits {
+    /// The largest playbook source, in bytes.
+    pub playbook_bytes: usize,
+    /// The largest number of lines a playbook may carry.
+    pub playbook_lines: usize,
+    /// The largest single line, in bytes.
+    pub line_len: usize,
+    /// The largest number of variables one playbook defines.
+    pub variables: usize,
+    /// The largest name or command, in bytes.
+    pub name_len: usize,
+    /// The largest variable value or action argument, in bytes.
+    pub value_len: usize,
+    /// The largest number of triggers one playbook carries.
+    pub triggers: usize,
+    /// The largest number of actions one playbook runs.
+    pub actions: usize,
+    /// The largest expression source, in bytes.
+    pub expression_len: usize,
+    /// The deepest expression nesting the parser accepts.
+    pub ast_depth: usize,
+    /// The largest number of evaluation steps one expression may take.
+    pub eval_steps: usize,
+    /// The largest string an expression or a template may build, in bytes.
+    pub string_len: usize,
+}
 
-/// The largest number of lines a playbook may carry.
-pub const MAX_PLAYBOOK_LINES: usize = 4096;
-
-/// The largest single line, in bytes.
-pub const MAX_LINE_LEN: usize = 8192;
-
-/// The largest number of variables one playbook defines.
-pub const MAX_VARIABLES: usize = 64;
-
-/// The largest name or command, in bytes.
-pub const MAX_NAME_LEN: usize = 64;
-
-/// The largest variable value or action argument, in bytes.
-pub const MAX_VALUE_LEN: usize = 4096;
-
-/// The largest number of triggers one playbook carries.
-pub const MAX_TRIGGERS: usize = 32;
-
-/// The largest number of actions one playbook runs.
-pub const MAX_ACTIONS: usize = 256;
-
-/// The largest expression source, in bytes.
-pub const MAX_EXPRESSION_LEN: usize = 4096;
-
-/// The deepest expression nesting the parser accepts.
-pub const MAX_AST_DEPTH: usize = 32;
-
-/// The largest number of evaluation steps one expression may take.
-pub const MAX_EVAL_STEPS: usize = 100_000;
-
-/// The largest string an expression or a template may build, in bytes.
-pub const MAX_STRING_LEN: usize = 65_536;
+impl Default for PlaybookLimits {
+    /// The product's default bounds: the starting point every parse runs
+    /// under until the product configures its own.
+    fn default() -> Self {
+        Self {
+            playbook_bytes: 1 << 20,
+            playbook_lines: 4096,
+            line_len: 8192,
+            variables: 64,
+            name_len: 64,
+            value_len: 4096,
+            triggers: 32,
+            actions: 256,
+            expression_len: 4096,
+            ast_depth: 32,
+            eval_steps: 100_000,
+            string_len: 65_536,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -184,16 +213,33 @@ fn format_number(n: f64) -> String {
 // ---------------------------------------------------------------------------
 
 /// The named values an expression evaluates against. Entries are held in a
-/// map with a fixed order, so evaluation never depends on hash order.
-#[derive(Clone, Debug, Default)]
+/// map with a fixed order, so evaluation never depends on hash order. The
+/// table's size and per-entry bounds are a configured [`PlaybookLimits`].
+#[derive(Clone, Debug)]
 pub struct VariableTable {
     entries: BTreeMap<String, Value>,
+    limits: PlaybookLimits,
+}
+
+impl Default for VariableTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VariableTable {
-    /// An empty table.
+    /// An empty table under the product's default bounds.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(PlaybookLimits::default())
+    }
+
+    /// An empty table whose size and per-entry bounds are the given
+    /// configured values.
+    pub fn with_limits(limits: PlaybookLimits) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            limits,
+        }
     }
 
     /// The number of entries.
@@ -218,21 +264,25 @@ impl VariableTable {
 
     /// Insert or replace one entry. The name must be a plain identifier -
     /// letters, digits, underscore and dot, starting with a letter or an
-    /// underscore - and the value must fit the size bounds.
+    /// underscore - and the name, the value and the table size must fit
+    /// the configured bounds.
     pub fn insert(&mut self, name: &str, value: Value) -> R<()> {
-        validate_name(name).map_err(|e| err(1, e))?;
+        validate_name(name, &self.limits).map_err(|e| err(1, e))?;
         if let Value::Str(s) = &value {
-            if s.len() > MAX_VALUE_LEN {
+            if s.len() > self.limits.value_len {
                 return Err(err(
                     1,
-                    format!("the value of {name} exceeds the {MAX_VALUE_LEN}-byte bound"),
+                    format!(
+                        "the value of {name} exceeds the {}-byte bound",
+                        self.limits.value_len
+                    ),
                 ));
             }
         }
-        if !self.entries.contains_key(name) && self.entries.len() >= MAX_VARIABLES {
+        if !self.entries.contains_key(name) && self.entries.len() >= self.limits.variables {
             return Err(err(
                 1,
-                format!("more than {MAX_VARIABLES} variables"),
+                format!("more than {} variables", self.limits.variables),
             ));
         }
         self.entries.insert(name.to_owned(), value);
@@ -249,13 +299,16 @@ impl VariableTable {
     }
 }
 
-/// Check that a name is a plain identifier within the bounds.
-fn validate_name(name: &str) -> Result<(), String> {
+/// Check that a name is a plain identifier within the configured bounds.
+fn validate_name(name: &str, limits: &PlaybookLimits) -> Result<(), String> {
     if name.is_empty() {
         return Err("an empty name".to_string());
     }
-    if name.len() > MAX_NAME_LEN {
-        return Err(format!("the name exceeds the {MAX_NAME_LEN}-byte bound"));
+    if name.len() > limits.name_len {
+        return Err(format!(
+            "the name exceeds the {}-byte bound",
+            limits.name_len
+        ));
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap_or(' ');
@@ -338,13 +391,24 @@ pub struct Expression {
 }
 
 impl Expression {
-    /// Parse one expression. The source is a single line; the parser
-    /// bounds its length and refuses nesting deeper than the bound.
+    /// Parse one expression under the product's default bounds. The source
+    /// is a single line; the parser bounds its length and refuses nesting
+    /// deeper than the configured depth.
     pub fn parse(source: &str) -> R<Expression> {
-        if source.len() > MAX_EXPRESSION_LEN {
+        Self::parse_with(source, &PlaybookLimits::default())
+    }
+
+    /// Parse one expression under the given configured bounds. The source
+    /// is a single line; the parser bounds its length and refuses nesting
+    /// deeper than the configured depth.
+    pub fn parse_with(source: &str, limits: &PlaybookLimits) -> R<Expression> {
+        if source.len() > limits.expression_len {
             return Err(err(
                 1,
-                format!("the expression exceeds the {MAX_EXPRESSION_LEN}-byte bound"),
+                format!(
+                    "the expression exceeds the {}-byte bound",
+                    limits.expression_len
+                ),
             ));
         }
         let tokens = tokenize(source)?;
@@ -352,6 +416,7 @@ impl Expression {
             tokens,
             pos: 0,
             depth: 0,
+            limits: limits.clone(),
         };
         let root = parser.parse_expression()?;
         if parser.pos != parser.tokens.len() {
@@ -369,22 +434,34 @@ impl Expression {
         &self.source
     }
 
-    /// Evaluate the expression against a variable table. Every evaluation
-    /// is one walk of the finite tree, counted against the step bound, so
-    /// the walk always ends.
+    /// Evaluate the expression against a variable table under the product's
+    /// default bounds. Every evaluation is one walk of the finite tree,
+    /// counted against the step bound, so the walk always ends.
     pub fn eval(&self, variables: &VariableTable) -> R<Value> {
+        self.eval_with(variables, &PlaybookLimits::default())
+    }
+
+    /// Evaluate the expression against a variable table under the given
+    /// configured bounds. Every evaluation is one walk of the finite tree,
+    /// counted against the configured step bound, so the walk always ends.
+    pub fn eval_with(&self, variables: &VariableTable, limits: &PlaybookLimits) -> R<Value> {
         let mut steps = 0usize;
-        eval_node(&self.root, variables, &mut steps)
+        eval_node(&self.root, variables, &mut steps, limits)
     }
 }
 
-/// Evaluate one node, counting steps against the bound.
-fn eval_node(node: &Node, variables: &VariableTable, steps: &mut usize) -> R<Value> {
+/// Evaluate one node, counting steps against the configured bound.
+fn eval_node(
+    node: &Node,
+    variables: &VariableTable,
+    steps: &mut usize,
+    limits: &PlaybookLimits,
+) -> R<Value> {
     *steps += 1;
-    if *steps > MAX_EVAL_STEPS {
+    if *steps > limits.eval_steps {
         return Err(err(
             1,
-            format!("the expression exceeds the {MAX_EVAL_STEPS}-step bound"),
+            format!("the expression exceeds the {}-step bound", limits.eval_steps),
         ));
     }
     match node {
@@ -392,49 +469,49 @@ fn eval_node(node: &Node, variables: &VariableTable, steps: &mut usize) -> R<Val
         Node::Variable(name) => lookup(name, variables),
         Node::Template(name) => lookup(name, variables),
         Node::Not(inner) => {
-            let value = eval_node(inner, variables, steps)?;
+            let value = eval_node(inner, variables, steps, limits)?;
             let b = value
                 .as_bool()
                 .ok_or_else(|| err(1, format!("not expects true or false, got {}", value.type_name())))?;
             Ok(Value::Bool(!b))
         }
         Node::And(left, right) => {
-            let l = eval_node(left, variables, steps)?;
+            let l = eval_node(left, variables, steps, limits)?;
             let lb = l
                 .as_bool()
                 .ok_or_else(|| err(1, format!("and expects true or false, got {}", l.type_name())))?;
             if !lb {
                 return Ok(Value::Bool(false));
             }
-            let r = eval_node(right, variables, steps)?;
+            let r = eval_node(right, variables, steps, limits)?;
             let rb = r
                 .as_bool()
                 .ok_or_else(|| err(1, format!("and expects true or false, got {}", r.type_name())))?;
             Ok(Value::Bool(rb))
         }
         Node::Or(left, right) => {
-            let l = eval_node(left, variables, steps)?;
+            let l = eval_node(left, variables, steps, limits)?;
             let lb = l
                 .as_bool()
                 .ok_or_else(|| err(1, format!("or expects true or false, got {}", l.type_name())))?;
             if lb {
                 return Ok(Value::Bool(true));
             }
-            let r = eval_node(right, variables, steps)?;
+            let r = eval_node(right, variables, steps, limits)?;
             let rb = r
                 .as_bool()
                 .ok_or_else(|| err(1, format!("or expects true or false, got {}", r.type_name())))?;
             Ok(Value::Bool(rb))
         }
         Node::Compare(op, left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let r = eval_node(right, variables, steps)?;
+            let l = eval_node(left, variables, steps, limits)?;
+            let r = eval_node(right, variables, steps, limits)?;
             compare(*op, &l, &r)
         }
         Node::Arith(op, left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let r = eval_node(right, variables, steps)?;
-            arithmetic(*op, &l, &r)
+            let l = eval_node(left, variables, steps, limits)?;
+            let r = eval_node(right, variables, steps, limits)?;
+            arithmetic(*op, &l, &r, limits)
         }
     }
 }
@@ -490,14 +567,17 @@ fn compare(op: CompareOp, left: &Value, right: &Value) -> R<Value> {
 /// Apply an arithmetic operator. Addition joins two numbers or two texts;
 /// every other operator works on numbers, and a zero divisor fails with a
 /// reportable error instead of an unbounded value.
-fn arithmetic(op: ArithOp, left: &Value, right: &Value) -> R<Value> {
+fn arithmetic(op: ArithOp, left: &Value, right: &Value, limits: &PlaybookLimits) -> R<Value> {
     if op == ArithOp::Add {
         if let (Value::Str(a), Value::Str(b)) = (left, right) {
             let joined = format!("{a}{b}");
-            if joined.len() > MAX_STRING_LEN {
+            if joined.len() > limits.string_len {
                 return Err(err(
                     1,
-                    format!("the joined text exceeds the {MAX_STRING_LEN}-byte bound"),
+                    format!(
+                        "the joined text exceeds the {}-byte bound",
+                        limits.string_len
+                    ),
                 ));
             }
             return Ok(Value::Str(joined));
@@ -754,6 +834,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    limits: PlaybookLimits,
 }
 
 impl Parser {
@@ -880,11 +961,14 @@ impl Parser {
 
     fn parse_unary(&mut self) -> R<Node> {
         self.depth += 1;
-        if self.depth > MAX_AST_DEPTH {
+        if self.depth > self.limits.ast_depth {
             self.depth -= 1;
             return Err(err(
                 1,
-                format!("the expression nests deeper than {MAX_AST_DEPTH} levels"),
+                format!(
+                    "the expression nests deeper than {} levels",
+                    self.limits.ast_depth
+                ),
             ));
         }
         let result = if self.at_op(Op::Sub) {
@@ -958,10 +1042,23 @@ impl Parser {
 }
 
 /// Replace every `{name}` template in a text with the value the variable
-/// table holds for it. A name with no entry fails with a reportable error;
-/// a brace that opens no template stays literal text.
+/// table holds for it, under the product's default bounds. A name with no
+/// entry fails with a reportable error; a brace that opens no template
+/// stays literal text.
 pub fn interpolate(text: &str, variables: &VariableTable) -> R<String> {
-    let mut out = String::with_capacity(text.len().min(MAX_STRING_LEN));
+    interpolate_with(text, variables, &PlaybookLimits::default())
+}
+
+/// Replace every `{name}` template in a text with the value the variable
+/// table holds for it, under the given configured bounds. A name with no
+/// entry fails with a reportable error; a brace that opens no template
+/// stays literal text.
+pub fn interpolate_with(
+    text: &str,
+    variables: &VariableTable,
+    limits: &PlaybookLimits,
+) -> R<String> {
+    let mut out = String::with_capacity(text.len().min(limits.string_len));
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -984,10 +1081,13 @@ pub fn interpolate(text: &str, variables: &VariableTable) -> R<String> {
         out.push(chars[i]);
         i += 1;
     }
-    if out.len() > MAX_STRING_LEN {
+    if out.len() > limits.string_len {
         return Err(err(
             1,
-            format!("the substituted text exceeds the {MAX_STRING_LEN}-byte bound"),
+            format!(
+                "the substituted text exceeds the {}-byte bound",
+                limits.string_len
+            ),
         ));
     }
     Ok(out)
@@ -1034,27 +1134,42 @@ pub struct Playbook {
     pub base_actions: Vec<Action>,
     /// The triggers, in the order they were written.
     pub triggers: Vec<Trigger>,
+    /// The configured bounds this playbook was parsed under.
+    limits: PlaybookLimits,
 }
 
 impl Playbook {
-    /// Parse a playbook. Every failure carries the line that caused it.
+    /// Parse a playbook under the product's default bounds. Every failure
+    /// carries the line that caused it.
     pub fn parse(source: &str) -> R<Playbook> {
-        if source.len() > MAX_PLAYBOOK_BYTES {
+        Self::parse_with(source, &PlaybookLimits::default())
+    }
+
+    /// Parse a playbook under the given configured bounds. Every failure
+    /// carries the line that caused it.
+    pub fn parse_with(source: &str, limits: &PlaybookLimits) -> R<Playbook> {
+        if source.len() > limits.playbook_bytes {
             return Err(err(
                 1,
-                format!("the playbook exceeds the {MAX_PLAYBOOK_BYTES}-byte bound"),
+                format!(
+                    "the playbook exceeds the {}-byte bound",
+                    limits.playbook_bytes
+                ),
             ));
         }
-        let mut p = ParseState::default();
+        let mut p = ParseState::with_limits(limits.clone());
         for (index, raw) in source.lines().enumerate() {
             let line = index + 1;
-            if line > MAX_PLAYBOOK_LINES {
-                return Err(err(line, format!("the playbook exceeds {MAX_PLAYBOOK_LINES} lines")));
-            }
-            if raw.len() > MAX_LINE_LEN {
+            if line > limits.playbook_lines {
                 return Err(err(
                     line,
-                    format!("the line exceeds the {MAX_LINE_LEN}-byte bound"),
+                    format!("the playbook exceeds {} lines", limits.playbook_lines),
+                ));
+            }
+            if raw.len() > limits.line_len {
+                return Err(err(
+                    line,
+                    format!("the line exceeds the {}-byte bound", limits.line_len),
                 ));
             }
             let trimmed = raw.trim();
@@ -1085,12 +1200,21 @@ impl Playbook {
             variables: p.variables,
             base_actions: p.base_actions,
             triggers: p.triggers,
+            limits: limits.clone(),
         })
+    }
+
+    /// The configured bounds this playbook was parsed under. The runner
+    /// evaluates its conditions and substitutes its arguments under these
+    /// bounds, so a playbook runs under the limits it was configured with.
+    pub fn limits(&self) -> &PlaybookLimits {
+        &self.limits
     }
 }
 
-#[derive(Default)]
 struct ParseState {
+    /// The configured bounds this parse runs under.
+    limits: PlaybookLimits,
     name: Option<String>,
     variables: VariableTable,
     base_actions: Vec<Action>,
@@ -1103,6 +1227,22 @@ struct ParseState {
     block: Vec<(usize, String)>,
     /// The raw rows collected for a table.
     table: Vec<(usize, Vec<String>)>,
+}
+
+impl ParseState {
+    fn with_limits(limits: PlaybookLimits) -> Self {
+        Self {
+            variables: VariableTable::with_limits(limits.clone()),
+            limits,
+            name: None,
+            base_actions: Vec::new(),
+            triggers: Vec::new(),
+            last_trigger: None,
+            fence: None,
+            block: Vec::new(),
+            table: Vec::new(),
+        }
+    }
 }
 
 /// Open a fenced block. Only trigger and action blocks exist; any other
@@ -1139,36 +1279,37 @@ fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
         };
         p.fence = None;
         let block = std::mem::take(&mut p.block);
+        let limits = p.limits.clone();
         match kind {
             "trigger" => {
-                let trigger = build_trigger(open, &block)?;
-                if p.triggers.len() >= MAX_TRIGGERS {
+                let trigger = build_trigger(open, &block, &limits)?;
+                if p.triggers.len() >= limits.triggers {
                     return Err(err(
                         open,
-                        format!("more than {MAX_TRIGGERS} triggers"),
+                        format!("more than {} triggers", limits.triggers),
                     ));
                 }
                 p.last_trigger = Some(p.triggers.len());
                 p.triggers.push(trigger);
             }
             _ => {
-                let actions = build_actions(&block)?;
+                let actions = build_actions(&block, &limits)?;
                 match p.last_trigger {
                     Some(index) => {
                         let trigger = &mut p.triggers[index];
-                        if trigger.actions.len() + actions.len() > MAX_ACTIONS {
+                        if trigger.actions.len() + actions.len() > limits.actions {
                             return Err(err(
                                 open,
-                                format!("more than {MAX_ACTIONS} actions"),
+                                format!("more than {} actions", limits.actions),
                             ));
                         }
                         trigger.actions.extend(actions);
                     }
                     None => {
-                        if p.base_actions.len() + actions.len() > MAX_ACTIONS {
+                        if p.base_actions.len() + actions.len() > limits.actions {
                             return Err(err(
                                 open,
-                                format!("more than {MAX_ACTIONS} actions"),
+                                format!("more than {} actions", limits.actions),
                             ));
                         }
                         p.base_actions.extend(actions);
@@ -1186,8 +1327,13 @@ fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
     Ok(())
 }
 
-/// Build one trigger from the lines of its block.
-fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
+/// Build one trigger from the lines of its block, under the configured
+/// bounds.
+fn build_trigger(
+    open: usize,
+    block: &[(usize, String)],
+    limits: &PlaybookLimits,
+) -> R<Trigger> {
     let mut name: Option<String> = None;
     let mut when_source: Option<String> = None;
     let mut when_line = open;
@@ -1205,10 +1351,13 @@ fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
                 if value.is_empty() {
                     return Err(err(*line, "the trigger name is empty"));
                 }
-                if value.len() > MAX_NAME_LEN {
+                if value.len() > limits.name_len {
                     return Err(err(
                         *line,
-                        format!("the trigger name exceeds the {MAX_NAME_LEN}-byte bound"),
+                        format!(
+                            "the trigger name exceeds the {}-byte bound",
+                            limits.name_len
+                        ),
                     ));
                 }
                 name = Some(value.to_owned());
@@ -1233,7 +1382,7 @@ fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
     }
     let when_source = when_source
         .ok_or_else(|| err(open, "the trigger block states no condition"))?;
-    let when = Expression::parse(&when_source)
+    let when = Expression::parse_with(&when_source, limits)
         .map_err(|e| err(when_line, format!("the condition: {}", e.message)))?;
     Ok(Trigger {
         line: open,
@@ -1243,23 +1392,24 @@ fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
     })
 }
 
-/// Build the actions of one action block.
-fn build_actions(block: &[(usize, String)]) -> R<Vec<Action>> {
+/// Build the actions of one action block, under the configured bounds.
+fn build_actions(block: &[(usize, String)], limits: &PlaybookLimits) -> R<Vec<Action>> {
     let mut actions = Vec::with_capacity(block.len());
     for (line, text) in block {
-        actions.push(build_action(*line, text)?);
+        actions.push(build_action(*line, text, limits)?);
     }
     Ok(actions)
 }
 
-/// Build one action: a command followed by key=value arguments.
-fn build_action(line: usize, text: &str) -> R<Action> {
+/// Build one action: a command followed by key=value arguments, under the
+/// configured bounds.
+fn build_action(line: usize, text: &str, limits: &PlaybookLimits) -> R<Action> {
     let tokens = split_action_tokens(line, text)?;
     if tokens.is_empty() {
         return Err(err(line, "the action line is empty"));
     }
     let command = tokens[0].clone();
-    validate_name(&command)
+    validate_name(&command, limits)
         .map_err(|e| err(line, format!("the action command: {e}")))?;
     let mut arguments: Vec<(String, String)> = Vec::new();
     for token in &tokens[1..] {
@@ -1270,14 +1420,17 @@ fn build_action(line: usize, text: &str) -> R<Action> {
         if key.is_empty() {
             return Err(err(line, "an argument key is empty"));
         }
-        validate_name(key).map_err(|e| err(line, format!("the argument key: {e}")))?;
+        validate_name(key, limits).map_err(|e| err(line, format!("the argument key: {e}")))?;
         if arguments.iter().any(|(k, _)| k == key) {
             return Err(err(line, format!("the argument '{key}' is given twice")));
         }
-        if value.len() > MAX_VALUE_LEN {
+        if value.len() > limits.value_len {
             return Err(err(
                 line,
-                format!("the argument '{key}' exceeds the {MAX_VALUE_LEN}-byte bound"),
+                format!(
+                    "the argument '{key}' exceeds the {}-byte bound",
+                    limits.value_len
+                ),
             ));
         }
         arguments.push((key.to_owned(), value.to_owned()));
@@ -1398,11 +1551,14 @@ fn flush_table(p: &mut ParseState) -> R<()> {
     for (line, cells) in &rows[2..] {
         let name = cells[0].as_str();
         let value = cells[1].as_str();
-        validate_name(name).map_err(|e| err(*line, format!("the table variable: {e}")))?;
-        if value.len() > MAX_VALUE_LEN {
+        validate_name(name, &p.limits).map_err(|e| err(*line, format!("the table variable: {e}")))?;
+        if value.len() > p.limits.value_len {
             return Err(err(
                 *line,
-                format!("the value of '{name}' exceeds the {MAX_VALUE_LEN}-byte bound"),
+                format!(
+                    "the value of '{name}' exceeds the {}-byte bound",
+                    p.limits.value_len
+                ),
             ));
         }
         p.variables
@@ -1419,10 +1575,13 @@ fn heading_line(p: &mut ParseState, line: usize, heading: &str) -> R<()> {
     if title.is_empty() {
         return Err(err(line, "the heading is empty"));
     }
-    if title.len() > MAX_NAME_LEN {
+    if title.len() > p.limits.name_len {
         return Err(err(
             line,
-            format!("the heading exceeds the {MAX_NAME_LEN}-byte bound"),
+            format!(
+                "the heading exceeds the {}-byte bound",
+                p.limits.name_len
+            ),
         ));
     }
     if p.name.is_none() {
@@ -1469,14 +1628,17 @@ pub trait ActionExecutor {
 }
 
 /// Run a playbook. The base action blocks run first, then every trigger
-/// whose condition holds runs its actions. A failing action stops the block
-/// it belongs to and is recorded; the run continues with the next trigger,
-/// so one bad step never takes the whole playbook down.
+/// whose condition holds runs its actions. The conditions are evaluated and
+/// the arguments substituted under the configured bounds the playbook was
+/// parsed with. A failing action stops the block it belongs to and is
+/// recorded; the run continues with the next trigger, so one bad step never
+/// takes the whole playbook down.
 pub fn run(
     playbook: &Playbook,
     state: &VariableTable,
     executor: &dyn ActionExecutor,
 ) -> R<RunReport> {
+    let limits = playbook.limits();
     let mut variables = playbook.variables.clone();
     variables.extend_from(state);
     let mut report = RunReport {
@@ -1485,16 +1647,16 @@ pub fn run(
         actions_run: 0,
         failures: Vec::new(),
     };
-    run_block(&playbook.base_actions, &variables, executor, &mut report);
+    run_block(&playbook.base_actions, &variables, executor, &mut report, limits);
     for trigger in &playbook.triggers {
         let label = trigger
             .name
             .clone()
             .unwrap_or_else(|| format!("the trigger at line {}", trigger.line));
-        match trigger.when.eval(&variables) {
+        match trigger.when.eval_with(&variables, limits) {
             Ok(Value::Bool(true)) => {
                 report.triggers_fired.push(label);
-                run_block(&trigger.actions, &variables, executor, &mut report);
+                run_block(&trigger.actions, &variables, executor, &mut report, limits);
             }
             Ok(Value::Bool(false)) => {}
             Ok(other) => report.failures.push(ActionFailure {
@@ -1512,12 +1674,14 @@ pub fn run(
     Ok(report)
 }
 
-/// Run one block of actions. The first failure stops the block.
+/// Run one block of actions under the configured bounds. The first failure
+/// stops the block.
 fn run_block(
     actions: &[Action],
     variables: &VariableTable,
     executor: &dyn ActionExecutor,
     report: &mut RunReport,
+    limits: &PlaybookLimits,
 ) {
     for action in actions {
         let mut resolved = Action {
@@ -1527,7 +1691,7 @@ fn run_block(
         };
         let mut failure = None;
         for (key, value) in &action.arguments {
-            match interpolate(value, variables) {
+            match interpolate_with(value, variables, limits) {
                 Ok(substituted) => resolved.arguments.push((key.clone(), substituted)),
                 Err(e) => {
                     failure = Some(format!("the argument '{key}': {}", e.message));
@@ -1669,7 +1833,7 @@ mod tests {
 
     #[test]
     fn string_joins_stay_within_the_bound() {
-        let long = "x".repeat(MAX_VALUE_LEN);
+        let long = "x".repeat(PlaybookLimits::default().value_len);
         let mut variables = VariableTable::new();
         variables.insert("v", Value::Str(long.clone())).unwrap();
         // Sixteen copies of the largest allowed value stay inside the bound;
@@ -1802,29 +1966,30 @@ capture_start
     }
 
     #[test]
-    fn oversized_playbooks_are_refused_at_every_bound() {
+    fn oversized_playbooks_are_refused_at_every_default_bound() {
+        let limits = PlaybookLimits::default();
         // More bytes than the file bound, inside the line and count bounds.
         let mut big = String::from("# x\n");
-        while big.len() <= MAX_PLAYBOOK_BYTES {
+        while big.len() <= limits.playbook_bytes {
             big.push_str("x\n");
         }
-        assert!(big.len() > MAX_PLAYBOOK_BYTES);
+        assert!(big.len() > limits.playbook_bytes);
         let e = Playbook::parse(&big).unwrap_err();
         assert!(e.message.contains("byte bound"), "{}", e.message);
 
         // More lines than the line bound.
-        let many = format!("{}\n", "x\n".repeat(MAX_PLAYBOOK_LINES + 1));
+        let many = format!("{}\n", "x\n".repeat(limits.playbook_lines + 1));
         let e = Playbook::parse(&many).unwrap_err();
         assert!(e.message.contains("lines"), "{}", e.message);
 
         // One line longer than the line bound.
-        let long_line = format!("# {}\n", "y".repeat(MAX_LINE_LEN + 1));
+        let long_line = format!("# {}\n", "y".repeat(limits.line_len + 1));
         let e = Playbook::parse(&long_line).unwrap_err();
         assert!(e.message.contains("line exceeds"), "{}", e.message);
 
         // More variables than the variable bound.
         let mut many_variables = String::from("# x\n\n| Variable | Value |\n| --- | --- |\n");
-        for i in 0..=MAX_VARIABLES {
+        for i in 0..=limits.variables {
             many_variables.push_str(&format!("| v{i} | {i} |\n"));
         }
         let e = Playbook::parse(&many_variables).unwrap_err();
@@ -1833,22 +1998,27 @@ capture_start
 
     #[test]
     fn expression_bounds_refuse_oversized_and_deep_input() {
+        let limits = PlaybookLimits::default();
         // An expression longer than the source bound.
-        let long = format!("{}1", "1 + ".repeat(MAX_EXPRESSION_LEN / 4));
-        assert!(long.len() > MAX_EXPRESSION_LEN);
+        let long = format!("{}1", "1 + ".repeat(limits.expression_len / 4));
+        assert!(long.len() > limits.expression_len);
         let e = Expression::parse(&long).unwrap_err();
         assert!(e.message.contains("byte bound"), "{}", e.message);
 
         // Nesting deeper than the depth bound is refused, not crashed on.
-        let deep = format!("{}1{}", "(".repeat(MAX_AST_DEPTH + 8), ")".repeat(MAX_AST_DEPTH + 8));
+        let deep = format!(
+            "{}1{}",
+            "(".repeat(limits.ast_depth + 8),
+            ")".repeat(limits.ast_depth + 8)
+        );
         let e = Expression::parse(&deep).unwrap_err();
         assert!(e.message.contains("deeper"), "{}", e.message);
         // Every paren level costs one parser frame and the outermost frame
         // counts too, so one level short of the bound sits exactly at it.
         let at_bound = format!(
             "{}1{}",
-            "(".repeat(MAX_AST_DEPTH - 1),
-            ")".repeat(MAX_AST_DEPTH - 1)
+            "(".repeat(limits.ast_depth - 1),
+            ")".repeat(limits.ast_depth - 1)
         );
         assert_eq!(
             Expression::parse(&at_bound)
@@ -1886,6 +2056,7 @@ capture_start
             ("capture.running", Value::Bool(true)),
             ("_v", Value::Num(2.0)),
         ]);
+        let limits = PlaybookLimits::default();
         let mut rng = Rng(0x5eed_0000_0000_0001);
         for _ in 0..4000 {
             let count = 1 + rng.below(40);
@@ -1893,7 +2064,7 @@ capture_start
             for _ in 0..count {
                 source.push_str(POOL[rng.below(POOL.len())]);
             }
-            if source.len() > MAX_EXPRESSION_LEN {
+            if source.len() > limits.expression_len {
                 continue;
             }
             let first = Expression::parse(&source).ok().map(|e| e.eval(&variables).is_ok());

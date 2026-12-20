@@ -105,7 +105,7 @@ use crate::screen_capture::{
     },
 };
 use capture_playbooks::{
-    Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue, MAX_PLAYBOOK_BYTES,
+    Action, ActionExecutor, Playbook, PlaybookLimits, VariableTable, Value as PlaybookValue,
 };
 use replay_buffer::{CaptureMode, FlushedClip, ReplayBuffer, ReplayConfig, DEFAULT_BUDGET_BYTES};
 use sha2::{Digest, Sha256};
@@ -809,8 +809,12 @@ impl Studio {
         let path = playbook_dir().join(format!("{stem}.md"));
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("The playbook '{stem}' was not found: {e}"))?;
-        if text.len() > MAX_PLAYBOOK_BYTES {
-            return Err(format!("The playbook exceeds the {MAX_PLAYBOOK_BYTES}-byte bound"));
+        let limits = PlaybookLimits::default();
+        if text.len() > limits.playbook_bytes {
+            return Err(format!(
+                "The playbook exceeds the {}-byte bound",
+                limits.playbook_bytes
+            ));
         }
         let playbook = Playbook::parse(&text).map_err(|e| e.to_string())?;
         let (scene, running, codec) = {
