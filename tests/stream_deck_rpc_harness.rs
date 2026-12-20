@@ -307,11 +307,18 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Shared, product, studio and picture tools plus registered file operations
+    // and the tools of the editing engines.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    let editing = disc_library::settings_registry::EDITING_TOOLS;
+    assert_eq!(
+        tools.len(),
+        13 + 14 + 13 + 4 + operations.len() + editing.len(),
+        "the catalog carries every tool"
+    );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
+    for (name, _) in editing { assert!(names.contains(name), "missing {name}"); }
     for expected in [
         "accelerator.probe",
         "accelerator.select",

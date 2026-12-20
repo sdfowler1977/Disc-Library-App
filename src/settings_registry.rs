@@ -1439,6 +1439,88 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // The editing engines: how camera angles are lined up, how a clip is
+        // retimed, how big the proxies are and what a new marker carries.
+        descriptor(
+            "multicam.sync_method",
+            "How camera angles are lined up",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&["auto", "timecode", "audio"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "multicam.reference_angle",
+            "The angle every other angle is measured from",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "multicam.max_lag_ms",
+            "How far apart two angles may sit",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(2000),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "retime.mode",
+            "How the pictures of a retimed clip are built",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("nearest".into()),
+            Rule::Choice(&["nearest", "blend", "optical_flow"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "retime.default_speed",
+            "The speed a clip plays at",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(1.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "retime.audio_pitch",
+            "How the sound of a retimed clip follows the speed",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("keep".into()),
+            Rule::Choice(&["keep", "shift"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "proxy.resolution",
+            "The size the proxies are made at",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("half".into()),
+            Rule::Choice(&["quarter", "half", "three_quarters", "full"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "markers.default_color",
+            "The colour a new marker carries",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("#ffcc00".into()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
     ];
     studio_entries(&mut entries);
     entries
@@ -2337,6 +2419,46 @@ fn rpc_error(reason: &str) -> String {
     json!({"ok": false, "error": reason}).to_string()
 }
 
+// The tools the bridge offers for the editing engines.
+//
+// The names are the ones the bridge knows the editing operations by, and
+// each tool takes the arguments of the operation it runs.
+pub const EDITING_TOOLS: &[(&str, &str)] = &[
+    (
+        "multicam.sync",
+        "Line camera angles up by their sound or their clocks. Each angle names a media file, its clock and the sound track to measure.",
+    ),
+    (
+        "multicam.render",
+        "Build the program from the camera angles. The cuts name the angle and the moments the program switches to it.",
+    ),
+    (
+        "sequence.nest",
+        "Render a sequence with other sequences inside it. The nesting is worked through as far as it goes.",
+    ),
+    (
+        "retime.apply",
+        "Retime a clip. The mode is nearest, blend or optical_flow; the ramp gives the speed across the clip.",
+    ),
+    (
+        "markers.add",
+        "Add a marker to a timeline with its name, colour and note.",
+    ),
+    ("markers.list", "List the markers of a timeline."),
+    ("markers.move", "Move a marker to another place."),
+    ("markers.rename", "Rename a marker."),
+    ("markers.remove", "Remove a marker."),
+    (
+        "chapters.from_markers",
+        "Turn the markers of a timeline into the chapters of a finished file.",
+    ),
+    ("chapters.read", "Read the chapters of a file."),
+    (
+        "proxy.generate",
+        "Make a proxy of a media file for editing on.",
+    ),
+];
+
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
@@ -2354,8 +2476,43 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("transport_srt", "SRT send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
         "multicam_sync",
-        "WAV synchronization (second, max_lag, window, min_overlap)",
+        "Camera angles lined up by their sound or their clocks (angles, method, reference, max_lag_ms)",
         "{}",
+    ),
+    (
+        "multicam_render",
+        "The program built from the camera angles (angles, cuts, output)",
+        "{}",
+    ),
+    (
+        "sequence_nest",
+        "A sequence with other sequences inside it (sequences, sequence, output)",
+        "{}",
+    ),
+    (
+        "retime_apply",
+        "A clip retimed (source, speed, ramp, mode, output). The speed is the factor the clip is stretched by: a speed of two holds the clip twice as long",
+        r#"{"mode":"nearest"}"#,
+    ),
+    (
+        "markers_add",
+        "A marker on a timeline (name, time_ms, color, comment, clip)",
+        "{}",
+    ),
+    ("markers_list", "The markers of a timeline", "{}"),
+    ("markers_move", "A marker moved to another place (name, time_ms)", "{}"),
+    ("markers_rename", "A marker renamed (name, to)", "{}"),
+    ("markers_remove", "A marker removed (name)", "{}"),
+    (
+        "chapters_from_markers",
+        "The chapters of a file, made from the markers of a timeline (source, output)",
+        "{}",
+    ),
+    ("chapters_read", "The chapters of a file (source)", "{}"),
+    (
+        "proxy_generate",
+        "A proxy of a media file (source, resolution, output)",
+        r#"{"resolution":"half"}"#,
     ),
     (
         "studio_audio_mixer",

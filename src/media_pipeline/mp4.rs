@@ -27,6 +27,12 @@ pub enum AudioCodec {
     Aac { audio_specific_config: [u8; 2] },
     /// Raw AC-3 syncframes passed through without re-encoding.
     Ac3,
+    /// Uncompressed sixteen bit samples carried in an `ipcm` sample entry.
+    ///
+    /// The editing engines read and write the samples themselves, so the
+    /// sound of a cut is moved by copying samples rather than by decoding a
+    /// compressed stream.
+    Pcm { big_endian: bool },
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -70,6 +76,22 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Ac3,
+        }
+    }
+
+    /// Uncompressed sixteen bit samples for one track.
+    pub fn pcm(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Pcm { big_endian: false },
         }
     }
 
@@ -729,17 +751,21 @@ impl Mp4Writer {
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
         let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
 
-        let (fourcc, codec_cfg) = match &spec.codec {
+        let (fourcc, codec_cfg, entry_version) = match &spec.codec {
             AudioCodec::Aac {
                 audio_specific_config,
-            } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+            } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps), 0u16),
+            AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header), 0u16),
+            // An `ipcm` sample entry keeps the samples in the order they are
+            // written, so the version says which way round each sample is.
+            AudioCodec::Pcm { big_endian } => (b"ipcm", Vec::new(), u16::from(*big_endian)),
         };
 
         let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
         entry_body.extend_from_slice(&[0u8; 6]);
         entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
+        entry_body.extend_from_slice(&entry_version.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 6]);
         entry_body.extend_from_slice(&spec.channels.to_be_bytes());
         entry_body.extend_from_slice(&16u16.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
@@ -1121,6 +1147,15 @@ fn identity_matrix() -> [u8; 36] {
     m
 }
 
+/// The layout of an uncompressed audio track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmLayout {
+    /// The number of bits in one sample of one channel.
+    pub bits: u16,
+    /// True when the samples are stored with the most significant byte first.
+    pub big_endian: bool,
+}
+
 /// One track of an existing MP4 file, read back from its sample tables.
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
@@ -1148,12 +1183,23 @@ pub struct Mp4Track {
     /// The list is empty when the track shows its samples in the order they
     /// are decoded.
     pub composition_offsets: Vec<i32>,
+    /// The layout of the samples when the track holds uncompressed sound.
+    ///
+    /// The field is empty for every track that carries a compressed codec.
+    pub pcm: Option<PcmLayout>,
+    /// The language of the track, read from the media header.
+    pub language: Option<String>,
 }
 
 impl Mp4Track {
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
+    }
+
+    /// True when the track holds uncompressed samples.
+    pub fn is_pcm(&self) -> bool {
+        self.pcm.is_some()
     }
 
     /// The composition offset of one sample in frames.
@@ -1168,6 +1214,12 @@ impl Mp4Track {
 }
 
 /// The boxes inside a byte range, as a four character code and a payload range.
+///
+/// A box may carry no payload of its own, and a file written by a camera or
+/// a muxer may place one of those between the boxes that hold the tracks, so
+/// an empty box is stepped over rather than taken for the end of the range.
+/// A box whose size is one keeps its real length in the sixty-four bit field
+/// that follows it, and the walk steps over that length.
 fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1175,7 +1227,7 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
         let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let mut fourcc = [0u8; 4];
         fourcc.copy_from_slice(&data[pos + 4..pos + 8]);
-        let (start, end) = if size == 1 {
+        let (start, end, length) = if size == 1 {
             if pos + 16 > data.len() {
                 break;
             }
@@ -1189,20 +1241,20 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
                 data[pos + 14],
                 data[pos + 15],
             ]) as usize;
-            (pos + 16, (pos + large).min(data.len()))
+            (pos + 16, (pos + large).min(data.len()), large.max(16))
         } else if size == 0 {
-            (pos + 8, data.len())
+            (pos + 8, data.len(), data.len() - pos)
         } else {
-            (pos + 8, (pos + size).min(data.len()))
+            (pos + 8, (pos + size).min(data.len()), size.max(8))
         };
-        if end <= start {
+        if end < start {
             break;
         }
         out.push((fourcc, (start, end)));
         if size == 0 {
             break;
         }
-        pos = pos + size.max(8);
+        pos += length;
     }
     out
 }
@@ -1272,8 +1324,18 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
-        read_stsd(stsd)?;
+    let (
+        codec,
+        width,
+        height,
+        avcc_record,
+        audio_specific_config,
+        is_ac3,
+        channels,
+        sample_rate,
+        pcm,
+    ) = read_stsd(stsd)?;
+    let language = read_media_language(mdhd, mdhd_version);
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -1438,7 +1500,33 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         offsets,
         sync_samples,
         composition_offsets,
+        pcm,
+        language,
     })
+}
+
+/// Read the language of a track from its media header.
+///
+/// The language is held as three five bit codes packed into sixteen bits,
+/// each code holding a letter of the ISO 639-2 code with the value of the
+/// letter counted from one.
+fn read_media_language(mdhd: &[u8], version: u8) -> Option<String> {
+    let at = if version == 1 { 32 } else { 20 };
+    let packed = u16::from_be_bytes([*mdhd.get(at)?, *mdhd.get(at + 1)?]);
+    let mut letters = [0u8; 3];
+    for (index, slot) in letters.iter_mut().enumerate() {
+        let code = (packed >> (10 - index * 5)) & 0x1f;
+        if code == 0 {
+            return None;
+        }
+        *slot = u8::try_from(code + 0x60).ok()?;
+    }
+    let text = String::from_utf8_lossy(&letters).into_owned();
+    if text.chars().all(|c| c.is_ascii_lowercase()) {
+        Some(text)
+    } else {
+        None
+    }
 }
 
 /// Work out where each sample starts, following the sample-to-chunk table.
@@ -1484,6 +1572,7 @@ type StsdInfo = (
     bool,
     u16,
     u32,
+    Option<PcmLayout>,
 );
 
 fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
@@ -1500,6 +1589,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
+    let mut pcm = None;
     if &code == b"avc1" || &code == b"avc3" {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
@@ -1515,6 +1605,21 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
                 audio_specific_config = asc;
             }
         }
+    } else if &code == b"ipcm" || &code == b"sowt" || &code == b"twos" || &code == b"lpcm"
+        || &code == b"raw "
+    {
+        // The uncompressed sound entries keep the layout of an audio sample
+        // entry. The `ipcm` entry adds a version that says which way round
+        // each sample is stored.
+        channels = u16::from_be_bytes([body[16], body[17]]);
+        let bits = u16::from_be_bytes([body[18], body[19]]);
+        sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
+        let big_endian = if &code == b"ipcm" {
+            u16::from_be_bytes([body[8], body[9]]) == 0
+        } else {
+            &code == b"twos"
+        };
+        pcm = Some(PcmLayout { bits, big_endian });
     }
     Some((
         codec,
@@ -1525,6 +1630,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         is_ac3,
         channels,
         sample_rate,
+        pcm,
     ))
 }
 
@@ -1594,6 +1700,93 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
     file.read_exact(&mut buffer)
         .map_err(|e| format!("Cannot read the sample: {e}"))?;
     Ok(buffer)
+}
+
+/// Read every sample of an uncompressed audio track.
+///
+/// The samples come back interleaved, so the samples of one channel follow
+/// one another in the order they were written. A track that holds a
+/// compressed codec has no samples to read, and the reader says so.
+pub fn read_pcm_samples(file: &mut File, track: &Mp4Track) -> R<Vec<i16>> {
+    let layout = track
+        .pcm
+        .ok_or_else(|| "The track does not hold uncompressed samples".to_string())?;
+    if layout.bits != 16 {
+        return Err(format!(
+            "Only sixteen bit samples are read back, this track holds {} bit samples",
+            layout.bits
+        ));
+    }
+    let mut samples = Vec::with_capacity(track.sizes.len() * track.channels as usize);
+    for index in 0..track.sizes.len() {
+        let raw = read_sample(file, track, index)?;
+        let mut at = 0usize;
+        while at + 2 <= raw.len() {
+            let pair = [raw[at], raw[at + 1]];
+            samples.push(if layout.big_endian {
+                i16::from_be_bytes(pair)
+            } else {
+                i16::from_le_bytes(pair)
+            });
+            at += 2;
+        }
+    }
+    Ok(samples)
+}
+
+/// One chapter read back from an MP4 file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    /// The place the chapter starts, in milliseconds from the start.
+    pub start_ms: u64,
+    /// The name of the chapter.
+    pub title: String,
+}
+
+/// Read the chapter list out of an MP4 file.
+///
+/// The list is held in the Nero chapter box, which every player that shows
+/// chapter names reads. A file without that box holds no chapters.
+pub fn read_chapters(path: &Path) -> R<Vec<Chapter>> {
+    let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let moov = find_box(&data, b"moov").ok_or_else(|| "Not an MP4 file".to_string())?;
+    let udta = find_box(moov, b"udta").ok_or_else(|| "The file holds no chapters".to_string())?;
+    let chpl = find_box(udta, b"chpl").ok_or_else(|| "The file holds no chapters".to_string())?;
+    // The box holds a version, the flags, four reserved bytes and then the
+    // chapters.
+    let body = chpl
+        .get(8..)
+        .ok_or_else(|| "The chapter box is empty".to_string())?;
+    let count = *body.first().ok_or_else(|| "The chapter box is empty".to_string())? as usize;
+    let mut chapters = Vec::with_capacity(count);
+    let mut at = 1usize;
+    for _ in 0..count {
+        if at + 9 > body.len() {
+            break;
+        }
+        let start_100ns = u64::from_be_bytes([
+            body[at],
+            body[at + 1],
+            body[at + 2],
+            body[at + 3],
+            body[at + 4],
+            body[at + 5],
+            body[at + 6],
+            body[at + 7],
+        ]);
+        let length = body[at + 8] as usize;
+        at += 9;
+        if at + length > body.len() {
+            break;
+        }
+        let title = String::from_utf8_lossy(&body[at..at + length]).into_owned();
+        at += length;
+        chapters.push(Chapter {
+            start_ms: start_100ns / 10_000,
+            title,
+        });
+    }
+    Ok(chapters)
 }
 
 #[cfg(test)]

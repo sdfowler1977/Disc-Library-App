@@ -88,6 +88,7 @@ mod vhs_restore;
 mod grain_dither;
 use disc_library::*;
 mod edit;
+mod editing;
 mod sound;
 mod picture;
 mod render;

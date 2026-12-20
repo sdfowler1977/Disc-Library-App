@@ -1279,6 +1279,15 @@ impl App for Desktop {
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
+        // The editing engines take the arguments of their operation, so their
+        // schemas carry the same shape as the operations they name: the
+        // arguments may be given as they are or wrapped in an input.
+        for (name, description) in crate::settings_registry::EDITING_TOOLS {
+            let mut entry = tool(name, description, "input?");
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            tools.push(entry);
+        }
         let choices = V::Array(device_ids());
         for entry in &mut tools {
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
@@ -1345,6 +1354,7 @@ impl App for Desktop {
             .unwrap_or_else(Config::load);
         match k {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
+            name if crate::editing::rpc_name(name).is_some() => crate::editing::rpc(name, x),
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;

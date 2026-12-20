@@ -2842,6 +2842,12 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
+        "multicam_sync" | "multicam_render" => Some("multicam."),
+        "retime_apply" => Some("retime."),
+        "proxy_generate" => Some("proxy."),
+        "markers_add" | "markers_list" | "markers_move" | "markers_rename" | "markers_remove" => {
+            Some("markers.")
+        }
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -2888,6 +2894,12 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        // The angles of a multicam recording are real files, so the same
+        // operation lines them up by their sound and by their clocks.
+        "multicam_sync" if x.get("angles").is_some() => crate::editing::multicam::sync(&x),
+        "multicam_render" | "sequence_nest" | "retime_apply" | "markers_add" | "markers_list"
+        | "markers_move" | "markers_rename" | "markers_remove" | "chapters_from_markers"
+        | "chapters_read" | "proxy_generate" => crate::editing::operation(name, &x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         _ => Err("Unknown operation".into()),
