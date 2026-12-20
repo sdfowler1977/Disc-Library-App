@@ -643,9 +643,13 @@ fn load_and_correct(
             let correction = ((total * strength).clamp(-limit, limit) * 256.0).round() as i32;
             profile[s] = correction;
         }
+        // The buffer holds this strip's own rows, so its offset is strip-local;
+        // the output is the band's slice anchored at `base`. One band can hold
+        // several strips, and from the second strip on the two differ.
         let from = (y - base) * width;
+        let local = (y - first) * width;
         resample_profile(
-            &buffer[from..from + width],
+            &buffer[local..local + width],
             width,
             profile,
             segment,
