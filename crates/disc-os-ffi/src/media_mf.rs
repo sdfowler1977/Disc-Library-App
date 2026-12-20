@@ -1,6 +1,11 @@
 //! Media Foundation bridge. Local ABI declarations for the operating system's
 //! source reader, H.264/AAC writer and media buffers. One COM apartment per job.
-use std::{path::Path, ptr::null_mut as nil};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    ptr::null_mut as nil,
+    rc::{Rc, Weak},
+};
 type R<T> = Result<T, String>;
 type P = *mut std::ffi::c_void;
 #[repr(C)]
@@ -45,14 +50,15 @@ pub struct RegisterType {
     /// The subtype of the media, the four character code of the format.
     pub subtype: G,
 }
-#[link(name = "mfplat")]
+#[cfg_attr(windows, link(name = "mfplat"))]
 extern "system" {
     fn MFStartup(ver: u32, flags: u32) -> i32;
     fn MFShutdown() -> i32;
     fn MFCreateAttributes(p: *mut P, n: u32) -> i32;
     fn MFCreateMediaType(p: *mut P) -> i32;
     fn MFTEnumEx(
-        category: *const G,
+        // GUID by value, unlike COM REFGUID. On ARM64 this occupies x0 and x1.
+        category: G,
         flags: u32,
         input: *const RegisterType,
         output: *const RegisterType,
@@ -60,15 +66,16 @@ extern "system" {
         count: *mut u32,
     ) -> i32;
 }
-#[link(name = "mfreadwrite")]
+#[cfg_attr(windows, link(name = "mfreadwrite"))]
 extern "system" {
     fn MFCreateSourceReaderFromURL(w: *const u16, attr: P, p: *mut P) -> i32;
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
-#[link(name = "ole32")]
+#[cfg_attr(windows, link(name = "ole32"))]
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
+    fn PropVariantClear(value: *mut PropVariant) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -88,100 +95,253 @@ fn path(p: &Path) -> R<Vec<u16>> {
         .chain([0])
         .collect())
 }
-pub struct Session;
+// PROPVARIANT has an eight-byte header and a union large enough for
+// a counted pointer. MF_PD_DURATION uses its unsigned 64-bit member.
+#[repr(C)]
+#[derive(Default)]
+struct PropVariant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: u64,
+    #[cfg(target_pointer_width = "64")]
+    tail: u64,
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: created only for S_OK or S_FALSE on this thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct Runtime {
+    _apartment: Apartment,
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // SAFETY: the last owner has released its interface. This balances
+        // MFStartup before Rust drops the apartment field.
+        unsafe { MFShutdown() };
+    }
+}
+
+// Rc keeps shutdown on the initializing thread, even if a caller drops
+// the outer session before its last reader, sample or media type.
+#[derive(Clone)]
+pub struct Session {
+    _runtime: Rc<Runtime>,
+}
+
+thread_local! {
+    // Share one startup across nested callers without keeping COM alive
+    // after the last handle on the thread has gone away.
+    static CURRENT: RefCell<Weak<Runtime>> = const { RefCell::new(Weak::new()) };
+}
 impl Session {
     pub fn new() -> R<Self> {
-        unsafe {
-            ck(CoInitializeEx(nil(), 0), "Media thread")?;
-            ck(MFStartup(0x20070, 0), "Windows media services")?;
+        if let Some(runtime) = CURRENT.with_borrow(Weak::upgrade) {
+            return Ok(Self { _runtime: runtime });
         }
-        Ok(Self)
+        // SAFETY: null reserved parameter, MTA. If already in an STA,
+        // acquire a balanced reference in that apartment instead.
+        let mut hr = unsafe { CoInitializeEx(nil(), 0) };
+        if hr == 0x80010106u32 as i32 {
+            // SAFETY: RPC_E_CHANGED_MODE acquired no reference. 2 requests STA.
+            hr = unsafe { CoInitializeEx(nil(), 2) };
+        }
+        ck(hr, "Media thread")?;
+        let apartment = Apartment;
+        // SAFETY: COM is initialized, MF_VERSION and MFSTARTUP_FULL are scalars.
+        ck(unsafe { MFStartup(0x20070, 0) }, "Windows media services")?;
+        let runtime = Rc::new(Runtime {
+            _apartment: apartment,
+        });
+        CURRENT.replace(Rc::downgrade(&runtime));
+        Ok(Self { _runtime: runtime })
     }
 }
-impl Drop for Session {
-    fn drop(&mut self) {
-        unsafe {
-            MFShutdown();
-            CoUninitialize();
-        }
-    }
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Interface {
+    #[default]
+    Empty,
+    Attributes,
+    MediaType,
+    Reader,
+    Writer,
+    Sample,
+    Buffer,
 }
+
 #[derive(Default)]
-pub struct C(pub(crate) P);
-macro_rules! invoke {($o:expr,$i:expr $(,$t:ty => $v:expr)*)=>{{
-let ptr=$o.0;
-let f:unsafe extern "system" fn(P,$($t),*)->i32=unsafe{std::mem::transmute(*(*(ptr as *const *const P)).add($i))};
-unsafe{f(ptr,$($v),*)}
-}}}
+pub struct C(pub(crate) P, Interface, Option<Session>, Cell<SampleState>);
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum SampleState {
+    #[default]
+    Available,
+    Locked,
+    Submitted,
+}
+
+// All interfaces start with IUnknown. Release returns ULONG, not HRESULT.
+unsafe fn release(ptr: P) {
+    // SAFETY: caller transfers one live COM reference. Slot 2 is
+    // IUnknown::Release and the pointer is never used after the call.
+    unsafe {
+        let table = *ptr.cast::<*const P>();
+        let release: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*table.add(2));
+        release(ptr);
+    }
+}
+
 impl Drop for C {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            invoke!(self, 2);
+            // SAFETY: only successful out parameters become owned. The
+            // session field is still live until after this destructor.
+            unsafe { release(self.0) };
         }
     }
 }
+
+macro_rules! invoke {
+    ($o:expr, $interface:ident, $i:literal $(, $t:ty => $v:expr)*) => {{
+        let object = &$o;
+        if !object.supports(Interface::$interface) {
+            0x80004002u32 as i32 // E_NOINTERFACE
+        } else {
+            let ptr = object.0;
+            // SAFETY: supports checks the live interface (including inherited
+            // IMFAttributes). Each invocation supplies its fixed SDK slot,
+            // system ABI parameter types and call-scoped input/output pointers.
+            unsafe {
+                let table = *ptr.cast::<*const P>();
+                let call: unsafe extern "system" fn(P $(, $t)*) -> i32 =
+                    std::mem::transmute(*table.add($i));
+                call(ptr $(, $v)*)
+            }
+        }
+    }};
+}
+
 impl C {
+    fn supports(&self, interface: Interface) -> bool {
+        !self.0.is_null()
+            && (self.1 == interface
+                || (interface == Interface::Attributes
+                    && matches!(self.1, Interface::MediaType | Interface::Sample)))
+    }
+
+    fn require(&self, interface: Interface) -> R<()> {
+        self.supports(interface)
+            .then_some(())
+            .ok_or_else(|| "Invalid media interface".into())
+    }
+
+    // Do not put failed out parameters into a destructor. Only ReadSample
+    // may succeed with no interface (for example a stream tick or EOF).
+    fn output(
+        session: &Session,
+        interface: Interface,
+        ctx: &str,
+        call: impl FnOnce(*mut P) -> i32,
+    ) -> R<Self> {
+        let mut ptr = nil();
+        ck(call(&mut ptr), ctx)?;
+        if ptr.is_null() && interface != Interface::Sample {
+            return Err(format!("{ctx} returned no interface"));
+        }
+        Ok(Self(ptr, interface, Some(session.clone()), Cell::default()))
+    }
+
+    fn session(&self) -> R<&Session> {
+        self.2
+            .as_ref()
+            .ok_or_else(|| "Missing media session".into())
+    }
+
     pub fn attr() -> R<Self> {
-        let mut x = C::default();
-        ck(unsafe { MFCreateAttributes(&mut x.0, 4) }, "Settings")?;
-        Ok(x)
+        Self::output(&Session::new()?, Interface::Attributes, "Settings", |out| {
+            // SAFETY: COM and MF are live and out points to a null IMFAttributes slot.
+            unsafe { MFCreateAttributes(out, 4) }
+        })
     }
     pub fn u(&self, k: G, x: u32) -> R<()> {
-        ck(invoke!(self,21,*const G=>&k,u32=>x), "Media parameter")
+        ck(
+            invoke!(self, Attributes, 21, *const G => &k, u32 => x),
+            "Media parameter",
+        )
     }
     pub fn pair(&self, k: G, (a, b): (u32, u32)) -> R<()> {
         ck(
-            invoke!(self,22,*const G=>&k,u64=>(a as u64)<<32|b as u64),
+            invoke!(self, Attributes, 22, *const G => &k, u64 => (a as u64) << 32 | b as u64),
             "Video geometry",
         )
     }
     pub fn guid(&self, k: G, x: G) -> R<()> {
-        ck(invoke!(self,24,*const G=>&k,*const G=>&x), "Media format")
+        ck(
+            invoke!(self, Attributes, 24, *const G => &k, *const G => &x),
+            "Media format",
+        )
     }
     pub fn ty(major: G, sub: G) -> R<Self> {
-        let mut x = C::default();
-        ck(unsafe { MFCreateMediaType(&mut x.0) }, "Format")?;
+        let x = Self::output(&Session::new()?, Interface::MediaType, "Format", |out| {
+            // SAFETY: out is a writable IMFMediaType slot under an active session.
+            unsafe { MFCreateMediaType(out) }
+        })?;
         x.guid(MAJOR, major)?;
         x.guid(SUB, sub)?;
         Ok(x)
     }
     pub fn get(&self, k: G) -> u32 {
         let mut n = 0;
-        invoke!(self,7,*const G=>&k,*mut u32=>&mut n);
+        if invoke!(self, Attributes, 7, *const G => &k, *mut u32 => &mut n) < 0 {
+            return Default::default();
+        }
         n
     }
     pub fn ratio(&self, k: G) -> (u32, u32) {
         let mut n = 0;
-        invoke!(self,8,*const G=>&k,*mut u64=>&mut n);
+        if invoke!(self, Attributes, 8, *const G => &k, *mut u64 => &mut n) < 0 {
+            return Default::default();
+        }
         ((n >> 32) as u32, n as u32)
     }
     pub fn id(&self, k: G) -> u32 {
         let mut id = G::default();
-        invoke!(self,10,*const G=>&k,*mut G=>&mut id);
+        if invoke!(self, Attributes, 10, *const G => &k, *mut G => &mut id) < 0 {
+            return Default::default();
+        }
         id.0
     }
     pub fn reader(src: &Path) -> R<Self> {
-        let mut x = C::default();
         let a = C::attr()?;
         a.u(PROCESS, 1)?;
         let w = path(src)?;
-        ck(
-            unsafe { MFCreateSourceReaderFromURL(w.as_ptr(), a.0, &mut x.0) },
+        Self::output(
+            a.session()?,
+            Interface::Reader,
             "Cannot open this container",
-        )?;
-        Ok(x)
+            |out| {
+                // SAFETY: the terminated path, attributes and reader slot live through the call.
+                unsafe { MFCreateSourceReaderFromURL(w.as_ptr(), a.0, out) }
+            },
+        )
     }
     pub fn current(&self, s: u32) -> R<Self> {
-        let mut x = C::default();
-        ck(
-            invoke!(self,6,u32=>s,*mut P=>&mut x.0),
+        Self::output(
+            self.session()?,
+            Interface::MediaType,
             "Stream unavailable",
-        )?;
-        Ok(x)
+            |out| invoke!(self, Reader, 6, u32 => s, *mut P => out),
+        )
     }
     pub fn set(&self, s: u32, t: &C) -> R<()> {
+        t.require(Interface::MediaType)?;
         ck(
-            invoke!(self,7,u32=>s,P=>nil(),P=>t.0),
+            invoke!(self, Reader, 7, u32 => s, *mut u32 => nil(), P => t.0),
             if s == V {
                 "Cannot decode video"
             } else {
@@ -190,12 +350,23 @@ impl C {
         )
     }
     pub fn select(&self, s: u32, b: bool) -> R<()> {
-        ck(invoke!(self,4,u32=>s,i32=>b as i32), "Track selection")
+        ck(
+            invoke!(self, Reader, 4, u32 => s, i32 => b as i32),
+            "Track selection",
+        )
     }
     pub fn duration(&self) -> u64 {
-        let mut val = [0u64; 3];
-        invoke!(self,12,u32=>u32::MAX,*const G=>&DUR,*mut u64=>val.as_mut_ptr());
-        val[1]
+        const VT_UI8: u16 = 21;
+        let mut val = PropVariant::default();
+        let hr = invoke!(self, Reader, 12, u32 => u32::MAX, *const G => &DUR, *mut PropVariant => &mut val);
+        if hr < 0 {
+            return 0;
+        }
+        let ticks = if val.vt == VT_UI8 { val.value } else { 0 };
+        // SAFETY: GetPresentationAttribute succeeded and initialized the variant,
+        // including any owned payload if the source returned a different type.
+        unsafe { PropVariantClear(&mut val) };
+        ticks
     }
     pub fn info(&self) -> R<Info> {
         let v = self.current(V)?;
@@ -213,13 +384,12 @@ impl C {
         })
     }
     pub fn read(&self, s: u32) -> R<(C, i64, u32)> {
-        let mut x = C::default();
         let mut ts = 0;
         let mut flags = 0;
-        ck(
-            invoke!(self,9,u32=>s,u32=>0,P=>nil(),*mut u32=>&mut flags,*mut i64=>&mut ts,*mut P=>&mut x.0),
-            "Reading media",
-        )?;
+        let x = Self::output(self.session()?, Interface::Sample, "Reading media", |out| {
+            invoke!(self, Reader, 9, u32 => s, u32 => 0, *mut u32 => nil(),
+                *mut u32 => &mut flags, *mut i64 => &mut ts, *mut P => out)
+        })?;
         if flags & 1 != 0 {
             return Err("Decoder reported a read error".into());
         }
@@ -247,7 +417,6 @@ pub struct Info {
     pub audio: u32,
 }
 pub fn probe(src: &Path) -> R<Info> {
-    let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
     r.decode()?;
@@ -274,25 +443,26 @@ pub const FULL: G = g(0x08b845d82b744afe9d53be16d2d5ae4f);
 pub const NV: G = kind(u32::from_le_bytes(*b"NV12"));
 impl C {
     pub fn writer(out: &Path, hw: bool) -> R<Self> {
-        let mut w = C::default();
         let a = C::attr()?;
         a.u(FULL, 1)?;
         a.u(HW, hw as u32)?;
         let p = path(out)?;
-        ck(
-            unsafe { MFCreateSinkWriterFromURL(p.as_ptr(), nil(), a.0, &mut w.0) },
-            "Create MP4",
-        )?;
-        Ok(w)
+        Self::output(a.session()?, Interface::Writer, "Create MP4", |slot| {
+            // SAFETY: terminated path and attributes are live, the optional byte
+            // stream is null and slot is a writable sink writer out pointer.
+            unsafe { MFCreateSinkWriterFromURL(p.as_ptr(), nil(), a.0, slot) }
+        })
     }
     pub fn stream(&self, t: &C, input: &C) -> R<u32> {
+        t.require(Interface::MediaType)?;
+        input.require(Interface::MediaType)?;
         let mut n = 0;
         ck(
-            invoke!(self,3,P=>t.0,*mut u32=>&mut n),
+            invoke!(self, Writer, 3, P => t.0, *mut u32 => &mut n),
             "Create output track",
         )?;
         ck(
-            invoke!(self,4,u32=>n,P=>input.0,P=>nil()),
+            invoke!(self, Writer, 4, u32 => n, P => input.0, P => nil()),
             if n == 0 {
                 "H.264 encoder unavailable"
             } else {
@@ -308,41 +478,85 @@ impl C {
         self.u(INT, 2)
     }
     pub fn pixels<T>(&self, f: impl FnOnce(&mut [u8]) -> R<T>) -> R<T> {
-        let mut b = C::default();
-        ck(invoke!(self,41,*mut P=>&mut b.0), "Read frame")?;
-        let mut len = 0;
-        let mut raw: P = nil();
+        self.available_sample()?;
+        let b = Self::output(
+            self.session()?,
+            Interface::Buffer,
+            "Read frame",
+            |out| invoke!(self, Sample, 41, *mut P => out),
+        )?;
+        let (mut len, mut capacity) = (0u32, 0u32);
+        let mut raw: *mut u8 = nil();
         ck(
-            invoke!(b,3,*mut P=>&mut raw,P=>nil(),*mut u32=>&mut len),
+            invoke!(b, Buffer, 3, *mut *mut u8 => &mut raw, *mut u32 => &mut capacity, *mut u32 => &mut len),
             "Lock pixels",
         )?;
-        let result = if raw.is_null() {
-            Err("No pixels".into())
-        } else {
-            f(unsafe { std::slice::from_raw_parts_mut(raw as *mut u8, len as usize) })
+        self.3.set(SampleState::Locked);
+        let mut lock = BufferLock {
+            buffer: Some(&b),
+            state: &self.3,
         };
-        invoke!(b, 4);
+        let result = if raw.is_null() || len > capacity || len as usize > isize::MAX as usize {
+            Err("Invalid pixel buffer".into())
+        } else {
+            // SAFETY: Lock returned a non-null mapping with len initialized bytes
+            // within capacity. The sample cannot be re-locked or submitted during
+            // this borrow, and the mapping outlives the callback even on unwind.
+            f(unsafe { std::slice::from_raw_parts_mut(raw, len as usize) })
+        };
+        lock.unlock()?;
         result
+    }
+
+    fn available_sample(&self) -> R<()> {
+        self.require(Interface::Sample)?;
+        if self.3.get() != SampleState::Available {
+            return Err("Media sample is in use".into());
+        }
+        Ok(())
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+    pub fn begin_writing(&self) -> R<()> {
+        ck(invoke!(self, Writer, 5), "Start encoder")
+    }
+    pub fn set_sample_time(&self, ts: i64) -> R<()> {
+        self.available_sample()?;
+        ck(invoke!(self, Sample, 36, i64 => ts), "Sync track")
+    }
+    pub fn write_sample(&self, stream_idx: u32, sample: &C) -> R<()> {
+        sample.available_sample()?;
+        ck(
+            invoke!(self, Writer, 6, u32 => stream_idx, P => sample.0),
+            "Encode frame",
+        )?;
+        // The sink can retain the sample asynchronously after WriteSample.
+        sample.3.set(SampleState::Submitted);
+        Ok(())
+    }
+    pub fn finalize(&self) -> R<()> {
+        ck(invoke!(self, Writer, 11), "Finalize MP4")
     }
 }
 
-impl C {
-    pub fn is_null(&self) -> bool { self.0.is_null() }
-    pub fn begin_writing(&self) -> R<()> {
-        // SAFETY: self.0 is a valid IMFSinkWriter COM interface pointer; vtable slot 5 is BeginWriting.
-        ck(invoke!(self, 5), "Start encoder")
+struct BufferLock<'a> {
+    buffer: Option<&'a C>,
+    state: &'a Cell<SampleState>,
+}
+impl BufferLock<'_> {
+    fn unlock(&mut self) -> R<()> {
+        if let Some(buffer) = self.buffer.take() {
+            ck(invoke!(buffer, Buffer, 4), "Unlock pixels")?;
+            self.state.set(SampleState::Available);
+        }
+        Ok(())
     }
-    pub fn set_sample_time(&self, ts: i64) -> R<()> {
-        // SAFETY: self.0 is a valid IMFSample COM interface pointer; vtable slot 36 is SetSampleTime.
-        ck(invoke!(self, 36, i64 => ts), "Sync track")
-    }
-    pub fn write_sample(&self, stream_idx: u32, sample: &C) -> R<()> {
-        // SAFETY: self.0 is a valid IMFSinkWriter and sample.0 is a valid IMFSample; vtable slot 6 is WriteSample.
-        ck(invoke!(self, 6, u32 => stream_idx, P => sample.0), "Encode frame")
-    }
-    pub fn finalize(&self) -> R<()> {
-        // SAFETY: self.0 is a valid IMFSinkWriter COM interface pointer; vtable slot 11 is Finalize.
-        ck(invoke!(self, 11), "Finalize MP4")
+}
+impl Drop for BufferLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.unlock();
     }
 }
 
@@ -513,7 +727,13 @@ impl C {
         let t = Self::ty(VID, kind(format.fourcc()))?;
         t.geometry(size, par, fps)?;
         t.u(FIXED_SIZE_SAMPLES, 1)?;
-        t.u(SAMPLE_SIZE, format.bytes(size.0, size.1) as u32)?;
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let bytes = pixels
+            .checked_add(pixels / 2)
+            .and_then(|n| n.checked_mul(if format == PixelFormat::P010 { 2 } else { 1 }))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("Video sample exceeds the media buffer limit")?;
+        t.u(SAMPLE_SIZE, bytes)?;
         Ok(t)
     }
 }
@@ -554,10 +774,12 @@ pub struct EncoderFamily {
 /// Whether the machine has a hardware encoder for a codec and a picture format.
 ///
 /// The platform is asked for its hardware encoders that take the picture in
-/// one format and give the other codec back. The platform must be started
-/// before this is asked.
+/// one format and give the other codec back.
 pub fn hardware_encoder_available(codec: VideoCodec, format: PixelFormat) -> bool {
-    !enumerate(VIDEO_ENCODER, HARDWARE_ONLY, codec, format).is_empty()
+    let Ok(session) = Session::new() else {
+        return false;
+    };
+    count(&session, HARDWARE_ONLY, codec, format).is_ok_and(|n| n > 0)
 }
 
 /// The encoder families the machine offers.
@@ -565,14 +787,16 @@ pub fn hardware_encoder_available(codec: VideoCodec, format: PixelFormat) -> boo
 /// Every codec is asked for at every picture format, so the answer names the
 /// codecs the machine really has rather than the ones it was asked for. A
 /// codec is reported once, at the deepest picture format it is offered at,
-/// and a hardware encoder is preferred over a software one. The platform
-/// must be started before this is asked.
+/// and a hardware encoder is preferred over a software one.
 pub fn encoder_families() -> Vec<EncoderFamily> {
     let mut families = Vec::new();
+    let Ok(session) = Session::new() else {
+        return families;
+    };
     for codec in VideoCodec::ALL {
         let mut best: Option<EncoderFamily> = None;
         for format in PixelFormat::ALL {
-            if count(VIDEO_ENCODER, HARDWARE_ONLY, codec, format) > 0 {
+            if count(&session, HARDWARE_ONLY, codec, format).is_ok_and(|n| n > 0) {
                 best = Some(EncoderFamily {
                     codec,
                     pixel_format: format,
@@ -580,7 +804,7 @@ pub fn encoder_families() -> Vec<EncoderFamily> {
                 });
                 break;
             }
-            if best.is_none() && count(VIDEO_ENCODER, 0, codec, format) > 0 {
+            if best.is_none() && count(&session, 0, codec, format).is_ok_and(|n| n > 0) {
                 best = Some(EncoderFamily {
                     codec,
                     pixel_format: format,
@@ -596,12 +820,7 @@ pub fn encoder_families() -> Vec<EncoderFamily> {
 }
 
 /// How many encoders the platform holds for one codec and one picture format.
-fn count(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) -> usize {
-    enumerate(category, flags, codec, format).len()
-}
-
-/// The encoders the platform holds for one codec and one picture format.
-fn enumerate(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) -> Vec<P> {
+fn count(_session: &Session, flags: u32, codec: VideoCodec, format: PixelFormat) -> R<usize> {
     let input = RegisterType {
         major: VID,
         subtype: kind(format.fourcc()),
@@ -617,7 +836,7 @@ fn enumerate(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) ->
     // and the count it was given.
     let hr = unsafe {
         MFTEnumEx(
-            &category,
+            VIDEO_ENCODER,
             flags,
             &input,
             &output,
@@ -625,27 +844,186 @@ fn enumerate(category: G, flags: u32, codec: VideoCodec, format: PixelFormat) ->
             &mut count,
         )
     };
-    if hr < 0 {
-        return Vec::new();
+    ck(hr, "Encoder enumeration")?;
+    if activates.is_null() {
+        return if count == 0 {
+            Ok(0)
+        } else {
+            Err("Missing encoder activation array".into())
+        };
     }
-    let mut found = Vec::new();
+    // SAFETY: successful MFTEnumEx transfers count references and one
+    // task-allocated array. Consume them while the session is live.
+    let found = unsafe { release_activations(activates, count) };
+    // SAFETY: this is the original array allocation, now free of owned references.
+    unsafe { CoTaskMemFree(activates.cast()) };
+    Ok(found)
+}
+
+// Consume exactly one reference per non-null slot. Never return released
+// pointers or wrap them in an additional owner with its own Drop.
+unsafe fn release_activations(activates: *mut P, count: u32) -> usize {
+    let mut found = 0;
     for index in 0..count as usize {
-        // SAFETY: the platform wrote count entries into the array it was
-        // given, so every entry up to the count is a live interface pointer.
-        let activate = unsafe { *activates.add(index) };
-        if !activate.is_null() {
-            found.push(activate);
+        // SAFETY: caller supplies a successful enumeration of count slots.
+        let ptr = unsafe { *activates.add(index) };
+        if !ptr.is_null() {
+            // SAFETY: this slot owns one IMFActivate reference.
+            unsafe { release(ptr) };
+            found += 1;
         }
     }
-    if !activates.is_null() {
-        // SAFETY: the platform gave the array back with the memory it
-        // allocated for it, which is released the way it was allocated.
-        unsafe { CoTaskMemFree(activates as *mut u16) };
-    }
-    for activate in &found {
-        // SAFETY: every entry is a live interface pointer with one
-        // reference the platform handed over.
-        invoke!(C { 0: *activate }, 2);
-    }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    // A pointer instead of the first GUID silently moves both out arguments
+    // on ARM64. Bind the actual import to the complete SDK signature.
+    const _: unsafe extern "system" fn(
+        G,
+        u32,
+        *const RegisterType,
+        *const RegisterType,
+        *mut *mut P,
+        *mut u32,
+    ) -> i32 = MFTEnumEx;
+
+    #[test]
+    fn media_abi_layouts() {
+        assert_eq!((size_of::<G>(), align_of::<G>()), (16, 4));
+        assert_eq!(
+            (offset_of!(G, 1), offset_of!(G, 2), offset_of!(G, 3)),
+            (4, 6, 8)
+        );
+        assert_eq!(
+            (size_of::<RegisterType>(), align_of::<RegisterType>()),
+            (32, 4)
+        );
+        assert_eq!(offset_of!(RegisterType, subtype), 16);
+        assert_eq!(offset_of!(PropVariant, value), 8);
+        assert_eq!(size_of::<PropVariant>(), 8 + 2 * size_of::<P>());
+        assert_eq!(align_of::<PropVariant>(), 8);
+        assert_eq!(
+            size_of::<P>(),
+            size_of::<unsafe extern "system" fn(P) -> u32>()
+        );
+    }
+
+    #[test]
+    fn encoder_and_subtype_guid_fields() {
+        let G(a, b, c, tail) = VIDEO_ENCODER;
+        assert_eq!((a, b, c), (0xf79eac7d, 0xe545, 0x4387));
+        assert_eq!(tail, [0xbd, 0xee, 0xd6, 0x47, 0xd7, 0xbd, 0xe4, 0x2a]);
+        assert_eq!(NV.0.to_le_bytes(), *b"NV12");
+        assert_eq!(
+            (NV.1, NV.2, NV.3),
+            (0, 16, [128, 0, 0, 170, 0, 56, 155, 113])
+        );
+    }
+
+    #[repr(C)]
+    struct Reference {
+        table: *const P,
+        releases: u32,
+        session_alive: bool,
+    }
+
+    unsafe extern "system" fn record_release(ptr: P) -> u32 {
+        // SAFETY: only installed on the test Reference, which remains live
+        // and exclusively accessed through ptr during the call.
+        let object = unsafe { &mut *ptr.cast::<Reference>() };
+        object.releases += 1;
+        object.session_alive = CURRENT.with_borrow(|slot| slot.strong_count() != 0);
+        0
+    }
+
+    #[test]
+    fn activation_references_are_released_once_per_owned_slot() {
+        let table = [nil(), nil(), record_release as P];
+        let mut object = Reference {
+            table: table.as_ptr(),
+            releases: 0,
+            session_alive: false,
+        };
+        let ptr = std::ptr::addr_of_mut!(object).cast();
+        let mut entries = [ptr, nil(), ptr];
+        // SAFETY: both non-null entries have a live slot 2 with the Release ABI.
+        let found = unsafe { release_activations(entries.as_mut_ptr(), 3) };
+        assert_eq!((found, object.releases), (2, 2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interface_release_precedes_shutdown_and_apartment_teardown() {
+        let session = Session::new().unwrap();
+        let weak = Rc::downgrade(&session._runtime);
+        let table = [nil(), nil(), record_release as P];
+        let mut object = Reference {
+            table: table.as_ptr(),
+            releases: 0,
+            session_alive: false,
+        };
+        let ptr = std::ptr::addr_of_mut!(object).cast();
+        let interface = C::output(&session, Interface::Attributes, "reference", |out| {
+            // SAFETY: output supplies one writable slot. The test object
+            // and its Release table outlive the returned owner.
+            unsafe { *out = ptr };
+            0
+        })
+        .unwrap();
+        drop(session);
+        drop(interface);
+        assert_eq!(object.releases, 1);
+        assert!(object.session_alive);
+        assert!(weak.upgrade().is_none());
+        // SAFETY: a new STA can only be acquired once our MTA is gone.
+        let hr = unsafe { CoInitializeEx(nil(), 2) };
+        if hr >= 0 {
+            // SAFETY: balances the successful initialization on this thread.
+            unsafe { CoUninitialize() };
+        }
+        assert_eq!(hr, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_outputs_null_samples_and_wrong_interfaces_are_local() {
+        let session = Session::new().unwrap();
+        let table = [nil(), nil(), record_release as P];
+        let mut object = Reference {
+            table: table.as_ptr(),
+            releases: 0,
+            session_alive: false,
+        };
+        let failed = C::output(&session, Interface::Reader, "reader", |out| {
+            // SAFETY: out points to one writable slot. Failure transfers no reference.
+            unsafe { *out = std::ptr::addr_of_mut!(object).cast() };
+            -1
+        });
+        assert!(failed.is_err());
+        assert_eq!(object.releases, 0);
+        assert!(C::output(&session, Interface::Reader, "reader", |_| 0).is_err());
+        let tick = C::output(&session, Interface::Sample, "sample", |_| 0).unwrap();
+        assert!(tick.is_null());
+        assert!(tick.set_sample_time(1).is_err());
+        let ty = C::ty(VID, NV).unwrap();
+        assert!(ty.begin_writing().is_err());
+        assert_eq!(ty.id(SUB), NV.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn studio_encoder_discovery_runs_without_an_outer_session() {
+        let families = encoder_families();
+        assert!(families.len() <= VideoCodec::ALL.len());
+        assert!(CURRENT.with_borrow(|slot| slot.upgrade().is_none()));
+        let session = Session::new().unwrap();
+        // No hardware match is valid. A failed API call is a separate outcome.
+        count(&session, HARDWARE_ONLY, VideoCodec::Hevc, PixelFormat::P010).unwrap();
+        count(&session, 0, VideoCodec::H264, PixelFormat::Nv12).unwrap();
+    }
 }
