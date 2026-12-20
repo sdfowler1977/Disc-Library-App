@@ -1,0 +1,1119 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "The angle list holds no row.",
+        "The mark list holds no row.",
+        "The status surface says that nothing has been measured yet."
+      ],
+      "id": "acceptance.widget.editing.empty_state_is_honest",
+      "statement": "Open the widget before any media is named."
+    },
+    {
+      "expected": [
+        "The angle list carries one row per angle.",
+        "Each row shows where the angle sits against the master and how sure the measurement is."
+      ],
+      "id": "acceptance.widget.editing.angles_are_listed",
+      "statement": "Name two camera angles that hold the same sound and line them up."
+    },
+    {
+      "expected": [
+        "The sequence list carries the sequence and the clips it holds.",
+        "The status surface reports the pictures the sequence holds."
+      ],
+      "id": "acceptance.widget.editing.sequence_is_rendered",
+      "statement": "Open a sequence that holds another sequence inside it."
+    },
+    {
+      "expected": [
+        "The retiming panel carries the mode and the speed.",
+        "The status surface reports the file that was written and the pictures it holds."
+      ],
+      "id": "acceptance.widget.editing.retime_writes_a_file",
+      "statement": "Retime a clip with the frame blended out of two."
+    },
+    {
+      "expected": [
+        "The mark list carries one row per mark.",
+        "The chapter list carries one row per chapter.",
+        "The status surface reports the chapters that were written."
+      ],
+      "id": "acceptance.widget.editing.marks_become_chapters",
+      "statement": "Mark a timeline and turn the marks into the chapters of a finished file."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required"
+  },
+  "actions": [],
+  "capabilities": [
+    "multicam.alignment",
+    "sequence.nesting",
+    "retiming.modes",
+    "timeline.marks",
+    "file.chapters",
+    "proxy.workflow"
+  ],
+  "content_digest": "sha256:322c332fd244693d89c4e44d46dce79143790238ecf0f3a116103d2b0ab7e805",
+  "data_contracts": [
+    "multicam.angles",
+    "sequence.nesting",
+    "retime.controls",
+    "timeline.marks",
+    "file.chapters",
+    "editing.status"
+  ],
+  "declaration_kind": "widget",
+  "description": "The camera angles that are lined up, the sequences that are nested, the speed a clip is retimed at and the marks on the timeline.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.editing"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.editing",
+  "input_contract": {
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "visible_focus_min_dip": 2
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "decoration.disc-library.editing.panel",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 420,
+          "minimum_width_dip": 480,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 6,
+          "heading_height_dip": 30,
+          "inner_padding_dip": 8,
+          "row_gap_dip": 8,
+          "row_height_dip": 34,
+          "title": "Editing panel"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The frame the editing controls sit in.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Editing panel",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "decoration",
+        "stable_id": "fcae8e74-5d41-4bf0-b968-eb5d2f4d2c93",
+        "type": "component.v3.layout.group",
+        "widget_class": "panel"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.editing.angles",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 120,
+          "minimum_width_dip": 220,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "enabled": true,
+          "fields": [
+            "name",
+            "offset_ms",
+            "confidence"
+          ],
+          "honest_unmeasured": true,
+          "label": "Camera Angles",
+          "provenance": "required_for_displayed_values",
+          "summary": "Every angle of the group, where it sits against the master and how sure the measurement is.",
+          "title": "Camera Angles",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Every angle of the group, where it sits against the master and how sure the measurement is.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Camera Angles",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "7c60c540-30fe-42aa-a8df-e53e30378d27",
+        "type": "component.v3.control.list",
+        "widget_class": "list"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.editing.sequences",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 120,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "enabled": true,
+          "fields": [
+            "id",
+            "clips",
+            "frames"
+          ],
+          "honest_unmeasured": true,
+          "label": "Sequences",
+          "provenance": "required_for_displayed_values",
+          "summary": "Every sequence of the program, the clips it holds and the sequences it holds inside it.",
+          "title": "Sequences",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Every sequence of the program, the clips it holds and the sequences it holds inside it.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Sequences",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "7fe191a8-73c3-42f9-acee-c7a46745b531",
+        "type": "component.v3.control.list",
+        "widget_class": "list"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "content.disc-library.editing.retime.mode",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "choice_list",
+              "enabled": true,
+              "forms": [
+                "Nearest frame",
+                "Blended frame",
+                "Optical flow"
+              ],
+              "label": "Retiming mode",
+              "summary": "The nearest frame, the frame blended out of two, or the frame moved along its own motion.",
+              "title": "Retiming mode"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The nearest frame, the frame blended out of two, or the frame moved along its own motion.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Retiming mode",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "11880f4b-4643-4fa6-aa17-76562e36d7d1",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "content.disc-library.editing.retime.speed",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "stepper",
+              "enabled": true,
+              "field": "speed",
+              "label": "Speed",
+              "maximum": 4,
+              "minimum": 0.25,
+              "summary": "The speed a clip plays at; above one the clip is longer and below one it is shorter.",
+              "title": "Speed"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The speed a clip plays at; above one the clip is longer and below one it is shorter.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Speed",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "b9b04a35-1f4f-4e51-a4e0-6ba4ec2ba3de",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
+          }
+        ],
+        "id": "content.disc-library.editing.retime",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 96,
+          "minimum_width_dip": 220,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "label": "Retiming",
+          "summary": "The way a clip is retimed and the speed it plays at.",
+          "title": "Retiming",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The way a clip is retimed and the speed it plays at.",
+          "focusable": false,
+          "keyboard_operation": "complete",
+          "name": "Retiming",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "not_applicable"
+        },
+        "slot": "content",
+        "stable_id": "c0a4a3ea-5d10-4a7c-8e35-64a4bd0e0c62",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.editing.marks",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 120,
+          "minimum_width_dip": 220,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "enabled": true,
+          "fields": [
+            "name",
+            "time_ms",
+            "color",
+            "comment"
+          ],
+          "honest_unmeasured": true,
+          "label": "Marks",
+          "provenance": "required_for_displayed_values",
+          "summary": "Every mark on the timeline, the moment it sits at, its colour and its note.",
+          "title": "Marks",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Every mark on the timeline, the moment it sits at, its colour and its note.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Marks",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "b3572045-3d5f-4054-854e-21c055308b44",
+        "type": "component.v3.control.list",
+        "widget_class": "list"
+      },
+      {
+        "children": [],
+        "id": "content.disc-library.editing.chapters",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 96,
+          "minimum_width_dip": 220,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "list",
+          "enabled": true,
+          "fields": [
+            "title",
+            "start_ms"
+          ],
+          "honest_unmeasured": true,
+          "label": "Chapters",
+          "provenance": "required_for_displayed_values",
+          "summary": "The chapters a finished file carries, each with its title and the moment it starts at.",
+          "title": "Chapters",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The chapters a finished file carries, each with its title and the moment it starts at.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Chapters",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "list",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "4b352a5a-21ef-4047-89e7-de5fde9fcab5",
+        "type": "component.v3.control.list",
+        "widget_class": "list"
+      },
+      {
+        "children": [],
+        "id": "status.disc-library.editing.summary",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 220,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "below_content",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "announcements": "required",
+          "control": "state_readout",
+          "enabled": true,
+          "fields": [
+            "operation",
+            "result"
+          ],
+          "label": "Editing status",
+          "provenance": "required_for_displayed_values",
+          "summary": "What the editing engines did last and what they refused.",
+          "title": "Editing status"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "What the editing engines did last and what they refused.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Editing status",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "a52af510-4086-4285-a8da-ba514f85dc5c",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "status"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.sync_angles",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "sync_angles",
+          "enabled": true,
+          "label": "Line angles up",
+          "parameters": [
+            "angles",
+            "method",
+            "reference"
+          ],
+          "summary": "Lines the camera angles up by their sound or by their clocks and reports where each of them sits.",
+          "title": "Line angles up",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Lines the camera angles up by their sound or by their clocks and reports where each of them sits.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Line angles up",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "79c2956e-88bb-4bbf-8922-c15fe70ba001",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.switch_angle",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 8,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "switch_angle",
+          "enabled": true,
+          "label": "Switch angle",
+          "parameters": [
+            "angles",
+            "program",
+            "output"
+          ],
+          "summary": "Takes the program to another camera angle for a stretch of it.",
+          "title": "Switch angle",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Takes the program to another camera angle for a stretch of it.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Switch angle",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "e573c348-30f7-4b1b-b0d4-bcda6f737997",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.open_sequence",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 9,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "open_sequence",
+          "enabled": true,
+          "label": "Open sequence",
+          "parameters": [
+            "sequences",
+            "sequence",
+            "output"
+          ],
+          "summary": "Opens a sequence, rendering the sequences it holds inside it as far as they go.",
+          "title": "Open sequence",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Opens a sequence, rendering the sequences it holds inside it as far as they go.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Open sequence",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "a342bd4e-56b7-4a47-b5b7-ad36b954b19c",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.apply_retime",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 10,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "apply_retime",
+          "enabled": true,
+          "label": "Apply retiming",
+          "parameters": [
+            "source",
+            "output",
+            "mode",
+            "speed"
+          ],
+          "summary": "Retimes a clip at the speed the curve holds across it.",
+          "title": "Apply retiming",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Retimes a clip at the speed the curve holds across it.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Apply retiming",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "8cd52749-0041-49ba-a338-b5299d14f886",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.add_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 11,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "add_marker",
+          "enabled": true,
+          "label": "Add mark",
+          "parameters": [
+            "marks",
+            "name",
+            "time_ms",
+            "color",
+            "comment"
+          ],
+          "summary": "Puts a mark on the timeline with its name, its colour and its note.",
+          "title": "Add mark",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Puts a mark on the timeline with its name, its colour and its note.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add mark",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "3d6c0f23-308c-44b0-ab4a-e178835633e8",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.rename_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 12,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "rename_marker",
+          "enabled": true,
+          "label": "Rename mark",
+          "parameters": [
+            "marks",
+            "name",
+            "to"
+          ],
+          "summary": "Gives a mark another name.",
+          "title": "Rename mark",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Gives a mark another name.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Rename mark",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "d5d0a1cd-9dbe-4f8e-9d43-31f0e1a7f0c2",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.move_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 13,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "move_marker",
+          "enabled": true,
+          "label": "Move mark",
+          "parameters": [
+            "marks",
+            "name",
+            "time_ms"
+          ],
+          "summary": "Moves a mark to another moment of the timeline.",
+          "title": "Move mark",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Moves a mark to another moment of the timeline.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Move mark",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "e2b3f6d4-7c1a-4f0e-bb58-2f0c9d1e4a77",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.remove_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 14,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "remove_marker",
+          "enabled": true,
+          "label": "Remove mark",
+          "parameters": [
+            "marks",
+            "name"
+          ],
+          "summary": "Takes a mark off the timeline.",
+          "title": "Remove mark",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Takes a mark off the timeline.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Remove mark",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "f6a9c1b2-4e77-4a1d-9c30-8b5d6e2f7a10",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.write_chapters",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 15,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "write_chapters",
+          "enabled": true,
+          "label": "Write chapters",
+          "parameters": [
+            "marks",
+            "source",
+            "output"
+          ],
+          "summary": "Turns the marks on the timeline into the chapters of a finished file.",
+          "title": "Write chapters",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Turns the marks on the timeline into the chapters of a finished file.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Write chapters",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "d91f3812-24f3-4b1b-94b6-0dcf5f7806bd",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.editing.make_proxy",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 34,
+          "minimum_width_dip": 120,
+          "order": 16,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "make_proxy",
+          "enabled": true,
+          "label": "Make proxy",
+          "parameters": [
+            "source",
+            "resolution",
+            "output"
+          ],
+          "summary": "Makes a proxy of a media file for the edit to be made on.",
+          "title": "Make proxy",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Makes a proxy of a media file for the edit to be made on.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Make proxy",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "aacdb233-74e1-4924-8168-2c0f8811922c",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.editing",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 420,
+      "minimum_width_dip": 480,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Editing",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "The camera angles that are lined up, the sequences that are nested, the speed a clip is retimed at and the marks on the timeline.",
+      "focusable": false,
+      "keyboard_operation": "complete",
+      "name": "Editing",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "eb3d1af4-bd56-4325-8630-3caa0f34ffcc",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "eb3d1af4-bd56-4325-8630-3caa0f34ffcc",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "empty",
+    "measured",
+    "named",
+    "selected",
+    "exported"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 300,
+      "min": 100,
+      "reference_values": [
+        100,
+        125,
+        150,
+        175,
+        200,
+        250,
+        300
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "off": "line",
+    "on": "accent",
+    "panel": "surface"
+  },
+  "title": "Editing",
+  "widget_contract": {
+    "authority": "user_names_the_media_the_engine_measures",
+    "fallback": "a surface with no media holds nothing and says so",
+    "inputs": [
+      "angle_files",
+      "angle_clocks",
+      "sequence_clips",
+      "marker_list",
+      "speed_curve"
+    ],
+    "outputs": [
+      "angle_offsets",
+      "sequence_frames",
+      "retimed_file",
+      "marker_rows",
+      "chapter_rows"
+    ],
+    "performance_evidence": "workload_bound_receipts",
+    "purpose": "Lines camera angles up, nests sequences, retimes clips and marks the timeline.",
+    "risk": "bounded_by_the_media_the_user_names",
+    "side_effects": [
+      "writes_media_files"
+    ]
+  }
+}

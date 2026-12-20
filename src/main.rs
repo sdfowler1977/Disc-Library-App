@@ -26,6 +26,7 @@ mod content_match;
 #[allow(dead_code)] mod crash_safe_mp4;
 #[allow(dead_code)] mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
+#[allow(dead_code)] mod dazzle_editing_widgets;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
