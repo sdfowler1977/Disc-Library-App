@@ -516,7 +516,7 @@ impl Delivery {
         }
         for soundtrack in soundtracks {
             let config = plan.audio.encoder_config();
-            let sound = aac::AacEncoder::with_config(config);
+            let sound = aac::AacEncoder::with_config(config)?;
             let esds = aac_config(
                 &sound.audio_specific_config(),
                 config.bitrate_kbps.saturating_mul(1_000),
@@ -749,7 +749,7 @@ impl Delivery {
                 config.sample_rate,
             )
         };
-        let sound = aac::AacEncoder::with_config(config);
+        let sound = aac::AacEncoder::with_config(config)?;
         let frames = sound.encode_pcm(&pcm, 0);
         for frame in &frames {
             let sample = Sample {
@@ -1387,7 +1387,7 @@ fn master_soundtrack(
 // ---------------------------------------------------------------------------
 
 /// Build the `esds` box that describes an AAC track.
-fn aac_config(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
+fn aac_config(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(40);
     body.push(0x03);
     body.push(25);

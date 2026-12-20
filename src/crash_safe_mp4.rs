@@ -126,7 +126,15 @@ impl Track {
         entry.extend_from_slice(&16u16.to_be_bytes());
         entry.extend_from_slice(&0u16.to_be_bytes());
         entry.extend_from_slice(&0u16.to_be_bytes());
-        entry.extend_from_slice(&(sample_rate << 16).to_be_bytes());
+        // The sample entry's legacy 16.16 field cannot represent rates above
+        // 65535 Hz. At those rates, the AAC configuration and media timescale
+        // carry the exact rate; zero avoids wrapping into a false lower rate.
+        let entry_rate = if sample_rate <= u16::MAX as u32 {
+            sample_rate << 16
+        } else {
+            0
+        };
+        entry.extend_from_slice(&entry_rate.to_be_bytes());
         entry.extend_from_slice(config);
         Track {
             name: "Sound".into(),
@@ -1980,6 +1988,15 @@ mod tests {
             Track::picture(64, 32, 90_000, *b"und", &avc_config()),
             Track::sound(*b"mp4a", 48_000, 2, *b"und", &esds()),
         ]
+    }
+
+    #[test]
+    fn high_audio_rates_do_not_wrap_the_legacy_sample_entry() {
+        let standard = Track::sound(*b"mp4a", 48_000, 2, *b"und", &esds());
+        assert_eq!(&standard.sample_entry[24..28], &(48_000u32 << 16).to_be_bytes());
+        let high = Track::sound(*b"mp4a", 96_000, 2, *b"und", &esds());
+        assert_eq!(high.timescale, 96_000);
+        assert_eq!(&high.sample_entry[24..28], &[0; 4]);
     }
 
     /// Record a two-track file and describe where every byte landed.

@@ -8,6 +8,8 @@ mod ai_providers;
 mod unified_pipeline;
 #[allow(dead_code)]
 mod audio_mastering;
+mod audio_edit_surface;
+pub use disc_library::audio_waveform_editor;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
@@ -23,6 +25,7 @@ mod replay_buffer;
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
 #[allow(dead_code)] mod dazzle_drive_widgets;
+mod dazzle_sound_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
@@ -46,6 +49,9 @@ mod scene_qc;
 mod smart_crop;
 mod series;
 mod subtitles_chapters;
+pub use disc_library::captions_engine;
+pub mod caption_tracks;
+mod captions_surface;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
@@ -77,6 +83,8 @@ mod reliability;
 #[allow(dead_code)] mod memory_budget;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
+mod feature_settings;
+pub use disc_library::settings_registry;
 #[allow(dead_code)] mod network_delivery;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
@@ -106,7 +114,7 @@ mod picture_clock;
 mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, transport_srt};
 use disc_library::{streaming_outputs, dazzle_studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
 mod ui;
@@ -180,6 +188,18 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(1)
             }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--audio-edit" || s == "--captions") {
+        let result = if a[1] == "--audio-edit" {
+            audio_edit_surface::cli(&a)
+        } else {
+            captions_surface::cli(&a)
+        };
+        match result {
+            Ok(s) => println!("{s}"),
+            Err(e) => { eprintln!("{e}"); std::process::exit(1); }
         }
         return;
     }

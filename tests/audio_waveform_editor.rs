@@ -3,13 +3,9 @@
 //! the history that takes an edit back, and the ringtone that is cut out of
 //! a source and written into a container.
 //!
-//! The proofs here read the module directly, so the module is proved on its
-//! own and not only through the program that will use it.
+//! The proofs exercise the same library module that the program uses.
 
-#[path = "../src/audio_waveform_editor.rs"]
-mod audio_waveform_editor;
-
-use audio_waveform_editor::*;
+use disc_library::audio_waveform_editor::*;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,8 +17,8 @@ fn tone(frequency: f64, frames: usize, amplitude: f64, sample_rate: u32) -> Vec<
     (0..frames)
         .map(|index| {
             (amplitude
-                * (2.0 * std::f64::consts::PI * frequency * index as f64 / sample_rate as f64).sin())
-                as f32
+                * (2.0 * std::f64::consts::PI * frequency * index as f64 / sample_rate as f64)
+                    .sin()) as f32
         })
         .collect()
 }
@@ -114,7 +110,15 @@ fn mpeg_frame(
     channel_mode: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut bytes = frame_header(version, layer, bitrate_index, rate_index, false, channel_mode).to_vec();
+    let mut bytes = frame_header(
+        version,
+        layer,
+        bitrate_index,
+        rate_index,
+        false,
+        channel_mode,
+    )
+    .to_vec();
     let length = parse_mp3_frame(&bytes, 0).expect("the frame header").length;
     bytes.resize(length, 0);
     for (index, value) in payload.iter().enumerate() {
@@ -491,7 +495,11 @@ fn a_linear_fade_runs_from_silence_to_the_full_level() {
     let part = editor.segment(0).expect("the part");
     assert_eq!(part.samples()[0], 0.0);
     assert_eq!(part.samples()[100], 1.0);
-    assert!((part.samples()[50] - 0.5).abs() < 1e-12, "{}", part.samples()[50]);
+    assert!(
+        (part.samples()[50] - 0.5).abs() < 1e-12,
+        "{}",
+        part.samples()[50]
+    );
 }
 
 #[test]
@@ -729,17 +737,23 @@ fn the_offset_of_one_channel_does_not_move_the_other() {
     for value in right.iter_mut() {
         *value += 0.3;
     }
-    let buffer =
-        AudioBuffer::from_f32(&interleave(&[left.clone(), right.clone()]), 2, RATE).expect("the block");
+    let buffer = AudioBuffer::from_f32(&interleave(&[left.clone(), right.clone()]), 2, RATE)
+        .expect("the block");
     let mut editor = WaveformEditor::new(buffer).expect("the editor");
     editor
         .remove_dc_offset(0, Region::new(0, 2400).expect("the region"))
         .expect("the removal");
     let part = editor.segment(0).expect("the part");
     let right_mean: f64 = part.samples()[1..].iter().step_by(2).sum::<f64>() / 2400.0;
-    assert!(right_mean.abs() < 1e-9, "the right channel kept {right_mean}");
+    assert!(
+        right_mean.abs() < 1e-9,
+        "the right channel kept {right_mean}"
+    );
     let left_mean: f64 = part.samples()[0..].iter().step_by(2).sum::<f64>() / 2400.0;
-    assert!(left_mean.abs() < 1e-9, "the left channel moved to {left_mean}");
+    assert!(
+        left_mean.abs() < 1e-9,
+        "the left channel moved to {left_mean}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -748,10 +762,10 @@ fn the_offset_of_one_channel_does_not_move_the_other() {
 
 #[test]
 fn a_steady_tone_measures_a_steady_loudness() {
-    let loud = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 1.0, RATE), 1, RATE)
-        .expect("the block");
-    let quiet = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
-        .expect("the block");
+    let loud =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 1.0, RATE), 1, RATE).expect("the block");
+    let quiet =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block");
     let first = measure(&loud).expect("the measurement");
     let second = measure(&quiet).expect("the measurement");
     let difference = first.integrated_lufs.expect("the loudness")
@@ -761,7 +775,10 @@ fn a_steady_tone_measures_a_steady_loudness() {
         "halving the level moved it by {difference}"
     );
     let loudness = first.integrated_lufs.expect("the loudness");
-    assert!(loudness > -10.0 && loudness < 0.0, "the loudness reads {loudness}");
+    assert!(
+        loudness > -10.0 && loudness < 0.0,
+        "the loudness reads {loudness}"
+    );
 }
 
 #[test]
@@ -785,8 +802,8 @@ fn a_tone_at_the_reference_level_reads_the_reference_loudness() {
 
 #[test]
 fn a_tone_that_is_played_in_two_channels_reads_three_units_louder() {
-    let one = AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
-        .expect("the block");
+    let one =
+        AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block");
     let two = AudioBuffer::from_f32(
         &interleave(&[
             tone(1000.0, RATE as usize, 0.5, RATE),
@@ -823,7 +840,11 @@ fn a_peak_between_two_samples_is_found_where_the_samples_do_not_show_it() {
         report.true_peak_dbfs,
         report.sample_peak_dbfs
     );
-    assert!(report.sample_peak_dbfs > -1.0, "{}", report.sample_peak_dbfs);
+    assert!(
+        report.sample_peak_dbfs > -1.0,
+        "{}",
+        report.sample_peak_dbfs
+    );
 }
 
 #[test]
@@ -836,12 +857,16 @@ fn sound_that_never_repeats_measures_the_same_as_the_tone_beside_it() {
     let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
     let report = measure(&buffer).expect("the measurement");
     let clean = measure(
-        &AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE).expect("the block"),
+        &AudioBuffer::from_f32(&tone(1000.0, RATE as usize, 0.5, RATE), 1, RATE)
+            .expect("the block"),
     )
     .expect("the measurement");
-    let difference =
-        report.integrated_lufs.expect("the loudness") - clean.integrated_lufs.expect("the loudness");
-    assert!(difference.abs() < 0.2, "the hiss moved the loudness by {difference}");
+    let difference = report.integrated_lufs.expect("the loudness")
+        - clean.integrated_lufs.expect("the loudness");
+    assert!(
+        difference.abs() < 0.2,
+        "the hiss moved the loudness by {difference}"
+    );
 }
 
 #[test]
@@ -894,16 +919,15 @@ fn the_loudness_is_brought_to_the_target() {
     let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
     let mut editor = WaveformEditor::new(buffer).expect("the editor");
     editor
-        .normalize_loudness(
-            0,
-            Region::new(0, RATE as u64).expect("the region"),
-            -23.0,
-        )
+        .normalize_loudness(0, Region::new(0, RATE as u64).expect("the region"), -23.0)
         .expect("the normalization");
     let part = editor.segment(0).expect("the part");
     let report = measure(part).expect("the measurement");
     let loudness = report.integrated_lufs.expect("the loudness");
-    assert!((loudness + 23.0).abs() < 0.05, "the loudness reads {loudness}");
+    assert!(
+        (loudness + 23.0).abs() < 0.05,
+        "the loudness reads {loudness}"
+    );
 }
 
 #[test]
@@ -1010,8 +1034,12 @@ fn the_parts_that_carry_sound_are_found() {
         minimum_silence_ms: 200.0,
         keep_margin_ms: 0.0,
     };
-    let regions = sound_regions(&buffer, Region::new(0, 26400).expect("the region"), &settings)
-        .expect("the regions");
+    let regions = sound_regions(
+        &buffer,
+        Region::new(0, 26400).expect("the region"),
+        &settings,
+    )
+    .expect("the regions");
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
     // The frame beside the gap carries part of the sound, so it belongs to
@@ -1034,8 +1062,12 @@ fn the_parts_a_silence_trim_keeps_are_found() {
         minimum_silence_ms: 200.0,
         keep_margin_ms: 0.0,
     };
-    let regions = kept_regions(&buffer, Region::new(0, 26400).expect("the region"), &settings)
-        .expect("the regions");
+    let regions = kept_regions(
+        &buffer,
+        Region::new(0, 26400).expect("the region"),
+        &settings,
+    )
+    .expect("the regions");
     // The gap is worth removing, so only the sound around it is kept.
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
@@ -1061,7 +1093,9 @@ fn an_edit_is_taken_back_and_put_back() {
     assert!(editor.undo());
     assert_eq!(editor.segment(0).expect("the part").frames(), 1000);
     for (index, value) in samples.iter().enumerate() {
-        assert!((editor.segment(0).expect("the part").samples()[index] - *value as f64).abs() < 1e-12);
+        assert!(
+            (editor.segment(0).expect("the part").samples()[index] - *value as f64).abs() < 1e-12
+        );
     }
     assert!(editor.redo());
     assert_eq!(editor.segment(0).expect("the part").frames(), 800);
@@ -1204,7 +1238,8 @@ fn a_reserved_header_is_refused() {
 #[test]
 fn every_frame_of_a_source_is_found() {
     let source = mpeg_source(10);
-    let frames = walk_mp3_frames(&source).expect("the frames");    assert_eq!(frames.len(), 10);
+    let frames = walk_mp3_frames(&source).expect("the frames");
+    assert_eq!(frames.len(), 10);
     assert_eq!(frames[0].offset, 0);
     assert_eq!(frames[1].offset, 417);
     assert_eq!(frames[9].offset, 417 * 9);
@@ -1215,7 +1250,8 @@ fn a_cut_takes_whole_frames() {
     let source = mpeg_source(100);
     // One frame of the source runs for about twenty-six milliseconds, so a
     // cut of a tenth of a second takes the four frames that cover it.
-    let cut = slice_mp3_frames(&source, Duration::ZERO, Duration::from_millis(100)).expect("the cut");
+    let cut =
+        slice_mp3_frames(&source, Duration::ZERO, Duration::from_millis(100)).expect("the cut");
     assert_eq!(cut.frames, 4);
     assert_eq!(cut.bytes.len(), 417 * 4);
     assert_eq!(cut.bytes[0], 0xFF);
@@ -1281,7 +1317,11 @@ fn the_container_holds_the_sound_it_was_given() {
     assert!(file.windows(4).any(|window| window == b"mdat"));
 
     let (media_start, media_end) = find_box(&file, "mdat").expect("the sound box");
-    assert_eq!(&file[media_start..media_end], buffer.to_pcm_bytes().as_slice());
+    let decoded: Vec<f32> = file[media_start..media_end]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_be_bytes(bytes.try_into().expect("one sample")))
+        .collect();
+    assert_eq!(decoded, samples);
 
     let (table_start, table_end) = find_box(&file, "stsz").expect("the table of sizes");
     let count = u32::from_be_bytes([
@@ -1344,9 +1384,124 @@ fn the_container_of_an_aac_track_carries_its_configuration() {
 }
 
 #[test]
+fn multiple_audio_tracks_put_english_first_with_exact_partial_sample_times() {
+    let spanish = AudioBuffer::from_i16(&[11, 12, 13], 1, 1000).expect("Spanish audio");
+    let english =
+        AudioBuffer::from_i16(&[21, 22, 23, 24, 25, 26, 27], 1, 1000).expect("English audio");
+    let file = build_mp4_tracks(&[
+        NamedAudioTrack {
+            track: Mp4AudioTrack::Pcm {
+                buffer: spanish,
+                block_frames: 5,
+            },
+            language: *b"spa",
+            default: true,
+        },
+        NamedAudioTrack {
+            track: Mp4AudioTrack::Pcm {
+                buffer: english,
+                block_frames: 4,
+            },
+            language: *b"eng",
+            default: false,
+        },
+    ])
+    .expect("multi-track file");
+    let (movie_start, movie_end) = find_box(&file, "moov").expect("movie");
+    let tracks: Vec<_> = read_boxes(&file, movie_start, movie_end)
+        .into_iter()
+        .filter(|(kind, _, _)| kind == "trak")
+        .collect();
+    assert_eq!(tracks.len(), 2);
+    for (index, (_, start, end)) in tracks.iter().enumerate() {
+        let children = read_boxes(&file, *start, *end);
+        let (_, tkhd_start, _) = children
+            .iter()
+            .find(|(kind, _, _)| kind == "tkhd")
+            .expect("track header");
+        assert_eq!((file[tkhd_start + 3] & 1) != 0, index == 0);
+        let duration =
+            u32::from_be_bytes(file[tkhd_start + 20..tkhd_start + 24].try_into().unwrap());
+        assert_eq!(duration, if index == 0 { 7 } else { 3 });
+        let (_, mdia_start, mdia_end) = children
+            .iter()
+            .find(|(kind, _, _)| kind == "mdia")
+            .expect("media");
+        let media_children = read_boxes(&file, *mdia_start, *mdia_end);
+        let (_, mdhd_start, _) = media_children
+            .iter()
+            .find(|(kind, _, _)| kind == "mdhd")
+            .expect("media header");
+        let packed = u16::from_be_bytes(file[mdhd_start + 20..mdhd_start + 22].try_into().unwrap());
+        assert_eq!(packed, if index == 0 { 0x15c7 } else { 0x4e01 });
+        let (table_start, table_end) = find_box(&file[*start..*end], "stts").expect("time table");
+        let table = &file[*start + table_start..*start + table_end];
+        let entries = u32::from_be_bytes(table[4..8].try_into().unwrap());
+        assert_eq!(entries, if index == 0 { 2 } else { 1 });
+        assert_eq!(u32::from_be_bytes(table[8..12].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_be_bytes(table[12..16].try_into().unwrap()),
+            if index == 0 { 4 } else { 3 }
+        );
+    }
+    let (media_start, _) = find_box(&file, "mdat").expect("payload");
+    assert_eq!(&file[media_start..media_start + 4], &[21, 0, 22, 0]);
+}
+
+#[test]
 fn a_configuration_for_a_rate_the_standard_does_not_name_is_refused() {
     let error = AacConfig::low_complexity(12345, 2).expect_err("the configuration");
     assert!(error.contains("sample rate"), "{error}");
+}
+
+#[test]
+fn aac_channel_configuration_and_zero_rate_are_checked() {
+    assert!(AacConfig::low_complexity(48000, 7).is_err());
+    let eight = AacConfig::low_complexity(48000, 8).expect("eight-channel configuration");
+    assert_eq!((eight.audio_specific_config[1] >> 3) & 0x0f, 7);
+    let invalid = AacConfig {
+        sample_rate: 0,
+        channels: 2,
+        audio_specific_config: vec![0x11, 0x90],
+    };
+    assert!(
+        build_mp4(&Mp4AudioTrack::Aac {
+            frames: vec![vec![1, 2, 3]],
+            config: invalid,
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn high_rate_audio_uses_the_media_clock_without_wrapping_the_sample_entry() {
+    let config = AacConfig::low_complexity(96_000, 1).expect("AAC rate");
+    let aac = build_mp4(&Mp4AudioTrack::Aac {
+        frames: vec![vec![0u8; 4]],
+        config,
+    })
+    .expect("AAC container");
+    let (entry, _) = find_box(&aac, "mp4a").expect("AAC entry");
+    assert_eq!(&aac[entry + 24..entry + 28], &[0, 0, 0, 0]);
+    let (header, _) = find_box(&aac, "mdhd").expect("media header");
+    assert_eq!(
+        u32::from_be_bytes(aac[header + 12..header + 16].try_into().unwrap()),
+        96_000
+    );
+
+    let buffer = AudioBuffer::from_f32(&[0.25; 96], 1, 96_000).expect("PCM audio");
+    let pcm = build_mp4(&Mp4AudioTrack::Pcm {
+        buffer,
+        block_frames: 64,
+    })
+    .expect("PCM container");
+    let (entry, _) = find_box(&pcm, "fl32").expect("PCM entry");
+    assert_eq!(&pcm[entry + 24..entry + 28], &[0, 0, 0, 0]);
+    let (header, _) = find_box(&pcm, "mdhd").expect("media header");
+    assert_eq!(
+        u32::from_be_bytes(pcm[header + 12..header + 16].try_into().unwrap()),
+        96_000
+    );
 }
 
 #[test]
@@ -1365,7 +1520,13 @@ fn a_container_is_written_to_a_file() {
     write_mp4(&path, &track).expect("the file");
     let written = std::fs::read(&path).expect("the file");
     assert!(written.len() > 100);
-    assert_eq!(written, build_mp4(&track).expect("the file"));
+    let mut expected = build_mp4(&track).expect("the file");
+    expected[8..12].copy_from_slice(b"M4R ");
+    expected[16..20].copy_from_slice(b"M4R ");
+    assert_eq!(
+        written, expected,
+        "the ringtone file differs only in its media brand"
+    );
     std::fs::remove_file(&path).expect("the file is removed");
 }
 
@@ -1382,4 +1543,80 @@ fn every_box_of_the_container_is_the_size_it_says() {
         assert!(end > start, "the box {kind} holds nothing");
         assert!(end <= file.len(), "the box {kind} runs past the file");
     }
+}
+
+#[test]
+fn fades_use_the_selected_region_offset() {
+    let buffer = AudioBuffer::from_f32(&[1.0; 10], 1, RATE).unwrap();
+    let duration_ms = 3.0 * 1000.0 / RATE as f64;
+    let mut rising = WaveformEditor::new(buffer.clone()).unwrap();
+    rising
+        .fade_in(
+            0,
+            Region::new(3, 8).unwrap(),
+            duration_ms,
+            FadeCurve::Linear,
+        )
+        .unwrap();
+    let values = rising.segment(0).unwrap().samples();
+    assert_eq!(values[0], 1.0);
+    assert_eq!(values[2], 1.0);
+    assert_eq!(values[3], 0.0);
+    assert!((values[4] - 0.5).abs() < 1e-12);
+    assert_eq!(values[5], 1.0);
+    assert_eq!(values[8], 1.0);
+    let mut falling = WaveformEditor::new(buffer).unwrap();
+    falling
+        .fade_out(
+            0,
+            Region::new(3, 8).unwrap(),
+            duration_ms,
+            FadeCurve::Linear,
+        )
+        .unwrap();
+    let values = falling.segment(0).unwrap().samples();
+    assert_eq!(values[3], 1.0);
+    assert_eq!(values[5], 1.0);
+    assert!((values[6] - 0.5).abs() < 1e-12);
+    assert_eq!(values[7], 0.0);
+    assert_eq!(values[8], 1.0);
+}
+
+#[test]
+fn selected_paste_checks_format_and_handles_empty_prefix() {
+    let buffer = AudioBuffer::from_f32(&[1.0, 2.0, 3.0, 4.0], 1, RATE).unwrap();
+    let mut editor = WaveformEditor::new(buffer).unwrap();
+    editor.select(0, Region::new(0, 2).unwrap()).unwrap();
+    let before = editor.clone();
+    for incompatible in [
+        AudioBuffer::from_f32(&[8.0, 9.0], 1, RATE + 1).unwrap(),
+        AudioBuffer::from_f32(&[8.0, 9.0], 2, RATE).unwrap(),
+        AudioBuffer::from_i16(&[8, 9], 1, RATE).unwrap(),
+    ] {
+        assert!(editor.paste(&incompatible).is_err());
+        assert_eq!(editor, before);
+    }
+    let replacement = AudioBuffer::from_f32(&[8.0, 9.0], 1, RATE).unwrap();
+    editor.paste(&replacement).unwrap();
+    assert_eq!(editor.segment(0).unwrap().samples(), &[8.0, 9.0, 3.0, 4.0]);
+    editor.select(0, Region::new(0, 0).unwrap()).unwrap();
+    editor.paste(&replacement).unwrap();
+    assert_eq!(
+        editor.segment(0).unwrap().samples(),
+        &[8.0, 9.0, 8.0, 9.0, 3.0, 4.0]
+    );
+}
+
+#[test]
+fn gain_and_dc_reject_invalid_segment_and_region_without_history_change() {
+    let buffer = AudioBuffer::from_f32(&[0.2, 0.4, 0.6, 0.8], 1, RATE).unwrap();
+    let mut editor = WaveformEditor::new(buffer).unwrap();
+    let before = editor.clone();
+    let valid = Region::new(0, 2).unwrap();
+    let invalid = Region::new(0, 5).unwrap();
+    assert!(editor.apply_gain(9, valid, 6.0).is_err());
+    assert!(editor.apply_gain(0, invalid, 6.0).is_err());
+    assert!(editor.remove_dc_offset(9, valid).is_err());
+    assert!(editor.remove_dc_offset(0, invalid).is_err());
+    assert_eq!(editor, before);
 }

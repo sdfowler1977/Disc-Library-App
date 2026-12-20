@@ -410,7 +410,7 @@ fn write_wave_movie(path: &Path, track: &crate::audio_mastering::Soundtrack, can
     let mut encoded_bytes=frame.avcc_sample.len();
     movie.set_video_durations(&[picture_duration])?;
     let rate=48_000u32;
-    let encoder=AacEncoder::new(rate,channels,bitrate);
+    let encoder=AacEncoder::new(rate,channels,bitrate)?;
     let audio=movie.add_audio(AudioTrackSpec::aac(&track.name,track.language,rate,channels,encoder.audio_specific_config()));
     let mut stream=AacPcmStream::new(encoder);
     let mut packets=0usize;
@@ -920,11 +920,13 @@ impl Studio {
         writer.set_picture_rate(1000, nominal_ms)?;
         let mut picture_times = Vec::new();
         let has_audio = clip.audio_packet_count != 0;
-        let mut audio = has_audio.then(|| {
-            let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps);
+        let mut audio = if has_audio {
+            let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps)?;
             let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"und", 48_000, 2, encoder.audio_specific_config()));
-            (track, AacPcmStream::new(encoder))
-        });
+            Some((track, AacPcmStream::new(encoder)))
+        } else {
+            None
+        };
         for packet in &clip.packets {
             match packet.kind {
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => {
@@ -1460,6 +1462,14 @@ impl App for Desktop {
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("audio_edit","Edit WAV or raw PCM samples, or copy MP3 and M4A/M4R/MP4 compressed frames without decoding. Compressed inputs support a trim or ringtone window and matching compressed output only; sample edits, measurement and peaks require WAV or raw PCM. A span is start_ms:end_ms and a selection is segment:start_ms:end_ms.","input output? input_format?:wave|wav|mp3|mpeg|container|m4a|m4r|mp4|pcm16|s16|pcm24|s24|pcmfloat|float|f32 input_rate?:n input_channels?:n output_format?:wave16|wav16|wav|wave|mp3|mpeg|wave24|wav24|wave32|wav32|wavefloat|wavfloat|wavef32|raw|raw16|raw24|rawfloat|rawf32|container|m4a|m4r|mp4|containeraac|aac trim_start_ms?:n trim_end_ms?:n split_ms?:n join?:b select? select_all?:n clear_selection?:b extract_selection?:b remove_selection?:b paste? insert_at_ms?:n fade_in_ms?:n fade_out_ms?:n fade_curve?:linear|equal-power|exponential|s-curve gain_db?:r remove_dc?:b normalize_peak_dbfs?:r normalize_true_peak_dbfs?:r normalize_loudness_lufs?:r normalize_loudness?:b normalize_rms_dbfs?:r remove_silence?:b silence_threshold_dbfs?:r silence_minimum_ms?:r silence_margin_ms?:r undo?:b redo?:b measure?:b measure_region? sound_regions? kept_regions? peaks? peak_buckets?:n ringtone_ms?:n ringtone_start_ms?:n mpeg_frames?:b audio_frames? audio_rate?:n audio_channels?:n container_bytes?:b"),
+ tool("audio_measure","Measure loudness and peaks in WAV or raw PCM samples. MP3 and M4A/M4R/MP4 cannot be measured without decoding. A region is start_ms:end_ms.","input input_format?:wave|wav|pcm16|s16|pcm24|s24|pcmfloat|float|f32 input_rate?:n input_channels?:n measure_region?"),
+ tool("audio_peaks","Write a peak envelope for WAV or raw PCM samples. MP3 and M4A/M4R/MP4 cannot be measured without decoding.","input peaks? input_format?:wave|wav|pcm16|s16|pcm24|s24|pcmfloat|float|f32 input_rate?:n input_channels?:n peak_buckets?:n"),
+ tool("captions_convert","Convert, retime and lay out captions in SRT, VTT, ASS, SCC, MCC or TTML. SCC/MCC preserve supported 608 channel and 708 service cues; writing refuses unsupported cue content. A rate is a supported frame-rate label.","input output? format?:srt|subrip|vtt|webvtt|ass|ssa|scc|mcc|ttml|dfxp|xml shift_ms?:i from_rate? to_rate? conform?:b overlap?:trim|merge|drop layout? layout_pass?:b style?"),
+ tool("captions_extract","Extract embedded CEA-608, CEA-708 or text/tx3g captions from media. Channel 1-4 applies to 608 and service 1-63 to 708.","media output? format?:srt|subrip|vtt|webvtt|ass|ssa|scc|mcc|ttml|dfxp|xml extract?:eia608|608|dtvcc|708|text|tx3g channel?:n service?:n"),
+ tool("settings.describe","Describe the nine audio and caption settings only.",""),
+ tool("settings.get","Read one audio or caption setting from the shared Studio document.","key"),
+ tool("settings.set","Save one audio or caption setting in the shared Studio document.","key value"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
@@ -1467,6 +1477,18 @@ impl App for Desktop {
  ];
         let choices = V::Array(device_ids());
         for entry in &mut tools {
+            if matches!(entry["name"].as_str(), Some("settings.get" | "settings.set")) {
+                entry["inputSchema"]["properties"]["key"]["enum"] = json!(crate::feature_settings::FEATURE_KEYS);
+            }
+            if entry["name"] == "settings.set" {
+                entry["inputSchema"]["properties"]["value"]["type"] = json!(["string", "number"]);
+            }
+            if entry["name"] == "captions_extract" {
+                entry["inputSchema"]["properties"]["channel"]["minimum"] = json!(1);
+                entry["inputSchema"]["properties"]["channel"]["maximum"] = json!(4);
+                entry["inputSchema"]["properties"]["service"]["minimum"] = json!(1);
+                entry["inputSchema"]["properties"]["service"]["maximum"] = json!(63);
+            }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 device["enum"] = choices.clone();
                 entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
@@ -1737,6 +1759,12 @@ impl App for Desktop {
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
+            "audio_edit" => crate::audio_edit_surface::rpc(x),
+            "audio_measure" => crate::audio_edit_surface::rpc_measure(x),
+            "audio_peaks" => crate::audio_edit_surface::rpc_peaks(x),
+            "captions_convert" => crate::captions_surface::rpc(x),
+            "captions_extract" => crate::captions_surface::rpc_extract(x),
+            "settings.describe" | "settings.get" | "settings.set" => crate::feature_settings::rpc(k, x),
             _ => Err("Unknown action".into()),
         }
     }

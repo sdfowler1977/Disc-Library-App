@@ -638,6 +638,15 @@ pub const MODE_KEY: &str = "capture.mode";
 
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
+pub const AUDIO_FADE_CURVE_KEY: &str = "audio.fade_curve";
+pub const AUDIO_FADE_IN_KEY: &str = "audio.fade_in_ms";
+pub const AUDIO_FADE_OUT_KEY: &str = "audio.fade_out_ms";
+pub const AUDIO_LOUDNESS_TARGET_KEY: &str = "audio.loudness_target_lufs";
+pub const AUDIO_SILENCE_THRESHOLD_KEY: &str = "audio.silence_threshold_dbfs";
+pub const AUDIO_SILENCE_MINIMUM_KEY: &str = "audio.silence_minimum_ms";
+pub const CAPTIONS_FORMAT_KEY: &str = "captions.format";
+pub const CAPTIONS_FRAME_RATE_KEY: &str = "captions.frame_rate";
+pub const CAPTIONS_LAYOUT_KEY: &str = "captions.layout";
 
 /// The name the earlier builds saved for the professional mode.
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
@@ -1440,6 +1449,19 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
     ];
+    for (key, label, kind, unit, default, rule) in [
+        (AUDIO_FADE_CURVE_KEY, "Fade curve", ValueType::Text, Unit::Choice, SettingValue::Text("linear".into()), Rule::Choice(&["linear", "equal-power", "exponential", "s-curve"])),
+        (AUDIO_FADE_IN_KEY, "Fade in", ValueType::Int, Unit::Milliseconds, SettingValue::Int(250), Rule::NonNegative),
+        (AUDIO_FADE_OUT_KEY, "Fade out", ValueType::Int, Unit::Milliseconds, SettingValue::Int(250), Rule::NonNegative),
+        (AUDIO_LOUDNESS_TARGET_KEY, "Loudness target", ValueType::Float, Unit::Decibels, SettingValue::Float(-23.0), Rule::SoundLevel),
+        (AUDIO_SILENCE_THRESHOLD_KEY, "Silence threshold", ValueType::Float, Unit::Decibels, SettingValue::Float(-50.0), Rule::SoundLevel),
+        (AUDIO_SILENCE_MINIMUM_KEY, "Shortest silence", ValueType::Int, Unit::Milliseconds, SettingValue::Int(500), Rule::NonNegative),
+        (CAPTIONS_FORMAT_KEY, "Caption format", ValueType::Text, Unit::Choice, SettingValue::Text("srt".into()), Rule::Choice(&["srt", "vtt", "ass", "scc", "mcc", "ttml"])),
+        (CAPTIONS_FRAME_RATE_KEY, "Caption frame rate", ValueType::Text, Unit::FramesPerSecond, SettingValue::Text("25".into()), Rule::Text),
+        (CAPTIONS_LAYOUT_KEY, "Caption layout", ValueType::Text, Unit::Choice, SettingValue::Text("1920x1080:96:54:48:0.5:1.2:0".into()), Rule::Text),
+    ] {
+        entries.push(descriptor(key, label, kind, unit, default, rule, BOTH_MODES, 3));
+    }
     studio_entries(&mut entries);
     entries
 }

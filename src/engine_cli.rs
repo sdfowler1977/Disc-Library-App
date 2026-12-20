@@ -2980,6 +2980,26 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
 
 pub fn settings_command(args: &[String]) -> R<String> {
     use crate::settings_registry::{cli_dispatch, view_to_json, CliOutcome, OPERATIONS};
+    // The audio and caption controls share the Studio document with the UI
+    // and served tools. Their scoped writer retains unrelated Studio keys.
+    match args.first().map(String::as_str) {
+        Some("--settings-get") => {
+            if let Some(key) = args.get(1).filter(|key| crate::feature_settings::FEATURE_KEYS.contains(&key.as_str())) {
+                return crate::feature_settings::get_feature(key).map(|value| value.to_string());
+            }
+        }
+        Some("--settings-set") => {
+            if let Some((key, text)) = args.get(1).and_then(|arg| arg.split_once('=')) {
+                if crate::feature_settings::FEATURE_KEYS.contains(&key) {
+                    let registry = crate::settings_registry::SettingsRegistry::new();
+                    let kind = registry.descriptor(key).ok_or("Unknown setting")?.kind;
+                    let value = crate::settings_registry::parse_text_value(kind, text)?;
+                    return crate::feature_settings::set_feature(key, value).map(|value| value.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
     let _writer = if args.first().is_some_and(|arg| arg == "--settings-set") {
         let dir = crate::queue::home();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -3018,7 +3038,13 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let raw = settings.get_text(key).map_err(|e| e.to_string())?;
                 operation_defaults(key, &raw).map_err(|e| format!("studio.json: {key}: {e}"))?;
             }
-            Value::Array(rows.iter().map(view_to_json).collect())
+            Value::Array(rows.iter().map(|row| {
+                if crate::feature_settings::FEATURE_KEYS.contains(&row.key) {
+                    crate::feature_settings::get_feature(row.key).unwrap_or_else(|_| view_to_json(row))
+                } else {
+                    view_to_json(row)
+                }
+            }).collect())
         }
         CliOutcome::Got(row) => {
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

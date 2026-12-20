@@ -31,7 +31,11 @@ pub fn resample_pcm_i16(src: &[i16], channels: usize, src_rate: u32, dst_rate: u
             let a = f64::from(src[idx * ch + c]);
             let b = f64::from(src[next * ch + c]);
             let sample = a * (1.0 - frac) + b * frac;
-            out.push(sample.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+            out.push(
+                sample
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+            );
         }
     }
     out
@@ -96,7 +100,7 @@ pub struct AacEncoder {
 }
 
 impl AacEncoder {
-    pub fn new(sample_rate: u32, channels: u16, bitrate_kbps: u32) -> Self {
+    pub fn new(sample_rate: u32, channels: u16, bitrate_kbps: u32) -> Result<Self, String> {
         Self::with_config(AacEncoderConfig {
             sample_rate,
             channels,
@@ -104,19 +108,46 @@ impl AacEncoder {
         })
     }
 
-    pub fn with_config(cfg: AacEncoderConfig) -> Self {
+    pub fn with_config(cfg: AacEncoderConfig) -> Result<Self, String> {
+        if !matches!(
+            cfg.sample_rate,
+            96_000
+                | 88_200
+                | 64_000
+                | 48_000
+                | 44_100
+                | 32_000
+                | 24_000
+                | 22_050
+                | 16_000
+                | 12_000
+                | 11_025
+                | 8_000
+                | 7_350
+        ) {
+            return Err(format!(
+                "unsupported AAC-LC sampling rate: {}",
+                cfg.sample_rate
+            ));
+        }
+        if !matches!(cfg.channels, 1 | 2 | 6) {
+            return Err(format!(
+                "unsupported AAC-LC channel count: {}",
+                cfg.channels
+            ));
+        }
         let ch = match cfg.channels {
             1 => 1,
             6 => 6,
             _ => 2,
         };
-        Self {
-            sample_rate: if cfg.sample_rate == 0 { 48_000 } else { cfg.sample_rate },
+        Ok(Self {
+            sample_rate: cfg.sample_rate,
             channels: ch,
             // The configured bitrate passes through: the 64 kbps floor was
             // artificial and silently rewrote every lower choice.
             bitrate_kbps: cfg.bitrate_kbps,
-        }
+        })
     }
 
     /// 2-byte ISO 14496-3 AudioSpecificConfig (AAC-LC, mono/stereo/5.1).
@@ -129,7 +160,14 @@ impl AacEncoder {
             48_000 => 3,
             44_100 => 4,
             32_000 => 5,
-            _ => 3,
+            24_000 => 6,
+            22_050 => 7,
+            16_000 => 8,
+            12_000 => 9,
+            11_025 => 10,
+            8_000 => 11,
+            7_350 => 12,
+            _ => unreachable!("validated at construction"),
         };
         let chan_cfg: u16 = match self.channels {
             1 => 1,
@@ -223,14 +261,22 @@ mod bitrate_floor_tests {
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 32,
-        });
+        })
+        .unwrap();
         assert_eq!(enc.bitrate_kbps, 32);
         // Any positive bitrate is honoured.
         let enc = AacEncoder::with_config(AacEncoderConfig {
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 1,
-        });
+        })
+        .unwrap();
         assert_eq!(enc.bitrate_kbps, 1);
+    }
+
+    #[test]
+    fn unsupported_rate_and_channel_are_errors() {
+        assert!(AacEncoder::new(40_000, 1, 128).is_err());
+        assert!(AacEncoder::new(48_000, 3, 128).is_err());
     }
 }

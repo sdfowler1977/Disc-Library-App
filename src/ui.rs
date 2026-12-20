@@ -66,6 +66,10 @@ struct App {
     prev_error: String,
     /// Levels of the audio decoded for the current preview.
     preview_audio: std::sync::Arc<media::PreviewAudio>,
+    ringtone_start_ms: u64,
+    ringtone_duration_ms: u64,
+    ringtone_output: crate::audio_edit_surface::OutputFormat,
+    caption_export: crate::captions_surface::CaptionFormat,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -125,6 +129,10 @@ impl App {
             ms: 0,
             prev_error: String::new(),
             preview_audio: Default::default(),
+            ringtone_start_ms: 0,
+            ringtone_duration_ms: 20_000,
+            ringtone_output: crate::audio_edit_surface::OutputFormat::Wave16,
+            caption_export: Self::saved_caption_export(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp: Default::default(),
@@ -426,6 +434,7 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
+        self.caption_export = Self::saved_caption_export();
         let path = if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
@@ -437,10 +446,39 @@ impl App {
         self.viewport.clear();
         self.paused = false;
         self.ms = 0;
+        self.ringtone_start_ms = 0;
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
         self.viewport.configure_preview(&path, Self::display_targets());
+        // The captions and the sound that sit beside the media are read with
+        // the product's own readers, so the preview shows what they carry.
+        // The media is asked for its own captions when no caption file sits
+        // beside it.
+        let sidecar = |stem: &std::path::Path, extension: &str| -> Option<PathBuf> {
+            let path = stem.with_extension(extension);
+            path.exists().then_some(path)
+        };
+        let mut captions_loaded = false;
+        for extension in ["srt", "vtt", "ass", "scc", "mcc", "ttml", "xml"] {
+            if let Some(path) = sidecar(&path, extension) {
+                captions_loaded = self.viewport.load_captions(&path).is_ok();
+                break;
+            }
+        }
+        if !captions_loaded {
+            let _ = self.viewport.load_media_captions(&path);
+        }
+        for extension in ["wav", "wave"] {
+            if let Some(sound) = sidecar(&path, extension) {
+                if self.viewport.load_sound(&sound).is_ok() {
+                    if let Some(panel) = self.viewport.sound() {
+                        self.ringtone_duration_ms = panel.duration_ms().min(20_000);
+                    }
+                }
+                break;
+            }
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -491,6 +529,22 @@ impl App {
                 let _ = tx.send(Err(e));
             }
         });
+    }
+
+    fn clamp_ringtone_window(&mut self) {
+        if let Some(sound) = self.viewport.sound() {
+            let duration = sound.duration_ms();
+            self.ringtone_duration_ms = self.ringtone_duration_ms.min(duration);
+            self.ringtone_start_ms = self.ringtone_start_ms.min(duration.saturating_sub(self.ringtone_duration_ms));
+        }
+    }
+
+    fn saved_caption_export() -> crate::captions_surface::CaptionFormat {
+        let value = crate::feature_settings::Sources::load()
+            .text(crate::settings_registry::CAPTIONS_FORMAT_KEY, None)
+            .value;
+        crate::captions_surface::CaptionFormat::parse(&value)
+            .unwrap_or(crate::captions_surface::CaptionFormat::Srt)
     }
     /// The displays the desktop is made of.
     ///
@@ -1038,6 +1092,88 @@ include!("events.rs");
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Needs isolated DISPLAY and DISC_LIBRARY_DATA"]
+    fn sound_and_caption_preview_actions_write_selected_outputs() {
+        let root = PathBuf::from(std::env::var_os("DISC_LIBRARY_DATA").expect("isolated data directory"));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("preview-sound.wav");
+        let captions = root.join("preview-captions.srt");
+        let samples = vec![8_192i16; 8_000];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples.len() as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples.len() as u32 * 2).to_le_bytes());
+        for sample in samples { wav.extend_from_slice(&sample.to_le_bytes()); }
+        fs::write(&source, &wav).unwrap();
+        let srt = b"1\n00:00:00,000 --> 00:00:00,500\nA caption\n";
+        fs::write(&captions, srt).unwrap();
+
+        let mut app = App::new(start(true));
+        app.viewport.load_sound(&source).unwrap();
+        app.viewport.load_captions(&captions).unwrap();
+        app.ringtone_duration_ms = app.viewport.sound().unwrap().duration_ms().min(20_000);
+        app.page = Page::Preview;
+        app.draw(&mut Canvas::new(1200, 750));
+        for action in ["ringtone_prev", "ringtone_next", "ringtone_shorter", "ringtone_longer", "ringtone_format", "ringtone_export", "caption_format", "caption_export"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "missing {action} button");
+        }
+        app.action("ringtone_shorter").unwrap();
+        app.action("ringtone_next").unwrap();
+        assert_eq!(app.ringtone_duration_ms, 400);
+        assert_eq!(app.ringtone_start_ms, 100);
+        app.action("ringtone_export").unwrap();
+        let ringtone = source.with_extension("ringtone.wav");
+        assert!(ringtone.metadata().unwrap().len() > 44);
+        assert!(ringtone.metadata().unwrap().len() < wav.len() as u64);
+        assert_eq!(fs::read(&source).unwrap(), wav);
+        assert_eq!(app.viewport.sound().unwrap().path(), source);
+        let first_export = fs::read(&ringtone).unwrap();
+        assert!(app.action("ringtone_export").is_err(), "an existing export was overwritten");
+        assert_eq!(fs::read(&ringtone).unwrap(), first_export);
+        assert_eq!(app.viewport.sound().unwrap().path(), source);
+
+        app.action("ringtone_format").unwrap();
+        assert_eq!(app.ringtone_output, crate::audio_edit_surface::OutputFormat::Mp3);
+        app.action("ringtone_export").unwrap();
+        let mp3 = source.with_extension("ringtone.mp3");
+        let mp3_bytes = fs::read(&mp3).unwrap();
+        assert!(!crate::audio_waveform_editor::walk_mp3_frames(&mp3_bytes).unwrap().is_empty());
+        assert_eq!(app.viewport.sound().unwrap().path(), source);
+        app.action("ringtone_format").unwrap();
+        assert_eq!(app.ringtone_output, crate::audio_edit_surface::OutputFormat::Container);
+        app.action("ringtone_export").unwrap();
+        let m4r = source.with_extension("ringtone.m4r");
+        let m4r_bytes = fs::read(&m4r).unwrap();
+        assert!(m4r_bytes.len() > 32);
+        assert_eq!(&m4r_bytes[4..8], b"ftyp");
+        assert_eq!(&m4r_bytes[8..12], b"M4R ");
+        assert_eq!(app.viewport.sound().unwrap().path(), source);
+        app.action("caption_format").unwrap();
+        assert_eq!(app.caption_export, crate::captions_surface::CaptionFormat::Vtt);
+        let restarted = App::new(start(true));
+        assert_eq!(restarted.caption_export, crate::captions_surface::CaptionFormat::Vtt);
+        app.action("caption_export").unwrap();
+        let vtt = captions.with_extension("export.vtt");
+        assert!(fs::read_to_string(vtt).unwrap().starts_with("WEBVTT"));
+        assert_eq!(fs::read(&captions).unwrap(), srt);
+        assert_eq!(fs::read(&source).unwrap(), wav);
+        app.caption_export = crate::captions_surface::CaptionFormat::Srt;
+        app.operation.previewing = true;
+        app.operation.preview = Some(source);
+        app.preview();
+        assert_eq!(app.caption_export, crate::captions_surface::CaptionFormat::Vtt);
+    }
     #[test]
     #[ignore="Isolated desktop, release binary and short DVD recording"]
     fn automatic_disc_resume_and_transfer(){

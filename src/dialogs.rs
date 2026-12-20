@@ -24,7 +24,7 @@ impl App {
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
-            548
+            700
         } else if self.page == Page::Capture {
             540
         } else {
@@ -246,15 +246,15 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
-            c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
+            c.panel(x, t + 84, 640, 280, 0, 0x03070c, 0x03070c);
             let presented = self.viewport.present(
                 c,
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360),
+                crate::preview_viewport::Rect::new(x, t + 84, 640, 280),
             );
             if !presented.picture {
                 c.center(
                     x + 10,
-                    t + 231,
+                    t + 191,
                     620,
                     48,
                     if self.prev_error.is_empty() {
@@ -267,15 +267,19 @@ impl App {
                     SOFT,
                 )
             }
+            let audio_label = if let Some(sound) = self.viewport.sound() {
+                let peak = sound.peaks().iter().map(|part| part.peak_dbfs).fold(f64::NEG_INFINITY, f64::max);
+                if peak.is_finite() { format!("Audio {peak:.1} dBFS") } else { "Audio unavailable".to_owned() }
+            } else if self.preview_audio.samples.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                format!("Audio {:.1} dBFS", media::PreviewAudio::db(self.preview_audio.peak.load(std::sync::atomic::Ordering::Relaxed)))
+            } else {
+                "Audio unavailable".to_owned()
+            };
             c.txt(
                 x,
-                t + 472,
+                t + 392,
                 247,
-                &format!(
-                    "{:.1} s    /    Audio {:.1} dBFS",
-                    self.ms as f32 / 1000.,
-                    media::PreviewAudio::db(self.preview_audio.peak.load(std::sync::atomic::Ordering::Relaxed))
-                ),
+                &format!("{:.1} s    /    {audio_label}", self.ms as f32 / 1000.),
                 15,
                 false,
                 SOFT,
@@ -304,7 +308,7 @@ impl App {
             };
             c.txt(
                 x,
-                t + 496,
+                t + 416,
                 247,
                 &format!("Frames {}    Dropped {}", stats.published, stats.dropped),
                 13,
@@ -313,26 +317,162 @@ impl App {
             );
             c.txt(
                 x,
-                t + 520,
+                t + 440,
                 247,
                 &self.viewport.tone().label(),
                 13,
                 false,
                 MUTED,
             );
-            c.txt(x + 274, t + 520, 366, &display, 13, false, MUTED);
+            c.txt(x + 274, t + 440, 366, &display, 13, false, MUTED);
             self.btn(
                 c,
                 x + 274,
-                t + 464,
+                t + 384,
                 106,
                 41,
                 if self.stream.is_none() { "" } else { "pause" },
                 if self.paused { "Resume" } else { "Pause" },
                 0,
             );
-            self.btn(c, x + 390, t + 464, 108, 41, "preview", "Replay", 0);
-            self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
+            self.btn(c, x + 390, t + 384, 108, 41, "preview", "Replay", 0);
+            self.btn(c, x + 510, t + 384, 130, 41, "close", "Back", 1);
+            // The sound the preview carries and the captions it shows. The
+            // window edits the sound with the same code the command line
+            // uses, and the curve and the loudness come from the settings.
+            // The commands it runs are the commands the widget declaration
+            // carries, and the title it shows is the title the declaration
+            // states.
+            let row = t + 468;
+            c.line(x, row, x + s, row, 1., LINE);
+            c.txt(
+                x,
+                row + 8,
+                380,
+                crate::dazzle_sound_widgets::sound_captions_title(),
+                13,
+                false,
+                MUTED,
+            );
+            match self.viewport.sound() {
+                Some(sound) => {
+                    let name = sound
+                        .path()
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    c.txt(
+                        x,
+                        row + 32,
+                        380,
+                        &format!(
+                            "Sound  {}  ·  {} Hz  ·  {} ch  ·  {:.1} s",
+                            name,
+                            sound.sample_rate(),
+                            sound.channels(),
+                            sound.duration_ms() as f64 / 1000.
+                        ),
+                        14,
+                        false,
+                        SOFT,
+                    );
+                    let curve = crate::feature_settings::Sources::load().text(
+                        crate::settings_registry::AUDIO_FADE_CURVE_KEY,
+                        None,
+                    );
+                    let curve_label = match curve.value.as_str() {
+                        "equal-power" => "Equal power",
+                        "exponential" => "Exponential",
+                        "s-curve" => "S-curve",
+                        _ => "Linear",
+                    };
+                    self.btn(
+                        c,
+                        x + 400,
+                        row + 8,
+                        116,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_FADE_CURVE_COMMAND,
+                        curve_label,
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + 522,
+                        row + 8,
+                        118,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_FADE_COMMAND,
+                        "Fade sound",
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + 400,
+                        row + 48,
+                        240,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_NORMALIZE_COMMAND,
+                        "Normalise sound",
+                        0,
+                    );
+                }
+                None => {
+                    c.txt(
+                        x,
+                        row + 32,
+                        380,
+                        "No sound file sits beside the media.",
+                        14,
+                        false,
+                        MUTED,
+                    );
+                }
+            }
+            if let Some(captions) = self.viewport.captions() {
+                let name = captions
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                c.txt(
+                    x,
+                    row + 56,
+                    380,
+                    &format!(
+                        "Captions  {}  ·  {} {}",
+                        name,
+                        captions.cues().len(),
+                        if captions.cues().len() == 1 { "cue" } else { "cues" }
+                    ),
+                    13,
+                    false,
+                    MUTED,
+                );
+            }
+            if let Some(sound) = self.viewport.sound() {
+                let last = sound.duration_ms().saturating_sub(self.ringtone_duration_ms);
+                let start = self.ringtone_start_ms.min(last);
+                let step = if sound.duration_ms() < 1_000 { 100 } else { 1_000 };
+                c.txt(x, row + 90, 180, &format!("Window  {:.1}–{:.1} s", start as f64 / 1000., (start + self.ringtone_duration_ms.min(sound.duration_ms())) as f64 / 1000.), 13, false, SOFT);
+                self.btn(c, x + 182, row + 86, 86, 34, "ringtone_prev", "Earlier", 0);
+                self.btn(c, x + 274, row + 86, 86, 34, "ringtone_next", "Later", 0);
+                c.txt(x + 366, row + 94, 124, &format!("Length {:.1} s", self.ringtone_duration_ms as f64 / 1000.), 13, false, SOFT);
+                self.btn(c, x + 496, row + 86, 68, 34, "ringtone_shorter", if step == 100 { "− .1 s" } else { "− 1 s" }, 0);
+                self.btn(c, x + 572, row + 86, 68, 34, "ringtone_longer", if step == 100 { "+ .1 s" } else { "+ 1 s" }, 0);
+                let format = match self.ringtone_output {
+                    crate::audio_edit_surface::OutputFormat::Wave16 => "WAV",
+                    crate::audio_edit_surface::OutputFormat::Mp3 => "MP3",
+                    _ => "M4R",
+                };
+                self.btn(c, x + 274, row + 126, 178, 34, "ringtone_format", &format!("Format  {format}"), 0);
+                self.btn(c, x + 460, row + 126, 180, 34, "ringtone_export", "Make ringtone", 0);
+            }
+            if self.viewport.captions().is_some() {
+                c.txt(x, row + 178, 240, &format!("Caption format  {}", self.caption_export.name().to_uppercase()), 13, false, SOFT);
+                self.btn(c, x + 274, row + 170, 178, 34, "caption_format", "Change format", 0);
+                self.btn(c, x + 460, row + 170, 180, 34, "caption_export", "Export captions", 0);
+            }
             return;
         }
         let Some(i) = self.index() else { return };
@@ -1014,6 +1154,169 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
+            "ringtone_prev" => {
+                let step = if self.viewport.sound().is_some_and(|sound| sound.duration_ms() < 1_000) { 100 } else { 1_000 };
+                self.ringtone_start_ms = self.ringtone_start_ms.saturating_sub(step);
+            }
+            "ringtone_next" => {
+                if let Some(sound) = self.viewport.sound() {
+                    let last = sound.duration_ms().saturating_sub(self.ringtone_duration_ms);
+                    let step = if sound.duration_ms() < 1_000 { 100 } else { 1_000 };
+                    self.ringtone_start_ms = self.ringtone_start_ms.saturating_add(step).min(last);
+                }
+            }
+            "ringtone_shorter" => {
+                let step = if self.viewport.sound().is_some_and(|sound| sound.duration_ms() < 1_000) { 100 } else { 1_000 };
+                self.ringtone_duration_ms = self.ringtone_duration_ms.saturating_sub(step).max(step.min(self.ringtone_duration_ms));
+            }
+            "ringtone_longer" => {
+                if let Some(sound) = self.viewport.sound() {
+                    let step = if sound.duration_ms() < 1_000 { 100 } else { 1_000 };
+                    self.ringtone_duration_ms = self.ringtone_duration_ms.saturating_add(step).min(sound.duration_ms());
+                    self.ringtone_start_ms = self.ringtone_start_ms.min(sound.duration_ms().saturating_sub(self.ringtone_duration_ms));
+                }
+            }
+            "ringtone_format" => self.ringtone_output = match self.ringtone_output {
+                crate::audio_edit_surface::OutputFormat::Wave16 => crate::audio_edit_surface::OutputFormat::Mp3,
+                crate::audio_edit_surface::OutputFormat::Mp3 => crate::audio_edit_surface::OutputFormat::Container,
+                _ => crate::audio_edit_surface::OutputFormat::Wave16,
+            },
+            "ringtone_export" => {
+                let sound = self.viewport.sound().ok_or("The preview carries no sound to cut.")?;
+                if sound.duration_ms() < self.ringtone_duration_ms {
+                    return Err("The selected ringtone length exceeds the sound length.".into());
+                }
+                let input = sound.path().to_path_buf();
+                let extension = match self.ringtone_output {
+                    crate::audio_edit_surface::OutputFormat::Wave16 => "ringtone.wav",
+                    crate::audio_edit_surface::OutputFormat::Mp3 => "ringtone.mp3",
+                    _ => "ringtone.m4r",
+                };
+                let output = input.with_extension(extension);
+                if output.exists() { return Err(format!("{} already exists.", output.display())); }
+                let request = crate::audio_edit_surface::EditRequest {
+                    input,
+                    output: Some(output.clone()),
+                    output_format: Some(self.ringtone_output),
+                    ringtone_ms: Some(self.ringtone_duration_ms),
+                    ringtone_start_ms: Some(self.ringtone_start_ms),
+                    ..Default::default()
+                };
+                let report = self.viewport.export_sound(&request)?;
+                let window = report.get("ringtone_window").ok_or("The ringtone window was not reported.")?;
+                self.status = format!("Ringtone from {} ms for {} ms written to {}.", window["start_ms"].as_u64().unwrap_or(0), window["duration_ms"].as_u64().unwrap_or(0), output.display());
+            }
+            "caption_format" => {
+                use crate::captions_surface::CaptionFormat;
+                let next = match self.caption_export {
+                    CaptionFormat::Srt => CaptionFormat::Vtt,
+                    CaptionFormat::Vtt => CaptionFormat::Ass,
+                    CaptionFormat::Ass => CaptionFormat::Scc,
+                    CaptionFormat::Scc => CaptionFormat::Mcc,
+                    CaptionFormat::Mcc => CaptionFormat::Ttml,
+                    CaptionFormat::Ttml => CaptionFormat::Srt,
+                };
+                crate::feature_settings::save_gui_choice(
+                    crate::settings_registry::CAPTIONS_FORMAT_KEY,
+                    next.name(),
+                )?;
+                self.caption_export = next;
+            }
+            "caption_export" => {
+                let captions = self.viewport.captions().ok_or("The preview carries no captions to export.")?;
+                let output = captions.path().with_extension(format!("export.{}", self.caption_export.name()));
+                if output.exists() { return Err(format!("{} already exists.", output.display())); }
+                let body = crate::captions_surface::checked_write_document(captions.cues(), self.caption_export, "Default")?;
+                std::fs::write(&output, body).map_err(|error| format!("{}: {error}", output.display()))?;
+                self.status = format!("Captions written to {}.", output.display());
+            }
+            crate::dazzle_sound_widgets::SOUND_FADE_CURVE_COMMAND => {
+                // The curve the window holds is the one the fades follow.
+                // The choice is kept beside the settings file, so the command
+                // line reads it as well.
+                let names = ["linear", "equal-power", "exponential", "s-curve"];
+                let current = crate::feature_settings::Sources::load()
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)
+                    .value;
+                let next = match names.iter().position(|name| *name == current) {
+                    Some(index) => names[(index + 1) % names.len()],
+                    None => names[0],
+                };
+                crate::feature_settings::save_gui_choice(
+                    crate::settings_registry::AUDIO_FADE_CURVE_KEY,
+                    next,
+                )?;
+                self.status = format!("The fades follow the {next} curve.");
+            }
+            crate::dazzle_sound_widgets::SOUND_FADE_COMMAND => {
+                let sound = self
+                    .viewport
+                    .sound()
+                    .map(|sound| sound.path().to_path_buf())
+                    .ok_or("The preview carries no sound to fade.")?;
+                let output = sound.with_extension("faded.wav");
+                if output.exists() { return Err(format!("{} already exists.", output.display())); }
+                // The window names the curve and the lengths of the fades
+                // come from the settings, so the window and the command line
+                // fade the sound the same way.
+                let curve = crate::feature_settings::Sources::load()
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None);
+                let curve = crate::audio_edit_surface::CurveName::parse(&curve.value)?;
+                let request = crate::audio_edit_surface::EditRequest {
+                    input: sound,
+                    output: Some(output.clone()),
+                    fade_curve: Some(curve),
+                    ..Default::default()
+                };
+                let report = self.viewport.edit_sound(&request)?;
+                self.clamp_ringtone_window();
+                let name = report
+                    .get("fade_curve")
+                    .and_then(|curve| curve.get("value"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("linear");
+                let length = |slot: &str| {
+                    report
+                        .get("settings")
+                        .and_then(|settings| settings.get(slot))
+                        .and_then(|value| value.get("value"))
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or_default()
+                };
+                self.status = format!(
+                    "The sound was faded over {} ms and {} ms with the {name} curve and written to {}.",
+                    length("fade_in_ms"),
+                    length("fade_out_ms"),
+                    output.display()
+                );
+            }
+            crate::dazzle_sound_widgets::SOUND_NORMALIZE_COMMAND => {
+                let sound = self
+                    .viewport
+                    .sound()
+                    .map(|sound| sound.path().to_path_buf())
+                    .ok_or("The preview carries no sound to normalise.")?;
+                let output = sound.with_extension("loud.wav");
+                if output.exists() { return Err(format!("{} already exists.", output.display())); }
+                let request = crate::audio_edit_surface::EditRequest {
+                    input: sound,
+                    output: Some(output.clone()),
+                    normalize_loudness: true,
+                    ..Default::default()
+                };
+                let report = self.viewport.edit_sound(&request)?;
+                self.clamp_ringtone_window();
+                let target = report
+                    .get("settings")
+                    .and_then(|settings| settings.get("loudness_target_lufs"))
+                    .and_then(|value| value.get("value"))
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or_default();
+                self.status = format!(
+                    "The sound was brought to {target} LUFS and written to {}.",
+                    output.display()
+                );
+            }
             "pause" => self.paused = !self.paused,
             "copy" => {
                 let j = &self.jobs[ii];

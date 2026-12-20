@@ -582,11 +582,10 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
     }
 }
 
-/// Copy a finished movie into a new file without changing it.
+/// Copy a finished movie into a new MP4 without re-encoding it.
 ///
-/// The samples are carried across unchanged, so nothing is re-encoded and no
-/// generation loss is added. The soundtrack is copied as it stands, so it
-/// stays bit exact.
+/// Coded picture and sound elements are carried without re-encoding. AAC
+/// encoder prose in a leading fill element is removed from the copied sample.
 pub fn remux(request: &mut EncodeRequest) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
@@ -599,8 +598,8 @@ pub fn remux(request: &mut EncodeRequest) -> R<String> {
 ///
 /// This is the way a source that already holds H.264 is handled: the
 /// pictures are decoded, cleaned up and encoded again, so a new size, a new
-/// rate or a new clean-up can be given to a finished movie. The soundtrack
-/// is copied across as it stands, so it stays bit exact.
+/// rate or a new clean-up can be given to a finished movie. Coded audio is
+/// retained while non-playback AAC fill is removed when present.
 pub fn transcode(request: &mut EncodeRequest) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
@@ -991,8 +990,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 /// Encode the pictures of a finished movie again.
 ///
 /// The pictures are decoded with the owned decoder, cleaned up and encoded
-/// again at the size the request names. The soundtrack is copied into the
-/// finished file as it stands, so it stays bit exact.
+/// again at the size the request names. Coded audio is retained while
+/// non-playback AAC fill is removed when present.
 fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     let tracks = mp4::read_tracks(request.source)?;
     let video = tracks
@@ -1026,26 +1025,11 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let sound = tracks.iter().find(|t| t.handler == *b"soun");
-    let audio_track = sound.map(|track| {
-        let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(
-                "Stereo",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-            )
-        } else {
-            AudioTrackSpec::aac(
-                "Stereo",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-                track.audio_specific_config,
-            )
-        };
-        writer.add_audio(spec)
-    });
+    let sound = ordered_audio_tracks(&tracks);
+    let audio_tracks: Vec<_> = sound.iter().map(|track| {
+        validate_output_audio_codec(request.output, track)?;
+        Ok(writer.add_audio(audio_spec(track)?))
+    }).collect::<R<Vec<_>>>()?;
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
@@ -1080,17 +1064,15 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
-    if let (Some(track_index), Some(track)) = (audio_track, sound) {
-        let samples_per_frame = if track.is_ac3 {
-            1536
-        } else {
-            track.sample_delta.max(1)
-        };
+    for (track_index, track) in audio_tracks.into_iter().zip(sound) {
         for index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, index)?;
-            writer.set_audio_frame_samples(track_index, samples_per_frame);
+            let sample = if track.is_aac { strip_aac_encoder_fill(&sample)? } else { sample };
             writer.write_audio_sample(track_index, &sample)?;
         }
+        let durations = rescale_durations(&track.sample_durations, track.timescale, track.sample_rate.max(1))?;
+        writer.set_audio_durations(track_index, &durations)?;
+        apply_source_audio_edit(&mut writer, track_index, track)?;
     }
     writer.finish()?;
     request.progress(1.0)?;
@@ -1101,15 +1083,15 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
 
 /// Copy an MP4 file into a new one with playback-only metadata.
 ///
-/// The samples are carried across unchanged, so nothing is re-encoded and no
-/// generation loss is added.
+/// Coded picture and sound elements are carried without re-encoding. AAC
+/// encoder prose in a leading fill element is removed from the copied sample.
 fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     let tracks = mp4::read_tracks(request.source)?;
     let video = tracks
         .iter()
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
-    let audio = tracks.iter().find(|t| !t.is_video());
+    let audio = ordered_audio_tracks(&tracks);
     let fps = if video.sample_delta == 0 {
         25
     } else {
@@ -1126,25 +1108,10 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(video.avcc_record.clone());
-    let audio_track = audio.map(|track| {
-        let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3(
-                "English",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-            )
-        } else {
-            AudioTrackSpec::aac(
-                "English",
-                *b"eng",
-                track.sample_rate.max(1),
-                track.channels.max(1),
-                track.audio_specific_config,
-            )
-        };
-        writer.add_audio(spec)
-    });
+    let audio_tracks: Vec<_> = audio.iter().map(|track| {
+        validate_output_audio_codec(request.output, track)?;
+        Ok(writer.add_audio(audio_spec(track)?))
+    }).collect::<R<Vec<_>>>()?;
 
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot open the source: {e}"))?;
@@ -1153,22 +1120,31 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         let sample = mp4::read_sample(&mut file, video, index)?;
         let keyframe = video.sync_samples.is_empty()
             || video.sync_samples.contains(&((index + 1) as u32));
-        writer.write_video_sample(&sample, keyframe)?;
+        writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
         if index % 32 == 0 {
             request.progress(index as f32 / total as f32)?;
         }
     }
-    if let (Some(track_index), Some(track)) = (audio_track, audio) {
-        let spf = if track.is_ac3 {
-            1536
-        } else {
-            track.sample_delta.max(1)
-        };
+    if !video.sample_durations.is_empty() {
+        writer.set_video_durations(&rescale_durations(
+            &video.sample_durations,
+            video.timescale,
+            fps.saturating_mul(1000),
+        )?)?;
+    }
+    for (track_index, track) in audio_tracks.into_iter().zip(audio) {
+        let durations = rescale_durations(
+            &track.sample_durations,
+            track.timescale,
+            track.sample_rate.max(1),
+        )?;
         for sample_index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, sample_index)?;
-            writer.set_audio_frame_samples(track_index, spf);
+            let sample = if track.is_aac { strip_aac_encoder_fill(&sample)? } else { sample };
             writer.write_audio_sample(track_index, &sample)?;
         }
+        writer.set_audio_durations(track_index, &durations)?;
+        apply_source_audio_edit(&mut writer, track_index, track)?;
     }
     writer.finish()?;
     request.progress(1.0)?;
@@ -1176,6 +1152,214 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         "{width} × {height}   ·   copied   ·   {} video samples",
         video.sizes.len()
     ))
+}
+
+fn audio_spec(track: &mp4::Mp4Track) -> R<AudioTrackSpec> {
+    let language = track.language_iso639_2;
+    let handler = track.handler_name.trim_matches(char::from(0)).trim();
+    let name = if !handler.is_empty() && !metadata::looks_like_provenance(handler) {
+        metadata::sanitize_text(handler)
+    } else if language == *b"eng" {
+        "English".to_string()
+    } else {
+        String::from_utf8_lossy(&language).into_owned()
+    };
+    if track.is_ac3 {
+        Ok(AudioTrackSpec::ac3(name, language, track.sample_rate.max(1), track.channels.max(1)))
+    } else if track.is_aac {
+        Ok(AudioTrackSpec::aac_full(
+            name,
+            language,
+            track.sample_rate.max(1),
+            track.channels.max(1),
+            track.audio_specific_config_full.clone(),
+        ))
+    } else {
+        AudioTrackSpec::passthrough(name, language, track.sample_rate.max(1), track.channels.max(1), track.sample_entry.clone())
+    }
+}
+
+fn validate_output_audio_codec(output: &Path, track: &mp4::Mp4Track) -> R<()> {
+    let extension = output.extension().and_then(|value| value.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("m4r") && !track.is_aac {
+        return Err(format!("The {} audio track cannot be carried in M4R", track.codec));
+    }
+    if extension.eq_ignore_ascii_case("m4a") && !track.is_aac && track.codec != "alac" {
+        return Err(format!("The {} audio track cannot be carried in M4A", track.codec));
+    }
+    Ok(())
+}
+
+fn ordered_audio_tracks(tracks: &[mp4::Mp4Track]) -> Vec<&mp4::Mp4Track> {
+    let mut audio: Vec<_> = tracks.iter().filter(|track| &track.handler == b"soun").collect();
+    let is_secondary = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        ["commentary", "description", "visually impaired", "director"]
+            .iter().any(|word| name.contains(word))
+    };
+    let preferred = audio.iter().enumerate()
+        .filter(|(_, track)| track.language_iso639_2 == *b"eng")
+        .min_by_key(|(_, track)| (is_secondary(&track.handler_name), !track.default))
+        .map(|(index, _)| index)
+        .or_else(|| audio.iter().position(|track| track.default));
+    if let Some(index) = preferred {
+        let main = audio.remove(index);
+        audio.insert(0, main);
+    }
+    audio
+}
+
+fn apply_source_audio_edit(writer: &mut Mp4Writer, index: usize, track: &mp4::Mp4Track) -> R<()> {
+    let media_start = rescale_tick(
+        u128::from(track.edit_media_start_ticks), track.timescale, track.sample_rate.max(1)
+    )?;
+    let duration_ms = rescale_tick(
+        u128::from(track.presented_duration_movie_ticks), track.movie_timescale, 1000
+    )?;
+    let lead_ms = rescale_tick(
+        u128::from(track.edit_lead_movie_ticks), track.movie_timescale, 1000
+    )?;
+    if media_start > 0 || lead_ms > 0 || duration_ms > 0 {
+        writer.set_audio_edit(index, media_start, duration_ms, lead_ms)?;
+    }
+    Ok(())
+}
+
+/// Copy the encoded sound in a time window into an audio-only MP4.
+///
+/// Each track is cut at its own sample boundary; this keeps AAC and AC-3
+/// payloads intact. The first sample's offset is retained as an edit-list lead.
+pub fn copy_mp4_audio_window(input: &Path, output: &Path, start_ms: u64, end_ms: u64) -> R<()> {
+    if start_ms >= end_ms {
+        return Err("The audio window is empty".into());
+    }
+    let tracks = mp4::read_tracks(input)?;
+    let audio = ordered_audio_tracks(&tracks);
+    if audio.is_empty() {
+        return Err("The source has no audio tracks".into());
+    }
+    let mut writer = Mp4Writer::create_audio_only(output, &MediaTags::default())?;
+    let mut file = std::fs::File::open(input).map_err(|e| format!("Cannot open the source: {e}"))?;
+    for track in audio {
+        validate_output_audio_codec(output, track)?;
+        if track.timescale == 0 || track.sample_durations.len() != track.sizes.len() {
+            return Err("The source audio sample times are incomplete".into());
+        }
+        let index = writer.add_audio(audio_spec(track)?);
+        if end_ms > track.presented_duration_ms() {
+            return Err("The requested audio window exceeds the source presentation".into());
+        }
+        let lead_ms = rescale_tick(
+            u128::from(track.edit_lead_movie_ticks), track.movie_timescale, 1000
+        )?;
+        if end_ms <= lead_ms {
+            return Err("The requested audio window contains no sound".into());
+        }
+        let start_movie = u128::from(start_ms) * u128::from(track.movie_timescale) / 1000;
+        let end_movie = u128::from(end_ms) * u128::from(track.movie_timescale) / 1000;
+        let lead_movie = u128::from(track.edit_lead_movie_ticks);
+        let media_start = u128::from(track.edit_media_start_ticks)
+            + u128::from(rescale_tick(
+                start_movie.saturating_sub(lead_movie), track.movie_timescale, track.timescale
+            )?);
+        let media_end = u128::from(track.edit_media_start_ticks)
+            + u128::from(rescale_tick(
+                end_movie.saturating_sub(lead_movie), track.movie_timescale, track.timescale
+            )?);
+        let mut starts = Vec::with_capacity(track.sample_durations.len());
+        let mut clock = 0u128;
+        for &duration in &track.sample_durations {
+            starts.push(clock);
+            clock += u128::from(duration);
+        }
+        let first = starts.iter().enumerate().position(|(i, &start)| {
+            start + u128::from(track.sample_durations[i]) > media_start
+        }).ok_or("The requested audio window starts after the source samples")?;
+        let last = starts.iter().position(|&start| start >= media_end)
+            .unwrap_or(starts.len());
+        let first_copied = if track.is_aac { first.saturating_sub(1) } else { first };
+        if last <= first_copied {
+            return Err("The requested audio window contains no samples".into());
+        }
+        let selected_times = &track.sample_durations[first_copied..last];
+        for sample_index in first_copied..last {
+            let sample = mp4::read_sample(&mut file, track, sample_index)?;
+            let sample = if track.is_aac { strip_aac_encoder_fill(&sample)? } else { sample };
+            writer.write_audio_sample(index, &sample)?;
+        }
+        let durations = rescale_durations(selected_times, track.timescale, track.sample_rate.max(1))?;
+        writer.set_audio_durations(index, &durations)?;
+        let relative_start = rescale_tick(
+            media_start.saturating_sub(starts[first_copied]), track.timescale, track.sample_rate.max(1)
+        )?;
+        let active_ms = end_ms - start_ms.max(lead_ms);
+        writer.set_audio_edit(index, relative_start, active_ms, lead_ms.saturating_sub(start_ms))?;
+    }
+    writer.finish()
+}
+
+/// Remove a leading AAC fill element only when it carries encoder prose.
+/// The remaining raw_data_block is bit-shifted as a whole, so coded channel
+/// elements and their order are retained and the sample stays decodable.
+fn strip_aac_encoder_fill(sample: &[u8]) -> R<Vec<u8>> {
+    let bits = |at: usize, width: usize| -> Option<usize> {
+        if at.checked_add(width)? > sample.len().checked_mul(8)? { return None; }
+        let mut value = 0usize;
+        for offset in at..at + width {
+            value = (value << 1) | usize::from((sample[offset / 8] >> (7 - offset % 8)) & 1);
+        }
+        Some(value)
+    };
+    if bits(0, 3) != Some(6) { return Ok(sample.to_vec()); }
+    let mut count = bits(3, 4).ok_or("Truncated AAC fill element")?;
+    let mut header = 7usize;
+    if count == 15 {
+        count = 14 + bits(7, 8).ok_or("Truncated AAC fill element")?;
+        header = 15;
+    }
+    let end = header.checked_add(count.checked_mul(8).ok_or("AAC fill is too long")?)
+        .ok_or("AAC fill is too long")?;
+    if end >= sample.len() * 8 { return Ok(sample.to_vec()); }
+    let fill_bytes = &sample[..end.div_ceil(8)];
+    let carries_encoder = metadata::FORBIDDEN_STRINGS.iter()
+        .any(|needle| fill_bytes.windows(needle.len()).any(|part| part == *needle));
+    if !carries_encoder { return Ok(sample.to_vec()); }
+    let remaining = sample.len() * 8 - end;
+    let mut clean = vec![0u8; remaining.div_ceil(8)];
+    for bit in 0..remaining {
+        if bits(end + bit, 1) == Some(1) {
+            clean[bit / 8] |= 1 << (7 - bit % 8);
+        }
+    }
+    Ok(clean)
+}
+
+/// Convert a track clock without accumulating per-sample rounding drift.
+fn rescale_durations(durations: &[u32], source_scale: u32, target_scale: u32) -> R<Vec<u32>> {
+    if source_scale == 0 || target_scale == 0 {
+        return Err("The source track has an invalid clock".into());
+    }
+    let mut elapsed = 0u128;
+    let mut last = 0u128;
+    let mut converted = Vec::with_capacity(durations.len());
+    for &duration in durations {
+        elapsed += u128::from(duration);
+        let next = (elapsed * u128::from(target_scale) + u128::from(source_scale / 2))
+            / u128::from(source_scale);
+        let delta = next.saturating_sub(last);
+        converted.push(u32::try_from(delta).map_err(|_| "The source sample duration is too long")?);
+        last = next;
+    }
+    Ok(converted)
+}
+
+fn rescale_tick(tick: u128, source_scale: u32, target_scale: u32) -> R<u64> {
+    if source_scale == 0 || target_scale == 0 {
+        return Err("The source track has an invalid clock".into());
+    }
+    let scaled = (tick * u128::from(target_scale) + u128::from(source_scale / 2))
+        / u128::from(source_scale);
+    u64::try_from(scaled).map_err(|_| "The source track clock is too long".into())
 }
 
 /// Decode the pictures of a source and hand them out one at a time.

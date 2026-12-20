@@ -611,7 +611,7 @@ pub(crate) fn write_with_audio(
         } else {
             48_000
         };
-        let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8);
+        let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8)?;
         let index = writer.add_audio(AudioTrackSpec::aac(
             &track.name,
             track.language,
@@ -741,15 +741,17 @@ impl MovieSink {
         )?;
         writer.set_picture_rate(fps.0, fps.1)?;
         writer.set_video_config(encoder.avcc_record());
-        let audio_encoder = audio_format.map(|(rate, channels)| {
-            let output_rate = if matches!(rate, 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000)
-            {
-                rate
-            } else {
-                48_000
-            };
-            AacEncoder::new(output_rate, channels as u16, bitrate_kbps / 8)
-        });
+        let audio_encoder = audio_format
+            .map(|(rate, channels)| {
+                let output_rate = if matches!(rate, 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000)
+                {
+                    rate
+                } else {
+                    48_000
+                };
+                AacEncoder::new(output_rate, channels as u16, bitrate_kbps / 8)
+            })
+            .transpose()?;
         let output_rate = audio_encoder
             .as_ref()
             .map_or(0, |encoder| encoder.sample_rate);
@@ -1110,7 +1112,9 @@ mod tests {
         let pcm: Vec<i16> = (0..4096 * 2)
             .map(|index| ((index / 2) as f32 * 0.04).sin().mul_add(9000.0, 0.0) as i16)
             .collect();
-        let encoded = AacEncoder::new(48_000, 2, 128).encode_pcm(&pcm, 0);
+        let encoded = AacEncoder::new(48_000, 2, 128)
+            .expect("48 kHz stereo is a valid AAC-LC configuration")
+            .encode_pcm(&pcm, 0);
         let mut bytes = Vec::new();
         for sample in encoded {
             let length = sample.data.len() + 7;

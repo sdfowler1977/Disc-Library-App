@@ -118,7 +118,7 @@ pub fn cli(a: &[String]) -> R<String> {
         client.rpc("notifications/initialized", serde_json::json!({}))?;
         client.call(method, arguments).map(|v|v.to_string())
     },
-    "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--help" | "-h" => Ok(format!("{}\nAudio editing: {}\nCaptions: {}", crate::engine_cli::help(), crate::audio_edit_surface::USAGE, crate::captions_surface::USAGE)),
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
