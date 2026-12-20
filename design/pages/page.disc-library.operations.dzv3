@@ -1,6 +1,6 @@
 {
   "declaration_kind": "main_page",
-  "description": "Local transport and render operations with live settings and execution results.",
+  "description": "Typed studio, transport, replay and render queue controls with live execution results.",
   "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
@@ -19,6 +19,8 @@
   "id": "page.disc-library.operations",
   "stable_id": "c96e8354-77f2-4a21-a348-71bb66cfb982",
   "surface_class": "main_page",
+  "content_widget": "widget.disc-library.operations",
+  "layout": {"primary": ["transport_srt", "render_queue"], "navigation": "paged_segments", "fields": "paged_form", "queue": "live_status", "result": "scoped_receipt"},
   "title": "Operations",
   "web_policy": {"authorizes_web": false, "html_webview": false}
 }

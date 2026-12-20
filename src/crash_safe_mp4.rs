@@ -48,12 +48,17 @@ const NOT_A_SYNC_SAMPLE: u32 = 0x0C00_0000;
 /// a track half described: either the header is on disk and whole, or the
 /// recording holds no fragments at all.
 pub struct Track {
+    /// A playback label for this track.
+    pub name: String,
     /// `vide` for a picture track, `soun` for a sound track.
     pub handler: [u8; 4],
     /// The sample entry fourcc, such as `avc1`, `mp4a` or `ac-3`.
     pub codec: [u8; 4],
     /// Media time units per second.
     pub timescale: u32,
+    /// Decode ticks before presentation, including retained audio priming.
+    pub media_start: u64,
+    pub start_delay_ms: u64,
     /// Picture width in pixels. Zero for a sound track.
     pub width: u32,
     /// Picture height in pixels. Zero for a sound track.
@@ -89,9 +94,12 @@ impl Track {
         entry.extend_from_slice(&(-1i16).to_be_bytes());
         entry.extend_from_slice(&box_of(b"avcC", avc_config));
         Track {
+            name: "Picture".into(),
             handler: *b"vide",
             codec: *b"avc1",
             timescale,
+            media_start: 0,
+            start_delay_ms: 0,
             width,
             height,
             language,
@@ -121,9 +129,12 @@ impl Track {
         entry.extend_from_slice(&(sample_rate << 16).to_be_bytes());
         entry.extend_from_slice(config);
         Track {
+            name: "Sound".into(),
             handler: *b"soun",
             codec,
             timescale: sample_rate,
+            media_start: 0,
+            start_delay_ms: 0,
             width: 0,
             height: 0,
             language,
@@ -205,9 +216,12 @@ struct PendingSample {
 /// and the recovery pass need.
 #[derive(Clone)]
 struct TrackShape {
+    name: String,
     handler: [u8; 4],
     codec: [u8; 4],
     timescale: u32,
+    media_start: u64,
+    start_delay_ms: u64,
     width: u32,
     height: u32,
     language: [u8; 3],
@@ -260,7 +274,8 @@ impl Recorder {
                 return Err(format!("track {index} carries no sample entry"));
             }
             states.push(TrackState {
-                shape: shape_of(track, index as u32 + 1),
+                shape: shape_of(track, index as u32 + 1,
+                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun")),
                 decoded: 0,
                 pending: Vec::new(),
             });
@@ -405,16 +420,19 @@ impl Recorder {
     }
 }
 
-fn shape_of(track: &Track, track_id: u32) -> TrackShape {
+fn shape_of(track: &Track, track_id: u32, first_sound: bool) -> TrackShape {
     TrackShape {
+        name: track.name.clone(),
         handler: track.handler,
         codec: track.codec,
         timescale: track.timescale,
+        media_start: track.media_start,
+        start_delay_ms: track.start_delay_ms,
         width: track.width,
         height: track.height,
         language: track.language,
         track_id,
-        flags: if track.handler == *b"soun" { 0x000002 } else { 0x000003 },
+        flags: if track.handler == *b"soun" && !first_sound { 0x000002 } else { 0x000003 },
         entry: track.sample_entry.clone(),
     }
 }
@@ -558,7 +576,7 @@ fn build_moov_of_shapes(
     let mut durations_ms = Vec::with_capacity(shapes.len());
     for (index, _) in shapes.iter().enumerate() {
         durations_ms.push(match tables {
-            Some(found) => duration_ms(&found[index], shapes[index].timescale),
+            Some(found) => duration_ms(&found[index], shapes[index]),
             None => 0,
         });
     }
@@ -608,10 +626,12 @@ fn build_moov_of_shapes(
 }
 
 /// Playing time of one track in milliseconds.
-fn duration_ms(tables: &TrackTables, timescale: u32) -> u32 {
+fn duration_ms(tables: &TrackTables, shape: &TrackShape) -> u32 {
     let media: u64 = tables.durations.iter().map(|d| u64::from(*d)).sum();
-    let scale = u64::from(timescale.max(1));
-    ((media.saturating_mul(1000) + scale / 2) / scale) as u32
+    let media = media.saturating_sub(shape.media_start);
+    let scale = u64::from(shape.timescale.max(1));
+    let presented = (media.saturating_mul(1000) + scale / 2) / scale;
+    presented.saturating_add(shape.start_delay_ms).min(u64::from(u32::MAX)) as u32
 }
 
 fn build_trak(
@@ -627,9 +647,9 @@ fn build_trak(
     tkhd.extend_from_slice(&shape.track_id.to_be_bytes());
     tkhd.extend_from_slice(&0u32.to_be_bytes());
     tkhd.extend_from_slice(&duration_ms.to_be_bytes());
-    // The eight zero bytes cover the reserved field, the layer and the
-    // alternate group; the volume and the second reserved field follow.
     tkhd.extend_from_slice(&[0u8; 8]);
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&if shape.handler == *b"soun" { 1u16 } else { 0u16 }.to_be_bytes());
     tkhd.extend_from_slice(&if shape.handler == *b"soun" {
         0x0100u16
     } else {
@@ -655,10 +675,11 @@ fn build_trak(
     mdhd.extend_from_slice(&0u16.to_be_bytes());
     let mdhd = full_box(b"mdhd", 0, 0, &mdhd);
 
-    let mut hdlr = Vec::with_capacity(21);
+    let mut hdlr = Vec::with_capacity(21 + shape.name.len());
     hdlr.extend_from_slice(&0u32.to_be_bytes());
     hdlr.extend_from_slice(&shape.handler);
     hdlr.extend_from_slice(&[0u8; 12]);
+    hdlr.extend_from_slice(shape.name.as_bytes());
     hdlr.push(0);
     let hdlr = full_box(b"hdlr", 0, 0, &hdlr);
 
@@ -692,9 +713,33 @@ fn build_trak(
     box_of(b"trak", &{
         let mut body = Vec::new();
         body.extend_from_slice(&tkhd);
+        if shape.media_start > 0 || (shape.start_delay_ms > 0 && presentation_delay(shape, tables).is_none()) {
+            let mut edit = Vec::new();
+            edit.extend_from_slice(&(1 + u32::from(shape.start_delay_ms > 0)).to_be_bytes());
+            if shape.start_delay_ms > 0 {
+                edit.extend_from_slice(&shape.start_delay_ms.to_be_bytes());
+                edit.extend_from_slice(&(-1i64).to_be_bytes());
+                edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            }
+            edit.extend_from_slice(&u64::from(duration_ms).saturating_sub(shape.start_delay_ms).to_be_bytes());
+            edit.extend_from_slice(&shape.media_start.to_be_bytes());
+            edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            body.extend_from_slice(&box_of(b"edts", &full_box(b"elst", 1, 0, &edit)));
+        }
         body.extend_from_slice(&mdia);
         body
     })
+}
+
+/// The fragmented header retains the edit so recovery can rebuild the
+/// presentation timestamps once the complete sample tables are available.
+fn presentation_delay(shape: &TrackShape, tables: Option<&TrackTables>) -> Option<u32> {
+    if shape.handler != *b"vide" || shape.media_start != 0 { return None; }
+    let ticks = shape.start_delay_ms.checked_mul(u64::from(shape.timescale))?;
+    if ticks % 1000 != 0 { return None; }
+    let delay = u32::try_from(ticks / 1000).ok()?;
+    tables?.composition.iter().copied().max().unwrap_or(0).checked_add(delay)?;
+    Some(delay)
 }
 
 fn build_stbl(
@@ -739,7 +784,8 @@ fn build_stbl(
     let mut ctts = Vec::new();
     let mut have_ctts = false;
     if let Some(found) = tables {
-        if found.composition.iter().any(|offset| *offset != 0) {
+        let delay = presentation_delay(shape, tables).unwrap_or(0);
+        if delay != 0 || found.composition.iter().any(|offset| *offset != 0) {
             let mut entries = Vec::new();
             let mut at = 0;
             while at < found.composition.len() {
@@ -749,7 +795,7 @@ fn build_stbl(
                     end += 1;
                 }
                 entries.extend_from_slice(&((end - at) as u32).to_be_bytes());
-                entries.extend_from_slice(&(found.composition[at] as i32).to_be_bytes());
+                entries.extend_from_slice(&(found.composition[at] + delay).to_be_bytes());
                 at = end;
             }
             ctts.extend_from_slice(&((entries.len() / 8) as u32).to_be_bytes());
@@ -1091,7 +1137,7 @@ fn summarize(collected: &Collected) -> Summary {
         tracks.push(TrackSummary {
             samples: tables.sizes.len(),
             keyframes: tables.keyframes.len(),
-            duration_ms: u64::from(duration_ms(tables, shape.timescale)),
+            duration_ms: u64::from(duration_ms(tables, shape)),
         });
     }
     Summary {
@@ -1433,7 +1479,10 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
         // The handler of a handler box is a four-byte field, so the unknown
         // sentinel carries a trailing zero byte.
         let mut handler = *b"und\0";
+        let mut name = String::new();
         let mut timescale = 0u32;
+        let mut media_start = 0u64;
+        let mut start_delay_ms = 0u64;
         let mut language = *b"und";
         let mut tables = TrackTables::empty();
         let mut stss: Option<Vec<u32>> = None;
@@ -1442,6 +1491,30 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
         for outer in spans_of(trak) {
             let outer_body = &trak[outer.offset + outer.header..outer.offset + outer.size];
             match &outer.fourcc {
+                b"edts" => {
+                    for edit in spans_of(outer_body) {
+                        if edit.fourcc != *b"elst" { continue; }
+                        let list = &outer_body[edit.offset + edit.header..edit.offset + edit.size];
+                        let mut reader = Reader::new(list);
+                        let format = reader.u32()? >> 24;
+                        let count = reader.u32()?;
+                        if !(1..=2).contains(&count) || format > 1 {
+                            return Err("Unsupported recording edit list".into());
+                        }
+                        if count == 2 {
+                            start_delay_ms = if format == 1 { reader.u64()? } else { u64::from(reader.u32()?) };
+                            let empty = reader.take(if format == 1 { 8 } else { 4 })?;
+                            if !empty.iter().all(|&byte| byte == 255) || reader.u32()? != 0x0001_0000 {
+                                return Err("Unsupported recording start offset".into());
+                            }
+                        }
+                        reader.take(if format == 1 { 8 } else { 4 })?;
+                        media_start = if format == 1 { reader.u64()? } else { u64::from(reader.u32()?) };
+                        if reader.u32()? != 0x0001_0000 || media_start > i64::MAX as u64 {
+                            return Err("Unsupported recording edit time".into());
+                        }
+                    }
+                }
                 b"tkhd" => {
                     let version = outer_body[0];
                     let flags =
@@ -1464,11 +1537,17 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                     let _ = reader.take(8)?;
                     let _ = reader.take(2)?;
                     let _ = reader.take(2)?;
+                    if outer_body.len() >= 84 {
+                        let _ = reader.take(4)?;
+                    }
                     let _ = reader.take(36)?;
                     shape = Some(TrackShape {
+                        name: String::new(),
                         handler,
                         codec: *b"\0\0\0\0",
                         timescale,
+                        media_start,
+                        start_delay_ms,
                         width: reader.u32()? >> 16,
                         height: reader.u32()? >> 16,
                         language,
@@ -1509,6 +1588,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                     reader.u8()?,
                                     reader.u8()?,
                                 ];
+                                name = String::from_utf8_lossy(inner_body.get(24..).unwrap_or_default())
+                                    .trim_end_matches('\0').to_owned();
                             }
                             b"minf" => {
                                 for leaf in spans_of(inner_body) {
@@ -1671,6 +1752,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
             Some(shape) => shape,
             None => continue,
         };
+        shape.media_start = media_start;
+        shape.start_delay_ms = start_delay_ms;
         if shape.timescale == 0 && timescale != 0 {
             shape.timescale = timescale;
             shape.language = language;
@@ -1678,6 +1761,7 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
         if shape.handler == *b"und\0" && handler != *b"und\0" {
             shape.handler = handler;
         }
+        shape.name = name;
         if shape.entry.is_empty() {
             continue;
         }

@@ -30,6 +30,34 @@ use crate::design_widgets::{Declaration, WIDGET, WIDGET_CATALOG};
 use crate::disc::R;
 use crate::scene_qc::{Borders, Finding, Picture, Review, ReviewFacts, SceneAdvisor, Settings};
 
+/// Text rows for the render queue panel, derived from the current operation response.
+pub fn render_lines(response: &serde_json::Value) -> Vec<String> {
+    let queue = response.get("queue").unwrap_or(&serde_json::Value::Null);
+    let depth = queue.get("depth").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let mut lines = vec![format!("Render queue: {depth} active")];
+    if let Some(rate) = queue.get("throughput_per_hour").and_then(serde_json::Value::as_f64) {
+        lines.push(format!("Measured throughput: {rate:.1} jobs per hour"));
+    }
+    if let Some(eta) = queue.get("eta_ms").and_then(serde_json::Value::as_u64) {
+        lines.push(format!("Estimated remaining: {}", format_duration(Duration::from_millis(eta))));
+    }
+    let jobs = response.get("jobs").and_then(serde_json::Value::as_array);
+    for job in jobs.into_iter().flatten() {
+        let id = job.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let state = job.get("state").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        let progress = job.get("progress").and_then(serde_json::Value::as_f64);
+        let output = job.get("output").and_then(serde_json::Value::as_str).unwrap_or("");
+        let mut line = format!("{id}: {state}");
+        if let Some(progress) = progress { line.push_str(&format!(" {:.0}%", progress * 100.0)); }
+        if !output.is_empty() { line.push_str(&format!(" → {output}")); }
+        if let Some(error) = job.get("error").and_then(serde_json::Value::as_str) {
+            if !error.is_empty() { line.push_str(&format!(" — {error}")); }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// The batch queue widget declaration, compiled into the binary.
 pub const BATCH_QUEUE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.batch-queue.dzv3");

@@ -30,13 +30,18 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+fn strip_build_metadata(v: &mut V) {
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove("version");
+        fields.remove("internal_build");
+    }
+}
 fn append(mut v: V) -> R<()> {
     let _guard = WRITER.lock().map_err(|_| "Disc log unavailable")?;
     let dir = queue::home();
     fs::create_dir_all(&dir).msg()?;
+    strip_build_metadata(&mut v);
     v["time_ms"] = json!(now());
-    v["version"] = json!(crate::net::VERSION);
-    v["internal_build"] = json!(env!("DISC_INTERNAL_BUILD"));
     v["platform"] = json!(std::env::consts::OS);
     let mut line = v.to_string();
     let path = dir.join("disc-events.jsonl");
@@ -317,7 +322,10 @@ fn events() -> R<(Vec<V>, usize)> {
             .filter(|s| !s.is_empty())
         {
             match serde_json::from_slice::<V>(l) {
-                Ok(v) if v["event"].is_string() => rows.push(v),
+                Ok(mut v) if v["event"].is_string() => {
+                    strip_build_metadata(&mut v);
+                    rows.push(v);
+                }
                 _ => bad += 1,
             }
         }
@@ -489,7 +497,7 @@ fn history(discs: &mut Discs, known: &BTreeMap<String, u64>, attempts: &mut Vec<
                 d.retried = true;
                 let message = row["message"].as_str().unwrap_or("");
                 d.problem(message, "");
-                attempts.push(json!({"event":"legacy_failure","time_ms":t,"key":key,"job":id,"version":row["version"],"issue":issue(message,""),"block":block(message)}));
+                attempts.push(json!({"event":"legacy_failure","time_ms":t,"key":key,"job":id,"issue":issue(message,""),"block":block(message)}));
             }
         }
         let previous = text(&dir.join("previous-verify.log"));
@@ -1041,6 +1049,21 @@ pub fn export() -> R<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_event_build_metadata_is_read_without_exporting_it() {
+        let mut row = json!({
+            "event":"stage",
+            "phase":"Reading",
+            "version":"older-data",
+            "internal_build":"older-data"
+        });
+        strip_build_metadata(&mut row);
+        assert_eq!(row["event"], "stage");
+        assert_eq!(row["phase"], "Reading");
+        assert!(row.get("version").is_none());
+        assert!(row.get("internal_build").is_none());
+    }
+
     #[test]
     #[ignore = "Writes a journal in isolated DISC_LIBRARY_DATA"]
     fn journal_survives_retry_and_preserves_failure() {

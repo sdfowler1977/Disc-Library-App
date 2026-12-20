@@ -12,6 +12,7 @@
 
 pub mod aac;
 mod aac_lc;
+pub(crate) use aac_lc::decode_audio;
 pub mod ac3;
 pub mod analysis;
 pub mod cleanup;
@@ -33,6 +34,7 @@ pub mod ps;
 pub mod quality;
 pub mod scale;
 pub mod source;
+pub mod transport;
 pub mod types;
 
 #[cfg(test)]
@@ -561,6 +563,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
         SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => remux_mp4(request),
         SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
@@ -603,6 +606,7 @@ pub fn transcode(request: &mut EncodeRequest) -> R<String> {
     match kind {
         SourceKind::Mp4 => encode_movie(request),
         SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
@@ -731,7 +735,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         width as usize,
         height as usize,
         fps,
-        request.bitrate_kbps.max(200),
+        request.bitrate_kbps,
     ));
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
@@ -887,7 +891,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         width as usize,
         height as usize,
         fps,
-        request.bitrate_kbps.max(200),
+        request.bitrate_kbps,
     ));
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
@@ -998,11 +1002,6 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     if video.codec != "avc1" {
         return Err("The movie does not hold H.264 video".into());
     }
-    // The owned decoder reads the streams the owned encoder writes. A stream
-    // with another profile is reported rather than decoded wrongly.
-    if video.avcc_record.len() > 1 && video.avcc_record[1] != 66 {
-        return Err("The movie holds a high profile H.264 stream, which this engine cannot read yet".into());
-    }
     let fps = frame_rate((
         video.timescale.max(1),
         video.sample_delta.max(1),
@@ -1014,7 +1013,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         width as usize,
         height as usize,
         fps,
-        request.bitrate_kbps.max(200),
+        request.bitrate_kbps,
     ));
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
@@ -1025,8 +1024,9 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &request.chapters,
     )?;
+    writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let sound = tracks.iter().find(|t| !t.is_video());
+    let sound = tracks.iter().find(|t| t.handler == *b"soun");
     let audio_track = sound.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(

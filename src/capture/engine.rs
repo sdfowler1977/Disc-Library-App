@@ -7,6 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use crate::replay_buffer::ReplayBuffer;
+use super::studio::recorder::LiveCaptureControl;
 
 use super::studio::recorder::{self, StudioHandle, StudioSummary};
 use super::basic::{BasicHandle, BasicSummary};
@@ -121,6 +124,17 @@ pub fn start_capture(
     out_dir: &Path,
     name: &str,
 ) -> R<CaptureHandle> {
+    start_capture_with_replay(mode, settings, out_dir, name, None, None)
+}
+
+pub fn start_capture_with_replay(
+    mode: EngineMode,
+    settings: &EngineSettings,
+    out_dir: &Path,
+    name: &str,
+    replay: Option<Arc<Mutex<ReplayBuffer>>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
+) -> R<CaptureHandle> {
     match mode {
         EngineMode::Basic => Ok(CaptureHandle {
             mode,
@@ -131,10 +145,12 @@ pub fn start_capture(
         }),
         EngineMode::Studio => Ok(CaptureHandle {
             mode,
-            inner: Inner::Studio(recorder::start_studio_capture(
+            inner: Inner::Studio(recorder::start_studio_capture_with_replay(
                 settings,
                 out_dir.to_path_buf(),
                 name,
+                replay,
+                control,
             )?),
         }),
     }

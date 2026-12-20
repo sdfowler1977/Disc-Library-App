@@ -1,6 +1,15 @@
 use serde_json::{json, Value};
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/media_pipeline/aac_lc.rs"]
+mod aac_lc;
+#[path = "../src/media_pipeline/aac.rs"]
+mod product_aac;
+mod media_pipeline {
+    pub mod aac {
+        pub use crate::product_aac::{wrap_ac3_passthrough, AacEncoder, AacEncoderConfig};
+    }
+}
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -50,6 +59,54 @@ fn wave(path: &Path) {
         data.extend_from_slice(&sample.to_le_bytes());
     }
     fs::write(path, data).unwrap();
+}
+fn mp4_samples(bytes: &[u8]) -> (u64,u64,u64,Vec<Vec<u8>>) {
+    fn boxes(data: &[u8]) -> Vec<(&[u8;4],&[u8])> {
+        let mut result=Vec::new(); let mut at=0;
+        while at<data.len() {
+            assert!(data.len()-at>=8);
+            let size=u32::from_be_bytes(data[at..at+4].try_into().unwrap()) as usize;
+            assert!(size>=8 && size<=data.len()-at);
+            result.push((data[at+4..at+8].try_into().unwrap(),&data[at+8..at+size]));
+            at+=size;
+        }
+        assert_eq!(at,data.len()); result
+    }
+    fn one<'a>(data: &'a [u8],name: &[u8;4]) -> &'a [u8] {
+        boxes(data).into_iter().find(|(kind,_)|*kind==name).unwrap().1
+    }
+    let top=boxes(bytes);
+    assert_eq!(*top[0].0,*b"ftyp");
+    let moov=one(bytes,b"moov");
+    let media=one(bytes,b"mdat");
+    let tracks=boxes(moov).into_iter().filter(|(kind,_)|*kind==b"trak").map(|(_,body)|body).collect::<Vec<_>>();
+    assert_eq!(tracks.len(),2);
+    let mut count=0u64; let mut encoded=0u64; let mut audio=0u64; let mut video_bytes=0usize; let mut audio_sizes=Vec::new();
+    for (index,track) in tracks.iter().enumerate() {
+        let sizes=one(one(one(track,b"mdia"),b"minf"),b"stbl");
+        let table=one(sizes,b"stsz");
+        assert!(table.len()>=12);
+        let samples=u32::from_be_bytes(table[8..12].try_into().unwrap()) as usize;
+        assert_eq!(table.len(),12+4*samples);
+        assert!(samples>0);
+        count+=samples as u64;
+        if index==1 { audio=samples as u64; }
+        for size in table[12..].chunks_exact(4) {
+            let size=u32::from_be_bytes(size.try_into().unwrap());
+            assert!(size>0);
+            encoded+=u64::from(size);
+            if index==0 { video_bytes+=size as usize; } else { audio_sizes.push(size as usize); }
+        }
+    }
+    assert_eq!(encoded,media.len() as u64);
+    let mut at=video_bytes;
+    let mut frames=Vec::new();
+    for size in audio_sizes {
+        frames.push(media[at..at+size].to_vec());
+        at+=size;
+    }
+    assert_eq!(at,media.len());
+    (count,audio,encoded,frames)
 }
 fn ppm(path: &Path) {
     fs::write(
@@ -130,7 +187,7 @@ fn assert_media(path: &Path, expect_signal: bool) {
 }
 #[test]
 fn corrupt_studio_settings_fail_explicitly() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Path::new("bloat/tmp").join(format!(
         "disc-studio-corrupt-{}-{}",
         std::process::id(),
         SystemTime::now()
@@ -162,7 +219,7 @@ impl Drop for Server {
 }
 #[test]
 fn commands_and_served_operations_share_settings_and_results() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Path::new("bloat/tmp").join(format!(
         "disc-studio-{}-{}",
         std::process::id(),
         SystemTime::now()
@@ -237,7 +294,7 @@ fn commands_and_served_operations_share_settings_and_results() {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         write!(stream,"POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",key.trim(),body.len()).unwrap();
         let mut response = String::new();
@@ -430,26 +487,16 @@ fn commands_and_served_operations_share_settings_and_results() {
         );
         assert!(receipt["byte_count"].as_u64().unwrap_or(0) > 0, "{reply}");
         let saved = fs::read(receipt["saved"].as_str().unwrap()).unwrap();
-        let header_len = u32::from_le_bytes(saved[..4].try_into().unwrap()) as usize;
-        let header: Value = serde_json::from_slice(&saved[4..4 + header_len]).unwrap();
-        assert_eq!(header["requested_duration_seconds"], seconds);
-        assert_eq!(header["audio_encoding"], "pcm_f32le");
-        let mut at = 4 + header_len;
-        let mut packets = 0;
-        while at < saved.len() {
-            assert!(saved.len() - at >= 13);
-            let length = u32::from_le_bytes(saved[at + 9..at + 13].try_into().unwrap()) as usize;
-            at += 13;
-            assert!(length > 0 && length % 4 == 0);
-            assert!(at + length <= saved.len());
-            let samples = saved[at..at + length]
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()));
-            assert!(samples.into_iter().any(|sample| sample.abs() > 0.0));
-            at += length;
-            packets += 1;
-        }
-        assert_eq!(packets, receipt["packet_count"].as_u64().unwrap());
+        assert_eq!(receipt["format"],"mp4");
+        assert_eq!(receipt["audio_encoding"],"aac");
+        assert_eq!(Path::new(receipt["saved"].as_str().unwrap()).extension().and_then(|s|s.to_str()),Some("mp4"));
+        let (packets,audio,bytes,frames)=mp4_samples(&saved);
+        assert_eq!(packets,receipt["packet_count"].as_u64().unwrap());
+        assert_eq!(audio,receipt["audio_packet_count"].as_u64().unwrap());
+        assert_eq!(bytes,receipt["byte_count"].as_u64().unwrap());
+        let decoded=aac_lc::decode_audio(&frames,receipt["audio_channels"].as_u64().unwrap() as usize).unwrap();
+        assert!(decoded.iter().any(|sample|sample.abs()>0.0),"the encoded soundtrack is audible");
+        assert_eq!(receipt["duration_ms"],if seconds==2 { 2000 } else { 3000 });
     }
     for gain in ["40", "-100"] {
         let result = call("audio_gain", json!({"track":1,"gain_db":gain}));

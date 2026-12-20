@@ -35,9 +35,26 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind};
+use super::sources::{FrameSource, SourceKind, ColorSource};
 use super::stream::{Endpoint, RtmpStreamSink, SrtStreamSink, StreamTracks};
 use super::StudioSession;
+use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
+
+#[derive(Default)]
+pub struct LiveCaptureControl {
+    pub scene: Option<String>,
+    pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+}
+
+/// Track one is the program bus. Additional inputs follow the visible
+/// scene layer order, with one fader per distinct source.
+pub fn audio_sources(scenes: &super::scene::SceneSet) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    scenes.active_scene().into_iter().flat_map(|scene| scene.layers.iter())
+        .filter(|layer| layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt))
+        .filter(|layer| seen.insert(&layer.source.id))
+        .map(|layer| layer.source.id.clone()).collect()
+}
 
 /// The registry id the host registers the live display under.
 pub const DISPLAY_SOURCE_ID: &str = "screen";
@@ -120,7 +137,7 @@ pub fn attach_display(session: &mut StudioSession, rect: CaptureRect, pts_ms: Cl
 pub struct StudioSummary {
     /// The recording file.
     pub output: PathBuf,
-    /// The number of composited frames.
+    /// The number of picture packets sent to the recorder.
     pub frames: u64,
     /// How long the session ran.
     pub duration_ms: u64,
@@ -146,7 +163,7 @@ impl StudioHandle {
         self.started.elapsed()
     }
 
-    /// The number of composited frames so far.
+    /// The number of picture packets sent to the recorder so far.
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -170,6 +187,16 @@ pub fn start_studio_capture(
     out_dir: PathBuf,
     name: &str,
 ) -> R<StudioHandle> {
+    start_studio_capture_with_replay(settings, out_dir, name, None, None)
+}
+
+pub fn start_studio_capture_with_replay(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    name: &str,
+    replay: Option<Arc<Mutex<ReplayBuffer>>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
+) -> R<StudioHandle> {
     settings.validate()?;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
@@ -177,7 +204,7 @@ pub fn start_studio_capture(
     let frames_c = frames.clone();
     let settings = settings.clone();
     let name = name.to_string();
-    let worker = thread::spawn(move || run(&settings, out_dir, &name, stop_c, frames_c));
+    let worker = thread::spawn(move || run(&settings, out_dir, &name, stop_c, frames_c, replay, control));
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
@@ -214,11 +241,12 @@ fn run(
     name: &str,
     stop: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
+    replay: Option<Arc<Mutex<ReplayBuffer>>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
 ) -> R<StudioSummary> {
-    let rect = DisplaySource::primary_display()?;
     let mut session = StudioSession::load(settings)?;
     let clock: Clock = Arc::new(AtomicU64::new(0));
-    attach_display(&mut session, rect, clock.clone());
+    register_scene_sources(&mut session, &clock)?;
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file.
@@ -226,32 +254,45 @@ fn run(
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     session.add_sink(recording.sink);
+    let mut program = ProgramOutputs(Vec::new());
+    if let Some(replay) = replay {
+        program.0.push(Box::new(ReplaySink { ring: replay, first: true }));
+    }
 
-    // The stream: the sound track goes out when the settings name an
-    // endpoint. The picture track joins it once an encoder fills the packet
-    // stream with encoded video; until then the picture packets carry the
-    // composited frame itself, which no receiver can decode.
+    // Replay and live output share one encoded program and one media clock.
     let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
     let failure = Arc::new(Mutex::new(None));
     if !endpoint_text.is_empty() {
-        let endpoint = Endpoint::parse(&endpoint_text)?;
-        let sink: Box<dyn PacketSink> = match &endpoint {
-            Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
-                &endpoint,
-                StreamTracks::AUDIO_ONLY,
-                Duration::from_secs(5),
-            )?),
-            _ => Box::new(RtmpStreamSink::connect(
-                &endpoint,
-                StreamTracks::AUDIO_ONLY,
-                Duration::from_secs(5),
-            )?),
-        };
-        session.add_sink(Box::new(ResilientSink {
-            inner: sink,
-            failure: failure.clone(),
-        }));
-        backend.push_str(&format!("; sound stream to {endpoint_text}"));
+        let connected = (|| -> R<Box<dyn PacketSink>> {
+            let endpoint = Endpoint::parse(&endpoint_text)?;
+            let sink: Box<dyn PacketSink> = match &endpoint {
+                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
+                    &endpoint, StreamTracks::BOTH, Duration::from_secs(5))?),
+                _ => Box::new(RtmpStreamSink::connect(
+                    &endpoint, StreamTracks::AUDIO_ONLY, Duration::from_secs(5))?),
+            };
+            Ok(sink)
+        })();
+        match connected {
+            Ok(sink) => {
+                let sink = Box::new(ResilientSink { inner: sink, failure: failure.clone() });
+                if endpoint_text.to_ascii_lowercase().starts_with("srt://") {
+                    program.0.push(sink);
+                } else { session.add_sink(sink); }
+                backend.push_str("; streaming");
+            }
+            Err(reason) => {
+                *failure.lock().map_err(|_| "Stream status lock failed".to_string())? = Some(reason);
+                backend.push_str("; stream unavailable");
+            }
+        }
+    }
+
+    if !program.0.is_empty() {
+        let video = session.encoder_config();
+        let encoded = EncodedStreamSink::new(Box::new(program), video.width as usize, video.height as usize,
+            settings.studio.fps, settings.studio.video_bitrate_kbps);
+        session.add_sink(Box::new(encoded));
     }
 
     // The frame rate is a runtime value: any positive rate works and the
@@ -265,10 +306,23 @@ fn run(
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
         clock.store(pts, Ordering::Relaxed);
-        let chunk = audio.read();
-        session.step(pts, chunk.as_ref())?;
-        count += 1;
-        frames.store(count, Ordering::Relaxed);
+        let (scene, tracks) = if let Some(control) = &control {
+            let mut control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
+            (control.scene.take(), control.tracks.clone())
+        } else { (None, Default::default()) };
+        if let Some(name) = scene {
+                *session.scenes_mut() = super::scene::SceneSet::load()?;
+                let index = session.scenes().scenes.iter().position(|scene| scene.name == name)
+                    .ok_or_else(|| format!("Scene {name:?} is unavailable to the capture"))?;
+                session.scenes_mut().active = index;
+                register_scene_sources(&mut session, &clock)?;
+        }
+        let chunk = mix_scene_audio(&mut session, pts, audio.read(), &tracks)?;
+        let frame = session.step(pts, chunk.as_ref())?;
+        if frame.video_kind != super::encoder::PacketKind::Config {
+            count += 1;
+            frames.store(count, Ordering::Relaxed);
+        }
         let spent = tick.elapsed();
         if spent < interval {
             thread::sleep(interval - spent);
@@ -294,6 +348,205 @@ fn run(
     })
 }
 
+fn mix_scene_audio(
+    session: &mut StudioSession, pts_ms: u64, loopback: Option<AudioChunk>,
+    tracks: &std::collections::BTreeMap<u64, (bool, f64)>,
+) -> R<Option<AudioChunk>> {
+    let gain = |track| match tracks.get(&track) {
+        Some((true, _)) => 0.0,
+        Some((false, db)) => 10.0_f64.powf(db / 20.0),
+        None => 1.0,
+    };
+    let mut samples = Vec::<f64>::new();
+    let mut add = |audio: AudioChunk, level: f64| -> R<()> {
+        if audio.sample_rate != 48_000 || audio.channels != 2 {
+            return Err("Scene audio source must provide stereo PCM at 48 kHz".into());
+        }
+        if samples.len() < audio.samples.len() { samples.resize(audio.samples.len(), 0.0); }
+        for (target, sample) in samples.iter_mut().zip(audio.samples) {
+            *target += f64::from(sample) * level;
+        }
+        Ok(())
+    };
+    if let Some(audio) = loopback { add(audio, 1.0)?; }
+    for (index, id) in audio_sources(session.scenes()).into_iter().enumerate() {
+        let Some(source) = session.registry_mut().get_mut(&id) else { continue };
+        let Some(audio) = source.take_audio(pts_ms)? else { continue };
+        add(audio, gain(index as u64 + 2))?;
+    }
+    if samples.is_empty() { return Ok(None); }
+    let master = gain(1);
+    let samples = samples.into_iter().map(|value| (value * master).round()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16).collect();
+    Ok(Some(AudioChunk { sample_rate: 48_000, channels: 2, samples }))
+}
+
+fn register_scene_sources(session: &mut StudioSession, clock: &Clock) -> R<()> {
+    let visible: Vec<_> = session.scenes().active_scene().into_iter()
+        .flat_map(|scene| scene.layers.iter().filter(|layer| layer.visible).map(|layer| (layer.source.kind, layer.source.id.clone(), scene.width, scene.height)))
+        .collect();
+    if visible.is_empty() || visible.iter().any(|(kind, _, _, _)| *kind == SourceKind::Screen) {
+        let rect = DisplaySource::primary_display()?;
+        attach_display(session, rect, clock.clone());
+    }
+    for (kind, id, width, height) in visible {
+        match kind {
+            SourceKind::Color => session.registry_mut().register(&id,
+                Box::new(ColorSource { color: [32, 32, 32, 255], width, height, pts_ms: 0 })),
+            SourceKind::MediaFile => session.registry_mut().register(&id,
+                Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?)),
+            SourceKind::Srt => {
+                // A scene refresh can reference the same running listener.
+                // Keep its socket and decoder state across layer changes.
+                if session.registry_mut().contains(&id) { continue; }
+                let endpoint = Endpoint::parse(&id)?;
+                let Endpoint::Srt { host, port, .. } = endpoint else {
+                    return Err("SRT scene source requires an srt endpoint".into());
+                };
+                use std::net::ToSocketAddrs;
+                let bind = (host.as_str(), port).to_socket_addrs()
+                    .map_err(|error| format!("Resolve stream listener: {error}"))?
+                    .next().ok_or("Stream listener has no address")?;
+                let passphrase = crate::engine_cli::stream_passphrase()?.unwrap_or_default();
+                let source = super::stream::SrtStreamSource::open(
+                    crate::transport_srt::PeerRole::Listener, bind, None, &passphrase,
+                    Duration::from_secs(5))?;
+                session.registry_mut().register_srt(&id, source);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }
+
+impl MediaFileSource {
+    fn open(path: &Path, clock: Clock) -> R<Self> {
+        let clip = crate::footage::read(path)?;
+        if clip.frames.is_empty() { return Err("Media source has no video frames".into()); }
+        let mut clip = clip;
+        clip.audio = clip.audio.into_iter().map(|sound|
+            crate::audio_mastering::fold_to_channels(&sound, 2,
+                crate::audio_mastering::LowFrequencyRouting::Drop)).collect();
+        Ok(Self { clip, clock, audio_at: 0 })
+    }
+}
+
+impl FrameSource for MediaFileSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let pts = self.clock.load(Ordering::Relaxed);
+        let index = (u128::from(pts) * u128::from(self.clip.fps.0) /
+            (1000 * u128::from(self.clip.fps.1))) as usize;
+        let rgb = &self.clip.frames[index % self.clip.frames.len()];
+        let mut bgra = Vec::with_capacity(self.clip.width * self.clip.height * 4);
+        for pixel in rgb.chunks_exact(3) { bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]); }
+        Ok(Some(Frame::from_bgra(self.clip.width as u32, self.clip.height as u32, pts, bgra)?))
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<AudioChunk>> {
+        let Some(sound) = self.clip.audio.first() else { return Ok(None) };
+        if sound.frames() == 0 || pts_ms <= self.audio_at { return Ok(None) }
+        let start = (u128::from(self.audio_at) * 48_000 / 1000) as usize;
+        let end = (u128::from(pts_ms) * 48_000 / 1000) as usize;
+        self.audio_at = pts_ms;
+        let mut samples = Vec::with_capacity((end - start) * 2);
+        let video_frames_at_48k = (self.clip.frames.len() as u128 * 48_000
+            * u128::from(self.clip.fps.1) / u128::from(self.clip.fps.0)).max(1);
+        for output_frame in start..end {
+            let within_video = output_frame as u128 % video_frames_at_48k;
+            let source_pos = within_video as f64 * f64::from(sound.sample_rate) / 48_000.0;
+            if source_pos >= sound.frames() as f64 {
+                samples.extend_from_slice(&[0, 0]);
+                continue;
+            }
+            let first = source_pos.floor() as usize;
+            let next = (first + 1).min(sound.frames() - 1);
+            let fraction = (source_pos - first as f64) as f32;
+            for channel in 0..2 {
+                let left = sound.samples[first * 2 + channel];
+                let right = sound.samples[next * 2 + channel];
+                let value = left + (right - left) * fraction;
+                samples.push((value.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+        }
+        Ok(Some(AudioChunk { sample_rate: 48_000, channels: 2, samples }))
+    }
+}
+
+struct ProgramOutputs(Vec<Box<dyn PacketSink>>);
+impl PacketSink for ProgramOutputs {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        for sink in &mut self.0 { sink.write_packet(packet)?; }
+        Ok(())
+    }
+    fn finish(&mut self) -> R<()> {
+        for sink in &mut self.0 { sink.finish()?; }
+        Ok(())
+    }
+}
+
+struct EncodedStreamSink {
+    inner: Box<dyn PacketSink>,
+    encoder: crate::media_pipeline::h264::RealH264Encoder,
+    topology: crate::media_pipeline::compute::ComputeTopology,
+    width: usize,
+    height: usize,
+}
+
+impl EncodedStreamSink {
+    fn new(inner: Box<dyn PacketSink>, width: usize, height: usize, fps: u32, bitrate: u32) -> Self {
+        Self { inner, encoder: crate::media_pipeline::h264::RealH264Encoder::new(width, height, fps, bitrate),
+            topology: crate::media_pipeline::compute::ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard, false),
+            width, height }
+    }
+}
+
+impl PacketSink for EncodedStreamSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        match packet.kind {
+            super::encoder::PacketKind::Config => Ok(()),
+            super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
+                if packet.bytes.len() != self.width * self.height * 4 { return Err("Stream picture size differs from canvas".into()); }
+                let mut rgb = Vec::with_capacity(self.width * self.height * 3);
+                for pixel in packet.bytes.chunks_exact(4) { rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]); }
+                let (y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p(&rgb, self.width, self.height)?;
+                let (compressed, _) = self.encoder.encode_yuv420p(&self.topology, &y, &u, &v,
+                    packet.pts_ms.saturating_mul(1000), matches!(packet.kind, super::encoder::PacketKind::KeyFrame));
+                if compressed.keyframe {
+                    self.inner.write_packet(&Packet { kind: super::encoder::PacketKind::Config,
+                        pts_ms: packet.pts_ms, bytes: self.encoder.avcc_record() })?;
+                }
+                self.inner.write_packet(&Packet { kind: if compressed.keyframe { super::encoder::PacketKind::KeyFrame }
+                    else { super::encoder::PacketKind::DeltaFrame }, pts_ms: packet.pts_ms, bytes: compressed.avcc_sample })
+            }
+            super::encoder::PacketKind::Audio => self.inner.write_packet(packet),
+        }
+    }
+    fn finish(&mut self) -> R<()> { self.inner.finish() }
+}
+
+struct ReplaySink { ring: Arc<Mutex<ReplayBuffer>>, first: bool }
+
+impl PacketSink for ReplaySink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        let kind = match packet.kind {
+            super::encoder::PacketKind::Config => ReplayKind::Config,
+            super::encoder::PacketKind::KeyFrame => ReplayKind::KeyFrame,
+            super::encoder::PacketKind::DeltaFrame => ReplayKind::DeltaFrame,
+            super::encoder::PacketKind::Audio => ReplayKind::Audio,
+        };
+        let mut ring = self.ring.lock().map_err(|_| "Replay ring lock failed".to_string())?;
+        if self.first { *ring = ReplayBuffer::new(*ring.config()); self.first = false; }
+        ring
+            .push(ReplayPacket { kind, pts_ms: packet.pts_ms, bytes: packet.bytes.clone() })
+            .map_err(|error| error.to_string())
+    }
+    fn finish(&mut self) -> R<()> { Ok(()) }
+}
+
 /// A sink that keeps the recording alive when the stream breaks: the first
 /// error is kept, the packets stop reaching the socket and the studio keeps
 /// recording.
@@ -304,12 +557,16 @@ struct ResilientSink {
 
 impl PacketSink for ResilientSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
-        let broken = self.failure.lock().map(|f| f.is_some()).unwrap_or(true);
+        let broken = self.failure.lock().map(|f| f.as_deref().is_some_and(|error| !error.starts_with("SRT_RETRYABLE:"))).unwrap_or(true);
         if broken {
             return Ok(());
         }
         if let Err(e) = self.inner.write_packet(packet) {
-            self.keep(&e);
+            if e.starts_with("SRT_RETRYABLE:") {
+                if let Ok(mut failure) = self.failure.lock() { *failure = Some(e); }
+            } else { self.keep(&e); }
+        } else if let Ok(mut failure) = self.failure.lock() {
+            if failure.as_deref().is_some_and(|error| error.starts_with("SRT_RETRYABLE:")) { *failure = None; }
         }
         Ok(())
     }
@@ -617,24 +874,73 @@ fn open_writer(
     Ok(writer)
 }
 
-/// Open the recording: without a platform video encoder there is no way to
-/// write a media file, and the studio says so instead of pretending.
 #[cfg(not(windows))]
 fn open_recording(
-    _session: &mut StudioSession,
-    _settings: &EngineSettings,
-    _out_dir: &Path,
-    _name: &str,
+    session: &mut StudioSession,
+    settings: &EngineSettings,
+    out_dir: &Path,
+    name: &str,
 ) -> R<Recording> {
-    Err("Studio capture recording needs the Windows capture path (display region grab, WASAPI \
-         loopback and the Media Foundation MP4 writer); this platform has no video encoder yet"
-        .into())
+    let config = *session.encoder_config();
+    std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
+    let output = out_dir.join(format!("{name}.mp4"));
+    let movie = crate::footage::MovieSink::create(&output, config.width as usize,
+        config.height as usize, (settings.studio.fps, 1), settings.studio.video_bitrate_kbps,
+        Some((48_000, 2)))?;
+    Ok(Recording {
+        sink: Box::new(OwnedMovieSink { movie: Some(movie) }),
+        output,
+        backend: "Product video encoder".into(),
+    })
+}
+
+#[cfg(not(windows))]
+struct OwnedMovieSink {
+    movie: Option<crate::footage::MovieSink>,
+}
+
+#[cfg(not(windows))]
+impl PacketSink for OwnedMovieSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        match packet.kind {
+            super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
+                self.movie.as_mut().ok_or("Recording already finished")?.push_bgra(&packet.bytes)?;
+            }
+            super::encoder::PacketKind::Audio => {
+                let mut samples = Vec::with_capacity(packet.bytes.len() / 2);
+                for sample in packet.bytes.chunks_exact(2) {
+                    samples.push(i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0);
+                }
+                self.movie.as_mut().ok_or("Recording already finished")?.push_audio(&samples)?;
+            }
+            super::encoder::PacketKind::Config => {}
+        }
+        Ok(())
+    }
+    fn finish(&mut self) -> R<()> {
+        self.movie.take().ok_or("Recording already finished")?.finish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::encoder::PacketKind;
+
+    #[test]
+    fn media_source_audio_follows_capture_clock() {
+        let sound = crate::audio_mastering::Soundtrack::new(48_000, 2,
+            vec![0.25; 48_000 * 2]);
+        let clip = crate::footage::Clip { width: 16, height: 16, fps: (25, 1),
+            frames: vec![vec![0; 16 * 16 * 3]], audio: vec![sound] };
+        let mut source = MediaFileSource { clip, clock: Arc::new(AtomicU64::new(0)), audio_at: 0 };
+        let chunk = source.take_audio(20).unwrap().unwrap();
+        assert_eq!((chunk.sample_rate, chunk.channels), (48_000, 2));
+        assert_eq!(chunk.samples.len(), 960 * 2);
+        assert!(chunk.samples.iter().all(|sample| *sample > 0));
+        assert!(source.take_audio(20).unwrap().is_none());
+        assert_eq!(source.take_audio(40).unwrap().unwrap().samples.len(), 960 * 2);
+    }
 
     fn session() -> StudioSession {
         StudioSession::load(&EngineSettings::default()).unwrap()

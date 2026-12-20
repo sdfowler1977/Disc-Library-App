@@ -41,8 +41,9 @@
 //!    surface is the observable: values every removed ceiling used to refuse
 //!    (250,000 kbps against the old 100,000 kbps cap, 240 fps against the old
 //!    60 fps cap, six audio tracks, lossless rate control) reach the capture
-//!    backend uncapped, while a genuinely invalid value is still refused, so
-//!    the missing refusal is a removed ceiling and not a skipped check. A
+//!    backend uncapped, while a genuinely invalid encoder value and
+//!    non-MP4 container choices are refused. This proves the missing ceiling
+//!    refusal is a removed ceiling and not a skipped check. A
 //!    source scan backs it up: none of the removed ceilings returns to the
 //!    capture, encoder or settings paths, and the hardcoded 8 Mbps and
 //!    192 kbps single-track fallbacks are gone.
@@ -1124,6 +1125,46 @@ fn release_gate_capture_settings_carry_no_cap() {
     assert!(
         !bad.status.success() && bad_text.contains("must be cbr, vbr, cqp or lossless"),
         "a genuinely invalid value must still be refused: {bad_text}"
+    );
+
+    for container_args in [
+        vec!["--capture-container", "wmv"],
+        vec!["--capture-container=wmv"],
+    ] {
+        let rejected = Command::new(bin)
+            .env_clear()
+            .arg("--unrecognized-command")
+            .args(container_args)
+            .output()
+            .expect("run invalid capture-container command");
+        let rejected_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&rejected.stdout),
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert!(
+            !rejected.status.success()
+                && rejected_text.contains("--capture-container must be mp4"),
+            "the command line must reject WMV before dispatch: {rejected_text}"
+        );
+    }
+
+    let wrong_extension = Command::new(bin)
+        .env_clear()
+        .arg("--capture-test")
+        .arg(tmp.path.join("proof-wrong-extension.wmv"))
+        .arg("1")
+        .output()
+        .expect("run capture test with a non-MP4 output name");
+    let wrong_extension_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&wrong_extension.stdout),
+        String::from_utf8_lossy(&wrong_extension.stderr)
+    );
+    assert!(
+        !wrong_extension.status.success()
+            && wrong_extension_text.contains("Capture output must use the .mp4 extension"),
+        "the capture test must reject a non-MP4 output before device discovery: {wrong_extension_text}"
     );
 
     // The source scan: none of the removed ceilings returns to the capture,
