@@ -1058,6 +1058,35 @@ impl Picture {
     fn field(&self) -> bool {
         self.structure != 3
     }
+    fn display_extension(&self, b: &mut BitReader, progressive_sequence: bool) -> VideoResult<()> {
+        if self.structure == 0 {
+            return Err("picture display extension before picture coding extension".into());
+        }
+        let offsets = if progressive_sequence {
+            if self.repeat {
+                if self.top { 3 } else { 2 }
+            } else {
+                1
+            }
+        } else if self.field() {
+            1
+        } else if self.repeat {
+            3
+        } else {
+            2
+        };
+        for _ in 0..offsets {
+            b.bits(16)?; // signed horizontal offset
+            if b.bit()? != 1 {
+                return Err("missing picture display marker".into());
+            }
+            b.bits(16)?; // signed vertical offset
+            if b.bit()? != 1 {
+                return Err("missing picture display marker".into());
+            }
+        }
+        Ok(())
+    }
     fn parity(&self) -> usize {
         usize::from(self.structure == 2)
     }
@@ -1375,17 +1404,37 @@ impl Reconstruction<'_> {
             return Err("slice outside picture".into());
         }
         let limit = self.cols * (row + 1);
+        let mut previous_coded = None;
+        let mut current_address_pos = address_pos;
         loop {
             let addr = start + blocks.len();
             if addr >= limit {
                 return Err("macroblock outside picture".into());
             }
             let type_pos = b.pos;
+            let flags = mb_type(&mut b, p.kind).map_err(|error| {
+                let prior = previous_coded.map_or_else(
+                    || "none".to_owned(),
+                    |(address, address_bit, type_bit): (usize, usize, usize)| {
+                        format!(
+                            "column {}, address bit {}, type bit {}",
+                            address % self.cols + 1,
+                            address_bit,
+                            type_bit
+                        )
+                    },
+                );
+                match slice_context(error.into(), data, type_pos, addr % self.cols + 1, row + 1) {
+                    SliceError::Syntax(mut message) => {
+                        message.push_str(&format!(
+                            "; prior coded MB {prior}; current address bit {current_address_pos}"
+                        ));
+                        SliceError::Syntax(message)
+                    }
+                    other => other,
+                }
+            })?;
             let decode = (|| -> SliceResult<Pixels> {
-                let flags = mb_type(&mut b, p.kind).map_err(|e| {
-                    b.pos = type_pos;
-                    SliceError::Syntax(e)
-                })?;
                 let intra = flags & INTRA != 0;
                 m.dirs = flags & (FORWARD | BACKWARD);
                 if m.dirs != 0 {
@@ -1471,6 +1520,7 @@ impl Reconstruction<'_> {
                 slice_context(error, data, b.pos, addr % self.cols + 1, row + 1)
             })?;
             blocks.push(pixels);
+            previous_coded = Some((addr, current_address_pos, type_pos));
             if addr + 1 == limit {
                 break;
             }
@@ -1487,6 +1537,7 @@ impl Reconstruction<'_> {
                 break;
             }
             let address_pos = b.pos;
+            current_address_pos = address_pos;
             let inc = read_address_increment(&mut b).map_err(|e| {
                 slice_context(e.into(), data, address_pos, addr % self.cols + 2, row + 1)
             })?;
@@ -1513,12 +1564,18 @@ impl Reconstruction<'_> {
                         addr % self.cols + 2,
                         row + 1,
                     ));
-                } else {
-                    m.mode = if p.field() { 1 } else { 2 };
-                    m.select = [[p.parity(); 2]; 2]
+                }
+                let mut skipped = m;
+                if p.kind == 3 {
+                    // Skipped B macroblocks use frame prediction in a frame
+                    // picture, or same-parity prediction in a field picture.
+                    // The next coded macroblock still inherits the coded
+                    // predictors and field selectors from the previous one.
+                    skipped.mode = if p.field() { 1 } else { 2 };
+                    skipped.select = [[p.parity(); 2]; 2];
                 }
                 for i in 1..inc {
-                    blocks.push(self.predict(addr + i, &m).map_err(|e| {
+                    blocks.push(self.predict(addr + i, &skipped).map_err(|e| {
                         slice_context(e, data, b.pos, (addr + i) % self.cols + 1, row + 1)
                     })?)
                 }
@@ -1710,6 +1767,10 @@ impl Decoder {
                             .as_mut()
                             .ok_or("picture extension without picture")?
                             .extension(&mut b)?,
+                        7 => pic
+                            .as_ref()
+                            .ok_or("picture display extension without picture")?
+                            .display_extension(&mut b, seq.progressive)?,
                         5 | 9 | 10 => return Err("scalable video outside Main Profile".into()),
                         _ => {}
                     }
@@ -2000,7 +2061,7 @@ mod tests {
         }
     }
 
-    fn picture_with_flags(
+    fn picture_header_with_flags(
         w: &mut BitWriter,
         kind: u32,
         time: u32,
@@ -2036,6 +2097,18 @@ mod tests {
         ] {
             w.write_bits(bit, 1);
         }
+    }
+
+    fn picture_with_flags(
+        w: &mut BitWriter,
+        kind: u32,
+        time: u32,
+        structure: u32,
+        frame_only: bool,
+        conceal: bool,
+        table: bool,
+    ) {
+        picture_header_with_flags(w, kind, time, structure, frame_only, conceal, table);
         w.write_start_code(1);
         w.write_bits(8, 5);
         w.write_bits(0, 1);
@@ -2541,6 +2614,386 @@ mod tests {
         assert_eq!(frames[2].y[15], 60);
         assert_eq!(frames[2].y[31], 80); // P skip reset to zero motion
         assert_eq!(frames[1].y[31], 90); // B skip retains prior PMV
+    }
+    fn b_anchor_sequence(w: &mut BitWriter, spec: &Mpeg2ClipSpec, first: &[i32], second: &[i32]) {
+        assert_eq!(first.len(), second.len());
+        write_sequence_header(w, spec);
+        picture(w, 1, 0, 3);
+        let mut dc = [128; 3];
+        for &y in first {
+            write_intra_macroblock(w, y, 128, 128, &mut dc);
+        }
+        picture(w, 2, 2, 3);
+        let mut dc = [128; 3];
+        for &y in second {
+            w.write_bits(1, 1);
+            w.write_bits(0b00011, 5);
+            intra_blocks(w, y, false, &mut dc);
+        }
+    }
+    #[test]
+    fn b_picture_motion_modes_and_skips_keep_the_next_macroblock_aligned() {
+        let spec = Mpeg2ClipSpec {
+            width: 48,
+            height: 16,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        };
+        for mode in [1, 2] {
+            for dirs in [FORWARD, BACKWARD, FORWARD | BACKWARD] {
+                for selected in [0, 1] {
+                    let mut w = BitWriter::new();
+                    b_anchor_sequence(&mut w, &spec, &[40, 80, 120], &[120, 160, 40]);
+                    picture_with_flags(&mut w, 3, 1, 3, false, false, false);
+                    w.write_bits(1, 1);
+                    w.write_bits(
+                        match dirs {
+                            FORWARD => 0b0010,
+                            BACKWARD => 0b010,
+                            _ => 0b10,
+                        },
+                        match dirs {
+                            FORWARD => 4,
+                            BACKWARD => 3,
+                            _ => 2,
+                        },
+                    );
+                    w.write_bits(mode, 2);
+                    for _direction in 0..usize::from(dirs == FORWARD | BACKWARD) + 1 {
+                        for _field in 0..if mode == 1 { 2 } else { 1 } {
+                            if mode == 1 {
+                                w.write_bits(selected, 1);
+                            }
+                            w.write_bits(1, 1); // horizontal zero
+                            w.write_bits(1, 1); // vertical zero
+                        }
+                    }
+                    w.write_bits(0b011, 3); // one skipped MB before the last one
+                    w.write_bits(0b10, 2); // last MB interpolated
+                    w.write_bits(0b10, 2); // frame motion
+                    w.write_bits(0b1111, 4); // four zero motion components
+                    w.write_start_code(0xb7);
+                    let frames = decode_mpeg2(&w.finish()).unwrap();
+                    assert_eq!(
+                        frames.len(),
+                        3,
+                        "mode {mode}, dirs {dirs}, select {selected}"
+                    );
+                    let forward = frames[0].y[16];
+                    let backward = frames[2].y[16];
+                    assert_ne!(forward, backward);
+                    let expected_skip = match dirs {
+                        FORWARD => forward,
+                        BACKWARD => backward,
+                        _ => ((forward as u16 + backward as u16 + 1) / 2) as u8,
+                    };
+                    assert_eq!(frames[1].y[16], expected_skip);
+                    assert_eq!(
+                        frames[1].y[32],
+                        ((frames[0].y[32] as u16 + frames[2].y[32] as u16 + 1) / 2) as u8
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn b_picture_first_non_intra_one_bit_code_is_not_end_of_block() {
+        for sign in [0, 1] {
+            let mut w = BitWriter::new();
+            w.write_bits(1, 1); // Table B.14 first non-intra run/level 0/1
+            w.write_bits(sign, 1);
+            w.write_bits(0b10, 2); // end of block after the first coefficient
+            let data = w.finish();
+            let mut reader = BitReader::new(&data);
+            assert_eq!(
+                read_coefficient(&mut reader, true, false).unwrap(),
+                Some((0, if sign == 0 { 1 } else { -1 }))
+            );
+            assert_eq!(read_coefficient(&mut reader, false, false).unwrap(), None);
+            assert_eq!(reader.pos, 4);
+        }
+    }
+    #[test]
+    fn reported_b_prefix_at_bit_261_is_valid_coefficient_or_invalid_type() {
+        let seq = Sequence {
+            info: SequenceInfo {
+                width: 192,
+                height: 80,
+                aspect: VideoAspect::Ratio4x3,
+                frame_rate_num: 25,
+                frame_rate_den: 1,
+            },
+            progressive: true,
+            matrices: [[16; 64]; 2],
+        };
+        let pic = Picture {
+            kind: 3,
+            structure: 3,
+            frame_only: true,
+            f: [[1; 2]; 2],
+            ..Picture::default()
+        };
+        let anchor = DecodedFrame {
+            coding_type: 1,
+            width: 192,
+            height: 80,
+            y: vec![128; 192 * 80],
+            cb: vec![128; 96 * 40],
+            cr: vec![128; 96 * 40],
+            top_field_first: true,
+            repeat_first_field: false,
+        };
+        let reconstruction = Reconstruction {
+            seq: &seq,
+            pic: &pic,
+            refs: [Some(&anchor), Some(&anchor)],
+            first: None,
+            cols: 12,
+            rows: 5,
+        };
+        for valid_coefficient in [true, false] {
+            let mut w = BitWriter::new();
+            w.write_bits(4, 5); // quantizer scale
+            w.write_bits(0, 1); // no slice extra information
+            for _ in 0..10 {
+                w.write_bits(1, 1); // consecutive address
+                w.write_bits(0b10, 2); // interpolated MB
+                w.write_bits(0b1111, 4); // zero forward/backward vectors
+            }
+            w.write_bits(1, 1); // MB column 11 address
+            w.write_bits(0b0011, 4); // forward + coded pattern
+            w.write_bits(0b11, 2); // zero forward vector
+            w.write_bits(0b1010, 4); // first luma block
+            for _ in 0..7 {
+                w.write_bits(0b000001, 6); // DCT escape
+                w.write_bits(0, 6); // run zero
+                w.write_bits(41, 12); // escaped level outside the direct VLC set
+            }
+            w.write_bits(0b110, 3); // run zero, level one
+            assert_eq!(w.out.len() * 8 + w.bits as usize, 258);
+            if valid_coefficient {
+                w.write_bits(0b110, 3); // another run zero, level one
+                w.write_bits(0b0000001000011011, 16); // B.14 coefficient payload
+                w.write_bits(0, 1); // final sign
+                w.write_bits(0b10, 2); // EOB
+                w.write_bits(1, 1); // column 12 address
+                w.write_bits(0b10, 2); // interpolated MB
+                w.write_bits(0b1111, 4);
+            } else {
+                w.write_bits(0b10, 2); // EOB
+                w.write_bits(1, 1); // column 12 address
+                w.write_bits(0b0000001000011011, 16); // invalid MB type
+            }
+            let data = w.finish();
+            let mut check = BitReader::new(&data);
+            check.pos = 261;
+            assert_eq!(check.peek(16).unwrap(), 0b0000001000011011);
+            if valid_coefficient {
+                let (start, blocks) = match reconstruction.slice(4, &data) {
+                    Ok(result) => result,
+                    Err(SliceError::Syntax(error) | SliceError::MissingReference(error)) => {
+                        panic!("valid coefficient failed: {error}")
+                    }
+                };
+                assert_eq!(start, 48);
+                assert_eq!(blocks.len(), 12);
+            } else {
+                let error = match reconstruction.slice(4, &data) {
+                    Err(SliceError::Syntax(error)) => error,
+                    _ => panic!("malformed macroblock type was accepted"),
+                };
+                assert!(error.contains("invalid macroblock type at MB column 12 row 5, slice bit offset 261, next bits 0000001000011011"), "{error}");
+                assert!(
+                    error.contains("prior coded MB column 11, address bit"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn picture_display_offsets_require_markers_and_complete_pairs() {
+        for (progressive, structure, repeat, top, count) in [
+            (true, 3, false, false, 1),
+            (true, 3, true, false, 2),
+            (true, 3, true, true, 3),
+            (false, 1, true, true, 1),
+            (false, 3, false, true, 2),
+            (false, 3, true, true, 3),
+        ] {
+            let p = Picture {
+                structure,
+                repeat,
+                top,
+                ..Picture::default()
+            };
+            let mut w = BitWriter::new();
+            for _ in 0..count {
+                w.write_bits(0xffff, 16); // signed -1
+                w.write_bits(1, 1);
+                w.write_bits(0x8000, 16); // signed minimum
+                w.write_bits(1, 1);
+            }
+            let data = w.finish();
+            let mut b = BitReader::new(&data);
+            p.display_extension(&mut b, progressive).unwrap();
+            assert_eq!(b.pos, count * 34);
+            let mut invalid = BitWriter::new();
+            invalid.write_bits(0, 16);
+            invalid.write_bits(0, 1);
+            assert!(
+                p.display_extension(&mut BitReader::new(&invalid.finish()), progressive)
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn matrix_and_picture_display_extensions_precede_a_public_slice() {
+        for display_marker in [1, 0] {
+            let mut w = small_sequence(false);
+            w.write_start_code(0xb5);
+            w.write_bits(2, 4); // sequence display extension
+            w.write_bits(5, 3); // unspecified video format
+            w.write_bits(0, 1); // no colour description
+            w.write_bits(16, 14);
+            w.write_bits(1, 1);
+            w.write_bits(16, 14);
+            picture_header_with_flags(&mut w, 1, 0, 3, true, false, false);
+            w.write_start_code(0xb5);
+            w.write_bits(3, 4); // quant matrix extension
+            w.write_bits(1, 1); // load intra matrix
+            for index in 0..64 {
+                w.write_bits(if index == 0 { 8 } else { 16 }, 8);
+            }
+            for _ in 0..3 {
+                w.write_bits(0, 1);
+            }
+            w.write_start_code(0xb5);
+            w.write_bits(7, 4); // picture display extension
+            w.write_bits(0xffff, 16); // signed horizontal offset
+            w.write_bits(display_marker, 1);
+            w.write_bits(0x8000, 16); // signed vertical offset
+            w.write_bits(1, 1);
+            w.write_start_code(1);
+            w.write_bits(8, 5);
+            w.write_bits(0, 1);
+            write_intra_macroblock(&mut w, 40, 128, 128, &mut [128; 3]);
+            w.write_start_code(0xb7);
+            let result = decode_mpeg2(&w.finish());
+            if display_marker == 1 {
+                let frames = result.unwrap();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].y[0], 40);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("missing picture display marker")
+                );
+            }
+        }
+    }
+    #[test]
+    fn b_motion_predictors_survive_direction_switch_with_unequal_f_codes() {
+        let mut p = Picture {
+            kind: 3,
+            structure: 3,
+            frame_only: true,
+            ..Picture::default()
+        };
+        p.f = [[2, 1], [1, 2]];
+        let mut w = BitWriter::new();
+        w.write_bits(0b010, 3); // forward horizontal +1
+        w.write_bits(1, 1); // f_code 2 residual => +2
+        w.write_bits(1, 1); // forward vertical zero
+        w.write_bits(1, 1); // backward horizontal zero
+        w.write_bits(0b010, 3); // backward vertical +1
+        w.write_bits(1, 1); // f_code 2 residual => +2
+        w.write_bits(0b11, 2); // forward zero components after backward MB
+        let data = w.finish();
+        let mut b = BitReader::new(&data);
+        let mut m = Motion {
+            mode: 2,
+            ..Motion::default()
+        };
+        m.read(&mut b, &p, 0).unwrap();
+        assert_eq!(m.vectors[0][0], [2, 0]);
+        m.read(&mut b, &p, 1).unwrap();
+        assert_eq!(m.vectors[1][0], [0, 2]);
+        m.read(&mut b, &p, 0).unwrap();
+        assert_eq!(m.vectors[0][0], [2, 0]);
+        assert_eq!(b.pos, 12);
+    }
+    #[test]
+    fn b_skip_after_intra_is_rejected_without_poisoning_later_decode() {
+        let spec = Mpeg2ClipSpec {
+            width: 48,
+            height: 16,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        };
+        let mut w = BitWriter::new();
+        b_anchor_sequence(&mut w, &spec, &[40, 80, 120], &[120, 80, 40]);
+        picture(&mut w, 3, 1, 3);
+        w.write_bits(1, 1);
+        w.write_bits(0b00011, 5);
+        intra_blocks(&mut w, 60, false, &mut [128; 3]);
+        w.write_bits(0b011, 3); // skip after intra
+        w.write_bits(0b10, 2);
+        w.write_start_code(0xb7);
+        assert!(
+            decode_mpeg2(&w.finish())
+                .unwrap_err()
+                .contains("invalid skipped macroblock")
+        );
+        assert_eq!(decode_mpeg2(&clip()).unwrap().len(), 3);
+    }
+    #[test]
+    fn b_picture_field_dct_and_first_coefficient_preserve_next_address() {
+        let spec = Mpeg2ClipSpec {
+            width: 32,
+            height: 16,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        };
+        for field_dct in [0, 1] {
+            let mut w = BitWriter::new();
+            b_anchor_sequence(&mut w, &spec, &[40, 80], &[120, 160]);
+            picture_with_flags(&mut w, 3, 1, 3, false, false, false);
+            w.write_bits(1, 1);
+            w.write_bits(0b0011, 4); // forward with coded block pattern
+            w.write_bits(0b10, 2); // frame motion
+            w.write_bits(field_dct, 1);
+            w.write_bits(0b11, 2); // zero horizontal and vertical vectors
+            w.write_bits(0b1010, 4); // first luma block coded
+            w.write_bits(0b10, 2); // first coefficient +1
+            w.write_bits(0b10, 2); // end of block
+            w.write_bits(1, 1); // next address
+            w.write_bits(0b10, 2); // interpolated macroblock
+            w.write_bits(0b10, 2); // frame motion
+            w.write_bits(0b1111, 4); // zero vectors in both directions
+            w.write_start_code(0xb7);
+            let frames = decode_mpeg2(&w.finish()).unwrap();
+            let baseline_odd = frames[0].y[32];
+            if field_dct == 1 {
+                assert_eq!(frames[1].y[32], baseline_odd);
+            } else {
+                assert_ne!(frames[1].y[32], baseline_odd);
+            }
+            assert_eq!(
+                frames[1].y[16],
+                ((frames[0].y[16] as u16 + frames[2].y[16] as u16 + 1) / 2) as u8,
+                "field DCT {field_dct}"
+            );
+        }
     }
     #[test]
     fn predicted_skip_resets_dc_before_later_intra_macroblock() {
