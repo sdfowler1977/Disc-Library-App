@@ -12,6 +12,11 @@
 #[path = "../src/studio_compositor.rs"]
 mod studio_compositor;
 
+// The compositor keys through the shared keying module, so the check pulls
+// it in the same way the crate does.
+#[path = "../src/keying.rs"]
+mod keying;
+
 use studio_compositor::*;
 use std::fs;
 use std::path::{Path, PathBuf};

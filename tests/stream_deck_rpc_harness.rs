@@ -307,9 +307,10 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // The thirteen shared tools, the fourteen product tools and the thirteen
-    // studio tools plus seventeen file operations.
-    assert_eq!(tools.len(), 57, "the catalog carries every tool");
+    // The thirteen shared tools, the nineteen product tools and the thirteen
+    // studio tools plus seventeen file operations and six dotted compositor
+    // names.
+    assert_eq!(tools.len(), 68, "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in disc_library::settings_registry::OPERATIONS { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -353,6 +354,17 @@ fn stream_deck_rpc_harness() {
         "studio_export",
         "playbook_run",
         "studio_events",
+        "chroma_key",
+        "composite",
+        "transition",
+        "compositor_describe",
+        "compositor_widgets",
+        "chroma_key.apply",
+        "matte.composite",
+        "compositor.render",
+        "transition.render",
+        "compositor.describe",
+        "compositor.panel",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -393,7 +405,7 @@ fn stream_deck_rpc_harness() {
     // The product tools still answer beside the studio tools.
     let caps = server.ok("get_capabilities", json!({}));
     assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
-    assert!(caps["tools"].as_array().expect("the tools").len() == 57);
+    assert!(caps["tools"].as_array().expect("the tools").len() == 68);
     let queue = server.ok("movie_queue", json!({}));
     let _ = queue;
     let jobs = server.ok("list_jobs", json!({"limit":5}));

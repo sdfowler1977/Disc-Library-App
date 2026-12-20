@@ -91,6 +91,8 @@ mod sound;
 mod picture;
 mod render;
 mod stream;
+mod compositor;
+mod dazzle_compositor_widgets;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;

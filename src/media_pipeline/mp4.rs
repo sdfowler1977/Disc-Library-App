@@ -1135,6 +1135,13 @@ pub struct Mp4Track {
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
+    /// The language of the track, as a three letter ISO 639-2 code.
+    ///
+    /// The code is the one the movie header carries, so a track that names
+    /// its language keeps it when the track is copied into another file.
+    pub language_iso639_2: [u8; 3],
+    /// The name the track carries, as the handler box spells it.
+    pub name: String,
     /// The length of the track in the units of its clock.
     ///
     /// A track whose pictures do not all last the same time is longer than
@@ -1269,6 +1276,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64,
         )
     };
+    let language_iso639_2 = read_language(mdhd, mdhd_version);
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
@@ -1433,12 +1441,51 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         is_ac3,
         timescale,
         sample_delta,
+        language_iso639_2,
+        name: read_track_name(hdlr),
         duration_ticks,
         sizes,
         offsets,
         sync_samples,
         composition_offsets,
     })
+}
+
+/// The three letter language code the movie header carries.
+///
+/// The code is packed into fifteen bits, five bits for each letter, with the
+/// letter after the first sixty in the alphabet counting as one.
+fn read_language(mdhd: &[u8], version: u8) -> [u8; 3] {
+    let at = if version == 1 { 32 } else { 20 };
+    let Some(bytes) = mdhd.get(at..at + 2) else {
+        return *b"und";
+    };
+    let packed = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let code = [
+        ((((packed >> 10) & 0x1F) as u8).wrapping_add(0x60)),
+        ((((packed >> 5) & 0x1F) as u8).wrapping_add(0x60)),
+        (((packed & 0x1F) as u8).wrapping_add(0x60)),
+    ];
+    if code.iter().all(|byte| byte.is_ascii_lowercase()) {
+        code
+    } else {
+        *b"und"
+    }
+}
+
+/// The name the handler box spells for the track.
+///
+/// The name is a string of printable characters that ends at the end of the
+/// box, so the bytes that are not part of the name are dropped.
+fn read_track_name(hdlr: &[u8]) -> String {
+    let body = hdlr.get(24..).unwrap_or(&[]);
+    let name: String = body
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as char)
+        .filter(|character| character.is_ascii_graphic() || *character == ' ')
+        .collect();
+    name.trim().to_string()
 }
 
 /// Work out where each sample starts, following the sample-to-chunk table.

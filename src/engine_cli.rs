@@ -2757,6 +2757,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
+        "chroma_key" | "composite" | "transition" | "compositor_widgets" => Some("compositor."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -2793,6 +2794,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     match name {
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "chroma_key" | "composite" | "transition" | "compositor_describe"
+        | "compositor_widgets" => crate::compositor::operation(name, &x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

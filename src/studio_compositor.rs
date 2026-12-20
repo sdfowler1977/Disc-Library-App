@@ -919,6 +919,9 @@ pub fn apply_filter(frame: &mut Frame, filter: &Filter) -> R<()> {
 }
 
 /// The pixels of a picture with the pixels close to the key colour dropped.
+///
+/// The keying itself is the shared implementation the compositor and the
+/// live capture path both use, so the two cannot drift apart.
 fn chroma_key_pixels(
     pixels: &[u8],
     key: Rgb,
@@ -926,86 +929,33 @@ fn chroma_key_pixels(
     smoothness: f32,
     spill: f32,
 ) -> Vec<u8> {
-    let similarity = similarity.clamp(0.0, 1.0);
-    let smoothness = smoothness.clamp(0.0, 1.0);
-    let (_, key_cb, key_cr) = key.ycbcr();
-    let key_span = ((key_cb - 0.5).powi(2) + (key_cr - 0.5).powi(2)).sqrt();
-    let span = if key_span > 1.0e-6 { key_span } else { 1.0 };
-    let inner = similarity * span;
-    let outer = (similarity + smoothness) * span;
-    let dominant = key_channel(key);
+    let settings = crate::keying::ChromaKeySettings {
+        color: key.to_rgb8(),
+        similarity,
+        smoothness,
+        spill,
+        ..crate::keying::ChromaKeySettings::default()
+    };
     let mut out = pixels.to_vec();
-    for pixel in out.chunks_exact_mut(4) {
-        let colour = Rgb::from_rgb8([pixel[0], pixel[1], pixel[2]]);
-        let (_, cb, cr) = colour.ycbcr();
-        let distance = ((cb - key_cb).powi(2) + (cr - key_cr).powi(2)).sqrt();
-        let kept = if distance <= inner {
-            0.0
-        } else if distance >= outer {
-            1.0
-        } else if outer > inner {
-            (distance - inner) / (outer - inner)
-        } else {
-            1.0
-        };
-        let alpha = pixel[3] as f32 / 255.0;
-        pixel[3] = (alpha * kept * 255.0).round().clamp(0.0, 255.0) as u8;
-        if spill > 0.0 {
-            suppress_spill(pixel, dominant, spill * (1.0 - kept));
-        }
-    }
+    crate::keying::key_chroma(&mut out, 0, 0, &settings);
     out
 }
 
-/// The channel of the key colour that carries the colour of the key most.
-fn key_channel(key: Rgb) -> usize {
-    let channels = [key.r, key.g, key.b];
-    let mut best = 0;
-    for (index, value) in channels.iter().enumerate() {
-        if *value > channels[best] {
-            best = index;
-        }
-    }
-    best
-}
-
-/// Takes back the colour that spilled into the keyed channel of a pixel.
-fn suppress_spill(pixel: &mut [u8], dominant: usize, amount: f32) {
-    let others: Vec<usize> = (0..3).filter(|channel| *channel != dominant).collect();
-    let highest = others
-        .iter()
-        .map(|channel| pixel[*channel])
-        .max()
-        .unwrap_or(pixel[dominant]);
-    if pixel[dominant] <= highest {
-        return;
-    }
-    let excess = (pixel[dominant] - highest) as f32 / 255.0;
-    let cut = (amount * excess).clamp(0.0, 1.0);
-    let removed = ((pixel[dominant] - highest) as f32 * cut).round() as u8;
-    pixel[dominant] = pixel[dominant].saturating_sub(removed);
-}
-
 /// The pixels of a picture with the pixels outside the luma band dropped.
+///
+/// The keying itself is the shared implementation the compositor and the
+/// live capture path both use, so the two cannot drift apart.
 fn luma_key_pixels(pixels: &[u8], low: f32, high: f32) -> Vec<u8> {
     let low = low.clamp(0.0, 1.0);
     let high = high.clamp(0.0, 1.0);
+    let settings = crate::keying::LumaKeySettings {
+        threshold: (low + high) / 2.0,
+        softness: (high - low).max(0.0),
+        range: crate::keying::LumaKeyRange::Dark,
+        inverted: false,
+    };
     let mut out = pixels.to_vec();
-    for pixel in out.chunks_exact_mut(4) {
-        let colour = Rgb::from_rgb8([pixel[0], pixel[1], pixel[2]]);
-        let luma = colour.luma();
-        let kept = if luma <= low {
-            0.0
-        } else if luma >= high {
-            1.0
-        } else if high > low {
-            (luma - low) / (high - low)
-        } else {
-            1.0
-        };
-        let alpha = pixel[3] as f32 / 255.0;
-        pixel[3] = (alpha * kept * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
+    crate::keying::key_luma(&mut out, &settings);
     out
 }
 
@@ -1356,7 +1306,11 @@ fn blend_channel(mode: BlendMode, below: f32, above: f32) -> f32 {
 }
 
 /// The pixel one source leaves on the canvas, laid over the pixel below it.
-fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
+///
+/// The colour of the source is taken as straight alpha, so a source that
+/// holds premultiplied colour has to be taken back to straight alpha before
+/// it is laid over the canvas.
+pub fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
     let source_alpha = above[3] as f32 / 255.0 * opacity.clamp(0.0, 1.0);
     let below_alpha = below[3] as f32 / 255.0;
     let out_alpha = source_alpha + below_alpha * (1.0 - source_alpha);

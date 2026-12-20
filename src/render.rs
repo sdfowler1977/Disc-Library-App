@@ -14,6 +14,54 @@ use std::{
 
 pub struct MediaRender;
 
+/// The render that draws a compositor plan and writes the finished file.
+pub struct CompositorRender;
+
+impl JobHandler for CompositorRender {
+    fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String> {
+        context.check_cancelled()?;
+        let output_path = context.output_path().to_path_buf();
+        if output_path.exists() {
+            return Err(format!(
+                "render output already exists: {}",
+                output_path.display()
+            ));
+        }
+        let plan = job
+            .preset
+            .settings
+            .get("plan")
+            .ok_or("the compositor render carries no plan")?;
+        let request: Value = serde_json::from_str(plan).map_err(|e| e.to_string())?;
+        context.report_progress(0.1);
+        context.check_cancelled()?;
+        let report = crate::compositor::render_request(&request, &output_path)?;
+        context.check_cancelled()?;
+        if report.frames == 0 {
+            return Err("the compositor wrote no pictures".into());
+        }
+        let tracks = crate::media_pipeline::mp4::read_tracks(&output_path)?;
+        let frames = tracks
+            .iter()
+            .find(|track| track.is_video() && track.codec == "avc1")
+            .map(|track| track.sizes.len())
+            .unwrap_or(0);
+        if frames == 0 {
+            return Err("rendered MP4 has no decodable video samples".into());
+        }
+        let output = fs::read(&output_path).map_err(|e| e.to_string())?;
+        let manifest_path = crate::render_queue::manifest_path(&output_path);
+        let manifest = crate::render_queue::manifest_text(job, &output_path, &output, frames);
+        crate::render_queue::write_atomic(&manifest_path, &manifest)?;
+        context.report_progress(1.0);
+        Ok(JobOutcome {
+            output: output_path,
+            manifest: manifest_path,
+            bytes: output.len() as u64,
+        })
+    }
+}
+
 impl JobHandler for MediaRender {
     fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String> {
         context.check_cancelled()?;
@@ -253,6 +301,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     let mut registry = HandlerRegistry::new();
     registry.register("video", Arc::new(MediaRender));
     registry.register("audio", Arc::new(MediaRender));
+    registry.register("compositor", Arc::new(CompositorRender));
     let path = crate::queue::home().join(CHECKPOINT_FILE);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -337,9 +386,15 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 .extension()
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| x.eq_ignore_ascii_case("wav"));
+            // The plan arrives as the text of a request: a string carries
+            // its own text, and any other value is carried as its JSON.
+            let plan = input.get("plan").map(|value| match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
             if audio {
                 crate::audio_mastering::read_wave(&source)?;
-            } else {
+            } else if plan.is_none() {
                 crate::media_pipeline::source::detect(&source)?;
             }
             let expected = if audio { "wav" } else { "mp4" };
@@ -359,7 +414,13 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut preset = RenderPreset::new(
-                if audio { "audio" } else { "video" },
+                if plan.is_some() {
+                    "compositor"
+                } else if audio {
+                    "audio"
+                } else {
+                    "video"
+                },
                 format!(".{expected}"),
             );
             preset
@@ -369,6 +430,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             preset
                 .settings
                 .insert("bitrate_kbps".into(), bitrate.to_string());
+            if let Some(plan) = plan {
+                preset.settings.insert("plan".into(), plan);
+            }
             let id = pool.enqueue(&source, preset, 0)?;
             if action == "submit" {
                 return state(&pool, id);
