@@ -17,12 +17,15 @@ mod capture;
 #[allow(dead_code)]
 mod screen_capture;
 mod replay_buffer;
+#[cfg(test)]
+#[path = "../tests/support/live_replay.rs"]
+mod live_replay;
 #[allow(dead_code)] mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
 #[allow(dead_code)] mod crash_safe_mp4;
-#[allow(dead_code)] mod dazzle_queue_widgets;
+mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod drive_health;
@@ -86,6 +89,9 @@ mod vhs_restore;
 #[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
 use disc_library::*;
+mod footage;
+mod matroska;
+mod legacy_footage;
 mod edit;
 mod sound;
 mod picture;
@@ -94,7 +100,7 @@ mod stream;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
-#[allow(dead_code)] mod dvd_nav;
+mod dvd_nav;
 mod planner;
 mod picture_clock;
 #[allow(dead_code)] mod design_widgets;

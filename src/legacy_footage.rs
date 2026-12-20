@@ -1,0 +1,968 @@
+//! Decoding for owned legacy footage paths used by the editor.
+use crate::audio_mastering::Soundtrack;
+use crate::footage::Clip;
+use std::path::Path;
+
+fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
+    Ok(u16::from_le_bytes(
+        data.get(at..at + 2)
+            .ok_or("Truncated AVI field")?
+            .try_into()
+            .map_err(|_| "Truncated AVI field")?,
+    ))
+}
+fn u32le(data: &[u8], at: usize) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(
+        data.get(at..at + 4)
+            .ok_or("Truncated AVI field")?
+            .try_into()
+            .map_err(|_| "Truncated AVI field")?,
+    ))
+}
+fn chunks<'a>(
+    data: &'a [u8],
+    mut at: usize,
+    end: usize,
+    mut visit: impl FnMut(&[u8; 4], &'a [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    while at < end {
+        let header = data.get(at..at + 8).ok_or("Truncated AVI chunk")?;
+        let tag: &[u8; 4] = header[..4].try_into().map_err(|_| "Invalid AVI tag")?;
+        let size = u32le(header, 4)? as usize;
+        let start = at.checked_add(8).ok_or("AVI offset overflow")?;
+        let finish = start.checked_add(size).ok_or("AVI size overflow")?;
+        if finish > end {
+            return Err("AVI chunk exceeds its parent".into());
+        }
+        visit(tag, &data[start..finish])?;
+        at = finish
+            .checked_add(size & 1)
+            .ok_or("AVI alignment overflow")?;
+    }
+    if at != end {
+        return Err("Invalid AVI chunk alignment".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Stream {
+    kind: [u8; 4],
+    handler: [u8; 4],
+    scale: u32,
+    rate: u32,
+    format: Vec<u8>,
+}
+
+fn stream(data: &[u8]) -> Result<Stream, String> {
+    let mut result = Stream::default();
+    chunks(data, 0, data.len(), |tag, payload| {
+        match tag {
+            b"strh" => {
+                if payload.len() < 32 {
+                    return Err("Truncated AVI stream header".into());
+                }
+                result.kind.copy_from_slice(&payload[..4]);
+                result.handler.copy_from_slice(&payload[4..8]);
+                result.scale = u32le(payload, 20)?;
+                result.rate = u32le(payload, 24)?;
+            }
+            b"strf" => result.format = payload.to_vec(),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn frame_rgb(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    depth: u16,
+    top_down: bool,
+) -> Result<Vec<u8>, String> {
+    let pixel_bytes = usize::from(depth / 8);
+    let row = width.checked_mul(pixel_bytes).ok_or("AVI row overflow")?;
+    let stride = row.checked_add(3).ok_or("AVI stride overflow")? & !3;
+    let needed = stride.checked_mul(height).ok_or("AVI frame overflow")?;
+    if data.len() < needed {
+        return Err("Truncated AVI frame".into());
+    }
+    let len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("AVI frame overflow")?;
+    let mut rgb = vec![0; len];
+    for y in 0..height {
+        let source_y = if top_down { y } else { height - 1 - y };
+        for x in 0..width {
+            let input = source_y * stride + x * pixel_bytes;
+            let output = (y * width + x) * 3;
+            rgb[output..output + 3].copy_from_slice(&[
+                data[input + 2],
+                data[input + 1],
+                data[input],
+            ]);
+        }
+    }
+    Ok(rgb)
+}
+
+fn pcm_samples(data: &[u8], format: u16, bits: u16) -> Result<Vec<f32>, String> {
+    let width = usize::from(bits / 8);
+    if width == 0 || data.len() % width != 0 {
+        return Err("Invalid AVI PCM sample alignment".into());
+    }
+    data.chunks_exact(width)
+        .map(|sample| match (format, bits) {
+            (1, 8) => Ok((f32::from(sample[0]) - 128.0) / 128.0),
+            (1, 16) => Ok(f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0),
+            (1, 24) => {
+                let raw = i32::from_le_bytes([
+                    sample[0],
+                    sample[1],
+                    sample[2],
+                    if sample[2] & 128 != 0 { 255 } else { 0 },
+                ]);
+                Ok(raw as f32 / 8_388_608.0)
+            }
+            (1, 32) => Ok(
+                i32::from_le_bytes(sample.try_into().map_err(|_| "Invalid PCM sample")?) as f32
+                    / 2_147_483_648.0,
+            ),
+            (3, 32) => {
+                let value =
+                    f32::from_le_bytes(sample.try_into().map_err(|_| "Invalid float sample")?);
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err("Nonfinite AVI audio sample".into())
+                }
+            }
+            _ => Err(format!(
+                "Unsupported AVI audio format {format}, {bits} bits"
+            )),
+        })
+        .collect()
+}
+
+fn read_avi(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"AVI ") {
+        return Err("Not an AVI file".into());
+    }
+    let end = 8usize
+        .checked_add(u32le(&data, 4)? as usize)
+        .ok_or("AVI size overflow")?;
+    if end > data.len() {
+        return Err("Truncated AVI RIFF".into());
+    }
+    let mut streams = Vec::new();
+    let mut movie = None;
+    chunks(&data, 12, end, |tag, payload| {
+        if tag == b"LIST" {
+            let kind = payload.get(..4).ok_or("Truncated AVI list")?;
+            if kind == b"hdrl" {
+                chunks(payload, 4, payload.len(), |child, body| {
+                    if child == b"LIST" && body.get(..4) == Some(b"strl") {
+                        streams.push(stream(&body[4..])?);
+                    }
+                    Ok(())
+                })?;
+            } else if kind == b"movi" {
+                movie = Some(&payload[4..]);
+            }
+        }
+        Ok(())
+    })?;
+    let video_index = streams
+        .iter()
+        .position(|s| s.kind == *b"vids")
+        .ok_or("AVI has no video stream")?;
+    let video = &streams[video_index];
+    if video.handler != [0; 4] && video.handler != *b"DIB " {
+        return Err(format!(
+            "Unsupported AVI video codec {}",
+            String::from_utf8_lossy(&video.handler)
+        ));
+    }
+    if video.format.len() < 40 {
+        return Err("Truncated AVI bitmap header".into());
+    }
+    let width = u32le(&video.format, 4)? as usize;
+    let raw_height = u32le(&video.format, 8)? as i32;
+    let height = raw_height.unsigned_abs() as usize;
+    let depth = u16le(&video.format, 14)?;
+    if width == 0 || height == 0 || !matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0 {
+        return Err("Unsupported AVI bitmap format".into());
+    }
+    if video.scale == 0 || video.rate == 0 {
+        return Err("Invalid AVI frame rate".into());
+    }
+    let audio_index = streams.iter().position(|s| s.kind == *b"auds");
+    let mut audio_bytes = Vec::new();
+    let mut frames = Vec::new();
+    let movi = movie.ok_or("AVI has no movie data")?;
+    chunks(movi, 0, movi.len(), |tag, payload| {
+        let index = std::str::from_utf8(&tag[..2])
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        if index == Some(video_index) && (&tag[2..] == b"db" || &tag[2..] == b"dc") {
+            frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?);
+        }
+        if index == audio_index && &tag[2..] == b"wb" {
+            audio_bytes.extend_from_slice(payload);
+        }
+        Ok(())
+    })?;
+    if frames.is_empty() {
+        return Err("AVI contains no decodable frames".into());
+    }
+    let audio = if let Some(index) = audio_index {
+        let format = &streams[index].format;
+        if format.len() < 16 {
+            return Err("Truncated AVI audio format".into());
+        }
+        let codec = u16le(format, 0)?;
+        let channels = u16le(format, 2)? as usize;
+        let rate = u32le(format, 4)?;
+        let bits = u16le(format, 14)?;
+        if channels == 0 || rate == 0 {
+            return Err("Invalid AVI audio format".into());
+        }
+        let samples = pcm_samples(&audio_bytes, codec, bits)?;
+        if samples.len() % channels != 0 {
+            return Err("AVI audio channel alignment mismatch".into());
+        }
+        Some(Soundtrack::new(rate, channels, samples))
+    } else {
+        None
+    };
+    Ok(Clip {
+        width,
+        height,
+        fps: (video.rate, video.scale),
+        frames,
+        audio,
+    })
+}
+
+fn read_flv(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if data.get(..3) != Some(b"FLV") || data.len() < 13 {
+        return Err("Not a complete FLV file".into());
+    }
+    let mut at =
+        u32::from_be_bytes(data[5..9].try_into().map_err(|_| "Truncated FLV header")?) as usize;
+    if at.checked_add(4).is_none_or(|end| end > data.len()) {
+        return Err("Truncated FLV header".into());
+    }
+    at += 4;
+    let mut decoder = None;
+    let mut frames = Vec::new();
+    let mut timestamps = Vec::new();
+    let mut audio = Vec::new();
+    let mut sound_format = None;
+    let mut aac_packets = Vec::new();
+    let mut aac_config = None;
+    let mut dimensions = None;
+    while at < data.len() {
+        let tag = data.get(at..at + 11).ok_or("Truncated FLV tag")?;
+        let kind = tag[0];
+        let size = (usize::from(tag[1]) << 16) | (usize::from(tag[2]) << 8) | usize::from(tag[3]);
+        let stamp = (u32::from(tag[7]) << 24)
+            | (u32::from(tag[4]) << 16)
+            | (u32::from(tag[5]) << 8)
+            | u32::from(tag[6]);
+        let start = at.checked_add(11).ok_or("FLV offset overflow")?;
+        let end = start.checked_add(size).ok_or("FLV size overflow")?;
+        let payload = data.get(start..end).ok_or("Truncated FLV payload")?;
+        if kind == 9 {
+            if payload.len() < 5 || payload[0] & 15 != 7 {
+                return Err("Unsupported FLV video codec".into());
+            }
+            match payload[1] {
+                0 => {
+                    decoder = Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+                        &payload[5..],
+                    )?)
+                }
+                1 => {
+                    let decoded = decoder
+                        .as_mut()
+                        .ok_or("FLV AVC sample precedes decoder configuration")?
+                        .decode_avcc_sample(&payload[5..])?;
+                    let shape = (decoded.width, decoded.height);
+                    if dimensions.is_some_and(|previous| previous != shape) {
+                        return Err("FLV picture dimensions change within source".into());
+                    }
+                    dimensions = Some(shape);
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?);
+                    timestamps.push(stamp);
+                }
+                2 => {}
+                _ => return Err("Unsupported FLV AVC packet type".into()),
+            }
+        } else if kind == 8 {
+            let flags = *payload.first().ok_or("Empty FLV audio tag")?;
+            let format = flags >> 4;
+            if !matches!(format, 0 | 3 | 10) {
+                return Err(format!("Unsupported FLV audio codec {format}"));
+            }
+            let bits = if flags & 2 != 0 { 16 } else { 8 };
+            let channels = if flags & 1 != 0 { 2 } else { 1 };
+            let rate = [5512, 11025, 22050, 44100][usize::from((flags >> 2) & 3)];
+            if format == 10 {
+                let payload = payload.get(1..).ok_or("Truncated FLV AAC packet")?;
+                match payload.first().copied() {
+                    Some(0) => aac_config = Some(payload[1..].to_vec()),
+                    Some(1) => aac_packets.push(payload[1..].to_vec()),
+                    _ => return Err("Invalid FLV AAC packet type".into()),
+                }
+                at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
+                if at > data.len() {
+                    return Err("Truncated FLV previous-tag size".into());
+                }
+                continue;
+            }
+            let descriptor = (format, bits, channels, rate);
+            if sound_format.is_some_and(|prior| prior != descriptor) {
+                return Err("FLV audio format changes within source".into());
+            }
+            sound_format = Some(descriptor);
+            audio.extend_from_slice(&payload[1..]);
+        }
+        at = end.checked_add(4).ok_or("FLV tag alignment overflow")?;
+        if at > data.len() {
+            return Err("Truncated FLV previous-tag size".into());
+        }
+    }
+    if frames.is_empty() {
+        return Err("FLV has no decodable AVC frames".into());
+    }
+    let (width, height) = dimensions.ok_or("FLV has no picture geometry")?;
+    let fps = if timestamps.len() > 1 {
+        let elapsed = timestamps
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(timestamps[0]);
+        if elapsed == 0 {
+            return Err("FLV frame timestamps do not advance".into());
+        }
+        (
+            u32::try_from(
+                (timestamps.len() - 1)
+                    .checked_mul(1000)
+                    .ok_or("FLV frame rate overflow")?,
+            )
+            .map_err(|_| "FLV frame rate overflow")?,
+            elapsed,
+        )
+    } else {
+        (25, 1)
+    };
+    let audio = if !aac_packets.is_empty() {
+        if sound_format.is_some() {
+            return Err("FLV mixes incompatible audio tracks".into());
+        }
+        let config = aac_config.ok_or("FLV AAC samples lack decoder configuration")?;
+        if config.len() < 2 {
+            return Err("Truncated FLV AAC configuration".into());
+        }
+        let index = ((config[0] & 7) << 1) | (config[1] >> 7);
+        let rates = [
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+        ];
+        let rate = *rates
+            .get(usize::from(index))
+            .ok_or("Unsupported FLV AAC sample rate")?;
+        let channels = usize::from((config[1] >> 3) & 15);
+        if channels == 0 {
+            return Err("Unsupported FLV AAC channel configuration".into());
+        }
+        let samples = crate::media_pipeline::decode_audio(&aac_packets, channels)?;
+        Some(Soundtrack::new(rate, channels, samples))
+    } else if let Some((format, bits, channels, rate)) = sound_format {
+        let mut samples = pcm_samples(&audio, 1, bits)?;
+        if format == 0 && bits == 16 {
+            samples = audio
+                .chunks_exact(2)
+                .map(|chunk| f32::from(i16::from_be_bytes([chunk[0], chunk[1]])) / 32768.0)
+                .collect();
+        }
+        if samples.len() % channels != 0 {
+            return Err("FLV sound channel alignment mismatch".into());
+        }
+        Some(Soundtrack::new(rate, channels, samples))
+    } else {
+        None
+    };
+    Ok(Clip {
+        width,
+        height,
+        fps,
+        frames,
+        audio,
+    })
+}
+
+fn ebml_number(data: &[u8], at: usize, id: bool) -> Result<(u64, usize), String> {
+    let first = *data.get(at).ok_or("Truncated Matroska element")?;
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 8 || at.checked_add(width).is_none_or(|end| end > data.len()) {
+        return Err("Invalid Matroska variable integer".into());
+    }
+    let mut value = if id {
+        u64::from(first)
+    } else {
+        u64::from(first) & (0xffu64 >> width)
+    };
+    for &byte in &data[at + 1..at + width] {
+        value = (value << 8) | u64::from(byte);
+    }
+    Ok((value, at + width))
+}
+fn elements(
+    data: &[u8],
+    mut at: usize,
+    end: usize,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    while at < end {
+        let (id, next) = ebml_number(data, at, true)?;
+        let (size, start) = ebml_number(data, next, false)?;
+        let finish = start
+            .checked_add(usize::try_from(size).map_err(|_| "Matroska element too large")?)
+            .ok_or("Matroska element overflow")?;
+        if finish > end {
+            return Err("Matroska element exceeds parent".into());
+        }
+        visit(id, &data[start..finish])?;
+        at = finish;
+    }
+    Ok(())
+}
+fn ebml_uint(data: &[u8]) -> Result<u64, String> {
+    if data.len() > 8 {
+        return Err("Matroska integer too large".into());
+    }
+    Ok(data
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
+}
+fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
+    let (number, mut at) = ebml_number(p, 0, false)?;
+    let header = p.get(at..at + 3).ok_or("Truncated Matroska block")?;
+    let relative = i16::from_be_bytes([header[0], header[1]]);
+    let mode = header[2] & 6;
+    at += 3;
+    if mode == 0 {
+        return Ok((number, relative, vec![&p[at..]]));
+    }
+    let count = usize::from(*p.get(at).ok_or("Truncated Matroska lace count")?) + 1;
+    if count < 2 {
+        return Err("Invalid single-frame Matroska lace".into());
+    }
+    at += 1;
+    let mut lengths = Vec::with_capacity(count);
+    match mode {
+        2 => {
+            for _ in 0..count - 1 {
+                let mut size = 0usize;
+                loop {
+                    let byte = *p.get(at).ok_or("Truncated Xiph lace size")?;
+                    at += 1;
+                    size = size
+                        .checked_add(usize::from(byte))
+                        .ok_or("Xiph lace size overflow")?;
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                lengths.push(size);
+            }
+        }
+        4 => {
+            let remaining = p.len().checked_sub(at).ok_or("Invalid fixed lace")?;
+            if remaining % count != 0 {
+                return Err("Fixed lace has unequal frame sizes".into());
+            }
+            lengths.resize(count - 1, remaining / count);
+        }
+        6 => {
+            let (first, next) = ebml_number(p, at, false)?;
+            at = next;
+            let first = usize::try_from(first).map_err(|_| "EBML lace size overflow")?;
+            lengths.push(first);
+            let mut previous = first as i128;
+            for _ in 1..count - 1 {
+                let start = at;
+                let (encoded, next) = ebml_number(p, at, false)?;
+                at = next;
+                let width = next - start;
+                let bias = (1i128 << (7 * width - 1)) - 1;
+                let size = previous
+                    .checked_add(i128::from(encoded) - bias)
+                    .ok_or("EBML lace size overflow")?;
+                if size < 0 || size > usize::MAX as i128 {
+                    return Err("Invalid EBML lace size".into());
+                }
+                lengths.push(size as usize);
+                previous = size;
+            }
+        }
+        _ => return Err("Invalid Matroska lacing mode".into()),
+    }
+    let used = lengths.iter().try_fold(0usize, |sum, size| {
+        sum.checked_add(*size).ok_or("Matroska lace overflow")
+    })?;
+    let remaining = p.len().checked_sub(at).ok_or("Matroska lace overflow")?;
+    if used > remaining {
+        return Err("Matroska lace exceeds block".into());
+    }
+    lengths.push(remaining - used);
+    let mut frames = Vec::with_capacity(count);
+    for length in lengths {
+        let end = at.checked_add(length).ok_or("Matroska lace overflow")?;
+        frames.push(p.get(at..end).ok_or("Matroska lace exceeds block")?);
+        at = end;
+    }
+    if at != p.len() {
+        return Err("Matroska lace alignment mismatch".into());
+    }
+    Ok((number, relative, frames))
+}
+#[derive(Default)]
+struct MkvTrack {
+    number: u64,
+    kind: u64,
+    codec: String,
+    private: Vec<u8>,
+    width: usize,
+    height: usize,
+    channels: usize,
+    rate: u32,
+    depth: u64,
+    default_duration: u64,
+}
+fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
+    let mut t = MkvTrack::default();
+    elements(data, 0, data.len(), |id, p| {
+        match id {
+            0xD7 => t.number = ebml_uint(p)?,
+            0x83 => t.kind = ebml_uint(p)?,
+            0x86 => {
+                t.codec = std::str::from_utf8(p)
+                    .map_err(|_| "Invalid Matroska codec name")?
+                    .to_string()
+            }
+            0x63A2 => t.private = p.to_vec(),
+            0x23E383 => t.default_duration = ebml_uint(p)?,
+            0xE0 => elements(p, 0, p.len(), |id, value| {
+                match id {
+                    0xB0 => t.width = ebml_uint(value)? as usize,
+                    0xBA => t.height = ebml_uint(value)? as usize,
+                    _ => {}
+                }
+                Ok(())
+            })?,
+            0xE1 => elements(p, 0, p.len(), |id, value| {
+                match id {
+                    0x9F => t.channels = ebml_uint(value)? as usize,
+                    0x6264 => t.depth = ebml_uint(value)?,
+                    0xB5 => {
+                        t.rate = match value.len() {
+                            4 => f32::from_be_bytes(
+                                value.try_into().map_err(|_| "Invalid sampling rate")?,
+                            ) as u32,
+                            8 => f64::from_be_bytes(
+                                value.try_into().map_err(|_| "Invalid sampling rate")?,
+                            ) as u32,
+                            _ => return Err("Invalid Matroska sampling rate".into()),
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })?,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(t)
+}
+fn append_mkv_block(
+    p: &[u8],
+    base: u64,
+    duration: Option<u64>,
+    default_frame_ticks: Option<u64>,
+    video_number: u64,
+    audio_number: Option<u64>,
+    decoder: &mut crate::media_pipeline::h264::BaselineH264Decoder,
+    frames: &mut Vec<Vec<u8>>,
+    samples: &mut Vec<Vec<u8>>,
+    ticks: &mut Vec<i64>,
+    shape: &mut Option<(usize, usize)>,
+) -> Result<(), String> {
+    let (number, relative, parts) = block_frames(p)?;
+    let time = i64::try_from(base)
+        .map_err(|_| "Matroska timestamp overflow")?
+        .checked_add(i64::from(relative))
+        .ok_or("Matroska timestamp overflow")?;
+    if number == video_number {
+        let duration = duration.or_else(|| {
+            default_frame_ticks.and_then(|ticks| ticks.checked_mul(parts.len() as u64))
+        });
+        if parts.len() > 1 && duration.is_none() {
+            return Err("Laced video block has no frame duration".into());
+        }
+        for (index, body) in parts.iter().enumerate() {
+            let frame = decoder.decode_avcc_sample(body)?;
+            let dimensions = (frame.width, frame.height);
+            if shape.is_some_and(|previous| previous != dimensions) {
+                return Err("Matroska picture dimensions change".into());
+            }
+            *shape = Some(dimensions);
+            frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                &frame.y,
+                &frame.u,
+                &frame.v,
+                frame.width,
+                frame.height,
+            )?);
+            let offset = duration
+                .unwrap_or(0)
+                .checked_mul(index as u64)
+                .ok_or("Matroska frame duration overflow")?
+                / parts.len() as u64;
+            let offset = i64::try_from(offset).map_err(|_| "Matroska frame duration overflow")?;
+            ticks.push(
+                time.checked_add(offset)
+                    .ok_or("Matroska timestamp overflow")?,
+            );
+        }
+    } else if audio_number == Some(number) {
+        for body in parts {
+            samples.push(body.to_vec());
+        }
+    }
+    Ok(())
+}
+fn read_matroska(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut tracks = Vec::new();
+    let mut clusters = Vec::new();
+    let mut scale = 1_000_000u64;
+    elements(&data, 0, data.len(), |id, p| {
+        if id == 0x18538067 {
+            elements(p, 0, p.len(), |child, body| {
+                match child {
+                    0x1549A966 => elements(body, 0, body.len(), |id, value| {
+                        if id == 0x2AD7B1 {
+                            scale = ebml_uint(value)?;
+                        }
+                        Ok(())
+                    })?,
+                    0x1654AE6B => elements(body, 0, body.len(), |id, value| {
+                        if id == 0xAE {
+                            tracks.push(mkv_track(value)?);
+                        }
+                        Ok(())
+                    })?,
+                    0x1F43B675 => clusters.push(body.to_vec()),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    let video = tracks
+        .iter()
+        .find(|t| t.kind == 1)
+        .ok_or("Matroska has no video track")?;
+    if video.codec != "V_MPEG4/ISO/AVC" {
+        return Err(format!("Unsupported Matroska video codec {}", video.codec));
+    }
+    let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?;
+    let audio = tracks.iter().find(|t| t.kind == 2);
+    if let Some(track) = audio {
+        if !matches!(
+            track.codec.as_str(),
+            "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AAC" | "A_AC3"
+        ) {
+            return Err(format!("Unsupported Matroska audio codec {}", track.codec));
+        }
+    }
+    let mut frames = Vec::new();
+    let mut samples = Vec::new();
+    let mut pcm = Vec::new();
+    let mut ticks = Vec::new();
+    let mut shape = None;
+    for cluster in clusters {
+        let mut base = 0u64;
+        elements(&cluster, 0, cluster.len(), |id, p| {
+            if id == 0xE7 {
+                base = ebml_uint(p)?;
+            }
+            if id == 0xA3 {
+                append_mkv_block(
+                    p,
+                    base,
+                    None,
+                    (video.default_duration > 0 && scale > 0)
+                        .then(|| video.default_duration / scale)
+                        .filter(|v| *v > 0),
+                    video.number,
+                    audio.map(|track| track.number),
+                    &mut decoder,
+                    &mut frames,
+                    &mut samples,
+                    &mut ticks,
+                    &mut shape,
+                )?;
+            } else if id == 0xA0 {
+                let mut block = None;
+                let mut duration = None;
+                elements(p, 0, p.len(), |child, body| {
+                    match child {
+                        0xA1 => {
+                            if block.replace(body.to_vec()).is_some() {
+                                return Err("BlockGroup contains multiple Blocks".into());
+                            }
+                        }
+                        0x9B => duration = Some(ebml_uint(body)?),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                let block = block.ok_or("BlockGroup has no Block")?;
+                append_mkv_block(
+                    &block,
+                    base,
+                    duration,
+                    (video.default_duration > 0 && scale > 0)
+                        .then(|| video.default_duration / scale)
+                        .filter(|v| *v > 0),
+                    video.number,
+                    audio.map(|track| track.number),
+                    &mut decoder,
+                    &mut frames,
+                    &mut samples,
+                    &mut ticks,
+                    &mut shape,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    if frames.is_empty() {
+        return Err("Matroska contains no decodable pictures".into());
+    }
+    let (width, height) = shape.ok_or("Matroska has no picture geometry")?;
+    let fps = if ticks.len() > 1 {
+        let elapsed = ticks.last().copied().unwrap_or(0) - ticks[0];
+        if elapsed <= 0 || scale == 0 {
+            return Err("Invalid Matroska picture timestamps".into());
+        }
+        let numerator = u64::try_from(ticks.len() - 1)
+            .map_err(|_| "Matroska frame rate overflow")?
+            .checked_mul(1_000_000_000)
+            .ok_or("Matroska frame rate overflow")?;
+        let denominator = u64::try_from(elapsed)
+            .map_err(|_| "Matroska timestamp overflow")?
+            .checked_mul(scale)
+            .ok_or("Matroska frame rate overflow")?;
+        let mut a = numerator;
+        let mut b = denominator;
+        while b != 0 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        (
+            u32::try_from(numerator / a).map_err(|_| "Matroska frame rate overflow")?,
+            u32::try_from(denominator / a).map_err(|_| "Matroska frame rate overflow")?,
+        )
+    } else {
+        (25, 1)
+    };
+    let audio = if let Some(track) = audio {
+        if track.channels == 0 || track.rate == 0 {
+            return Err("Invalid Matroska audio format".into());
+        }
+        match track.codec.as_str() {
+            "A_AAC" => {
+                let data = crate::media_pipeline::decode_audio(&samples, track.channels)?;
+                Some(Soundtrack::new(track.rate, track.channels, data))
+            }
+            "A_AC3" => {
+                let bytes = samples.concat();
+                let decoded = crate::media_pipeline::ac3::decode_pcm(&bytes)?;
+                let count = decoded.planes.first().map_or(0, Vec::len);
+                for index in 0..count {
+                    for channel in &decoded.planes {
+                        pcm.push(f32::from(channel[index]) / 32768.0);
+                    }
+                }
+                Some(Soundtrack::new(decoded.sample_rate, decoded.channels, pcm))
+            }
+            "A_PCM/FLOAT/IEEE" if track.depth == 32 => {
+                for sample in samples {
+                    for value in sample.chunks_exact(4) {
+                        let f = f32::from_le_bytes(
+                            value.try_into().map_err(|_| "Invalid float sample")?,
+                        );
+                        if !f.is_finite() {
+                            return Err("Nonfinite Matroska audio".into());
+                        }
+                        pcm.push(f);
+                    }
+                }
+                Some(Soundtrack::new(track.rate, track.channels, pcm))
+            }
+            "A_PCM/INT/LIT" => {
+                for sample in samples {
+                    pcm.extend(pcm_samples(&sample, 1, track.depth as u16)?);
+                }
+                Some(Soundtrack::new(track.rate, track.channels, pcm))
+            }
+            _ => return Err(format!("Unsupported Matroska audio depth {}", track.depth)),
+        }
+    } else {
+        None
+    };
+    Ok(Clip {
+        width,
+        height,
+        fps,
+        frames,
+        audio,
+    })
+}
+
+pub fn read(path: &Path) -> Result<Clip, String> {
+    match crate::media_pipeline::source::detect(path)? {
+        crate::media_pipeline::source::SourceKind::Avi => read_avi(path),
+        crate::media_pipeline::source::SourceKind::Matroska => read_matroska(path),
+        crate::media_pipeline::source::SourceKind::Legacy(
+            crate::media_pipeline::legacy::Legacy::Flv,
+        ) => read_flv(path),
+        kind => Err(format!(
+            "The {:?} source has no supported owned picture and sound decoder",
+            kind
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 != 0 {
+            out.push(0);
+        }
+        out
+    }
+    fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut content = kind.to_vec();
+        content.extend_from_slice(body);
+        chunk(b"LIST", &content)
+    }
+    #[test]
+    fn decodes_avi_rgb_and_pcm() {
+        let mut vh = vec![0; 56];
+        vh[..4].copy_from_slice(b"vids");
+        vh[4..8].copy_from_slice(b"DIB ");
+        vh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        vh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        let mut bitmap = vec![0; 40];
+        bitmap[..4].copy_from_slice(&40u32.to_le_bytes());
+        bitmap[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bitmap[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bitmap[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bitmap[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let mut ah = vec![0; 56];
+        ah[..4].copy_from_slice(b"auds");
+        let mut wave = vec![0; 16];
+        wave[..2].copy_from_slice(&1u16.to_le_bytes());
+        wave[2..4].copy_from_slice(&1u16.to_le_bytes());
+        wave[4..8].copy_from_slice(&8000u32.to_le_bytes());
+        wave[14..16].copy_from_slice(&16u16.to_le_bytes());
+        let mut headers = list(
+            b"strl",
+            &[chunk(b"strh", &vh), chunk(b"strf", &bitmap)].concat(),
+        );
+        headers.extend(list(
+            b"strl",
+            &[chunk(b"strh", &ah), chunk(b"strf", &wave)].concat(),
+        ));
+        let mut body = list(b"hdrl", &headers);
+        let pixels = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0];
+        body.extend(list(
+            b"movi",
+            &[chunk(b"00db", &pixels), chunk(b"01wb", &[0, 0, 255, 127])].concat(),
+        ));
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        file.extend_from_slice(b"AVI ");
+        file.extend(body);
+        let path =
+            Path::new("bloat/tmp").join(format!("legacy-footage-{}.avi", std::process::id()));
+        std::fs::create_dir_all("bloat/tmp").expect("fixture directory");
+        std::fs::write(&path, file).expect("write fixture");
+        let clip = read_avi(&path).expect("decode fixture");
+        assert_eq!((clip.width, clip.height, clip.fps), (2, 2, (25, 1)));
+        assert_eq!(clip.frames[0][..3], [0, 0, 255]);
+        assert_eq!(clip.audio.as_ref().expect("sound").samples.len(), 2);
+    }
+    #[test]
+    fn parses_all_matroska_lacing_modes_and_blockgroup() {
+        let cases: [(&[u8], Vec<&[u8]>); 3] = [
+            (
+                &[0x81, 0, 0, 2, 1, 2, 1, 2, 3, 4],
+                vec![&[1, 2][..], &[3, 4][..]],
+            ),
+            (
+                &[0x81, 0, 0, 4, 1, 1, 2, 3, 4],
+                vec![&[1, 2][..], &[3, 4][..]],
+            ),
+            (
+                &[0x81, 0, 0, 6, 1, 0x81, 1, 2, 3],
+                vec![&[1][..], &[2, 3][..]],
+            ),
+        ];
+        for (block, expected) in cases {
+            let (track, time, frames) = block_frames(block).expect("valid lace");
+            assert_eq!(track, 1);
+            assert_eq!(time, 0);
+            assert_eq!(frames, expected);
+        }
+        assert!(block_frames(&[0x81, 0, 0, 4, 1, 1, 2, 3]).is_err());
+        let group = [0xA1, 0x85, 0x81, 0, 0, 0, 7];
+        let mut extracted = None;
+        elements(&group, 0, group.len(), |id, body| {
+            if id == 0xA1 {
+                extracted = Some(body.to_vec());
+            }
+            Ok(())
+        })
+        .expect("BlockGroup children");
+        assert_eq!(
+            block_frames(&extracted.expect("Block")).expect("block").2,
+            vec![&[7][..]]
+        );
+    }
+}

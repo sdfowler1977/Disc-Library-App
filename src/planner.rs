@@ -1515,3 +1515,45 @@ fn planner_reply_prefers_plan_object_over_earlier_object() {
     let v = parse_json_reply(&two).unwrap();
     assert_eq!(v["resampler"], "lanczos");
 }
+
+/// A media chain owns its input and output paths. Validate the entire list
+/// before starting work so later stages cannot redirect files or recurse into
+/// the queue, start a capture, or open a transport.
+pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)>> {
+    let steps = value.as_array().ok_or("Expected an array of media steps")?;
+    let mut plan = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let name = step["operation"].as_str().ok_or_else(|| format!("Missing operation in step {}", i+1))?;
+        match name {
+            "timeline_edl" | "capture_playbooks" | "hotkey_macros" | "proxy_smartrender"
+            | "studio_audio_mixer" | "scene_transitions" | "time_remap"
+            | "multicam_sync" | "video_filters" | "keyframe_motion"
+            | "motion_graphics" | "interchange_atoms" | "audio_restoration"
+            | "mixer_widgets" => {}
+            "media_organizer" if i+1 == steps.len() => {}
+            "media_organizer" => return Err("Organize the final output after all edits".into()),
+            _ => return Err(format!("{name} is not a file processing operation")),
+        }
+        let mut options = step.as_object().ok_or("Expected a media step")?.clone();
+        options.remove("operation");
+        if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
+            return Err(format!("The pipeline supplies the paths for {name}"));
+        }
+        plan.push((name, options));
+    }
+    Ok(plan)
+}
+
+pub(crate) fn pipeline_steps(explicit: Option<&str>) -> R<V> {
+    let text = match explicit {
+        Some(text) => text.to_owned(),
+        None => match crate::overrides::studio_environment("pipeline.steps")? {
+            Some((_, raw)) => raw,
+            None => crate::engine_cli::runtime_settings()?.get_text("pipeline.steps")
+                .map_err(|e| e.to_string())?,
+        },
+    };
+    let steps: V = serde_json::from_str(&text).map_err(|e| format!("Media steps: {e}"))?;
+    media_steps(&steps)?;
+    Ok(steps)
+}

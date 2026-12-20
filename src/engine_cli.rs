@@ -2637,9 +2637,10 @@ pub fn help() -> String {
     let mut lines = String::from(
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
-         --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE\n\
-         --pipeline SOURCE OUTPUT [PROFILE] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
+         --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
+         --pipeline SOURCE OUTPUT [PROFILE] [--steps JSON_ARRAY] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -2656,10 +2657,11 @@ pub fn help() -> String {
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
+--render-queue watch    '{"directory":"incoming","settle_ms":2000,"presets":[{"name":"video","output_suffix":".mp4"}]}'
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
-Transport roles are caller, listener and rendezvous. Render accepts MPEG video to MP4 or WAV to WAV.
-Settings: render.workers, render.height, render.bitrate_kbps, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets.
+Transport roles are caller, listener and rendezvous. Render writes MP4, Matroska or WAV according to the selected streams.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2705,7 +2707,7 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
 fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
-    for field in ["source", "source_path", "output", "second", "action", "id"] {
+    for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
         if values.contains_key(field) {
             return Err(format!(
                 "Provide {field} with the operation, not as a saved default"
@@ -2718,6 +2720,32 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         }
     }
     Ok(values)
+}
+
+/// Resolve only the local secret source. Request parameters cannot redirect
+/// the server to read an arbitrary passphrase file.
+pub(crate) fn stream_passphrase() -> R<Option<String>> {
+    if let Some((_, value)) = crate::overrides::studio_environment("srt.passphrase")? {
+        return Ok(Some(value));
+    }
+    let file = match crate::overrides::studio_environment("srt.passphrase_file")? {
+        Some((_, value)) => value,
+        None => runtime_settings()?.get_text("srt.passphrase_file").map_err(|e| e.to_string())?,
+    };
+    if file.is_empty() { return Ok(None); }
+    let mut input = File::open(file).map_err(|_| "Unable to open the stream passphrase file")?;
+    let meta = input.metadata().map_err(|_| "Unable to inspect the stream passphrase file")?;
+    if !meta.is_file() { return Err("Expected a regular stream passphrase file".into()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("Stream passphrase file must be private to its owner".into());
+        }
+    }
+    let mut text = String::new();
+    input.read_to_string(&mut text).map_err(|_| "Unable to read the stream passphrase")?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
 pub fn operation(name: &str, input: &str) -> R<Value> {
@@ -2741,8 +2769,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if gui {
-        fields.append(&mut explicit);
+    if gui { fields.append(&mut explicit); }
+    if !gui && explicit.contains_key("passphrase_file") {
+        return Err("Configure the passphrase file locally in settings".into());
     }
     // Actions and paths are request-specific. Persisted preferences must
     // never redirect a GUI run to another file or turn a query into a write.
@@ -2757,6 +2786,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
+        "time_remap" => Some("time_remap."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -2764,7 +2794,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
-            if explicit.contains_key(field) {
+            if explicit.contains_key(field) || field == "passphrase_file" {
                 continue;
             }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
@@ -2789,8 +2819,14 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     fields.append(&mut explicit);
+    if name == "transport_srt" && !fields.contains_key("passphrase") {
+        if let Some(secret) = stream_passphrase()? {
+            fields.insert("passphrase".into(), Value::String(secret));
+        }
+    }
     let x = Value::Object(fields);
     match name {
+        "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
@@ -2844,6 +2880,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
+            if row.key == "pipeline.steps" {
+                crate::planner::pipeline_steps(Some(&settings.get_text(row.key).map_err(|e| e.to_string())?))?;
+            }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;

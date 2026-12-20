@@ -187,7 +187,7 @@ pub struct ExtraSettings {
     pub upscale_denoise: bool,
     // Row 70: Detail boost after the upscale (DISC_UPSCALE_SHARPEN); on by default
     pub upscale_sharpen: bool,
-    // Row 71: Capture product mode (DISC_CAPTURE_MODE): "basic" (default) or "advanced".
+    // Row 71: Capture product mode (DISC_CAPTURE_MODE): "basic" (default) or "professional".
     // Basic = hands-free local recording of played video. Advanced = OBS-style studio.
     pub capture_mode: String,
     // Row 72: Advanced capture - active scene name
@@ -1267,7 +1267,7 @@ pub fn resolve_upscale_denoise(extra: &ExtraSettings) -> Resolved<bool> {
 }
 
 /// Effective capture product mode: "basic" (hands-free local recording of played video) or
-/// "advanced" (OBS-style studio). Priority: CLI > env (DISC_CAPTURE_MODE) > config > GUI default.
+/// "professional" (studio). Priority: CLI > env (DISC_CAPTURE_MODE) > config > GUI default.
 pub fn resolve_capture_mode(extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("capture_mode");
     let env_val = env::var("DISC_CAPTURE_MODE").ok();
@@ -1279,14 +1279,17 @@ pub fn resolve_capture_mode(extra: &ExtraSettings) -> Resolved<String> {
         "basic",
     );
     Resolved {
-        value: resolved.value.to_ascii_lowercase(),
+        value: match resolved.value.to_ascii_lowercase().as_str() {
+            "advanced" => "professional".into(),
+            mode => mode.to_owned(),
+        },
         source: resolved.source,
     }
 }
 
-/// True when the effective capture product mode is the Advanced (studio) mode.
+/// True when the effective capture product mode is the Professional (studio) mode.
 pub fn capture_mode_is_advanced(extra: &ExtraSettings) -> bool {
-    resolve_capture_mode(extra).value == "advanced"
+    resolve_capture_mode(extra).value == "professional"
 }
 
 /// AI assistance master toggle (provider-agnostic; the product runs 100% with AI off).

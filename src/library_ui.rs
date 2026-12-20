@@ -1040,7 +1040,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
         ("quality", Page::Quality, false),
         ("preview", Page::Preview, false),
         ("capture", Page::Capture, false),
-        ("capture-advanced", Page::Capture, false),
+        ("capture-professional", Page::Capture, false),
         ("library", Page::Library, false),
         ("batch", Page::Batch, false),
         ("advanced-main", Page::Main, true),
@@ -1064,7 +1064,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     for (name, page, adv) in screens {
         a.page = page;
         a.adv_open = adv;
-        a.edit.extra.capture_mode = if name == "capture-advanced" { "advanced" } else { "basic" }.into();
+        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "basic" }.into();
         for (label, w, h) in sizes {
             let mut c = Canvas::new(w, h);
             a.draw(&mut c);

@@ -473,6 +473,10 @@ pub struct RenderJob {
     /// The message of the most recent failure, or the reason the job was
     /// called off.
     pub last_error: Option<String>,
+    /// Last measured completion fraction, persisted for status readers.
+    pub progress: f64,
+    /// Verified media frames in the completed output.
+    pub frames: Option<u64>,
 }
 
 impl RenderJob {
@@ -508,6 +512,8 @@ impl RenderJob {
             "started_ms": self.started_ms,
             "finished_ms": self.finished_ms,
             "last_error": self.last_error,
+            "progress": self.progress,
+            "frames": self.frames,
         })
     }
 }
@@ -735,6 +741,8 @@ impl RenderQueue {
             started_ms: None,
             finished_ms: None,
             last_error: None,
+            progress: 0.0,
+            frames: None,
         };
         self.jobs.insert(id, job);
         self.checkpoint()?;
@@ -750,6 +758,22 @@ impl RenderQueue {
         presets: &[RenderPreset],
         priority: i32,
     ) -> Result<Vec<u64>, String> {
+        let mut destinations = BTreeMap::new();
+        for preset in presets {
+            let destination = RenderJob {
+                id: 0, source: source.to_path_buf(), preset: preset.clone(), priority,
+                state: JobState::Queued, attempts: 0, retry_after_ms: None,
+                submitted_ms: 0, started_ms: None, finished_ms: None,
+                last_error: None, progress: 0.0,
+                frames: None,
+            }.output_path();
+            if destinations.insert(destination.clone(), ()).is_some() {
+                return Err(format!("render presets share output {}", destination.display()));
+            }
+            if self.jobs.values().any(|job| !job.state.terminal() && job.output_path() == destination) {
+                return Err(format!("unfinished render already owns output {}", destination.display()));
+            }
+        }
         let mut ids = Vec::with_capacity(presets.len());
         for preset in presets {
             ids.push(self.enqueue(source, preset.clone(), priority)?);
@@ -757,12 +781,9 @@ impl RenderQueue {
         Ok(ids)
     }
 
-    /// Ingest the sources a watch scan just settled: every source with no
-    /// non-terminal work of its own is fanned out to the presets, and a
-    /// source that already has work of its own is skipped, so ingesting the
-    /// same settled source twice adds nothing while its work is pending. A
-    /// source whose work has all finished is ingested again, because a
-    /// settled file can be replaced by a new version.
+    /// Ingest each settled source into the profiles whose output is neither
+    /// present nor owned by unfinished work. A newly added profile can run
+    /// even when another profile of the same source has already completed.
     pub fn ingest_settled(
         &mut self,
         sources: &[PathBuf],
@@ -771,14 +792,20 @@ impl RenderQueue {
     ) -> Result<Vec<u64>, String> {
         let mut added = Vec::new();
         for source in sources {
-            let pending = self
-                .jobs
-                .values()
-                .any(|job| job.source == *source && !job.state.terminal());
-            if pending {
-                continue;
+            let eligible: Vec<RenderPreset> = presets.iter().filter(|preset| {
+                let destination = RenderJob {
+                    id: 0, source: source.clone(), preset: (*preset).clone(), priority,
+                    state: JobState::Queued, attempts: 0, retry_after_ms: None,
+                    submitted_ms: 0, started_ms: None, finished_ms: None,
+                    last_error: None, progress: 0.0,
+                    frames: None,
+                }.output_path();
+                !destination.exists() && !self.jobs.values().any(|job|
+                    !job.state.terminal() && job.output_path() == destination)
+            }).cloned().collect();
+            if !eligible.is_empty() {
+                added.extend(self.enqueue_fanout(source, &eligible, priority)?);
             }
-            added.extend(self.enqueue_fanout(source, presets, priority)?);
         }
         Ok(added)
     }
@@ -1195,6 +1222,8 @@ fn parse_job(value: &Value, index: usize) -> Result<RenderJob, String> {
         started_ms: optional_u64_field(value, "started_ms")?,
         finished_ms: optional_u64_field(value, "finished_ms")?,
         last_error: optional_string_field(value, "last_error")?,
+        progress: value.get("progress").and_then(Value::as_f64).unwrap_or(0.0),
+        frames: value.get("frames").and_then(Value::as_u64),
     })
 }
 // ---------------------------------------------------------------------------
@@ -1221,6 +1250,8 @@ pub struct JobContext {
     cancel_path: PathBuf,
     progress: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    queue: Arc<Mutex<RenderQueue>>,
+    id: u64,
 }
 
 impl JobContext {
@@ -1244,6 +1275,20 @@ impl JobContext {
         let fraction = fraction.clamp(0.0, 1.0);
         self.progress
             .store((fraction * 1000.0).round() as u64, Ordering::Relaxed);
+        let mut queue = lock(&self.queue);
+        if let Some(job) = queue.jobs.get_mut(&self.id) {
+            job.progress = fraction;
+            let _ = queue.checkpoint();
+        }
+    }
+
+    /// Persist the frame count checked directly against the produced media.
+    pub fn report_frames(&self, frames: usize) {
+        let mut queue = lock(&self.queue);
+        if let Some(job) = queue.jobs.get_mut(&self.id) {
+            job.frames = Some(frames as u64);
+            let _ = queue.checkpoint();
+        }
     }
 
     /// Whether the job has been called off.
@@ -1430,6 +1475,33 @@ impl RenderExecutor {
         lock(&self.queue).enqueue(source, preset, priority)
     }
 
+    /// Add every selected output profile for each newly settled source.
+    pub fn ingest_settled(
+        &self,
+        sources: &[PathBuf],
+        presets: &[RenderPreset],
+        priority: i32,
+    ) -> Result<Vec<u64>, String> {
+        lock(&self.queue).ingest_settled(sources, presets, priority)
+    }
+
+    /// Current depth and measurements from the same state as dispatch.
+    pub fn telemetry(&self) -> Value {
+        let queue = lock(&self.queue);
+        let counts = queue.counts();
+        json!({
+            "queued": counts.queued,
+            "running": counts.running,
+            "waiting": counts.waiting,
+            "completed": counts.completed,
+            "dead_lettered": counts.dead_lettered,
+            "cancelled": counts.cancelled,
+            "depth": counts.queued + counts.running + counts.waiting,
+            "throughput_per_hour": queue.throughput_per_hour(),
+            "eta_ms": queue.eta(SystemTime::now()).map(|duration| duration.as_millis() as u64),
+        })
+    }
+
     /// Admit the work that is due and hand it to the workers. The identities
     /// of the jobs that were admitted are returned.
     pub fn dispatch(&self) -> Result<Vec<u64>, String> {
@@ -1453,6 +1525,11 @@ impl RenderExecutor {
         let queue = lock(&self.queue);
         let pending = queue.pending();
         pending.into_iter().cloned().collect()
+    }
+
+    /// All recorded jobs, including outputs already completed.
+    pub fn jobs(&self) -> Vec<RenderJob> {
+        lock(&self.queue).jobs.values().cloned().collect()
     }
 
     /// How far a job has come, from nothing to all of it. None when the job
@@ -1665,6 +1742,8 @@ fn run_job(
         cancel_path: cancel_path(lock(queue).path(), id),
         progress,
         cancelled,
+        queue: Arc::clone(queue),
+        id,
     };
     let handler = lock(handlers).get(&job.preset.name);
     let started = Instant::now();
@@ -1760,15 +1839,14 @@ pub fn cancel_path(checkpoint: &Path, id: u64) -> PathBuf {
     checkpoint.with_file_name(format!("render-cancel-{id}"))
 }
 
-/// The manifest that records what one job did. The manifest names the job,
-/// the preset, the paths, the size and the digest of the output, and nothing
-/// else: no machine, no person and no creation time.
+/// The manifest records media types and output measurements without source
+/// or destination file names.
 pub fn manifest_text(job: &RenderJob, output_path: &Path, output: &[u8], frames: usize) -> String {
     json!({
         "job": job.id,
         "preset": job.preset.name,
-        "source": job.source.to_string_lossy(),
-        "output": output_path.to_string_lossy(),
+        "source": job.source.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
+        "output": output_path.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
         (if job.preset.name == "audio" { "audio_frames" } else { "video_frames" }): frames,
         "output_bytes": output.len(),
         "output_sha256": digest_hex(output),

@@ -2162,6 +2162,7 @@ pub struct KeyMaterial {
     pub wrapped_secret: Vec<u8>,
     secret_key: [u8; 16],
     data_iv: [u8; 16],
+    mac_key: [u8; 16],
 }
 
 impl KeyMaterial {
@@ -2171,6 +2172,7 @@ impl KeyMaterial {
         let wrap_key = derive_key(config, 1)?;
         let wrap_iv = derive_key(config, 2)?;
         let data_iv = derive_key(config, 3)?;
+        let mac_key = derive_key(config, 4)?;
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2178,6 +2180,7 @@ impl KeyMaterial {
             wrapped_secret,
             secret_key,
             data_iv,
+            mac_key,
         })
     }
 
@@ -2186,6 +2189,7 @@ impl KeyMaterial {
         let wrap_key = derive_key(config, 1)?;
         let wrap_iv = derive_key(config, 2)?;
         let data_iv = derive_key(config, 3)?;
+        let mac_key = derive_key(config, 4)?;
         let secret = ctr_apply(&wrap_key, &wrap_iv, wrapped_secret)?;
         if secret.len() != 16 {
             return Err("the wrapped key does not hold a session key".into());
@@ -2198,6 +2202,7 @@ impl KeyMaterial {
             wrapped_secret: wrapped_secret.to_vec(),
             secret_key,
             data_iv,
+            mac_key,
         })
     }
 
@@ -2218,6 +2223,26 @@ impl KeyMaterial {
     /// Take a payload back out from under the key.
     pub fn decrypt(&self, sequence: u32, payload: &[u8]) -> R<Vec<u8>> {
         ctr_apply(&self.secret_key, &self.counter(sequence), payload)
+    }
+
+    fn seal(&self, sequence: u32, plaintext: &[u8]) -> R<Vec<u8>> {
+        let mut ciphertext = self.encrypt(sequence, plaintext)?;
+        let mut input = sequence.to_be_bytes().to_vec();
+        input.extend_from_slice(&ciphertext);
+        ciphertext.extend_from_slice(&hmac_sha256(&self.mac_key, &input)[..16]);
+        Ok(ciphertext)
+    }
+
+    fn open(&self, sequence: u32, payload: &[u8]) -> R<Vec<u8>> {
+        if payload.len() < 16 { return Err("encrypted packet has no authentication tag".into()); }
+        let (ciphertext, tag) = payload.split_at(payload.len() - 16);
+        let mut input = sequence.to_be_bytes().to_vec();
+        input.extend_from_slice(ciphertext);
+        let expected = hmac_sha256(&self.mac_key, &input);
+        let mut difference = 0u8;
+        for (a, b) in tag.iter().zip(expected.iter()) { difference |= a ^ b; }
+        if difference != 0 { return Err("encrypted packet authentication failed".into()); }
+        self.decrypt(sequence, ciphertext)
     }
 }
 
@@ -3026,7 +3051,10 @@ impl Link {
     /// Split a message into packets and hand back the datagrams that carry
     /// them.
     pub fn send_message(&mut self, payload: &[u8], now_us: u64) -> R<Vec<Vec<u8>>> {
-        let max = self.config.max_payload_size().max(1);
+        let max = if self.key.is_some() {
+            self.config.max_payload_size().checked_sub(16).filter(|n| *n > 0)
+                .ok_or("datagram too small for authentication tag")?
+        } else { self.config.max_payload_size().max(1) };
         let message_number = self.next_message_number;
         self.next_message_number = self.next_message_number.wrapping_add(1);
         let chunks: Vec<&[u8]> = if payload.is_empty() {
@@ -3055,7 +3083,7 @@ impl Link {
             );
             if let Some(key) = &self.key {
                 packet.encrypted = true;
-                packet.payload = key.encrypt(sequence, chunk)?;
+                packet.payload = key.seal(sequence, chunk)?;
             }
             out.push(packet.encode());
         }
@@ -3088,11 +3116,14 @@ impl Link {
                 Ok(LinkEvent::Control(control.control_type))
             }
             Packet::Data(mut data) => {
+                if self.key.is_some() && !data.encrypted {
+                    return Err("unencrypted packet on protected link".into());
+                }
                 if data.encrypted {
                     let Some(key) = &self.key else {
                         return Err("the packet is encrypted and the link holds no key".into());
                     };
-                    data.payload = key.decrypt(data.sequence, &data.payload)?;
+                    data.payload = key.open(data.sequence, &data.payload)?;
                 }
                 let received = ReceivedPacket {
                     sequence: data.sequence,
@@ -3183,7 +3214,7 @@ impl Link {
         packet.retransmission = sent.sends.saturating_sub(1).min(7) as u8;
         if let Some(key) = &self.key {
             packet.encrypted = true;
-            packet.payload = key.encrypt(sent.sequence, &sent.payload)?;
+            packet.payload = key.seal(sent.sequence, &sent.payload)?;
         }
         Ok(packet)
     }
@@ -3286,6 +3317,51 @@ pub struct SocketLink {
 }
 
 impl SocketLink {
+    /// Prove both peers hold the same passphrase, then activate authenticated
+    /// encryption. Both peers call this immediately after the socket handshake.
+    pub fn negotiate_passphrase(&mut self, passphrase: &str, timeout: Duration) -> R<()> {
+        if !self.established { return Err("handshake has not completed".into()); }
+        if passphrase.is_empty() { return Err("passphrase is empty".into()); }
+        let mut local = [0u8; 16];
+        getrandom::fill(&mut local).map_err(|e| format!("random nonce: {e}"))?;
+        let deadline = Instant::now().checked_add(timeout).ok_or("timeout is too large")?;
+        self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
+        let peer = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
+            if let Some(message) = self.receive(left.min(Duration::from_millis(20)))?
+                .into_iter().find(|m| m.payload.len() == 17 && m.payload[0] == b'N') {
+                let mut nonce = [0u8; 16]; nonce.copy_from_slice(&message.payload[1..]);
+                break nonce;
+            }
+        };
+        if local == peer { return Err("peer nonce repeats local nonce".into()); }
+        let mut salt_input = Vec::from(if local < peer { local } else { peer });
+        salt_input.extend_from_slice(if local < peer { &peer } else { &local });
+        let digest = Sha256::digest(&salt_input);
+        let mut salt = [0u8; 16]; salt.copy_from_slice(&digest[..16]);
+        let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
+        let proof_key = derive_key(&config, 5)?;
+        let mut own_input = Vec::from(local); own_input.extend_from_slice(&peer);
+        let own_proof = hmac_sha256(&proof_key, &own_input);
+        self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
+        let mut peer_input = Vec::from(peer); peer_input.extend_from_slice(&local);
+        let expected = hmac_sha256(&proof_key, &peer_input);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err("passphrase proof timed out".into()); }
+            for message in self.receive(left.min(Duration::from_millis(20)))? {
+                if message.payload.first() == Some(&b'P') {
+                    if message.payload.len() != 33 { return Err("invalid passphrase proof".into()); }
+                    let mut diff = 0u8;
+                    for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
+                    if diff != 0 { return Err("passphrase proof failed".into()); }
+                    self.link.key = Some(KeyMaterial::establish(&config)?);
+                    return Ok(());
+                }
+            }
+        }
+    }
     /// Open a socket that waits for the peer to open the link.
     ///
     /// The socket binds to the address the options name and learns the

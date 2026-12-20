@@ -12,6 +12,12 @@ use std::collections::HashMap;
 use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, SdiDevice};
 
 use super::super::frame::{Frame, R};
+use super::super::upscale;
+use super::stream::SrtStreamSource;
+use super::encoder::PacketKind;
+use crate::media_pipeline::color::yuv420p_to_rgb24;
+use crate::media_pipeline::h264::BaselineH264Decoder;
+use std::time::Duration;
 
 /// The kinds of input an Studio scene layer can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +36,8 @@ pub enum SourceKind {
     Sdi,
     /// A static colour: the backdrop behind every layer.
     Color,
+    /// A live encoded feed received through the protected transport.
+    Srt,
 }
 
 impl SourceKind {
@@ -43,6 +51,7 @@ impl SourceKind {
             SourceKind::MediaFile => "media",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
+            SourceKind::Srt => "srt",
         }
     }
 
@@ -55,6 +64,7 @@ impl SourceKind {
             "media" => SourceKind::MediaFile,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
+            "srt" => SourceKind::Srt,
             _ => return None,
         })
     }
@@ -108,6 +118,81 @@ pub fn list_sources() -> Vec<SourceInfo> {
 /// compositor treats as "skip this layer", never as a failure.
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
+    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
+}
+
+/// Decoder-backed source for an encoded live feed. Configuration packets
+/// establish the decoder, and new links require fresh configuration.
+pub struct SrtFrameSource {
+    input: SrtStreamSource,
+    decoder: Option<BaselineH264Decoder>,
+    picture: Option<Frame>,
+    generation: u64,
+    local_ms: u64,
+    origin: Option<(u64, u64)>,
+    audio: std::collections::VecDeque<(u64, super::super::analysis::AudioChunk)>,
+}
+
+impl SrtFrameSource {
+    pub fn new(input: SrtStreamSource) -> Self {
+        let generation = input.generation();
+        Self { input, decoder: None, picture: None, generation,
+            local_ms: 0, origin: None, audio: std::collections::VecDeque::new() }
+    }
+}
+
+impl FrameSource for SrtFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        // Drain the burst of fragments for a complete audio/video sample.
+        // A compositor tick may fall between two input pictures.
+        let packets = self.input.receive(Duration::from_millis(8))?;
+        if self.input.generation() != self.generation {
+            self.decoder = None;
+            self.picture = None;
+            self.origin = None;
+            self.audio.clear();
+            self.generation = self.input.generation();
+        }
+        for packet in packets {
+            // Joining an existing program must not hold audio until the
+            // local clock reaches the sender's entire prior running time.
+            let &(remote, local) = &*self.origin.get_or_insert((packet.pts_ms, self.local_ms));
+            let pts = local.saturating_add(packet.pts_ms.saturating_sub(remote));
+            match packet.kind {
+                PacketKind::Config => {
+                    self.decoder = Some(BaselineH264Decoder::from_avcc(&packet.bytes)?);
+                }
+                PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                    let decoder = self.decoder.as_mut().ok_or("live video has no decoder configuration")?;
+                    let decoded = decoder.decode_avcc_sample(&packet.bytes)?;
+                    let rgb = yuv420p_to_rgb24(&decoded.y, &decoded.u, &decoded.v,
+                        decoded.width, decoded.height)?;
+                    self.picture = Some(Frame::from_bgra(decoded.width as u32, decoded.height as u32,
+                        pts, upscale::rgb24_to_bgra(&rgb))?);
+                }
+                PacketKind::Audio => {
+                    if packet.bytes.len() % 4 != 0 { return Err("SRT audio packet is not stereo PCM16".into()); }
+                    let samples = packet.bytes.chunks_exact(2)
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+                    self.audio.push_back((pts, super::super::analysis::AudioChunk {
+                        sample_rate: 48_000, channels: 2, samples,
+                    }));
+                }
+            }
+        }
+        Ok(self.picture.clone())
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.local_ms = pts_ms;
+        let mut mixed = None::<super::super::analysis::AudioChunk>;
+        while self.audio.front().is_some_and(|(pts, _)| *pts <= pts_ms) {
+            let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
+            if let Some(existing) = &mut mixed { existing.samples.extend(chunk.samples); }
+            else { mixed = Some(chunk); }
+        }
+        Ok(mixed)
+    }
 }
 
 /// A source that replays a prepared list of frames - the test and replay
@@ -160,6 +245,10 @@ impl SourceRegistry {
 
     pub fn register(&mut self, id: &str, source: Box<dyn FrameSource>) {
         self.sources.insert(id.into(), source);
+    }
+
+    pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
+        self.register(id, Box::new(SrtFrameSource::new(source)));
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {

@@ -3,7 +3,7 @@ impl App {
     fn mode_hint(&self) -> &'static str {
         match self.cap_mode {
             crate::capture::CaptureMode::Window => {
-                "Ready. Uses DXGI Desktop Duplication + WASAPI + Media Foundation H.264/AAC."
+                "Record the selected window or display with system audio."
             }
             crate::capture::CaptureMode::Automatic => {
                 "Ready. The engine follows the picture on the focused monitor and stops itself when it ends."
@@ -692,8 +692,8 @@ impl App {
                 self.edit.extra.capture_mode = "basic".into();
                 self.cap_editing.clear();
             }
-            "capmode:advanced" => {
-                self.edit.extra.capture_mode = "advanced".into();
+            "capmode:professional" => {
+                self.edit.extra.capture_mode = "professional".into();
                 self.cap_editing.clear();
             }
             "capautorec" => {
@@ -829,7 +829,7 @@ impl App {
                                 .cloned()
                                 .unwrap_or(crate::capture::CaptureSource {
                                     id: "monitor:0".into(),
-                                    label: "Primary Display — DXGI".into(),
+                                    label: "Primary Display".into(),
                                     hwnd: 0,
                                 });
                             let mut settings = capture_engine_settings();
@@ -866,11 +866,14 @@ impl App {
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
                             crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
-                            let handle = crate::screen_capture::engine::start_capture(
+                            let (replay, control) = self.mcp.capture_bindings()?;
+                            let handle = crate::screen_capture::engine::start_capture_with_replay(
                                 engine_mode,
                                 &settings,
                                 &out_dir,
                                 &base_name,
+                                Some(replay),
+                                Some(control),
                             )?;
                             self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
                             self.status = format!(

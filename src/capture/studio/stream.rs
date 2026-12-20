@@ -1,9 +1,9 @@
 //! Streaming outputs: endpoint parsing, FLV muxing, the RTMP chunk encoder
-//! and SRT framing.
+//! and authenticated live packet transport.
 //!
 //! RTMP carries FLV tags, so both record and stream outputs speak the same
 //! packet language: an FLV-tagged packet is chunked onto an RTMP connection,
-//! or fragmented into SRT datagrams. Everything here is a pure byte function
+//! while encoded packets cross the authenticated live link. Everything here is a pure byte function
 //! except the connection helpers, and the connection helpers run against a
 //! loopback server in the tests, so the whole wire path is proven without a
 //! live endpoint.
@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use super::super::frame::R;
 use super::encoder::{Packet, PacketKind, PacketSink};
@@ -71,6 +72,7 @@ pub enum Endpoint {
         host: String,
         port: u16,
         stream_id: String,
+        mode: Option<String>,
     },
 }
 
@@ -104,10 +106,16 @@ impl Endpoint {
                     None => (remainder, ""),
                 };
                 let mut stream_id = String::new();
+                let mut mode = None;
                 for pair in query.split('&') {
                     if let Some((key, value)) = pair.split_once('=') {
                         if key.eq_ignore_ascii_case("streamid") {
                             stream_id = value.to_owned();
+                        } else if key.eq_ignore_ascii_case("mode") {
+                            if !matches!(value, "caller" | "listener" | "rendezvous" | "live") {
+                                return Err("SRT mode must be caller, listener or rendezvous".into());
+                            }
+                            mode = Some(if value == "live" { "caller" } else { value }.to_owned());
                         }
                     }
                 }
@@ -118,6 +126,7 @@ impl Endpoint {
                     host,
                     port,
                     stream_id,
+                    mode,
                 })
             }
             _ => {
@@ -830,6 +839,25 @@ impl PacketSink for RtmpStreamSink {
 /// The SRT data-packet payload unit: the size one datagram carries.
 pub const SRT_MTU: usize = 1_316;
 
+fn configured_srt_transport() -> R<(crate::transport_srt::TransportConfig, Duration)> {
+    let settings = crate::engine_cli::runtime_settings()?;
+    let number = |name: &str| -> R<u64> {
+        if let Some((variable, raw)) = crate::overrides::studio_environment(name)? {
+            return raw.parse::<u64>().map_err(|_| format!("{variable} must be a positive integer"));
+        }
+        let value = settings.get_int(name).map_err(|e| e.to_string())?;
+        u64::try_from(value).map_err(|_| format!("{name} must be nonnegative"))
+    };
+    let latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    let mtu = usize::try_from(number("srt.mtu")?).map_err(|_| "invalid SRT MTU")?;
+    let window = usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
+    let timeout_ms = number("srt.timeout_ms")?;
+    let timeout = Duration::from_millis(timeout_ms);
+    let config = crate::transport_srt::TransportConfig::new(latency, timeout_ms,
+        mtu, 0, crate::transport_srt::FecMatrix::new(2, 2)?, window)?;
+    Ok((config, timeout))
+}
+
 /// Where a packet sits inside the message it belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FragmentPosition {
@@ -921,72 +949,190 @@ pub fn connect_srt(endpoint: &Endpoint, timeout: Duration) -> R<UdpSocket> {
     Ok(socket)
 }
 
-/// The SRT streaming output: FLV-tagged packets fragmented into SRT
-/// datagrams. SRT has no publish command - the first datagram starts the
-/// stream.
+/// The SRT streaming output: encoded packets carried over a protected link.
+/// The link handshake and passphrase proof finish before packets are sent.
 pub struct SrtStreamSink {
-    socket: UdpSocket,
-    sequence: u32,
-    message_number: u32,
+    link: Option<crate::stream::LiveLink>,
+    connection: SrtConnection,
+    passphrase: String,
     tracks: StreamTracks,
-    header_sent: bool,
+    recovery: crate::streaming_outputs::ReconnectController,
+    started: Instant,
+    config_packet: Option<Packet>,
+    needs_keyframe: bool,
+    dropped_packets: u64,
+    reconnect_result: Option<std::sync::mpsc::Receiver<R<crate::stream::LiveLink>>>,
+}
+
+#[derive(Clone)]
+struct SrtConnection {
+    role: crate::transport_srt::PeerRole,
+    bind: SocketAddr,
+    peer: Option<SocketAddr>,
+    config: crate::transport_srt::TransportConfig,
+    timeout: Duration,
+}
+
+impl SrtConnection {
+    fn from_endpoint(endpoint: &Endpoint, requested_timeout: Duration) -> R<Self> {
+        let Endpoint::Srt { mode, .. } = endpoint else { return Err("SRT endpoint required".into()); };
+        let settings = crate::engine_cli::runtime_settings()?;
+        let text = |key: &str| -> R<String> {
+            if let Some((_, value)) = crate::overrides::studio_environment(key)? { return Ok(value); }
+            settings.get_text(key).map_err(|e| e.to_string())
+        };
+        let role_text = mode.as_deref().filter(|s| !s.is_empty())
+            .map(str::to_owned).unwrap_or(text("srt.role")?);
+        let role = match role_text.as_str() {
+            "" | "caller" => crate::transport_srt::PeerRole::Caller,
+            "listener" => crate::transport_srt::PeerRole::Listener,
+            "rendezvous" => crate::transport_srt::PeerRole::Rendezvous,
+            _ => return Err("SRT role must be caller, listener or rendezvous".into()),
+        };
+        let endpoint_addr = (endpoint.host(), endpoint.port()).to_socket_addrs()
+            .map_err(|e| format!("resolve SRT endpoint: {e}"))?.next()
+            .ok_or("SRT endpoint has no address")?;
+        let bind_text = text("srt.bind")?;
+        let bind = if bind_text.trim().is_empty() {
+            match role {
+                crate::transport_srt::PeerRole::Caller => {
+                    if endpoint_addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
+                        .parse().map_err(|e| format!("SRT bind: {e}"))?
+                }
+                crate::transport_srt::PeerRole::Listener => endpoint_addr,
+                crate::transport_srt::PeerRole::Rendezvous =>
+                    return Err("SRT rendezvous requires srt.bind".into()),
+            }
+        } else { bind_text.parse().map_err(|e| format!("invalid srt.bind: {e}"))? };
+        let peer_text = text("srt.peer")?;
+        let peer = if !peer_text.trim().is_empty() {
+            Some(peer_text.parse().map_err(|e| format!("invalid srt.peer: {e}"))?)
+        } else if role == crate::transport_srt::PeerRole::Listener { None }
+        else { Some(endpoint_addr) };
+        let (config, configured_timeout) = configured_srt_transport()?;
+        Ok(Self { role, bind, peer, config, timeout: requested_timeout.max(configured_timeout) })
+    }
+
+    fn open(&self, passphrase: &str) -> R<crate::stream::LiveLink> {
+        crate::stream::LiveLink::open(self.role, self.bind, self.peer, passphrase,
+            self.config.clone(), self.timeout)
+    }
 }
 
 impl SrtStreamSink {
     pub fn connect(endpoint: &Endpoint, tracks: StreamTracks, timeout: Duration) -> R<Self> {
+        let passphrase = crate::engine_cli::stream_passphrase()?
+            .filter(|s| !s.is_empty()).ok_or("SRT passphrase is not configured")?;
+        Self::connect_with_passphrase(endpoint, tracks, &passphrase, timeout)
+    }
+
+    pub fn connect_with_passphrase(endpoint: &Endpoint, tracks: StreamTracks,
+                                  passphrase: &str, timeout: Duration) -> R<Self> {
+        let connection = SrtConnection::from_endpoint(endpoint, timeout)?;
+        let link = connection.open(passphrase)?;
+        let policy = crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?;
         Ok(Self {
-            socket: connect_srt(endpoint, timeout)?,
-            sequence: 0,
-            message_number: 0,
+            link: Some(link),
+            connection,
+            passphrase: passphrase.to_owned(),
             tracks,
-            header_sent: false,
+            recovery: crate::streaming_outputs::ReconnectController::new(policy, 0),
+            started: Instant::now(),
+            config_packet: None,
+            needs_keyframe: false,
+            dropped_packets: 0,
+            reconnect_result: None,
         })
     }
 
-    /// FLV-tag one packet and send it as SRT datagrams. The first message
-    /// carries the FLV header the container starts with.
+    /// Carry one encoded packet over the authenticated link.
     pub fn send_packet(&mut self, packet: &Packet) -> R<()> {
         if !self.tracks.carries(packet.kind) {
             return Ok(());
         }
-        let mut tagged = match packet.kind {
-            PacketKind::Audio => flv_tag(RTMP_MSG_AUDIO, packet.pts_ms as u32, &packet.bytes),
-            PacketKind::KeyFrame => flv_tag(
-                RTMP_MSG_VIDEO,
-                packet.pts_ms as u32,
-                &flv_video_payload(1, 7, 1, 0, &[&packet.bytes]),
-            ),
-            PacketKind::DeltaFrame => flv_tag(
-                RTMP_MSG_VIDEO,
-                packet.pts_ms as u32,
-                &flv_video_payload(2, 7, 1, 0, &[&packet.bytes]),
-            ),
-            PacketKind::Config => flv_tag(
-                RTMP_MSG_VIDEO,
-                packet.pts_ms as u32,
-                &flv_video_payload(0, 7, 0, 0, &[&packet.bytes]),
-            ),
-        };
-        if !self.header_sent {
-            let mut with_header = flv_header(self.tracks.audio, self.tracks.video);
-            with_header.append(&mut tagged);
-            tagged = with_header;
-            self.header_sent = true;
+        if packet.kind == PacketKind::Config {
+            self.config_packet = Some(packet.clone());
         }
-        let timestamp_us = packet.pts_ms.saturating_mul(1_000).min(u32::MAX as u64) as u32;
-        for fragment in srt_fragment(
-            self.sequence,
-            self.message_number,
-            timestamp_us,
-            SRT_MTU,
-            &tagged,
-        ) {
-            self.sequence = self.sequence.wrapping_add(1);
-            self.socket
-                .send(&fragment)
-                .map_err(|e| format!("The SRT datagram was dropped: {e}"))?;
+        if self.link.is_none() {
+            if let Err(reason) = self.poll_reconnect() {
+                self.dropped_packets += 1;
+                return Err(reason);
+            }
+            if self.link.is_none() {
+                self.dropped_packets += 1;
+                return Err("SRT_RETRYABLE: reconnect pending".into());
+            }
         }
-        self.message_number = self.message_number.wrapping_add(1);
+        if self.needs_keyframe {
+            if packet.kind != PacketKind::KeyFrame {
+                self.dropped_packets += 1;
+                return Err("SRT_RETRYABLE: waiting for key frame".into());
+            }
+            if let Some(config) = self.config_packet.clone() {
+                self.send_encoded(&config)?;
+            } else {
+                self.dropped_packets += 1;
+                return Err("SRT_RETRYABLE: waiting for decoder configuration".into());
+            }
+            self.needs_keyframe = false;
+        }
+        self.send_encoded(packet)
+    }
+
+    fn send_encoded(&mut self, packet: &Packet) -> R<()> {
+        let live = crate::stream::LivePacket { kind: match packet.kind {
+            PacketKind::Config => 0, PacketKind::KeyFrame => 1,
+            PacketKind::DeltaFrame => 2, PacketKind::Audio => 3,
+        }, pts_ms: packet.pts_ms, payload: packet.bytes.clone() };
+        if let Err(reason) = self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
+            self.link.take();
+            let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            self.recovery.begin("srt", now_ms)?;
+            self.dropped_packets += 1;
+            return Err(format!("SRT_RETRYABLE: link lost: {reason}"));
+        }
+        Ok(())
+    }
+
+    pub fn dropped_packets(&self) -> u64 { self.dropped_packets }
+
+    fn poll_reconnect(&mut self) -> R<()> {
+        use crate::streaming_outputs::ReconnectPoll;
+        use std::sync::mpsc::TryRecvError;
+        if let Some(receiver) = &self.reconnect_result {
+            match receiver.try_recv() {
+                Ok(Ok(link)) => {
+                    self.reconnect_result = None;
+                    self.link = Some(link);
+                    self.recovery.reset("srt");
+                    self.needs_keyframe = self.tracks.video;
+                    return Ok(());
+                }
+                Ok(Err(reason)) => {
+                    self.reconnect_result = None;
+                    return Err(format!("SRT_RETRYABLE: reconnect failed: {reason}"));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.reconnect_result = None;
+                    return Err("SRT_RETRYABLE: reconnect task ended".into());
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+            }
+        }
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        match self.recovery.poll("srt", now_ms)? {
+            ReconnectPoll::Waiting => {}
+            ReconnectPoll::GivenUp { .. } => return Err("SRT_RETRYABLE: retry policy exhausted".into()),
+            ReconnectPoll::Due(_) => {
+                let connection = self.connection.clone();
+                let passphrase = self.passphrase.clone();
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new().name("srt-reconnect".into()).spawn(move || {
+                    let _ = sender.send(connection.open(&passphrase));
+                }).map_err(|error| format!("SRT_RETRYABLE: start reconnect: {error}"))?;
+                self.reconnect_result = Some(receiver);
+            }
+        }
         Ok(())
     }
 }
@@ -1001,10 +1147,89 @@ impl PacketSink for SrtStreamSink {
     }
 }
 
+/// Ingest encoded packets from a peer into the studio's packet path.
+pub struct SrtStreamSource {
+    link: Option<crate::stream::LiveLink>,
+    role: crate::transport_srt::PeerRole,
+    bind: std::net::SocketAddr,
+    peer: Option<std::net::SocketAddr>,
+    passphrase: String,
+    timeout: Duration,
+    generation: u64,
+}
+
+impl SrtStreamSource {
+    pub fn open(role: crate::transport_srt::PeerRole, bind: std::net::SocketAddr,
+                peer: Option<std::net::SocketAddr>, passphrase: &str,
+                timeout: Duration) -> R<Self> {
+        let (config, configured_timeout) = configured_srt_transport()?;
+        let link = crate::stream::LiveLink::open(role, bind, peer, passphrase, config,
+            timeout.max(configured_timeout))?;
+        Ok(Self { link: Some(link), role, bind, peer, passphrase: passphrase.to_owned(), timeout,
+            generation: 0 })
+    }
+
+    pub fn receive(&mut self, wait: Duration) -> R<Vec<Packet>> {
+        if self.link.as_ref().is_some_and(|link| link.peer_is_idle()) {
+            self.reconnect()?;
+        }
+        self.link.as_mut().ok_or("source disconnected")?.receive(wait)?.into_iter().map(|packet| {
+            let kind = match packet.kind {
+                0 => PacketKind::Config, 1 => PacketKind::KeyFrame,
+                2 => PacketKind::DeltaFrame, 3 => PacketKind::Audio,
+                _ => return Err("unknown encoded packet kind".into()),
+            };
+            Ok(Packet { kind, pts_ms: packet.pts_ms, bytes: packet.payload })
+        }).collect()
+    }
+
+    pub fn reconnect(&mut self) -> R<()> {
+        let (config, configured_timeout) = configured_srt_transport()?;
+        self.link.take();
+        self.link = Some(crate::stream::LiveLink::open(self.role, self.bind, self.peer,
+            &self.passphrase, config, self.timeout.max(configured_timeout))?);
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    struct SrtTestSettings {
+        data: Option<std::ffi::OsString>,
+        transport: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl SrtTestSettings {
+        fn isolate() -> Self {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("bloat/tmp/srt-capture-test");
+            std::fs::create_dir_all(&path).unwrap();
+            let previous = std::env::var_os("DISC_LIBRARY_DATA");
+            std::env::set_var("DISC_LIBRARY_DATA", path);
+            let transport = ["DISC_LIBRARY_SRT_ROLE", "DISC_LIBRARY_SRT_BIND", "DISC_LIBRARY_SRT_PEER"]
+                .into_iter().map(|key| {
+                    let saved = std::env::var_os(key);
+                    std::env::remove_var(key);
+                    (key, saved)
+                }).collect();
+            Self { data: previous, transport }
+        }
+    }
+    impl Drop for SrtTestSettings {
+        fn drop(&mut self) {
+            if let Some(value) = &self.data { std::env::set_var("DISC_LIBRARY_DATA", value); }
+            else { std::env::remove_var("DISC_LIBRARY_DATA"); }
+            for (key, saved) in &self.transport {
+                if let Some(value) = saved { std::env::set_var(key, value); }
+                else { std::env::remove_var(key); }
+            }
+        }
+    }
 
     #[test]
     fn endpoint_parsing_covers_every_scheme() {
@@ -1036,6 +1261,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 1_234,
                 stream_id: String::new(),
+                mode: None,
             }
         );
         let srt_default = Endpoint::parse("srt://localhost").unwrap();
@@ -1043,9 +1269,14 @@ mod tests {
         let srt_query = Endpoint::parse("srt://localhost:1234?streamid=mystream&mode=live").unwrap();
         assert_eq!(srt_query.rtmp_parts(), None);
         match srt_query {
-            Endpoint::Srt { stream_id, .. } => assert_eq!(stream_id, "mystream"),
+            Endpoint::Srt { stream_id, mode, .. } => {
+                assert_eq!(stream_id, "mystream");
+                assert_eq!(mode.as_deref(), Some("caller"));
+            },
             other => panic!("expected srt, got {other:?}"),
         }
+        let caller = Endpoint::parse("srt://localhost:1234?mode=caller").unwrap();
+        assert!(matches!(caller, Endpoint::Srt { mode: Some(mode), .. } if mode == "caller"));
         // The streamid query wins over a path segment.
         let both = Endpoint::parse("srt://localhost:1234/pathkey?streamid=querykey").unwrap();
         match both {
@@ -1389,11 +1620,34 @@ mod tests {
 
     #[test]
     fn the_srt_sink_fragments_onto_the_wire() {
+        let _lock = crate::overrides::test_env_lock();
+        let _settings = SrtTestSettings::isolate();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
+        drop(socket);
+        let receiver = std::thread::spawn(move || {
+            let config = crate::transport_srt::TransportConfig::new(200, 5_000, SRT_MTU + 16,
+                0, crate::transport_srt::FecMatrix::new(2, 2).unwrap(), 256).unwrap();
+            let mut link = crate::stream::LiveLink::open(
+                crate::transport_srt::PeerRole::Listener, addr, None,
+                "local stream phrase", config, Duration::from_secs(20)).unwrap();
+            let received_by = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(packet) = link.receive(Duration::from_millis(50)).unwrap().pop() {
+                    return packet;
+                }
+                assert!(Instant::now() < received_by, "SRT sink did not send encoded packet");
+            }
+        });
+        let ready_by = Instant::now() + Duration::from_secs(20);
+        while UdpSocket::bind(addr).is_ok() {
+            assert!(Instant::now() < ready_by, "SRT receiver did not bind");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let endpoint = Endpoint::parse(&format!("srt://{}:{}", addr.ip(), addr.port())).unwrap();
         let mut sink =
-            SrtStreamSink::connect(&endpoint, StreamTracks::BOTH, Duration::from_secs(2)).unwrap();
+            SrtStreamSink::connect_with_passphrase(&endpoint, StreamTracks::BOTH,
+                "local stream phrase", Duration::from_secs(20)).unwrap();
         sink.send_packet(&Packet {
             kind: PacketKind::KeyFrame,
             pts_ms: 500,
@@ -1403,37 +1657,59 @@ mod tests {
         .unwrap();
         sink.finish().unwrap();
 
-        // Reassemble the datagrams by sequence number.
-        let mut fragments: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut buf = [0u8; 65_536];
-        loop {
-            socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-            match socket.recv(&mut buf) {
-                Ok(len) => {
-                    // The SRT header is 16 bytes: the packet sequence
-                    // number comes first, the payload last.
-                    let sequence = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                    fragments.push((sequence, buf[16..len].to_vec()));
+        let packet = receiver.join().unwrap();
+        assert_eq!(packet.kind, 1);
+        assert_eq!(packet.pts_ms, 500);
+        assert_eq!(packet.payload, vec![0xBB; SRT_MTU]);
+    }
+
+    #[test]
+    fn srt_capture_sink_accepts_listener_mode_from_endpoint() {
+        let _lock = crate::overrides::test_env_lock();
+        let _settings = SrtTestSettings::isolate();
+        let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let endpoint = Endpoint::parse(&format!("srt://127.0.0.1:{}?mode=listener", address.port())).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let mut sink = SrtStreamSink::connect_with_passphrase(&endpoint,
+                StreamTracks::BOTH, "listener phrase", Duration::from_secs(20)).unwrap();
+            sink.send_packet(&Packet { kind: PacketKind::Audio, pts_ms: 81,
+                bytes: vec![3, 1, 4] }).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        });
+        let ready_by = Instant::now() + Duration::from_secs(20);
+        while UdpSocket::bind(address).is_ok() {
+            assert!(Instant::now() < ready_by, "SRT listener did not bind");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let config = crate::transport_srt::TransportConfig::new(200, 5_000, SRT_MTU + 16,
+            0, crate::transport_srt::FecMatrix::new(2, 2).unwrap(), 256).unwrap();
+        let connect_by = Instant::now() + Duration::from_secs(20);
+        let mut receiver = loop {
+            match crate::stream::LiveLink::open(
+                crate::transport_srt::PeerRole::Caller, "127.0.0.1:0".parse().unwrap(),
+                Some(address), "listener phrase", config.clone(), Duration::from_secs(20)) {
+                Ok(link) => break link,
+                Err(reason) if reason.contains("Connection refused") => {
+                    assert!(Instant::now() < connect_by, "SRT caller did not connect: {reason}");
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => break,
+                Err(reason) => panic!("SRT caller failed: {reason}"),
             }
-        }
-        assert!(fragments.len() >= 2, "the packet must fragment");
-        fragments.sort_by_key(|(sequence, _)| *sequence);
-        for (index, (sequence, _)) in fragments.iter().enumerate() {
-            assert_eq!(*sequence, index as u32, "fragments must be numbered in order");
-        }
-        let mut reassembled = Vec::new();
-        for (_, payload) in &fragments {
-            reassembled.extend_from_slice(payload);
-        }
-        // The reassembled stream opens with the FLV header and carries an
-        // FLV video tag: the 11-byte tag header, then the video payload.
-        assert_eq!(&reassembled[..9], &flv_header(true, true)[..]);
-        assert_eq!(reassembled[9], RTMP_MSG_VIDEO);
-        let size =
-            u32::from_be_bytes([0, reassembled[10], reassembled[11], reassembled[12]]) as usize;
-        assert_eq!(reassembled.len(), 9 + 15 + size);
-        assert_eq!(&reassembled[9 + 11..9 + 11 + 5], &[0x17, 0x40, 0, 0, 0]);
+        };
+        let received_by = Instant::now() + Duration::from_secs(20);
+        let packet = loop {
+            if let Some(packet) = receiver.receive(Duration::from_millis(50)).unwrap().pop() {
+                break packet;
+            }
+            assert!(Instant::now() < received_by, "SRT listener did not send encoded audio");
+        };
+        done_tx.send(()).unwrap();
+        sender.join().unwrap();
+        assert_eq!(packet.kind, 3);
+        assert_eq!(packet.pts_ms, 81);
+        assert_eq!(packet.payload, vec![3, 1, 4]);
     }
 }

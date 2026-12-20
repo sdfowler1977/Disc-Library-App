@@ -49,14 +49,20 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             a.page = Page::Connections
         } else if screen == "settings" {
             a.page = Page::Settings
-        } else if screen == "operations" || screen == "operations-render" {
+        } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
-            if screen == "operations-render" {a.operation.kind="render_queue";a.operation.action="render";}
-        } else if screen == "capture" || screen == "capture-advanced" {
+            if let Some(operation) = screen.strip_prefix("operations-") {
+                let kind = if operation == "render" { "render_queue" } else { operation };
+                if let Some(index) = operation_names().iter().position(|name| *name == kind) {
+                    let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    a.operation.choices_page = index / 4;
+                }
+            }
+        } else if screen == "capture" || matches!(screen, "capture-professional" | "capture-advanced") {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
-            if screen == "capture-advanced" {
-                a.edit.extra.capture_mode = "advanced".into();
+            if matches!(screen, "capture-professional" | "capture-advanced") {
+                a.edit.extra.capture_mode = "professional".into();
             }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();

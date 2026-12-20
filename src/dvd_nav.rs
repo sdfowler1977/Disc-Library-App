@@ -5,7 +5,7 @@
 //! highlight and selection, multi-angle cell switching, chapter jumps, audio
 //! and subtitle stream switching, and resume state in safe Rust.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 use serde_json::json;
 
@@ -1979,20 +1979,187 @@ mod tests {
 }
 use disc_library::title_set;
 
-/// Decode the menu highlight stream using its sixteen YCbCr entries.
-pub fn menu_picture(packet: &Path, palette: &Path) -> R<String> {
+/// Decode the final displayed menu subpicture and write a transparent PNG.
+pub fn menu_picture(packet: &Path, palette: &Path, output: &Path) -> R<String> {
     let colors = title_set::Clut::from_bytes(&fs::read(palette).map_err(|e| e.to_string())?)?;
     let pictures = title_set::parse_spu(&fs::read(packet).map_err(|e| e.to_string())?)?;
-    let frames = pictures
-        .iter()
-        .map(|p| {
-            json!({
-                "start_ms":p.start_ms,"end_ms":p.end_ms,"highlighted":p.highlighted,
-                "x":p.x,"y":p.y,"width":p.width,"height":p.height,
-                "indices":p.bitmap,"alpha":p.alpha,"colormap":p.colormap,
-                "eight_bit":p.is_8bit,"rgb":p.paint(&colors)
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({"pictures":frames}).to_string())
+    let picture = pictures.last().ok_or("subpicture has no display frame")?;
+    let pixels = picture.paint_rgba(&colors)?;
+    let png = encode_rgba_png(picture.width, picture.height, &pixels)?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(|e| e.to_string())?;
+    file.write_all(&png).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(output.to_string_lossy().into_owned())
+}
+
+/// Headless DVD navigation and menu-picture operation.
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let required = |key: &str| input.get(key).and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("dvd_nav requires {key}"));
+    if input.get("packet").is_some() {
+        let path = menu_picture(Path::new(required("packet")?), Path::new(required("palette")?), Path::new(required("output")?))?;
+        return Ok(json!({"path": path}));
+    }
+    let mut nav = Navigator::open(Path::new(required("source")?))?;
+    if let Some(title) = input.get("title") {
+        let number = title.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid DVD title")?;
+        nav.start_title(number)?;
+    }
+    if let Some(chapter) = input.get("chapter") {
+        let chapter = chapter.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid DVD chapter")?;
+        nav.jump_to_chapter(chapter)?;
+    }
+    if let Some(angle) = input.get("angle") {
+        let angle = angle.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid DVD angle")?;
+        nav.select_angle(angle)?;
+    }
+    if let Some(audio) = input.get("audio") {
+        let audio = audio.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid DVD audio stream")?;
+        nav.select_audio(audio)?;
+    }
+    if let Some(subtitle) = input.get("subtitle") {
+        if subtitle.is_null() { nav.subtitles_off(); }
+        else {
+            let subtitle = subtitle.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid DVD subtitle stream")?;
+            nav.select_subtitle(subtitle)?;
+        }
+    }
+    if let Some(action) = input.get("action").and_then(serde_json::Value::as_str) {
+        match action {
+            "next_chapter" => nav.next_chapter()?,
+            "previous_chapter" => nav.previous_chapter()?,
+            "next_angle" => nav.next_angle()?,
+            "previous_angle" => nav.previous_angle()?,
+            "next_audio" => nav.next_audio(),
+            "previous_audio" => nav.previous_audio(),
+            "next_subtitle" => nav.next_subtitle(),
+            "previous_subtitle" => nav.previous_subtitle(),
+            "subtitles_off" => nav.subtitles_off(),
+            "advance" => {
+                let millis = input.get("millis").and_then(serde_json::Value::as_u64).ok_or("advance requires millis")?;
+                nav.advance(millis);
+            }
+            "open_menu" => {
+                let title = input.get("menu_title").and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok()).ok_or("open_menu requires menu_title")?;
+                let number = input.get("menu_number").and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok()).ok_or("open_menu requires menu_number")?;
+                nav.open_menu(title, number)?;
+                if let Some(button) = input.get("button").and_then(serde_json::Value::as_u64) {
+                    nav.highlight_button(usize::try_from(button).map_err(|_| "invalid menu button")?)?;
+                }
+            }
+            _ => return Err(format!("unknown DVD navigation action {action}")),
+        }
+    }
+    Ok(nav.summary())
+}
+
+fn png_crc(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> R<()> {
+    let len = u32::try_from(data.len()).map_err(|_| "PNG chunk exceeds format length")?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let start = out.len() - data.len() - 4;
+    out.extend_from_slice(&png_crc(&out[start..]).to_be_bytes());
+    Ok(())
+}
+
+fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> R<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err("subpicture image has zero size".into());
+    }
+    let stride = usize::try_from(width).map_err(|_| "image width overflow")?
+        .checked_mul(4).ok_or("image stride overflow")?;
+    let expected = stride.checked_mul(usize::try_from(height).map_err(|_| "image height overflow")?)
+        .ok_or("image size overflow")?;
+    if pixels.len() != expected { return Err("RGBA image size mismatch".into()); }
+    let mut raw = Vec::with_capacity(expected.checked_add(height as usize).ok_or("PNG data size overflow")?);
+    for row in pixels.chunks_exact(stride) {
+        raw.push(0); // PNG filter: None.
+        raw.extend_from_slice(row);
+    }
+    // Zlib with stored DEFLATE blocks keeps the encoder self-contained and lossless.
+    let mut zlib = Vec::with_capacity(raw.len().checked_add(raw.len() / 65_535 * 5 + 16).ok_or("PNG compressed size overflow")?);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let count = (raw.len() - offset).min(65_535);
+        zlib.push(if offset + count == raw.len() { 1 } else { 0 });
+        let len = count as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + count]);
+        offset += count;
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut header = [0u8; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8] = 8; // Eight bits per channel.
+    header[9] = 6; // RGBA.
+    png_chunk(&mut png, b"IHDR", &header)?;
+    png_chunk(&mut png, b"IDAT", &zlib)?;
+    png_chunk(&mut png, b"IEND", &[])?;
+    Ok(png)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn png_contains_rgba_pixels_and_valid_checksums() {
+        let pixels = [12, 34, 56, 0, 200, 150, 100, 255];
+        let png = encode_rgba_png(2, 1, &pixels).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let mut at = 8;
+        for kind in [b"IHDR", b"IDAT", b"IEND"] {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let end = at + 8 + len;
+            assert_eq!(&png[at + 4..at + 8], kind);
+            assert_eq!(png_crc(&png[at + 4..end]), u32::from_be_bytes(png[end..end + 4].try_into().unwrap()));
+            if kind == b"IDAT" {
+                assert_eq!(&png[at + 8..at + 10], &[0x78, 0x01]);
+                assert_eq!(&png[at + 15..at + 24], &[0, 12, 34, 56, 0, 200, 150, 100, 255]);
+            }
+            at = end + 4;
+        }
+        assert_eq!(at, png.len());
+    }
+
+    #[test]
+    fn rendered_subpicture_uses_palette_and_opacity() {
+        let mut entries = [[0u8; 3]; 16];
+        entries[14] = [255, 128, 128];
+        let picture = title_set::SpuSubPicture {
+            start_ms: 0, end_ms: 0, highlighted: true,
+            x: 0, y: 0, width: 2, height: 1,
+            bitmap: vec![1, 3], is_8bit: false,
+            colormap: [2, 4, 1, 14], alpha: [3, 0, 0, 15],
+        };
+        assert_eq!(picture.paint_rgba(&title_set::Clut::new(entries)).unwrap(),
+            [0, 0, 0, 0, 255, 255, 255, 255]);
+    }
 }

@@ -31,7 +31,7 @@ use std::fs;
 use std::path::Path;
 
 /// The readable format marker every persisted profile file carries.
-pub const FORMAT_MARKER: &str = "disc-hotkey-macro-profile";
+pub const FORMAT_MARKER: &str = "hotkey-macro-profile";
 
 /// The number of minutes in one day. A scheduled window is expressed in
 /// minutes since midnight.
@@ -104,7 +104,7 @@ impl KeyStroke {
         let mut modifiers: Vec<Modifier> = Vec::new();
         for token in &parts[..parts.len() - 1] {
             let token = token.trim();
-            let modifier = Modifier::from_token(token).ok_or_else(|| {
+            let modifier = Modifier::from_token(&token.to_ascii_lowercase()).ok_or_else(|| {
                 format!(
                     "the key stroke {text:?} carries the unrecognized modifier {token:?}"
                 )
@@ -655,7 +655,7 @@ impl Profile {
             .get("format")
             .and_then(Value::as_str)
             .ok_or("the profile file carries no format marker")?;
-        if format != FORMAT_MARKER {
+        if format != FORMAT_MARKER && format != "disc-hotkey-macro-profile" {
             return Err(format!(
                 "the profile file carries the unrecognized format marker {format:?}"
             ));

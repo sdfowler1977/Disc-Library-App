@@ -2328,53 +2328,54 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    ("dvd_nav", "DVD navigation (source or packet, palette and output PNG)", "{}"),
     (
         "timeline_edl",
-        "WAV timeline cuts (text, fps, denominator)",
+        "Timeline cuts (text, fps, denominator)",
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
         "video_filters",
-        "PPM sharpening (amount, radius, threshold)",
+        "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
-    ("capture_playbooks", "WAV playbook actions (text)", "{}"),
-    ("transport_srt", "SRT send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
+    ("capture_playbooks", "Recording playbook actions (text)", "{}"),
+    ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
         "multicam_sync",
-        "WAV synchronization (second, max_lag, window, min_overlap)",
+        "Angle synchronization (second, max_lag, window, min_overlap)",
         "{}",
     ),
     (
         "studio_audio_mixer",
-        "WAV mixing (gain_db, eq_bands)",
+        "Track mixing (gain_db, eq_bands)",
         r#"{}"#,
     ),
-    ("hotkey_macros", "WAV shortcut actions (stroke, bindings)", "{}"),
+    ("hotkey_macros", "Studio shortcuts (stroke, bindings)", "{}"),
     (
         "proxy_smartrender",
-        "WAV proxy interval (frame, source_rate, proxy_rate, source_den, proxy_den)",
+        "Proxy video and smart render (frame, source_rate, proxy_rate, source_den, proxy_den)",
         r#"{"source_rate":30,"proxy_rate":25,"source_den":1,"proxy_den":1}"#,
     ),
     (
         "time_remap",
-        "WAV time mapping (speed)",
+        "Time mapping (speed, curve, refinements)",
         r#"{"speed":1}"#,
     ),
     (
         "keyframe_motion",
-        "PPM rotation (degrees)",
+        "Keyframe rotation (degrees)",
         r#"{"degrees":0}"#,
     ),
     (
         "interchange_atoms",
-        "MP4 pixel aspect ratio (horizontal, vertical)",
+        "MP4 clean aperture and pixel aspect ratio (horizontal, vertical)",
         r#"{"horizontal":1,"vertical":1}"#,
     ),
-    ("media_organizer", "WAV title and track metadata", "{}"),
+    ("media_organizer", "Recording title and track metadata", "{}"),
     (
         "scene_transitions",
-        "WAV crossfade (second, shape, duration_seconds)",
+        "Scene transition (second, shape, duration_seconds)",
         r#"{"shape":"equal_power"}"#,
     ),
     (
@@ -2384,7 +2385,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "motion_graphics",
-        "PPM composition (template)",
+        "Timeline composition (template)",
         "{}",
     ),
     (
@@ -2394,13 +2395,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "render_queue",
-        "Render queue (action render, submit, run, status or cancel; id, workers, height, bitrate_kbps)",
+        "Render queue (action render, submit, watch, run, status or cancel; id, workers, height, bitrate_kbps)",
         r#"{}"#,
     ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor("pipeline.steps", "Media operations in delivery order", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     for (key, label, value, rule) in [
+        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
             "render.workers",
             "Render workers",
@@ -2451,6 +2455,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ));
     }
     for (key, label, rule) in [
+        ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
         ("srt.bind", "Local socket address", Rule::Text),
         ("srt.peer", "Remote socket address", Rule::Text),
         (

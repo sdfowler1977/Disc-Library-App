@@ -173,6 +173,44 @@ impl AacEncoder {
     }
 }
 
+/// AAC encoder state retained across independently supplied PCM chunks.
+pub struct AacPcmStream {
+    encoder: AacEncoder,
+    pending: Vec<i16>,
+    previous: Vec<[f64; 1024]>,
+    frame_index: u64,
+}
+
+impl AacPcmStream {
+    pub fn new(encoder: AacEncoder) -> Self {
+        let previous = vec![[0.0; 1024]; usize::from(encoder.channels)];
+        Self { encoder, pending: Vec::new(), previous, frame_index: 0 }
+    }
+
+    pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {
+        self.pending.extend_from_slice(samples);
+        let stride = 1024 * usize::from(self.encoder.channels);
+        let complete = self.pending.len() / stride * stride;
+        let mut out = Vec::with_capacity(complete / stride);
+        for chunk in self.pending[..complete].chunks_exact(stride) {
+            let data = encode_aac_lc_frame(chunk, &mut self.previous,
+                usize::from(self.encoder.channels), self.encoder.sample_rate, self.encoder.bitrate_kbps);
+            let pts_us = self.frame_index * 1024 * 1_000_000 / u64::from(self.encoder.sample_rate);
+            out.push(EncodedAudioFrame { data, pts_us, samples_per_channel: 1024 });
+            self.frame_index += 1;
+        }
+        self.pending.drain(..complete);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<EncodedAudioFrame> {
+        if self.pending.is_empty() { return Vec::new(); }
+        let stride = 1024 * usize::from(self.encoder.channels);
+        self.pending.resize(stride, 0);
+        self.push(&[])
+    }
+}
+
 #[cfg(test)]
 mod bitrate_floor_tests {
     use super::AacEncoder;

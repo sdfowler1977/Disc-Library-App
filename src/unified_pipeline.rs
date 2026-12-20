@@ -1098,6 +1098,13 @@ fn read_soundtrack(request: &Request, kind: SourceKind) -> R<Option<Soundtrack>>
                 Ok(Some(dolby_track(&stream)?))
             }
             SourceKind::Mp4 => {
+                if let Some(track) = mp4::read_tracks(&request.source)?.iter().find(|t| t.handler == *b"soun" && t.codec == "mp4a") {
+                    let mut file = std::fs::File::open(&request.source).map_err(|e| e.to_string())?;
+                    let samples = (0..track.sizes.len()).map(|i| mp4::read_sample(&mut file, track, i)).collect::<R<Vec<_>>>()?;
+                    let channels = usize::from(track.channels);
+                    let pcm = crate::media_pipeline::decode_audio(&samples, channels)?;
+                    return Ok(Some(Soundtrack::new(track.sample_rate, channels, pcm)));
+                }
                 let stream = read_movie_audio(&request.source)?;
                 Ok(Some(dolby_track(&stream)?))
             }
@@ -1770,4 +1777,60 @@ mod tests {
             "the product source must not start a process"
         );
     }
+}
+
+/// Temporary products belong only to this invocation. Existing sources and
+/// unrelated files are never included in cleanup, even after cancellation.
+pub(crate) struct Intermediate(PathBuf);
+impl Intermediate {
+    pub(crate) fn new(output: &Path) -> R<Self> {
+        let parent = output.parent().unwrap_or_else(|| Path::new("."));
+        let directory = parent.join(format!(".media-{}", crate::queue::id()));
+        std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+        Ok(Self(directory))
+    }
+    pub(crate) fn path(&self, extension: &str) -> PathBuf {
+        self.0.join("media").with_extension(extension)
+    }
+}
+impl Drop for Intermediate {
+    fn drop(&mut self) {
+        for extension in ["mp4", "wav", "ppm", "mkv"] {
+            let _ = std::fs::remove_file(self.path(extension));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) -> R<serde_json::Value> {
+    let plan = crate::planner::media_steps(steps)?;
+    if plan.is_empty() { return Err("Select at least one media operation".into()); }
+    if !source.is_file() { return Err("A media source file is required".into()); }
+    if output.try_exists().map_err(|e| e.to_string())? { return Err("Media output already exists".into()); }
+    let mut current = source.to_owned();
+    let mut previous = None;
+    let mut results = Vec::with_capacity(plan.len());
+    let count = plan.len();
+    for (i, (name, mut options)) in plan.into_iter().enumerate() {
+        let temporary = (i+1 < count).then(|| Intermediate::new(output)).transpose()?;
+        let extension = match current.extension().and_then(|s| s.to_str()) {
+            Some(s) if s.eq_ignore_ascii_case("wav") || s.eq_ignore_ascii_case("ac3") => "wav",
+            Some(s) if s.eq_ignore_ascii_case("ppm") => "ppm",
+            _ => "mp4",
+        };
+        let target = temporary.as_ref().map_or_else(|| output.to_owned(), |f| f.path(extension));
+        if name == "media_organizer" {
+            options.entry("tag_source").or_insert_with(|| serde_json::json!(source));
+        }
+        options.insert("source".into(), serde_json::json!(current));
+        options.insert("output".into(), serde_json::json!(target));
+        let result = crate::engine_cli::operation(name, &serde_json::Value::Object(options).to_string())
+            .map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
+        let bytes = target.metadata().map_err(|e| format!("{name} output: {e}"))?.len();
+        if bytes == 0 { return Err(format!("{name} produced no media")); }
+        results.push(serde_json::json!({"operation":name,"bytes":bytes,"frames":result["frames"]}));
+        current = target;
+        drop(std::mem::replace(&mut previous, temporary));
+    }
+    Ok(serde_json::json!({"output": output, "steps": results, "frames":results[count-1]["frames"]}))
 }

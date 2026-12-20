@@ -128,6 +128,7 @@ pub struct Mp4Writer {
     width: u32,
     height: u32,
     fps: u32,
+    picture_rate: Option<(u32, u32)>,
     avcc_record: Vec<u8>,
     video: VideoState,
     audio: Vec<AudioState>,
@@ -163,6 +164,7 @@ impl Mp4Writer {
             width,
             height,
             fps: fps.max(1),
+            picture_rate: None,
             avcc_record: Vec::new(),
             video: VideoState {
                 sizes: Vec::new(),
@@ -179,6 +181,15 @@ impl Mp4Writer {
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
         self.avcc_record = avcc_record;
+    }
+
+    /// Preserve a rational source picture rate in the MP4 media clock.
+    pub fn set_picture_rate(&mut self, numerator: u32, denominator: u32) -> R<()> {
+        if numerator == 0 || denominator == 0 {
+            return Err("The picture rate is invalid".into());
+        }
+        self.picture_rate = Some((numerator, denominator));
+        Ok(())
     }
 
     /// Declare an audio track. Every track must be declared before the first
@@ -308,6 +319,14 @@ impl Mp4Writer {
 
     /// The length of the picture track, in milliseconds.
     fn picture_duration_ms(&self) -> u32 {
+        if let Some((numerator, denominator)) = self.picture_rate {
+            let ticks: u64 = if self.video.durations.is_empty() {
+                self.video.sizes.len() as u64 * u64::from(denominator)
+            } else {
+                self.video.durations.iter().map(|&d| u64::from(d)).sum()
+            };
+            return (ticks.saturating_mul(1000) / u64::from(numerator)) as u32;
+        }
         let fps = u64::from(self.fps.max(1));
         if self.video.durations.is_empty() {
             ((self.video.sizes.len() as u64 * 1000) / fps) as u32
@@ -529,7 +548,7 @@ impl Mp4Writer {
         let shift = if earliest < 0 { -earliest } else { 0 };
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for offset in offsets {
-            let ticks = (offset + shift) as u32 * VIDEO_SAMPLE_DELTA;
+            let ticks = (offset + shift) as u32 * self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
             match runs.last_mut() {
                 Some(last) if last.1 == ticks => last.0 += 1,
                 _ => runs.push((1, ticks)),
@@ -546,8 +565,8 @@ impl Mp4Writer {
 
     fn build_video_trak(&self, movie_dur_ms: u32, chunk_offset: u64, use_co64: bool) -> Vec<u8> {
         let fps = self.fps.max(1);
-        let timescale = fps * 1000;
-        let sample_delta = VIDEO_SAMPLE_DELTA;
+        let timescale = self.picture_rate.map_or(fps.saturating_mul(1000), |(n, _)| n);
+        let sample_delta = self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
         let sample_count = self.video.sizes.len() as u32;
         // The time each picture lasts is written as runs, so a title whose
         // clock changes a few times does not need a table per picture.
@@ -1135,6 +1154,8 @@ pub struct Mp4Track {
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
+    /// Decode duration of each sample, expanded from the `stts` runs.
+    pub sample_durations: Vec<u32>,
     /// The length of the track in the units of its clock.
     ///
     /// A track whose pictures do not all last the same time is longer than
@@ -1277,6 +1298,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
+    let mut sample_durations = Vec::new();
     if let Some(stts) = find_box(stbl, b"stts") {
         let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]);
         for entry in 0..count as usize {
@@ -1290,6 +1312,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
                 sample_delta = delta;
             }
             duration_ticks += u64::from(samples) * u64::from(delta);
+            sample_durations.extend(std::iter::repeat_n(delta, samples as usize));
         }
     }
     let mut sizes = Vec::new();
@@ -1433,6 +1456,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         is_ac3,
         timescale,
         sample_delta,
+        sample_durations,
         duration_ticks,
         sizes,
         offsets,

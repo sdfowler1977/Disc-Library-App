@@ -641,7 +641,7 @@ impl App {
         c.txt(78, 24, 240, "Disc Library", 25, true, WHITE);
         c.line(246, 29, 246, 57, 1., LINE);
         self.btn(c,261,24,92,38,"disc_log","Disc log",0);
-        self.btn(c,361,24,92,38,"lib:open","Library",2);
+        self.btn(c,361,24,92,38,"lib:open","Library",if self.page==Page::Library{2}else{0});
         self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
         self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
         if right >= 790 { self.btn(c, right - 120, 24, 110, 38, "operations_page", "Operations", if self.page==Page::Operations{2}else{0}); }
@@ -1330,7 +1330,7 @@ mod ui_tests {
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
         assert!(keys.iter().any(|k| k == "capmode:basic"));
-        assert!(keys.iter().any(|k| k == "capmode:advanced"));
+        assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
             "capautorec",
@@ -1372,8 +1372,8 @@ mod ui_tests {
             );
         }
         // Switch to Advanced mode and back.
-        a.action("capmode:advanced").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "advanced");
+        a.action("capmode:professional").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "professional");
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         for k in [

@@ -149,7 +149,8 @@ struct StudioState {
     track_count: u64,
     profile: EncodeProfile,
     replay_config: ReplayConfig,
-    replay: ReplayBuffer,
+    replay: Arc<Mutex<ReplayBuffer>>,
+    control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
 }
@@ -207,7 +208,8 @@ impl StudioState {
             limits,
             profile: load_profile(),
             replay_config: config,
-            replay: ReplayBuffer::new(config),
+            replay: Arc::new(Mutex::new(ReplayBuffer::new(config))),
+            control: Arc::new(Mutex::new(Default::default())),
             events: std::collections::VecDeque::new(),
             next_seq: 1,
         }
@@ -287,7 +289,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
 }
 
 fn replay_json(st: &StudioState) -> V {
-    let window = st.replay.inspect();
+    let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
     json!({
         "mode": window.mode.label(),
         "retention_ms": st.replay_config.retention_ms(),
@@ -327,7 +329,7 @@ fn clip_receipt(
     audio_format: Option<(u32, usize)>,
 ) -> V {
     json!({
-        "format": "rcclip 1",
+        "format": "mp4",
         "mode": clip.mode.label(),
         "requested_duration_seconds": duration_seconds,
         "canvas_width": canvas.map(|c| c.0),
@@ -351,32 +353,23 @@ fn clip_receipt(
     })
 }
 
-/// Write one saved clip: a bounded header record followed by the packets,
-/// each with its kind, timestamp and length. The ring's byte budget bounds
-/// the whole file.
-fn write_clip(
-    path: &Path,
-    clip: &FlushedClip,
-    duration_seconds: u64,
-    canvas: Option<(u64, u64)>,
-    grown: bool,
-    audio_format: Option<(u32, usize)>,
-) -> R<()> {
-    let header = clip_receipt(clip, duration_seconds, canvas, grown, audio_format).to_string();
-    let mut out = Vec::with_capacity(
-        header.len() + clip.byte_count as usize + 16 * clip.packets.len() + 8,
-    );
+fn write_legacy_wave_clip(path: &Path, clip: &FlushedClip, mut receipt: V) -> R<V> {
+    receipt["format"] = json!("rcclip 1");
+    let header = receipt.to_string();
+    let mut out = Vec::with_capacity(header.len() + clip.byte_count as usize + 16 * clip.packets.len() + 8);
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(header.as_bytes());
     for packet in &clip.packets {
-        out.push(packet.kind as u8);
+        out.push(packet.kind.code());
         out.extend_from_slice(&packet.pts_ms.to_le_bytes());
         out.extend_from_slice(&(packet.bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&packet.bytes);
     }
-    fs::write(path, &out).s()?;
-    Ok(())
+    fs::write(path, out).s()?;
+    receipt["saved"] = json!(path.display().to_string());
+    Ok(receipt)
 }
+
 
 struct StudioGuard<'a>(std::sync::MutexGuard<'a, Option<StudioState>>);
 
@@ -397,7 +390,10 @@ impl Studio {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.is_none() { *guard = Some(StudioState::load(limits)); return Ok(()); }
         let st = guard.as_mut().unwrap();
-        st.track_count = if tracks == 0 { st.audio.keys().next_back().copied().unwrap_or(0) } else { tracks as u64 };
+        st.track_count = if tracks == 0 {
+            let inputs = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
+            st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
+        } else { tracks as u64 };
         st.limits = limits;
         Ok(())
     }
@@ -441,6 +437,8 @@ impl Studio {
                 "scenes": scenes_json(&st.scenes),
             },
             "audio_tracks": audio_json(&st, offset),
+            "source_tracks": crate::screen_capture::studio::recorder::audio_sources(&st.scenes)
+                .into_iter().enumerate().map(|(i, id)| json!({"track":i+2,"source":id})).collect::<Vec<_>>(),
             "track_count": st.track_count,
             "track_offset": offset,
             "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
@@ -459,6 +457,7 @@ impl Studio {
             let index = find_scene(&st.scenes, target)
                 .ok_or_else(|| format!("The scene '{target}' does not exist"))?;
             st.scenes.active = index;
+            st.scenes.save()?;
         }
         let name = match name {
             Some(name) => sanitize_name(name)?,
@@ -479,8 +478,12 @@ impl Studio {
         };
         crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
         crate::screen_capture::settings::apply_overrides(&mut settings);
+        st.settings.studio.fps = settings.studio.fps;
+        st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+        // Scene changes made before start are already in the saved scene set.
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = None;
         let handle =
-            capture_engine::start_capture(EngineMode::Studio, &settings, &out_dir, &name)?;
+            capture_engine::start_capture_with_replay(EngineMode::Studio, &settings, &out_dir, &name, Some(st.replay.clone()), Some(st.control.clone()))?;
         st.capture = Some(RunningCapture {
             handle,
             name: name.clone(),
@@ -547,6 +550,7 @@ impl Studio {
         };
         st.scenes.active = index;
         let name = st.scenes.scenes[index].name.clone();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(name.clone());
         st.scenes.save()?;
         self.log(&mut st, "scene_switched", &format!("index={index} name={name}"));
         Ok(json!({"active": index, "name": name, "count": st.scenes.scenes.len()}))
@@ -604,7 +608,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
             )
         })?;
         let mut st = self.lock();
@@ -613,9 +617,18 @@ impl Studio {
                 .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
             None => st.scenes.active,
         };
-        let id = match id {
-            Some(id) => sanitize_name(id)?,
-            None => kind.name().to_string(),
+        let id = match (kind, id) {
+            (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
+            (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+            (SourceKind::Srt, Some(endpoint)) => {
+                if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
+                    return Err("SRT source needs an srt endpoint".into());
+                }
+                endpoint.to_string()
+            }
+            (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+            (_, Some(id)) => sanitize_name(id)?,
+            (_, None) => kind.name().to_string(),
         };
         let layer_name = match layer_name {
             Some(name) => sanitize_name(name)?,
@@ -633,6 +646,9 @@ impl Studio {
             canvas.1,
         ));
         st.scenes.save()?;
+        if index == st.scenes.active {
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+        }
         self.log(
             &mut st,
             "source_switched",
@@ -656,6 +672,7 @@ impl Studio {
         let state = audio_track(&mut st, track)?;
         state.muted = mute.unwrap_or(true);
         let (muted, gain_db) = (state.muted, state.gain_db);
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
         self.log(
             &mut st,
             "audio_track_changed",
@@ -675,6 +692,7 @@ impl Studio {
         let state = audio_track(&mut st, track)?;
         state.gain_db = gain_db;
         let (muted, gain_db) = (state.muted, state.gain_db);
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
         self.log(
             &mut st,
             "audio_track_changed",
@@ -745,14 +763,14 @@ impl Studio {
         // A clip longer than the ring's window grows the window first: the
         // retained packets move to the larger ring untouched.
         let grown = if st.replay_config.retention_ms() < window_ms {
-            let drained = st.replay.flush_all();
+            let drained = st.replay.lock().unwrap_or_else(|p| p.into_inner()).flush_all();
             let config = ReplayConfig::new(CaptureMode::Professional, window_ms, DEFAULT_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?;
             let mut ring = ReplayBuffer::new(config);
             for packet in drained.packets {
                 let _ = ring.push(packet);
             }
-            st.replay = ring;
+            *st.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
             st.replay_config = config;
             true
         } else {
@@ -760,6 +778,9 @@ impl Studio {
         };
         let mut audio_format = None;
         if let Some(source) = source_wav {
+            // Imported wave samples have a different representation and clock
+            // from live PCM. Keep the two packet timelines independent.
+            let mut ring = ReplayBuffer::new(st.replay_config);
             let track = crate::audio_mastering::read_wave(Path::new(source))?;
             if track.frames() == 0 { return Err("The wave source contains no audio frames".into()); }
             audio_format = Some((track.sample_rate, track.channels));
@@ -770,23 +791,100 @@ impl Studio {
                 let pts_ms = (frame as u128 * 1000 / track.sample_rate as u128) as u64;
                 let mut bytes = Vec::with_capacity(samples.len() * 4);
                 for sample in samples { bytes.extend_from_slice(&sample.to_le_bytes()); }
-                st.replay.push(ReplayPacket { kind: PacketKind::Audio, pts_ms, bytes })
-                    .map_err(|e| e.to_string())?;
+                ring.push(ReplayPacket { kind: PacketKind::Audio, pts_ms, bytes }).map_err(|e| e.to_string())?;
             }
+            let end = ring.newest_pts_ms();
+            let legacy = ring.flush(end, window_ms).map_err(|e| e.to_string())?;
+            drop(ring);
+            let dir = home().join("replay-clips");
+            fs::create_dir_all(&dir).s()?;
+            let file_name = match name {
+                Some(name) => format!("{}.rcclip", sanitize_name(name)?),
+                None => format!("replay-{}.rcclip", now_ms()),
+            };
+            let path = dir.join(file_name);
+            let receipt = write_legacy_wave_clip(&path, &legacy, clip_receipt(&legacy, duration_seconds, canvas, grown, audio_format))?;
+            self.log(&mut st, "replay_saved", &format!("path={} packets={}",path.display(),legacy.packets.len()));
+            return Ok(receipt);
         }
-        if st.replay.is_empty() { return Err("The replay buffer contains no media packets".into()); }
-        let end_ms = st.replay.newest_pts_ms();
-        let clip = st.replay.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        // Saving snapshots the ring so an output failure cannot destroy a live replay.
+        let mut ring = st.replay.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if ring.is_empty() { return Err("The replay buffer contains no media packets".into()); }
+        let end_ms = ring.newest_pts_ms();
+        let clip = ring.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        drop(ring);
         if clip.packets.is_empty() { return Err("The replay window contains no media packets".into()); }
         let dir = home().join("replay-clips");
         fs::create_dir_all(&dir).s()?;
         let file_name = match name {
-            Some(name) => format!("{}.rcclip", sanitize_name(name)?),
-            None => format!("replay-{}.rcclip", now_ms()),
+            Some(name) => format!("{}.mp4", sanitize_name(name)?),
+            None => format!("replay-{}.mp4", now_ms()),
         };
         let path = dir.join(file_name);
-        write_clip(&path, &clip, duration_seconds, canvas, grown, audio_format)?;
-        let mut receipt = clip_receipt(&clip, duration_seconds, canvas, grown, audio_format);
+        if path.try_exists().s()? { return Err("Replay output already exists".into()); }
+        let config = clip.packets.iter().find(|p|p.kind == PacketKind::Config)
+            .ok_or("Waiting for a video configuration and keyframe")?;
+        let first = clip.packets.iter().find(|p|p.kind == PacketKind::KeyFrame)
+            .ok_or("Waiting for a video keyframe")?;
+        let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&config.bytes)?;
+        let picture = decoder.decode_avcc_sample(&first.bytes)?;
+        let measured = (picture.width as u64, picture.height as u64);
+        if canvas.is_some_and(|requested| requested != measured) {
+            return Err("Replay canvas does not match the recorded program".into());
+        }
+        use crate::media_pipeline::{aac::{AacEncoder, AacPcmStream}, mp4::{AudioTrackSpec, Mp4Writer}};
+        let mut writer = Mp4Writer::create(&path, picture.width as u32, picture.height as u32,
+            st.settings.studio.fps, &Default::default(), &[])?;
+        writer.set_video_config(config.bytes.clone());
+        // The capture clock includes missed or delayed ticks. Replaying at
+        // the requested frame rate alone would shorten the picture track.
+        let nominal_ms = (1000.0 / f64::from(st.settings.studio.fps)).round().max(1.0) as u32;
+        writer.set_picture_rate(1000, nominal_ms)?;
+        let mut picture_times = Vec::new();
+        let has_audio = clip.audio_packet_count != 0;
+        let mut audio = has_audio.then(|| {
+            let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps);
+            let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"und", 48_000, 2, encoder.audio_specific_config()));
+            (track, AacPcmStream::new(encoder))
+        });
+        for packet in &clip.packets {
+            match packet.kind {
+                PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                    writer.write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?;
+                    picture_times.push(packet.pts_ms);
+                }
+                PacketKind::Audio => {
+                    let (track, stream) = audio.as_mut().ok_or("No replay soundtrack")?;
+                    if packet.bytes.len() % 4 != 0 { return Err("Incomplete stereo sample in replay".into()); }
+                    let samples = packet.bytes.chunks_exact(2).map(|pair|i16::from_le_bytes([pair[0],pair[1]])).collect::<Vec<_>>();
+                    for frame in stream.push(&samples) {
+                        writer.set_audio_frame_samples(*track,frame.samples_per_channel as u32);
+                        writer.write_audio_sample(*track,&frame.data)?;
+                    }
+                }
+                PacketKind::Config if packet.bytes != config.bytes => return Err("Video format changed inside the replay".into()),
+                PacketKind::Config => {}
+            }
+        }
+        if let Some((track,mut stream)) = audio {
+            for frame in stream.finish() {
+                writer.set_audio_frame_samples(track,frame.samples_per_channel as u32);
+                writer.write_audio_sample(track,&frame.data)?;
+            }
+        }
+        let mut durations = picture_times.windows(2).map(|pair| {
+            u32::try_from(pair[1].saturating_sub(pair[0]).max(1))
+                .map_err(|_| "Replay picture interval exceeds the media clock")
+        }).collect::<Result<Vec<_>, _>>()?;
+        durations.push(nominal_ms);
+        writer.set_video_durations(&durations)?;
+        writer.finish()?;
+        let mut receipt = clip_receipt(&clip, duration_seconds, Some(measured), grown, audio_format);
+        if has_audio {
+            receipt["audio_encoding"] = json!("aac");
+            receipt["audio_sample_rate"] = json!(48_000);
+            receipt["audio_channels"] = json!(2);
+        }
         receipt["saved"] = json!(path.display().to_string());
         let detail = format!(
             "path={} packets={} bytes={} duration_ms={} grown={grown}",
@@ -804,7 +902,6 @@ impl Studio {
             let st = self.lock();
             json!({
                 "format": "studio-export 1",
-                "exported_at_ms": now_ms(),
                 "scenes": scenes_json(&st.scenes),
                 "audio_tracks": audio_json(&st, 0),
                 "track_count": st.track_count,
@@ -1000,6 +1097,17 @@ struct Desktop {
     studio: Studio,
 }
 impl State {
+    pub(crate) fn capture_bindings(&self) -> R<(Arc<Mutex<ReplayBuffer>>, Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>)> {
+        self.shared.studio.refresh_settings()?;
+        let state = self.shared.studio.lock();
+        Ok((state.replay.clone(), state.control.clone()))
+    }
+    pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let _ = result.send(shared.dispatch(&name, &input));
+        });
+    }
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
@@ -1232,7 +1340,7 @@ impl App for Desktop {
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index.","scene"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a full-canvas layer reading one source kind on top of a scene, making it the live picture.","kind:screen|window|camera|microphone|media|sdi|color id? layer? scene?"),
+ tool("source_switch","Add a full-canvas layer reading one source kind on top of a scene, making it the live picture.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
@@ -1276,6 +1384,37 @@ impl App for Desktop {
         Ok(p)
     }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
+        if k == "hotkey_macros" {
+            self.studio.refresh_settings()?;
+            let parsed = match x.get("input") {
+                Some(V::String(text)) => Some(serde_json::from_str::<V>(text).map_err(|e| format!("Hotkey input: {e}"))?),
+                _ => None,
+            };
+            let x = parsed.as_ref().or_else(|| x.get("input").filter(|value| value.is_object())).unwrap_or(x);
+            if x.get("source_path").is_some() || x.get("source").is_some() {
+                let input = x.to_string();
+                return crate::engine_cli::operation(k, &input);
+            }
+            let actions = crate::dispatch_shortcut(x, |operation| {
+                use crate::hotkey_macros::Operation;
+                match operation {
+                    Operation::SwitchScene { scene } => self.studio.scene_switch(&scene),
+                    Operation::ToggleSourceMute => {
+                        let muted = self.studio.lock().audio.get(&1).is_some_and(|track| track.muted);
+                        self.studio.audio_mute(1, Some(!muted))
+                    }
+                    Operation::FlushReplayBuffer => self.studio.replay_save(
+                        x["duration_seconds"].as_u64().unwrap_or(30), None, None, x["name"].as_str(), None),
+                    Operation::ToggleRecording => {
+                        if self.studio.lock().capture.is_some() { self.studio.capture_stop() }
+                        else { self.studio.capture_start(x["name"].as_str(), x["scene"].as_str()) }
+                    }
+                    Operation::ToggleStreaming => Err("Streaming is configured through the capture endpoint".into()),
+                    Operation::RunMacro { .. } => Err("Macro expansion was incomplete".into()),
+                }
+            })?;
+            return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+        }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
@@ -1422,7 +1561,21 @@ impl App for Desktop {
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["scene"].as_str().filter(|v| !v.is_empty()),
             ),
-            "capture_stop" => self.studio.capture_stop(),
+            "capture_stop" => {
+                if let Some(steps) = x.get("steps") {
+                    if crate::planner::media_steps(steps)?.is_empty() { return Err("Choose a media step".into()); }
+                    let path = Path::new(field(x,"output")?);
+                    if path.try_exists().s()? { return Err("Edited output already exists".into()); }
+                }
+                let mut result = self.studio.capture_stop()?;
+                if let Some(steps) = x.get("steps") {
+                    let source = result["output"].as_str().ok_or("Capture returned no media path")?;
+                    let output = field(x, "output")?;
+                    let receipt = crate::unified_pipeline::studio(Path::new(source), Path::new(output), steps)?;
+                    result["studio"] = receipt;
+                }
+                Ok(result)
+            },
             "scene_switch" => self.studio.scene_switch(field(x, "scene")?),
             "scene_new" => self.studio.scene_new(
                 field(x, "name")?,
@@ -1437,9 +1590,7 @@ impl App for Desktop {
             ),
             "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
             "audio_gain" => {
-                let gain = x["gain_db"]
-                    .as_str()
-                    .and_then(|v| v.parse::<f64>().ok())
+                let gain = x["gain_db"].as_f64().or_else(|| x["gain_db"].as_str().and_then(|v| v.parse::<f64>().ok()))
                     .ok_or("Provide the track gain")?;
                 self.studio.audio_gain(number(x, "track")?, gain)
             }

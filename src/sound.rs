@@ -27,14 +27,25 @@ fn number(x: &Value, key: &str, default: f64) -> Result<f64, String> {
 }
 fn source(x: &Value) -> Result<Soundtrack, String> {
     let path = field(x, "source")?;
-    let sound = read_wave(Path::new(path)).map_err(|e| e.to_string())?;
+    let sound = if path.to_ascii_lowercase().ends_with(".wav") {
+        read_wave(Path::new(path)).map_err(|e| e.to_string())?
+    } else {
+        media_source(path)?.audio.ok_or("Source has no audio")?
+    };
     if sound.frames() == 0 || sound.samples.iter().any(|v| !v.is_finite()) {
         return Err("Empty or nonfinite source".into());
     }
     Ok(sound)
 }
 fn second(x: &Value, first: &Soundtrack) -> Result<Soundtrack, String> {
-    let sound = read_wave(Path::new(field(x, "second")?)).map_err(|e| e.to_string())?;
+    let path = field(x, "second")?;
+    let sound = if path.to_ascii_lowercase().ends_with(".wav") {
+        read_wave(Path::new(path)).map_err(|e| e.to_string())?
+    } else {
+        media_source(path)?
+            .audio
+            .ok_or("Second source has no audio")?
+    };
     if sound.sample_rate != first.sample_rate
         || sound.channels != first.channels
         || sound.frames() == 0
@@ -95,6 +106,26 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
 /// Execute a file-backed audio workflow. `source` and `output` are WAV paths;
 /// transitions and synchronization also take `second`.
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
+    if matches!(
+        name,
+        "studio_audio_mixer"
+            | "mixer_widgets"
+            | "scene_transitions"
+            | "time_remap"
+            | "multicam_sync"
+    ) && (x.get("tracks").is_some()
+        || x.get("angles").is_some()
+        || x.get("speed_points").is_some()
+        || x.get("media").and_then(Value::as_bool) == Some(true)
+        || x.get("source").and_then(Value::as_str).is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            ![".wav", ".aac", ".ac3"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+        }))
+    {
+        return media_operation(name, x);
+    }
     let input = source(x)?;
     match name {
         "studio_audio_mixer" | "mixer_widgets" => {
@@ -324,4 +355,633 @@ pub fn check_gain(options: &Value, gain: f64) -> Result<(), String> {
         return Err("Track gain is outside the configured range in decibels".into());
     }
     Ok(())
+}
+
+fn media_source(path: &str) -> Result<crate::footage::Clip, String> {
+    crate::footage::read(Path::new(path))
+}
+
+fn media_save(x: &Value, clip: &crate::footage::Clip, sources: &[String]) -> Result<Value, String> {
+    let output = field(x, "output")?;
+    if Path::new(output).exists() || sources.iter().any(|source| source == output) {
+        return Err("Output must be a new path, distinct from the sources".into());
+    }
+    let bitrate = x
+        .get("bitrate_kbps")
+        .and_then(Value::as_u64)
+        .unwrap_or(8000);
+    let bitrate = u32::try_from(bitrate).map_err(|_| "Invalid bitrate_kbps")?;
+    crate::footage::write(Path::new(output), clip, bitrate)?;
+    Ok(
+        json!({"output":output,"video_frames":clip.frames.len(),"audio_frames":clip.audio.as_ref().map(Soundtrack::frames).unwrap_or(0),"width":clip.width,"height":clip.height}),
+    )
+}
+
+fn media_rate(clip: &crate::footage::Clip) -> Result<f64, String> {
+    if clip.fps.0 == 0 || clip.fps.1 == 0 {
+        return Err("Invalid frame rate".into());
+    }
+    Ok(clip.fps.0 as f64 / clip.fps.1 as f64)
+}
+
+fn media_match(a: &crate::footage::Clip, b: &crate::footage::Clip) -> Result<(), String> {
+    if a.width != b.width || a.height != b.height || a.fps != b.fps {
+        return Err("Video sources require matching dimensions and frame rates".into());
+    }
+    if let (Some(a), Some(b)) = (&a.audio, &b.audio) {
+        if a.channels != b.channels || a.sample_rate != b.sample_rate {
+            return Err("Audio sources require matching channels and sample rates".into());
+        }
+    }
+    Ok(())
+}
+
+fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
+    use crate::footage::Clip;
+    let mut sources = Vec::new();
+    let result: Clip = match name {
+        "studio_audio_mixer" | "mixer_widgets" => {
+            let tracks = x.get("tracks").and_then(Value::as_array);
+            let mut specs: Vec<&Value> = tracks
+                .map(|tracks| tracks.iter().collect())
+                .unwrap_or_default();
+            if let Some(primary) = x.get("source").and_then(Value::as_str) {
+                if !specs
+                    .iter()
+                    .any(|spec| spec["source"].as_str() == Some(primary))
+                {
+                    specs.insert(0, x);
+                }
+            }
+            if specs.is_empty() {
+                return Err("Mixer requires a source or tracks".into());
+            }
+            let mut loaded = Vec::new();
+            let mut picture = None;
+            for spec in specs {
+                let path = field(spec, "source")?;
+                sources.push(path.into());
+                let clip = media_source(path)?;
+                if picture.is_none() && !clip.frames.is_empty() {
+                    picture = Some((clip.width, clip.height, clip.fps, clip.frames));
+                }
+                if let Some(sound) = clip.audio {
+                    if sound.frames() == 0 {
+                        return Err("Empty mixer track".into());
+                    }
+                    loaded.push((spec, sound));
+                }
+            }
+            if loaded.is_empty() {
+                return Err("Mixer requires at least one audio source".into());
+            }
+            let rate = loaded[0].1.sample_rate;
+            let channels = loaded[0].1.channels;
+            let mut frames = 0usize;
+            for (spec, sound) in &loaded {
+                if sound.sample_rate != rate || sound.channels != channels {
+                    return Err("Mixer tracks require matching sample rates and channels".into());
+                }
+                let offset = number(spec, "offset_seconds", 0.0)?;
+                if offset < 0.0 {
+                    return Err("offset_seconds must be nonnegative".into());
+                }
+                let start = (offset * rate as f64).round();
+                if !start.is_finite() || start > usize::MAX as f64 {
+                    return Err("Track offset overflow".into());
+                }
+                frames = frames.max(
+                    (start as usize)
+                        .checked_add(sound.frames())
+                        .ok_or("Mix duration overflow")?,
+                );
+            }
+            let mut samples = output_samples(frames, channels)?;
+            let any_solo = loaded
+                .iter()
+                .any(|(spec, _)| spec["solo"].as_bool() == Some(true));
+            for (spec, sound) in &loaded {
+                if spec["mute"].as_bool() == Some(true)
+                    || (any_solo && spec["solo"].as_bool() != Some(true))
+                {
+                    continue;
+                }
+                let gain_db = number(spec, "gain_db", 0.0)?;
+                check_gain(x, gain_db)?;
+                let gain = 10_f64.powf(gain_db / 20.0) as f32;
+                let pan = number(spec, "pan", 0.0)?;
+                if !(-1.0..=1.0).contains(&pan) {
+                    return Err("pan must be between -1 and 1".into());
+                }
+                let start = (number(spec, "offset_seconds", 0.0)? * rate as f64).round() as usize;
+                for frame in 0..sound.frames() {
+                    for channel in 0..channels {
+                        let balance = if channels == 2 {
+                            if channel == 0 {
+                                (1.0 - pan.max(0.0)) as f32
+                            } else {
+                                (1.0 + pan.min(0.0)) as f32
+                            }
+                        } else {
+                            1.0
+                        };
+                        samples[(start + frame) * channels + channel] +=
+                            sound.samples[frame * channels + channel] * gain * balance;
+                    }
+                }
+            }
+            let (width, height, fps, frames) = picture.unwrap_or((0, 0, (0, 1), Vec::new()));
+            Clip {
+                width,
+                height,
+                fps,
+                frames,
+                audio: Some(Soundtrack::new(rate, channels, samples)),
+            }
+        }
+        "scene_transitions" => {
+            let first_path = field(x, "source")?;
+            let second_path = field(x, "second")?;
+            sources.extend([first_path.into(), second_path.into()]);
+            let mut first = media_source(first_path)?;
+            let second = media_source(second_path)?;
+            media_match(&first, &second)?;
+            if first.frames.is_empty() || second.frames.is_empty() {
+                return Err("Transition requires two video sources".into());
+            }
+            let rate = media_rate(&first)?;
+            let duration = number(x, "duration_seconds", 1.0)?;
+            if duration < 0.0 {
+                return Err("duration_seconds must be nonnegative".into());
+            }
+            let overlap = ((duration * rate).round() as usize)
+                .min(first.frames.len())
+                .min(second.frames.len());
+            let first_video_frames = first.frames.len();
+            let style = x["style"].as_str().unwrap_or("cross_fade");
+            let mut frames = Vec::new();
+            frames
+                .try_reserve(
+                    first
+                        .frames
+                        .len()
+                        .checked_add(second.frames.len())
+                        .ok_or("Transition length overflow")?,
+                )
+                .map_err(|_| "Transition allocation failed")?;
+            frames.extend(first.frames.drain(..first.frames.len() - overlap));
+            for i in 0..overlap {
+                let p = if overlap == 1 {
+                    1.0
+                } else {
+                    i as f64 / (overlap - 1) as f64
+                };
+                let a = &first.frames[i];
+                let b = &second.frames[i];
+                if a.len() != b.len() {
+                    return Err("Frame shape mismatch".into());
+                }
+                let mut blended = Vec::with_capacity(a.len());
+                for (pixel, (&left, &right)) in a.iter().zip(b).enumerate() {
+                    let fraction = match style {
+                        "cut" => 1.0,
+                        "cross_fade" => p,
+                        "wipe" => {
+                            if pixel / 3 % first.width < (p * first.width as f64) as usize {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => return Err("Unknown transition style".into()),
+                    };
+                    blended.push(
+                        ((left as f64 * (1.0 - fraction) + right as f64 * fraction).round() as u16)
+                            .min(255) as u8,
+                    );
+                }
+                frames.push(blended);
+            }
+            frames.extend(second.frames.into_iter().skip(overlap));
+            let audio = if first.audio.is_some() || second.audio.is_some() {
+                let format = first.audio.as_ref().or(second.audio.as_ref()).unwrap();
+                let sample_rate = format.sample_rate;
+                let channels = format.channels;
+                if let (Some(a), Some(b)) = (&first.audio, &second.audio) {
+                    if a.sample_rate != b.sample_rate || a.channels != b.channels {
+                        return Err("Transition soundtracks require matching formats".into());
+                    }
+                }
+                let first_samples =
+                    ((first_video_frames as f64 / rate) * sample_rate as f64).round() as usize;
+                let overlap_samples =
+                    ((overlap as f64 / rate) * sample_rate as f64).round() as usize;
+                let total_samples =
+                    ((frames.len() as f64 / rate) * sample_rate as f64).round() as usize;
+                let second_start = first_samples.saturating_sub(overlap_samples);
+                let mut samples = output_samples(total_samples, channels)?;
+                let shape = crate::scene_transitions::AudioShape::parse(
+                    x["shape"].as_str().unwrap_or("equal_power"),
+                )
+                .ok_or("Unknown audio shape")?;
+                for frame in 0..total_samples {
+                    let (gain_a, gain_b) = if overlap_samples == 0 {
+                        if frame < second_start {
+                            (1.0, 0.0)
+                        } else {
+                            (0.0, 1.0)
+                        }
+                    } else if frame < second_start {
+                        (1.0, 0.0)
+                    } else if frame >= first_samples {
+                        (0.0, 1.0)
+                    } else {
+                        let p = if overlap_samples == 1 {
+                            1.0
+                        } else {
+                            (frame - second_start) as f64 / (overlap_samples - 1) as f64
+                        };
+                        (shape.fall(p), shape.rise(p))
+                    };
+                    for channel in 0..channels {
+                        let a = first
+                            .audio
+                            .as_ref()
+                            .and_then(|sound| sound.samples.get(frame * channels + channel))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let b_frame = frame.saturating_sub(second_start);
+                        let b = if frame >= second_start {
+                            second
+                                .audio
+                                .as_ref()
+                                .and_then(|sound| sound.samples.get(b_frame * channels + channel))
+                                .copied()
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        samples[frame * channels + channel] = a * gain_a as f32 + b * gain_b as f32;
+                    }
+                }
+                Some(Soundtrack::new(sample_rate, channels, samples))
+            } else {
+                None
+            };
+            Clip {
+                width: first.width,
+                height: first.height,
+                fps: first.fps,
+                frames,
+                audio,
+            }
+        }
+        "time_remap" => {
+            use crate::time_remap::{Direction, RampSegment, RampShape, SpeedProfile, SpeedRamp};
+            let path = field(x, "source")?;
+            sources.push(path.into());
+            let mut clip = media_source(path)?;
+            if clip.frames.is_empty() {
+                return Err("Time remap requires video".into());
+            }
+            let duration = clip.frames.len() as f64 / media_rate(&clip)?;
+            let mut ramp = SpeedRamp::new();
+            if let Some(points) = x.get("speed_points") {
+                let points = points.as_array().ok_or("speed_points must be an array")?;
+                if points.is_empty() {
+                    return Err("speed_points must not be empty".into());
+                }
+                let mut entries = Vec::new();
+                for point in points {
+                    let at = number(point, "at_seconds", 0.0)?;
+                    let speed = number(point, "speed", 1.0)?;
+                    if speed <= 0.0 || at < 0.0 || at >= duration {
+                        return Err("Invalid speed point".into());
+                    }
+                    entries.push((at, speed));
+                }
+                if entries[0].0 != 0.0 {
+                    return Err("First speed point must start at zero".into());
+                }
+                for i in 0..entries.len() {
+                    let end = entries.get(i + 1).map(|p| p.0).unwrap_or(duration);
+                    if end <= entries[i].0 {
+                        return Err("Speed points must increase".into());
+                    }
+                    let to = entries.get(i + 1).map(|p| p.1).unwrap_or(entries[i].1);
+                    ramp.push(RampSegment::Play {
+                        start: entries[i].0,
+                        end,
+                        direction: Direction::Forward,
+                        profile: SpeedProfile::Ramp {
+                            from: entries[i].1,
+                            to,
+                            shape: RampShape::Linear,
+                        },
+                    })
+                    .map_err(|e| e.to_string())?;
+                }
+            } else {
+                ramp = SpeedRamp::constant(duration, number(x, "speed", 1.0)?)
+                    .map_err(|e| e.to_string())?;
+            }
+            let layout = ramp.layout();
+            let rate = media_rate(&clip)?;
+            let count = (layout.output_duration() * rate).ceil();
+            if !count.is_finite() || count > usize::MAX as f64 {
+                return Err("Output duration overflow".into());
+            }
+            let interpolation = x["interpolation"].as_str().unwrap_or("motion");
+            let method = match interpolation {
+                "motion" => crate::time_remap::Interpolation::Motion,
+                "blend" => crate::time_remap::Interpolation::Blend,
+                _ => return Err("Unknown interpolation method".into()),
+            };
+            let width = u32::try_from(clip.width).map_err(|_| "Picture width overflow")?;
+            let height = u32::try_from(clip.height).map_err(|_| "Picture height overflow")?;
+            let mut settings = crate::time_remap::MotionSettings::for_picture(width, height);
+            for (key, target) in [
+                ("refinements", &mut settings.refinements),
+                ("search_radius", &mut settings.search_radius),
+                ("window_radius", &mut settings.window_radius),
+            ] {
+                if let Some(value) = x.get(key) {
+                    *target =
+                        u32::try_from(value.as_u64().ok_or_else(|| format!("Invalid {key}"))?)
+                            .map_err(|_| format!("Invalid {key}"))?;
+                }
+            }
+            let mut pictures = Vec::with_capacity(clip.frames.len());
+            for frame in &clip.frames {
+                if frame.len() != clip.width.saturating_mul(clip.height).saturating_mul(3) {
+                    return Err("Invalid source frame".into());
+                }
+                let mut picture = crate::time_remap::Picture::new(width, height);
+                for (index, rgb) in frame.chunks_exact(3).enumerate() {
+                    let colour = crate::time_remap::Colour::new(
+                        u16::from(rgb[0]) * 257,
+                        u16::from(rgb[1]) * 257,
+                        u16::from(rgb[2]) * 257,
+                    );
+                    picture.set(index as u32 % width, index as u32 / width, colour);
+                }
+                pictures.push(picture);
+            }
+            let rendered = crate::time_remap::render_frames_with_settings(
+                &pictures, &layout, rate, rate, method, settings,
+            )
+            .map_err(|e| e.to_string())?;
+            let frames: Vec<Vec<u8>> = rendered
+                .iter()
+                .map(|picture| {
+                    picture
+                        .pixels()
+                        .iter()
+                        .flat_map(|colour| {
+                            [colour.r, colour.g, colour.b]
+                                .map(|sample| ((u32::from(sample) * 255 + 32768) / 65535) as u8)
+                        })
+                        .collect()
+                })
+                .collect();
+            let audio = clip
+                .audio
+                .take()
+                .map(|a| -> Result<Soundtrack, String> {
+                    if a.frames() == 0 {
+                        return Err("Empty soundtrack".into());
+                    }
+                    let out_count = (layout.output_duration() * a.sample_rate as f64).ceil();
+                    if !out_count.is_finite() || out_count > usize::MAX as f64 {
+                        return Err("Audio duration overflow".into());
+                    }
+                    let out_count = out_count as usize;
+                    let mut samples = output_samples(out_count, a.channels)?;
+                    for index in 0..out_count {
+                        let moment = layout
+                            .source_at(index as f64 / a.sample_rate as f64)
+                            .or_else(|| {
+                                layout.source_at(
+                                    (index.saturating_sub(1)) as f64 / a.sample_rate as f64,
+                                )
+                            })
+                            .ok_or("No audio source moment")?;
+                        let source = (moment.source_time * a.sample_rate as f64).floor() as usize;
+                        for channel in 0..a.channels {
+                            samples[index * a.channels + channel] =
+                                a.samples[source.min(a.frames() - 1) * a.channels + channel];
+                        }
+                    }
+                    Ok(Soundtrack::new(a.sample_rate, a.channels, samples))
+                })
+                .transpose()?;
+            Clip {
+                width: clip.width,
+                height: clip.height,
+                fps: clip.fps,
+                frames,
+                audio,
+            }
+        }
+        "multicam_sync" => {
+            let mut specs: Vec<Value> = x
+                .get("angles")
+                .map(|angles| {
+                    angles
+                        .as_array()
+                        .ok_or("angles must be an array")
+                        .map(|items| items.to_vec())
+                })
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(primary) = x.get("source").and_then(Value::as_str) {
+                if let Some(index) = specs
+                    .iter()
+                    .position(|spec| spec["source"].as_str() == Some(primary))
+                {
+                    let mut entry = specs.remove(index);
+                    if entry.get("timecode_seconds").is_none() {
+                        if let Some(value) = x.get("timecode_seconds") {
+                            entry["timecode_seconds"] = value.clone();
+                        }
+                    }
+                    specs.insert(0, entry);
+                } else {
+                    let mut entry = json!({"source":primary});
+                    for key in ["timecode_seconds", "offset_seconds"] {
+                        if let Some(value) = x.get(key) {
+                            entry[key] = value.clone();
+                        }
+                    }
+                    specs.insert(0, entry);
+                }
+            }
+            if let Some(second) = x.get("second").and_then(Value::as_str) {
+                if !specs
+                    .iter()
+                    .any(|spec| spec["source"].as_str() == Some(second))
+                {
+                    specs.push(json!({"source":second}));
+                }
+            }
+            if specs.is_empty() {
+                return Err("multicam requires source, second, or angles".into());
+            }
+            let mut angles = Vec::new();
+            for spec in &specs {
+                let path = field(spec, "source")?;
+                sources.push(path.into());
+                angles.push(media_source(path)?);
+            }
+            let master = &angles[0];
+            if master.frames.is_empty() {
+                return Err("Angles require video".into());
+            }
+            for angle in &angles[1..] {
+                media_match(master, angle)?;
+            }
+            let rate = media_rate(master)?;
+            let method = x["sync_method"].as_str().unwrap_or("timecode");
+            let mut offsets = vec![0isize; angles.len()];
+            for index in 1..angles.len() {
+                let seconds = if method == "timecode" {
+                    number(&specs[index], "timecode_seconds", 0.0)?
+                        - number(&specs[0], "timecode_seconds", 0.0)?
+                } else if method == "audio" {
+                    let a = master.audio.as_ref().ok_or("Master angle has no audio")?;
+                    let b = angles[index].audio.as_ref().ok_or("Angle has no audio")?;
+                    if a.sample_rate != b.sample_rate {
+                        return Err("Audio rates differ".into());
+                    }
+                    let count = |key: &str, default: usize| -> Result<usize, String> {
+                        x.get(key)
+                            .map(|value| {
+                                value
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .ok_or_else(|| format!("Invalid {key}"))
+                            })
+                            .unwrap_or(Ok(default))
+                    };
+                    let window = count("window", a.frames().min(b.frames()))?;
+                    let max_lag = count("max_lag", a.sample_rate as usize)?;
+                    let min_overlap = count("min_overlap", (window / 2).max(2))?;
+                    let settings = crate::multicam_sync::SyncSettings::new(
+                        max_lag,
+                        window,
+                        (window / 2).max(1),
+                        min_overlap,
+                        0.0,
+                        0.0,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let estimate = crate::multicam_sync::AudioSolver::new(settings)
+                        .map_err(|e| e.to_string())?
+                        .estimate(&a.channel(0), &b.channel(0))
+                        .map_err(|e| e.to_string())?;
+                    estimate.offset_samples / a.sample_rate as f64
+                } else {
+                    return Err("Unknown sync_method".into());
+                };
+                offsets[index] = ((seconds + number(&specs[index], "offset_seconds", 0.0)?
+                    - number(&specs[0], "offset_seconds", 0.0)?)
+                    * rate)
+                    .round() as isize;
+            }
+            let start = offsets.iter().copied().min().unwrap_or(0).min(0);
+            let end = angles
+                .iter()
+                .zip(&offsets)
+                .map(|(a, o)| o.saturating_add(a.frames.len() as isize))
+                .max()
+                .unwrap_or(0);
+            let cuts = x.get("cuts").and_then(Value::as_array);
+            let mut selected = Vec::new();
+            if let Some(cuts) = cuts {
+                for cut in cuts {
+                    let at = number(cut, "at_seconds", 0.0)?;
+                    let angle = cut["angle"].as_u64().ok_or("Invalid cut angle")? as usize;
+                    if angle >= angles.len() || at < 0.0 {
+                        return Err("Invalid cut".into());
+                    }
+                    selected.push(((at * rate).round() as isize, angle));
+                }
+                selected.sort_by_key(|v| v.0);
+            }
+            let mut frames = Vec::new();
+            for frame in start..end {
+                let preferred = selected
+                    .iter()
+                    .take_while(|(at, _)| *at <= frame - start)
+                    .last()
+                    .map(|(_, angle)| *angle)
+                    .unwrap_or(0);
+                let angle = if frame - offsets[preferred] >= 0
+                    && (frame - offsets[preferred]) < angles[preferred].frames.len() as isize
+                {
+                    preferred
+                } else {
+                    (0..angles.len())
+                        .find(|&i| {
+                            frame - offsets[i] >= 0
+                                && frame - offsets[i] < angles[i].frames.len() as isize
+                        })
+                        .ok_or("No angle covers output frame")?
+                };
+                frames.push(angles[angle].frames[(frame - offsets[angle]) as usize].clone());
+            }
+            let audio_mode = x["audio_mode"].as_str().unwrap_or("master");
+            let audio = if audio_mode == "master" {
+                master.audio.clone()
+            } else if audio_mode == "follow" {
+                let base = master.audio.as_ref().ok_or("Master angle has no audio")?;
+                let mut samples = Vec::new();
+                for frame in start..end {
+                    let preferred = selected
+                        .iter()
+                        .take_while(|(at, _)| *at <= frame - start)
+                        .last()
+                        .map(|(_, angle)| *angle)
+                        .unwrap_or(0);
+                    let angle = &angles[preferred];
+                    let soundtrack = angle.audio.as_ref().ok_or("Selected angle has no audio")?;
+                    if soundtrack.sample_rate != base.sample_rate
+                        || soundtrack.channels != base.channels
+                    {
+                        return Err("Angle audio format mismatch".into());
+                    }
+                    let first = (((frame - offsets[preferred]) as f64 / rate)
+                        * base.sample_rate as f64)
+                        .round() as isize;
+                    let last = ((((frame + 1 - offsets[preferred]) as f64 / rate)
+                        * base.sample_rate as f64)
+                        .round() as isize)
+                        .max(first);
+                    for sample in first..last {
+                        for channel in 0..base.channels {
+                            samples.push(
+                                if sample >= 0 && (sample as usize) < soundtrack.frames() {
+                                    soundtrack.samples[sample as usize * base.channels + channel]
+                                } else {
+                                    0.0
+                                },
+                            );
+                        }
+                    }
+                }
+                Some(Soundtrack::new(base.sample_rate, base.channels, samples))
+            } else {
+                return Err("Unknown audio_mode".into());
+            };
+            Clip {
+                width: master.width,
+                height: master.height,
+                fps: master.fps,
+                frames,
+                audio,
+            }
+        }
+        _ => return Err("Unknown media operation".into()),
+    };
+    media_save(x, &result, &sources)
 }

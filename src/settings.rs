@@ -76,6 +76,7 @@ fn promote_str(field: &mut String, default: &str, gui: &str) {
 pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    promote_str(&mut s.stream_endpoint, "", &extra.capture_stream);
     promote_u32(&mut b.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut s.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut b.fps, 30, &extra.capture_fps);
@@ -209,6 +210,9 @@ pub fn apply_studio(
 pub fn apply_overrides(engine: &mut EngineSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    if let Some(endpoint) = top_layer("capture_stream", "DISC_CAPTURE_STREAM") {
+        s.stream_endpoint = endpoint;
+    }
     if let Some(v) = top_layer("capture_video_bitrate_kbps", "DISC_CAPTURE_BITRATE") {
         if let Ok(n) = v.parse::<u32>() {
             b.video_bitrate_kbps = n;
