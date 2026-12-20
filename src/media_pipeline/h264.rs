@@ -5212,18 +5212,37 @@ struct PredictionWeight {
 
 impl PredictionWeight {
     fn apply(self, sample: u8) -> u8 {
-        let rounding = if self.denominator == 0 { 0 } else { 1 << (self.denominator - 1) };
-        (((i32::from(sample) * self.scale + rounding) >> self.denominator) + self.offset).clamp(0,255) as u8
+        let rounding = if self.denominator == 0 {
+            0
+        } else {
+            1 << (self.denominator - 1)
+        };
+        (((i32::from(sample) * self.scale + rounding) >> self.denominator) + self.offset)
+            .clamp(0, 255) as u8
     }
 }
 
-fn weight_macroblock(y: &mut [u8], u: &mut [u8], v: &mut [u8], width: usize, mbx: usize, mby: usize, weights: &[PredictionWeight;3]) {
-    for (plane,pixels) in [y,u,v].into_iter().enumerate() {
-        let side=if plane==0 {16} else {8};
-        let stride=if plane==0 {width} else {width/2};
-        for row in mby*side..(mby+1)*side {for col in mbx*side..(mbx+1)*side {
-            if col<stride {if let Some(value)=pixels.get_mut(row*stride+col) {*value=weights[plane].apply(*value);}}
-        }}
+fn weight_macroblock(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    mbx: usize,
+    mby: usize,
+    weights: &[PredictionWeight; 3],
+) {
+    for (plane, pixels) in [y, u, v].into_iter().enumerate() {
+        let side = if plane == 0 { 16 } else { 8 };
+        let stride = if plane == 0 { width } else { width / 2 };
+        for row in mby * side..(mby + 1) * side {
+            for col in mbx * side..(mbx + 1) * side {
+                if col < stride {
+                    if let Some(value) = pixels.get_mut(row * stride + col) {
+                        *value = weights[plane].apply(*value);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5449,37 +5468,77 @@ impl BaselineH264Decoder {
                 }
             }
         }
-        let mut reference_modifications: [Vec<(u32,u32)>;2]=[Vec::new(),Vec::new()];
-        if slice_type!=2 && slice_type!=4 {
-            for list in 0..if slice_type==1 {2} else {1} {
-                if br.read_bit()?!=0 {
+        let mut reference_modifications: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+        if slice_type != 2 && slice_type != 4 {
+            for list in 0..if slice_type == 1 { 2 } else { 1 } {
+                if br.read_bit()? != 0 {
                     loop {
-                        let operation=br.read_ue()?;
-                        if operation==3 {break;}
-                        if operation>2 {return Err("Invalid reference-list modification".into());}
-                        if operation==2 {return Err("Long-term reference-list modification is unsupported".into());}
-                        let difference=br.read_ue()?;
-                        if difference >= (1u32<<self.frame_num_bits) {return Err("Reference-list difference exceeds frame-number range".into());}
-                        reference_modifications[list].push((operation,difference+1));
-                        let active=if list==0 {num_ref_l0_minus1+1} else {num_ref_l1_minus1+1};
-                        if reference_modifications[list].len()>active as usize {return Err("Reference-list modification exceeds active list".into());}
+                        let operation = br.read_ue()?;
+                        if operation == 3 {
+                            break;
+                        }
+                        if operation > 2 {
+                            return Err("Invalid reference-list modification".into());
+                        }
+                        if operation == 2 {
+                            return Err("Long-term reference-list modification is unsupported".into());
+                        }
+                        let difference = br.read_ue()?;
+                        if difference >= (1u32 << self.frame_num_bits) {
+                            return Err("Reference-list difference exceeds frame-number range".into());
+                        }
+                        reference_modifications[list].push((operation, difference + 1));
+                        let active = if list == 0 {
+                            num_ref_l0_minus1 + 1
+                        } else {
+                            num_ref_l1_minus1 + 1
+                        };
+                        if reference_modifications[list].len() > active as usize {
+                            return Err("Reference-list modification exceeds active list".into());
+                        }
                     }
                 }
             }
         }
-        if num_ref_l0_minus1>=32 || num_ref_l1_minus1>=32 {return Err("AVC active reference count exceeds the syntax range".into());}
-        let mut prediction_weights=vec![[PredictionWeight {denominator:0,scale:1,offset:0};3];num_ref_l0_minus1 as usize+1];
-        if self.weighted_pred && slice_type==0 {
-            let luma=br.read_ue()?; let chroma=br.read_ue()?;
-            if luma>7 || chroma>7 {return Err("Invalid prediction weight denominator".into());}
+        if num_ref_l0_minus1 >= 32 || num_ref_l1_minus1 >= 32 {
+            return Err("AVC active reference count exceeds the syntax range".into());
+        }
+        let mut prediction_weights = vec![
+            [PredictionWeight {
+                denominator: 0,
+                scale: 1,
+                offset: 0
+            }; 3];
+            num_ref_l0_minus1 as usize + 1
+        ];
+        if self.weighted_pred && slice_type == 0 {
+            let luma = br.read_ue()?;
+            let chroma = br.read_ue()?;
+            if luma > 7 || chroma > 7 {
+                return Err("Invalid prediction weight denominator".into());
+            }
             for weights in &mut prediction_weights {
-                weights[0]=PredictionWeight {denominator:luma,scale:1<<luma,offset:0};
-                if br.read_bit()?!=0 {
-                    weights[0].scale=br.read_se()?; weights[0].offset=br.read_se()?;
+                weights[0] = PredictionWeight {
+                    denominator: luma,
+                    scale: 1 << luma,
+                    offset: 0,
+                };
+                if br.read_bit()? != 0 {
+                    weights[0].scale = br.read_se()?;
+                    weights[0].offset = br.read_se()?;
                 }
-                weights[1]=PredictionWeight {denominator:chroma,scale:1<<chroma,offset:0};
-                weights[2]=weights[1];
-                if br.read_bit()?!=0 {for weight in &mut weights[1..] {weight.scale=br.read_se()?;weight.offset=br.read_se()?;}}
+                weights[1] = PredictionWeight {
+                    denominator: chroma,
+                    scale: 1 << chroma,
+                    offset: 0,
+                };
+                weights[2] = weights[1];
+                if br.read_bit()? != 0 {
+                    for weight in &mut weights[1..] {
+                        weight.scale = br.read_se()?;
+                        weight.offset = br.read_se()?;
+                    }
+                }
                 for weight in weights {
                     if !(-128..=127).contains(&weight.offset) || !(-128..=128).contains(&weight.scale) {
                         return Err("AVC prediction weight is outside the syntax range".into());
@@ -5538,24 +5597,53 @@ impl BaselineH264Decoder {
                 b_indices[1].swap(0, 1);
             }
         }
-        let mut p_indices: Vec<usize>=(0..self.reference_frame_nums.len()).collect();
-        let frame_modulus=1i64<<self.frame_num_bits;
-        let picture_number=|i:usize| {
-            let n=i64::from(self.reference_frame_nums[i]);
-            if n>i64::from(frame_num) {n-frame_modulus} else {n}
+        let mut p_indices: Vec<usize> = (0..self.reference_frame_nums.len()).collect();
+        let frame_modulus = 1i64 << self.frame_num_bits;
+        let picture_number = |i: usize| {
+            let n = i64::from(self.reference_frame_nums[i]);
+            if n > i64::from(frame_num) {
+                n - frame_modulus
+            } else {
+                n
+            }
         };
-        p_indices.sort_by_key(|&i|-picture_number(i));
-        for list in 0..if slice_type==1 {2} else {1} {
-            let indices=if slice_type==1 {&mut b_indices[list]} else {&mut p_indices};
-            let mut predicted=i64::from(frame_num);
-            for (position,&(operation,difference)) in reference_modifications[list].iter().enumerate() {
-                predicted=(predicted+if operation==0 {-i64::from(difference)} else {i64::from(difference)}).rem_euclid(frame_modulus);
-                let target=if predicted>i64::from(frame_num) {predicted-frame_modulus} else {predicted};
-                let index=(0..self.reference_frame_nums.len()).find(|&i|picture_number(i)==target).ok_or("Modified reference picture is unavailable")?;
-                if position>indices.len() {return Err("Modified reference list is incomplete".into());}
-                indices.insert(position,index);
-                let mut scan=position+1;
-                while scan<indices.len() {if indices[scan]==index {indices.remove(scan);} else {scan+=1;}}
+        p_indices.sort_by_key(|&i| -picture_number(i));
+        for list in 0..if slice_type == 1 { 2 } else { 1 } {
+            let indices = if slice_type == 1 {
+                &mut b_indices[list]
+            } else {
+                &mut p_indices
+            };
+            let mut predicted = i64::from(frame_num);
+            for (position, &(operation, difference)) in reference_modifications[list].iter().enumerate()
+            {
+                predicted = (predicted
+                    + if operation == 0 {
+                        -i64::from(difference)
+                    } else {
+                        i64::from(difference)
+                    })
+                .rem_euclid(frame_modulus);
+                let target = if predicted > i64::from(frame_num) {
+                    predicted - frame_modulus
+                } else {
+                    predicted
+                };
+                let index = (0..self.reference_frame_nums.len())
+                    .find(|&i| picture_number(i) == target)
+                    .ok_or("Modified reference picture is unavailable")?;
+                if position > indices.len() {
+                    return Err("Modified reference list is incomplete".into());
+                }
+                indices.insert(position, index);
+                let mut scan = position + 1;
+                while scan < indices.len() {
+                    if indices[scan] == index {
+                        indices.remove(scan);
+                    } else {
+                        scan += 1;
+                    }
+                }
             }
         }
         let b_references: [Vec<(&[u8], &[u8], &[u8])>; 2] = [
@@ -5568,9 +5656,15 @@ impl BaselineH264Decoder {
                 .map(|&i| self.reference(i as u8))
                 .collect::<Result<_, _>>()?,
         ];
-        let p_reference=|index:u8| {
-            let source=*p_indices.get(usize::from(index)).ok_or("Missing active reference picture")?;
-            self.reference(source as u8)
+        let p_references = p_indices
+            .iter()
+            .map(|&i| self.reference(i as u8))
+            .collect::<Result<Vec<_>, _>>()?;
+        let p_reference = |index: u8| {
+            p_references
+                .get(usize::from(index))
+                .copied()
+                .ok_or_else(|| "Missing active reference picture".to_string())
         };
         let w = self.width;
         let h = self.height;
@@ -5633,7 +5727,7 @@ impl BaselineH264Decoder {
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
                     if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip) {
                         st.mark_skip(mbx, mby);
-                        let (sx, sy) = predict_skip_mv_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby);
+                        let (sx, sy) = b_grid_l0.prediction(mbx*4,mby*4,4,4,0,true);
                         dec_mb_refs[mb_idx] = 0;
                         let planes=p_reference(0)?;
                         copy_mb_from_ref(
@@ -5642,6 +5736,10 @@ impl BaselineH264Decoder {
                             w, h, mbx, mby, sx, sy,
                         );
                     weight_macroblock(&mut out_y,&mut out_u,&mut out_v,w,mbx,mby,&prediction_weights[0]);
+                        b_grid_l0.store(mbx*4,mby*4,4,4,MotionBlock {reference:0,vector:(sx,sy)});
+                        b_grid_l1.store(mbx*4,mby*4,4,4,MotionBlock {reference:-1,vector:(0,0)});
+                        b_mvd_l0.store(mbx*4,mby*4,4,4,MotionBlock {reference:0,vector:(0,0)});
+                        b_ref_context[0].store(mbx*4,mby*4,4,4,MotionBlock {reference:0,vector:(0,0)});
                         mb_mvs[mb_idx] = (sx, sy);
                         dec_frame_mvs[mb_idx] = (sx, sy);
                         dec_mb_qps[mb_idx] = cur_qp;
@@ -6008,11 +6106,37 @@ impl BaselineH264Decoder {
                             }
                         }
                     }
-                } else if (is_p_slice && mb_type == 0) || is_b_slice {
-                    let sub_partition = is_b_slice && (mb_type == 0 || mb_type >= 4);
+                } else if (is_p_slice && mb_type <= 4) || is_b_slice {
+                    let sub_partition = (is_b_slice && (mb_type == 0 || mb_type >= 4))
+                        || (is_p_slice && (1..=4).contains(&mb_type));
                     let mut sub_small = false;
                     if sub_partition {
-                        let (kinds, regions) = if mb_type == 22 {
+                        let (kinds, regions) = if is_p_slice {
+                            if mb_type >= 3 {
+                                let mut kinds = vec![0u8; 4];
+                                for kind in &mut kinds {
+                                    *kind = match cabac.decode_sub_mb_type_p(&mut ctx) {
+                                        0 => 1,
+                                        1 => 4,
+                                        2 => 5,
+                                        _ => 10,
+                                    };
+                                }
+                                (
+                                    kinds,
+                                    vec![(0, 0, 2, 2), (2, 0, 2, 2), (0, 2, 2, 2), (2, 2, 2, 2)],
+                                )
+                            } else {
+                                (
+                                    vec![1, 1],
+                                    if mb_type == 1 {
+                                        vec![(0, 0, 4, 2), (0, 2, 4, 2)]
+                                    } else {
+                                        vec![(0, 0, 2, 4), (2, 0, 2, 4)]
+                                    },
+                                )
+                            }
+                        } else if mb_type == 22 {
                             let mut kinds = vec![0u8; 4];
                             for kind in &mut kinds {
                                 *kind = cabac.decode_sub_mb_type_b(&mut ctx);
@@ -6043,7 +6167,9 @@ impl BaselineH264Decoder {
                             };
                             (vec![a, b], regions)
                         };
-                        sub_small = kinds.iter().any(|&k| k > 3 || (k == 0 && !self.direct_8x8_inference));
+                        sub_small = kinds
+                            .iter()
+                            .any(|&k| k > 3 || (k == 0 && !self.direct_8x8_inference));
                         if kinds.contains(&0) && !direct_spatial {
                             return Err("temporal direct prediction is unsupported".into());
                         }
@@ -6054,7 +6180,7 @@ impl BaselineH264Decoder {
                             2 | 6 | 7 | 11 => list == 1,
                             _ => true,
                         };
-                        for list in 0..2 {
+                        for list in 0..if is_b_slice { 2 } else { 1 } {
                             let grid = &mut b_ref_context[list];
                             for sub in 0..kinds.len() {
                                 if !uses(kinds[sub], list) {
@@ -6068,7 +6194,7 @@ impl BaselineH264Decoder {
                                 } else {
                                     num_ref_l1_minus1
                                 };
-                                let reference = if maximum > 0 {
+                                let reference = if maximum > 0 && !(is_p_slice && mb_type == 4) {
                                     cabac.decode_ref_idx_l0(
                                         &mut ctx,
                                         grid.at(x.wrapping_sub(1), y)
@@ -6079,7 +6205,13 @@ impl BaselineH264Decoder {
                                 } else {
                                     0
                                 };
-                                if usize::from(reference) >= b_references[list].len() {
+                                if usize::from(reference)
+                                    >= if is_b_slice {
+                                        b_references[list].len()
+                                    } else {
+                                        p_references.len()
+                                    }
+                                {
                                     return Err("B subpartition reference picture is unavailable".into());
                                 }
                                 references[list][sub] = i16::from(reference);
@@ -6106,7 +6238,7 @@ impl BaselineH264Decoder {
                         let col_zero = self.ref_motion.get(mb_idx).is_some_and(|&(mv, r, intra)| {
                             !intra && r == 0 && mv.0.unsigned_abs() <= 1 && mv.1.unsigned_abs() <= 1
                         });
-                        for list in 0..2 {
+                        for list in 0..if is_b_slice { 2 } else { 1 } {
                             let (grid, differences) = if list == 0 {
                                 (&mut b_grid_l0, &mut b_mvd_l0)
                             } else {
@@ -6229,7 +6361,13 @@ impl BaselineH264Decoder {
                                 let mut present = false;
                                 for (list, grid) in [&b_grid_l0, &b_grid_l1].into_iter().enumerate() {
                                     if let Some(block) = grid.at(gx, gy).filter(|b| b.reference >= 0) {
-                                        if block.reference as usize >= b_references[list].len() {
+                                        if block.reference as usize
+                                            >= if is_b_slice {
+                                                b_references[list].len()
+                                            } else {
+                                                p_references.len()
+                                            }
+                                        {
                                             return Err("Missing partition reference".into());
                                         }
                                         present = true;
@@ -6243,98 +6381,312 @@ impl BaselineH264Decoder {
                     }
                     let bi = is_b_slice && mb_type == 3;
                     let split_l1_l0 = false;
-                    let ref_idx = if is_b_slice && mb_type==2 && num_ref_l1_minus1>0 {
-                        cabac.decode_ref_idx_l0(&mut ctx,
-                            b_ref_context[1].at((mbx*4).wrapping_sub(1),mby*4).is_some_and(|b|b.reference>0),
-                            b_ref_context[1].at(mbx*4,(mby*4).wrapping_sub(1)).is_some_and(|b|b.reference>0))?
+                    let ref_idx = if is_b_slice && mb_type == 2 && num_ref_l1_minus1 > 0 {
+                        cabac.decode_ref_idx_l0(
+                            &mut ctx,
+                            b_ref_context[1]
+                                .at((mbx * 4).wrapping_sub(1), mby * 4)
+                                .is_some_and(|b| b.reference > 0),
+                            b_ref_context[1]
+                                .at(mbx * 4, (mby * 4).wrapping_sub(1))
+                                .is_some_and(|b| b.reference > 0),
+                        )?
                     } else if !sub_partition && num_ref_l0_minus1 > 0 && (!is_b_slice || mb_type != 2) {
-                        let left_ref_nz = if is_b_slice {b_ref_context[0].at((mbx*4).wrapping_sub(1),mby*4).is_some_and(|b|b.reference>0)} else {mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && dec_mb_refs[mby * self.mb_w + mbx - 1] > 0};
-                        let top_ref_nz = if is_b_slice {b_ref_context[0].at(mbx*4,(mby*4).wrapping_sub(1)).is_some_and(|b|b.reference>0)} else {mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && dec_mb_refs[(mby - 1) * self.mb_w + mbx] > 0};
+                        let left_ref_nz = if is_b_slice || is_p_slice {
+                            b_ref_context[0]
+                                .at((mbx * 4).wrapping_sub(1), mby * 4)
+                                .is_some_and(|b| b.reference > 0)
+                        } else {
+                            mbx > 0
+                                && !st.mb_skipped[st.mb_idx(mbx - 1, mby)]
+                                && dec_mb_refs[mby * self.mb_w + mbx - 1] > 0
+                        };
+                        let top_ref_nz = if is_b_slice || is_p_slice {
+                            b_ref_context[0]
+                                .at(mbx * 4, (mby * 4).wrapping_sub(1))
+                                .is_some_and(|b| b.reference > 0)
+                        } else {
+                            mby > 0
+                                && !st.mb_skipped[st.mb_idx(mbx, mby - 1)]
+                                && dec_mb_refs[(mby - 1) * self.mb_w + mbx] > 0
+                        };
                         cabac.decode_ref_idx_l0(&mut ctx, left_ref_nz, top_ref_nz)?
                     } else {
                         0
                     };
-                    if !is_b_slice && usize::from(ref_idx)>=prediction_weights.len() {return Err("AVC reference index exceeds the active list".into());}
-                    if is_b_slice && !sub_partition && usize::from(ref_idx)>=b_references[usize::from(mb_type==2)].len() {
-                        return Err(format!("B picture reference {ref_idx} is unavailable at macroblock {mb_idx}, type {mb_type}"));
+                    if !is_b_slice && usize::from(ref_idx) >= prediction_weights.len() {
+                        return Err("AVC reference index exceeds the active list".into());
                     }
-                    let mut reference_l1=0;
+                    if is_b_slice
+                        && !sub_partition
+                        && usize::from(ref_idx) >= b_references[usize::from(mb_type == 2)].len()
+                    {
+                        return Err(format!(
+                            "B picture reference {ref_idx} is unavailable at macroblock {mb_idx}, type {mb_type}"
+                        ));
+                    }
+                    let mut reference_l1 = 0;
                     if (bi || split_l1_l0) && num_ref_l1_minus1 > 0 {
-                        let ref_l1 = cabac.decode_ref_idx_l0(&mut ctx,
-                            b_ref_context[1].at((mbx*4).wrapping_sub(1),mby*4).is_some_and(|b|b.reference>0),
-                            b_ref_context[1].at(mbx*4,(mby*4).wrapping_sub(1)).is_some_and(|b|b.reference>0))?;
-                        reference_l1=ref_l1;
-                        if usize::from(ref_l1)>=b_references[1].len() {
+                        let ref_l1 = cabac.decode_ref_idx_l0(
+                            &mut ctx,
+                            b_ref_context[1]
+                                .at((mbx * 4).wrapping_sub(1), mby * 4)
+                                .is_some_and(|b| b.reference > 0),
+                            b_ref_context[1]
+                                .at(mbx * 4, (mby * 4).wrapping_sub(1))
+                                .is_some_and(|b| b.reference > 0),
+                        )?;
+                        reference_l1 = ref_l1;
+                        if usize::from(ref_l1) >= b_references[1].len() {
                             return Err("B picture nonzero second-list reference is unsupported".to_string());
                         }
                     }
                     // A B picture takes its prediction from the picture before
                     // it or from the picture after it, and the macroblock type
                     // says which one it is.
-                    let list = if is_b_slice { u8::from(mb_type == 2) } else { 0 };
+                    let list = if is_b_slice {
+                        u8::from(mb_type == 2)
+                    } else {
+                        0
+                    };
                     let selected = if is_b_slice { list } else { ref_idx };
                     dec_mb_refs[mb_idx] = selected as i8;
-                    let (mvp_x, mvp_y) = if is_b_slice && !split_l1_l0 {
-                        (if list == 0 {&b_grid_l0} else {&b_grid_l1}).prediction(mbx*4,mby*4,4,4,ref_idx,false)
+                    let (mvp_x, mvp_y) = if (is_b_slice || is_p_slice) && !split_l1_l0 {
+                        (if list == 0 { &b_grid_l0 } else { &b_grid_l1 }).prediction(
+                            mbx * 4,
+                            mby * 4,
+                            4,
+                            4,
+                            ref_idx,
+                            false,
+                        )
                     } else if split_l1_l0 {
                         b_grid_l0.prediction(mbx * 4, mby * 4 + 2, 4, 2, ref_idx, false)
                     } else {
                         predict_mv_16x16_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby, selected as i8)
                     };
-                    let (amvd_x, amvd_y) = if is_b_slice {
-                        let grid=if list==0 {&b_mvd_l0} else {&b_mvd_l1};
-                        let gx=mbx*4; let gy=mby*4+if split_l1_l0 {2} else {0};
-                        let a=grid.at(gx.wrapping_sub(1),gy).map_or((0,0),|b|b.vector);
-                        let b=grid.at(gx,gy.wrapping_sub(1)).map_or((0,0),|b|b.vector);
-                        (a.0.unsigned_abs().saturating_add(b.0.unsigned_abs()),a.1.unsigned_abs().saturating_add(b.1.unsigned_abs()))
-                    } else {(st.amvd_neighbors(mbx,mby,0,list as i8),st.amvd_neighbors(mbx,mby,1,list as i8))};
-                    let mvd_x = if sub_partition { 0 } else { cabac.decode_mvd(&mut ctx, 0, amvd_x) };
-                    let mvd_y = if sub_partition { 0 } else { cabac.decode_mvd(&mut ctx, 1, amvd_y) };
+                    let (amvd_x, amvd_y) = if is_b_slice || is_p_slice {
+                        let grid = if list == 0 { &b_mvd_l0 } else { &b_mvd_l1 };
+                        let gx = mbx * 4;
+                        let gy = mby * 4 + if split_l1_l0 { 2 } else { 0 };
+                        let a = grid.at(gx.wrapping_sub(1), gy).map_or((0, 0), |b| b.vector);
+                        let b = grid.at(gx, gy.wrapping_sub(1)).map_or((0, 0), |b| b.vector);
+                        (
+                            a.0.unsigned_abs().saturating_add(b.0.unsigned_abs()),
+                            a.1.unsigned_abs().saturating_add(b.1.unsigned_abs()),
+                        )
+                    } else {
+                        (
+                            st.amvd_neighbors(mbx, mby, 0, list as i8),
+                            st.amvd_neighbors(mbx, mby, 1, list as i8),
+                        )
+                    };
+                    let mvd_x = if sub_partition {
+                        0
+                    } else {
+                        cabac.decode_mvd(&mut ctx, 0, amvd_x)
+                    };
+                    let mvd_y = if sub_partition {
+                        0
+                    } else {
+                        cabac.decode_mvd(&mut ctx, 1, amvd_y)
+                    };
                     let mvx = mvp_x + mvd_x;
                     let mvy = mvp_y + mvd_y;
-                    let mut difference_l1 = (0,0);
+                    let mut difference_l1 = (0, 0);
                     let (mv1x, mv1y) = if bi || split_l1_l0 {
                         let (px, py) = if split_l1_l0 {
                             b_grid_l1.prediction(mbx * 4, mby * 4, 4, 2, reference_l1, false)
-                        } else { b_grid_l1.prediction(mbx*4,mby*4,4,4,reference_l1,false) };
-                        let gx=mbx*4; let gy=mby*4;
-                        let a=b_mvd_l1.at(gx.wrapping_sub(1),gy).map_or((0,0),|b|b.vector);
-                        let b=b_mvd_l1.at(gx,gy.wrapping_sub(1)).map_or((0,0),|b|b.vector);
-                        let dx = cabac.decode_mvd(&mut ctx, 0, a.0.unsigned_abs().saturating_add(b.0.unsigned_abs()));
-                        let dy = cabac.decode_mvd(&mut ctx, 1, a.1.unsigned_abs().saturating_add(b.1.unsigned_abs()));
-                        difference_l1=(dx,dy);
+                        } else {
+                            b_grid_l1.prediction(mbx * 4, mby * 4, 4, 4, reference_l1, false)
+                        };
+                        let gx = mbx * 4;
+                        let gy = mby * 4;
+                        let a = b_mvd_l1
+                            .at(gx.wrapping_sub(1), gy)
+                            .map_or((0, 0), |b| b.vector);
+                        let b = b_mvd_l1
+                            .at(gx, gy.wrapping_sub(1))
+                            .map_or((0, 0), |b| b.vector);
+                        let dx = cabac.decode_mvd(
+                            &mut ctx,
+                            0,
+                            a.0.unsigned_abs().saturating_add(b.0.unsigned_abs()),
+                        );
+                        let dy = cabac.decode_mvd(
+                            &mut ctx,
+                            1,
+                            a.1.unsigned_abs().saturating_add(b.1.unsigned_abs()),
+                        );
+                        difference_l1 = (dx, dy);
                         mb_refs_l1[mb_idx] = 0;
                         mb_mvs_l1[mb_idx] = (px + dx, py + dy);
                         (px + dx, py + dy)
-                    } else { (0, 0) };
-                    if is_b_slice && !sub_partition {
+                    } else {
+                        (0, 0)
+                    };
+                    if !sub_partition {
                         let (x, y) = (mbx * 4, mby * 4);
-                        if bi || list==0 {b_ref_context[0].store(x,y,4,4,MotionBlock {reference:i16::from(ref_idx),vector:(0,0)});}
-                        if bi || list==1 {b_ref_context[1].store(x,y,4,4,MotionBlock {reference:i16::from(if bi {reference_l1} else {ref_idx}),vector:(0,0)});}
-                        let absent=MotionBlock {reference:-1,vector:(0,0)};
-                        b_grid_l0.store(x,y,4,4,absent); b_grid_l1.store(x,y,4,4,absent);
-                        b_mvd_l0.store(x,y,4,4,absent); b_mvd_l1.store(x,y,4,4,absent);
+                        if bi || list == 0 {
+                            b_ref_context[0].store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(ref_idx),
+                                    vector: (0, 0),
+                                },
+                            );
+                        }
+                        if bi || list == 1 {
+                            b_ref_context[1].store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(if bi { reference_l1 } else { ref_idx }),
+                                    vector: (0, 0),
+                                },
+                            );
+                        }
+                        let absent = MotionBlock {
+                            reference: -1,
+                            vector: (0, 0),
+                        };
+                        b_grid_l0.store(x, y, 4, 4, absent);
+                        b_grid_l1.store(x, y, 4, 4, absent);
+                        b_mvd_l0.store(x, y, 4, 4, absent);
+                        b_mvd_l1.store(x, y, 4, 4, absent);
                         if bi {
-                            b_mvd_l0.store(x,y,4,4,MotionBlock {reference:0,vector:(mvd_x,mvd_y)});
-                            b_mvd_l1.store(x,y,4,4,MotionBlock {reference:0,vector:difference_l1});
-                            b_grid_l0.store(x, y, 4, 4, MotionBlock { reference: i16::from(ref_idx), vector: (mvx, mvy) });
-                            b_grid_l1.store(x, y, 4, 4, MotionBlock { reference: i16::from(reference_l1), vector: (mv1x, mv1y) });
+                            b_mvd_l0.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: (mvd_x, mvd_y),
+                                },
+                            );
+                            b_mvd_l1.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: difference_l1,
+                                },
+                            );
+                            b_grid_l0.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(ref_idx),
+                                    vector: (mvx, mvy),
+                                },
+                            );
+                            b_grid_l1.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(reference_l1),
+                                    vector: (mv1x, mv1y),
+                                },
+                            );
                         } else if split_l1_l0 {
-                            b_mvd_l1.store(x,y,4,2,MotionBlock {reference:0,vector:difference_l1});
-                            b_mvd_l0.store(x,y+2,4,2,MotionBlock {reference:0,vector:(mvd_x,mvd_y)});
-                            b_grid_l1.store(x, y, 4, 2, MotionBlock { reference: i16::from(reference_l1), vector: (mv1x, mv1y) });
-                            b_grid_l0.store(x, y + 2, 4, 2, MotionBlock { reference: i16::from(ref_idx), vector: (mvx, mvy) });
+                            b_mvd_l1.store(
+                                x,
+                                y,
+                                4,
+                                2,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: difference_l1,
+                                },
+                            );
+                            b_mvd_l0.store(
+                                x,
+                                y + 2,
+                                4,
+                                2,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: (mvd_x, mvd_y),
+                                },
+                            );
+                            b_grid_l1.store(
+                                x,
+                                y,
+                                4,
+                                2,
+                                MotionBlock {
+                                    reference: i16::from(reference_l1),
+                                    vector: (mv1x, mv1y),
+                                },
+                            );
+                            b_grid_l0.store(
+                                x,
+                                y + 2,
+                                4,
+                                2,
+                                MotionBlock {
+                                    reference: i16::from(ref_idx),
+                                    vector: (mvx, mvy),
+                                },
+                            );
                         } else if list == 0 {
-                            b_mvd_l0.store(x,y,4,4,MotionBlock {reference:0,vector:(mvd_x,mvd_y)});
-                            b_grid_l0.store(x, y, 4, 4, MotionBlock { reference: i16::from(ref_idx), vector: (mvx, mvy) });
+                            b_mvd_l0.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: (mvd_x, mvd_y),
+                                },
+                            );
+                            b_grid_l0.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(ref_idx),
+                                    vector: (mvx, mvy),
+                                },
+                            );
                         } else {
-                            b_mvd_l1.store(x,y,4,4,MotionBlock {reference:0,vector:(mvd_x,mvd_y)});
-                            b_grid_l1.store(x, y, 4, 4, MotionBlock { reference: i16::from(ref_idx), vector: (mvx, mvy) });
+                            b_mvd_l1.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: 0,
+                                    vector: (mvd_x, mvd_y),
+                                },
+                            );
+                            b_grid_l1.store(
+                                x,
+                                y,
+                                4,
+                                4,
+                                MotionBlock {
+                                    reference: i16::from(ref_idx),
+                                    vector: (mvx, mvy),
+                                },
+                            );
                         }
                     }
                     mb_mvs[mb_idx] = (mvx, mvy);
                     dec_frame_mvs[mb_idx] = (mvx, mvy);
-
                     let (cc_a, cc_b) = st.cbp_chroma_cond(mbx, mby);
                     let (cbp_luma, cbp_chroma) = cabac.decode_cbp(
                         &mut ctx,
@@ -6439,10 +6791,11 @@ impl BaselineH264Decoder {
                         let mut sum=0u16; let mut count=0;
                         for (list,grid) in [&b_grid_l0,&b_grid_l1].into_iter().enumerate() {
                             if let Some(block)=grid.at(gx,gy).filter(|b|b.reference>=0) {
-                                let planes=b_references[list][block.reference as usize];
+                                let planes=if is_b_slice {b_references[list][block.reference as usize]} else {p_references[block.reference as usize]};
                                 let (vx,vy)=block.vector;
                                 let v=if plane==0 {sample_luma_qpel(planes.0,w,h,px as i32,py as i32,vx,vy)}
                                     else {sample_chroma_mc(if plane==1 {planes.1} else {planes.2},cw,ch,px as i32,py as i32,vx,vy)};
+                                let v=if is_b_slice {v} else {prediction_weights[block.reference as usize][plane].apply(v)};
                                 sum+=u16::from(v);count+=1;
                             }
                         }
@@ -6598,6 +6951,10 @@ impl BaselineH264Decoder {
                     }
                 } else {
                     return Err(format!("unsupported CABAC mb_type {mb_type} (slice_type={slice_type}, macroblock={mb_idx})"));
+                }
+                if dec_mb_intra[mb_idx] {
+                    let absent=MotionBlock {reference:-1,vector:(0,0)};
+                    b_grid_l0.store(mbx*4,mby*4,4,4,absent); b_grid_l1.store(mbx*4,mby*4,4,4,absent);
                 }
                 let eos = cabac.decode_terminate();
                 if eos != u8::from(mb_idx + 1 == total_mbs) {
