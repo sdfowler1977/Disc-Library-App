@@ -17,8 +17,9 @@ use crate::design_widgets::{self, Declaration};
 use crate::disc::R;
 use crate::restore_presets::{self, CATALOG, Plan, Preset, Recipe, RestorationAdvisor};
 use crate::vhs_restore::{
-    self, Clip, DeinterlaceMode, FieldOrder, HeadSwitch, Metrics, Report, Settings,
+    self, Clip, DeinterlaceMode, FieldOrder, HeadSwitch, Report, Settings,
 };
+use crate::vhs_tbc;
 
 const RESTORE_PRESETS_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
@@ -39,11 +40,26 @@ const CATALOG_NODE_ID: &str = "content.disc-library.restore_presets.catalog";
 pub const RESTORE_PRESETS_COMMANDS: [&str; 3] = ["apply_preset", "refine_preset", "export_plan"];
 
 /// The commands the VHS restore widget dispatches.
-pub const VHS_RESTORE_COMMANDS: [&str; 6] = [
+pub const VHS_RESTORE_COMMANDS: [&str; 21] = [
     "select_field_order",
     "select_deinterlace",
     "set_head_switch",
     "set_chroma_alignment",
+    "set_tbc_crosstalk",
+    "set_tbc_head_switch",
+    "set_tbc_head_switch_inpaint",
+    "set_tbc_dropouts",
+    "set_tbc_temporal_reference",
+    "set_tbc_chroma_align",
+    "set_tbc_jitter_limit",
+    "set_tbc_jitter_strength",
+    "set_tbc_jitter_confidence",
+    "set_tbc_chroma_delay_limit",
+    "set_tbc_head_switch_max_lines",
+    "set_tbc_dropout_threshold",
+    "set_tbc_dropout_max_run",
+    "set_tbc_temporal_motion_limit",
+    "set_tbc_workers",
     "restore_capture",
     "export_report",
 ];
@@ -309,35 +325,6 @@ impl RestorePresetsSurface {
     }
 }
 
-/// The measured condition of one picture or sound block as an exportable
-/// document.
-fn metrics_value(metrics: &Metrics) -> Value {
-    json!({
-        "combing": metrics.combing,
-        "luma_noise": metrics.luma_noise,
-        "chroma_noise": metrics.chroma_noise,
-        "jitter": metrics.jitter,
-        "tracking_error": metrics.tracking_error,
-        "head_switch_lines": metrics.head_switch_lines,
-        "hum_level": metrics.hum_level,
-        "hiss_level": metrics.hiss_level,
-        "clicks": metrics.clicks,
-        "peak": metrics.peak,
-    })
-}
-
-/// The outcome of one restoration pass as an exportable document.
-fn report_value(report: &Report) -> Value {
-    json!({
-        "frames": report.frames,
-        "workers": report.workers,
-        "field_order": report.field_order.label(),
-        "before": metrics_value(&report.before),
-        "after": metrics_value(&report.after),
-        "advised": report.advised,
-        "applied": report.applied,
-    })
-}
 
 /// The VHS restore widget surface bound to the restoration engine.
 ///
@@ -419,6 +406,154 @@ impl VhsRestoreSurface {
         Ok(())
     }
 
+    /// Read the value one time-base switch is given from the host.
+    fn tbc_switch_value(field: &str, knob: &str) -> R<bool> {
+        match field.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" => Ok(true),
+            "false" | "off" | "no" => Ok(false),
+            other => Err(format!(
+                "Use on or off for the {knob} time-base switch, got {other}"
+            )),
+        }
+    }
+
+    /// Read the number one time-base setting is given from the host.
+    fn tbc_number_value(field: &str, knob: &str) -> R<f64> {
+        field
+            .trim()
+            .parse()
+            .map_err(|_| format!("The {knob} time-base setting needs a number, got {field:?}"))
+    }
+
+    /// Read the whole number one time-base setting is given from the host.
+    fn tbc_count_value(field: &str, knob: &str) -> R<usize> {
+        let value = Self::tbc_number_value(field, knob)?;
+        if value < 0.0 || value.fract() != 0.0 {
+            return Err(format!(
+                "The {knob} time-base setting needs a whole number, got {field:?}"
+            ));
+        }
+        Ok(value as usize)
+    }
+
+    /// Carry one time-base change into the settings and drop the report of
+    /// the previous pass, because it no longer describes these settings.
+    fn apply_tbc(&mut self, change: impl FnOnce(&mut vhs_tbc::Settings)) {
+        change(&mut self.settings.tbc);
+        self.report = None;
+        self.exported = None;
+    }
+
+    /// The time-base settings the pass currently carries.
+    pub fn tbc_settings(&self) -> &vhs_tbc::Settings {
+        &self.settings.tbc
+    }
+
+    /// Set the crosstalk comb filter the time-base pass uses.
+    pub fn set_tbc_crosstalk(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "crosstalk")?;
+        self.apply_tbc(|tbc| tbc.crosstalk = value);
+        Ok(())
+    }
+
+    /// Set the head-switch band detection the time-base pass uses.
+    pub fn set_tbc_head_switch(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "head-switch")?;
+        self.apply_tbc(|tbc| tbc.head_switch = value);
+        Ok(())
+    }
+
+    /// Set the head-switch inpainting the time-base pass uses.
+    pub fn set_tbc_head_switch_inpaint(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "head-switch inpainting")?;
+        self.apply_tbc(|tbc| tbc.head_switch_inpaint = value);
+        Ok(())
+    }
+
+    /// Set the dropout concealment the time-base pass uses.
+    pub fn set_tbc_dropouts(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "dropout concealment")?;
+        self.apply_tbc(|tbc| tbc.dropouts = value);
+        Ok(())
+    }
+
+    /// Set the temporal reference the time-base pass uses.
+    pub fn set_tbc_temporal_reference(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "temporal reference")?;
+        self.apply_tbc(|tbc| tbc.temporal_reference = value);
+        Ok(())
+    }
+
+    /// Set the chroma delay alignment the time-base pass uses.
+    pub fn set_tbc_chroma_align(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_switch_value(field, "chroma delay alignment")?;
+        self.apply_tbc(|tbc| tbc.chroma_align = value);
+        Ok(())
+    }
+
+    /// Set the widest horizontal correction the time-base stage may apply.
+    pub fn set_tbc_jitter_limit(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_number_value(field, "jitter limit")?;
+        self.apply_tbc(|tbc| tbc.jitter_limit = value);
+        Ok(())
+    }
+
+    /// Set the fraction of the measured jitter the stage corrects.
+    pub fn set_tbc_jitter_strength(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_number_value(field, "jitter strength")?;
+        self.apply_tbc(|tbc| tbc.jitter_strength = value);
+        Ok(())
+    }
+
+    /// Set the confidence a jitter match must carry to be trusted.
+    pub fn set_tbc_jitter_confidence(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_number_value(field, "jitter confidence")?;
+        self.apply_tbc(|tbc| tbc.jitter_confidence = value);
+        Ok(())
+    }
+
+    /// Set the widest colour delay the stage may correct.
+    pub fn set_tbc_chroma_delay_limit(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_count_value(field, "chroma delay limit")?;
+        self.apply_tbc(|tbc| tbc.chroma_delay_limit = value);
+        Ok(())
+    }
+
+    /// Set the widest head-switch band the stage repairs.
+    pub fn set_tbc_head_switch_max_lines(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_count_value(field, "head-switch band size")?;
+        self.apply_tbc(|tbc| tbc.head_switch_max_lines = value);
+        Ok(())
+    }
+
+    /// Set the deviation that marks a dropout sample.
+    pub fn set_tbc_dropout_threshold(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_number_value(field, "dropout threshold")?;
+        self.apply_tbc(|tbc| tbc.dropout_threshold = value);
+        Ok(())
+    }
+
+    /// Set the longest dropout run the stage conceals.
+    pub fn set_tbc_dropout_max_run(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_count_value(field, "dropout run limit")?;
+        self.apply_tbc(|tbc| tbc.dropout_max_run = value);
+        Ok(())
+    }
+
+    /// Set the motion that still counts as a static scene.
+    pub fn set_tbc_temporal_motion_limit(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_number_value(field, "static-scene motion limit")?;
+        self.apply_tbc(|tbc| tbc.temporal_motion_limit = value);
+        Ok(())
+    }
+
+    /// Set the worker bands the time-base stage runs on.
+    pub fn set_tbc_workers(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_count_value(field, "time-base workers")?;
+        self.apply_tbc(|tbc| tbc.workers = value);
+        Ok(())
+    }
+
     /// Run the restoration pass over the captured pictures.
     pub fn restore(&mut self) -> R<Report> {
         let report = vhs_restore::restore(&mut self.frames, &self.settings, None)?;
@@ -432,10 +567,12 @@ impl VhsRestoreSurface {
         self.report.as_ref()
     }
 
-    /// The last report as an exportable document.
+    /// The last report as an exportable document. The document is the same
+    /// one the command line writes: the measured picture and sound before and
+    /// after, and the time-base correction outcome the pass reports.
     pub fn export(&mut self) -> R<&Value> {
         let report = self.report.as_ref().ok_or("There is no report to export yet")?;
-        self.exported = Some(report_value(report));
+        self.exported = Some(vhs_restore::report_json(report));
         Ok(self.exported.as_ref().expect("the export was just built"))
     }
 
@@ -454,6 +591,21 @@ impl VhsRestoreSurface {
             "select_deinterlace" => self.set_deinterlace(field),
             "set_head_switch" => self.set_head_switch(field),
             "set_chroma_alignment" => self.set_chroma_alignment(field),
+            "set_tbc_crosstalk" => self.set_tbc_crosstalk(field),
+            "set_tbc_head_switch" => self.set_tbc_head_switch(field),
+            "set_tbc_head_switch_inpaint" => self.set_tbc_head_switch_inpaint(field),
+            "set_tbc_dropouts" => self.set_tbc_dropouts(field),
+            "set_tbc_temporal_reference" => self.set_tbc_temporal_reference(field),
+            "set_tbc_chroma_align" => self.set_tbc_chroma_align(field),
+            "set_tbc_jitter_limit" => self.set_tbc_jitter_limit(field),
+            "set_tbc_jitter_strength" => self.set_tbc_jitter_strength(field),
+            "set_tbc_jitter_confidence" => self.set_tbc_jitter_confidence(field),
+            "set_tbc_chroma_delay_limit" => self.set_tbc_chroma_delay_limit(field),
+            "set_tbc_head_switch_max_lines" => self.set_tbc_head_switch_max_lines(field),
+            "set_tbc_dropout_threshold" => self.set_tbc_dropout_threshold(field),
+            "set_tbc_dropout_max_run" => self.set_tbc_dropout_max_run(field),
+            "set_tbc_temporal_motion_limit" => self.set_tbc_temporal_motion_limit(field),
+            "set_tbc_workers" => self.set_tbc_workers(field),
             "restore_capture" => self.restore().map(|_| ()),
             "export_report" => self.export().map(|_| ()),
             _ => Err(format!("The VHS restore widget does not dispatch {command}")),
@@ -502,7 +654,7 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.slots.len(), design_widgets::WIDGET.len());
         assert_eq!(declaration.slot_children("decoration").len(), 1);
-        assert_eq!(declaration.slot_children("content").len(), 3);
+        assert_eq!(declaration.slot_children("content").len(), 4);
         assert_eq!(declaration.slot_children("status").len(), 1);
         assert_eq!(declaration.slot_children("actions").len(), 2);
         assert!(declaration.slot_children("future_extensions").is_empty());
@@ -651,6 +803,51 @@ mod tests {
         assert_eq!(chroma.text("command"), Some("set_chroma_alignment"));
     }
 
+    #[test]
+    fn the_time_base_controls_name_their_engine_fields() {
+        let declaration = vhs_restore_declaration();
+        let index = node_index(declaration, "content.disc-library.vhs_restore.time_base")
+            .expect("the time-base group");
+        let children = declaration.children(index);
+        assert_eq!(children.len(), 15);
+        let expected: [(&str, &str); 15] = [
+            ("crosstalk", "set_tbc_crosstalk"),
+            ("head_switch", "set_tbc_head_switch"),
+            ("head_switch_inpaint", "set_tbc_head_switch_inpaint"),
+            ("dropouts", "set_tbc_dropouts"),
+            ("temporal_reference", "set_tbc_temporal_reference"),
+            ("chroma_align", "set_tbc_chroma_align"),
+            ("jitter_limit", "set_tbc_jitter_limit"),
+            ("jitter_strength", "set_tbc_jitter_strength"),
+            ("jitter_confidence", "set_tbc_jitter_confidence"),
+            ("chroma_delay_limit", "set_tbc_chroma_delay_limit"),
+            ("head_switch_max_lines", "set_tbc_head_switch_max_lines"),
+            ("dropout_threshold", "set_tbc_dropout_threshold"),
+            ("dropout_max_run", "set_tbc_dropout_max_run"),
+            ("temporal_motion_limit", "set_tbc_temporal_motion_limit"),
+            ("workers", "set_tbc_workers"),
+        ];
+        for (field, command) in expected {
+            let node = children
+                .iter()
+                .find(|node| node.text("field") == Some(field))
+                .unwrap_or_else(|| panic!("the {field} time-base control is declared"));
+            assert_eq!(node.text("command"), Some(command), "{field}");
+        }
+        // The six switches are declared as switches and the nine numeric
+        // controls as text fields, so a host reads each control as its kind.
+        let switches = children
+            .iter()
+            .filter(|node| node.widget_class == "switch")
+            .count();
+        assert_eq!(switches, 6, "six of the time-base controls are switches");
+        let text_fields = children
+            .iter()
+            .filter(|node| node.widget_class == "text_field")
+            .count();
+        assert_eq!(text_fields, 9, "nine of the time-base controls are text fields");
+    }
+
     /// The command names one declaration carries, sorted and deduplicated.
     fn command_names(declaration: &Declaration) -> Vec<String> {
         let mut names: Vec<String> = declared_commands(declaration)
@@ -718,6 +915,41 @@ mod tests {
             .run("set_head_switch", "head_switch")
             .expect_err("a field name is not a switch value");
         assert!(error.contains("head switch"), "{error}");
+        // Every time-base command the declaration carries dispatches through
+        // the surface: the switches take a value and the numeric controls take
+        // a number.
+        for (command, value) in [
+            ("set_tbc_crosstalk", "on"),
+            ("set_tbc_head_switch", "off"),
+            ("set_tbc_head_switch_inpaint", "on"),
+            ("set_tbc_dropouts", "on"),
+            ("set_tbc_temporal_reference", "off"),
+            ("set_tbc_chroma_align", "on"),
+            ("set_tbc_jitter_limit", "6"),
+            ("set_tbc_jitter_strength", "0.8"),
+            ("set_tbc_jitter_confidence", "0.6"),
+            ("set_tbc_chroma_delay_limit", "3"),
+            ("set_tbc_head_switch_max_lines", "12"),
+            ("set_tbc_dropout_threshold", "48"),
+            ("set_tbc_dropout_max_run", "5"),
+            ("set_tbc_temporal_motion_limit", "2.5"),
+            ("set_tbc_workers", "4"),
+        ] {
+            vhs.run(command, value)
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+        }
+        let error = vhs
+            .run("set_tbc_workers", "many")
+            .expect_err("a word is not a time-base number");
+        assert!(error.contains("needs a number"), "{error}");
+        let error = vhs
+            .run("set_tbc_workers", "2.5")
+            .expect_err("a fraction is not a time-base count");
+        assert!(error.contains("whole number"), "{error}");
+        let error = vhs
+            .run("set_tbc_crosstalk", "maybe")
+            .expect_err("a word is not a time-base switch value");
+        assert!(error.contains("crosstalk"), "{error}");
         vhs.run("restore_capture", "").expect("the pass runs");
         vhs.run("export_report", "").expect("the report exports");
     }
@@ -852,6 +1084,18 @@ mod tests {
             .run("set_chroma_alignment", "off")
             .expect("the switch sets");
         assert!(!surface.settings().picture.chroma_alignment);
+        surface
+            .run("set_tbc_crosstalk", "off")
+            .expect("the time-base switch sets");
+        assert!(!surface.tbc_settings().crosstalk);
+        surface
+            .run("set_tbc_jitter_limit", "9.5")
+            .expect("the time-base control sets");
+        assert_eq!(surface.tbc_settings().jitter_limit, 9.5);
+        surface
+            .run("set_tbc_workers", "3")
+            .expect("the time-base count sets");
+        assert_eq!(surface.tbc_settings().workers, 3);
         let error = surface
             .run("select_deinterlace", "weave-x")
             .expect_err("an unknown mode is refused");

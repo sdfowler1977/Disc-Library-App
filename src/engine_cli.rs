@@ -2659,7 +2659,8 @@ pub fn help() -> String {
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
 Transport roles are caller, listener and rendezvous. Render accepts MPEG video to MP4 or WAV to WAV.
-Settings: render.workers, render.height, render.bitrate_kbps, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets.
+--vhs-tbc            '{"source":"capture.bin","output":"restored.bin","jitter_strength":1}'
+Settings: render.workers, render.height, render.bitrate_kbps, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, tbc.crosstalk, tbc.jitter_limit, tbc.jitter_strength, tbc.jitter_confidence, tbc.chroma_align, tbc.chroma_delay_limit, tbc.head_switch, tbc.head_switch_inpaint, tbc.head_switch_max_lines, tbc.dropouts, tbc.dropout_threshold, tbc.dropout_max_run, tbc.temporal_reference, tbc.temporal_motion_limit, tbc.workers.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2757,6 +2758,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
+        "vhs_tbc" => Some("tbc."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -2793,6 +2795,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     match name {
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "vhs_tbc" => vhs_restore::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

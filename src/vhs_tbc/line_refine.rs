@@ -155,6 +155,9 @@ pub struct Metrics {
     pub chroma_misalignment_after: f64,
     /// Field strips the luma correction pass used.
     pub strips: usize,
+    /// Mean match margin of the time-base measurement, from 0 to 1. The
+    /// margin the pass trusted when it corrected the picture.
+    pub confidence: f64,
 }
 
 /// Outcome of one refinement pass.
@@ -364,15 +367,18 @@ fn std_dev(values: &[f64]) -> f64 {
         .sqrt()
 }
 
-/// The number of worker bands the passes use.
+/// The number of worker bands the passes use. Zero asks the machine. The
+/// requested count and the core count are the caller's runtime configuration:
+/// neither carries an artificial ceiling, and the only bound is the picture
+/// itself — one band per row at most.
 fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
-        return requested.clamp(1, 64);
+        return requested.max(1);
     }
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    cores.clamp(1, 64).min(rows.max(1))
+    cores.max(1).min(rows.max(1))
 }
 
 // ---------------------------------------------------------------- measurement
@@ -432,7 +438,7 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
         "the time-base measurement needs at least 8 by 3"
     );
     let interlaced = settings.field_order.interlaced();
-    let limit = settings.search_limit.clamp(1, 32);
+    let limit = settings.search_limit.max(1);
     let segment = settings.segment.max(8);
     let segments = width.div_ceil(segment);
 
@@ -789,7 +795,7 @@ fn chroma_edge_lock(
     height: usize,
     settings: &Settings,
 ) {
-    let limit = settings.chroma_limit.clamp(1, 32);
+    let limit = settings.chroma_limit.max(1);
     let (misalignment, confidence) = measure_misalignment(plane, reference, width, height, limit);
     let window = 4usize;
     let floor = settings.confidence_floor;
@@ -898,12 +904,19 @@ pub fn refine(
         .line_offsets
         .iter()
         .fold(0.0f64, |peak, v| peak.max(v.abs()));
+    // The match margin the pass trusted, the mean over the lines of the
+    // measurement the confidence floor gates on.
+    let confidence = measurement
+        .confidence
+        .iter()
+        .sum::<f64>()
+        / measurement.confidence.len().max(1) as f64;
     let reference_before = downsample(luma, width, height);
     let mis_before = {
         let (cb_steps, _) =
-            measure_misalignment(cb, &reference_before, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
+            measure_misalignment(cb, &reference_before, chroma_width, chroma_height, settings.chroma_limit.max(1));
         let (cr_steps, _) =
-            measure_misalignment(cr, &reference_before, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
+            measure_misalignment(cr, &reference_before, chroma_width, chroma_height, settings.chroma_limit.max(1));
         let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
         (mean(&cb_steps) + mean(&cr_steps)) * 0.5
     };
@@ -941,9 +954,9 @@ pub fn refine(
     let reference_after = downsample(&luma_out, width, height);
     let mis_after = {
         let (cb_steps, _) =
-            measure_misalignment(&cb_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
+            measure_misalignment(&cb_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.max(1));
         let (cr_steps, _) =
-            measure_misalignment(&cr_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.clamp(1, 32));
+            measure_misalignment(&cr_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.max(1));
         let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
         (mean(&cb_steps) + mean(&cr_steps)) * 0.5
     };
@@ -960,6 +973,7 @@ pub fn refine(
             chroma_misalignment_before: mis_before,
             chroma_misalignment_after: mis_after,
             strips,
+            confidence,
         },
     }
 }

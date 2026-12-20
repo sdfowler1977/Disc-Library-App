@@ -13,7 +13,9 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
-use serde_json::Value;
+use crate::overrides;
+use crate::vhs_tbc;
+use serde_json::{json, Value};
 use std::{path::Path, thread};
 
 pub const CONTAINER_MAGIC: [u8; 9] = *b"DISCTAPE1";
@@ -279,6 +281,8 @@ pub struct Settings {
     pub sound: SoundSettings,
     /// Worker bands for the picture stages. Zero picks the usable core count.
     pub workers: usize,
+    /// Time-base correction applied after the picture stages.
+    pub tbc: vhs_tbc::Settings,
 }
 
 impl Default for Settings {
@@ -287,6 +291,7 @@ impl Default for Settings {
             picture: PictureSettings::default(),
             sound: SoundSettings::default(),
             workers: 0,
+            tbc: vhs_tbc::Settings::default(),
         }
     }
 }
@@ -472,6 +477,8 @@ pub struct Report {
     pub advised: bool,
     /// Names and clamped values of the applied proposal.
     pub applied: Vec<(String, f64)>,
+    /// Time-base correction outcome of this pass.
+    pub tbc: vhs_tbc::Report,
 }
 
 // ---------------------------------------------------------------- parallelism
@@ -2066,7 +2073,6 @@ pub fn restore(
     }
     let bands = report.workers;
     let mut before = Totals::default();
-    let mut after = Totals::default();
     let mut temporal = TemporalDenoise::new(w, h);
     let mut previous_luma: Option<Vec<u8>> = None;
     for frame in frames.iter_mut() {
@@ -2113,14 +2119,28 @@ pub fn restore(
             align_chroma(&frame.cr, cw, ch, &mut cr);
             frame.cr = cr;
         }
-        let mut measured = picture_metrics(frame);
-        measured.jitter = stabilization.jitter;
-        let lines = stabilization.shifts.len().max(1) as f64;
-        measured.tracking_error = stabilization.shifts.iter().map(|v| v.abs()).sum::<f64>() / lines;
-        measured.head_switch_lines = stabilization.head_switch_lines;
-        after.add(&measured);
     }
     report.before = before.finish();
+    // The time-base correction reads neighbouring pictures, so it cannot run
+    // inside the per-frame loop: it runs over the whole capture after the
+    // per-frame stages. Its own report carries the before and after condition
+    // of the capture it measured.
+    report.tbc = vhs_tbc::correct(frames, &settings.tbc)?;
+    // The after fields are re-measured on the final pictures, so the report
+    // describes the capture as it leaves the engine.
+    let mut after = Totals::default();
+    for frame in frames.iter() {
+        let mut measured = picture_metrics(frame);
+        let shifts = measure_horizontal(&frame.luma, w, h, settings.picture.jitter_limit);
+        let lines = shifts.len().max(1) as f64;
+        measured.jitter = (shifts.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / lines).sqrt();
+        measured.tracking_error = shifts.iter().map(|v| (*v as f64).abs()).sum::<f64>() / lines;
+        measured.head_switch_lines = head_switch_rows(&frame.luma, w, h, &settings.picture.head_switch)
+            .iter()
+            .filter(|&&flag| flag)
+            .count();
+        after.add(&measured);
+    }
     report.after = after.finish();
     Ok(report)
 }
@@ -2147,6 +2167,218 @@ pub fn restore_tape(
     Ok(report)
 }
 
+// ---------------------------------------------------------------- time-base configuration
+
+/// The time-base correction settings of one pass, resolved through the
+/// runtime configuration chain: command line, environment, configuration file
+/// and the built-in default, in that order. Every knob is a runtime setting
+/// and no knob carries a ceiling the program invented.
+pub fn tbc_settings(extra: &overrides::ExtraSettings) -> R<vhs_tbc::Settings> {
+    fn number(text: &str, knob: &str) -> R<f64> {
+        text.trim()
+            .parse()
+            .map_err(|_| format!("{knob} needs a number, got {text:?}"))
+    }
+    fn count(text: &str, knob: &str) -> R<usize> {
+        text.trim()
+            .parse()
+            .map_err(|_| format!("{knob} needs a whole number, got {text:?}"))
+    }
+    Ok(vhs_tbc::Settings {
+        workers: count(&overrides::resolve_tbc_workers(extra).value, "--tbc-workers")?,
+        jitter_limit: number(
+            &overrides::resolve_tbc_jitter_limit(extra).value,
+            "--tbc-jitter-limit",
+        )?,
+        jitter_strength: number(
+            &overrides::resolve_tbc_jitter_strength(extra).value,
+            "--tbc-jitter-strength",
+        )?,
+        jitter_confidence: number(
+            &overrides::resolve_tbc_jitter_confidence(extra).value,
+            "--tbc-jitter-confidence",
+        )?,
+        chroma_align: overrides::resolve_tbc_chroma_align(extra).value,
+        chroma_delay_limit: count(
+            &overrides::resolve_tbc_chroma_delay_limit(extra).value,
+            "--tbc-chroma-delay-limit",
+        )?,
+        head_switch: overrides::resolve_tbc_head_switch(extra).value,
+        head_switch_inpaint: overrides::resolve_tbc_head_switch_inpaint(extra).value,
+        head_switch_max_lines: count(
+            &overrides::resolve_tbc_head_switch_max_lines(extra).value,
+            "--tbc-head-switch-max-lines",
+        )?,
+        dropouts: overrides::resolve_tbc_dropouts(extra).value,
+        dropout_threshold: number(
+            &overrides::resolve_tbc_dropout_threshold(extra).value,
+            "--tbc-dropout-threshold",
+        )?,
+        dropout_max_run: count(
+            &overrides::resolve_tbc_dropout_max_run(extra).value,
+            "--tbc-dropout-max-run",
+        )?,
+        temporal_reference: overrides::resolve_tbc_temporal_reference(extra).value,
+        temporal_motion_limit: number(
+            &overrides::resolve_tbc_temporal_motion_limit(extra).value,
+            "--tbc-temporal-motion-limit",
+        )?,
+        crosstalk: overrides::resolve_tbc_crosstalk(extra).value,
+    })
+}
+
+/// The time-base correction settings one operation request carries. Every
+/// knob the request names replaces the resolved default; the knobs it omits
+/// keep the value the configuration chain resolved.
+pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
+    fn switch(input: &Value, field: &str, current: bool) -> R<bool> {
+        match input.get(field) {
+            None | Some(Value::Null) => Ok(current),
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(other) => Err(format!(
+                "the {field} time-base setting must be a switch, got {}",
+                other
+            )),
+        }
+    }
+    fn number(input: &Value, field: &str, current: f64) -> R<f64> {
+        match input.get(field) {
+            None | Some(Value::Null) => Ok(current),
+            Some(Value::Number(value)) => value
+                .as_f64()
+                .ok_or_else(|| format!("the {field} time-base setting must be a number")),
+            Some(other) => Err(format!(
+                "the {field} time-base setting must be a number, got {other}"
+            )),
+        }
+    }
+    fn count(input: &Value, field: &str, current: usize) -> R<usize> {
+        match input.get(field) {
+            None | Some(Value::Null) => Ok(current),
+            Some(Value::Number(value)) if value.as_i64().is_some_and(|v| v >= 0) => {
+                Ok(value.as_i64().unwrap() as usize)
+            }
+            Some(Value::Number(value)) => Err(format!(
+                "the {field} time-base setting must be a whole number, got {value}"
+            )),
+            Some(other) => Err(format!(
+                "the {field} time-base setting must be a whole number, got {other}"
+            )),
+        }
+    }
+    let extra = overrides::load_extra_settings();
+    let base = tbc_settings(&extra)?;
+    Ok(vhs_tbc::Settings {
+        workers: count(input, "workers", base.workers)?,
+        jitter_limit: number(input, "jitter_limit", base.jitter_limit)?,
+        jitter_strength: number(input, "jitter_strength", base.jitter_strength)?,
+        jitter_confidence: number(input, "jitter_confidence", base.jitter_confidence)?,
+        chroma_align: switch(input, "chroma_align", base.chroma_align)?,
+        chroma_delay_limit: count(input, "chroma_delay_limit", base.chroma_delay_limit)?,
+        head_switch: switch(input, "head_switch", base.head_switch)?,
+        head_switch_inpaint: switch(input, "head_switch_inpaint", base.head_switch_inpaint)?,
+        head_switch_max_lines: count(input, "head_switch_max_lines", base.head_switch_max_lines)?,
+        dropouts: switch(input, "dropouts", base.dropouts)?,
+        dropout_threshold: number(input, "dropout_threshold", base.dropout_threshold)?,
+        dropout_max_run: count(input, "dropout_max_run", base.dropout_max_run)?,
+        temporal_reference: switch(input, "temporal_reference", base.temporal_reference)?,
+        temporal_motion_limit: number(input, "temporal_motion_limit", base.temporal_motion_limit)?,
+        crosstalk: switch(input, "crosstalk", base.crosstalk)?,
+    })
+}
+
+/// Run one restoration pass as a served or command line operation. The input
+/// names the capture to restore, the container to write and, optionally, the
+/// time-base correction knobs; the knobs the request omits resolve through
+/// the runtime configuration chain. The returned value is the JSON report of
+/// the whole pass, time-base correction included.
+pub fn operation(input: &Value) -> R<Value> {
+    let source = input
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or("The vhs_tbc operation needs a source capture")?;
+    let destination = input
+        .get("output")
+        .and_then(Value::as_str)
+        .ok_or("The vhs_tbc operation needs an output capture")?;
+    let order = match input.get("field_order") {
+        None | Some(Value::Null) => FieldOrder::Unknown,
+        Some(value) => FieldOrder::parse(value.as_str().ok_or("field_order must be text")?)?,
+    };
+    let mut settings = Settings::default();
+    settings.tbc = tbc_settings_from_json(input)?;
+    let mut tape = load(source, None, order)?;
+    let report = restore_tape(&mut tape, &settings, None)?;
+    write_container(Path::new(destination), &tape)?;
+    Ok(report_json(&report))
+}
+
+/// The JSON form of one restoration report. The widget export and the
+/// command line report are the same document.
+pub fn report_json(report: &Report) -> Value {
+    json!({
+        "frames": report.frames,
+        "workers": report.workers,
+        "field_order": report.field_order.label(),
+        "before": metrics_json(&report.before),
+        "after": metrics_json(&report.after),
+        "advised": report.advised,
+        "applied": report
+            .applied
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>(),
+        "tbc": {
+            "frames": report.tbc.frames,
+            "workers": report.tbc.workers,
+            "before": tbc_metrics_json(&report.tbc.before),
+            "after": tbc_metrics_json(&report.tbc.after),
+        },
+    })
+}
+
+fn metrics_json(metrics: &Metrics) -> Value {
+    json!({
+        "combing": metrics.combing,
+        "luma_noise": metrics.luma_noise,
+        "chroma_noise": metrics.chroma_noise,
+        "jitter": metrics.jitter,
+        "tracking_error": metrics.tracking_error,
+        "head_switch_lines": metrics.head_switch_lines,
+        "hum_level": metrics.hum_level,
+        "hiss_level": metrics.hiss_level,
+        "clicks": metrics.clicks,
+        "peak": metrics.peak,
+    })
+}
+
+fn tbc_metrics_json(metrics: &vhs_tbc::Metrics) -> Value {
+    json!({
+        "jitter": metrics.jitter,
+        "jitter_peak": metrics.jitter_peak,
+        "chroma_delay": metrics.chroma_delay,
+        "head_switch_frames": metrics.head_switch_frames,
+        "head_switch_lines": metrics.head_switch_lines,
+        "dropouts": metrics.dropouts,
+        "dropout_samples": metrics.dropout_samples,
+        "luma_noise": metrics.luma_noise,
+        "chroma_noise": metrics.chroma_noise,
+        "crosstalk_removed": metrics.crosstalk_removed,
+        "combed_pixels": metrics.combed_pixels,
+        "comb_backed_off": metrics.comb_backed_off,
+        "dot_crawl_before": metrics.dot_crawl_before,
+        "dot_crawl_after": metrics.dot_crawl_after,
+        "refine_confidence": metrics.refine_confidence,
+        "refine_strips": metrics.refine_strips,
+        "refine_jitter_before": metrics.refine_jitter_before,
+        "refine_jitter_after": metrics.refine_jitter_after,
+        "refine_jitter_peak_before": metrics.refine_jitter_peak_before,
+        "refine_jitter_peak_after": metrics.refine_jitter_peak_after,
+        "refine_chroma_misalignment_before": metrics.refine_chroma_misalignment_before,
+        "refine_chroma_misalignment_after": metrics.refine_chroma_misalignment_after,
+    })
+}
+
 // ---------------------------------------------------------------- command line
 
 fn option(args: &[String], index: &mut usize, name: &str) -> R<String> {
@@ -2160,6 +2392,16 @@ fn number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
     option(args, index, name)?
         .parse()
         .map_err(|_| format!("{name} needs a number"))
+}
+
+/// Read an on|off switch value from the command line into the canonical
+/// true|false form the configuration chain stores.
+fn tbc_switch_value(flag: &str, value: &str) -> R<String> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok("true".to_string()),
+        "off" | "false" | "no" | "0" => Ok("false".to_string()),
+        other => Err(format!("{flag} needs on or off, got {other}")),
+    }
 }
 
 /// Read a capture from a container file or from raw planar 4:2:0 pictures.
@@ -2208,13 +2450,29 @@ fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Contai
 ///     [--tracking VALUE] [--jitter-limit N] [--head-switch auto|off|N]
 ///     [--no-chroma-align] [--hum auto|off|FREQ] [--hum-harmonics N]
 ///     [--hiss VALUE] [--clicks on|off] [--click-threshold VALUE]
-///     [--workers N] [--size WIDTHxHEIGHT] [--tune FILE]
+///     [--workers N] [--size WIDTHxHEIGHT] [--tune FILE] [--report FILE]
+/// ```
+///
+/// The time-base correction knobs are runtime settings. They resolve through
+/// the configuration chain - command line, DISC_TBC_* environment, settings
+/// file, built-in default - in that order:
+///
+/// ```text
+///     [--tbc-crosstalk on|off] [--tbc-jitter-limit N]
+///     [--tbc-jitter-strength N] [--tbc-jitter-confidence N]
+///     [--tbc-chroma-align on|off] [--tbc-chroma-delay-limit N]
+///     [--tbc-head-switch on|off] [--tbc-head-switch-inpaint on|off]
+///     [--tbc-head-switch-max-lines N] [--tbc-dropouts on|off]
+///     [--tbc-dropout-threshold N] [--tbc-dropout-max-run N]
+///     [--tbc-temporal-reference on|off] [--tbc-temporal-motion-limit N]
+///     [--tbc-workers N]
 /// ```
 pub fn run(args: &[String]) -> R<String> {
     let mut settings = Settings::default();
     let mut size: Option<(usize, usize)> = None;
     let mut order = FieldOrder::Unknown;
     let mut tuned: Option<String> = None;
+    let mut report_path: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut index = 1usize;
     while index < args.len() {
@@ -2293,6 +2551,29 @@ pub fn run(args: &[String]) -> R<String> {
                 order = FieldOrder::parse(&option(args, &mut index, "--field-order")?)?
             }
             "--tune" => tuned = Some(option(args, &mut index, "--tune")?),
+            "--report" => report_path = Some(option(args, &mut index, "--report")?),
+            "--tbc-crosstalk"
+            | "--tbc-chroma-align"
+            | "--tbc-head-switch"
+            | "--tbc-head-switch-inpaint"
+            | "--tbc-dropouts"
+            | "--tbc-temporal-reference" => {
+                let value = option(args, &mut index, &arg)?;
+                let value = tbc_switch_value(&arg, &value)?;
+                overrides::set_cli_override(&arg[2..].replace('-', "_"), &arg, &value);
+            }
+            "--tbc-jitter-limit"
+            | "--tbc-jitter-strength"
+            | "--tbc-jitter-confidence"
+            | "--tbc-chroma-delay-limit"
+            | "--tbc-head-switch-max-lines"
+            | "--tbc-dropout-threshold"
+            | "--tbc-dropout-max-run"
+            | "--tbc-temporal-motion-limit"
+            | "--tbc-workers" => {
+                let value = option(args, &mut index, &arg)?;
+                overrides::set_cli_override(&arg[2..].replace('-', "_"), &arg, &value);
+            }
             other => {
                 if other.starts_with("--") {
                     return Err(format!("Unknown option {other}"));
@@ -2312,6 +2593,10 @@ pub fn run(args: &[String]) -> R<String> {
     if positional.len() > 2 {
         return Err("Use --vhs-restore INPUT OUTPUT [options]".into());
     }
+    // The time-base knobs resolve through the configuration chain: the command
+    // line flags registered above outrank the environment, the settings file
+    // and the built-in defaults.
+    settings.tbc = tbc_settings(&overrides::load_extra_settings())?;
     let mut tape = load(input, size, order)?;
     let advisor = match tuned {
         Some(path) => Some(StoredAdvisor::load(Path::new(&path))?),
@@ -2319,14 +2604,20 @@ pub fn run(args: &[String]) -> R<String> {
     };
     let report = restore_tape(&mut tape, &settings, advisor.as_ref().map(|a| a as &dyn TuningAdvisor))?;
     write_container(Path::new(output), &tape)?;
+    if let Some(path) = report_path {
+        let text = serde_json::to_string_pretty(&report_json(&report)).map_err(|e| e.to_string())?;
+        std::fs::write(Path::new(&path), format!("{text}\n")).msg()?;
+    }
     Ok(format!(
-        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}   ·   {} worker bands{}",
+        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}   ·   {} worker bands   ·   time-base jitter {:.2} px, {} dropouts concealed{}",
         tape.width,
         tape.height,
         report.frames,
         report.field_order.label(),
         settings.picture.deinterlace.label(),
         report.workers,
+        report.tbc.after.jitter,
+        report.tbc.after.dropouts,
         if report.advised {
             format!("   ·   advisor applied to {}", report.applied.len())
         } else {

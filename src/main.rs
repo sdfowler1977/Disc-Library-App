@@ -82,7 +82,7 @@ mod quality_guard;
 mod recipe_history;
 mod restoration;
 mod vhs_restore;
-#[allow(dead_code)] mod vhs_tbc;
+mod vhs_tbc;
 #[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
 use disc_library::*;
@@ -179,7 +179,9 @@ fn main() {
     } else if a.len() == 3 && a[1] == "--skip-disc" {
         ui::run(Some(&a[2]), None, "")
     } else if a.len() > 1 && a[1] == "--vhs-restore" {
-        match vhs_restore::run(&a) {
+        // The restoration pass reads its own arguments: the command token
+        // comes first, the program name is not one of its arguments.
+        match vhs_restore::run(&a[1..]) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

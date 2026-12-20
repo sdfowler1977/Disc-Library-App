@@ -2397,6 +2397,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (action render, submit, run, status or cancel; id, workers, height, bitrate_kbps)",
         r#"{}"#,
     ),
+    (
+        "vhs_tbc",
+        "Tape restoration with time-base correction (source, output; crosstalk, jitter_limit, jitter_strength, jitter_confidence, chroma_align, chroma_delay_limit, head_switch, head_switch_inpaint, head_switch_max_lines, dropouts, dropout_threshold, dropout_max_run, temporal_reference, temporal_motion_limit, workers)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2468,6 +2473,126 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             rule,
             BOTH_MODES,
             1,
+        ));
+    }
+    // The time-base correction engine. Every knob is a runtime setting and
+    // no knob carries a ceiling the program invented.
+    for (key, label, kind, default, rule) in [
+        (
+            "tbc.crosstalk",
+            "Crosstalk comb filter",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.jitter_limit",
+            "Jitter search limit in pixels",
+            ValueType::Float,
+            SettingValue::Float(8.0),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.jitter_strength",
+            "Jitter correction strength",
+            ValueType::Float,
+            SettingValue::Float(1.0),
+            Rule::Fraction,
+        ),
+        (
+            "tbc.jitter_confidence",
+            "Jitter match confidence margin",
+            ValueType::Float,
+            SettingValue::Float(0.05),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.chroma_align",
+            "Chroma delay alignment",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.chroma_delay_limit",
+            "Chroma delay search limit",
+            ValueType::Int,
+            SettingValue::Int(4),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.head_switch",
+            "Head-switch band detection",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.head_switch_inpaint",
+            "Head-switch band inpainting",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.head_switch_max_lines",
+            "Head-switch band in rows",
+            ValueType::Int,
+            SettingValue::Int(16),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.dropouts",
+            "Dropout concealment",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.dropout_threshold",
+            "Dropout deviation threshold",
+            ValueType::Float,
+            SettingValue::Float(48.0),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.dropout_max_run",
+            "Longest concealed dropout run",
+            ValueType::Int,
+            SettingValue::Int(8),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.temporal_reference",
+            "Temporal reference",
+            ValueType::Bool,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "tbc.temporal_motion_limit",
+            "Static-scene motion limit",
+            ValueType::Float,
+            SettingValue::Float(24.0),
+            Rule::NonNegative,
+        ),
+        (
+            "tbc.workers",
+            "TBC worker bands (zero for automatic)",
+            ValueType::Int,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            kind,
+            Unit::None,
+            default,
+            rule,
+            BOTH_MODES,
+            2,
         ));
     }
     entries.push(descriptor(

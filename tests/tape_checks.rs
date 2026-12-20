@@ -11,10 +11,52 @@
 //! The modules under test are compiled into this harness through path
 //! declarations, so every check runs against the production source.
 
+#[allow(dead_code)]
 #[path = "../src/vhs_tbc/comb.rs"]
 mod comb;
+#[allow(dead_code)]
 #[path = "../src/vhs_tbc/line_refine.rs"]
 mod line_refine;
+
+// The VHS TBC engine and the production chain it reaches through the crate
+// root: the two disc types the restoration borrows, the media-pipeline
+// cleanup it shares, the clip types it corrects, and the engine itself.
+// Every production module is loaded through its path declaration, so the
+// end-to-end checks below run the engine the product binary runs, on the
+// 16-bit internal planes.
+mod disc {
+    // The error type and the IO conversion the restoration borrows from the
+    // disc catalogue, copied from the production definition: the engine
+    // reaches for these two and nothing else.
+    pub type R<T> = Result<T, String>;
+    pub trait Io<T> {
+        fn msg(self) -> R<T>;
+    }
+    impl<T> Io<T> for std::io::Result<T> {
+        fn msg(self) -> R<T> {
+            self.map_err(|e| e.to_string())
+        }
+    }
+}
+mod media_pipeline {
+    #[path = "../../src/media_pipeline/h264_deblock.rs"]
+    #[allow(dead_code)]
+    pub mod h264_deblock;
+    #[path = "../../src/media_pipeline/cleanup.rs"]
+    #[allow(dead_code)]
+    pub mod cleanup;
+}
+// The runtime configuration the restoration's time-base knobs resolve
+// through. The module stands on its own, so it compiles here unchanged.
+#[path = "../src/overrides.rs"]
+#[allow(dead_code)]
+mod overrides;
+#[path = "../src/vhs_restore.rs"]
+#[allow(dead_code)]
+mod vhs_restore;
+#[path = "../src/vhs_tbc.rs"]
+#[allow(dead_code)]
+mod vhs_tbc;
 
 use comb::Settings as CombSettings;
 use line_refine::Settings as RefineSettings;
@@ -224,6 +266,80 @@ fn dot_crawl_energy_drops_strictly_on_simulated_tape() {
             y
         );
     }
+}
+
+/// The report carries the comb's measurement of the crosstalk it removed:
+/// the dot-crawl energy drops strictly through the engine, the comb touches
+/// the crosstalk pixels, and the removed amplitude is measured, so the
+/// product surface proves the same claim the instrument test proves.
+#[test]
+fn the_report_carries_the_comb_measurement_of_removed_crosstalk() {
+    let width = 128usize;
+    let height = 96usize;
+    // The clean source and the crosstalk, built as the comb instrument test
+    // builds them: a subcarrier of 40 code values on two runs of rows,
+    // anti-phase between adjacent lines as the tape records it.
+    let clean = striped(width, height, 200, 56, Some((44, 4, 232)));
+    let masked = [40usize, 41, 42, 49, 50, 51];
+    let mut tape = clean.clone();
+    for &y in &masked {
+        let sign = if y % 2 == 0 { 1.0 } else { -1.0 };
+        for x in 0..width {
+            let crosstalk = 40.0 * (std::f64::consts::PI * x as f64 / 2.0).cos() * sign;
+            let value = (clean[y * width + x] as f64 + crosstalk)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            tape[y * width + x] = value;
+        }
+    }
+    let cw = width / 2;
+    let ch = height / 2;
+    let cb: Vec<u8> = (0..cw * ch).map(|i| ((i % cw) * 4 % 256) as u8).collect();
+    let cr: Vec<u8> = (0..cw * ch).map(|i| (255 - ((i % cw) * 4 % 256)) as u8).collect();
+    let mut clip = vhs_restore::Clip {
+        width,
+        height,
+        luma: tape,
+        cb,
+        cr,
+        field_order: vhs_restore::FieldOrder::Progressive,
+    };
+    // Only the comb runs: every other stage is gated off, so the report's
+    // comb measurement is the comb's own work on the untouched tape.
+    let mut settings = vhs_tbc::Settings::default();
+    settings.jitter_limit = 0.0;
+    settings.head_switch = false;
+    settings.head_switch_inpaint = false;
+    settings.dropouts = false;
+    settings.temporal_reference = false;
+    settings.chroma_align = false;
+    let report = vhs_tbc::correct(std::slice::from_mut(&mut clip), &settings)
+        .expect("the engine must accept a capture");
+    let after = report.after;
+    assert!(
+        after.comb_backed_off == 0,
+        "the tape frame carries crosstalk and the comb must not back off"
+    );
+    assert!(
+        after.combed_pixels > 0,
+        "the comb must touch the crosstalk pixels, got {}",
+        after.combed_pixels
+    );
+    assert!(
+        after.dot_crawl_before > 0.0,
+        "the report must measure the dot-crawl energy the comb found"
+    );
+    assert!(
+        after.dot_crawl_after < after.dot_crawl_before,
+        "the comb must drop the dot-crawl energy strictly: {} -> {}",
+        after.dot_crawl_before,
+        after.dot_crawl_after
+    );
+    assert!(
+        after.crosstalk_removed > 0.0,
+        "the report must measure the crosstalk amplitude removed, got {}",
+        after.crosstalk_removed
+    );
 }
 
 /// TEMPORARY debug: where does the clean pattern generate evidence?
@@ -772,4 +888,439 @@ fn sparse_crosstalk_backs_off_to_a_unchanged_copy() {
         separated.luma_crosstalk.iter().all(|&v| v == 128),
         "the crosstalk plane must hold nothing but the centre value"
     );
+}
+
+// ------------------------------------------------------- engine end to end
+
+/// A picture with horizontal structure on every line and no vertical
+/// structure: the texture the time-base tracker matches against on every
+/// line, and the band floor the head-switch detector reads.
+fn engine_texture(width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height);
+    for _ in 0..height {
+        for x in 0..width {
+            let u = x as f64 / width as f64;
+            let value = 70.0
+                + 80.0 * u
+                + 35.0 * (12.0 * std::f64::consts::TAU * u).sin()
+                + 20.0 * (5.0 * std::f64::consts::TAU * u + 1.0).sin();
+            out.push(value.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+/// A heavy noise band of `lines` rows at one edge of a plane: the head
+/// switching noise the detector must find and the inpaint must rebuild.
+fn damage_band(plane: &mut [u8], w: usize, h: usize, from_top: bool, lines: usize, seed: u64) {
+    let range: Vec<usize> = if from_top {
+        (0..lines).collect()
+    } else {
+        (h - lines..h).collect()
+    };
+    for &y in &range {
+        for x in 0..w {
+            let i = y * w + x;
+            let n = (noise(seed + i as u64) - 0.5) * 90.0;
+            plane[i] = (plane[i] as f64 + n).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// The 2-by-2 box average of a plane onto half-rate geometry, in full
+/// precision: the chroma a capture records carries the reduced luma.
+fn reduce_luma(plane: &[u8], w: usize, cw: usize, ch: usize) -> Vec<f64> {
+    let mut reduced = vec![0f64; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let sum = plane[(2 * y) * w + 2 * x] as f64
+                + plane[(2 * y) * w + 2 * x + 1] as f64
+                + plane[(2 * y + 1) * w + 2 * x] as f64
+                + plane[(2 * y + 1) * w + 2 * x + 1] as f64;
+            reduced[y * cw + x] = sum / 4.0;
+        }
+    }
+    reduced
+}
+
+/// A chroma plane carrying the reduced luma displaced `shift` samples to the
+/// right, interpolated so a fractional shift is exact.
+fn displaced_chroma(reduced: &[f64], cw: usize, ch: usize, shift: f64) -> Vec<u8> {
+    let mut chroma = vec![0u8; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let pos = x as f64 - shift;
+            let lo = pos.floor() as i64;
+            let t = pos - lo as f64;
+            let a = reduced[y * cw + lo.clamp(0, cw as i64 - 1) as usize];
+            let b = reduced[y * cw + (lo + 1).clamp(0, cw as i64 - 1) as usize];
+            chroma[y * cw + x] = (a + (b - a) * t).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    chroma
+}
+
+/// A degraded capture: a textured picture with a per-line time-base error,
+/// head-switching bands at both edges, a dropout run, a lost whole row and a
+/// chroma delay — the damage the whole engine exists for. The clean source
+/// comes back with it, so every check measures against the truth.
+fn degraded_clip(width: usize, height: usize) -> (vhs_restore::Clip, Vec<u8>) {
+    let (w, h) = (width, height);
+    let base = engine_texture(w, h);
+    // Four runs of a constant sideways offset, the way a tape wanders: the
+    // wander is symmetric around the picture mean, which is the tape
+    // reference the engine recentres on.
+    let mut luma = base.clone();
+    for (y, row) in luma.chunks_mut(w).enumerate() {
+        let shift: i64 = match y / (h / 4) {
+            0 => 0,
+            1 => 3,
+            2 => -2,
+            _ => -1,
+        };
+        let source = base[y * w..(y + 1) * w].to_vec();
+        for x in 0..w {
+            row[x] = if shift >= 0 {
+                source[x.saturating_sub(shift as usize)]
+            } else {
+                source[(x + (-shift) as usize).min(w - 1)]
+            };
+        }
+    }
+    // Reduce the jittered luma to the chroma geometry before the bands and
+    // the dropouts damage it, so the chroma carries the same time base as
+    // the luma and the only offset between them is the chroma delay.
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
+    let reduced = reduce_luma(&luma, w, cw, ch);
+    // Head-switching bands at both edges.
+    damage_band(&mut luma, w, h, true, 5, 11);
+    damage_band(&mut luma, w, h, false, 5, 977);
+    // A dropout run and a lost whole row. The lost row sits inside a wander
+    // block, away from a step boundary: an untrusted step at a real step is
+    // replaced by the median of the trusted steps around it, and a lost row
+    // on a boundary would hide the step under it.
+    for x in 10..13 {
+        luma[(h / 3) * w + x] = 255;
+    }
+    let lost = h / 2 + 8;
+    for x in 0..w {
+        luma[lost * w + x] = (noise(lost as u64 * 131 + x as u64) * 255.0) as u8;
+    }
+    // A chroma delay of two samples on both chroma planes.
+    let cb = displaced_chroma(&reduced, cw, ch, 2.0);
+    let clip = vhs_restore::Clip {
+        width: w,
+        height: h,
+        luma,
+        cb: cb.clone(),
+        cr: cb,
+        field_order: vhs_restore::FieldOrder::Progressive,
+    };
+    (clip, base)
+}
+
+/// The whole engine, end to end over the 16-bit internal planes: every stage
+/// runs on the degraded capture, the picture comes back toward the clean
+/// source, and the report carries the real before and after condition of the
+/// capture — the bands found, the dropouts concealed, the time-base and the
+/// chroma delay measured before and after.
+#[test]
+fn the_tbc_engine_recovers_a_degraded_capture_end_to_end() {
+    let (mut clip, base) = degraded_clip(96, 64);
+    let before = mae(&clip.luma, &base);
+    let report = vhs_tbc::correct(std::slice::from_mut(&mut clip), &vhs_tbc::Settings::default())
+        .expect("the engine must accept a capture");
+    let after = mae(&clip.luma, &base);
+    assert!(
+        after < before,
+        "the pass must raise the picture quality, {before} to {after}"
+    );
+    assert_eq!(report.frames, 1);
+    assert!(
+        report.after.head_switch_lines > 0,
+        "the band must be found and rebuilt"
+    );
+    assert_eq!(report.after.head_switch_frames, 1);
+    assert!(report.after.dropouts > 0, "the dropouts must be found");
+    assert!(report.after.dropout_samples > 0);
+    assert!(
+        report.before.jitter > 0.5,
+        "the time-base error must be measured, got {}",
+        report.before.jitter
+    );
+    assert!(
+        report.after.jitter < report.before.jitter,
+        "the correction must reduce the residual, {} to {}",
+        report.before.jitter,
+        report.after.jitter
+    );
+    assert!(
+        report.before.chroma_delay > 1.0,
+        "the chroma delay must be measured, got {}",
+        report.before.chroma_delay
+    );
+    assert!(
+        report.after.chroma_delay < report.before.chroma_delay,
+        "alignment must reduce the delay, {} to {}",
+        report.before.chroma_delay,
+        report.after.chroma_delay
+    );
+}
+
+/// The comb stage contributes end to end: one capture runs through the whole
+/// engine and a second identical capture runs through the same engine with
+/// the comb gated off, and the comb takes the crosstalk off the picture the
+/// other run keeps. The two runs share every stage before the comb, so the
+/// difference between them is the comb alone.
+#[test]
+fn the_comb_stage_contributes_end_to_end() {
+    let width = 128usize;
+    let height = 96usize;
+    let clean = striped(width, height, 200, 56, None);
+    // The crosstalk: a subcarrier of 40 code values on two runs of rows,
+    // anti-phase between adjacent lines as the tape records it.
+    let masked = [40usize, 41, 42, 49, 50, 51];
+    let mut tape = clean.clone();
+    for &y in &masked {
+        let sign = if y % 2 == 0 { 1.0 } else { -1.0 };
+        for x in 0..width {
+            let crosstalk = 40.0 * (std::f64::consts::PI * x as f64 / 2.0).cos() * sign;
+            tape[y * width + x] =
+                (clean[y * width + x] as f64 + crosstalk).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    // Static chroma at half rate: no crosstalk to find there.
+    let cw = width / 2;
+    let ch = height / 2;
+    let cb: Vec<u8> = (0..cw * ch).map(|i| ((i % cw) * 4 % 256) as u8).collect();
+    let cr: Vec<u8> = (0..cw * ch)
+        .map(|i| (255 - ((i % cw) * 4 % 256)) as u8)
+        .collect();
+
+    let mut on = vhs_restore::Clip {
+        width,
+        height,
+        luma: tape.clone(),
+        cb: cb.clone(),
+        cr: cr.clone(),
+        field_order: vhs_restore::FieldOrder::Progressive,
+    };
+    let mut off = vhs_restore::Clip {
+        width,
+        height,
+        luma: tape,
+        cb,
+        cr,
+        field_order: vhs_restore::FieldOrder::Progressive,
+    };
+    let mut off_settings = vhs_tbc::Settings::default();
+    off_settings.crosstalk = false;
+    let report_on =
+        vhs_tbc::correct(std::slice::from_mut(&mut on), &vhs_tbc::Settings::default())
+            .expect("the engine must accept a capture");
+    let report_off =
+        vhs_tbc::correct(std::slice::from_mut(&mut off), &off_settings)
+            .expect("the engine must accept a capture");
+
+    let error_on = mae(&on.luma, &clean);
+    let error_off = mae(&off.luma, &clean);
+    assert!(
+        error_on < error_off,
+        "the comb stage must reduce the error against the clean source: {} -> {}",
+        error_on,
+        error_off
+    );
+    // The report must see the crosstalk come off the picture the comb runs
+    // on: the noise the crosstalk adds must drop across the pass, and the
+    // picture the comb is gated off for must keep it.
+    assert!(
+        report_on.after.luma_noise < report_on.before.luma_noise,
+        "the comb must drop the picture noise: {} -> {}",
+        report_on.before.luma_noise,
+        report_on.after.luma_noise
+    );
+    assert!(
+        report_on.after.luma_noise < report_off.after.luma_noise,
+        "the combed picture must be quieter than the one the comb is gated off for: {} vs {}",
+        report_on.after.luma_noise,
+        report_off.after.luma_noise
+    );
+}
+
+/// The refinement chain contributes end to end: the same degraded capture
+/// runs through the whole engine and through the two stages that only clean
+/// the tape damage, and the full engine comes back strictly closer to the
+/// clean source. The difference between the two runs is the time-base stage,
+/// the chroma stage, the sub-line refinement and the comb together.
+#[test]
+fn the_refinement_chain_contributes_end_to_end() {
+    let (full, base) = degraded_clip(96, 64);
+    let (mut bare, _) = degraded_clip(96, 64);
+    let mut bare_settings = vhs_tbc::Settings::default();
+    // Every stage past the band and the dropouts off: the time-base stage
+    // needs a limit of at least one, the chroma stage and the comb are
+    // gated, and the sub-line refinement follows the time-base gate.
+    bare_settings.jitter_limit = 0.0;
+    bare_settings.chroma_align = false;
+    bare_settings.crosstalk = false;
+    let mut full_clip = full;
+    vhs_tbc::correct(std::slice::from_mut(&mut full_clip), &vhs_tbc::Settings::default())
+        .expect("the engine must accept a capture");
+    vhs_tbc::correct(std::slice::from_mut(&mut bare), &bare_settings)
+        .expect("the engine must accept a capture");
+    let full_error = mae(&full_clip.luma, &base);
+    let bare_error = mae(&bare.luma, &base);
+    assert!(
+        full_error < bare_error,
+        "the refinement chain must improve the picture past the bare stages: {} -> {}",
+        full_error,
+        bare_error
+    );
+}
+
+/// A sub-code-value time-base error must survive the engine: the jitter is
+/// applied at the 1/256th precision the 16-bit internal planes carry, and
+/// the correction brings the picture back toward the steady source through
+/// the whole chain — the 16-bit path end to end, not the code-value path.
+#[test]
+fn sub_sample_time_base_errors_survive_the_engine_end_to_end() {
+    let width = 160usize;
+    let height = 48usize;
+    let clean = engine_texture(width, height);
+    // Per-line transport jitter at sub-code-value amplitude, applied through
+    // the Q8 path the refinement resampler carries.
+    let tape = jittered(width, height, &clean, 3.0);
+    let cb = downsample(&clean, width, height);
+    let cr = cb.clone();
+    let mut clip = vhs_restore::Clip {
+        width,
+        height,
+        luma: tape,
+        cb,
+        cr,
+        field_order: vhs_restore::FieldOrder::Progressive,
+    };
+    let before = mae(&clip.luma, &clean);
+    let report = vhs_tbc::correct(std::slice::from_mut(&mut clip), &vhs_tbc::Settings::default())
+        .expect("the engine must accept a capture");
+    let after = mae(&clip.luma, &clean);
+    assert!(
+        after < before,
+        "the correction must reduce the error against the steady source: {} -> {}",
+        after,
+        before
+    );
+    assert!(
+        report.before.jitter > 0.5,
+        "the sub-sample jitter must be measured, got {}",
+        report.before.jitter
+    );
+    assert!(
+        report.after.jitter < report.before.jitter,
+        "the correction must reduce the residual, {} to {}",
+        report.before.jitter,
+        report.after.jitter
+    );
+}
+
+/// The restoration pipeline carries the time-base engine end to end: the
+/// degraded capture runs through the whole restoration pass, the pipeline
+/// report carries the engine's own outcome, and the same capture running
+/// through the pass with the time-base stage gated off comes back further
+/// from the clean source. The pipeline's own stabilizer is left at zero so
+/// the time-base error stays for the engine to carry, and the two runs share
+/// every other picture stage, so the difference between them is the engine
+/// alone.
+#[test]
+fn the_restoration_pipeline_carries_the_time_base_engine_end_to_end() {
+    let (mut on_clip, base) = degraded_clip(96, 64);
+    let (mut off_clip, _) = degraded_clip(96, 64);
+    let raw_error = mae(&on_clip.luma, &base);
+
+    let mut settings = vhs_restore::Settings::default();
+    // The pipeline's own stabilizer leaves the time-base error to the engine:
+    // the engine inside the pass carries the whole correction.
+    settings.picture.tracking = 0.0;
+    let report = vhs_restore::restore(std::slice::from_mut(&mut on_clip), &settings, None)
+        .expect("the pipeline must accept a capture");
+    let on_error = mae(&on_clip.luma, &base);
+
+    let mut bare = vhs_restore::Settings::default();
+    bare.picture.tracking = 0.0;
+    // Every time-base stage gated off: the engine still runs on the capture,
+    // but it repairs nothing and records no measurement of the damage.
+    bare.tbc.jitter_limit = 0.0;
+    bare.tbc.head_switch = false;
+    bare.tbc.head_switch_inpaint = false;
+    bare.tbc.dropouts = false;
+    bare.tbc.temporal_reference = false;
+    bare.tbc.chroma_align = false;
+    bare.tbc.crosstalk = false;
+    let bare_report = vhs_restore::restore(std::slice::from_mut(&mut off_clip), &bare, None)
+        .expect("the pipeline must accept a capture");
+    let off_error = mae(&off_clip.luma, &base);
+
+    assert!(
+        raw_error > on_error,
+        "the pipeline must raise the picture quality, {} to {}",
+        raw_error,
+        on_error
+    );
+    // The pipeline report carries the engine's own outcome.
+    assert_eq!(report.tbc.frames, 1, "the engine must report on the capture");
+    assert!(report.tbc.workers >= 1, "the engine must run on worker bands");
+    // The engine inside the pipeline improves the picture past the run where
+    // the engine is gated off: the two runs share every other stage.
+    assert!(
+        on_error < off_error,
+        "the time-base stage inside the pipeline must improve the picture: {} -> {}",
+        off_error,
+        on_error
+    );
+    // The gated-off run carries no engine repair and no engine measurement:
+    // every stage is off, so the report holds the untouched condition only.
+    assert_eq!(bare_report.tbc.after.head_switch_lines, 0);
+    assert_eq!(bare_report.tbc.after.dropouts, 0);
+    assert_eq!(bare_report.tbc.after.chroma_delay, 0.0);
+    assert_eq!(bare_report.tbc.after.jitter, 0.0);
+    // The engine inside the pipeline measures the time-base error the picture
+    // stages leave behind, and brings it and the chroma delay back down.
+    assert!(
+        report.tbc.before.jitter > 0.5,
+        "the engine must measure the time-base error, got {}",
+        report.tbc.before.jitter
+    );
+    assert!(
+        report.tbc.after.jitter < report.tbc.before.jitter,
+        "the engine must reduce the residual, {} to {}",
+        report.tbc.before.jitter,
+        report.tbc.after.jitter
+    );
+    assert!(
+        report.tbc.before.chroma_delay > 1.0,
+        "the engine must measure the chroma delay, got {}",
+        report.tbc.before.chroma_delay
+    );
+    assert!(
+        report.tbc.after.chroma_delay < report.tbc.before.chroma_delay,
+        "the engine must reduce the chroma delay, {} to {}",
+        report.tbc.before.chroma_delay,
+        report.tbc.after.chroma_delay
+    );
+    // The refinement stage ran on the capture and measured the picture it
+    // corrected: the stage's own measurements reach the report with the pass.
+    assert!(
+        report.tbc.after.refine_strips >= 1,
+        "the refinement stage must run on the capture, got {} strips",
+        report.tbc.after.refine_strips
+    );
+    // The gated-off run gates every stage, so no stage measurement is
+    // recorded: the report carries the untouched condition only.
+    assert_eq!(bare_report.tbc.after.refine_strips, 0);
+    assert_eq!(bare_report.tbc.after.refine_confidence, 0.0);
+    assert_eq!(bare_report.tbc.after.comb_backed_off, 0);
+    assert_eq!(bare_report.tbc.after.combed_pixels, 0);
+    assert_eq!(bare_report.tbc.after.crosstalk_removed, 0.0);
+    assert_eq!(bare_report.tbc.after.dot_crawl_before, 0.0);
+    assert_eq!(bare_report.tbc.after.dot_crawl_after, 0.0);
 }

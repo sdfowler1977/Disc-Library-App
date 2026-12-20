@@ -246,6 +246,38 @@ pub struct ExtraSettings {
     pub capture_audio_channels: String,
     // Row 93: Runtime capture - default audio track bitrate in kbps
     pub capture_audio_bitrate_kbps: String,
+    // The time-base correction engine: every knob the engine exposes is a
+    // runtime setting. None of them carries a ceiling the program invented.
+    // Row 94: Crosstalk comb filter.
+    pub tbc_crosstalk: bool,
+    // Row 95: Jitter search limit, in pixels.
+    pub tbc_jitter_limit: String,
+    // Row 96: Jitter correction strength, a fraction of the measured correction.
+    pub tbc_jitter_strength: String,
+    // Row 97: Jitter search confidence margin.
+    pub tbc_jitter_confidence: String,
+    // Row 98: Chroma delay alignment.
+    pub tbc_chroma_align: bool,
+    // Row 99: Chroma delay search limit, in chroma samples.
+    pub tbc_chroma_delay_limit: String,
+    // Row 100: Head-switch band detection.
+    pub tbc_head_switch: bool,
+    // Row 101: Head-switch band inpainting.
+    pub tbc_head_switch_inpaint: bool,
+    // Row 102: Head-switch band, in rows.
+    pub tbc_head_switch_max_lines: String,
+    // Row 103: Dropout detection and concealment.
+    pub tbc_dropouts: bool,
+    // Row 104: Dropout threshold, in code values.
+    pub tbc_dropout_threshold: String,
+    // Row 105: Longest damaged run replaced, in pixels.
+    pub tbc_dropout_max_run: String,
+    // Row 106: Temporal reference from the previous picture.
+    pub tbc_temporal_reference: bool,
+    // Row 107: Motion beyond which the reference is dropped, in code values.
+    pub tbc_temporal_motion_limit: String,
+    // Row 108: Worker bands for the engine.
+    pub tbc_workers: String,
 }
 
 impl Default for ExtraSettings {
@@ -303,6 +335,21 @@ impl Default for ExtraSettings {
             capture_audio_hz: String::new(),
             capture_audio_channels: String::new(),
             capture_audio_bitrate_kbps: String::new(),
+            tbc_crosstalk: true,
+            tbc_jitter_limit: String::new(),
+            tbc_jitter_strength: String::new(),
+            tbc_jitter_confidence: String::new(),
+            tbc_chroma_align: true,
+            tbc_chroma_delay_limit: String::new(),
+            tbc_head_switch: true,
+            tbc_head_switch_inpaint: true,
+            tbc_head_switch_max_lines: String::new(),
+            tbc_dropouts: true,
+            tbc_dropout_threshold: String::new(),
+            tbc_dropout_max_run: String::new(),
+            tbc_temporal_reference: true,
+            tbc_temporal_motion_limit: String::new(),
+            tbc_workers: String::new(),
         }
     }
 }
@@ -364,6 +411,21 @@ impl ExtraSettings {
                 "adv.capture_audio_hz" => self.capture_audio_hz = v.to_owned(),
                 "adv.capture_audio_channels" => self.capture_audio_channels = v.to_owned(),
                 "adv.capture_audio_bitrate_kbps" => self.capture_audio_bitrate_kbps = v.to_owned(),
+                "adv.tbc_crosstalk" => self.tbc_crosstalk = parse_truthy(v),
+                "adv.tbc_jitter_limit" => self.tbc_jitter_limit = v.to_owned(),
+                "adv.tbc_jitter_strength" => self.tbc_jitter_strength = v.to_owned(),
+                "adv.tbc_jitter_confidence" => self.tbc_jitter_confidence = v.to_owned(),
+                "adv.tbc_chroma_align" => self.tbc_chroma_align = parse_truthy(v),
+                "adv.tbc_chroma_delay_limit" => self.tbc_chroma_delay_limit = v.to_owned(),
+                "adv.tbc_head_switch" => self.tbc_head_switch = parse_truthy(v),
+                "adv.tbc_head_switch_inpaint" => self.tbc_head_switch_inpaint = parse_truthy(v),
+                "adv.tbc_head_switch_max_lines" => self.tbc_head_switch_max_lines = v.to_owned(),
+                "adv.tbc_dropouts" => self.tbc_dropouts = parse_truthy(v),
+                "adv.tbc_dropout_threshold" => self.tbc_dropout_threshold = v.to_owned(),
+                "adv.tbc_dropout_max_run" => self.tbc_dropout_max_run = v.to_owned(),
+                "adv.tbc_temporal_reference" => self.tbc_temporal_reference = parse_truthy(v),
+                "adv.tbc_temporal_motion_limit" => self.tbc_temporal_motion_limit = v.to_owned(),
+                "adv.tbc_workers" => self.tbc_workers = v.to_owned(),
                 "compute.parallel_encodes" => self.parallel_encodes = v.parse::<u32>().ok(),
                 "compute.threads" => self.threads = v.parse::<u32>().ok(),
                 // The cap.* capture rows fold into the unified settings file verbatim; an
@@ -469,6 +531,33 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
         push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
         push_str(&mut out, "adv.capture_audio_bitrate_kbps", &self.capture_audio_bitrate_kbps);
+        if !self.tbc_crosstalk {
+            out.push_str("adv.tbc_crosstalk=false\n");
+        }
+        push_str(&mut out, "adv.tbc_jitter_limit", &self.tbc_jitter_limit);
+        push_str(&mut out, "adv.tbc_jitter_strength", &self.tbc_jitter_strength);
+        push_str(&mut out, "adv.tbc_jitter_confidence", &self.tbc_jitter_confidence);
+        if !self.tbc_chroma_align {
+            out.push_str("adv.tbc_chroma_align=false\n");
+        }
+        push_str(&mut out, "adv.tbc_chroma_delay_limit", &self.tbc_chroma_delay_limit);
+        if !self.tbc_head_switch {
+            out.push_str("adv.tbc_head_switch=false\n");
+        }
+        if !self.tbc_head_switch_inpaint {
+            out.push_str("adv.tbc_head_switch_inpaint=false\n");
+        }
+        push_str(&mut out, "adv.tbc_head_switch_max_lines", &self.tbc_head_switch_max_lines);
+        if !self.tbc_dropouts {
+            out.push_str("adv.tbc_dropouts=false\n");
+        }
+        push_str(&mut out, "adv.tbc_dropout_threshold", &self.tbc_dropout_threshold);
+        push_str(&mut out, "adv.tbc_dropout_max_run", &self.tbc_dropout_max_run);
+        if !self.tbc_temporal_reference {
+            out.push_str("adv.tbc_temporal_reference=false\n");
+        }
+        push_str(&mut out, "adv.tbc_temporal_motion_limit", &self.tbc_temporal_motion_limit);
+        push_str(&mut out, "adv.tbc_workers", &self.tbc_workers);
         out
     }
 }
@@ -1327,6 +1416,172 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+// ---------------------------------------------------------------------------
+// The time-base correction engine
+//
+// Every knob the engine exposes is a runtime setting, resolved through the
+// same chain as every other setting: CLI > env (DISC_TBC_*) > config > GUI >
+// default. None of them carries a ceiling the program invented.
+// ---------------------------------------------------------------------------
+
+fn tbc_switch(key: &str, var: &str, gui: bool, default: bool) -> Resolved<bool> {
+    let cli = get_cli_override(key).map(|(f, v)| (f, parse_truthy(&v)));
+    let env_val = env::var(var).ok();
+    resolve_bool(
+        cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
+        Some((var, env_val)),
+        gui,
+        default,
+    )
+}
+
+fn tbc_number(key: &str, var: &str, gui: &str, default: &str) -> Resolved<String> {
+    let cli = get_cli_override(key);
+    let env_val = env::var(var).ok();
+    resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some((var, env_val)),
+        None,
+        gui,
+        default,
+    )
+}
+
+/// Crosstalk comb filter: separates the luma and chroma crosstalk of the tape.
+/// Priority: CLI > env (DISC_TBC_CROSSTALK) > config.
+pub fn resolve_tbc_crosstalk(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch("tbc_crosstalk", "DISC_TBC_CROSSTALK", extra.tbc_crosstalk, true)
+}
+
+/// Largest horizontal correction the jitter search may apply, in pixels.
+/// Priority: CLI > env (DISC_TBC_JITTER_LIMIT) > config.
+pub fn resolve_tbc_jitter_limit(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number("tbc_jitter_limit", "DISC_TBC_JITTER_LIMIT", &extra.tbc_jitter_limit, "8")
+}
+
+/// Correction strength, a fraction of the measured jitter correction.
+/// Priority: CLI > env (DISC_TBC_JITTER_STRENGTH) > config.
+pub fn resolve_tbc_jitter_strength(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_jitter_strength",
+        "DISC_TBC_JITTER_STRENGTH",
+        &extra.tbc_jitter_strength,
+        "1",
+    )
+}
+
+/// Confidence margin a jitter match has to beat to be accepted.
+/// Priority: CLI > env (DISC_TBC_JITTER_CONFIDENCE) > config.
+pub fn resolve_tbc_jitter_confidence(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_jitter_confidence",
+        "DISC_TBC_JITTER_CONFIDENCE",
+        &extra.tbc_jitter_confidence,
+        "0.05",
+    )
+}
+
+/// Chroma delay alignment against the corrected luma.
+/// Priority: CLI > env (DISC_TBC_CHROMA_ALIGN) > config.
+pub fn resolve_tbc_chroma_align(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch("tbc_chroma_align", "DISC_TBC_CHROMA_ALIGN", extra.tbc_chroma_align, true)
+}
+
+/// Chroma delay search limit, in chroma samples.
+/// Priority: CLI > env (DISC_TBC_CHROMA_DELAY_LIMIT) > config.
+pub fn resolve_tbc_chroma_delay_limit(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_chroma_delay_limit",
+        "DISC_TBC_CHROMA_DELAY_LIMIT",
+        &extra.tbc_chroma_delay_limit,
+        "4",
+    )
+}
+
+/// Head-switch band detection at the field edges.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH) > config.
+pub fn resolve_tbc_head_switch(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch("tbc_head_switch", "DISC_TBC_HEAD_SWITCH", extra.tbc_head_switch, true)
+}
+
+/// Head-switch band inpainting from the lines beside the band.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_INPAINT) > config.
+pub fn resolve_tbc_head_switch_inpaint(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch(
+        "tbc_head_switch_inpaint",
+        "DISC_TBC_HEAD_SWITCH_INPAINT",
+        extra.tbc_head_switch_inpaint,
+        true,
+    )
+}
+
+/// Head-switch band, in rows.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_MAX_LINES) > config.
+pub fn resolve_tbc_head_switch_max_lines(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_head_switch_max_lines",
+        "DISC_TBC_HEAD_SWITCH_MAX_LINES",
+        &extra.tbc_head_switch_max_lines,
+        "16",
+    )
+}
+
+/// Dropout detection and concealment.
+/// Priority: CLI > env (DISC_TBC_DROPOUTS) > config.
+pub fn resolve_tbc_dropouts(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch("tbc_dropouts", "DISC_TBC_DROPOUTS", extra.tbc_dropouts, true)
+}
+
+/// Deviation from the local median that marks a dropout, in code values.
+/// Priority: CLI > env (DISC_TBC_DROPOUT_THRESHOLD) > config.
+pub fn resolve_tbc_dropout_threshold(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_dropout_threshold",
+        "DISC_TBC_DROPOUT_THRESHOLD",
+        &extra.tbc_dropout_threshold,
+        "48",
+    )
+}
+
+/// Longest damaged run replaced, in pixels.
+/// Priority: CLI > env (DISC_TBC_DROPOUT_MAX_RUN) > config.
+pub fn resolve_tbc_dropout_max_run(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_dropout_max_run",
+        "DISC_TBC_DROPOUT_MAX_RUN",
+        &extra.tbc_dropout_max_run,
+        "8",
+    )
+}
+
+/// Temporal reference taken from the previous picture.
+/// Priority: CLI > env (DISC_TBC_TEMPORAL_REFERENCE) > config.
+pub fn resolve_tbc_temporal_reference(extra: &ExtraSettings) -> Resolved<bool> {
+    tbc_switch(
+        "tbc_temporal_reference",
+        "DISC_TBC_TEMPORAL_REFERENCE",
+        extra.tbc_temporal_reference,
+        true,
+    )
+}
+
+/// Motion beyond which the temporal reference is dropped, in code values.
+/// Priority: CLI > env (DISC_TBC_TEMPORAL_MOTION_LIMIT) > config.
+pub fn resolve_tbc_temporal_motion_limit(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number(
+        "tbc_temporal_motion_limit",
+        "DISC_TBC_TEMPORAL_MOTION_LIMIT",
+        &extra.tbc_temporal_motion_limit,
+        "24",
+    )
+}
+
+/// Worker bands for the correction engine. Zero picks the usable core count.
+/// Priority: CLI > env (DISC_TBC_WORKERS) > config.
+pub fn resolve_tbc_workers(extra: &ExtraSettings) -> Resolved<String> {
+    tbc_number("tbc_workers", "DISC_TBC_WORKERS", &extra.tbc_workers, "0")
+}
+
 /// Environment variables and the CLI override store are process-wide; every test that
 /// reads or changes them holds this lock.
 #[cfg(test)]
@@ -1439,6 +1694,21 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            tbc_crosstalk: false,
+            tbc_jitter_limit: "6".into(),
+            tbc_jitter_strength: "0.5".into(),
+            tbc_jitter_confidence: "0.1".into(),
+            tbc_chroma_align: false,
+            tbc_chroma_delay_limit: "3".into(),
+            tbc_head_switch: false,
+            tbc_head_switch_inpaint: false,
+            tbc_head_switch_max_lines: "12".into(),
+            tbc_dropouts: false,
+            tbc_dropout_threshold: "40".into(),
+            tbc_dropout_max_run: "6".into(),
+            tbc_temporal_reference: false,
+            tbc_temporal_motion_limit: "20".into(),
+            tbc_workers: "4".into(),
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -1471,6 +1741,23 @@ mod tests {
         assert_eq!(def.capture_audio_hz, "");
         assert_eq!(def.capture_audio_channels, "");
         assert_eq!(def.capture_audio_bitrate_kbps, "");
+        // The time-base correction rows are additive too: the switches start
+        // on and the numbers start empty, so the engine's own defaults stand.
+        assert!(def.tbc_crosstalk);
+        assert!(def.tbc_chroma_align);
+        assert!(def.tbc_head_switch);
+        assert!(def.tbc_head_switch_inpaint);
+        assert!(def.tbc_dropouts);
+        assert!(def.tbc_temporal_reference);
+        assert_eq!(def.tbc_jitter_limit, "");
+        assert_eq!(def.tbc_jitter_strength, "");
+        assert_eq!(def.tbc_jitter_confidence, "");
+        assert_eq!(def.tbc_chroma_delay_limit, "");
+        assert_eq!(def.tbc_head_switch_max_lines, "");
+        assert_eq!(def.tbc_dropout_threshold, "");
+        assert_eq!(def.tbc_dropout_max_run, "");
+        assert_eq!(def.tbc_temporal_motion_limit, "");
+        assert_eq!(def.tbc_workers, "");
     }
 
     #[test]
@@ -1614,6 +1901,21 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            tbc_crosstalk: true,
+            tbc_jitter_limit: "7".into(),
+            tbc_jitter_strength: "0.75".into(),
+            tbc_jitter_confidence: "0.2".into(),
+            tbc_chroma_align: true,
+            tbc_chroma_delay_limit: "5".into(),
+            tbc_head_switch: true,
+            tbc_head_switch_inpaint: true,
+            tbc_head_switch_max_lines: "20".into(),
+            tbc_dropouts: true,
+            tbc_dropout_threshold: "50".into(),
+            tbc_dropout_max_run: "10".into(),
+            tbc_temporal_reference: true,
+            tbc_temporal_motion_limit: "30".into(),
+            tbc_workers: "2".into(),
         };
 
         // CLI overrides win over GUI & env for every key
@@ -1664,6 +1966,22 @@ mod tests {
         set_cli_override("capture_audio_hz", "--capture-audio-hz", "96000");
         set_cli_override("capture_audio_channels", "--capture-audio-channels", "6");
         set_cli_override("capture_audio_bitrate_kbps", "--capture-audio-bitrate", "320");
+        // The time-base correction knobs answer to the command line too.
+        set_cli_override("tbc_crosstalk", "--tbc-crosstalk", "false");
+        set_cli_override("tbc_jitter_limit", "--tbc-jitter-limit", "12");
+        set_cli_override("tbc_jitter_strength", "--tbc-jitter-strength", "0.25");
+        set_cli_override("tbc_jitter_confidence", "--tbc-jitter-confidence", "0.9");
+        set_cli_override("tbc_chroma_align", "--tbc-chroma-align", "false");
+        set_cli_override("tbc_chroma_delay_limit", "--tbc-chroma-delay-limit", "9");
+        set_cli_override("tbc_head_switch", "--tbc-head-switch", "false");
+        set_cli_override("tbc_head_switch_inpaint", "--tbc-head-switch-inpaint", "false");
+        set_cli_override("tbc_head_switch_max_lines", "--tbc-head-switch-max-lines", "40");
+        set_cli_override("tbc_dropouts", "--tbc-dropouts", "false");
+        set_cli_override("tbc_dropout_threshold", "--tbc-dropout-threshold", "80");
+        set_cli_override("tbc_dropout_max_run", "--tbc-dropout-max-run", "20");
+        set_cli_override("tbc_temporal_reference", "--tbc-temporal-reference", "false");
+        set_cli_override("tbc_temporal_motion_limit", "--tbc-temporal-motion-limit", "60");
+        set_cli_override("tbc_workers", "--tbc-workers", "8");
 
         assert_eq!(resolve_data_dir(&extra).value, PathBuf::from("C:\\cli_data"));
         assert_eq!(resolve_engine("DISC_FFMPEG", &extra).value, "C:\\cli\\enc.exe");
@@ -1723,6 +2041,23 @@ mod tests {
                     .to_string()
             )
         );
+        // The GUI asked for the switches on and the command line asked them
+        // off: the command line wins, and the numbers carry its values.
+        assert!(!resolve_tbc_crosstalk(&extra).value);
+        assert_eq!(resolve_tbc_jitter_limit(&extra).value, "12");
+        assert_eq!(resolve_tbc_jitter_strength(&extra).value, "0.25");
+        assert_eq!(resolve_tbc_jitter_confidence(&extra).value, "0.9");
+        assert!(!resolve_tbc_chroma_align(&extra).value);
+        assert_eq!(resolve_tbc_chroma_delay_limit(&extra).value, "9");
+        assert!(!resolve_tbc_head_switch(&extra).value);
+        assert!(!resolve_tbc_head_switch_inpaint(&extra).value);
+        assert_eq!(resolve_tbc_head_switch_max_lines(&extra).value, "40");
+        assert!(!resolve_tbc_dropouts(&extra).value);
+        assert_eq!(resolve_tbc_dropout_threshold(&extra).value, "80");
+        assert_eq!(resolve_tbc_dropout_max_run(&extra).value, "20");
+        assert!(!resolve_tbc_temporal_reference(&extra).value);
+        assert_eq!(resolve_tbc_temporal_motion_limit(&extra).value, "60");
+        assert_eq!(resolve_tbc_workers(&extra).value, "8");
 
         clear_cli_overrides();
     }

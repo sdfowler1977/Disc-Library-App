@@ -23,6 +23,13 @@
     },
     {
       "expected": [
+        "The time-base setting takes the chosen value and the next pass honours it."
+      ],
+      "id": "acceptance.widget.vhs_restore.time_base_settings_reach_the_engine",
+      "statement": "When a time-base correction setting is changed, the time-base settings the restoration uses change."
+    },
+    {
+      "expected": [
         "The report carries the frame count, the field order and the measured picture and sound values."
       ],
       "id": "acceptance.widget.vhs_restore.restore_reports_the_measured_change",
@@ -68,7 +75,7 @@
     "vhs.restore",
     "vhs.report"
   ],
-  "content_digest": "sha256:07008a49aa20c49da177bb90b95678660d8d3924ec6a8eecee6cc5bfe11260c8",
+  "content_digest": "sha256:f702d66eeaf77fa8d753706d8d9fca02a501ad92dd0163c1ba5946a2dd39cebb",
   "data_contracts": [
     "vhs.report"
   ],
@@ -617,13 +624,713 @@
         "widget_class": "group"
       },
       {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.crosstalk",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_crosstalk",
+              "field": "crosstalk",
+              "label": "Crosstalk comb filter",
+              "summary": "Removes the luma bleed the tape leaves between neighbouring tracks.",
+              "title": "Crosstalk comb filter"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Removes the luma bleed the tape leaves between neighbouring tracks.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Crosstalk comb filter",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "68f04a59-6bda-4cc1-95f7-54b34825c677",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.head_switch",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_head_switch",
+              "field": "head_switch",
+              "label": "Head-switch band correction",
+              "summary": "Repairs the band the tape head leaves at the splice.",
+              "title": "Head-switch band correction"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Repairs the band the tape head leaves at the splice.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Head-switch band correction",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "35fd68aa-6873-4f40-b101-78803acc8bb2",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.head_switch_inpaint",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_head_switch_inpaint",
+              "field": "head_switch_inpaint",
+              "label": "Head-switch inpainting",
+              "summary": "Rebuilds the repaired band from the lines around it.",
+              "title": "Head-switch inpainting"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Rebuilds the repaired band from the lines around it.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Head-switch inpainting",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "13f08bfe-4e53-489a-95c3-68e62cab15e7",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.dropouts",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_dropouts",
+              "field": "dropouts",
+              "label": "Dropout concealment",
+              "summary": "Rebuilds the dropouts the tape loss leaves behind.",
+              "title": "Dropout concealment"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Rebuilds the dropouts the tape loss leaves behind.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Dropout concealment",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "0815e839-13c7-425a-a9ae-3340c3d3ab61",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.temporal_reference",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_temporal_reference",
+              "field": "temporal_reference",
+              "label": "Temporal reference",
+              "summary": "Steadies the picture against the frames around it.",
+              "title": "Temporal reference"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Steadies the picture against the frames around it.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Temporal reference",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "aca1e1a7-9a82-44e8-b95a-3fdbc04d09bf",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.chroma_align",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc_chroma_align",
+              "field": "chroma_align",
+              "label": "Chroma delay alignment",
+              "summary": "Aligns the colour delay of each line with its luma.",
+              "title": "Chroma delay alignment"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Aligns the colour delay of each line with its luma.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Chroma delay alignment",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "9918d14c-4565-495c-a0ea-209422c148d4",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.jitter_limit",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 6,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-jitter-limit",
+              "command": "set_tbc_jitter_limit",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "8",
+              "enabled": true,
+              "env_var": "DISC_TBC_JITTER_LIMIT",
+              "field": "jitter_limit",
+              "label": "Jitter search limit",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The widest horizontal correction the time-base stage may apply, in pixels.",
+              "title": "Jitter search limit",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The widest horizontal correction the time-base stage may apply, in pixels.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Jitter search limit",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "74bedd9b-aa74-4c5e-b275-a01385d09ab0",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.jitter_strength",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 7,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-jitter-strength",
+              "command": "set_tbc_jitter_strength",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "1",
+              "enabled": true,
+              "env_var": "DISC_TBC_JITTER_STRENGTH",
+              "field": "jitter_strength",
+              "label": "Jitter correction strength",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The fraction of the measured jitter the stage corrects.",
+              "title": "Jitter correction strength",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The fraction of the measured jitter the stage corrects.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Jitter correction strength",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "765fb59a-f52e-45d0-8134-f579d8a9b88f",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.jitter_confidence",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-jitter-confidence",
+              "command": "set_tbc_jitter_confidence",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "0.05",
+              "enabled": true,
+              "env_var": "DISC_TBC_JITTER_CONFIDENCE",
+              "field": "jitter_confidence",
+              "label": "Jitter confidence margin",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The confidence a jitter match must carry to be trusted.",
+              "title": "Jitter confidence margin",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The confidence a jitter match must carry to be trusted.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Jitter confidence margin",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "e94b79d0-bde2-44b0-990a-44240ff28dff",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.chroma_delay_limit",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 9,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-chroma-delay-limit",
+              "command": "set_tbc_chroma_delay_limit",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "4",
+              "enabled": true,
+              "env_var": "DISC_TBC_CHROMA_DELAY_LIMIT",
+              "field": "chroma_delay_limit",
+              "label": "Chroma delay limit",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The widest colour delay the stage may correct, in lines.",
+              "title": "Chroma delay limit",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The widest colour delay the stage may correct, in lines.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Chroma delay limit",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "af62d859-0c16-4235-b3da-31233e59b44d",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.head_switch_max_lines",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 10,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-head-switch-max-lines",
+              "command": "set_tbc_head_switch_max_lines",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "16",
+              "enabled": true,
+              "env_var": "DISC_TBC_HEAD_SWITCH_MAX_LINES",
+              "field": "head_switch_max_lines",
+              "label": "Head-switch band size",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The widest head-switch band the stage repairs, in rows.",
+              "title": "Head-switch band size",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The widest head-switch band the stage repairs, in rows.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Head-switch band size",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "eea74ac9-b2b5-49ec-af9b-b56cc3f0a3b6",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.dropout_threshold",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 11,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-dropout-threshold",
+              "command": "set_tbc_dropout_threshold",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "48",
+              "enabled": true,
+              "env_var": "DISC_TBC_DROPOUT_THRESHOLD",
+              "field": "dropout_threshold",
+              "label": "Dropout threshold",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The deviation, in code values, that marks a dropout sample.",
+              "title": "Dropout threshold",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The deviation, in code values, that marks a dropout sample.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Dropout threshold",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7766272d-3541-42b1-ad59-3a0ad3ad35de",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.dropout_max_run",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 12,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-dropout-max-run",
+              "command": "set_tbc_dropout_max_run",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "8",
+              "enabled": true,
+              "env_var": "DISC_TBC_DROPOUT_MAX_RUN",
+              "field": "dropout_max_run",
+              "label": "Dropout run limit",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The longest dropout run the stage conceals, in rows.",
+              "title": "Dropout run limit",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The longest dropout run the stage conceals, in rows.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Dropout run limit",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "722589ea-53ec-4816-aeab-a4aba0d0f265",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.temporal_motion_limit",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 13,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-temporal-motion-limit",
+              "command": "set_tbc_temporal_motion_limit",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "24",
+              "enabled": true,
+              "env_var": "DISC_TBC_TEMPORAL_MOTION_LIMIT",
+              "field": "temporal_motion_limit",
+              "label": "Static-scene motion limit",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The motion, in code values, that still counts as a static scene.",
+              "title": "Static-scene motion limit",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The motion, in code values, that still counts as a static scene.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Static-scene motion limit",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "19a17369-4928-4abd-8052-c476bb7d8559",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.time_base.workers",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 14,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "cli_flag": "--tbc-workers",
+              "command": "set_tbc_workers",
+              "config_line": "settings",
+              "control": "text_field",
+              "default": "0",
+              "enabled": true,
+              "env_var": "DISC_TBC_WORKERS",
+              "field": "workers",
+              "label": "Time-base workers",
+              "priority": "command line > environment > config file > interface",
+              "sources": [
+                "command line",
+                "environment",
+                "config file",
+                "interface"
+              ],
+              "summary": "The worker bands the time-base stage runs on; zero picks the core count.",
+              "title": "Time-base workers",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "The worker bands the time-base stage runs on; zero picks the core count.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Time-base workers",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "45d4a071-045a-41b6-af69-901e5271df42",
+            "type": "component.v3.control.text_field",
+            "widget_class": "text_field"
+          }
+        ],
+        "id": "content.disc-library.vhs_restore.time_base",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 622,
+          "minimum_width_dip": 220,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "label": "Time-base correction",
+          "title": "Time-base correction"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The tape timing defects the time-base correction repairs.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Time-base correction",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "280d991d-fa2f-4644-ad8b-afc0eb2e08bd",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
         "children": [],
         "id": "status.disc-library.vhs_restore.report",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 48,
           "minimum_width_dip": 320,
-          "order": 4,
+          "order": 5,
           "overflow": "clip",
           "placement": "fill",
           "slot": "status",
@@ -636,7 +1343,8 @@
             "field_order",
             "before",
             "after",
-            "advised"
+            "advised",
+            "tbc"
           ],
           "format": "labelled_values",
           "label": "Restoration report",
@@ -666,7 +1374,7 @@
           "container_queries": "required",
           "minimum_height_dip": 30,
           "minimum_width_dip": 96,
-          "order": 5,
+          "order": 6,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",
@@ -699,7 +1407,7 @@
           "container_queries": "required",
           "minimum_height_dip": 30,
           "minimum_width_dip": 110,
-          "order": 6,
+          "order": 7,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",

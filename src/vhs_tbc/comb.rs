@@ -265,15 +265,18 @@ fn evidence_pass(
     (count, sum)
 }
 
-/// The number of worker bands the plane passes use.
+/// The number of worker bands the plane passes use. Zero asks the machine. The
+/// requested count and the core count are the caller's runtime configuration:
+/// neither carries an artificial ceiling, and the only bound is the picture
+/// itself — one band per row at most.
 fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
-        return requested.clamp(1, 64);
+        return requested.max(1);
     }
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    cores.clamp(1, 64).min(rows.max(1))
+    cores.max(1).min(rows.max(1))
 }
 
 /// Separate the rows `[first, last)` of one plane into the band slice of the
@@ -405,11 +408,15 @@ pub fn separate(
     );
     let prepared = kernel(period, settings);
     let pixels = width * (height - 1);
-    let (evidence, amplitude_sum) = evidence_pass(plane, width, height, &prepared);
+    // The before condition is taken through the one instrument the report
+    // carries, so the measurement the separation is judged by has a single
+    // definition.
+    let before = dot_crawl_energy(plane, width, height, period, settings);
+    let (evidence, _) = evidence_pass(plane, width, height, &prepared);
     let threshold = (settings.dirty_fraction * pixels as f64).ceil() as usize;
     let mut metrics = Metrics {
         backed_off: evidence < threshold,
-        before: amplitude_sum / (256 * prepared.taps) as f64 / pixels as f64,
+        before,
         ..Default::default()
     };
     if metrics.backed_off {
