@@ -114,6 +114,12 @@ mod dvd_navigator;
 mod scene_transitions;
 #[allow(dead_code)]
 mod dazzle_studio_mixer_widgets;
+#[allow(dead_code)]
+mod motion_graphics;
+#[allow(dead_code)]
+mod audio_restoration;
+#[allow(dead_code)]
+mod render_queue;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
