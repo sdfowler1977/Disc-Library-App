@@ -1,6 +1,6 @@
 //! The rolling replay buffer behind instant clip saving in both capture modes.
 //!
-//! A capture - the Basic mode recording what plays, the Advanced mode
+//! A capture - the Basic mode recording what plays, the Professional mode
 //! compositing a scene - feeds its encoded packets into one bounded ring:
 //! the configuration packet, the key frames, the differences between them
 //! and the audio blocks. The ring keeps the newest window of the stream
@@ -96,23 +96,44 @@ pub struct ReplayPacket {
 pub enum CaptureMode {
     /// The Basic mode: hands-free recording of what plays.
     Basic,
-    /// The Advanced mode: the scene compositor and its outputs.
-    Advanced,
+    /// The Professional mode: the scene compositor and its outputs.
+    Professional,
 }
 
 impl CaptureMode {
     /// The label the product shows for the mode. The Capture tab offers a
-    /// Basic and an Advanced button, and the label names the button.
+    /// Basic and a Professional button, and the label names the button.
     pub fn label(self) -> &'static str {
         match self {
             CaptureMode::Basic => "Basic",
-            CaptureMode::Advanced => "Advanced",
+            CaptureMode::Professional => "Professional",
+        }
+    }
+
+    /// The value a saved configuration carries for the mode.
+    pub fn saved_value(self) -> &'static str {
+        match self {
+            CaptureMode::Basic => "basic",
+            CaptureMode::Professional => "professional",
+        }
+    }
+
+    /// The mode a saved configuration value selects, or None for a value
+    /// outside the set. A configuration saved before the mode was renamed
+    /// carries `advanced`; that value migrates to Professional seamlessly
+    /// and the product writes `professional` from that point on. The
+    /// migration map is the only place the retired token remains.
+    pub fn from_saved_value(value: &str) -> Option<CaptureMode> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "basic" => Some(CaptureMode::Basic),
+            "professional" | "advanced" => Some(CaptureMode::Professional),
+            _ => None,
         }
     }
 
     /// Every mode, in the order the product offers them.
     pub fn all() -> [CaptureMode; 2] {
-        [CaptureMode::Basic, CaptureMode::Advanced]
+        [CaptureMode::Basic, CaptureMode::Professional]
     }
 }
 
@@ -827,13 +848,13 @@ mod tests {
             ReplayConfig::new(CaptureMode::Basic, 0, 1024).unwrap_err(),
             ReplayError::ZeroRetention
         );
-        assert!(ReplayConfig::new(CaptureMode::Advanced, 0, 1024).is_err());
+        assert!(ReplayConfig::new(CaptureMode::Professional, 0, 1024).is_err());
     }
 
     #[test]
     fn a_zero_byte_budget_is_refused() {
         assert!(ReplayConfig::new(CaptureMode::Basic, 1000, 0).is_err());
-        assert!(ReplayConfig::new(CaptureMode::Advanced, 1000, 0).is_err());
+        assert!(ReplayConfig::new(CaptureMode::Professional, 1000, 0).is_err());
     }
 
     #[test]
@@ -842,17 +863,44 @@ mod tests {
         assert_eq!(config.mode(), CaptureMode::Basic);
         assert!(config.retention_ms() > 0);
         assert!(config.budget_bytes() > 0);
-        let advanced = ReplayConfig::default_for(CaptureMode::Advanced);
-        assert_eq!(advanced.mode(), CaptureMode::Advanced);
-        assert_eq!(advanced.retention_ms(), config.retention_ms());
-        assert_eq!(advanced.budget_bytes(), config.budget_bytes());
+        let professional = ReplayConfig::default_for(CaptureMode::Professional);
+        assert_eq!(professional.mode(), CaptureMode::Professional);
+        assert_eq!(professional.retention_ms(), config.retention_ms());
+        assert_eq!(professional.budget_bytes(), config.budget_bytes());
     }
 
     #[test]
     fn the_modes_carry_their_labels() {
         assert_eq!(CaptureMode::Basic.label(), "Basic");
-        assert_eq!(CaptureMode::Advanced.label(), "Advanced");
-        assert_eq!(CaptureMode::all(), [CaptureMode::Basic, CaptureMode::Advanced]);
+        assert_eq!(CaptureMode::Professional.label(), "Professional");
+        assert_eq!(CaptureMode::all(), [CaptureMode::Basic, CaptureMode::Professional]);
+    }
+
+    #[test]
+    fn a_saved_value_migrates_seamlessly() {
+        // The value a saved configuration carries for each mode.
+        assert_eq!(CaptureMode::Basic.saved_value(), "basic");
+        assert_eq!(CaptureMode::Professional.saved_value(), "professional");
+        // Every mode resolves from the value it writes.
+        for mode in CaptureMode::all() {
+            assert_eq!(
+                CaptureMode::from_saved_value(mode.saved_value()),
+                Some(mode)
+            );
+        }
+        // The retired value migrates to Professional, whatever its case or
+        // the whitespace around it.
+        assert_eq!(
+            CaptureMode::from_saved_value("advanced"),
+            Some(CaptureMode::Professional)
+        );
+        assert_eq!(
+            CaptureMode::from_saved_value("  Advanced  "),
+            Some(CaptureMode::Professional)
+        );
+        // A value outside the set selects no mode.
+        assert_eq!(CaptureMode::from_saved_value(""), None);
+        assert_eq!(CaptureMode::from_saved_value("studio"), None);
     }
 
     #[test]
@@ -1169,7 +1217,7 @@ mod tests {
         assert!(ring.is_empty());
         // A full flush over a ring that began mid-group hands over the
         // headless lead-in and reports it.
-        let mut ring = buffer(CaptureMode::Advanced, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Professional, 60_000, 1 << 20);
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 66, 10)).unwrap();
         let clip = ring.flush_all();
@@ -1234,14 +1282,14 @@ mod tests {
         assert_eq!(clips[0].duration_ms, clips[1].duration_ms);
         assert_eq!(clips[0].byte_count, clips[1].byte_count);
         assert_eq!(clips[0].mode, CaptureMode::Basic);
-        assert_eq!(clips[1].mode, CaptureMode::Advanced);
+        assert_eq!(clips[1].mode, CaptureMode::Professional);
     }
 
     #[test]
     fn inspection_reports_the_buffer_truthfully() {
-        let mut ring = buffer(CaptureMode::Advanced, 2_000, 1_000);
+        let mut ring = buffer(CaptureMode::Professional, 2_000, 1_000);
         assert_eq!(ring.inspect(), ReplayWindow {
-            mode: CaptureMode::Advanced,
+            mode: CaptureMode::Professional,
             packet_count: 0,
             resident_bytes: 0,
             budget_bytes: 1_000,
