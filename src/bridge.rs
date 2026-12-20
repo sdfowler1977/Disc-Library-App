@@ -223,7 +223,7 @@ fn save_profile(profile: &EncodeProfile) -> R<()> {
 
 impl StudioState {
     fn load() -> Self {
-        let config = ReplayConfig::default_for(CaptureMode::Advanced);
+        let config = ReplayConfig::default_for(CaptureMode::Professional);
         Self {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
             settings: EngineSettings::load(),
@@ -738,7 +738,7 @@ impl Studio {
         // retained packets move to the larger ring untouched.
         let grown = if st.replay_config.retention_ms() < window_ms {
             let drained = st.replay.flush_all();
-            let config = ReplayConfig::new(CaptureMode::Advanced, window_ms, DEFAULT_BUDGET_BYTES)
+            let config = ReplayConfig::new(CaptureMode::Professional, window_ms, DEFAULT_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?;
             let mut ring = ReplayBuffer::new(config);
             for packet in drained.packets {
