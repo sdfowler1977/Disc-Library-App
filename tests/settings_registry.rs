@@ -1,0 +1,758 @@
+//! The mode-aware settings registry: the layers, the bounds, the proposals,
+//! the audit and the saved document.
+
+#[path = "../src/settings_registry.rs"]
+mod settings_registry;
+
+use serde_json::{json, Value};
+use settings_registry::{
+    built_in_descriptors, cli_dispatch, rpc_dispatch, AuditFinding, CliOutcome, Mode, Origin,
+    Rule, SettingDescriptor, SettingValue, SettingsRegistry, Unit, UpperBound, ValueType,
+    ASSISTANT_KEY, MODE_KEY,
+};
+
+/// A key that only the basic mode shows and that no preset holds, so every
+/// layer of it can be walked one after another.
+const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn the_layers_are_walked_from_the_highest_to_the_lowest() {
+    let mut registry = SettingsRegistry::new();
+
+    // The built-in default is where the setting starts.
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 12);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::BuiltInDefault
+    );
+
+    // A saved profile sits above the built-in default.
+    registry
+        .set_profile(LAYER_KEY, SettingValue::Int(20))
+        .unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 20);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::Profile
+    );
+
+    // The preset of the running mode sits above the profile.
+    registry
+        .set(LAYER_KEY, SettingValue::Int(30), Origin::ModePreset)
+        .unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 30);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::ModePreset
+    );
+
+    // A recommendation the program worked out sits above the preset.
+    registry
+        .set_recommendation(LAYER_KEY, SettingValue::Int(40))
+        .unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 40);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::DeterministicRecommendation
+    );
+
+    // A user override sits above the recommendation.
+    registry
+        .set_user(LAYER_KEY, SettingValue::Int(50))
+        .unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 50);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::UserOverride
+    );
+
+    // A value from the command line or a served session sits above all of
+    // them.
+    registry
+        .set_session(LAYER_KEY, SettingValue::Int(60))
+        .unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 60);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::CliOrServeSession
+    );
+
+    // The order of the origins is the order of the layers.
+    assert!(Origin::BuiltInDefault < Origin::Profile);
+    assert!(Origin::Profile < Origin::ModePreset);
+    assert!(Origin::ModePreset < Origin::DeterministicRecommendation);
+    assert!(Origin::DeterministicRecommendation < Origin::AiProposal);
+    assert!(Origin::AiProposal < Origin::UserOverride);
+    assert!(Origin::UserOverride < Origin::CliOrServeSession);
+}
+
+#[test]
+fn a_saved_professional_mode_is_read_as_the_professional_mode() {
+    // The earlier builds saved the professional mode under another name.
+    let legacy = r#"{"capture_mode": "advanced"}"#;
+    let registry = SettingsRegistry::from_json(legacy).unwrap();
+    assert_eq!(registry.mode(), Mode::Professional);
+    assert_eq!(registry.get_text(MODE_KEY).unwrap(), "professional");
+
+    // The name the earlier builds saved for the setting itself is read as
+    // the name the registry uses now.
+    let legacy = r#"{"capture_mode": "advanced", "overrides": {"cap.adv.video_kbps": 24000}}"#;
+    let registry = SettingsRegistry::from_json(legacy).unwrap();
+    assert_eq!(registry.mode(), Mode::Professional);
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+    assert_eq!(
+        registry.get_with_origin("cap.pro.video_kbps").unwrap().1,
+        Origin::UserOverride
+    );
+
+    // The name the earlier builds saved for the setting itself is read as
+    // the name the registry uses now.
+    let legacy = r#"{"adv.capture_mode": "advanced"}"#;
+    let registry = SettingsRegistry::from_json(legacy).unwrap();
+    assert_eq!(registry.mode(), Mode::Professional);
+}
+
+#[test]
+fn the_mode_is_stored_in_the_name_the_registry_uses_now() {
+    let mut registry = SettingsRegistry::new();
+
+    // The name the earlier builds saved is read as the professional mode and
+    // is kept in the name the registry uses now.
+    registry
+        .set_user(MODE_KEY, SettingValue::Text("advanced".to_owned()))
+        .unwrap();
+    assert_eq!(registry.mode(), Mode::Professional);
+    assert_eq!(registry.get_text(MODE_KEY).unwrap(), "professional");
+    assert!(!registry.to_json_string().contains("advanced"));
+
+    // A mode the program does not know is refused.
+    let refused = registry.set_user(MODE_KEY, SettingValue::Text("cinema".to_owned()));
+    assert!(refused.is_err());
+    assert_eq!(registry.mode(), Mode::Professional);
+
+    // The running mode cannot be set by a mode preset.
+    let refused = registry.set(
+        MODE_KEY,
+        SettingValue::Text("basic".to_owned()),
+        Origin::ModePreset,
+    );
+    assert!(refused.is_err());
+    assert_eq!(registry.mode(), Mode::Professional);
+}
+
+#[test]
+fn the_legacy_document_survives_a_round_trip() {
+    let legacy = r#"{"capture_mode": "advanced"}"#;
+    let registry = SettingsRegistry::from_json(legacy).unwrap();
+    assert_eq!(registry.mode(), Mode::Professional);
+
+    let saved = registry.to_json_string();
+    assert!(
+        saved.contains("professional"),
+        "the saved document must carry the mode it read: {saved}"
+    );
+    assert!(
+        !saved.contains("advanced"),
+        "the saved document must carry the name the registry uses now: {saved}"
+    );
+
+    let again = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(again.mode(), Mode::Professional);
+    assert_eq!(again.to_json_string(), saved);
+}
+
+#[test]
+fn the_built_in_defaults_are_the_starting_values() {
+    let registry = SettingsRegistry::new();
+
+    // The values the product shipped with are the values a setting starts
+    // from. They are not locked: a layer above them moves them.
+    assert_eq!(registry.get_int("cap.basic.fps").unwrap(), 30);
+    assert_eq!(registry.get_bool("cap.basic.auto_start").unwrap(), true);
+    assert_eq!(registry.get_bool("hotkeys.suppress_from_source").unwrap(), true);
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 8000);
+    assert_eq!(registry.get_int("cap.pro.audio_kbps").unwrap(), 192);
+    assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 1080);
+    assert_eq!(registry.get_int("enc.target_height").unwrap(), 1080);
+    assert_eq!(registry.get_bool("enc.hardware").unwrap(), true);
+    assert_eq!(registry.get_text("enc.device").unwrap(), "cpu");
+    assert_eq!(registry.get_bool("enc.force_software").unwrap(), false);
+    assert_eq!(registry.get_bool("enc.auto_start").unwrap(), false);
+    assert_eq!(registry.get_bool("enc.sequential").unwrap(), false);
+    assert_eq!(registry.get_bool("disc.eject_after").unwrap(), false);
+    assert_eq!(registry.get_bool("upscale.denoise").unwrap(), false);
+    assert_eq!(registry.get_bool("upscale.sharpen").unwrap(), true);
+    assert_eq!(registry.get_text("upscale.interpolation").unwrap(), "lanczos");
+    assert_eq!(registry.get_text("restore.rate").unwrap(), "normal");
+    assert_eq!(registry.get_text("restore.texture").unwrap(), "off");
+    assert_eq!(registry.get_int("replay.retention_ms").unwrap(), 30000);
+    assert_eq!(registry.get_int("replay.budget_bytes").unwrap(), 268435456);
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18767);
+    assert_eq!(registry.get_float("audio.target_lufs").unwrap(), -23.0);
+    assert_eq!(registry.get_float("audio.ceiling_db").unwrap(), -1.0);
+
+    // The assistant is switched off, so it proposes nothing.
+    assert_eq!(registry.get_bool(ASSISTANT_KEY).unwrap(), false);
+    assert!(!registry.assistant_enabled());
+
+    // A document that says nothing else leaves every setting at its
+    // built-in default.
+    let registry = SettingsRegistry::from_json(r#"{"capture_mode": "advanced"}"#).unwrap();
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 8000);
+    assert_eq!(
+        registry.get_with_origin("cap.pro.video_kbps").unwrap().1,
+        Origin::BuiltInDefault
+    );
+}
+
+#[test]
+fn a_large_picture_a_high_rate_and_a_wide_rate_are_accepted() {
+    let mut registry = SettingsRegistry::new();
+    registry.set_mode(Mode::Professional);
+
+    // A picture eight times as wide as the delivered one, a rate of two
+    // hundred and forty frames a second and a rate of five hundred megabits
+    // a second are all values the hardware can carry.
+    registry
+        .set_user("cap.pro.output_height", SettingValue::Int(4320))
+        .unwrap();
+    registry
+        .set_user("cap.pro.upscale_height", SettingValue::Int(4320))
+        .unwrap();
+    registry
+        .set_user("cap.pro.fps", SettingValue::Int(240))
+        .unwrap();
+    registry
+        .set_user("cap.pro.video_kbps", SettingValue::Int(500000))
+        .unwrap();
+
+    assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 4320);
+    assert_eq!(registry.get_int("cap.pro.upscale_height").unwrap(), 4320);
+    assert_eq!(registry.get_int("cap.pro.fps").unwrap(), 240);
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 500000);
+
+    // Nothing in the inventory holds a ceiling that would have refused them.
+    for descriptor in registry.descriptors() {
+        match &descriptor.upper_bound {
+            UpperBound::Unbounded => {}
+            UpperBound::ProtocolMaximum { value, protocol } => {
+                assert!(
+                    descriptor.rule == Rule::Port,
+                    "{}: a protocol bound belongs to a port: {protocol}",
+                    descriptor.key
+                );
+                assert_eq!(value.as_int(), Some(65535));
+            }
+            UpperBound::PhysicalMaximum { .. } => {}
+            UpperBound::Artificial { .. } => panic!(
+                "{}: the setting carries a ceiling the program invented",
+                descriptor.key
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_zero_or_an_odd_picture_size_is_refused_and_the_value_is_untouched() {
+    let mut registry = SettingsRegistry::new();
+    registry.set_mode(Mode::Professional);
+    registry
+        .set_user("cap.pro.output_height", SettingValue::Int(2160))
+        .unwrap();
+
+    // A picture size of zero is refused, and the reason says why.
+    let refused = registry.set_user("cap.pro.output_height", SettingValue::Int(0));
+    let reason = refused.unwrap_err().to_string();
+    assert!(
+        reason.contains("larger than zero"),
+        "the refusal must say what is wrong: {reason}"
+    );
+    assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 2160);
+
+    // A picture size that is not even is refused, because the frame is
+    // carried on a 4:2:0 grid.
+    let refused = registry.set_user("cap.pro.output_height", SettingValue::Int(2161));
+    let reason = refused.unwrap_err().to_string();
+    assert!(
+        reason.contains("even"),
+        "the refusal must say what is wrong: {reason}"
+    );
+    assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 2160);
+
+    // The value is never quietly replaced by a smaller one.
+    assert_eq!(registry.get_int("cap.pro.output_height").unwrap(), 2160);
+    assert_eq!(
+        registry.get_with_origin("cap.pro.output_height").unwrap().1,
+        Origin::UserOverride
+    );
+}
+
+#[test]
+fn a_port_outside_the_transport_range_is_refused() {
+    let mut registry = SettingsRegistry::new();
+
+    assert!(registry
+        .set_user("daemon.serve_port", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("daemon.serve_port", SettingValue::Int(65536))
+        .is_err());
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18767);
+
+    // The ends of the range the transport allows are taken.
+    registry
+        .set_user("daemon.serve_port", SettingValue::Int(1))
+        .unwrap();
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 1);
+    registry
+        .set_user("daemon.serve_port", SettingValue::Int(65535))
+        .unwrap();
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 65535);
+}
+
+#[test]
+fn no_setting_carries_an_invented_ceiling_and_no_key_is_dead() {
+    let registry = SettingsRegistry::new();
+    let findings = registry.audit();
+    assert!(
+        findings.is_empty(),
+        "the shipped inventory must be clean: {findings:?}"
+    );
+
+    // Every setting is read by at least one reader.
+    for descriptor in registry.descriptors() {
+        assert!(
+            descriptor.reader_count > 0,
+            "{}: the setting is read by nobody",
+            descriptor.key
+        );
+    }
+
+    // Every setting carries a descriptor with the pieces the audit reads.
+    for descriptor in registry.descriptors() {
+        assert!(!descriptor.key.is_empty());
+        assert!(!descriptor.label.is_empty());
+        assert!(!descriptor.visible_modes.is_empty());
+    }
+}
+
+#[test]
+fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
+    let mut descriptors = built_in_descriptors();
+    descriptors.push(SettingDescriptor {
+        key: "test.dead_key",
+        label: "A setting nobody reads",
+        kind: ValueType::Bool,
+        unit: Unit::None,
+        default: SettingValue::Bool(false),
+        rule: Rule::Boolean,
+        visible_modes: &[Mode::Basic, Mode::Professional],
+        reader_count: 0,
+        upper_bound: UpperBound::Unbounded,
+    });
+    descriptors.push(SettingDescriptor {
+        key: "test.invented_ceiling",
+        label: "A setting with a ceiling the program invented",
+        kind: ValueType::Int,
+        unit: Unit::Level,
+        default: SettingValue::Int(10),
+        rule: Rule::Positive,
+        visible_modes: &[Mode::Basic, Mode::Professional],
+        reader_count: 1,
+        upper_bound: UpperBound::Artificial {
+            value: SettingValue::Int(100),
+        },
+    });
+    let registry = SettingsRegistry::with_descriptors(descriptors);
+
+    let findings = registry.audit();
+    let dead: Vec<&AuditFinding> = findings
+        .iter()
+        .filter(|f| f.key == "test.dead_key")
+        .collect();
+    assert_eq!(dead.len(), 1, "the dead key must be reported: {findings:?}");
+    assert!(dead[0].reason.contains("no reader"));
+
+    let ceiling: Vec<&AuditFinding> = findings
+        .iter()
+        .filter(|f| f.key == "test.invented_ceiling")
+        .collect();
+    assert_eq!(ceiling.len(), 1, "the ceiling must be reported: {findings:?}");
+    assert!(ceiling[0].reason.contains("invented"));
+}
+
+#[test]
+fn a_proposal_is_never_the_value_the_program_runs_with() {
+    let mut registry = SettingsRegistry::new();
+    registry.set_user(ASSISTANT_KEY, SettingValue::Bool(true)).unwrap();
+    registry
+        .set_user(LAYER_KEY, SettingValue::Int(40))
+        .unwrap();
+
+    // A proposal is staged, and the value the program runs with does not
+    // move.
+    registry
+        .stage_ai_proposal(LAYER_KEY, SettingValue::Int(99))
+        .unwrap();
+    assert_eq!(registry.staged_proposals().len(), 1);
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 40);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::UserOverride
+    );
+
+    // No key is ever read from the proposal layer.
+    for key in registry.staged_proposals().keys() {
+        let origin = registry.get_with_origin(key).unwrap().1;
+        assert_ne!(origin, Origin::AiProposal, "{key} was read from a proposal");
+    }
+
+    // The proposal does not outrank a recommendation either.
+    registry
+        .set_recommendation("cap.basic.black_level", SettingValue::Int(50))
+        .unwrap();
+    registry
+        .stage_ai_proposal("cap.basic.black_level", SettingValue::Int(99))
+        .unwrap();
+    assert_eq!(registry.get_int("cap.basic.black_level").unwrap(), 50);
+    assert_eq!(
+        registry.get_with_origin("cap.basic.black_level").unwrap().1,
+        Origin::DeterministicRecommendation
+    );
+
+    // Only when the user accepts the proposal does it become the value the
+    // program runs with, and it becomes a user override.
+    registry.accept_ai_proposal(LAYER_KEY).unwrap();
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 99);
+    assert_eq!(
+        registry.get_with_origin(LAYER_KEY).unwrap().1,
+        Origin::UserOverride
+    );
+    assert!(!registry.staged_proposals().contains_key(LAYER_KEY));
+
+    // The other proposal is untouched: accepting one proposal accepts that
+    // one only.
+    assert!(registry.staged_proposals().contains_key("cap.basic.black_level"));
+}
+
+#[test]
+fn a_proposal_is_refused_while_the_assistant_is_off() {
+    let mut registry = SettingsRegistry::new();
+
+    // The assistant is switched off, so it may propose nothing.
+    let refused = registry.stage_ai_proposal(LAYER_KEY, SettingValue::Int(99));
+    assert!(refused.is_err(), "the proposal must be refused");
+    let reason = refused.unwrap_err().to_string();
+    assert!(
+        reason.contains("switched off"),
+        "the refusal must say why: {reason}"
+    );
+    assert!(registry.staged_proposals().is_empty());
+
+    // A proposal cannot be written into a layer either.
+    assert!(registry
+        .set(LAYER_KEY, SettingValue::Int(99), Origin::AiProposal)
+        .is_err());
+}
+
+#[test]
+fn a_setting_of_the_other_mode_is_refused() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.mode(), Mode::Basic);
+
+    // The professional settings are not shown while the basic mode runs.
+    let refused = registry.set_user("cap.pro.video_kbps", SettingValue::Int(24000));
+    let reason = refused.unwrap_err().to_string();
+    assert!(
+        reason.contains("Professional"),
+        "the refusal must name the mode that owns the setting: {reason}"
+    );
+
+    // In the professional mode they are.
+    registry.set_mode(Mode::Professional);
+    registry
+        .set_user("cap.pro.video_kbps", SettingValue::Int(24000))
+        .unwrap();
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+
+    // The basic settings are then the ones that are refused.
+    assert!(registry
+        .set_user("cap.basic.motion_threshold", SettingValue::Int(20))
+        .is_err());
+}
+
+#[test]
+fn the_document_holds_the_registry_and_nothing_about_the_person() {
+    let registry = SettingsRegistry::new();
+    let document = registry.to_json_string();
+
+    // The document holds the mode, the profile, the overrides and the
+    // proposals, and nothing else.
+    let parsed: Value = serde_json::from_str(&document).unwrap();
+    let object = parsed.as_object().unwrap();
+    let mut names: Vec<String> = object.keys().cloned().collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "mode".to_owned(),
+            "overrides".to_owned(),
+            "profile".to_owned(),
+            "proposals".to_owned(),
+        ]
+    );
+
+    // Nothing about the person or the machine is written.
+    for name in ["USER", "USERNAME", "LOGNAME", "HOME"] {
+        if let Ok(value) = std::env::var(name) {
+            if value.is_empty() {
+                continue;
+            }
+            assert!(
+                !document.contains(&value),
+                "the document must not carry {name}: {document}"
+            );
+        }
+    }
+
+    // Every key the document holds is a setting the inventory knows.
+    for section in ["profile", "overrides", "proposals"] {
+        let values = object[section].as_object().unwrap();
+        for key in values.keys() {
+            assert!(
+                registry.descriptor(key).is_some(),
+                "{section} holds {key}, which the inventory does not know"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_document_survives_a_save_and_a_load() {
+    let mut registry = SettingsRegistry::new();
+    registry.set_mode(Mode::Professional);
+    registry
+        .set_user("cap.pro.video_kbps", SettingValue::Int(24000))
+        .unwrap();
+    registry
+        .set_user("cap.pro.fps", SettingValue::Int(60))
+        .unwrap();
+    registry
+        .set_profile("enc.sequential", SettingValue::Bool(true))
+        .unwrap();
+    registry.set_user(ASSISTANT_KEY, SettingValue::Bool(true)).unwrap();
+    registry
+        .stage_ai_proposal("cap.pro.output_height", SettingValue::Int(2160))
+        .unwrap();
+
+    let document = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&document).unwrap();
+
+    assert_eq!(loaded.mode(), Mode::Professional);
+    assert_eq!(loaded.get_int("cap.pro.video_kbps").unwrap(), 24000);
+    assert_eq!(loaded.get_int("cap.pro.fps").unwrap(), 60);
+    assert_eq!(loaded.get_bool("enc.sequential").unwrap(), true);
+    assert_eq!(
+        loaded.get_with_origin("enc.sequential").unwrap().1,
+        Origin::Profile
+    );
+    assert_eq!(loaded.get_bool(ASSISTANT_KEY).unwrap(), true);
+    assert_eq!(loaded.staged_proposals().len(), 1);
+
+    // The preset of the running mode sits above a saved profile, so a
+    // profile that names a setting the mode also names does not move it.
+    registry
+        .set_profile("enc.target_height", SettingValue::Int(2160))
+        .unwrap();
+    assert_eq!(registry.get_int("enc.target_height").unwrap(), 1080);
+    assert_eq!(
+        registry.get_with_origin("enc.target_height").unwrap().1,
+        Origin::ModePreset
+    );
+
+    // The loaded document reads the same way as the one it was loaded from.
+    assert_eq!(loaded.to_json_string(), document);
+
+    // A value that breaks its rule is refused when the document is read.
+    let broken = r#"{"overrides": {"cap.pro.output_height": 1081}}"#;
+    assert!(SettingsRegistry::from_json(broken).is_err());
+
+    // A setting the inventory does not know is refused when the document is
+    // read.
+    let unknown = r#"{"overrides": {"test.nothing": 1}}"#;
+    assert!(SettingsRegistry::from_json(unknown).is_err());
+}
+
+#[test]
+fn the_command_line_describes_gets_and_sets() {
+    let mut registry = SettingsRegistry::new();
+
+    let described = cli_dispatch(&["--settings-describe".to_owned()], &mut registry);
+    match described {
+        CliOutcome::Described(views) => {
+            assert!(views.len() > 50, "every setting must be described");
+            assert!(views.iter().any(|v| v.key == MODE_KEY));
+        }
+        other => panic!("the command line must describe the settings: {other:?}"),
+    }
+
+    let got = cli_dispatch(&["--settings-get".to_owned(), LAYER_KEY.to_owned()], &mut registry);
+    match got {
+        CliOutcome::Got(view) => {
+            assert_eq!(view.key, LAYER_KEY);
+            assert_eq!(view.origin, Origin::BuiltInDefault);
+        }
+        other => panic!("the command line must read the setting: {other:?}"),
+    }
+
+    let set = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            format!("{LAYER_KEY}=42"),
+        ],
+        &mut registry,
+    );
+    match set {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Int(42));
+            assert_eq!(view.origin, Origin::CliOrServeSession);
+        }
+        other => panic!("the command line must write the setting: {other:?}"),
+    }
+    assert_eq!(registry.get_int(LAYER_KEY).unwrap(), 42);
+
+    // A value that breaks the rule is refused, and the refusal says why.
+    let refused = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "daemon.serve_port=0".to_owned(),
+        ],
+        &mut registry,
+    );
+    match refused {
+        CliOutcome::Failed(reason) => {
+            assert!(reason.contains("port"), "the refusal must say why: {reason}")
+        }
+        other => panic!("the command line must refuse the value: {other:?}"),
+    }
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18767);
+}
+
+#[test]
+fn the_registry_reads_and_writes_a_file_and_a_profile() {
+    let mut registry = SettingsRegistry::new();
+
+    // Both modes are offered.
+    assert_eq!(Mode::ALL, [Mode::Basic, Mode::Professional]);
+
+    // A saved profile is read into the registry, below the preset of the
+    // running mode.
+    let mut profile = std::collections::BTreeMap::new();
+    profile.insert("enc.sequential".to_owned(), SettingValue::Bool(true));
+    profile.insert(
+        "cap.basic.motion_threshold".to_owned(),
+        SettingValue::Int(18),
+    );
+    registry.load_profile(&profile).unwrap();
+    assert_eq!(registry.get_bool("enc.sequential").unwrap(), true);
+    assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 18);
+    assert_eq!(
+        registry.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        Origin::Profile
+    );
+
+    // A profile that names a setting the inventory does not know is refused,
+    // and the profile the registry holds is left as it was.
+    let mut unknown = std::collections::BTreeMap::new();
+    unknown.insert("test.nothing".to_owned(), SettingValue::Bool(true));
+    assert!(registry.load_profile(&unknown).is_err());
+    assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 18);
+    assert_eq!(
+        registry.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        Origin::Profile
+    );
+
+    // The registry is written to a file and read back from it.
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("settings-registry-test");
+    let path = folder.join("settings.json");
+    registry
+        .set_user("cap.basic.auto_crop", SettingValue::Bool(false))
+        .unwrap();
+    registry.save_file(&path).unwrap();
+    let loaded = SettingsRegistry::load_file(&path).unwrap();
+    assert_eq!(loaded.get_bool("cap.basic.auto_crop").unwrap(), false);
+    assert_eq!(loaded.get_int("cap.basic.motion_threshold").unwrap(), 18);
+    assert_eq!(
+        loaded.get_with_origin("cap.basic.motion_threshold").unwrap().1,
+        Origin::Profile
+    );
+
+    // A file that is not there is refused with the reason.
+    let missing = folder.join("nothing-here.json");
+    assert!(SettingsRegistry::load_file(&missing).is_err());
+
+    // A proposal that is dropped is gone.
+    registry
+        .set_user(ASSISTANT_KEY, SettingValue::Bool(true))
+        .unwrap();
+    registry
+        .stage_ai_proposal(LAYER_KEY, SettingValue::Int(44))
+        .unwrap();
+    assert_eq!(registry.staged_proposals().len(), 1);
+    registry.discard_ai_proposal(LAYER_KEY).unwrap();
+    assert!(registry.staged_proposals().is_empty());
+}
+
+#[test]
+fn the_request_surface_describes_gets_and_sets() {
+    let mut registry = SettingsRegistry::new();
+
+    let answered = rpc_dispatch(&mut registry, r#"{"method": "settings.describe"}"#);
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    let settings = parsed["result"].as_array().unwrap();
+    assert!(settings.len() > 50);
+
+    let answered = rpc_dispatch(
+        &mut registry,
+        r#"{"method": "settings.get", "key": "daemon.serve_port"}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["result"]["value"], json!(18767));
+    assert_eq!(parsed["result"]["key"], json!("daemon.serve_port"));
+
+    let answered = rpc_dispatch(
+        &mut registry,
+        r#"{"method": "settings.set", "key": "daemon.serve_port", "value": 18800}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18800);
+
+    // A value that breaks the rule is refused, and the answer says why.
+    let answered = rpc_dispatch(
+        &mut registry,
+        r#"{"method": "settings.set", "key": "daemon.serve_port", "value": 70000}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(false));
+    assert!(parsed["error"].as_str().unwrap().contains("port"));
+    assert_eq!(registry.get_int("daemon.serve_port").unwrap(), 18800);
+
+    // A setting the inventory does not know is refused.
+    let answered = rpc_dispatch(
+        &mut registry,
+        r#"{"method": "settings.get", "key": "test.nothing"}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(false));
+
+    // The audit is asked for the same way.
+    let answered = rpc_dispatch(&mut registry, r#"{"method": "settings.audit"}"#);
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert!(parsed["result"].as_array().unwrap().is_empty());
+}
