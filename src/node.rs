@@ -7,6 +7,11 @@ use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
+// sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
+// modules at this root; the worker itself does not call them.
+#[allow(dead_code)] mod memory_budget;
+#[allow(dead_code)] mod npu_scheduler;
+#[allow(dead_code)] mod accel_kernels;
 #[allow(dead_code)] mod media_pipeline;
 #[allow(dead_code)] mod upscale_rust;
 #[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;

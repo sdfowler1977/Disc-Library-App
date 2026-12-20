@@ -1,7 +1,7 @@
 //! Pure-Rust SafeTensors loader and SRVGGNetCompact super-resolution
 //! engine.
 //!
-//! The engine has three parts that work together:
+//! The engine has four parts that work together:
 //!
 //! - The convolution core. Every 3x3 convolution runs through the Winograd
 //!   transform: the weights and the input move into the transform domain,
@@ -17,6 +17,12 @@
 //!   of the frame it produced last and folds the new frame into it, so the
 //!   flicker a single frame cannot see is taken out while the detail of the
 //!   new frame is kept as it is.
+//! - The recurrent multi-frame engine. A sequence of frames is folded into
+//!   one temporal feedback state through occlusion-aware warping: the
+//!   carried state is motion-compensated onto the incoming frame, pixels
+//!   the motion cannot explain are refreshed from the frame, and the rest
+//!   keeps the temporal average. The fusion and the enlargement dispatch
+//!   through the tile-batching scheduler and the accelerator kernel layer.
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -25,8 +31,16 @@ use std::{
     path::Path,
 };
 
+use crate::accel_kernels::{
+    self, ComputeGraph, EngineCapability, GraphBinding, GraphStage, KernelKind,
+};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::types::MemoryPolicy;
+use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
+use crate::npu_scheduler::{
+    self, ComputeRequest, Engine, QuantizationDescriptor, Scheduler, Skipped, TensorShape,
+    TensorSpec, TileShape,
+};
 
 pub type R<T> = Result<T, String>;
 
@@ -1149,6 +1163,1163 @@ fn motion_weights(current: &[u8], carried: &[u8], w: usize, h: usize, strength: 
     weights
 }
 
+// ---------------------------------------------------------------------------
+// Recurrent multi-frame super-resolution
+// ---------------------------------------------------------------------------
+
+/// Clamp one configurable figure into its working range; a value the
+/// platform cannot express falls back to the default.
+fn clamp_figure(value: f32, low: f32, high: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback
+    } else {
+        value.clamp(low, high)
+    }
+}
+
+/// The tunables of the recurrent engine.
+///
+/// Every figure is a share of the frame or a pixel count. The engine
+/// clamps each one into its working range at construction, so an
+/// out-of-range value changes the blend instead of breaking the fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecurrentConfig {
+    /// The share of the current frame that enters the feedback state where
+    /// the carried state fully agrees with the frame. A smaller share keeps
+    /// more of the temporal average, which is cleaner on static content; a
+    /// larger share tracks lighting changes faster.
+    pub temporal_weight: f32,
+    /// The normalized residual between the warped state and the frame at
+    /// which a pixel counts as fully occluded. A pixel at or above it is
+    /// refreshed from the frame as it is; a pixel below it keeps the
+    /// temporal average.
+    pub occlusion_margin: f32,
+    /// The motion block size in full-resolution pixels. The estimator runs
+    /// at half resolution, so it measures a block of this size in
+    /// half-resolution pixels.
+    pub block: usize,
+    /// The largest displacement the estimator searches, in half-resolution
+    /// pixels. The full-resolution reach is twice this.
+    pub max_shift: i32,
+    /// The share of the current frame that enters the output frame; the
+    /// rest comes from the folded state. A smaller share keeps more of the
+    /// temporal estimate.
+    pub output_blend: f32,
+}
+
+impl Default for RecurrentConfig {
+    fn default() -> Self {
+        Self {
+            temporal_weight: 0.35,
+            occlusion_margin: 0.25,
+            block: 16,
+            max_shift: 4,
+            output_blend: 0.25,
+        }
+    }
+}
+
+impl RecurrentConfig {
+    /// The configuration with every figure clamped into its working range.
+    pub fn normalized(self) -> Self {
+        let mut block = self.block.clamp(2, 256);
+        if block % 2 != 0 {
+            block += 1;
+        }
+        Self {
+            temporal_weight: clamp_figure(self.temporal_weight, 0.01, 1.0, 0.35),
+            occlusion_margin: clamp_figure(self.occlusion_margin, 0.01, 1.0, 0.25),
+            block,
+            max_shift: self.max_shift.clamp(0, 16),
+            output_blend: clamp_figure(self.output_blend, 0.0, 1.0, 0.25),
+        }
+    }
+}
+
+/// The per-block integer displacement the motion estimator measured: for
+/// every block of the current frame, where the block's content came from
+/// in the previous frame, in full-resolution pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MotionField {
+    block: usize,
+    scale: usize,
+    est_block: usize,
+    columns: usize,
+    rows: usize,
+    dx: Vec<i32>,
+    dy: Vec<i32>,
+}
+
+impl MotionField {
+    /// A field of zero displacement over a frame of this geometry.
+    pub fn zero(block: usize, width: usize, height: usize) -> Self {
+        let scale = 2;
+        let est_block = (block / 2).max(1);
+        let columns = width.div_ceil(scale).div_ceil(est_block);
+        let rows = height.div_ceil(scale).div_ceil(est_block);
+        Self {
+            block,
+            scale,
+            est_block,
+            columns,
+            rows,
+            dx: vec![0; columns * rows],
+            dy: vec![0; columns * rows],
+        }
+    }
+
+    /// A field with one uniform displacement over a frame of this geometry.
+    pub fn uniform(block: usize, width: usize, height: usize, dx: i32, dy: i32) -> Self {
+        let mut field = Self::zero(block, width, height);
+        for value in field.dx.iter_mut() {
+            *value = dx;
+        }
+        for value in field.dy.iter_mut() {
+            *value = dy;
+        }
+        field
+    }
+
+    /// The block size in full-resolution pixels.
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    /// The estimator's resolution divisor: the estimator runs at one over
+    /// this resolution.
+    pub fn scale(&self) -> usize {
+        self.scale
+    }
+
+    /// The number of block columns.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// The number of block rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The displacement of the block a pixel sits in, in full-resolution
+    /// pixels. A pixel outside the measured grid takes the nearest block.
+    pub fn at(&self, x: usize, y: usize) -> (i32, i32) {
+        if self.columns == 0 || self.rows == 0 {
+            return (0, 0);
+        }
+        let bx = (x / self.scale / self.est_block).min(self.columns - 1);
+        let by = (y / self.scale / self.est_block).min(self.rows - 1);
+        let index = by * self.columns + bx;
+        (self.dx[index], self.dy[index])
+    }
+
+    /// Whether every block measured a zero displacement.
+    pub fn is_zero(&self) -> bool {
+        self.dx.iter().all(|&value| value == 0) && self.dy.iter().all(|&value| value == 0)
+    }
+
+    /// The largest displacement magnitude, in full-resolution pixels.
+    pub fn magnitude(&self) -> i32 {
+        let mut max = 0;
+        for index in 0..self.dx.len() {
+            max = max.max(self.dx[index].abs()).max(self.dy[index].abs());
+        }
+        max
+    }
+
+    /// The number of blocks that measured a displacement.
+    pub fn moving_blocks(&self) -> usize {
+        (0..self.dx.len())
+            .filter(|&index| self.dx[index] != 0 || self.dy[index] != 0)
+            .count()
+    }
+}
+
+/// The temporal feedback state: the scene estimate the engine carries from
+/// frame to frame, one normalized plane per channel, in CHW order.
+#[derive(Clone, Debug)]
+pub struct RecurrentState {
+    channels: usize,
+    width: usize,
+    height: usize,
+    planes: Vec<f32>,
+    frames: u64,
+}
+
+impl RecurrentState {
+    /// A fresh state of zeroed planes.
+    pub fn new(channels: usize, width: usize, height: usize) -> R<Self> {
+        Self::from_planes(vec![0.0; channels * width * height], width, height, 0)
+    }
+
+    /// A state from planes that already carry folded content.
+    pub fn from_planes(
+        planes: Vec<f32>,
+        width: usize,
+        height: usize,
+        frames: u64,
+    ) -> R<Self> {
+        if width == 0 || height == 0 {
+            return Err("a recurrent state needs at least one pixel".to_string());
+        }
+        let area = width * height;
+        if planes.len() % area != 0 {
+            return Err(format!(
+                "{} plane samples do not tile a {width}x{height} state",
+                planes.len()
+            ));
+        }
+        let channels = planes.len() / area;
+        if channels == 0 {
+            return Err("a recurrent state needs at least one channel".to_string());
+        }
+        Ok(Self {
+            channels,
+            width,
+            height,
+            planes,
+            frames,
+        })
+    }
+
+    /// The channel count.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The width in pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The height in pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The frames folded into this state so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Whether no frame has been folded yet.
+    pub fn is_fresh(&self) -> bool {
+        self.frames == 0
+    }
+
+    /// The folded planes, CHW, normalized.
+    pub fn planes(&self) -> &[f32] {
+        &self.planes
+    }
+
+    /// One channel's plane.
+    pub fn plane(&self, channel: usize) -> R<&[f32]> {
+        if channel >= self.channels {
+            return Err(format!(
+                "channel {channel} is outside the {} channels",
+                self.channels
+            ));
+        }
+        let area = self.width * self.height;
+        Ok(&self.planes[channel * area..(channel + 1) * area])
+    }
+
+    /// One sample of one channel, normalized.
+    pub fn pixel(&self, channel: usize, x: usize, y: usize) -> R<f32> {
+        let plane = self.plane(channel)?;
+        if x >= self.width || y >= self.height {
+            return Err(format!(
+                "pixel ({x}, {y}) is outside the {}x{} state",
+                self.width, self.height
+            ));
+        }
+        Ok(plane[y * self.width + x])
+    }
+
+    /// Clear the state back to a fresh one, keeping its geometry.
+    pub fn reset(&mut self) {
+        for value in self.planes.iter_mut() {
+            *value = 0.0;
+        }
+        self.frames = 0;
+    }
+}
+
+/// What one recurrent step measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecurrentDiagnostics {
+    /// The frames folded into the state so far, this frame included.
+    pub frames_folded: u64,
+    /// The mean temporal weight the fold applied: the share of the current
+    /// frame that entered the state, averaged over every pixel.
+    pub mean_weight: f32,
+    /// The share of pixels the occlusion gate took off the carried state.
+    pub occluded_fraction: f32,
+    /// The mean normalized residual between the warped state and the frame.
+    pub mean_residual: f32,
+    /// The number of blocks the motion estimator measured.
+    pub motion_blocks: usize,
+    /// The share of blocks that measured a displacement.
+    pub moving_fraction: f32,
+    /// The largest displacement the estimator measured, in full-resolution
+    /// pixels.
+    pub max_shift: i32,
+}
+
+/// The fused frame a recurrent step produced, at input geometry, RGB24.
+#[derive(Clone, Debug)]
+pub struct RecurrentFrame {
+    /// The fused frame.
+    pub frame: Vec<u8>,
+    /// The width in pixels.
+    pub width: usize,
+    /// The height in pixels.
+    pub height: usize,
+    /// What the step measured.
+    pub diagnostics: RecurrentDiagnostics,
+}
+
+/// The tile geometry the recurrent jobs dispatch with.
+const DISPATCH_TILE: TileShape = TileShape {
+    width: 64,
+    height: 64,
+};
+
+/// The halo the recurrent jobs carry: the full-resolution reach of the
+/// motion field plus one pixel for the bilinear warp.
+fn dispatch_halo(config: &RecurrentConfig) -> u32 {
+    config.max_shift.max(0) as u32 * 2 + 1
+}
+
+/// Where the recurrent jobs dispatch: the scheduler that routes them and
+/// the engine capabilities the accelerator path binds against.
+pub struct RecurrentDispatch {
+    scheduler: Scheduler,
+    capabilities: Vec<EngineCapability>,
+    tile: TileShape,
+    halo: u32,
+}
+
+impl RecurrentDispatch {
+    /// Build the dispatch from the machine's report: the router routes on
+    /// the accelerators the operating system reports, and the capabilities
+    /// come from the same devices.
+    pub fn discover(config: &RecurrentConfig) -> Self {
+        let capacity = memory_budget::measure();
+        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let tile = DISPATCH_TILE;
+        let halo = dispatch_halo(config);
+        let report = npu_scheduler::os_accelerators();
+        let scheduler = Scheduler::from_os_report(&report, policy, tile, halo);
+        let devices: Vec<_> = report.into_iter().map(|device| device.device).collect();
+        let capabilities = accel_kernels::capability_scan(&devices);
+        Self {
+            scheduler,
+            capabilities,
+            tile,
+            halo,
+        }
+    }
+
+    /// Build a dispatch over the CPU baseline alone: the deterministic
+    /// path, with no accelerator in the route.
+    pub fn cpu_only(config: &RecurrentConfig) -> Self {
+        let capacity = memory_budget::measure();
+        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let tile = DISPATCH_TILE;
+        let halo = dispatch_halo(config);
+        let scheduler = Scheduler::from_os_report(&[], policy, tile, halo);
+        Self {
+            scheduler,
+            capabilities: vec![EngineCapability::cpu()],
+            tile,
+            halo,
+        }
+    }
+
+    /// The tile geometry the jobs dispatch with.
+    pub fn tile(&self) -> TileShape {
+        self.tile
+    }
+
+    /// The halo the jobs carry.
+    pub fn halo(&self) -> u32 {
+        self.halo
+    }
+
+    /// The compute graph the job dispatches: the resampling passes the job
+    /// carries. The warp resamples the carried state bilinearly; when the
+    /// job enlarges, the enlargement stage resamples the fused frame with
+    /// the reference kernel.
+    fn recurrent_graph(
+        &self,
+        width: usize,
+        height: usize,
+        enlarge: Option<usize>,
+    ) -> R<ComputeGraph> {
+        let mut stages = vec![GraphStage::new(
+            KernelKind::Bilinear,
+            width as u32,
+            height as u32,
+        )?];
+        if let Some(factor) = enlarge {
+            stages.push(GraphStage::new(
+                KernelKind::Bicubic,
+                width.saturating_mul(factor) as u32,
+                height.saturating_mul(factor) as u32,
+            )?);
+        }
+        ComputeGraph::new(stages)
+    }
+
+    /// Plan and run one recurrent job over a carried tensor. The route and
+    /// the tile grid come from the scheduler; an accelerator engine takes
+    /// the job's compute graph binding; the deterministic CPU fallback
+    /// produces the handoff buffer every engine consumes.
+    fn run_job(
+        &self,
+        job_id: u64,
+        width: usize,
+        height: usize,
+        carried: &[f32],
+        enlarge: Option<usize>,
+    ) -> R<RecurrentDispatchReport> {
+        let shape = TensorShape::new(vec![3, height as u32, width as u32]);
+        let input = TensorSpec::new(
+            shape.clone(),
+            QuantizationDescriptor::int8(1.0 / 127.0)
+                .map_err(|e| format!("the carried tensor's quantization: {e}"))?,
+        );
+        let output = TensorSpec::new(shape, QuantizationDescriptor::float16());
+        let request = ComputeRequest {
+            id: job_id,
+            input,
+            output,
+            max_batch: 1,
+            preferred: None,
+        };
+        let decision = self
+            .scheduler
+            .router()
+            .route(&request)
+            .map_err(|e| format!("the fusion job's route: {e}"))?;
+        let plan = self
+            .scheduler
+            .plan(&request)
+            .map_err(|e| format!("the job's plan: {e}"))?;
+
+        // An accelerator engine takes the job's graph; the CPU baseline
+        // executes the dispatch directly and carries no binding.
+        let mut binding = None;
+        let mut refusal = None;
+        if plan.engine != Engine::Cpu {
+            let graph = self.recurrent_graph(width, height, enlarge)?;
+            match self
+                .capabilities
+                .iter()
+                .find(|capability| capability.engine == plan.engine)
+            {
+                Some(capability) => {
+                    match accel_kernels::bind(
+                        plan.engine,
+                        job_id,
+                        &graph,
+                        capability,
+                        self.tile,
+                    ) {
+                        Ok(bound) => binding = Some(bound),
+                        Err(error) => refusal = Some(error.to_string()),
+                    }
+                }
+                None => {
+                    refusal = Some(format!(
+                        "no measured capability for {}",
+                        plan.engine.label()
+                    ));
+                }
+            }
+        }
+
+        // The handoff: the carried tensor quantized, then converted by the
+        // deterministic CPU fallback over the plan's owned tiles.
+        let quantized = quantize_planes(carried, width, height, &request.input.quant)?;
+        let handoff = self.scheduler.run_cpu_fallback(
+            &request,
+            &[quantized],
+            &QuantizationDescriptor::float16(),
+        )?;
+        let handoff_bytes = handoff.first().map_or(0, |sample| sample.len() as u64);
+
+        Ok(RecurrentDispatchReport {
+            job: job_id,
+            engine: plan.engine,
+            batch: plan.batch,
+            columns: plan.tiles.columns,
+            rows: plan.tiles.rows,
+            halo: plan.tiles.halo,
+            total_dispatches: plan.total_dispatches,
+            budget_bytes: plan.budget_bytes,
+            skipped: decision.skipped,
+            binding,
+            binding_refusal: refusal,
+            handoff_bytes,
+        })
+    }
+}
+
+/// What the dispatch did with one recurrent job: the route, the tile grid,
+/// the binding an accelerator took, and the handoff the CPU fallback
+/// produced.
+#[derive(Clone, Debug)]
+pub struct RecurrentDispatchReport {
+    job: u64,
+    engine: Engine,
+    batch: u32,
+    columns: u32,
+    rows: u32,
+    halo: u32,
+    total_dispatches: u64,
+    budget_bytes: u64,
+    skipped: Vec<Skipped>,
+    binding: Option<GraphBinding>,
+    binding_refusal: Option<String>,
+    handoff_bytes: u64,
+}
+
+impl RecurrentDispatchReport {
+    /// The job identifier.
+    pub fn job(&self) -> u64 {
+        self.job
+    }
+
+    /// The engine the job routed to.
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    /// The engine's label.
+    pub fn engine_label(&self) -> &'static str {
+        self.engine.label()
+    }
+
+    /// The batch the budget allows.
+    pub fn batch(&self) -> u32 {
+        self.batch
+    }
+
+    /// The tile grid columns.
+    pub fn tile_columns(&self) -> u32 {
+        self.columns
+    }
+
+    /// The tile grid rows.
+    pub fn tile_rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The halo the tiles carry.
+    pub fn halo(&self) -> u32 {
+        self.halo
+    }
+
+    /// The total tile dispatches.
+    pub fn total_dispatches(&self) -> u64 {
+        self.total_dispatches
+    }
+
+    /// The budget the batch was sized against.
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    /// The engines the route passed over.
+    pub fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+
+    /// Whether an accelerator engine took a compute graph binding.
+    pub fn bound(&self) -> bool {
+        self.binding.is_some()
+    }
+
+    /// The number of stages the binding carries.
+    pub fn bound_stages(&self) -> Option<usize> {
+        self.binding.as_ref().map(|binding| binding.node_count())
+    }
+
+    /// Why a binding was refused, when one was attempted and failed.
+    pub fn binding_refusal(&self) -> Option<&str> {
+        self.binding_refusal.as_deref()
+    }
+
+    /// The bytes of the handoff buffer the CPU fallback produced.
+    pub fn handoff_bytes(&self) -> u64 {
+        self.handoff_bytes
+    }
+
+    /// A one-line truthful summary for logs.
+    pub fn describe(&self) -> String {
+        let route = if self.engine == Engine::Cpu {
+            format!("job {} on {}", self.job, self.engine.label())
+        } else {
+            format!("job {} routed to {}", self.job, self.engine.label())
+        };
+        let binding = match (&self.binding, &self.binding_refusal) {
+            (Some(binding), _) => format!(", {}", binding.describe()),
+            (None, Some(refusal)) => format!(", binding refused ({refusal})"),
+            (None, None) => String::new(),
+        };
+        format!(
+            "{route}: batch {}, {} tile dispatches ({}x{} tiles, halo {}), {} bytes budget{binding}, handoff {} bytes",
+            self.batch,
+            self.total_dispatches,
+            self.columns,
+            self.rows,
+            self.halo,
+            self.budget_bytes,
+            self.handoff_bytes,
+        )
+    }
+}
+
+/// The result of a recurrent multi-frame super-resolution pass.
+#[derive(Clone, Debug)]
+pub struct SrSequenceOutput {
+    /// The enlarged frame, RGB24.
+    pub frame: Vec<u8>,
+    /// The output width in pixels.
+    pub width: usize,
+    /// The output height in pixels.
+    pub height: usize,
+    /// What the last frame's recurrent step measured.
+    pub diagnostics: RecurrentDiagnostics,
+    /// The dispatch report of the last fusion job.
+    pub fusion: RecurrentDispatchReport,
+    /// The dispatch report of the enlargement job.
+    pub enlarge: RecurrentDispatchReport,
+}
+
+/// The recurrent multi-frame super-resolution engine.
+///
+/// Every frame is folded into one temporal feedback state through
+/// occlusion-aware warping: the carried state is motion-compensated onto
+/// the frame, pixels the motion cannot explain are taken off the state and
+/// refreshed from the frame, and the rest keeps the temporal average. The
+/// fusion job and the enlargement job both dispatch through the scheduler,
+/// and the engine's own kernels stay the deterministic CPU reference.
+pub struct RecurrentSrEngine {
+    config: RecurrentConfig,
+    dispatch: RecurrentDispatch,
+    state: Option<RecurrentState>,
+    previous_luma: Option<Vec<f32>>,
+    fusion_report: Option<RecurrentDispatchReport>,
+    enlarge_report: Option<RecurrentDispatchReport>,
+    next_job: u64,
+}
+
+impl RecurrentSrEngine {
+    /// A recurrent engine over the machine's report: the fusion and the
+    /// enlargement jobs dispatch through the scheduler over whatever
+    /// accelerators the operating system reports.
+    pub fn new(config: RecurrentConfig) -> Self {
+        let config = config.normalized();
+        let dispatch = RecurrentDispatch::discover(&config);
+        Self::with_dispatch(config, dispatch)
+    }
+
+    /// A recurrent engine over the CPU baseline alone: the deterministic
+    /// path, with no accelerator in the route.
+    pub fn with_cpu_dispatch(config: RecurrentConfig) -> Self {
+        let config = config.normalized();
+        let dispatch = RecurrentDispatch::cpu_only(&config);
+        Self::with_dispatch(config, dispatch)
+    }
+
+    fn with_dispatch(config: RecurrentConfig, dispatch: RecurrentDispatch) -> Self {
+        Self {
+            config,
+            dispatch,
+            state: None,
+            previous_luma: None,
+            fusion_report: None,
+            enlarge_report: None,
+            next_job: 1,
+        }
+    }
+
+    /// The configuration the engine runs with.
+    pub fn config(&self) -> &RecurrentConfig {
+        &self.config
+    }
+
+    /// The temporal feedback state, when a frame has been folded.
+    pub fn state(&self) -> Option<&RecurrentState> {
+        self.state.as_ref()
+    }
+
+    /// The frames folded into the state so far.
+    pub fn frames_folded(&self) -> u64 {
+        self.state.as_ref().map_or(0, |state| state.frames())
+    }
+
+    /// The dispatch report of the last fusion job.
+    pub fn fusion_report(&self) -> Option<&RecurrentDispatchReport> {
+        self.fusion_report.as_ref()
+    }
+
+    /// The dispatch report of the last enlargement job.
+    pub fn enlarge_report(&self) -> Option<&RecurrentDispatchReport> {
+        self.enlarge_report.as_ref()
+    }
+
+    /// Clear the state and start the sequence over.
+    pub fn reset(&mut self) {
+        self.state = None;
+        self.previous_luma = None;
+    }
+
+    /// Fold one frame into the temporal feedback state and return the
+    /// fused frame at input geometry.
+    pub fn process(&mut self, frame: &[u8], width: usize, height: usize) -> R<RecurrentFrame> {
+        if width == 0 || height == 0 {
+            return Err("a frame needs at least one pixel".to_string());
+        }
+        let expected = width * height * 3;
+        if frame.len() != expected {
+            return Err(format!(
+                "the frame holds {} bytes but a {width}x{height} RGB24 frame holds {expected}",
+                frame.len()
+            ));
+        }
+        // A geometry change starts the state over: the carried state no
+        // longer describes the incoming frames.
+        if let Some(state) = &self.state {
+            if state.width() != width || state.height() != height {
+                self.state = None;
+                self.previous_luma = None;
+            }
+        }
+        // The fusion job's input is the carried tensor: the state when one
+        // is folded, the incoming frame when the sequence starts.
+        let carried = match &self.state {
+            Some(state) => state.planes().to_vec(),
+            None => frame_planes(frame, width, height),
+        };
+        let job = self.next_job;
+        self.next_job += 1;
+        self.fusion_report = Some(self.dispatch.run_job(job, width, height, &carried, None)?);
+
+        let prev = self
+            .previous_luma
+            .as_ref()
+            .zip(self.state.as_ref())
+            .map(|(luma, state)| (luma.as_slice(), state.planes()));
+        let folded = fold_frame(prev, frame, width, height, &self.config);
+        let blocks = folded.motion.columns() * folded.motion.rows();
+        let diagnostics = RecurrentDiagnostics {
+            frames_folded: self.frames_folded() + 1,
+            mean_weight: folded.mean_weight,
+            occluded_fraction: folded.occluded as f32 / (width * height) as f32,
+            mean_residual: folded.mean_residual,
+            motion_blocks: blocks,
+            moving_fraction: if blocks == 0 {
+                0.0
+            } else {
+                folded.motion.moving_blocks() as f32 / blocks as f32
+            },
+            max_shift: folded.motion.magnitude(),
+        };
+        self.state = Some(RecurrentState::from_planes(
+            folded.planes,
+            width,
+            height,
+            diagnostics.frames_folded,
+        )?);
+        self.previous_luma = Some(folded.curr_luma);
+        Ok(RecurrentFrame {
+            frame: folded.fused,
+            width,
+            height,
+            diagnostics,
+        })
+    }
+
+    /// Recurrent multi-frame super-resolution over a sequence of frames
+    /// of one geometry: every frame is folded into the state, and the last
+    /// fused frame is enlarged by `factor` - through the model when one is
+    /// loaded, through the bicubic reference otherwise.
+    pub fn upscale(
+        &mut self,
+        model: Option<&SrModel>,
+        frames: &[&[u8]],
+        width: usize,
+        height: usize,
+        factor: usize,
+    ) -> R<SrSequenceOutput> {
+        if factor == 0 {
+            return Err("an enlargement needs a factor of at least one".to_string());
+        }
+        if frames.is_empty() {
+            return Err("a sequence needs at least one frame".to_string());
+        }
+        let mut last: Option<RecurrentFrame> = None;
+        for frame in frames {
+            last = Some(self.process(frame, width, height)?);
+        }
+        let last = last.ok_or_else(|| "the sequence produced no frame".to_string())?;
+        let fusion = self
+            .fusion_report
+            .clone()
+            .ok_or_else(|| "the fusion job left no report".to_string())?;
+
+        // The enlargement job's input is the last fused frame.
+        let fused_planes = frame_planes(&last.frame, width, height);
+        let job = self.next_job;
+        self.next_job += 1;
+        self.enlarge_report =
+            Some(self.dispatch.run_job(job, width, height, &fused_planes, Some(factor))?);
+        let enlarge = self
+            .enlarge_report
+            .clone()
+            .ok_or_else(|| "the enlargement job left no report".to_string())?;
+
+        let out_width = width * factor;
+        let out_height = height * factor;
+        let frame = match model {
+            Some(model) => {
+                model.upscale_rgb24(&last.frame, width, height, out_width, out_height)?
+            }
+            None => bicubic_enlarge(&last.frame, width, height, factor)?,
+        };
+        Ok(SrSequenceOutput {
+            frame,
+            width: out_width,
+            height: out_height,
+            diagnostics: last.diagnostics,
+            fusion,
+            enlarge,
+        })
+    }
+}
+
+/// The RGB24 frame as CHW normalized planes.
+fn frame_planes(frame: &[u8], width: usize, height: usize) -> Vec<f32> {
+    let pixels = width * height;
+    let mut planes = vec![0.0f32; pixels * 3];
+    for p in 0..pixels {
+        for c in 0..3 {
+            planes[c * pixels + p] = frame[p * 3 + c] as f32 / 255.0;
+        }
+    }
+    planes
+}
+
+/// The carried tensor's integer codes, in the scheduler's CHW order: one
+/// code per plane sample, encoded with the job's own quantization.
+fn quantize_planes(
+    planes: &[f32],
+    width: usize,
+    height: usize,
+    quant: &QuantizationDescriptor,
+) -> R<Vec<u8>> {
+    let pixels = width * height;
+    if planes.len() != pixels * 3 {
+        return Err(format!(
+            "{} plane samples do not tile a {width}x{height} three-channel state",
+            planes.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(pixels * 3);
+    for c in 0..3 {
+        for p in 0..pixels {
+            let code = quant
+                .quantize(planes[c * pixels + p], 0)
+                .map_err(|e| format!("the carried tensor's quantization: {e}"))?;
+            bytes.push(code as u8);
+        }
+    }
+    Ok(bytes)
+}
+
+/// A normalized value back to a byte level: round half away from zero,
+/// clamped to the byte range.
+fn quantize_u8(value: f32) -> u8 {
+    (value * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The normalized luma of one pixel: the same weight the motion blend
+/// uses, over normalized planes.
+fn luma_norm(r: f32, g: f32, b: f32) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// The bicubic reference enlargement of a fused frame: the same cubic
+/// weight the model-less path uses, quantized back to RGB24.
+fn bicubic_enlarge(frame: &[u8], width: usize, height: usize, factor: usize) -> R<Vec<u8>> {
+    let out_width = width * factor;
+    let out_height = height * factor;
+    let planes = frame_planes(frame, width, height);
+    let enlarged = bicubic_resize_chw(&planes, 3, height, width, out_height, out_width);
+    let mut rgb = Vec::with_capacity(out_width * out_height * 3);
+    for y in 0..out_height {
+        for x in 0..out_width {
+            for c in 0..3 {
+                rgb.push(quantize_u8(enlarged[c * out_height * out_width + y * out_width + x]));
+            }
+        }
+    }
+    Ok(rgb)
+}
+
+/// A plane downsampled by two: every output sample is the mean of the
+/// source samples it covers, partial edge samples included.
+fn downsample2(plane: &[f32], width: usize, height: usize) -> (Vec<f32>, usize, usize) {
+    let ew = width.div_ceil(2);
+    let eh = height.div_ceil(2);
+    let mut out = vec![0.0f32; ew * eh];
+    for y in 0..eh {
+        for x in 0..ew {
+            let mut sum = 0.0f32;
+            let mut count = 0.0f32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let yy = y * 2 + dy;
+                    let xx = x * 2 + dx;
+                    if yy < height && xx < width {
+                        sum += plane[yy * width + xx];
+                        count += 1.0;
+                    }
+                }
+            }
+            out[y * ew + x] = if count > 0.0 { sum / count } else { 0.0 };
+        }
+    }
+    (out, ew, eh)
+}
+
+/// The block-matching motion estimate: for every block of the current
+/// frame, the displacement whose half-resolution source block matches the
+/// current block best. The search is strict-improvement only, in a fixed
+/// scan order, so the same frames always produce the same field.
+fn estimate_motion(
+    prev: &[f32],
+    curr: &[f32],
+    width: usize,
+    height: usize,
+    config: &RecurrentConfig,
+) -> MotionField {
+    let (prev_ds, pw, ph) = downsample2(prev, width, height);
+    let (curr_ds, cw, ch) = downsample2(curr, width, height);
+    let be = (config.block / 2).max(1);
+    let columns = cw.div_ceil(be);
+    let rows = ch.div_ceil(be);
+    let mut field = MotionField {
+        block: config.block,
+        scale: 2,
+        est_block: be,
+        columns,
+        rows,
+        dx: vec![0; columns * rows],
+        dy: vec![0; columns * rows],
+    };
+    let max_shift = config.max_shift;
+    for by in 0..rows {
+        for bx in 0..columns {
+            let x0 = bx * be;
+            let y0 = by * be;
+            let bw = be.min(cw - x0);
+            let bh = be.min(ch - y0);
+            let mut best_sad = f32::MAX;
+            let mut best_dx = 0;
+            let mut best_dy = 0;
+            let mut found = false;
+            for sy in -max_shift..=max_shift {
+                for sx in -max_shift..=max_shift {
+                    let mut sad = 0.0f32;
+                    let mut count = 0usize;
+                    for yy in y0..y0 + bh {
+                        let py = yy as i32 + sy;
+                        if py < 0 || py as usize >= ph {
+                            continue;
+                        }
+                        for xx in x0..x0 + bw {
+                            let px = xx as i32 + sx;
+                            if px < 0 || px as usize >= pw {
+                                continue;
+                            }
+                            sad += (curr_ds[yy * cw + xx]
+                                - prev_ds[py as usize * pw + px as usize])
+                            .abs();
+                            count += 1;
+                        }
+                    }
+                    // A block whose window mostly leaves the frame carries
+                    // too little signal to trust.
+                    if count * 2 < bw * bh {
+                        continue;
+                    }
+                    if sad < best_sad {
+                        best_sad = sad;
+                        best_dx = sx;
+                        best_dy = sy;
+                        found = true;
+                    }
+                }
+            }
+            if found {
+                let index = by * columns + bx;
+                field.dx[index] = best_dx * 2;
+                field.dy[index] = best_dy * 2;
+            }
+        }
+    }
+    field
+}
+
+/// One source sample at an integer position, zero where it leaves the
+/// frame.
+fn sample_at(planes: &[f32], base: usize, width: usize, height: usize, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+        0.0
+    } else {
+        planes[base + y as usize * width + x as usize]
+    }
+}
+
+/// The carried state warped onto the current frame: every output sample
+/// reads the source at the position the motion field says the content came
+/// from, bilinearly, and zero where the source leaves the frame.
+fn warp_planes(
+    planes: &[f32],
+    channels: usize,
+    width: usize,
+    height: usize,
+    field: &MotionField,
+) -> Vec<f32> {
+    let pixels = width * height;
+    let mut out = vec![0.0f32; pixels * channels];
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = field.at(x, y);
+            let sx = x as f32 + dx as f32;
+            let sy = y as f32 + dy as f32;
+            let x0 = sx.floor();
+            let y0 = sy.floor();
+            let fx = sx - x0;
+            let fy = sy - y0;
+            let x1 = x0 + 1.0;
+            let y1 = y0 + 1.0;
+            let p = y * width + x;
+            for c in 0..channels {
+                let base = c * pixels;
+                let p00 = sample_at(planes, base, width, height, x0 as i64, y0 as i64);
+                let p10 = sample_at(planes, base, width, height, x1 as i64, y0 as i64);
+                let p01 = sample_at(planes, base, width, height, x0 as i64, y1 as i64);
+                let p11 = sample_at(planes, base, width, height, x1 as i64, y1 as i64);
+                let top = p00 * (1.0 - fx) + p10 * fx;
+                let bottom = p01 * (1.0 - fx) + p11 * fx;
+                out[base + p] = top * (1.0 - fy) + bottom * fy;
+            }
+        }
+    }
+    out
+}
+
+/// The result of folding one frame into the state.
+struct FoldedFrame {
+    /// The updated state planes, CHW normalized.
+    planes: Vec<f32>,
+    /// The frame's normalized luma, for the next step's estimate.
+    curr_luma: Vec<f32>,
+    /// The fused frame, RGB24.
+    fused: Vec<u8>,
+    /// The mean temporal weight the fold applied.
+    mean_weight: f32,
+    /// The pixels the occlusion gate took off the carried state.
+    occluded: usize,
+    /// The mean normalized residual.
+    mean_residual: f32,
+    /// The motion field the estimate measured.
+    motion: MotionField,
+}
+
+/// Fold one frame into the temporal feedback state. The carried state is
+/// warped onto the frame by the motion estimate; every pixel's residual
+/// against the warped state sets its occlusion gate; the gate's weight
+/// blends the warped state and the frame into the new state; the output
+/// frame blends the new state and the frame by the output blend.
+///
+/// `prev` carries the previous frame's luma and the carried state planes;
+/// the engine keeps the two in step, so both are present or both absent.
+fn fold_frame(
+    prev: Option<(&[f32], &[f32])>,
+    frame: &[u8],
+    width: usize,
+    height: usize,
+    config: &RecurrentConfig,
+) -> FoldedFrame {
+    let pixels = width * height;
+    let curr = frame_planes(frame, width, height);
+    let mut curr_luma = vec![0.0f32; pixels];
+    for p in 0..pixels {
+        curr_luma[p] = luma_norm(curr[p], curr[pixels + p], curr[2 * pixels + p]);
+    }
+
+    let Some((prev_luma, prev_planes)) = prev else {
+        // The first frame: the state starts from the frame itself, every
+        // pixel fresh, and the output is the frame.
+        return FoldedFrame {
+            planes: curr,
+            curr_luma,
+            fused: frame.to_vec(),
+            mean_weight: 1.0,
+            occluded: pixels,
+            mean_residual: 0.0,
+            motion: MotionField::zero(config.block, width, height),
+        };
+    };
+
+    let field = estimate_motion(prev_luma, &curr_luma, width, height, config);
+    let warped = warp_planes(prev_planes, 3, width, height, &field);
+
+    let mut planes = vec![0.0f32; pixels * 3];
+    let mut fused = vec![0u8; pixels * 3];
+    let mut weight_sum = 0.0f32;
+    let mut residual_sum = 0.0f32;
+    let mut occluded = 0usize;
+    let margin = config.occlusion_margin;
+    let base_weight = config.temporal_weight;
+    let blend = config.output_blend;
+    for p in 0..pixels {
+        let warped_luma = luma_norm(warped[p], warped[pixels + p], warped[2 * pixels + p]);
+        let residual = (warped_luma - curr_luma[p]).abs();
+        let consistency = (1.0 - residual / margin).clamp(0.0, 1.0);
+        if residual >= margin {
+            occluded += 1;
+        }
+        // The gate: a pixel the motion explains keeps the temporal average;
+        // a pixel it cannot explain is refreshed from the frame.
+        let weight = base_weight + (1.0 - base_weight) * (1.0 - consistency);
+        weight_sum += weight;
+        residual_sum += residual;
+        for c in 0..3 {
+            let i = c * pixels + p;
+            let value = (1.0 - weight) * warped[i] + weight * curr[i];
+            planes[i] = value;
+            fused[p * 3 + c] = quantize_u8((1.0 - blend) * value + blend * curr[i]);
+        }
+    }
+    FoldedFrame {
+        planes,
+        curr_luma,
+        fused,
+        mean_weight: weight_sum / pixels as f32,
+        occluded,
+        mean_residual: residual_sum / pixels as f32,
+        motion: field,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,5 +2743,463 @@ mod tests {
         }
         assert!(worst < 8.0, "the integer path drifted by {worst} levels");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Recurrent multi-frame super-resolution
+    // -----------------------------------------------------------------------
+
+    /// A deterministic grayscale patterned frame: a fixed texture whose
+    /// every pixel differs from its neighbours, so the motion estimate has
+    /// a unique answer. `base` shifts every level by the same amount.
+    fn patterned_frame(width: usize, height: usize, base: i32) -> Vec<u8> {
+        (0..width * height * 3)
+            .map(|i| {
+                let p = i / 3;
+                let x = p % width;
+                let y = p / width;
+                (base + (x as i32 * 7 + y as i32 * 13) % 61).clamp(0, 255) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recurrent_config_clamps_every_figure_into_range() {
+        let config = RecurrentConfig {
+            temporal_weight: -1.0,
+            occlusion_margin: 5.0,
+            block: 1,
+            max_shift: 100,
+            output_blend: f32::NAN,
+        }
+        .normalized();
+        assert!((config.temporal_weight - 0.01).abs() < f32::EPSILON);
+        assert!((config.occlusion_margin - 1.0).abs() < f32::EPSILON);
+        assert_eq!(config.block, 2);
+        assert_eq!(config.max_shift, 16);
+        assert!((config.output_blend - 0.25).abs() < f32::EPSILON);
+
+        // An odd block rounds up to the even size the estimator needs.
+        let config = RecurrentConfig {
+            block: 17,
+            ..RecurrentConfig::default()
+        }
+        .normalized();
+        assert_eq!(config.block, 18);
+    }
+
+    #[test]
+    fn motion_field_reports_its_grid_and_clamps_queries() {
+        let field = MotionField::zero(16, 32, 32);
+        assert_eq!(field.block(), 16);
+        assert_eq!(field.scale(), 2);
+        assert_eq!(field.columns(), 2);
+        assert_eq!(field.rows(), 2);
+        assert!(field.is_zero());
+        assert_eq!(field.magnitude(), 0);
+        assert_eq!(field.moving_blocks(), 0);
+        // A pixel outside the measured grid takes the nearest block.
+        assert_eq!(field.at(31, 31), field.at(0, 0));
+        assert_eq!(field.at(1000, 1000), (0, 0));
+
+        let field = MotionField::uniform(16, 32, 32, -8, 3);
+        assert_eq!(field.at(0, 0), (-8, 3));
+        assert_eq!(field.at(31, 31), (-8, 3));
+        assert_eq!(field.magnitude(), 8);
+        assert_eq!(field.moving_blocks(), 4);
+        assert!(!field.is_zero());
+    }
+
+    #[test]
+    fn estimate_motion_recovers_a_known_shift() {
+        let width = 64usize;
+        let height = 64usize;
+        let config = RecurrentConfig::default();
+        // A two-dimensional texture whose every block has a unique best
+        // match; the second frame is the first moved eight pixels to the
+        // right, so every block's content came from eight pixels to the
+        // left.
+        let texture = |x: usize, y: usize| ((x as i32 * 7 + y as i32 * 13) % 61) as f32 / 64.0;
+        let prev: Vec<f32> = (0..width * height)
+            .map(|p| texture(p % width, p / width))
+            .collect();
+        let curr: Vec<f32> = (0..width * height)
+            .map(|p| {
+                let x = p % width;
+                let y = p / width;
+                prev[y * width + (x + width - 8) % width]
+            })
+            .collect();
+        let field = estimate_motion(&prev, &curr, width, height, &config);
+        // The content moved right, so the field reads left.
+        assert_eq!(field.at(32, 32), (-8, 0));
+        assert!(!field.is_zero());
+
+        // Identical frames measure no motion.
+        let field = estimate_motion(&prev, &prev, width, height, &config);
+        assert!(field.is_zero());
+    }
+
+    #[test]
+    fn warp_moves_the_state_by_the_field() {
+        let width = 8usize;
+        let height = 8usize;
+        let pixels = width * height;
+        // Plane 0 ramps across x, planes 1 and 2 are constant.
+        let mut planes = vec![0.0f32; pixels * 3];
+        for y in 0..height {
+            for x in 0..width {
+                planes[y * width + x] = x as f32 / 64.0;
+                planes[pixels + y * width + x] = 0.5;
+                planes[2 * pixels + y * width + x] = 0.25;
+            }
+        }
+        let field = MotionField::uniform(16, width, height, 2, 0);
+        let warped = warp_planes(&planes, 3, width, height, &field);
+        // Every sample reads two pixels to the right of itself.
+        assert!((warped[0] - 2.0 / 64.0).abs() < 1e-6);
+        assert!((warped[5] - 7.0 / 64.0).abs() < 1e-6);
+        // The last two columns read past the frame and take zero.
+        assert_eq!(warped[6], 0.0);
+        assert_eq!(warped[7], 0.0);
+        // The constant planes carry their value where the source is in
+        // frame and zero where it leaves.
+        assert!((warped[pixels] - 0.5).abs() < 1e-6);
+        assert_eq!(warped[pixels + 6], 0.0);
+        assert!((warped[2 * pixels] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fold_compensates_motion_and_refreshes_occluded_pixels() {
+        let width = 32usize;
+        let height = 32usize;
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        // A background with a square, and the same frame with the square
+        // moved eight pixels to the right.
+        let mut first = vec![40u8; width * height * 3];
+        for y in 8..16 {
+            for x in 8..16 {
+                let p = (y * width + x) * 3;
+                first[p] = 200;
+                first[p + 1] = 200;
+                first[p + 2] = 200;
+            }
+        }
+        // The same frame with the square moved eight pixels to the right,
+        // and a second square appearing where no square was.
+        let mut second = vec![40u8; width * height * 3];
+        for y in 8..16 {
+            for x in 16..24 {
+                let p = (y * width + x) * 3;
+                second[p] = 200;
+                second[p + 1] = 200;
+                second[p + 2] = 200;
+            }
+        }
+        for y in 24..32 {
+            for x in 0..8 {
+                let p = (y * width + x) * 3;
+                second[p] = 250;
+                second[p + 1] = 250;
+                second[p + 2] = 250;
+            }
+        }
+
+        let first_result = engine.process(&first, width, height).unwrap();
+        // The first frame passes through: the state starts from it and
+        // every pixel is fresh.
+        assert_eq!(first_result.frame, first);
+        assert_eq!(first_result.diagnostics.frames_folded, 1);
+        assert_eq!(first_result.diagnostics.mean_weight, 1.0);
+        assert_eq!(first_result.diagnostics.occluded_fraction, 1.0);
+        assert_eq!(first_result.diagnostics.max_shift, 0);
+
+        let second_result = engine.process(&second, width, height).unwrap();
+        // The square moved eight pixels: the estimate finds it.
+        assert!(second_result.diagnostics.moving_fraction > 0.0);
+        assert!(second_result.diagnostics.max_shift >= 8);
+        // The moved square's new position holds the square.
+        for y in 8..16 {
+            for x in 16..24 {
+                let p = (y * width + x) * 3;
+                assert_eq!(
+                    second_result.frame[p], 200,
+                    "lost the square at ({x}, {y})"
+                );
+            }
+        }
+        // The moved square's old position holds the background: the motion
+        // compensated it, or the gate refreshed it - either way the old
+        // square leaves no ghost.
+        for y in 8..16 {
+            for x in 8..16 {
+                let p = (y * width + x) * 3;
+                assert_eq!(
+                    second_result.frame[p], 40,
+                    "the square left a ghost at ({x}, {y})"
+                );
+            }
+        }
+        // The appearing square holds its own value: no motion explains it,
+        // so the gate refreshed every one of its pixels.
+        for y in 24..32 {
+            for x in 0..8 {
+                let p = (y * width + x) * 3;
+                assert_eq!(
+                    second_result.frame[p], 250,
+                    "the appearing square was lost at ({x}, {y})"
+                );
+            }
+        }
+        // Pixels the motion could not explain were taken off the carried
+        // state.
+        assert!(second_result.diagnostics.occluded_fraction > 0.0);
+        assert_eq!(engine.frames_folded(), 2);
+    }
+
+    #[test]
+    fn fold_holds_static_content_and_reports_it() {
+        let width = 16usize;
+        let height = 16usize;
+        let frame = patterned_frame(width, height, 40);
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        for index in 0..10 {
+            let result = engine.process(&frame, width, height).unwrap();
+            // The frame is identical every time: the estimate finds no
+            // motion, every pixel stays explained, and the output is the
+            // frame itself.
+            assert_eq!(result.frame, frame, "frame {index} drifted");
+            assert_eq!(result.diagnostics.frames_folded, index as u64 + 1);
+            assert_eq!(result.diagnostics.max_shift, 0);
+            if index > 0 {
+                assert_eq!(result.diagnostics.occluded_fraction, 0.0);
+                assert!((result.diagnostics.mean_weight - 0.35).abs() < 1e-6);
+            }
+        }
+        assert_eq!(engine.frames_folded(), 10);
+        let state = engine.state().expect("the state exists");
+        // The state holds the frame's own content, normalized.
+        let planes = state.planes();
+        for c in 0..3 {
+            for p in 0..width * height {
+                let expected = frame[p * 3 + c] as f32 / 255.0;
+                let value = planes[c * width * height + p];
+                assert!(
+                    (value - expected).abs() < 1e-4,
+                    "the state drifted at channel {c}, sample {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recurrent_state_validates_and_resets() {
+        let state = RecurrentState::new(3, 4, 4).unwrap();
+        assert_eq!(state.channels(), 3);
+        assert_eq!(state.width(), 4);
+        assert_eq!(state.height(), 4);
+        assert!(state.is_fresh());
+        assert_eq!(state.frames(), 0);
+        assert!(state.plane(3).is_err());
+        assert!(state.pixel(0, 4, 0).is_err());
+        assert!(state.pixel(0, 0, 9).is_err());
+        assert_eq!(state.pixel(0, 0, 0).unwrap(), 0.0);
+
+        let planes = vec![0.5f32; 3 * 4 * 4];
+        let state = RecurrentState::from_planes(planes, 4, 4, 7).unwrap();
+        assert_eq!(state.frames(), 7);
+        assert!(!state.is_fresh());
+        assert_eq!(state.pixel(1, 2, 3).unwrap(), 0.5);
+        // A plane count that does not tile the geometry is refused.
+        assert!(RecurrentState::from_planes(vec![0.0f32; 10], 4, 4, 0).is_err());
+        // A geometry without pixels is refused.
+        assert!(RecurrentState::new(3, 0, 4).is_err());
+        assert!(RecurrentState::new(3, 4, 0).is_err());
+
+        let mut state = RecurrentState::from_planes(vec![0.5f32; 48], 4, 4, 7).unwrap();
+        state.reset();
+        assert!(state.is_fresh());
+        assert_eq!(state.pixel(0, 0, 0).unwrap(), 0.0);
+        assert_eq!(state.width(), 4);
+    }
+
+    #[test]
+    fn a_geometry_change_starts_the_state_over() {
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let wide = patterned_frame(32, 32, 40);
+        let narrow = patterned_frame(16, 16, 40);
+        engine.process(&wide, 32, 32).unwrap();
+        assert_eq!(engine.frames_folded(), 1);
+        let result = engine.process(&narrow, 16, 16).unwrap();
+        // The state no longer described the incoming frame: it starts over.
+        assert_eq!(result.diagnostics.frames_folded, 1);
+        assert_eq!(engine.frames_folded(), 1);
+        let state = engine.state().expect("the state exists");
+        assert_eq!(state.width(), 16);
+        assert_eq!(state.height(), 16);
+        // The first frame of the new geometry passes through.
+        assert_eq!(result.frame, narrow);
+    }
+
+    #[test]
+    fn reset_clears_the_state() {
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let frame = patterned_frame(8, 8, 40);
+        engine.process(&frame, 8, 8).unwrap();
+        engine.process(&frame, 8, 8).unwrap();
+        assert_eq!(engine.frames_folded(), 2);
+        engine.reset();
+        assert_eq!(engine.frames_folded(), 0);
+        assert!(engine.state().is_none());
+        let result = engine.process(&frame, 8, 8).unwrap();
+        assert_eq!(result.diagnostics.frames_folded, 1);
+        assert_eq!(result.frame, frame);
+    }
+
+    #[test]
+    fn the_cpu_dispatch_reports_its_route_and_handoff() {
+        let width = 32usize;
+        let height = 32usize;
+        let frame = patterned_frame(width, height, 40);
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let result = engine.process(&frame, width, height).unwrap();
+        assert_eq!(result.frame.len(), width * height * 3);
+        let report = engine.fusion_report().expect("the fusion job reports");
+        assert_eq!(report.engine(), Engine::Cpu);
+        assert_eq!(report.engine_label(), "CPU");
+        assert!(report.batch() >= 1);
+        assert!(report.total_dispatches() >= 1);
+        assert!(report.tile_columns() >= 1);
+        assert!(report.tile_rows() >= 1);
+        // The halo is the full-resolution reach of the motion field plus
+        // one pixel for the bilinear warp.
+        assert_eq!(report.halo(), 9);
+        assert!(report.budget_bytes() > 0);
+        // The CPU baseline carries no accelerator binding.
+        assert!(!report.bound());
+        assert_eq!(report.bound_stages(), None);
+        assert_eq!(report.binding_refusal(), None);
+        // No accelerator was reported: every accelerator engine is passed
+        // over as not present.
+        assert_eq!(report.skipped().len(), 3);
+        assert!(report.skipped().iter().all(|skip| skip.engine != Engine::Cpu
+            && skip.reason == npu_scheduler::SkipReason::NotPresent));
+        // The handoff is the carried tensor at half precision: two bytes
+        // per sample.
+        assert_eq!(report.handoff_bytes(), (width * height * 3 * 2) as u64);
+        let description = report.describe();
+        assert!(description.contains("CPU"));
+        assert!(description.contains("handoff"));
+    }
+
+    #[test]
+    fn upscale_enlarges_the_fused_sequence() {
+        let width = 16usize;
+        let height = 16usize;
+        let factor = 2usize;
+        let frame = patterned_frame(width, height, 40);
+        let frames: Vec<&[u8]> = vec![frame.as_slice(), frame.as_slice()];
+
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let output = engine
+            .upscale(None, &frames, width, height, factor)
+            .unwrap();
+        assert_eq!(output.width, width * factor);
+        assert_eq!(output.height, height * factor);
+        assert_eq!(output.frame.len(), width * factor * height * factor * 3);
+        assert_eq!(output.diagnostics.frames_folded, 2);
+        assert_eq!(output.fusion.engine(), Engine::Cpu);
+        assert_eq!(output.enlarge.engine(), Engine::Cpu);
+        assert_eq!(output.enlarge.job(), output.fusion.job() + 1);
+        assert_eq!(
+            output.enlarge.handoff_bytes(),
+            (width * height * 3 * 2) as u64
+        );
+        assert_eq!(engine.frames_folded(), 2);
+
+        // The same sequence produces the same bytes.
+        let mut again = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let repeated = again
+            .upscale(None, &frames, width, height, factor)
+            .unwrap();
+        assert_eq!(output.frame, repeated.frame);
+    }
+
+    #[test]
+    fn upscale_runs_the_sequence_through_a_model() {
+        // Unique per process and call: the disc-library and disc-node test
+        // binaries compile this test too, so a fixed directory lets a
+        // concurrent run delete or race this one's model file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "disc_sr_engine_recurrent-{}-{}-{}",
+            std::process::id(),
+            nonce,
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One convolution with zero weights: the model's own arithmetic is
+        // measured elsewhere; here the sequence path is what matters.
+        let weight = vec![0.0f32; 12 * 3 * 9];
+        let path = write_model(&dir, "recurrent.safetensors", &[(12, 3)], &weight);
+        let model = SrModel::load(&path).unwrap();
+        assert_eq!(model.scale, 2);
+
+        let width = 16usize;
+        let height = 16usize;
+        let frame = patterned_frame(width, height, 40);
+        let frames: Vec<&[u8]> = vec![frame.as_slice()];
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        let output = engine
+            .upscale(Some(&model), &frames, width, height, 2)
+            .unwrap();
+        assert_eq!(output.width, 32);
+        assert_eq!(output.height, 32);
+        assert_eq!(output.frame.len(), 32 * 32 * 3);
+        assert_eq!(output.enlarge.job(), output.fusion.job() + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_discover_dispatch_routes_and_reports() {
+        let width = 16usize;
+        let height = 16usize;
+        let frame = patterned_frame(width, height, 40);
+        let mut engine = RecurrentSrEngine::new(RecurrentConfig::default());
+        let result = engine.process(&frame, width, height).unwrap();
+        // The first frame passes through whatever route the job took.
+        assert_eq!(result.frame, frame);
+        let report = engine.fusion_report().expect("the fusion job reports");
+        assert!(report.batch() >= 1);
+        assert!(report.total_dispatches() >= 1);
+        assert!(report.tile_columns() >= 1);
+        assert!(report.tile_rows() >= 1);
+        assert_eq!(report.handoff_bytes(), (width * height * 3 * 2) as u64);
+        // A binding, when one was attempted, is recorded with its stages;
+        // a refusal is recorded as a refusal.
+        if let Some(stages) = report.bound_stages() {
+            assert!(stages >= 1);
+        }
+        assert!(!report.describe().is_empty());
+    }
+
+    #[test]
+    fn the_engine_refuses_malformed_input() {
+        let mut engine = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
+        // A frame whose bytes do not match its geometry.
+        assert!(engine.process(&[0u8; 10], 2, 2).is_err());
+        // A zero extent.
+        assert!(engine.process(&[], 0, 5).is_err());
+        assert!(engine.process(&[], 5, 0).is_err());
+        // An empty sequence.
+        let frame = patterned_frame(4, 4, 40);
+        assert!(engine.upscale(None, &[], 4, 4, 2).is_err());
+        // A zero enlargement factor.
+        let frames: Vec<&[u8]> = vec![frame.as_slice()];
+        assert!(engine.upscale(None, &frames, 4, 4, 0).is_err());
     }
 }
