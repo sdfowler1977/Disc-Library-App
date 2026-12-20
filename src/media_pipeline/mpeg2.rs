@@ -1356,15 +1356,16 @@ impl Reconstruction<'_> {
         let base = [128 << p.dc; 3];
         let mut dc = base;
         let mut m = Motion::default();
+        let address_pos = b.pos;
         let start = row * self.cols
             + read_address_increment(&mut b)
-                .map_err(|e| slice_context(e.into(), data, b.pos, 1, row + 1))?
+                .map_err(|e| slice_context(e.into(), data, address_pos, 1, row + 1))?
             - 1;
         if start / self.cols != row {
             return Err(slice_context(
                 "slice starts outside row".into(),
                 data,
-                b.pos,
+                address_pos,
                 1,
                 row + 1,
             ));
@@ -1485,13 +1486,15 @@ impl Reconstruction<'_> {
             if b.peek(left.min(23) as u8)? == 0 {
                 break;
             }
-            let inc = read_address_increment(&mut b)
-                .map_err(|e| slice_context(e.into(), data, b.pos, addr % self.cols + 2, row + 1))?;
+            let address_pos = b.pos;
+            let inc = read_address_increment(&mut b).map_err(|e| {
+                slice_context(e.into(), data, address_pos, addr % self.cols + 2, row + 1)
+            })?;
             if addr + inc >= limit {
                 return Err(slice_context(
                     "invalid macroblock address".into(),
                     data,
-                    b.pos,
+                    address_pos,
                     addr % self.cols + 2,
                     row + 1,
                 ));
@@ -1639,10 +1642,12 @@ struct Decoder {
     previous: Option<DecodedFrame>,
     latest: Option<DecodedFrame>,
     pending: Option<(Picture, DecodedFrame)>,
+    dropped_field: Option<(u32, usize)>,
     geometry: Option<SequenceInfo>,
 }
 impl Decoder {
     fn flush(&mut self, out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
+        self.dropped_field = None;
         if self.pending.is_some() {
             return Err("missing second field".into());
         }
@@ -1742,6 +1747,11 @@ impl Decoder {
             self.flush(out)?;
         }
         let seq = self.seq.as_ref().unwrap();
+        if let Some((time, structure)) = self.dropped_field.take() {
+            if p.kind == 2 && p.field() && p.time == time && p.structure != structure {
+                return Ok(());
+            }
+        }
         if let Some((a, old)) = &self.pending {
             if (old.width, old.height) != (w, h) {
                 return Err("inconsistent field dimensions".into());
@@ -1755,9 +1765,17 @@ impl Decoder {
                 return Err("unpaired MPEG-2 fields".into());
             }
         }
-        if self.pending.is_none() && self.latest.is_none() && p.kind != 1 {
+        if self.pending.is_none() && self.latest.is_none() && p.kind == 3 {
             return Ok(());
         }
+        // A random-access P may contain only intra macroblocks (§6.1.1.6).
+        // Defer the reference decision until reconstruction actually asks for one.
+        let unanchored_p = p.kind == 2
+            && self.latest.is_none()
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|(first, _)| first.kind == 2);
         let first = self.pending.as_ref().map(|(_, f)| f);
         let mut frame = first.cloned().unwrap_or_else(|| DecodedFrame {
             coding_type: p.kind,
@@ -1789,6 +1807,14 @@ impl Decoder {
                 if p.kind == 3 && self.previous.is_none() && p.time < self.anchor =>
             {
                 self.pending = None;
+                return Ok(());
+            }
+            Err(SliceError::MissingReference(_)) if unanchored_p => {
+                let was_first_field = first.is_none();
+                self.pending = None;
+                if p.field() && was_first_field {
+                    self.dropped_field = Some((p.time, p.structure));
+                }
                 return Ok(());
             }
             Err(SliceError::Syntax(msg) | SliceError::MissingReference(msg)) => {
@@ -2546,6 +2572,77 @@ mod tests {
         assert_eq!(frames[1].y[0], 50);
         assert_eq!(frames[1].y[16], 80);
         assert_eq!(frames[1].y[32], 90);
+    }
+    #[test]
+    fn random_access_all_intra_predicted_picture_is_decodable() {
+        for fields in [false, true] {
+            let mut w = small_sequence(fields);
+            let structures: &[u32] = if fields { &[1, 2] } else { &[3] };
+            for &structure in structures {
+                picture(&mut w, 2, 0, structure);
+                w.write_bits(1, 1);
+                w.write_bits(0b00011, 5); // P macroblock, intra
+                intra_blocks(
+                    &mut w,
+                    if structure == 2 { 80 } else { 40 },
+                    false,
+                    &mut [128; 3],
+                );
+            }
+            w.write_start_code(0xb7);
+            let frames = decode_mpeg2(&w.finish()).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].coding_type, 2);
+            assert_eq!(frames[0].y[0], 40);
+            if fields {
+                assert_eq!(frames[0].y[16], 80);
+            }
+        }
+    }
+    #[test]
+    fn unavailable_initial_prediction_recovers_at_intra_picture() {
+        for fields in [false, true] {
+            let mut w = small_sequence(fields);
+            picture(&mut w, 2, 0, if fields { 1 } else { 3 });
+            w.write_bits(1, 1);
+            w.write_bits(0b001, 3); // forward-only P
+            if fields {
+                w.write_bits(0b01, 2);
+                w.write_bits(0, 1);
+            } // field mode, select
+            w.write_bits(1, 1);
+            w.write_bits(1, 1); // zero vector, absent reference
+            if fields {
+                picture(&mut w, 2, 0, 2);
+                w.write_bits(1, 1);
+                w.write_bits(0b00011, 5);
+                intra_blocks(&mut w, 70, false, &mut [128; 3]);
+            }
+            if fields {
+                for structure in [1, 2] {
+                    picture(&mut w, 1, 1, structure);
+                    write_intra_macroblock(&mut w, 40, 128, 128, &mut [128; 3]);
+                }
+            } else {
+                picture(&mut w, 1, 1, 3);
+                write_intra_macroblock(&mut w, 40, 128, 128, &mut [128; 3]);
+            }
+            w.write_start_code(0xb7);
+            let frames = decode_mpeg2(&w.finish()).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].y[0], 40);
+        }
+    }
+    #[test]
+    fn malformed_initial_intra_predicted_picture_is_an_error() {
+        let mut w = small_sequence(false);
+        picture(&mut w, 2, 0, 3);
+        w.write_bits(1, 1);
+        w.write_bits(0b00011, 5);
+        w.write_start_code(0xb7);
+        let error = decode_mpeg2(&w.finish()).unwrap_err();
+        assert!(error.contains("picture 1 (P): slice 1"), "{error}");
+        assert!(!error.contains("missing prediction reference"), "{error}");
     }
     #[test]
     fn tall_slice_vertical_extension_maps_rows() {
