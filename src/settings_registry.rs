@@ -2396,6 +2396,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "capture_studio_widgets",
+        "Capture studio and macro pad widgets (state, commands)",
+        r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
+    ),
+    (
         "motion_graphics",
         "Timeline composition (timed layers, animation or template)",
         "{}",

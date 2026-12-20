@@ -14,6 +14,7 @@ mod bridge;
 mod capture;
 #[allow(dead_code)] mod dazzle_audio_sub_widgets;
 #[allow(dead_code)] mod dazzle_capture_widgets;
+mod dazzle_capture_studio_widgets;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]

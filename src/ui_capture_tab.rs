@@ -98,33 +98,33 @@ impl App {
             1,
         );
         let top = 118;
-        let ph = 320;
+        let ph = 210;
         let lw = 552;
         let rx = 24 + lw + 48;
         let rw = w - rx - 24;
         // Left column: capture source, title, library and the record control (both modes).
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        c.txt(48, top + 14, 300, "Capture source", 15, true, WHITE);
+        c.txt(48, top + 8, 300, "Capture source", 15, true, WHITE);
         self.btn(
             c,
             24 + lw - 120,
-            top + 10,
+            top + 4,
             96,
-            28,
+            24,
             "capture_refresh",
             "Refresh",
             0,
         );
-        let show_n = self.cap_sources.len().min(4);
+        let show_n = self.cap_sources.len().min(3);
         for i in 0..show_n {
             let src = &self.cap_sources[i];
             let label: String = src.label.chars().take(52).collect();
             self.btn(
                 c,
                 48,
-                top + 46 + i as i32 * 32,
+                top + 30 + i as i32 * 22,
                 lw - 48,
-                28,
+                20,
                 &format!("cap_src:{i}"),
                 &label,
                 if i == self.cap_idx { 2 } else { 0 },
@@ -133,7 +133,7 @@ impl App {
         if show_n == 0 {
             c.txt(
                 48,
-                top + 50,
+                top + 34,
                 lw - 48,
                 "No capture sources found. Press Refresh.",
                 13,
@@ -143,38 +143,38 @@ impl App {
         }
         // Capture-engine mode: what the recording engine follows. It sits beside the source
         // list because it decides how the selected source is captured.
-        c.txt(48, top + 178, 90, "Mode", 14, true, WHITE);
+        c.txt(48, top + 98, 90, "Mode", 13, true, WHITE);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
             self.btn(
                 c,
                 150 + i as i32 * 136,
-                top + 174,
+                top + 96,
                 130,
-                28,
+                22,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
                 engine_mode.label(),
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(48, top + 210, 90, "Title", 14, true, WHITE);
+        c.txt(48, top + 120, 90, "Title", 13, true, WHITE);
         let title = self.cap_title.clone();
         self.cap_field(
             c,
             150,
-            top + 206,
+            top + 118,
             lw - 150,
-            28,
+            22,
             "capedit:",
             &title,
             "Stream Capture",
         );
-        c.txt(48, top + 242, 90, "Library", 14, true, WHITE);
+        c.txt(48, top + 142, 90, "Library", 13, true, WHITE);
         self.btn(
             c,
             150,
-            top + 238,
+            top + 140,
             120,
-            28,
+            22,
             "cap_cat:movie",
             "Movies",
             if !self.cap_is_tv { 2 } else { 0 },
@@ -182,9 +182,9 @@ impl App {
         self.btn(
             c,
             278,
-            top + 238,
+            top + 140,
             120,
-            28,
+            22,
             "cap_cat:tv",
             "TV Shows",
             if self.cap_is_tv { 2 } else { 0 },
@@ -210,13 +210,13 @@ impl App {
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(48, top + 270, lw - 48, &status_line, 12, false, SOFT);
+        c.txt(48, top + 164, lw - 48, &status_line, 11, false, SOFT);
         self.btn(
             c,
             48,
-            top + 288,
+            top + 176,
             lw - 48,
-            28,
+            22,
             "capture_toggle",
             if self.capture.is_some() {
                 "Stop capture"
@@ -229,75 +229,79 @@ impl App {
         c.panel(rx, top, rw, ph, 14, PANEL, LINE);
         if professional {
             let fw = rw - 48;
-            c.txt(rx + 24, top + 14, fw, "Studio", 15, true, WHITE);
-            c.txt(rx + 24, top + 34, 200, "Scene", 13, true, WHITE);
+            // The compressed panel leaves the studio controls two fields per
+            // row; every control stays above the recording settings band.
+            let col = (fw - 8) / 2;
+            let lx = rx + 24;
+            let mx = lx + col + 8;
+            c.txt(lx, top + 8, fw, "Studio", 15, true, WHITE);
+            c.txt(lx, top + 28, col, "Scene", 13, true, WHITE);
+            c.txt(mx, top + 28, col, "Source layers", 13, true, WHITE);
             let scene = self.edit.extra.capture_scene.clone();
             self.cap_field(
                 c,
-                rx + 24,
-                top + 50,
-                fw,
-                28,
+                lx,
+                top + 44,
+                col,
+                22,
                 "capedit:scene",
                 &scene,
                 "Main scene",
             );
-            c.txt(rx + 24, top + 84, 200, "Source layers", 13, true, WHITE);
             let layers = self.edit.extra.capture_layers.clone();
             self.cap_field(
                 c,
-                rx + 24,
-                top + 100,
-                fw,
-                28,
+                mx,
+                top + 44,
+                col,
+                22,
                 "capedit:layers",
                 &layers,
                 "Screen;Audio;Camera",
             );
-            c.txt(rx + 24, top + 134, 200, "Stream output", 13, true, WHITE);
+            c.txt(lx, top + 70, col, "Stream output", 13, true, WHITE);
+            c.txt(mx, top + 70, col, "Capture card", 13, true, WHITE);
             let stream = self.edit.extra.capture_stream.clone();
             self.cap_field(
                 c,
-                rx + 24,
-                top + 150,
-                fw,
-                28,
+                lx,
+                top + 86,
+                col,
+                22,
                 "capedit:stream",
                 &stream,
                 "Local file only",
             );
-            c.txt(rx + 24, top + 184, 200, "Capture card", 13, true, WHITE);
             let card = self.edit.extra.capture_card.clone();
             self.cap_field(
                 c,
-                rx + 24,
-                top + 200,
-                fw,
-                28,
+                mx,
+                top + 86,
+                col,
+                22,
                 "capedit:card",
                 &card,
                 "Any input device",
             );
-            let hw2 = (fw - 8) / 2;
             self.toggle(
                 c,
-                rx + 24,
-                top + 236,
-                hw2,
+                lx,
+                top + 114,
+                col,
                 "cap_camfx",
                 "AI camera effects",
                 cam_fx,
             );
             self.toggle(
                 c,
-                rx + 24 + hw2 + 8,
-                top + 236,
-                hw2,
+                mx,
+                top + 114,
+                col,
                 "cap_micfx",
                 "AI microphone effects",
                 mic_fx,
             );
-            c.txt(rx + 24, top + 276, 200, "Encoder tuning", 13, true, WHITE);
+            c.txt(lx, top + 158, 200, "Encoder tuning", 13, true, WHITE);
             let bw = (fw - 18) / 4;
             for (i, s) in ["Auto", "Speed", "Quality", "Low latency"]
                 .iter()
@@ -305,8 +309,8 @@ impl App {
             {
                 self.btn(
                     c,
-                    rx + 24 + i as i32 * (bw + 6),
-                    top + 292,
+                    lx + i as i32 * (bw + 6),
+                    top + 174,
                     bw,
                     26,
                     &format!("tune{i}"),
@@ -494,13 +498,354 @@ impl App {
             "aac:48000:2:16:192",
         );
 
+        // The Capture Studio and Macro Pad widgets: the two Dazzle widgets this
+        // product owns, drawn live from the state the workspace drives. They sit
+        // in the band between the recording settings and the shared strip.
+        let ws_y = band_y + band_h + 4;
+        let ws_h = (h - 212) - ws_y - 4;
+        let ws_gap = 12;
+        let cs_w = ((w - 48 - ws_gap) * 58) / 100;
+        let pad_x = 24 + cs_w + ws_gap;
+        let pad_w = (w - 24) - pad_x;
+
+        // ----- Capture Studio ------------------------------------------------
+        let cs_mode = self.capture_studio.mode();
+        let cs_sel = self.capture_studio.selected_source_index();
+        let cs_count = self.capture_studio.source_count();
+        let cs_sel_name: String = self
+            .capture_studio
+            .sources()
+            .get(cs_sel)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let cs_codec = self.capture_studio.codec();
+        let cs_cfr = self.capture_studio.constant_frame_rate();
+        let cs_multi = self.capture_studio.multi_track_audio();
+        let cs_track_count = self.capture_studio.audio_tracks().len();
+        let cs_transition = self.capture_studio.transition();
+        let cs_retention = self.capture_studio.retention_window_seconds();
+        let cs_recording = self.capture_studio.recording();
+        let cs_streaming = self.capture_studio.streaming();
+        let cs_frame_rate = self.capture_studio.frame_rate();
+        let cs_bitrate = self.capture_studio.bitrate_kbps();
+        let cs_last_clip = self.capture_studio.last_clip().cloned();
+
+        c.panel(24, ws_y, cs_w, ws_h, 14, PANEL, LINE);
+        c.txt(40, ws_y + 6, 190, "Capture studio", 14, true, WHITE);
+        let cs_live = if cs_recording {
+            "● REC      "
+        } else if cs_streaming {
+            "● STREAM   "
+        } else {
+            ""
+        };
+        c.txt(
+            236,
+            ws_y + 7,
+            cs_w - 276,
+            &format!("{cs_live}{} mode", cs_mode.label()),
+            11,
+            false,
+            if cs_recording || cs_streaming {
+                AMBER
+            } else {
+                SOFT
+            },
+        );
+        // The studio's own source list, walked one entry at a time and
+        // rescanned from the live capture inputs.
+        let src_y = ws_y + 26;
+        self.btn(c, 40, src_y, 28, 24, "cs_src_prev", "<", 0);
+        self.btn(c, 72, src_y, 28, 24, "cs_src_next", ">", 0);
+        self.btn(c, 104, src_y, 70, 24, "cs_rescan", "Rescan", 0);
+        let mode_w = 130;
+        let mode_x = 24 + cs_w - 16 - mode_w;
+        self.btn(
+            c,
+            mode_x,
+            src_y,
+            mode_w,
+            24,
+            "cs_mode",
+            cs_mode.label(),
+            if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+                2
+            } else {
+                0
+            },
+        );
+        c.txt(
+            182,
+            src_y + 5,
+            mode_x - 190,
+            &format!("{cs_sel_name}   ·   {cs_count} sources"),
+            12,
+            false,
+            SOFT,
+        );
+        // The frame rate and bitrate the declaration's text controls bind, the
+        // constant-frame-rate and multi-track-audio switches and the transport.
+        let field_y = ws_y + 56;
+        let mut field_x = 40;
+        for field in crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_FIELDS
+            .iter()
+            .copied()
+        {
+            let buf: String = match field {
+                "frame_rate" => self.cs_frame_rate_buf.clone(),
+                "bitrate" => self.cs_bitrate_buf.clone(),
+                _ => String::new(),
+            };
+            let (placeholder, fw) = match field {
+                "frame_rate" => ("30", 64),
+                "bitrate" => ("8000", 76),
+                _ => ("", 60),
+            };
+            self.cap_field(
+                c,
+                field_x,
+                field_y,
+                fw,
+                22,
+                &format!("capedit:cs_{field}"),
+                &buf,
+                placeholder,
+            );
+            field_x += fw + 6;
+        }
+        self.btn(
+            c,
+            field_x,
+            field_y,
+            46,
+            22,
+            "cs_cfr",
+            "CFR",
+            if cs_cfr { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            field_x + 52,
+            field_y,
+            90,
+            22,
+            "cs_multi",
+            "Multi audio",
+            if cs_multi { 2 } else { 0 },
+        );
+        let rec_x = 24 + cs_w - 16 - 232;
+        self.btn(
+            c,
+            rec_x,
+            field_y,
+            74,
+            22,
+            "cs_record",
+            if cs_recording { "Stop rec" } else { "Record" },
+            if cs_recording { 1 } else { 0 },
+        );
+        self.btn(
+            c,
+            rec_x + 80,
+            field_y,
+            74,
+            22,
+            "cs_stream",
+            if cs_streaming { "Stop str" } else { "Stream" },
+            if cs_streaming { 1 } else { 0 },
+        );
+        self.btn(c, rec_x + 160, field_y, 72, 22, "cs_clip", "Save clip", 0);
+        // The codec and the scene transition.
+        let enc_y = ws_y + 84;
+        let mut cx = 40;
+        for (codec, label) in [
+            (
+                crate::dazzle_capture_studio_widgets::VideoCodec::H264,
+                "H.264",
+            ),
+            (
+                crate::dazzle_capture_studio_widgets::VideoCodec::Hevc,
+                "HEVC",
+            ),
+            (crate::dazzle_capture_studio_widgets::VideoCodec::Av1, "AV1"),
+        ] {
+            self.btn(
+                c,
+                cx,
+                enc_y,
+                50,
+                24,
+                &format!("cs_codec:{}", codec.label()),
+                label,
+                if cs_codec == codec { 2 } else { 0 },
+            );
+            cx += 54;
+        }
+        cx += 12;
+        for (transition, label) in [
+            (
+                crate::dazzle_capture_studio_widgets::SceneTransition::Cut,
+                "Cut",
+            ),
+            (
+                crate::dazzle_capture_studio_widgets::SceneTransition::Fade,
+                "Fade",
+            ),
+            (
+                crate::dazzle_capture_studio_widgets::SceneTransition::Swipe,
+                "Swipe",
+            ),
+            (
+                crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe,
+                "Luma wipe",
+            ),
+        ] {
+            let tw = if label == "Luma wipe" { 74 } else { 46 };
+            self.btn(
+                c,
+                cx,
+                enc_y,
+                tw,
+                24,
+                &format!("cs_transition:{}", transition.label()),
+                label,
+                if cs_transition == transition { 2 } else { 0 },
+            );
+            cx += tw + 4;
+        }
+        let cs_clip_note = match &cs_last_clip {
+            Some(receipt) => format!("last clip {} s", receipt.requested_seconds),
+            None => "no clip saved".to_string(),
+        };
+        c.txt(
+            40,
+            ws_y + 112,
+            cs_w - 56,
+            &format!(
+                "{} · {} fps · {} kbps · {} s replay · {} audio tracks · {}",
+                cs_codec.label().to_uppercase(),
+                cs_frame_rate,
+                cs_bitrate,
+                cs_retention,
+                cs_track_count,
+                cs_clip_note
+            ),
+            11,
+            false,
+            SOFT,
+        );
+
+        // ----- Macro Pad -----------------------------------------------------
+        let pad_mode = self.stream_deck.mode();
+        let pad_grid = self.stream_deck.grid_size();
+        let pad_keys = self.stream_deck.keys().to_vec();
+        let pad_on_air = self
+            .stream_deck
+            .tallies()
+            .iter()
+            .filter(|t| {
+                **t == crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            })
+            .count();
+        let pad_playbooks: Vec<String> = self.stream_deck.playbooks().to_vec();
+        let pad_clip_window = self.stream_deck.clip_window_seconds();
+        let pad_last_clip = self.stream_deck.last_clip().cloned();
+
+        c.panel(pad_x, ws_y, pad_w, ws_h, 14, PANEL, LINE);
+        c.txt(
+            pad_x + 16,
+            ws_y + 6,
+            pad_w - 32,
+            &format!(
+                "Macro pad · {} · {}×{} grid",
+                pad_mode.label(),
+                pad_grid.0,
+                pad_grid.1
+            ),
+            14,
+            true,
+            WHITE,
+        );
+        let pad_cols = pad_grid.1.max(1);
+        let key_gap = 4;
+        let key_h = 22;
+        let key_w = (pad_w - 32 - (pad_cols as i32 - 1) * key_gap) / pad_cols as i32;
+        for key in &pad_keys {
+            let row = key.index / pad_cols;
+            let col = key.index % pad_cols;
+            let kx = pad_x + 16 + col as i32 * (key_w + key_gap);
+            let ky = ws_y + 26 + row as i32 * (key_h + key_gap);
+            if ky + key_h > ws_y + ws_h {
+                break;
+            }
+            let tally = self
+                .stream_deck
+                .tally(key.index)
+                .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
+            let hot =
+                self.hit(c, kx, ky, key_w, key_h, &format!("pad_key:{}", key.index));
+            let bg = match tally {
+                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 0x6e2430,
+                crate::dazzle_capture_studio_widgets::TallyState::Preview => 0x5e4322,
+                crate::dazzle_capture_studio_widgets::TallyState::Off => FIELD,
+            };
+            c.panel(
+                kx,
+                ky,
+                key_w,
+                key_h,
+                6,
+                if hot {
+                    mix(bg, 0x99fbff, 0.18)
+                } else {
+                    bg
+                },
+                if hot { CYAN } else { 0x2b4056 },
+            );
+            c.center(
+                kx + 3,
+                ky,
+                key_w - 6,
+                key_h,
+                &key.label,
+                11,
+                false,
+                if tally == crate::dazzle_capture_studio_widgets::TallyState::Off {
+                    WHITE
+                } else {
+                    DARK
+                },
+            );
+        }
+        let pad_pb_note = if pad_playbooks.is_empty() {
+            "no playbooks".to_string()
+        } else {
+            pad_playbooks.join(", ")
+        };
+        let pad_clip_note = match &pad_last_clip {
+            Some(receipt) => format!("{} s clip", receipt.requested_seconds),
+            None => "no clip".to_string(),
+        };
+        c.txt(
+            pad_x + 16,
+            ws_y + 106,
+            pad_w - 32,
+            &format!(
+                "{pad_pb_note} · {} s window · {} on air · {}",
+                pad_clip_window, pad_on_air, pad_clip_note
+            ),
+            11,
+            false,
+            SOFT,
+        );
+
         // Shared control strip: automation, AI assistance and the upscaling pipeline.
-        // Anchored above the status bar, below the two content columns.
-        let strip_y = h - 242;
+        // Anchored above the status bar, below the widget band.
+        let strip_y = h - 212;
         let gw = (w - 96) / 3;
         let iw = gw - 32;
         for gx in [24, 24 + gw + 24, 24 + 2 * (gw + 24)] {
-            c.panel(gx, strip_y, gw, 190, 14, PANEL, LINE);
+            c.panel(gx, strip_y, gw, 160, 14, PANEL, LINE);
         }
         let ix = 24 + 16;
         c.txt(ix, strip_y + 10, iw, "Automation", 14, true, WHITE);

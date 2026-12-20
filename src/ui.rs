@@ -89,12 +89,36 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    /// The capture studio widget's live state: the source selector, the
+    /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
+    /// the multi-track audio toggle, the scene transition selector and the
+    /// live record, stream and replay-save state.
+    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    /// The macro pad widget's live state: the configurable macro-key grid,
+    /// its live tally state, the playbook trigger and the instant-clip
+    /// trigger.
+    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    /// The live edit buffers for the Capture Studio's two text controls. They
+    /// carry the digits the operator is typing; each parsed value is written
+    /// straight through to the widget state, so the buffer is only ever the
+    /// in-flight text and the state holds the committed number.
+    cs_frame_rate_buf: String,
+    cs_bitrate_buf: String,
+    /// How many pictures the live capture has already fed into the capture
+    /// studio and macro pad replay rings. The rings are fed the pictures each
+    /// capture adds on top of this count, so an instant clip saves the window
+    /// the ring holds. Reset when a new capture starts.
+    cs_ring_frames: u64,
 }
 impl App {
     fn new(win: H) -> Self {
         let cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
+        let capture_studio = crate::dazzle_capture_studio_widgets::CaptureStudioState::new();
+        let stream_deck = crate::dazzle_capture_studio_widgets::StreamDeckPadState::new();
+        let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
+        let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -152,6 +176,11 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            capture_studio,
+            stream_deck,
+            cs_frame_rate_buf,
+            cs_bitrate_buf,
+            cs_ring_frames: 0,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -293,6 +322,20 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        // The live capture feeds the capture studio and macro pad replay rings,
+        // so an instant clip saves the window the ring holds. The rings are fed
+        // the pictures each capture adds on top of the count already fed.
+        if let Some(handle) = self.capture.as_ref() {
+            let frames = handle.frames();
+            if frames > self.cs_ring_frames {
+                let delta = frames - self.cs_ring_frames;
+                self.cs_ring_frames = frames;
+                let fps = u64::from(self.capture_studio.frame_rate().max(1));
+                let bytes_per_frame = (self.capture_studio.bitrate_kbps() * 1000) / (8 * fps);
+                self.capture_studio.retain(delta, delta * bytes_per_frame);
+                self.stream_deck.retain(delta, delta * bytes_per_frame);
+            }
+        }
         if let Ok(m) = self.notice_rx.try_recv() {
             self.peer_status = m;
             change = true

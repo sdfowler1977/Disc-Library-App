@@ -447,6 +447,28 @@ impl DerefMut for StudioGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target { self.0.as_mut().expect("Studio settings must be loaded before use") }
 }
 
+/// The family and the name of the source the widget state carries, looked up
+/// by name. The state's source list carries each source's family, so the
+/// studio's source switch receives the family the widget discovered rather
+/// than a guessed one.
+fn widget_source(state: &V, name: &str) -> Option<(String, String)> {
+    let sources = state.get("sources")?.as_array()?;
+    sources.iter().find_map(|source| {
+        let entry_name = source.get("name")?.as_str()?;
+        let kind = source.get("kind")?.as_str()?;
+        (entry_name == name).then(|| (kind.to_string(), entry_name.to_string()))
+    })
+}
+
+/// Report what the studio did with one bound widget outcome: the value the
+/// studio returned when it applied, or the error that stopped it.
+fn studio_applied(result: R<V>) -> V {
+    match result {
+        Ok(value) => json!({"applied": true, "result": value}),
+        Err(error) => json!({"applied": false, "error": error}),
+    }
+}
+
 impl Studio {
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
@@ -1084,6 +1106,117 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
+    /// Bind the widget operation to the live studio. Every outcome the
+    /// widgets left behind runs against the real studio, and the report names
+    /// what the studio did for each outcome. An outcome the studio holds no
+    /// binding for is reported as unbound rather than dropped, so nothing is
+    /// silent.
+    fn sync_widget_studio(&self, result: &V) -> V {
+        let state = result
+            .get("state")
+            .and_then(|state| {
+                state.get(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+            })
+            .cloned()
+            .unwrap_or(V::Null);
+        let mut bound = Vec::new();
+        if let Some(outcomes) = result.get("outcomes").and_then(|v| v.as_array()) {
+            for entry in outcomes {
+                let Some(outcome) = entry.get("outcome") else {
+                    continue;
+                };
+                let name = outcome
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let applied = self.bind_widget_outcome(&state, &name, outcome);
+                bound.push(json!({"outcome": name, "studio": applied}));
+            }
+        }
+        json!({"bound": bound})
+    }
+
+    /// Run one widget outcome against the real studio and report what it did.
+    fn bind_widget_outcome(&self, state: &V, name: &str, outcome: &V) -> V {
+        match name {
+            "recording_started" => studio_applied(self.command("capture_start", &[])),
+            "recording_stopped" => studio_applied(self.command("capture_stop", &[])),
+            "clip_saved" => {
+                let seconds = outcome["receipt"]["requested_seconds"].as_u64().unwrap_or(0);
+                studio_applied(self.command(
+                    "replay_save",
+                    &[("duration_seconds".to_string(), seconds.to_string())],
+                ))
+            }
+            "playbook_run" => {
+                let playbook = outcome["receipt"]["name"].as_str().unwrap_or_default();
+                studio_applied(self.command(
+                    "playbook_run",
+                    &[("name".to_string(), playbook.to_string())],
+                ))
+            }
+            "source_selected" => {
+                let source = outcome["source"].as_str().unwrap_or_default();
+                match widget_source(state, source) {
+                    Some((kind, id)) => studio_applied(self.command(
+                        "source_switch",
+                        &[("kind".to_string(), kind), ("id".to_string(), id)],
+                    )),
+                    None => json!({
+                        "applied": false,
+                        "error": format!("the widget carries no source named {source:?}")
+                    }),
+                }
+            }
+            "codec_selected" => {
+                let codec = outcome["codec"].as_str().unwrap_or_default();
+                studio_applied(self.command(
+                    "encode_profile",
+                    &[("codec".to_string(), codec.to_string())],
+                ))
+            }
+            "command_forwarded" => {
+                let command = outcome["command"].as_str().unwrap_or_default();
+                match command {
+                    "start_capture" => studio_applied(self.command("capture_start", &[])),
+                    "stop_capture" => studio_applied(self.command("capture_stop", &[])),
+                    "select_source" => {
+                        let source = state
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        match widget_source(state, source) {
+                            Some((kind, id)) => studio_applied(self.command(
+                                "source_switch",
+                                &[("kind".to_string(), kind), ("id".to_string(), id)],
+                            )),
+                            None => json!({
+                                "applied": false,
+                                "error": format!("the widget carries no source named {source:?}")
+                            }),
+                        }
+                    }
+                    "select_codec" => {
+                        let codec = state
+                            .get("codec")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        studio_applied(self.command(
+                            "encode_profile",
+                            &[("codec".to_string(), codec.to_string())],
+                        ))
+                    }
+                    other => studio_applied(self.command(other, &[])),
+                }
+            }
+            _ => json!({
+                "applied": false,
+                "error": "the studio holds no binding for this outcome"
+            }),
+        }
+    }
+
     /// Run one studio command by name. The RPC dispatch surface and the
     /// playbook runner share this router, so a playbook drives the product
     /// exactly as a controller does.
@@ -1189,6 +1322,11 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // The serve bridge answers widget commands against the shipped widget
+        // documents, so the declarations are proven to match the binding before
+        // the server takes a single command.
+        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());
@@ -1548,7 +1686,14 @@ impl App for Desktop {
                 Some(V::Null) | None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
-            return crate::engine_cli::operation(k, &input);
+            let mut result = crate::engine_cli::operation(k, &input)?;
+            if k == "capture_studio_widgets" {
+                // The widget operation leaves the widgets holding state; bind
+                // the live studio to it and report what the studio applied.
+                let sync = self.studio.sync_widget_studio(&result);
+                result["studio_sync"] = sync;
+            }
+            return Ok(result);
         }
         if k.starts_with("studio_") || matches!(k, "capture_start" | "capture_stop" | "scene_switch" | "scene_new" | "source_switch" | "audio_mute" | "audio_gain" | "encode_profile" | "replay_save" | "playbook_run") {
             self.studio.refresh_settings()?;

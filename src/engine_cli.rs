@@ -2958,7 +2958,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
-    match name {
+    let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
@@ -2974,8 +2974,69 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
         _ => Err("Unknown operation".into()),
+    };
+    // The widget operation leaves the two widgets holding state. Persist the
+    // state the result carries, so the next call - on this machine or on the
+    // server - seeds the widgets from it.
+    if name == "capture_studio_widgets" {
+        if let Ok(out) = result.as_ref() {
+            let mut settings = runtime_settings()?;
+            persist_widget_state(&mut settings, out)?;
+        }
     }
+    result
+}
+
+/// Write the state a widget operation left behind into the settings store,
+/// under the operation's own key, and save the store to studio.json.
+fn persist_widget_state(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+    result: &Value,
+) -> R<()> {
+    let state = result
+        .get("state")
+        .ok_or_else(|| "the widget operation returned no state".to_owned())?;
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    settings
+        .set_user(
+            "capture_studio_widgets",
+            crate::settings_registry::SettingValue::Text(state.to_string()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_settings_store(settings, &dir)
+}
+
+/// Write the settings store to studio.json, retaining the older Studio values
+/// the unified picture store now owns, so the retained copies survive every
+/// save path.
+fn save_settings_store(
+    settings: &crate::settings_registry::SettingsRegistry,
+    dir: &std::path::Path,
+) -> R<()> {
+    let mut document = settings.to_json();
+    remove_unified_overrides(&mut document);
+    if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
+        if let Ok(previous) = serde_json::from_str::<Value>(&text) {
+            for key in UNIFIED_KEYS {
+                if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
+                    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+                        saved.insert(key.to_owned(), value);
+                    }
+                }
+            }
+        }
+    }
+    crate::queue::save(&dir.join("studio.json"), &document.to_string())
 }
 
 pub fn settings_command(args: &[String]) -> R<String> {
@@ -3054,22 +3115,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 .map_err(|e| e.to_string())?;
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let mut document = settings.to_json();
-            // Retain older Studio values as user data, even though the
-            // unified settings file is now authoritative for these controls.
-            remove_unified_overrides(&mut document);
-            if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
-                if let Ok(previous) = serde_json::from_str::<Value>(&text) {
-                    for key in UNIFIED_KEYS {
-                        if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
-                            if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
-                                saved.insert(key.to_owned(), value);
-                            }
-                        }
-                    }
-                }
-            }
-            crate::queue::save(&dir.join("studio.json"), &document.to_string())?;
+            save_settings_store(&settings, &dir)?;
             view_to_json(&row)
         }
     };
