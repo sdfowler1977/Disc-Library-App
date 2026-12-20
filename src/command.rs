@@ -89,6 +89,11 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
+    // The colour grading commands take a source, an output and the grade
+    // itself, and they answer with the same engine the bridge answers with.
+    if let Some(command) = crate::color_grade::grading_command(arg(1)?) {
+        return crate::color_grade::run_command(command, &a[2..]);
+    }
     if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"

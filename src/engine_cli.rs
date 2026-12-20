@@ -2633,6 +2633,8 @@ mod tests {
             cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
             target: None,
             neural: None,
+            grade: None,
+            colour: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -2738,8 +2740,24 @@ pub fn help() -> String {
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
+--color-grade SOURCE OUTPUT [--exposure STOPS] [--contrast N] [--highlights N] [--shadows N]
+                   [--whites N] [--blacks N] [--temperature N] [--tint N] [--saturation N]
+                   [--vibrance N] [--pivot N] [--lift-red N] [--lift-green N] [--lift-blue N]
+                   [--gamma-red N] [--gamma-green N] [--gamma-blue N] [--gain-red N]
+                   [--gain-green N] [--gain-blue N] [--curve-luma POINTS] [--curve-red POINTS]
+                   [--curve-green POINTS] [--curve-blue POINTS] [--hsl-keys KEYS] [--lut-path PATH]
+                   [--lut-intensity N] [--lut-interpolation NAME] [--hdr auto|on|off]
+                   [--hdr-operator NAME] [--hdr-source-peak-nits N] [--hdr-target-peak-nits N]
+                   [--bitrate N] [--settings FILE] [--no-grade]
+--color-grade-export-lut OUTPUT [--size N] [the same grade options]
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Grade settings: grade.enabled, grade.exposure, grade.contrast, grade.highlights, grade.shadows, grade.whites,
+grade.blacks, grade.temperature, grade.tint, grade.saturation, grade.vibrance, grade.pivot, grade.lift_red,
+grade.lift_green, grade.lift_blue, grade.gamma_red, grade.gamma_green, grade.gamma_blue, grade.gain_red,
+grade.gain_green, grade.gain_blue, grade.curve_luma, grade.curve_red, grade.curve_green, grade.curve_blue,
+grade.hsl_keys, grade.lut_path, grade.lut_intensity, grade.lut_interpolation, grade.hdr_enabled,
+grade.hdr_operator, grade.hdr_source_peak_nits, grade.hdr_target_peak_nits.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2880,6 +2898,52 @@ pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false)
 }
 
+/// The fields the settings of a prefix name.
+///
+/// The settings of every key that starts with the prefix are read into the
+/// fields of the request, and the environment is read over the saved value.
+/// A field the request names itself is left alone, so a caller that names a
+/// field is not overruled by the value that was saved for it. The passphrase
+/// file is left alone as well: it names a secret on disk and never travels
+/// with the request.
+pub fn settings_fields(
+    settings: &crate::settings_registry::SettingsRegistry,
+    prefix: &str,
+    explicit: &serde_json::Map<String, Value>,
+    fields: &mut serde_json::Map<String, Value>,
+) -> R<()> {
+    use crate::settings_registry::Origin;
+    for descriptor in settings.descriptors() {
+        let key = descriptor.key;
+        let Some(field) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if explicit.contains_key(field) || field == "passphrase_file" {
+            continue;
+        }
+        let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+        let value = match crate::overrides::studio_environment(key)? {
+            Some((variable, raw)) => {
+                let value = crate::settings_registry::parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                value.to_json()
+            }
+            None if origin == Origin::BuiltInDefault
+                && (fields.contains_key(field) || saved.to_json() == "") =>
+            {
+                continue
+            }
+            None => saved.to_json(),
+        };
+        fields.insert(field.into(), value);
+    }
+    Ok(())
+}
+
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true)
 }
@@ -2897,7 +2961,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if gui && name != "dvd_nav" { fields.append(&mut explicit); }
+    if gui && name != "dvd_nav" {
+        // The grading operations keep the request they were given beside the
+        // fields, so that a grade the panel names is the grade that is
+        // applied and the saved settings only fill in what it leaves out.
+        if matches!(name, "color_grade" | "hdr_tone_map") {
+            fields.append(&mut explicit.clone());
+        } else {
+            fields.append(&mut explicit);
+        }
+    }
     if !gui && explicit.contains_key("passphrase_file") {
         return Err("Configure the passphrase file locally in settings".into());
     }
@@ -2911,40 +2984,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 .map_err(|e| format!("studio.json: {name}: {e}"))?,
         );
     }
-    if let Some(prefix) = match name {
-        "render_queue" => Some("render."),
-        "transport_srt" => Some("srt."),
-        "time_remap" => Some("time_remap."),
-        _ => None,
-    } {
-        for descriptor in settings.descriptors() {
-            let key = descriptor.key;
-            let Some(field) = key.strip_prefix(prefix) else {
-                continue;
-            };
-            if explicit.contains_key(field) || field == "passphrase_file" {
-                continue;
-            }
-            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
-            let value = match overrides::studio_environment(key)? {
-                Some((variable, raw)) => {
-                    let value = settings_registry::parse_text_value(descriptor.kind, &raw)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    descriptor
-                        .rule
-                        .check(descriptor.kind, &value)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    value.to_json()
-                }
-                None if origin == Origin::BuiltInDefault
-                    && (fields.contains_key(field) || saved.to_json() == "") =>
-                {
-                    continue
-                }
-                None => saved.to_json(),
-            };
-            fields.insert(field.into(), value);
-        }
+    let prefixes: &[&str] = match name {
+        "render_queue" => &["render."],
+        "transport_srt" => &["srt."],
+        "time_remap" => &["time_remap."],
+        "color_grade" | "hdr_tone_map" => &["grade."],
+        _ => &[],
+    };
+    for prefix in prefixes {
+        settings_fields(&settings, prefix, &explicit, &mut fields)?;
     }
     fields.append(&mut explicit);
     if name == "transport_srt" && !fields.contains_key("passphrase") {
@@ -2962,6 +3010,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "color_grade" => color_grade::operation(&x),
+        "hdr_tone_map" => color_grade::tone_map(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

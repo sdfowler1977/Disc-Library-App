@@ -40,6 +40,16 @@
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
       "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
+    },
+    "color_grade": {
+      "label": "Colour grade",
+      "actions": ["apply", "describe", "export_lut"],
+      "fields": ["source:path", "output:path", "settings:path", "enabled:bool", "exposure:float", "contrast:float", "highlights:float", "shadows:float", "whites:float", "blacks:float", "temperature:float", "tint:float", "saturation:float", "vibrance:float", "pivot:float", "lift_red:float", "lift_green:float", "lift_blue:float", "gamma_red:float", "gamma_green:float", "gamma_blue:float", "gain_red:float", "gain_green:float", "gain_blue:float", "lut_path:path", "lut_intensity:float", "lut_interpolation:choice:tetrahedral|trilinear", "hdr_enabled:choice:auto|on|off", "hdr_operator:choice:reinhard|hable|bt2390|aces|mobius", "hdr_source_peak_nits:uint", "hdr_target_peak_nits:uint", "size:uint", "bitrate_kbps:uint", "height:uint"]
+    },
+    "hdr_tone_map": {
+      "label": "HDR tone map",
+      "actions": ["apply"],
+      "fields": ["source:path", "output:path", "hdr_enabled:choice:auto|on|off", "hdr_operator:choice:reinhard|hable|bt2390|aces|mobius", "hdr_source_peak_nits:uint", "hdr_target_peak_nits:uint", "bitrate_kbps:uint", "height:uint"]
     }
   }
 }

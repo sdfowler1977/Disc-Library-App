@@ -5,7 +5,7 @@
 #[path = "../src/media_pipeline/h264_cabac.rs"] mod h264_cabac;
 #[path = "../src/media_pipeline/h264_deblock.rs"] mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"] mod h264;
-#[path = "../src/media_pipeline/mp4.rs"] mod mp4;
+#[path = "../src/media_pipeline/mp4.rs"] pub mod mp4;
 #[path = "../src/media_pipeline/ac3.rs"] mod ac3;
 #[path = "../src/media_pipeline/mpeg2.rs"] mod mpeg2;
 #[path = "../src/media_pipeline/legacy.rs"] mod legacy;

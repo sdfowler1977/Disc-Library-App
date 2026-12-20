@@ -629,6 +629,8 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
         neural:None,
+        grade:None,
+        colour:None,
         progress:&mut progress_report,
     };
     let report=crate::media_pipeline::encode(&mut request)

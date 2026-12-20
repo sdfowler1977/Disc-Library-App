@@ -46,7 +46,7 @@ mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 mod h264;
 #[path = "../src/media_pipeline/mp4.rs"]
-mod mp4;
+pub mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 mod mpeg2;
 #[path = "../src/media_pipeline/ac3.rs"]

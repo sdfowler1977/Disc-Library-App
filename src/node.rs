@@ -214,6 +214,8 @@ fn process(
         audio_out: None,
         pad: None,
         neural: if neural { Some(&mut raise) } else { None },
+        grade: None,
+        colour: None,
         progress: &mut progress,
     };
     task.update("Converting", 0., mode);

@@ -127,6 +127,36 @@ mod tests {
     }
 
     #[test]
+    fn a_saturated_colour_comes_back_as_it_was() {
+        let width = 2;
+        let height = 2;
+        for colour in [
+            [205u8, 0, 0],
+            [0, 205, 0],
+            [0, 0, 205],
+            [205, 205, 0],
+            [0, 205, 205],
+            [205, 0, 205],
+            [128, 64, 192],
+        ] {
+            let mut rgb = Vec::new();
+            for _ in 0..width * height {
+                rgb.extend_from_slice(&colour);
+            }
+            let (y, cb, cr) = rgb24_to_yuv420p(&rgb, width, height).expect("planes");
+            let back = yuv420p_to_rgb24(&y, &cb, &cr, width, height).expect("colour");
+            for pixel in back.chunks(3) {
+                for channel in 0..3 {
+                    assert!(
+                        pixel[channel].abs_diff(colour[channel]) <= 4,
+                        "{colour:?} came back as {pixel:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_picture_goes_back_to_what_it_was() {
         let width = 4;
         let height = 4;

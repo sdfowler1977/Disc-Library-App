@@ -552,6 +552,8 @@ impl Job {
             audio_stream: audio.map(|v| (v & 255) as u8),
             audio_out: None,
             neural: None,
+            grade: None,
+            colour: None,
             progress: &mut progress,
         };
         if crate::media_pipeline::encode(&mut request).is_err()

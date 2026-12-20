@@ -215,7 +215,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "color_grade" | "hdr_tone_map"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -582,6 +585,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "color_grade" || value == "hdr_tone_map" {
+                "apply"
             } else {
                 "render"
             };
@@ -697,6 +702,9 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "apply" => "apply",
+                "describe" => "describe",
+                "export_lut" => "export_lut",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
@@ -1198,7 +1206,18 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a {
+                    "watch_start" => "Start watch",
+                    "watch_status" => "Watch status",
+                    "watch_stop" => "Stop watch",
+                    "play" => "Play DVD",
+                    "menu_picture" => "DVD menu",
+                    "apply" if self.operation.kind == "hdr_tone_map" => "Tone map",
+                    "apply" => "Apply grade",
+                    "describe" => "Describe",
+                    "export_lut" => "Export table",
+                    _ => a,
+                },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -1945,5 +1964,86 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+    #[test]
+    fn the_operations_panel_grades_a_picture_and_writes_a_table() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("operations-grading");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:color_grade").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:action:apply", "op:action:describe", "op:action:export_lut"] {
+            assert!(app.hits.iter().any(|hit| hit.action == key), "{key}");
+        }
+        assert_eq!(app.operation.action, "apply");
+        let clip = data.path.join("clip.m2v");
+        fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        // The grade is applied to a picture the program reads, so the source
+        // is the movie the render queue writes.
+        let source = data.path.join("movie.mp4");
+        let request = serde_json::json!({
+            "action": "render",
+            "source": clip,
+            "output": source,
+            "workers": 1
+        });
+        crate::engine_cli::operation("render_queue", &request.to_string()).unwrap();
+        // A grade that was saved must not overrule the grade the panel carries.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"grade.exposure":0.25}}"#,
+        )
+        .unwrap();
+        let output = data.path.join("graded.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:exposure").unwrap();
+        app.input("0.5");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "apply");
+        assert_eq!(payload["exposure"], 0.5);
+        execute(&mut app, &mut canvas);
+        assert!(output.is_file(), "{}", app.operation.result);
+        let answer: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(answer["action"], "apply");
+        assert_eq!(answer["grade"]["exposure"], 0.5);
+        // The table of the grade is written by the export action.
+        let table = data.path.join("grade.cube");
+        app.action("op:action:export_lut").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(&"\u{8}".repeat(output.to_str().unwrap().len()));
+        app.input(table.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(table.is_file(), "{}", app.operation.result);
+        let cube = fs::read_to_string(&table).unwrap();
+        assert!(cube.contains("LUT_3D_SIZE"), "{cube}");
+        // The tone map of a high dynamic range picture is offered as well.
+        app.action("op:kind:hdr_tone_map").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:action:apply"));
+        app.action("op:field:hdr_operator").unwrap();
+        app.input("bt2390");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "apply");
+        assert_eq!(payload["hdr_operator"], "bt2390");
     }
 }

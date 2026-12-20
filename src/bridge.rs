@@ -1482,6 +1482,18 @@ impl App for Desktop {
             entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             tools.push(entry);
         }
+        let grading: &[(&str, &str)] = &[
+            ("color_grade.describe", "Read the colour grade the program holds: the primary correction, the wheels, the curves, the secondary keys, the table and the tone mapping, with the operators and the ways of reading a table that may be chosen."),
+            ("color_grade.apply", "Grade a picture and write the graded picture. The input holds the source, the output and the grade."),
+            ("color_grade.export_lut", "Write the colour grade out as a cube table. The input holds the output, the size of the table and the grade."),
+            ("hdr_tone_map.apply", "Bring a high dynamic range picture down into the range of the target and write it as a picture of the high definition range. The input holds the source, the output and the tone mapping."),
+        ];
+        for &(name, description) in grading {
+            let mut entry = tool(name, description, "input?");
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            tools.push(entry);
+        }
         tools
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1540,6 +1552,25 @@ impl App for Desktop {
                 }
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+        }
+        if matches!(
+            k,
+            "color_grade.describe" | "color_grade.apply" | "color_grade.export_lut"
+                | "hdr_tone_map.apply"
+        ) {
+            let input = match x.get("input") {
+                Some(V::String(text)) => text.clone(),
+                Some(V::Object(_)) => x["input"].to_string(),
+                Some(V::Null) | None => x.to_string(),
+                _ => return Err("Operation input must be a JSON object or JSON text".into()),
+            };
+            let (operation, action) = k.split_once('.').ok_or("The grading tool names no action")?;
+            let mut value: V =
+                serde_json::from_str(&input).map_err(|e| format!("The request is not valid: {e}"))?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("action".into(), json!(action));
+            }
+            return crate::engine_cli::operation(operation, &value.to_string());
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             let input = match x.get("input") {

@@ -39,6 +39,7 @@
 //! setting the caller supplies, and the module states where each one comes
 //! from.
 
+use std::fmt;
 use std::path::Path;
 
 /// The result of an operation that can fail.
@@ -2149,5 +2150,349 @@ impl GradingPipeline {
             Some(table) => table.apply(&keyed, workers),
             None => Ok(keyed),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The primary correction
+// ---------------------------------------------------------------------------
+
+/// The primary correction of a picture: the controls that shape the whole
+/// picture before the wheels or the curves touch it.
+///
+/// The correction holds the controls a colourist reaches for first: the white
+/// balance of the picture, how much light it carries, how far the midtones
+/// sit from the mid grey, where the white point and the black point are, and
+/// how much colour the picture carries.
+///
+/// Every control has a neutral value, and the neutral correction leaves the
+/// picture exactly as it was, sample for sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrimaryCorrection {
+    /// The exposure, in stops. One stop doubles the light of the picture.
+    pub exposure: f64,
+    /// The contrast around the mid grey. One leaves the picture alone.
+    pub contrast: f64,
+    /// How much the highlights are brought up. A negative value pulls them
+    /// down into the range where detail can live.
+    pub highlights: f64,
+    /// How much the shadows are brought up. A negative value pulls them
+    /// down.
+    pub shadows: f64,
+    /// How much the whites are brought up. A negative value pulls them down.
+    pub whites: f64,
+    /// How much the blacks are brought up. A negative value pulls them down.
+    pub blacks: f64,
+    /// The warmth of the picture. A positive value is warmer.
+    pub temperature: f64,
+    /// The green cast of the picture. A positive value is greener.
+    pub tint: f64,
+    /// The colour of the picture. One leaves it alone.
+    pub saturation: f64,
+    /// How much the colours that are not yet saturated are lifted.
+    pub vibrance: f64,
+}
+
+impl Default for PrimaryCorrection {
+    /// The correction that leaves the picture alone.
+    fn default() -> Self {
+        PrimaryCorrection {
+            exposure: 0.0,
+            contrast: 1.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            saturation: 1.0,
+            vibrance: 0.0,
+        }
+    }
+}
+
+impl PrimaryCorrection {
+    /// The correction that leaves the picture alone.
+    pub fn neutral() -> PrimaryCorrection {
+        PrimaryCorrection::default()
+    }
+
+    /// Whether the correction leaves the picture alone.
+    pub fn is_neutral(&self) -> bool {
+        *self == PrimaryCorrection::default()
+    }
+
+    /// Refuses a correction that carries a value that is not a number.
+    ///
+    /// A correction that carries a broken number would turn a picture into
+    /// black, so it is refused before it reaches a picture.
+    pub fn checked(&self) -> R<()> {
+        for (name, value) in [
+            ("exposure", self.exposure),
+            ("contrast", self.contrast),
+            ("highlights", self.highlights),
+            ("shadows", self.shadows),
+            ("whites", self.whites),
+            ("blacks", self.blacks),
+            ("temperature", self.temperature),
+            ("tint", self.tint),
+            ("saturation", self.saturation),
+            ("vibrance", self.vibrance),
+        ] {
+            if !value.is_finite() {
+                return Err(format!("The {name} of the correction is not a number"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the correction over a picture.
+    ///
+    /// The correction runs on the samples of the picture as they stand. A
+    /// neutral correction returns the picture untouched, and a correction
+    /// that carries a broken number is refused.
+    pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        self.checked()?;
+        if self.is_neutral() {
+            return Ok(frame.clone());
+        }
+        let correction = *self;
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let mut rgb = [unit(sample[0]), unit(sample[1]), unit(sample[2])];
+            correction.correct(&mut rgb);
+            [
+                sample_of(rgb[0]),
+                sample_of(rgb[1]),
+                sample_of(rgb[2]),
+            ]
+        }))
+    }
+
+    /// Corrects one colour value.
+    ///
+    /// The white balance moves first, because it moves the channels around
+    /// the luma of the sample and the light the sample carries should not
+    /// move with the colour. The exposure and the contrast follow, then the
+    /// four ranges, and the colour of the sample is settled last.
+    fn correct(&self, rgb: &mut [f64; 3]) {
+        let luma = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+        if self.temperature != 0.0 {
+            let scale = 1.0 + 0.3 * self.temperature;
+            rgb[0] = luma + (rgb[0] - luma) * scale;
+            rgb[2] = luma + (rgb[2] - luma) / scale;
+        }
+        if self.tint != 0.0 {
+            let scale = 1.0 + 0.3 * self.tint;
+            rgb[1] = luma + (rgb[1] - luma) * scale;
+        }
+        if self.exposure != 0.0 {
+            let gain = 2f64.powf(self.exposure);
+            for channel in rgb.iter_mut() {
+                *channel *= gain;
+            }
+        }
+        if self.contrast != 1.0 {
+            for channel in rgb.iter_mut() {
+                *channel = (MID_GREY + (*channel - MID_GREY) * self.contrast).max(0.0);
+            }
+        }
+        let y = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+        let white_band = smoothstep(0.75, 1.0, y);
+        let highlight_band = smoothstep(MID_GREY, 1.0, y);
+        let shadow_band = 1.0 - smoothstep(0.0, MID_GREY, y);
+        let black_band = 1.0 - smoothstep(0.0, 0.25, y);
+        if self.whites != 0.0 {
+            for channel in rgb.iter_mut() {
+                *channel += self.whites * white_band * (1.0 - *channel);
+            }
+        }
+        if self.blacks != 0.0 {
+            for channel in rgb.iter_mut() {
+                *channel += self.blacks * black_band * *channel;
+            }
+        }
+        if self.highlights != 0.0 {
+            for channel in rgb.iter_mut() {
+                *channel += self.highlights * highlight_band * (1.0 - *channel);
+            }
+        }
+        if self.shadows != 0.0 {
+            for channel in rgb.iter_mut() {
+                *channel += self.shadows * shadow_band * *channel;
+            }
+        }
+        if self.saturation != 1.0 {
+            let y = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+            for channel in rgb.iter_mut() {
+                *channel = y + (*channel - y) * self.saturation;
+            }
+        }
+        if self.vibrance != 0.0 {
+            let y = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+            // The more colour a sample already carries, the less the
+            // vibrance moves it: the vibrance lifts the colours that are not
+            // yet saturated and leaves the ones that are.
+            let chroma = (rgb[0] - y)
+                .abs()
+                .max((rgb[1] - y).abs())
+                .max((rgb[2] - y).abs())
+                .min(1.0);
+            let lift = self.vibrance * (1.0 - chroma);
+            for channel in rgb.iter_mut() {
+                *channel = y + (*channel - y) * (1.0 + lift);
+            }
+        }
+    }
+}
+
+/// The curve that runs from one value to another with a smooth slope at
+/// both ends.
+fn smoothstep(low: f64, high: f64, value: f64) -> f64 {
+    if high <= low {
+        return if value >= high { 1.0 } else { 0.0 };
+    }
+    let place = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    place * place * (3.0 - 2.0 * place)
+}
+
+// ---------------------------------------------------------------------------
+// The way a table is read
+// ---------------------------------------------------------------------------
+
+/// The way the samples of a cell of a three dimensional table are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LutInterpolation {
+    /// The four samples of the cell are read as a tetrahedron.
+    ///
+    /// The tetrahedron is the shape that fits inside the cell, so the table
+    /// is read without a sample that lies between the four it uses.
+    Tetrahedral,
+    /// The eight samples of the cell are read as a box.
+    ///
+    /// The box reads every sample the cell holds, so the table is read
+    /// along all three axes at once.
+    Trilinear,
+}
+
+impl Default for LutInterpolation {
+    /// The way a table is read unless the caller names one.
+    fn default() -> LutInterpolation {
+        LutInterpolation::Tetrahedral
+    }
+}
+
+impl LutInterpolation {
+    /// The name of the way the table is read.
+    pub fn label(self) -> &'static str {
+        match self {
+            LutInterpolation::Tetrahedral => "tetrahedral",
+            LutInterpolation::Trilinear => "trilinear",
+        }
+    }
+
+    /// The way the table is read, named as the caller names it.
+    pub fn from_name(name: &str) -> Option<LutInterpolation> {
+        match name {
+            "tetrahedral" => Some(LutInterpolation::Tetrahedral),
+            "trilinear" => Some(LutInterpolation::Trilinear),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LutInterpolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl CubeLut {
+    /// Maps one sample through the table, read in the given way.
+    ///
+    /// The one dimensional part of the table is applied first, so the three
+    /// dimensional part always reads a colour it can answer for.
+    pub fn sample_interpolated(&self, sample: [u16; 3], mode: LutInterpolation) -> [f64; 3] {
+        let mut value = [0.0; 3];
+        for index in 0..3 {
+            let span = self.domain_high[index] - self.domain_low[index];
+            let place = (unit(sample[index]) - self.domain_low[index]) / span;
+            value[index] = if span > 0.0 {
+                place.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        if let Some(curves) = &self.one_dimensional {
+            value = curves.map(value);
+        }
+        match mode {
+            LutInterpolation::Tetrahedral => self.grid(value),
+            LutInterpolation::Trilinear => self.box_grid(value),
+        }
+    }
+
+    /// Reads the three dimensional grid at a place in the normalised range,
+    /// reading the eight samples of the cell as a box.
+    fn box_grid(&self, position: [f64; 3]) -> [f64; 3] {
+        let size = self.size;
+        let mut base = [0usize; 3];
+        let mut fraction = [0.0f64; 3];
+        for axis in 0..3 {
+            let place = position[axis].clamp(0.0, 1.0) * (size - 1) as f64;
+            let lower = place.floor() as usize;
+            base[axis] = lower.min(size - 1);
+            fraction[axis] = place - base[axis] as f64;
+        }
+        let mut out = [0.0f64; 3];
+        for corner in 0..8usize {
+            let mut weight = 1.0f64;
+            let mut offset = [0usize; 3];
+            for axis in 0..3 {
+                let upper = (corner >> (2 - axis)) & 1 == 1;
+                offset[axis] = base[axis] + usize::from(upper && base[axis] + 1 < size);
+                let step = if upper { fraction[axis] } else { 1.0 - fraction[axis] };
+                weight *= step;
+            }
+            if weight == 0.0 {
+                continue;
+            }
+            let index = (offset[2] * size + offset[1]) * size + offset[0];
+            let sample = self.samples.get(index).copied().unwrap_or([0.0; 3]);
+            for channel in 0..3 {
+                out[channel] += weight * sample[channel];
+            }
+        }
+        out
+    }
+
+    /// Maps a picture through the table at the given strength.
+    ///
+    /// A strength of zero leaves the picture alone, a strength of one sends
+    /// every sample through the table, and a strength between the two leaves
+    /// the picture where the two answers meet.
+    pub fn apply_with(
+        &self,
+        frame: &Frame,
+        workers: usize,
+        intensity: f64,
+        mode: LutInterpolation,
+    ) -> R<Frame> {
+        self.checked()?;
+        if !intensity.is_finite() {
+            return Err("The strength of the table is not a number".to_string());
+        }
+        let intensity = intensity.clamp(0.0, 1.0);
+        if intensity <= 0.0 {
+            return Ok(frame.clone());
+        }
+        Ok(transform(frame, workers, move |_x, _y, sample| {
+            let mapped = self.sample_interpolated(sample, mode);
+            let mut out = [0u16; 3];
+            for channel in 0..3 {
+                let base = unit(sample[channel]);
+                out[channel] = sample_of(base + (mapped[channel] - base) * intensity);
+            }
+            out
+        }))
     }
 }
