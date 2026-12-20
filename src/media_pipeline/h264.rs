@@ -5246,12 +5246,22 @@ fn weight_macroblock(
     }
 }
 
+struct ReferencePicture {
+    frame: DecodedYuvFrame,
+    frame_num: u32,
+    poc: i32,
+    long_term: Option<u32>,
+    motion: [Vec<Option<MotionBlock>>; 2],
+    intra: Vec<bool>,
+}
+
 pub struct BaselineH264Decoder {
     width: usize,
     height: usize,
     mb_w: usize,
     mb_h: usize,
     entropy_coding_mode_flag: bool,
+    constrained_intra: bool,
     transform_8x8_mode_flag: bool,
     direct_8x8_inference: bool,
     frame_num_bits: u32,
@@ -5261,21 +5271,14 @@ pub struct BaselineH264Decoder {
     num_ref_l0_default_minus1: u32,
     num_ref_l1_default_minus1: u32,
     weighted_pred: bool,
+    weighted_bipred: u8,
     chroma_qp_index_offset: i32,
     second_chroma_qp_index_offset: i32,
-    ref_y: Vec<u8>,
-    ref_u: Vec<u8>,
-    ref_v: Vec<u8>,
-    prev_ref_y: Vec<u8>,
-    prev_ref_u: Vec<u8>,
-    prev_ref_v: Vec<u8>,
     reference_limit: usize,
-    reference_pocs: Vec<i32>,
-    reference_frame_nums: Vec<u32>,
+    references: Vec<ReferencePicture>,
+    max_long_term_index: Option<u32>,
     previous_poc_lsb: i32,
     previous_poc_msb: i32,
-    ref_motion: Vec<((i32, i32), i8, bool)>,
-    history: std::collections::VecDeque<DecodedYuvFrame>,
 }
 
 impl BaselineH264Decoder {
@@ -5326,11 +5329,13 @@ impl BaselineH264Decoder {
         };
         // Parse PPS entropy_coding_mode_flag from avcC
         let mut entropy_coding_mode_flag = false;
+        let mut constrained_intra = false;
         let mut transform_8x8_mode_flag = false;
         let mut pic_init_qp_minus26 = 0i32;
         let mut num_ref_l0_default_minus1 = 0u32;
         let mut num_ref_l1_default_minus1 = 0u32;
         let mut weighted_pred = false;
+        let mut weighted_bipred = 0;
         let mut chroma_qp_index_offset = 0i32;
         let mut second_chroma_qp_index_offset = 0i32;
         let pps_count_off = 8 + sps_len;
@@ -5349,13 +5354,14 @@ impl BaselineH264Decoder {
                         num_ref_l0_default_minus1 = pbr.read_ue().unwrap_or(0);
                         num_ref_l1_default_minus1 = pbr.read_ue().unwrap_or(0);
                         weighted_pred = pbr.read_bit()? != 0;
-                        let _ = pbr.read_bits(2);
+                        weighted_bipred=pbr.read_bits(2)? as u8;
+                        if weighted_bipred>2 {return Err("Invalid AVC bidirectional weighting mode".into());}
                         pic_init_qp_minus26 = pbr.read_se().unwrap_or(0);
                         let _pic_init_qs = pbr.read_se();
                         chroma_qp_index_offset = pbr.read_se()?;
                         second_chroma_qp_index_offset = chroma_qp_index_offset;
                         let _ = pbr.read_bit();
-                        let _ = pbr.read_bit();
+                        constrained_intra=pbr.read_bit()?!=0;
                         let _ = pbr.read_bit();
                         let trailing = pbr.bit_pos < pps_rbsp.len()*8
                             && ((pps_rbsp[pbr.bit_pos/8] >> (7-pbr.bit_pos%8)) & 1)!=0
@@ -5380,6 +5386,7 @@ impl BaselineH264Decoder {
             mb_w,
             mb_h,
             entropy_coding_mode_flag,
+            constrained_intra,
             transform_8x8_mode_flag,
             direct_8x8_inference,
             frame_num_bits,
@@ -5389,33 +5396,20 @@ impl BaselineH264Decoder {
             num_ref_l0_default_minus1,
             num_ref_l1_default_minus1,
             weighted_pred,
+            weighted_bipred,
             chroma_qp_index_offset,
             second_chroma_qp_index_offset,
-            ref_y: vec![128u8; width * height],
-            ref_u: vec![128u8; (width / 2) * (height / 2)],
-            ref_v: vec![128u8; (width / 2) * (height / 2)],
-            prev_ref_y: vec![128u8; width * height],
-            prev_ref_u: vec![128u8; (width / 2) * (height / 2)],
-            prev_ref_v: vec![128u8; (width / 2) * (height / 2)],
             reference_limit,
-            reference_pocs: Vec::new(),
-            reference_frame_nums: Vec::new(),
+            references: Vec::new(),
+            max_long_term_index: None,
             previous_poc_lsb: 0,
             previous_poc_msb: 0,
-            ref_motion: vec![((0, 0), -1, true); mb_w * mb_h],
-            history: std::collections::VecDeque::new(),
         })
     }
 
-    fn reference(&self, index: u8) -> Result<(&[u8], &[u8], &[u8]), String> {
-        match index {
-            0 => Ok((&self.ref_y, &self.ref_u, &self.ref_v)),
-            1 => Ok((&self.prev_ref_y, &self.prev_ref_u, &self.prev_ref_v)),
-            _ => {
-                let frame = self.history.get(usize::from(index) - 2).ok_or("Missing reference picture")?;
-                Ok((&frame.y, &frame.u, &frame.v))
-            }
-        }
+    fn reference(&self, index: usize) -> Result<(&[u8], &[u8], &[u8]),String> {
+        let picture=self.references.get(index).ok_or("Missing reference picture")?;
+        Ok((&picture.frame.y,&picture.frame.u,&picture.frame.v))
     }
 
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
@@ -5490,14 +5484,11 @@ impl BaselineH264Decoder {
                         if operation > 2 {
                             return Err("Invalid reference-list modification".into());
                         }
-                        if operation == 2 {
-                            return Err("Long-term reference-list modification is unsupported".into());
-                        }
                         let difference = br.read_ue()?;
-                        if difference >= (1u32 << self.frame_num_bits) {
+                        if operation!=2 && difference >= (1u32 << self.frame_num_bits) {
                             return Err("Reference-list difference exceeds frame-number range".into());
                         }
-                        reference_modifications[list].push((operation, difference + 1));
+                        reference_modifications[list].push((operation, if operation==2 {difference} else {difference+1}));
                         let active = if list == 0 {
                             num_ref_l0_minus1 + 1
                         } else {
@@ -5513,6 +5504,7 @@ impl BaselineH264Decoder {
         if num_ref_l0_minus1 >= 32 || num_ref_l1_minus1 >= 32 {
             return Err("AVC active reference count exceeds the syntax range".into());
         }
+        if slice_type==1 && self.weighted_bipred==1 {return Err("Explicit AVC bidirectional weights are unsupported".into());}
         let mut prediction_weights = vec![
             [PredictionWeight {
                 denominator: 0,
@@ -5556,13 +5548,34 @@ impl BaselineH264Decoder {
                 }
             }
         }
+        let mut idr_long_term = false;
+        let mut adaptive_marking = false;
+        let mut memory_operations = Vec::new();
         if is_idr {
-            let _no_out = br.read_bit()?;
-            let _lt = br.read_bit()?;
+            let _no_output_of_prior_pictures = br.read_bit()?;
+            idr_long_term = br.read_bit()? != 0;
         } else if nal_ref_idc != 0 {
-            let adaptive = br.read_bit()?;
-            if adaptive != 0 {
-                return Err("unsupported adaptive marking".to_string());
+            adaptive_marking = br.read_bit()? != 0;
+            if adaptive_marking {
+                loop {
+                    let operation = br.read_ue()?;
+                    if operation == 0 {
+                        break;
+                    }
+                    if operation > 6 {
+                        return Err("Invalid AVC reference memory operation".into());
+                    }
+                    let first = if matches!(operation, 1 | 2 | 3 | 4 | 6) {
+                        br.read_ue()?
+                    } else {
+                        0
+                    };
+                    let second = if operation == 3 { br.read_ue()? } else { 0 };
+                    if matches!(operation, 1 | 3) && first >= (1u32 << self.frame_num_bits) {
+                        return Err("AVC marking difference exceeds frame-number range".into());
+                    }
+                    memory_operations.push((operation, first, second));
+                }
             }
         }
         if self.entropy_coding_mode_flag && slice_type != 2 {
@@ -5585,17 +5598,18 @@ impl BaselineH264Decoder {
                 return Err("B reference ordering requires picture order counts".into());
             }
             for list in 0..2 {
-                b_indices[list] = (0..self.reference_pocs.len()).collect();
+                b_indices[list] = (0..self.references.len()).collect();
                 b_indices[list].sort_by_key(|&i| {
-                    let p = self.reference_pocs[i];
+                    let p = i64::from(self.references[i].poc);
+                    if let Some(index)=self.references[i].long_term {return (2,i64::from(index)); }
                     if list == 0 {
-                        if p < poc {
+                        if p < i64::from(poc) {
                             (0, -p)
                         } else {
                             (1, p)
                         }
                     } else {
-                        if p > poc {
+                        if p > i64::from(poc) {
                             (0, p)
                         } else {
                             (1, -p)
@@ -5607,17 +5621,17 @@ impl BaselineH264Decoder {
                 b_indices[1].swap(0, 1);
             }
         }
-        let mut p_indices: Vec<usize> = (0..self.reference_frame_nums.len()).collect();
+        let mut p_indices: Vec<usize> = (0..self.references.len()).collect();
         let frame_modulus = 1i64 << self.frame_num_bits;
         let picture_number = |i: usize| {
-            let n = i64::from(self.reference_frame_nums[i]);
+            let n = i64::from(self.references[i].frame_num);
             if n > i64::from(frame_num) {
                 n - frame_modulus
             } else {
                 n
             }
         };
-        p_indices.sort_by_key(|&i| -picture_number(i));
+        p_indices.sort_by_key(|&i| match self.references[i].long_term {Some(index)=>(1,i64::from(index)),None=>(0,-picture_number(i))});
         for list in 0..if slice_type == 1 { 2 } else { 1 } {
             let indices = if slice_type == 1 {
                 &mut b_indices[list]
@@ -5627,21 +5641,13 @@ impl BaselineH264Decoder {
             let mut predicted = i64::from(frame_num);
             for (position, &(operation, difference)) in reference_modifications[list].iter().enumerate()
             {
-                predicted = (predicted
-                    + if operation == 0 {
-                        -i64::from(difference)
-                    } else {
-                        i64::from(difference)
-                    })
-                .rem_euclid(frame_modulus);
-                let target = if predicted > i64::from(frame_num) {
-                    predicted - frame_modulus
+                let index=if operation==2 {
+                    (0..self.references.len()).find(|&i|self.references[i].long_term==Some(difference))
                 } else {
-                    predicted
-                };
-                let index = (0..self.reference_frame_nums.len())
-                    .find(|&i| picture_number(i) == target)
-                    .ok_or("Modified reference picture is unavailable")?;
+                    predicted=(predicted+if operation==0 {-i64::from(difference)} else {i64::from(difference)}).rem_euclid(frame_modulus);
+                    let target=if predicted>i64::from(frame_num) {predicted-frame_modulus} else {predicted};
+                    (0..self.references.len()).find(|&i| self.references[i].long_term.is_none() && picture_number(i)==target)
+                }.ok_or("Modified reference picture is unavailable")?;
                 if position > indices.len() {
                     return Err("Modified reference list is incomplete".into());
                 }
@@ -5659,16 +5665,38 @@ impl BaselineH264Decoder {
         let b_references: [Vec<(&[u8], &[u8], &[u8])>; 2] = [
             b_indices[0]
                 .iter()
-                .map(|&i| self.reference(i as u8))
+                .map(|&i| self.reference(i))
                 .collect::<Result<_, _>>()?,
             b_indices[1]
                 .iter()
-                .map(|&i| self.reference(i as u8))
+                .map(|&i| self.reference(i))
                 .collect::<Result<_, _>>()?,
         ];
+        let mut bidirectional_weights = vec![vec![(32, 32); b_indices[1].len()]; b_indices[0].len()];
+        if slice_type == 1 && self.weighted_bipred == 2 {
+            for (i, &index0) in b_indices[0].iter().enumerate() {
+                for (j, &index1) in b_indices[1].iter().enumerate() {
+                    let a = &self.references[index0];
+                    let b = &self.references[index1];
+                    let distance = (b.poc - a.poc).clamp(-128, 127);
+                    if a.long_term.is_none() && b.long_term.is_none() && distance != 0 {
+                        let elapsed = (poc - a.poc).clamp(-128, 127);
+                        let reciprocal = (16384 + (distance / 2).abs()) / distance;
+                        let scale = ((elapsed * reciprocal + 32) >> 6).clamp(-1024, 1023) >> 2;
+                        if (-64..=128).contains(&scale) {
+                            bidirectional_weights[i][j] = (64 - scale, scale);
+                        }
+                    }
+                }
+            }
+        }
+        let blend = |a: u8, b: u8, r0: usize, r1: usize| {
+            let (w0, w1) = bidirectional_weights[r0][r1];
+            ((i32::from(a) * w0 + i32::from(b) * w1 + 32) >> 6).clamp(0, 255) as u8
+        };
         let p_references = p_indices
             .iter()
-            .map(|&i| self.reference(i as u8))
+            .map(|&i| self.reference(i))
             .collect::<Result<Vec<_>, _>>()?;
         let p_reference = |index: u8| {
             p_references
@@ -5689,6 +5717,38 @@ impl BaselineH264Decoder {
         let mut nz_u = vec![0u8; w2 * self.mb_h * 2];
         let mut nz_v = vec![0u8; w2 * self.mb_h * 2];
         let mut cur_qp = slice_qp;
+        let mut b_grid_l0 = MotionGrid {
+            stride: w4,
+            blocks: vec![None; self.mb_w * self.mb_h * 16],
+        };
+        let mut b_grid_l1 = MotionGrid {
+            stride: w4,
+            blocks: vec![None; self.mb_w * self.mb_h * 16],
+        };
+        let colocated_zero = |x: usize, y: usize| {
+            let Some(&index) = b_indices[1].first() else {
+                return false;
+            };
+            let picture = &self.references[index];
+            if picture.long_term.is_some() || picture.intra[(y / 4) * self.mb_w + x / 4] {
+                return false;
+            }
+            let (cx, cy) = if self.direct_8x8_inference {
+                (
+                    x / 4 * 4 + if x % 4 < 2 { 0 } else { 3 },
+                    y / 4 * 4 + if y % 4 < 2 { 0 } else { 3 },
+                )
+            } else {
+                (x, y)
+            };
+            let offset = cy * w4 + cx;
+            let block = picture.motion[0][offset]
+                .filter(|b| b.reference >= 0)
+                .or(picture.motion[1][offset].filter(|b| b.reference >= 0));
+            block.is_some_and(|b| {
+                b.reference == 0 && b.vector.0.unsigned_abs() <= 1 && b.vector.1.unsigned_abs() <= 1
+            })
+        };
         let mut dec_mb_intra = vec![slice_type == 2; self.mb_w * self.mb_h];
         let mut dec_mb_8x8 = vec![false; self.mb_w * self.mb_h];
         let mut dec_frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
@@ -5717,8 +5777,6 @@ impl BaselineH264Decoder {
             let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
             let mut mb_mvs_l1 = vec![(0i32, 0i32); total_mbs];
             let mut mb_refs_l1 = vec![-1i8; total_mbs];
-            let mut b_grid_l0 = MotionGrid { stride: self.mb_w * 4, blocks: vec![None; total_mbs * 16] };
-            let mut b_grid_l1 = MotionGrid { stride: self.mb_w * 4, blocks: vec![None; total_mbs * 16] };
             let mut b_ref_context = [MotionGrid {stride:w4,blocks:vec![None;total_mbs*16]},MotionGrid {stride:w4,blocks:vec![None;total_mbs*16]}];
             let mut b_direct = vec![false;total_mbs];
             let mut b_mvd_l0 = MotionGrid { stride: w4, blocks: vec![None; total_mbs * 16] };
@@ -5767,40 +5825,117 @@ impl BaselineH264Decoder {
                             return Err("temporal direct B prediction is unsupported".to_string());
                         }
                         let (gx, gy) = (mbx * 4, mby * 4);
-                        let col_zero = self.ref_motion.get(mb_idx).is_some_and(|&(mv, r, intra)|
-                            !intra && r == 0 && mv.0.unsigned_abs() <= 1 && mv.1.unsigned_abs() <= 1);
-                        let mut refs = [b_grid_l0.direct_reference(gx,gy), b_grid_l1.direct_reference(gx,gy)];
-                        if refs == [-1,-1] {refs=[0,0];}
-                        let planes0=*b_references[0].get(refs[0].max(0) as usize).ok_or("Missing direct reference")?;
-                        let planes1=*b_references[1].get(refs[1].max(0) as usize).ok_or("Missing direct reference")?;
-                        let mut mv0 = if refs[0]<0 {(0,0)} else {b_grid_l0.prediction(gx, gy, 4, 4, refs[0] as u8, false)};
-                        let mut mv1 = if refs[1]<0 {(0,0)} else {b_grid_l1.prediction(gx, gy, 4, 4, refs[1] as u8, false)};
-                        if col_zero { if refs[0]==0 {mv0=(0,0);} if refs[1]==0 {mv1=(0,0);} }
-                        b_grid_l0.store(gx, gy, 4, 4, MotionBlock { reference: refs[0], vector: mv0 });
-                        b_grid_l1.store(gx, gy, 4, 4, MotionBlock { reference: refs[1], vector: mv1 });
+                        let mut refs = [
+                            b_grid_l0.direct_reference(gx, gy),
+                            b_grid_l1.direct_reference(gx, gy),
+                        ];
+                        if refs == [-1, -1] {
+                            refs = [0, 0];
+                        }
+                        let planes0 = *b_references[0]
+                            .get(refs[0].max(0) as usize)
+                            .ok_or("Missing direct reference")?;
+                        let planes1 = *b_references[1]
+                            .get(refs[1].max(0) as usize)
+                            .ok_or("Missing direct reference")?;
+                        let mv0 = if refs[0] < 0 {
+                            (0, 0)
+                        } else {
+                            b_grid_l0.prediction(gx, gy, 4, 4, refs[0] as u8, false)
+                        };
+                        let mv1 = if refs[1] < 0 {
+                            (0, 0)
+                        } else {
+                            b_grid_l1.prediction(gx, gy, 4, 4, refs[1] as u8, false)
+                        };
+                        for dy in 0..4 {
+                            for dx in 0..4 {
+                                let zero = colocated_zero(gx + dx, gy + dy);
+                                b_grid_l0.store(
+                                    gx + dx,
+                                    gy + dy,
+                                    1,
+                                    1,
+                                    MotionBlock {
+                                        reference: refs[0],
+                                        vector: if refs[0] == 0 && zero { (0, 0) } else { mv0 },
+                                    },
+                                );
+                                b_grid_l1.store(
+                                    gx + dx,
+                                    gy + dy,
+                                    1,
+                                    1,
+                                    MotionBlock {
+                                        reference: refs[1],
+                                        vector: if refs[1] == 0 && zero { (0, 0) } else { mv1 },
+                                    },
+                                );
+                            }
+                        }
                         st.mark_skip(mbx, mby);
                         dec_mb_refs[mb_idx] = 0;
                         dec_frame_mvs[mb_idx] = mv0;
                         dec_mb_qps[mb_idx] = cur_qp;
-                        for dy in 0..16 { for dx in 0..16 {
-                            let px = mbx * 16 + dx; let py = mby * 16 + dy;
-                            if px < w && py < h {
-                                let a = sample_luma_qpel(planes0.0, w, h, px as i32, py as i32, mv0.0, mv0.1);
-                                let b = sample_luma_qpel(planes1.0, w, h, px as i32, py as i32, mv1.0, mv1.1);
-                                out_y[py * w + px] = if refs[0]<0 {b} else if refs[1]<0 {a} else {((u16::from(a) + u16::from(b) + 1) >> 1) as u8};
+                        for dy in 0..16 {
+                            for dx in 0..16 {
+                                let px = mbx * 16 + dx;
+                                let py = mby * 16 + dy;
+                                if px < w && py < h {
+                                    let mv0 = b_grid_l0
+                                        .at(px / 4, py / 4)
+                                        .ok_or("Missing direct motion")?
+                                        .vector;
+                                    let mv1 = b_grid_l1
+                                        .at(px / 4, py / 4)
+                                        .ok_or("Missing direct motion")?
+                                        .vector;
+                                    let a = sample_luma_qpel(planes0.0, w, h, px as i32, py as i32, mv0.0, mv0.1);
+                                    let b = sample_luma_qpel(planes1.0, w, h, px as i32, py as i32, mv1.0, mv1.1);
+                                    out_y[py * w + px] = if refs[0] < 0 {
+                                        b
+                                    } else if refs[1] < 0 {
+                                        a
+                                    } else {
+                                        blend(a, b, refs[0] as usize, refs[1] as usize)
+                                    };
+                                }
                             }
-                        }}
-                        for dy in 0..8 { for dx in 0..8 {
-                            let px = mbx * 8 + dx; let py = mby * 8 + dy;
-                            if px < cw && py < ch {
-                                let a = sample_chroma_mc(planes0.1, cw, ch, px as i32, py as i32, mv0.0, mv0.1);
-                                let b = sample_chroma_mc(planes1.1, cw, ch, px as i32, py as i32, mv1.0, mv1.1);
-                                out_u[py * cw + px] = if refs[0]<0 {b} else if refs[1]<0 {a} else {((u16::from(a) + u16::from(b) + 1) >> 1) as u8};
-                                let a = sample_chroma_mc(planes0.2, cw, ch, px as i32, py as i32, mv0.0, mv0.1);
-                                let b = sample_chroma_mc(planes1.2, cw, ch, px as i32, py as i32, mv1.0, mv1.1);
-                                out_v[py * cw + px] = if refs[0]<0 {b} else if refs[1]<0 {a} else {((u16::from(a) + u16::from(b) + 1) >> 1) as u8};
+                        }
+                        for dy in 0..8 {
+                            for dx in 0..8 {
+                                let px = mbx * 8 + dx;
+                                let py = mby * 8 + dy;
+                                if px < cw && py < ch {
+                                    let mv0 = b_grid_l0
+                                        .at(px / 2, py / 2)
+                                        .ok_or("Missing direct motion")?
+                                        .vector;
+                                    let mv1 = b_grid_l1
+                                        .at(px / 2, py / 2)
+                                        .ok_or("Missing direct motion")?
+                                        .vector;
+                                    let a = sample_chroma_mc(planes0.1, cw, ch, px as i32, py as i32, mv0.0, mv0.1);
+                                    let b = sample_chroma_mc(planes1.1, cw, ch, px as i32, py as i32, mv1.0, mv1.1);
+                                    out_u[py * cw + px] = if refs[0] < 0 {
+                                        b
+                                    } else if refs[1] < 0 {
+                                        a
+                                    } else {
+                                        blend(a, b, refs[0] as usize, refs[1] as usize)
+                                    };
+                                    let a = sample_chroma_mc(planes0.2, cw, ch, px as i32, py as i32, mv0.0, mv0.1);
+                                    let b = sample_chroma_mc(planes1.2, cw, ch, px as i32, py as i32, mv1.0, mv1.1);
+                                    out_v[py * cw + px] = if refs[0] < 0 {
+                                        b
+                                    } else if refs[1] < 0 {
+                                        a
+                                    } else {
+                                        blend(a, b, refs[0] as usize, refs[1] as usize)
+                                    };
+                                }
                             }
-                        }}
+                        }
                         let eos = cabac.decode_terminate();
                         if eos != u8::from(mb_idx + 1 == total_mbs) {
                             return Err(format!("AVC CABAC termination {eos} at macroblock {mb_idx} of {total_mbs}, slice type {slice_type}"));
@@ -5855,8 +5990,8 @@ impl BaselineH264Decoder {
                         let left = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
                         let top = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
                         let predicted = if gx == 0 || gy == 0 ||
-                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
-                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { left.min(top) };
+                            (self.constrained_intra && dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
+                            (self.constrained_intra && dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { left.min(top) };
                         let mode = cabac.decode_intra4x4_pred_mode(&mut ctx, predicted);
                         modes[dy * 4 + dx] = mode;
                         for yy in 0..if use_8x8 { 2 } else { 1 } {
@@ -6235,6 +6370,9 @@ impl BaselineH264Decoder {
                                 {
                                     return Err("B subpartition reference picture is unavailable".into());
                                 }
+                                if u32::from(reference) > maximum {
+                                    return Err("AVC subpartition reference exceeds the active list".into());
+                                }
                                 references[list][sub] = i16::from(reference);
                                 let (_, _, rw, rh) = regions[sub];
                                 grid.store(
@@ -6256,16 +6394,13 @@ impl BaselineH264Decoder {
                         if direct_refs == [-1, -1] {
                             direct_refs = [0, 0];
                         }
-                        let col_zero = self.ref_motion.get(mb_idx).is_some_and(|&(mv, r, intra)| {
-                            !intra && r == 0 && mv.0.unsigned_abs() <= 1 && mv.1.unsigned_abs() <= 1
-                        });
                         for list in 0..if is_b_slice { 2 } else { 1 } {
                             let (grid, differences) = if list == 0 {
                                 (&mut b_grid_l0, &mut b_mvd_l0)
                             } else {
                                 (&mut b_grid_l1, &mut b_mvd_l1)
                             };
-                            let direct_mv = if direct_refs[list] < 0 || (direct_refs[list] == 0 && col_zero) {
+                            let direct_mv = if direct_refs[list] < 0 {
                                 (0, 0)
                             } else {
                                 grid.prediction(mbx * 4, mby * 4, 4, 4, direct_refs[list] as u8, false)
@@ -6276,16 +6411,26 @@ impl BaselineH264Decoder {
                                 let x = mbx * 4 + rx;
                                 let y = mby * 4 + ry;
                                 if kind == 0 {
-                                    grid.store(
-                                        x,
-                                        y,
-                                        rw,
-                                        rh,
-                                        MotionBlock {
-                                            reference: direct_refs[list],
-                                            vector: direct_mv,
-                                        },
-                                    );
+                                    for dy in 0..rh {
+                                        for dx in 0..rw {
+                                            let vector = if direct_refs[list] == 0 && colocated_zero(x + dx, y + dy)
+                                            {
+                                                (0, 0)
+                                            } else {
+                                                direct_mv
+                                            };
+                                            grid.store(
+                                                x + dx,
+                                                y + dy,
+                                                1,
+                                                1,
+                                                MotionBlock {
+                                                    reference: direct_refs[list],
+                                                    vector,
+                                                },
+                                            );
+                                        }
+                                    }
                                     differences.store(
                                         x,
                                         y,
@@ -6435,6 +6580,14 @@ impl BaselineH264Decoder {
                     } else {
                         0
                     };
+                    let active_reference_maximum = if is_b_slice && mb_type == 2 {
+                        num_ref_l1_minus1
+                    } else {
+                        num_ref_l0_minus1
+                    };
+                    if !sub_partition && u32::from(ref_idx) > active_reference_maximum {
+                        return Err("AVC reference exceeds the active list".into());
+                    }
                     if !is_b_slice && usize::from(ref_idx) >= prediction_weights.len() {
                         return Err("AVC reference index exceeds the active list".into());
                     }
@@ -6457,6 +6610,9 @@ impl BaselineH264Decoder {
                                 .at(mbx * 4, (mby * 4).wrapping_sub(1))
                                 .is_some_and(|b| b.reference > 0),
                         )?;
+                        if u32::from(ref_l1) > num_ref_l1_minus1 {
+                            return Err("AVC second-list reference exceeds the active list".into());
+                        }
                         reference_l1 = ref_l1;
                         if usize::from(ref_l1) >= b_references[1].len() {
                             return Err("B picture nonzero second-list reference is unsupported".to_string());
@@ -6809,7 +6965,7 @@ impl BaselineH264Decoder {
                     } else { None };
                     let partition_sample = |px:usize, py:usize, plane:usize| {
                         let (gx,gy) = if plane == 0 {(px/4,py/4)} else {(px/2,py/2)};
-                        let mut sum=0u16; let mut count=0;
+                        let mut samples=[None;2];
                         for (list,grid) in [&b_grid_l0,&b_grid_l1].into_iter().enumerate() {
                             if let Some(block)=grid.at(gx,gy).filter(|b|b.reference>=0) {
                                 let planes=if is_b_slice {b_references[list][block.reference as usize]} else {p_references[block.reference as usize]};
@@ -6817,10 +6973,14 @@ impl BaselineH264Decoder {
                                 let v=if plane==0 {sample_luma_qpel(planes.0,w,h,px as i32,py as i32,vx,vy)}
                                     else {sample_chroma_mc(if plane==1 {planes.1} else {planes.2},cw,ch,px as i32,py as i32,vx,vy)};
                                 let v=if is_b_slice {v} else {prediction_weights[block.reference as usize][plane].apply(v)};
-                                sum+=u16::from(v);count+=1;
+                                samples[list]=Some((v,block.reference as usize));
                             }
                         }
-                        if count==2 {((sum+1)>>1) as u8} else {sum as u8}
+                        match samples {
+                            [Some((a,r0)),Some((b,r1))]=>blend(a,b,r0,r1),
+                            [Some((v,_)),None]|[None,Some((v,_))]=>v,
+                            _=>unreachable!("partition references were validated"),
+                        }
                     };
                     let luma_sample = |px: usize, py: usize| {
                         if sub_partition {return partition_sample(px,py,0);}
@@ -6830,7 +6990,7 @@ impl BaselineH264Decoder {
                             let b = sample_luma_qpel(y, w, h, px as i32, py as i32, mv1x, mv1y);
                             if split_l1_l0 && py < mby * 16 + 8 { b }
                             else if split_l1_l0 { a }
-                            else { ((u16::from(a) + u16::from(b) + 1) >> 1) as u8 }
+                            else {blend(a,b,usize::from(ref_idx),usize::from(reference_l1))}
                         } else { a }
                     };
                     let bx = mbx * 16;
@@ -6889,8 +7049,8 @@ impl BaselineH264Decoder {
                                     pred_u[dy * 8 + dx] = if dy < 4 { bu } else { au };
                                     pred_v[dy * 8 + dx] = if dy < 4 { bv } else { av };
                                 } else {
-                                    pred_u[dy * 8 + dx] = ((u16::from(au) + u16::from(bu) + 1) >> 1) as u8;
-                                    pred_v[dy * 8 + dx] = ((u16::from(av) + u16::from(bv) + 1) >> 1) as u8;
+                                    pred_u[dy * 8 + dx] = blend(au,bu,usize::from(ref_idx),usize::from(reference_l1));
+                                    pred_v[dy * 8 + dx] = blend(av,bv,usize::from(ref_idx),usize::from(reference_l1));
                                 }
                             } else {
                                 pred_u[dy * 8 + dx] = au;
@@ -7172,8 +7332,8 @@ impl BaselineH264Decoder {
                         let a = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
                         let b = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
                         let predicted = if gx == 0 || gy == 0 ||
-                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
-                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { a.min(b) };
+                            (self.constrained_intra && dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
+                            (self.constrained_intra && dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { a.min(b) };
                         let mode = if br.read_bit()? != 0 { predicted } else {
                             let rem = br.read_bits(3)? as u8; rem + u8::from(rem >= predicted)
                         };
@@ -7447,6 +7607,7 @@ impl BaselineH264Decoder {
                 )?;
                 mb_idx += 1;
             }
+            b_grid_l0=grid;
         } else {
             return Err(format!("unsupported slice_type {slice_type}"));
         }
@@ -7480,35 +7641,132 @@ impl BaselineH264Decoder {
             deblock_frame_yuv420p_with_chroma_offsets(&mut out_y, &mut out_u, &mut out_v, w, h, &dinfo, alpha_off, beta_off, [self.chroma_qp_index_offset,self.second_chroma_qp_index_offset]);
         }
         if nal_ref_idc != 0 {
-            // A picture that is not a reference is not kept, so the pictures
-            // that follow it are still predicted from the picture before it.
+            // Validate the complete marking transaction before changing the retained pictures.
+            let mut retained: Vec<(usize, Option<u32>)> = self
+                .references
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, p.long_term))
+                .collect();
+            let mut maximum = self.max_long_term_index;
+            let mut current_long_term = None;
+            let mut reset = false;
             if is_idr {
-                self.reference_pocs.clear();
-                self.reference_frame_nums.clear();
-                self.history.clear();
-            } else {
-                if self.reference_limit > 2 {
-                    self.history.push_front(DecodedYuvFrame {
-                        width: w, height: h, y: self.prev_ref_y.clone(),
-                        u: self.prev_ref_u.clone(), v: self.prev_ref_v.clone(),
-                    });
-                    self.history.truncate(self.reference_limit - 2);
+                retained.clear();
+                maximum = if idr_long_term { Some(0) } else { None };
+                current_long_term = maximum;
+            } else if adaptive_marking {
+                for &(operation, first, second) in &memory_operations {
+                    match operation {
+                        1 | 3 => {
+                            let target = i64::from(frame_num) - i64::from(first) - 1;
+                            let position = retained
+                                .iter()
+                                .position(|&(i, long)| long.is_none() && picture_number(i) == target)
+                                .ok_or("AVC marking references a missing short-term picture")?;
+                            if operation == 1 {
+                                retained.remove(position);
+                            } else {
+                                if maximum.is_none_or(|max| second > max) {
+                                    return Err(
+                                        "AVC long-term assignment exceeds the signalled maximum".into(),
+                                    );
+                                }
+                                let source = retained[position].0;
+                                retained.retain(|&(i, long)| i == source || long != Some(second));
+                                retained
+                                    .iter_mut()
+                                    .find(|entry| entry.0 == source)
+                                    .ok_or("Missing AVC marking source")?
+                                    .1 = Some(second);
+                            }
+                        }
+                        2 => {
+                            let position =
+                                retained
+                                    .iter()
+                                    .position(|&(_, long)| long == Some(first))
+                                    .ok_or("AVC marking references a missing long-term picture")?;
+                            retained.remove(position);
+                        }
+                        4 => {
+                            if first as usize > self.reference_limit {
+                                return Err(
+                                    "AVC long-term maximum exceeds the reference capacity".into()
+                                );
+                            }
+                            maximum = first.checked_sub(1);
+                            retained.retain(|&(_, long)| {
+                                long.is_none_or(|i| maximum.is_some_and(|max| i <= max))
+                            });
+                        }
+                        5 => {
+                            retained.clear();
+                            maximum = None;
+                            reset = true;
+                        }
+                        6 => {
+                            if maximum.is_none_or(|max| first > max) {
+                                return Err(
+                                    "AVC current long-term index exceeds the signalled maximum".into(),
+                                );
+                            }
+                            retained.retain(|&(_, long)| long != Some(first));
+                            current_long_term = Some(first);
+                        }
+                        _ => return Err("Invalid AVC memory operation".into()),
+                    }
                 }
-                std::mem::swap(&mut self.prev_ref_y, &mut self.ref_y);
-                std::mem::swap(&mut self.prev_ref_u, &mut self.ref_u);
-                std::mem::swap(&mut self.prev_ref_v, &mut self.ref_v);
+            } else {
+                while retained.len() >= self.reference_limit.max(1) {
+                    let position = retained
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.1.is_none())
+                        .min_by_key(|(_, entry)| picture_number(entry.0))
+                        .map(|(i, _)| i)
+                        .ok_or("AVC reference buffer has no short-term eviction candidate")?;
+                    retained.remove(position);
+                }
             }
-            self.reference_frame_nums.insert(0,frame_num);
-            self.reference_frame_nums.truncate(self.reference_limit);
-            self.reference_pocs.insert(0,poc);
-            self.reference_pocs.truncate(self.reference_limit);
-            self.previous_poc_lsb=poc_lsb;
-            self.previous_poc_msb=poc_msb;
-            self.ref_y.clone_from(&out_y);
-            self.ref_u.clone_from(&out_u);
-            self.ref_v.clone_from(&out_v);
-            self.ref_motion = dec_frame_mvs.iter().zip(&dec_mb_refs).zip(&dec_mb_intra)
-                .map(|((&mv, &r), &intra)| (mv, r, intra)).collect();
+            if retained.len() + 1 > self.reference_limit.max(1) {
+                return Err("AVC adaptive marking exceeds the reference buffer capacity".into());
+            }
+            let marks: Vec<Option<Option<u32>>> = (0..self.references.len())
+                .map(|i| {
+                    retained
+                        .iter()
+                        .find(|entry| entry.0 == i)
+                        .map(|entry| entry.1)
+                })
+                .collect();
+            self.references = std::mem::take(&mut self.references)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, mut picture)| {
+                    marks[i].map(|long| {
+                        picture.long_term = long;
+                        picture
+                    })
+                })
+                .collect();
+            self.references.push(ReferencePicture {
+                frame: DecodedYuvFrame {
+                    width: w,
+                    height: h,
+                    y: out_y.clone(),
+                    u: out_u.clone(),
+                    v: out_v.clone(),
+                },
+                frame_num: if reset { 0 } else { frame_num },
+                poc: if reset { 0 } else { poc },
+                long_term: current_long_term,
+                motion: [b_grid_l0.blocks, b_grid_l1.blocks],
+                intra: dec_mb_intra,
+            });
+            self.max_long_term_index = maximum;
+            self.previous_poc_lsb = if reset { 0 } else { poc_lsb };
+            self.previous_poc_msb = if reset { 0 } else { poc_msb };
         }
         Ok(DecodedYuvFrame {
             width: w,

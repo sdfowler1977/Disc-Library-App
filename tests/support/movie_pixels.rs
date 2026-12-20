@@ -15,6 +15,9 @@ fn reference_pictures() {
 fn recorded_pictures() {
     let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/samples");
     for (name, frames) in [
+        ("camera.mp4", 10),
+        ("camera.m2ts", 10),
+        ("packets.ts", 10),
         ("recorded.mp4", 5),
         ("recorded.m2ts", 5),
         ("recorded.avi", 5),
