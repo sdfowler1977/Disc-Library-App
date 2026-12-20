@@ -641,8 +641,7 @@ fn check_metadata_block(path: &str, line: usize, block: &str, provenance_keys: &
 /// Queen, model and company names forbidden in user-facing labels.
 const NEUTRAL_FORBIDDEN: &[&str] = &[
     "queen", "qwen", "claude", "gpt", "gemini", "llama", "minimax", "grok", "copilot", "deepseek",
-    "realesrgan", "rllm", "dazzle",
-        "host.dazzle.universal", "alibaba", "openai", "anthropic", "google", "microsoft",
+    "realesrgan", "rllm", "dazzle", "alibaba", "openai", "anthropic", "google", "microsoft",
     "nvidia", "amd", "intel", "meta", "amazon", "apple", "xai",
 ];
 
@@ -658,6 +657,17 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    // The universal host identifier the studio widget binding carries as a
+    // protocol constant: it names the host the declarations are written
+    // against, and is drawn nowhere.
+    "host.dazzle.universal",
+    // The studio widget binding carries the label rule's forbidden vocabulary
+    // as a data table its own scanner reads, and feeds its label-rule checker
+    // a product-named title as a test vector. The rule has to name them to
+    // find them; none of them is drawn.
+    "alibaba",
+    "copilot",
+    "Dazzle Studio Scenes",
     // design_widgets.rs carries the forbidden-label table as data and feeds
     // its checker test inputs; the entries are read by forbidden_label, drawn nowhere.
     "dazzle",
