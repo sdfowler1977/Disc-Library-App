@@ -1,10 +1,13 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+
+#[cfg(not(test))]
 
 use core::panic::PanicInfo;
 
 #[path = "../../src/compute/half.rs"]
 mod half;
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
     loop {}
@@ -128,4 +131,79 @@ pub unsafe extern "C" fn disc_signal_convolve(
         }
     }
     0
+}
+
+#[cfg(test)]
+#[path = "../../src/compute/interpolation.rs"]
+mod interpolation;
+
+// Exercise the same arithmetic and host packing on the build CPU. This
+// does not open FastRPC or generate an accelerator receipt.
+#[cfg(test)]
+#[test]
+fn spatial_filters_match_integer_phases() {
+    let (w, h) = (13usize, 7usize);
+    let source: Vec<_> = (0..w * h)
+        .map(|i| ((i * 71 + 19) % 256) as f32 / 255.)
+        .collect();
+    let request = Request {
+        width: w as u32,
+        height: h as u32,
+        scale: 1,
+        reserved: 0,
+    };
+    let input: Vec<_> = source.iter().copied().map(half::to_f16).collect();
+    let mut filtered = vec![0x7e00; w * h];
+    // SAFETY: the request describes exactly the two non-overlapping planes.
+    assert_eq!(
+        unsafe { disc_signal_process(&request, input.as_ptr(), filtered.as_mut_ptr()) },
+        0
+    );
+    let enlarged =
+        interpolation::bicubic(&source, w, h, |pixels, width, height, ic, oc, weights| {
+            assert_eq!(pixels.len(), width * height * ic);
+            assert_eq!(weights.len(), ic * oc * 9);
+            let r = Request {
+                width: width as u32,
+                height: height as u32,
+                scale: ic as u32,
+                reserved: oc as u32,
+            };
+            let mut output = vec![f32::NAN; width * height * oc];
+            // SAFETY: input, filter and output lengths match the CHW/OIHW request.
+            assert_eq!(
+                unsafe {
+                    disc_signal_convolve(&r, pixels.as_ptr(), weights.as_ptr(), output.as_mut_ptr())
+                },
+                0
+            );
+            Ok(output)
+        })
+        .unwrap();
+    for scale in [1, 2] {
+        let phases = if scale == 1 {
+            [[0., 16., 96., 16., 0.]; 2]
+        } else {
+            [[-3., 29., 111., -9., 0.], [0., -9., 111., 29., -3.]]
+        };
+        for y in 0..h * scale {
+            for x in 0..w * scale {
+                let mut expected = 0.;
+                for (j, wy) in phases[y % scale].iter().enumerate() {
+                    for (i, wx) in phases[x % scale].iter().enumerate() {
+                        let sx = (x / scale + i).saturating_sub(2).min(w - 1);
+                        let sy = (y / scale + j).saturating_sub(2).min(h - 1);
+                        expected += source[sy * w + sx] * wx * wy / 16384.;
+                    }
+                }
+                let n = y * w * scale + x;
+                let value = if scale == 1 {
+                    half::from_f16(filtered[n])
+                } else {
+                    enlarged[n]
+                };
+                assert!((value - expected).abs() <= if scale == 1 { 0.0005 } else { 0.000001 });
+            }
+        }
+    }
 }

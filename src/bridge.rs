@@ -1276,7 +1276,7 @@ impl App for Desktop {
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
- tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:auto|npu|gpu|cpu|dsp accelerator?:auto|npu|gpu|cpu|dsp"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         let choices = V::Array(device_ids());

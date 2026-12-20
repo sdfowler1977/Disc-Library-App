@@ -47,13 +47,27 @@ The queue functions are weak symbols so their absence leaves method two usable.
 The repository contains the resulting `disc_signal.so`: an ELF32 Hexagon V73
 shared object with only its skeleton entry point exported and no required library dependencies. Its optional queue
 symbols are weak references. This is not
-an installed FastRPC service. The matching host URI candidate is
+an installed FastRPC service. The host opens
 `file:///disc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp`.
-Install the object beside the Windows ARM64 executable (the build script
-stages this) or in the device's CDSP search path using the OEM-authorized deployment
-mechanism and verify that the device loader accepts this entry point. The
-exact search path and loader convention are firmware-specific and unavailable
-on the current Linux host. No device execution is claimed here.
+The Windows build stages the object beside the executable. The driver library
+comes from the present compute device's package or the present FastRPC
+service's device package. Its dependencies resolve beside that DLL or in
+the system directory. The unsigned shell can be in the same package or
+a matching CDSP extension package for the chip and architecture. During
+each serialized session, the process sets `ADSP_LIBRARY_PATH` to the
+product module and shell directories, then restores the previous value.
+
+The probe requests unsigned module support for domain 3 and checks a real
+impulse readback. The shell file alone does not establish firmware permission
+to load the module. A rejected open reports the driver code and attempted
+DLL and shell paths. The host uses ordinary synchronous FastRPC buffers
+when explicit mappings are unavailable. Uncertain ownership after submission
+retires DSP submissions instead of retrying that work. The benchmark's
+twofold bicubic path uses method four on four shifted planes. Method two's
+twofold linear filter is a different operation. See
+[hardware verification](../../../docs/accelerator.md#hardware-verification)
+for the execution checks. CPU tests and a matching ELF do not establish
+device execution.
 
 The Rust build uses the locally installed Rust source to compile `core` for
 Hexagon. The C file is limited to the target's FastRPC ABI boundary.

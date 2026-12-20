@@ -912,6 +912,34 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    if npu && matches!(scale, 1 | 2) {
+        // A compute-only driver can support convolution without a fused
+        // activation, spatial shuffle or a five-by-five filter. In that
+        // case keep the arithmetic on the same NPU and interleave on host.
+        let primary = spatial_dispatch(true, pixels, width, height, scale);
+        return primary.or_else(|original| {
+            check_pending(true)?;
+            let alternate = if scale == 1 {
+                let weights = [1., 6., 1., 6., 36., 6., 1., 6., 1.].map(|x| x / 64.);
+                convolve(true, pixels, width, height, 1, 1, &weights)
+            } else {
+                super::interpolation::bicubic(pixels, width, height, |input, w, h, ic, oc, weights| {
+                    convolve(true, input, w, h, ic, oc, weights)
+                })
+            };
+            alternate.map_err(|error| format!("{original}; NPU convolution: {error}"))
+        });
+    }
+    spatial_dispatch(npu, pixels, width, height, scale)
+}
+
+fn spatial_dispatch(
+    npu: bool,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<Vec<f32>, String> {
     if scale == 1 {
         return dispatch_inner(npu, pixels, width, height, 1, 1, 1, None);
     }

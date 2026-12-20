@@ -29,7 +29,7 @@ fn token(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     String::from_utf8(bytes[start..*pos].to_vec()).map_err(|e| e.to_string())
 }
 
-pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
+fn bench(input: &Path, out: &Path, scale: usize, backend: Option<&str>) -> Result<Value, String> {
     crate::accelerator::configuration_check()?;
     if scale == 0 {
         return Err("Scale must be positive".into());
@@ -109,7 +109,7 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         );
     }
     let start = Instant::now();
-    let (result, receipt) = crate::accelerator::process_channels(&pixels, width, height, scale, 3)?;
+    let (result, receipt) = crate::accelerator::benchmark(&pixels, width, height, scale, backend)?;
     let plane_len = ow.checked_mul(oh).ok_or("Output size overflow")?;
     if result.len() != plane_len.checked_mul(3).ok_or("Output size overflow")? {
         return Err("Accelerator returned incorrect dimensions".into());
@@ -187,16 +187,24 @@ fn parsed_args(a: &[String]) -> Result<(Vec<String>, Option<crate::accelerator::
         ("--accel-halo", "halo"),
         ("--accel-budget-ms", "budget"),
     ];
+    // Other commands use --backend for their own picture routes.
+    let frame = a
+        .iter()
+        .any(|v| matches!(v.as_str(), "--accel-probe" | "--accel-bench"));
     let mut i = 1;
     while i < a.len() {
-        let found = flags.iter().enumerate().find_map(|(n, (flag, field))| {
-            if a[i] == *flag {
-                Some((n, *flag, *field, None))
-            } else {
-                a[i].strip_prefix(&format!("{flag}="))
-                    .map(|value| (n, *flag, *field, Some(value)))
-            }
-        });
+        let found = flags
+            .iter()
+            .enumerate()
+            .chain(frame.then_some((0, &("--backend", "accelerator"))))
+            .find_map(|(n, (flag, field))| {
+                if a[i] == *flag {
+                    Some((n, *flag, *field, None))
+                } else {
+                    a[i].strip_prefix(&format!("{flag}="))
+                        .map(|value| (n, *flag, *field, Some(value)))
+                }
+            });
         if let Some((n, flag, field, attached)) = found {
             if seen[n] {
                 return Err(format!("Duplicate {flag}"));
@@ -271,7 +279,7 @@ pub fn cli(a: &[String]) -> Result<String, String> {
     } else {
         2
     };
-    Ok(bench(Path::new(input), Path::new(out), scale)?.to_string())
+    Ok(bench(Path::new(input), Path::new(out), scale, None)?.to_string())
 }
 
 pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
@@ -321,6 +329,11 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
                 None => 2,
             })
             .map_err(|_| "Invalid scale")?,
+            match (args.get("backend"), args.get("accelerator")) {
+                (Some(_), Some(_)) => return Err("Duplicate accelerator selection".into()),
+                (Some(v), None) | (None, Some(v)) => Some(v.as_str().ok_or("Invalid accelerator")?),
+                (None, None) => None,
+            },
         ),
         _ => Err("Unknown accelerator method".into()),
     }

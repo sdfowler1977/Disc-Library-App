@@ -8,6 +8,7 @@ thread_local! {
 
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub diagnostics: Vec<String>,
     pub adapters: Vec<String>,
     pub devices: Vec<DeviceInfo>,
     pub npu: Result<String, String>,
@@ -112,7 +113,9 @@ pub fn probe() -> Report {
             match verify_adapter(npu, &device.id) {
                 Ok(()) => verified.push(device),
                 Err(error) => {
-                    if npu { npu_err = Some(error); } else { gpu_err = Some(error); }
+                    let reason = format!("{} [{}]: {error}", device.name, device.id);
+                    report.diagnostics.push(reason.clone());
+                    if npu { npu_err = Some(reason); } else { gpu_err = Some(reason); }
                 }
             }
         }
@@ -137,6 +140,7 @@ pub fn probe() -> Report {
     {
         let (devices, gpu) = driver::probe();
         Report {
+            diagnostics: Vec::new(),
             adapters: devices.iter().map(|device| device.name.clone()).collect(),
             devices,
             npu: Err("no supported Linux NPU execution path".into()),
@@ -148,6 +152,7 @@ pub fn probe() -> Report {
     {
         let unavailable = || Err("DirectML acceleration requires Windows".to_string());
         Report {
+            diagnostics: Vec::new(),
             adapters: Vec::new(),
             devices: Vec::new(),
             npu: unavailable(),

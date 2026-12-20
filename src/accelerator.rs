@@ -362,7 +362,7 @@ fn report(
         "active_backend":guard.last_execution.as_ref().map(|r|r.0.as_str()).unwrap_or("none"),
         "device_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.1),
         "cpu_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.2),
-        "adapters":c.map(|r|&r.adapters),"direct_ml":c.map(|r|result_status(&r.direct_ml)),"npu":c.map(|r|result_status(&r.npu)),"gpu":c.map(|r|result_status(&r.gpu)),
+        "adapter_diagnostics":c.map(|r|&r.diagnostics),"adapters":c.map(|r|&r.adapters),"direct_ml":c.map(|r|result_status(&r.direct_ml)),"npu":c.map(|r|result_status(&r.npu)),"gpu":c.map(|r|result_status(&r.gpu)),
         "file":s.map(|r|result_status(&r.file)),"library":s.map(|r|result_status(&r.library)),"shell":s.map(|r|result_status(&r.shell)),
         "request":s.map(|r|r.request),"session":s.map(|r|result_status(&r.session)),"queue":s.map(|r|result_status(&r.queue)),"transport":s.map(|r|result_status(&r.transport)),"unsigned":s.map(|r|result_status(&r.unsigned)),
         "tile":guard.options.tile,"halo":guard.options.halo,"budget_ms":guard.options.budget_ms,
@@ -551,19 +551,47 @@ pub fn process_channels(
     scale: usize,
     channels: usize,
 ) -> Result<(Vec<f32>, Value), String> {
+    process_frame(pixels, width, height, scale, channels, None, false)
+}
+
+pub fn benchmark(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    backend: Option<&str>,
+) -> Result<(Vec<f32>, Value), String> {
+    process_frame(pixels, width, height, scale, 3, backend, true)
+}
+
+fn process_frame(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    channels: usize,
+    backend: Option<&str>,
+    compare: bool,
+) -> Result<(Vec<f32>, Value), String> {
     if channels == 0 {
         return Err("channel count must be positive".into());
     }
     if width == 0 || height == 0 || scale == 0 {
         return Err("invalid image dimensions or scale".into());
     }
-    let (o, selection_epoch) = {
+    let (mut o, selection_epoch) = {
         let guard = state().lock().unwrap();
         if let Some(error) = &guard.configuration_error {
             return Err(format!("accelerator configuration: {error}"));
         }
         (job_options(guard.options.clone()), guard.selection_epoch)
     };
+    if let Some(value) = backend {
+        if !matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+            return Err("unknown accelerator".into());
+        }
+        o.accelerator = value.to_owned();
+    }
     let frame_started = Instant::now();
     let plane = width
         .checked_mul(height)
@@ -583,7 +611,8 @@ pub fn process_channels(
         .map_err(|e| e.to_string())?;
     let mut receipts = Vec::with_capacity(channels);
     for (channel, source) in pixels.chunks_exact(plane).enumerate() {
-        let (result, mut receipt) = process_plane(source, width, height, scale, channels, &o)?;
+        let (result, mut receipt) =
+            process_plane(source, width, height, scale, channels, &o, compare)?;
         receipt["channel"] = json!(channel);
         if let Some(operators) = receipt["device_operators"].as_array_mut() {
             for op in operators {
@@ -681,6 +710,7 @@ fn process_plane(
     scale: usize,
     channels: usize,
     o: &Options,
+    compare: bool,
 ) -> Result<(Vec<f32>, Value), String> {
     if width == 0 || height == 0 || scale == 0 {
         return Err("invalid image dimensions or scale".into());
@@ -750,7 +780,7 @@ fn process_plane(
             }),
         ));
     }
-    let c = if o.accelerator == "cpu" {
+    let c = if matches!(o.accelerator.as_str(), "cpu" | "dsp") {
         None
     } else {
         Some(compute_report())
@@ -982,14 +1012,33 @@ fn process_plane(
                 ));
             }
         }
+        let adapter = |backend: &str| {
+            let pinned = disc_os_ffi::compute::JOB_DEVICE.with_borrow(Clone::clone);
+            c?.devices.iter().find(|d| {
+                d.backend == backend
+                    && pinned
+                        .as_ref()
+                        .is_none_or(|id| id == &format!("{}:{}", d.backend, d.id))
+            })
+        };
+        let compute = |backend: &str| {
+            // Use the same verified LUID for execution and the receipt. A
+            // pinned job cannot silently switch adapters.
+            #[cfg(windows)]
+            let previous = {
+                let d = adapter(backend)
+                    .ok_or_else(|| format!("verified {backend} adapter unavailable"))?;
+                disc_os_ffi::compute::JOB_DEVICE.replace(Some(format!("{}:{}", backend, d.id)))
+            };
+            let result = disc_os_ffi::compute::dispatch(backend == "npu", &input, ow, oh, scale);
+            #[cfg(windows)]
+            disc_os_ffi::compute::JOB_DEVICE.set(previous);
+            result
+        };
         let dispatch_started = Instant::now();
         let result = match selected {
-            "npu" => {
-                disc_os_ffi::compute::dispatch(true, &input, ow, oh, scale).map(|v| (v, "npu"))
-            }
-            "gpu" => {
-                disc_os_ffi::compute::dispatch(false, &input, ow, oh, scale).map(|v| (v, "gpu"))
-            }
+            "npu" => compute("npu").map(|v| (v, "npu")),
+            "gpu" => compute("gpu").map(|v| (v, "gpu")),
             "dsp" => disc_os_ffi::signal::dispatch(&input, ow, oh, scale).map(|v| (v, "dsp")),
             _ => Ok((cpu(&input, ow, oh, scale, true), "cpu")),
         };
@@ -1006,19 +1055,10 @@ fn process_plane(
             .cloned()
             .unwrap_or_else(|| "invalid output".into());
         let (tile_out, backend) = match result {
-            Ok((v, b)) if valid(&v) => {
-                if b == "npu" {
-                    let mut g = state().lock().unwrap();
-                    g.npu_ms.push_back(dispatch_ms);
-                    if g.npu_ms.len() > 32 {
-                        g.npu_ms.pop_front();
-                    }
-                }
-                (v, b)
-            }
+            Ok((v, b)) if valid(&v) => (v, b),
             _ if selected == "npu" && c.is_some_and(|r| r.gpu.is_ok()) => {
                 fallback_errors.push(format!("tile {}: NPU: {primary_error}", actual.len()));
-                match disc_os_ffi::compute::dispatch(false, &input, ow, oh, scale) {
+                match compute("gpu") {
                     Ok(v) if valid(&v) => (v, "gpu"),
                     Err(e) => {
                         fallback_errors.push(format!("tile {}: GPU: {e}", actual.len()));
@@ -1045,14 +1085,70 @@ fn process_plane(
                 (cpu(&input, ow, oh, scale, true), "cpu")
             }
         };
+        // Compare the actual published core of every benchmark tile before
+        // crediting the device. The reference is never credited as device work.
+        let mut max_error = None;
+        let (tile_out, backend) = if compare && backend != "cpu" {
+            let reference = cpu(&input, ow, oh, scale, true);
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut delta = 0;
+            for yy in 0..ch * scale {
+                let start = (((top + 1) * scale + yy) * ow + left + 1) * scale;
+                for i in start..start + cw * scale {
+                    delta = delta.max(byte(tile_out[i]).abs_diff(byte(reference[i])));
+                }
+            }
+            if delta > 1 {
+                fallback_errors.push(format!(
+                    "tile {}: {backend} pixel error {delta} exceeds one code value",
+                    actual.len()
+                ));
+                (reference, "cpu")
+            } else {
+                max_error = Some(delta);
+                (tile_out, backend)
+            }
+        } else {
+            (tile_out, backend)
+        };
         match backend {
-            "npu" => npu_count += 1,
+            "npu" => {
+                npu_count += 1;
+                let mut g = state().lock().unwrap();
+                g.npu_ms.push_back(dispatch_ms);
+                if g.npu_ms.len() > 32 {
+                    g.npu_ms.pop_front();
+                }
+            }
             "gpu" => gpu_count += 1,
             "dsp" => dsp_count += 1,
             _ => cpu_count += 1,
         }
         if backend != "cpu" {
-            device_operators.push(json!({"tile":actual.len(),"backend":backend,"operator":if scale == 1 { "denoise" } else { "bicubic" },"input_width":ow,"input_height":oh,"scale":scale}));
+            let (device, id, api) = if backend == "dsp" {
+                (
+                    s.and_then(|r| r.library.as_ref().ok())
+                        .map(|path| format!("CDSP domain 3 ({path})")),
+                    Some("dsp".to_owned()),
+                    "FastRPC",
+                )
+            } else {
+                let info = adapter(backend).filter(|_| {
+                    cfg!(windows)
+                        || c.is_some_and(|r| r.devices.len() == 1)
+                        || disc_os_ffi::compute::JOB_DEVICE.with_borrow(Option::is_some)
+                });
+                (
+                    info.map(|d| d.name.clone()),
+                    info.map(|d| format!("{}:{}", d.backend, d.id)),
+                    if cfg!(windows) {
+                        "DirectML"
+                    } else {
+                        "GPU driver"
+                    },
+                )
+            };
+            device_operators.push(json!({"device":device,"device_id":id,"api":api,"max_pixel_error":max_error,"tile":actual.len(),"backend":backend,"operator":if scale == 1 { "denoise" } else { "bicubic" },"input_width":ow,"input_height":oh,"scale":scale}));
         }
         actual.push(backend);
         for yy in 0..ch * scale {

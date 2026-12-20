@@ -329,9 +329,10 @@ fn gpus() -> Vec<Device> {
 
 #[cfg(windows)]
 fn npus() -> Vec<Device> {
-    // Windows exposes no standard NPU enumeration API yet; the GPUs above are
-    // what the OS reports and nothing is invented for NPU.
-    Vec::new()
+    dxcore::accelerators().into_iter()
+        .map(|adapter| adapter.device)
+        .filter(|device| device.kind == Kind::Npu)
+        .collect()
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -584,9 +585,6 @@ mod dxcore {
     const HARDWARE_TYPE_GPU: u32 = 0x1;
     const HARDWARE_TYPE_NPU: u32 = 0x4;
 
-    /// The largest driver description the report reads.
-    const MAX_DESCRIPTION_BYTES: usize = 4096;
-
     /// The system's adapter factory.
     struct Factory {
         /// The factory interface pointer.
@@ -792,11 +790,12 @@ mod dxcore {
         let mut size: usize = 0;
         if ((*vtbl).get_property_size)(adapter, PROPERTY_DRIVER_DESCRIPTION, &mut size) < 0
             || size == 0
-            || size > MAX_DESCRIPTION_BYTES
         {
             return None;
         }
-        let mut buffer = vec![0u8; size];
+        let mut buffer = Vec::<u8>::new();
+        buffer.try_reserve_exact(size).ok()?;
+        buffer.resize(size, 0);
         if ((*vtbl).get_property)(
             adapter,
             PROPERTY_DRIVER_DESCRIPTION,
@@ -812,37 +811,6 @@ mod dxcore {
         if let Ok(text) = std::str::from_utf8(&buffer[..end]) {
             if !text.is_empty() {
                 return Some(text.to_string());
-            }
-        }
-        // A system that stores the description as a `char*` property hands
-        // back the pointer instead of the characters.
-        if size == size_of::<*const u8>() {
-            let mut pointer: *const u8 = ptr::null();
-            // SAFETY: the buffer holds the property's own bytes, which are
-            // the pointer the system wrote.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buffer.as_ptr() as *const *const u8,
-                    &mut pointer as *mut *const u8,
-                    1,
-                )
-            };
-            if !pointer.is_null() {
-                let mut text = Vec::new();
-                for index in 0..MAX_DESCRIPTION_BYTES {
-                    // SAFETY: the pointer is the system's own string; the read
-                    // stops at the terminator or the bound.
-                    let byte = unsafe { *pointer.add(index) };
-                    if byte == 0 {
-                        break;
-                    }
-                    text.push(byte);
-                }
-                if let Ok(text) = String::from_utf8(text) {
-                    if !text.is_empty() {
-                        return Some(text);
-                    }
-                }
             }
         }
         None
@@ -896,37 +864,42 @@ mod dxcore {
     /// query-with-input method.
     unsafe fn engine_name(adapter: *mut c_void, physical: u32, index: u32) -> Option<String> {
         let vtbl = vtable::<Adapter1Vtbl>(adapter);
-        let mut buffer = [0u16; 64];
-        let input = EngineNamePropertyInput {
-            adapter_engine_index: AdapterEngineIndex {
-                physical_adapter_index: physical,
-                engine_index: index,
-            },
-            engine_name_length: buffer.len() as u32,
-            engine_name: buffer.as_mut_ptr(),
-        };
-        let mut output = EngineNamePropertyOutput::default();
-        // SAFETY: the query reads the input size and that many bytes - the
-        // engine index and the name buffer it points at - and writes the
-        // length the system produced.
-        let hr = ((*vtbl).get_property_with_input)(
-            adapter,
-            PROPERTY_ADAPTER_ENGINE_NAME,
-            size_of::<EngineNamePropertyInput>(),
-            &input as *const EngineNamePropertyInput as *const c_void,
-            size_of::<EngineNamePropertyOutput>(),
-            &mut output as *mut EngineNamePropertyOutput as *mut c_void,
-        );
-        if hr < 0 {
-            return None;
-        }
-        let length = (output.engine_name_length as usize).min(buffer.len());
-        let text = String::from_utf16_lossy(&buffer[..length]);
-        let text = text.trim_end_matches('\0').to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(64).ok()?;
+        buffer.resize(64, 0u16);
+        loop {
+            let input = EngineNamePropertyInput {
+                adapter_engine_index: AdapterEngineIndex {
+                    physical_adapter_index: physical,
+                    engine_index: index,
+                },
+                engine_name_length: buffer.len() as u32,
+                engine_name: buffer.as_mut_ptr(),
+            };
+            let mut output = EngineNamePropertyOutput::default();
+            // SAFETY: the query reads the input size and that many bytes - the
+            // engine index and the name buffer it points at - and writes the
+            // length the system produced.
+            let hr = ((*vtbl).get_property_with_input)(
+                adapter,
+                PROPERTY_ADAPTER_ENGINE_NAME,
+                size_of::<EngineNamePropertyInput>(),
+                &input as *const EngineNamePropertyInput as *const c_void,
+                size_of::<EngineNamePropertyOutput>(),
+                &mut output as *mut EngineNamePropertyOutput as *mut c_void,
+            );
+            let length = output.engine_name_length as usize;
+            if length > buffer.len() {
+                buffer.try_reserve_exact(length - buffer.len()).ok()?;
+                buffer.resize(length, 0);
+                continue;
+            }
+            if hr < 0 {
+                return None;
+            }
+            let text = String::from_utf16_lossy(&buffer[..length]);
+            let text = text.trim_end_matches('\0').to_string();
+            return (!text.is_empty()).then_some(text);
         }
     }
 
@@ -996,13 +969,14 @@ mod dxcore {
     unsafe fn facts(adapter: *mut c_void) -> Facts {
         let identity = identity(adapter);
         let name = driver_description(adapter).unwrap_or_else(|| identity.clone());
-        let is_npu = attribute_supported(adapter, &ATTRIBUTE_NPU);
+        let is_npu = attribute_supported(adapter, &ATTRIBUTE_NPU)
+            || crate::compute::adapters::neural_identity(&name);
         let is_gpu = attribute_supported(adapter, &ATTRIBUTE_GPU);
         let is_hardware = read_property::<u8>(adapter, PROPERTY_IS_HARDWARE)
             .map(|value| value != 0)
             .unwrap_or(true);
         let kind = match (is_hardware, is_npu, is_gpu) {
-            (true, true, _) => Some(Kind::Npu),
+            (true, true, false) => Some(Kind::Npu),
             (true, false, true) => Some(Kind::Gpu),
             _ => None,
         };

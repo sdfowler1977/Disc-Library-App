@@ -238,21 +238,20 @@ fn memory(adapter: &Com, kind: u32) -> Option<u64> {
     Some(u64::from_le_bytes(value))
 }
 
-fn viable(adapter: &Com, feature_level: u32) -> bool {
+fn viable(adapter: &Com, feature_level: u32) -> Result<(), String> {
     type Valid = unsafe extern "system" fn(*mut c_void) -> bool;
     // SAFETY: slot three is IsValid on a live adapter.
     let valid: Valid = unsafe { slot(adapter.0, 3) };
-    if !unsafe { valid(adapter.0) } || property(adapter, 11).as_deref() != Some(&[1][..]) {
-        return false;
+    if !unsafe { valid(adapter.0) } {
+        return Err("DXCore adapter invalid".into());
     }
-    let Ok(dll) = d3d12() else {
-        return false;
-    };
-    // SAFETY: the system module remains loaded and the symbol is terminated.
-    let symbol = unsafe { GetProcAddress(dll, b"D3D12CreateDevice\0".as_ptr()) };
-    if symbol.is_null() {
-        return false;
+    // DXCoreAdapterProperty::IsHardware is a C++ bool. Never accept a
+    // software adapter as a hardware execution receipt.
+    match property(adapter, 11).as_deref() {
+        Some([1]) => (),
+        other => return Err(format!("DXCore IsHardware={other:?}")),
     }
+    let symbol = d3d12_create()?;
     // SAFETY: this named export has the documented D3D12CreateDevice ABI.
     let create: CreateDevice = unsafe { std::mem::transmute(symbol) };
     let mut device = ptr::null_mut();
@@ -261,13 +260,31 @@ fn viable(adapter: &Com, feature_level: u32) -> bool {
     let hr = unsafe { create(adapter.0, feature_level, &D3D_DEVICE, &mut device) };
     // SAFETY: any returned interface is owned by this probe.
     unsafe { release(device) };
-    hr >= 0 && !device.is_null()
+    if hr < 0 || device.is_null() {
+        Err(format!(
+            "D3D12CreateDevice({feature_level:#x}) failed: {hr:#x}"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
-fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
+pub(crate) fn neural_identity(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("hexagon") || lower.contains("qcom0d0a") || lower.contains("ven_qcom&dev_0d0a")
+}
+
+struct Scan {
+    devices: Vec<DeviceInfo>,
+    selected: Option<(String, Com, u32)>,
+    diagnostics: Vec<String>,
+}
+
+fn scan(npu: bool, requested_id: Option<&str>) -> Result<Scan, String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
+    let mut diagnostics = Vec::new();
     // The hardware-type lists include devices that have no Direct3D user-mode
     // driver. They are reported as discovered, but only selected if D3D12
     // device creation also succeeds.
@@ -282,6 +299,10 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
         (&NPU, GENERIC),
         (&NPU, CORE_LEVEL),
         (&GPU, CORE_LEVEL),
+        (&COMPUTE, CORE_LEVEL),
+        (&COMPUTE, GENERIC),
+        (&CORE, GENERIC),
+        (&ML, CORE_LEVEL),
     ] {
         let Ok(list) = list(&factory, filter) else {
             continue;
@@ -306,29 +327,53 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             let Some(description) = name(&adapter) else {
                 continue;
             };
-            let lower = description.to_ascii_lowercase();
             let graphics = attribute(&adapter, &GRAPHICS);
             let gpu_type = attribute(&adapter, &GPU);
+            let neural = attribute(&adapter, &NPU);
+            let core = attribute(&adapter, &CORE);
+            let ml = attribute(&adapter, &ML);
+            let compute = attribute(&adapter, &COMPUTE);
+            // The hardware-type GUIDs are mutually exclusive. Older MCDM
+            // drivers may expose only a workload GUID or a compute type.
+            let named = neural_identity(&description);
             let matches = if npu {
-                !graphics
-                    && !gpu_type
-                    && (attribute(&adapter, &NPU)
-                        || (attribute(&adapter, &CORE)
-                            && attribute(&adapter, &ML)
-                            && attribute(&adapter, &COMPUTE)
-                            && (lower.contains("hexagon") || lower.contains("qcom0d0a"))))
+                !graphics && !gpu_type && (neural || (named && (compute || core || ml)))
             } else {
-                !attribute(&adapter, &NPU) && (gpu_type || graphics)
+                !neural && (gpu_type || graphics)
             };
+            if !matches && !(npu && (neural || named)) {
+                continue;
+            }
             let id = property(&adapter, 0)
                 .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
                 .map(|luid| format!("{luid:016x}"))
                 .unwrap_or_default();
-            let usable = matches && viable(&adapter, level);
-            if usable
-                && !descriptions
-                    .iter()
-                    .any(|item: &DeviceInfo| item.id == id && item.name == description)
+            if descriptions
+                .iter()
+                .any(|item: &DeviceInfo| item.id == id && item.name == description)
+            {
+                continue;
+            }
+            let result = if !matches {
+                Err("conflicting hardware class".into())
+            } else if id.is_empty() {
+                Err("DXCore LUID unavailable".into())
+            } else {
+                viable(&adapter, level)
+            };
+            if npu {
+                let status = match &result {
+                    Ok(()) => format!("D3D12 device created at {level:#x}"),
+                    Err(error) => error.clone(),
+                };
+                let detail = format!("{description} [{id}] NPU={neural} GPU={gpu_type} graphics={graphics} core={core} ML={ml} compute={compute}: {status}");
+                if !diagnostics.contains(&detail) {
+                    diagnostics.push(detail);
+                }
+            }
+            if result.is_err() {
+                continue;
+            }
             {
                 let adapter_bytes = memory(&adapter, 7);
                 let system_bytes = memory(&adapter, 8);
@@ -348,12 +393,16 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                 });
             }
             let id_matches = requested_id.is_none_or(|req| req == id);
-            if selected.is_none() && usable && id_matches {
-                selected = Some((id, description, adapter, level));
+            if selected.is_none() && id_matches {
+                selected = Some((description, adapter, level));
             }
         }
     }
-    Ok((descriptions, selected))
+    Ok(Scan {
+        devices: descriptions,
+        selected,
+        diagnostics,
+    })
 }
 
 pub(super) fn select(npu: bool) -> Result<Device, String> {
@@ -362,14 +411,17 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         Some(choice) => {
             let prefix = if npu { "npu:" } else { "gpu:" };
             let target = choice.strip_prefix(prefix).ok_or_else(|| {
-                format!("job device {choice} does not match requested {}", if npu { "NPU" } else { "GPU" })
+                format!(
+                    "job device {choice} does not match requested {}",
+                    if npu { "NPU" } else { "GPU" }
+                )
             })?;
             Some(target)
         }
         None => None,
     };
-    let (_, chosen) = scan(npu, requested_id)?;
-    let (_, _, adapter, feature_level) = chosen.ok_or_else(|| {
+    let scan = scan(npu, requested_id)?;
+    let (_, adapter, feature_level) = scan.selected.ok_or_else(|| {
         if let Some(choice) = &job {
             format!("selected device {choice} unavailable")
         } else if npu {
@@ -390,22 +442,34 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
 pub(super) fn probe() -> Report {
     let npu = scan(true, None);
     let gpu = scan(false, None);
-    let mut devices = npu.as_ref().map(|r| r.0.clone()).unwrap_or_default();
-    if let Ok((gpu_devices, _)) = &gpu {
-        devices.extend(gpu_devices.iter().cloned());
+    let mut devices = npu.as_ref().map(|r| r.devices.clone()).unwrap_or_default();
+    if let Ok(scan) = &gpu {
+        devices.extend(scan.devices.iter().cloned());
     }
     let adapters = devices.iter().map(|item| item.name.clone()).collect();
-    let npu = npu.and_then(|(_, device)| {
-        device
-            .map(|(_, name, _, _)| name)
-            .ok_or_else(|| "NPU unavailable".into())
+    let mut diagnostics = npu
+        .as_ref()
+        .map(|s| s.diagnostics.clone())
+        .unwrap_or_default();
+    for description in crate::signal::neural_devices() {
+        diagnostics.push(format!("PnP: {description} (presence only)"));
+    }
+    let npu = npu.and_then(|scan| {
+        scan.selected.map(|(name, _, _)| name).ok_or_else(|| {
+            if scan.diagnostics.is_empty() {
+                "NPU unavailable: no matching DXCore adapter".to_owned()
+            } else {
+                format!("NPU unavailable: {}", diagnostics.join(" | "))
+            }
+        })
     });
-    let gpu = gpu.and_then(|(_, device)| {
-        device
-            .map(|(_, name, _, _)| name)
-            .ok_or_else(|| "GPU unavailable".into())
+    let gpu = gpu.and_then(|scan| {
+        scan.selected
+            .map(|(name, _, _)| name)
+            .ok_or_else(|| "GPU unavailable".to_owned())
     });
     Report {
+        diagnostics,
         adapters,
         devices,
         npu,
