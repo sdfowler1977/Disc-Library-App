@@ -140,13 +140,13 @@ pub(super) fn decode(format: &VideoFormat, sample: &[u8]) -> Result<Vec<u8>, Str
                     if q < 5 {
                         8
                     } else {
-                        (q + 13) / 2
+                        (q + 12) / 2
                     }
                 } else {
                     if q < 5 {
                         8
                     } else {
-                        (q + 14) / 2
+                        (q + 13) / 2
                     }
                 };
                 let gray = (1024 + scale / 2) / scale;
@@ -239,13 +239,13 @@ pub(super) fn decode(format: &VideoFormat, sample: &[u8]) -> Result<Vec<u8>, Str
                                 if level == 0 {
                                     return Err("Nested AC escape".into());
                                 }
-                                run += usize::from(main.is_some())
-                                    + table
-                                        .iter()
-                                        .filter(|v| v.2 == last && v.4 as i32 == level)
-                                        .map(|v| v.3 as usize)
-                                        .max()
-                                        .unwrap_or(0);
+                                // Escape extends past the largest representable zero run.
+                                run += 1 + table
+                                    .iter()
+                                    .filter(|v| v.2 == last && v.4 as i32 == level)
+                                    .map(|v| v.3 as usize)
+                                    .max()
+                                    .unwrap_or(0);
                                 negative = bits.read(1)? != 0;
                             } else {
                                 last = bits.read(1)? != 0;

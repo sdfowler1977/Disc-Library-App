@@ -304,6 +304,15 @@ fn filter_chroma_edge_sample(
 /// mb_info must have length mb_w * mb_h in raster order.
 #[allow(clippy::too_many_arguments)]
 pub fn deblock_frame_yuv420p(
+    y: &mut [u8], u: &mut [u8], v: &mut [u8], w: usize, h: usize,
+    mb_info: &[MbDeblockInfo], alpha_offset: i32, beta_offset: i32,
+) {
+    deblock_frame_yuv420p_with_chroma_offsets(y,u,v,w,h,mb_info,alpha_offset,beta_offset,[0,0]);
+}
+
+/// Deblock using the picture parameter set's separate Cb and Cr QP offsets.
+#[allow(clippy::too_many_arguments)]
+pub fn deblock_frame_yuv420p_with_chroma_offsets(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
@@ -312,6 +321,7 @@ pub fn deblock_frame_yuv420p(
     mb_info: &[MbDeblockInfo],
     alpha_offset: i32,
     beta_offset: i32,
+    chroma_offsets: [i32;2],
 ) {
     let mb_w = w / 16;
     let mb_h = h / 16;
@@ -370,13 +380,16 @@ pub fn deblock_frame_yuv420p(
                 }
 
                 if edge == 0 || edge == 2 {
-                    let qpc_p = i32::from(QPC_TABLE[usize::from(p_mb.qp.min(51))]);
-                    let qpc_q = i32::from(QPC_TABLE[usize::from(q_mb.qp.min(51))]);
-                    let qpc_av = ((qpc_p + qpc_q + 1) >> 1).clamp(0, 51);
-                    let c_idx_a = (qpc_av + alpha_offset).clamp(0, 51) as usize;
-                    let c_idx_b = (qpc_av + beta_offset).clamp(0, 51) as usize;
-                    let c_alpha = ALPHA_TABLE[c_idx_a];
-                    let c_beta = BETA_TABLE[c_idx_b];
+                    let parameters = |offset:i32| {
+                        let p=QPC_TABLE[(i32::from(p_mb.qp)+offset).clamp(0,51) as usize];
+                        let q=QPC_TABLE[(i32::from(q_mb.qp)+offset).clamp(0,51) as usize];
+                        let average=(i32::from(p)+i32::from(q)+1)>>1;
+                        let a=(average+alpha_offset).clamp(0,51) as usize;
+                        let b=(average+beta_offset).clamp(0,51) as usize;
+                        (a,ALPHA_TABLE[a],BETA_TABLE[b])
+                    };
+                    let (c_idx_a,c_alpha,c_beta)=parameters(chroma_offsets[0]);
+                    let (v_idx_a,v_alpha,v_beta)=parameters(chroma_offsets[1]);
                     let cx_edge = mbx * 8 + (edge / 2) * 4;
                     for blk_y in 0..4usize {
                         let p_bx = if is_mb_edge { 3 } else { edge - 1 };
@@ -394,7 +407,8 @@ pub fn deblock_frame_yuv420p(
                             u[crow + cx_edge] = uq0;
 
                             let (mut vp0, vp1, mut vq0, vq1) = (v[crow + cx_edge - 1], v[crow + cx_edge - 2], v[crow + cx_edge], v[crow + cx_edge + 1]);
-                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0);
+                            let v_tc0=if bs<4 {TC0_TABLE[v_idx_a][(bs-1) as usize]} else {0};
+                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, v_alpha, v_beta, v_tc0);
                             v[crow + cx_edge - 1] = vp0;
                             v[crow + cx_edge] = vq0;
                         }
@@ -457,13 +471,16 @@ pub fn deblock_frame_yuv420p(
                 }
 
                 if edge == 0 || edge == 2 {
-                    let qpc_p = i32::from(QPC_TABLE[usize::from(p_mb.qp.min(51))]);
-                    let qpc_q = i32::from(QPC_TABLE[usize::from(q_mb.qp.min(51))]);
-                    let qpc_av = ((qpc_p + qpc_q + 1) >> 1).clamp(0, 51);
-                    let c_idx_a = (qpc_av + alpha_offset).clamp(0, 51) as usize;
-                    let c_idx_b = (qpc_av + beta_offset).clamp(0, 51) as usize;
-                    let c_alpha = ALPHA_TABLE[c_idx_a];
-                    let c_beta = BETA_TABLE[c_idx_b];
+                    let parameters = |offset:i32| {
+                        let p=QPC_TABLE[(i32::from(p_mb.qp)+offset).clamp(0,51) as usize];
+                        let q=QPC_TABLE[(i32::from(q_mb.qp)+offset).clamp(0,51) as usize];
+                        let average=(i32::from(p)+i32::from(q)+1)>>1;
+                        let a=(average+alpha_offset).clamp(0,51) as usize;
+                        let b=(average+beta_offset).clamp(0,51) as usize;
+                        (a,ALPHA_TABLE[a],BETA_TABLE[b])
+                    };
+                    let (c_idx_a,c_alpha,c_beta)=parameters(chroma_offsets[0]);
+                    let (v_idx_a,v_alpha,v_beta)=parameters(chroma_offsets[1]);
                     let cy_edge = mby * 8 + (edge / 2) * 4;
                     for blk_x in 0..4usize {
                         let p_by = if is_mb_edge { 3 } else { edge - 1 };
@@ -490,7 +507,8 @@ pub fn deblock_frame_yuv420p(
                                 v[cy_edge * cw + cx],
                                 v[(cy_edge + 1) * cw + cx],
                             );
-                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, c_alpha, c_beta, c_tc0);
+                            let v_tc0=if bs<4 {TC0_TABLE[v_idx_a][(bs-1) as usize]} else {0};
+                            filter_chroma_edge_sample(&mut vp0, vp1, &mut vq0, vq1, bs, v_alpha, v_beta, v_tc0);
                             v[(cy_edge - 1) * cw + cx] = vp0;
                             v[cy_edge * cw + cx] = vq0;
                         }

@@ -919,8 +919,7 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Decode the B-slice macroblock type prefix and inter suffix.
-    /// Values 0..=22 have the meanings in Table 7-14; intra suffixes are
-    /// rejected until the corresponding B-slice intra path is available.
+    /// Table 7-14 uses 0..=22 for inter prediction and 23..=48 for intra.
     pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
         if self.decode_decision(&mut ctx[27 + inc]) == 0 {
             return Ok(0);
@@ -935,7 +934,25 @@ impl<'a> CabacDecoder<'a> {
         }
         match bits {
             0..=7 => Ok(bits + 3),
-            13 => Err("intra macroblock in a B picture is unsupported".to_string()),
+            13 => {
+                if self.decode_decision(&mut ctx[32]) == 0 {
+                    return Ok(23);
+                }
+                if self.decode_terminate() != 0 {
+                    return Ok(48);
+                }
+                let luma = self.decode_decision(&mut ctx[33]);
+                let chroma = if self.decode_decision(&mut ctx[34]) == 0 {
+                    0
+                } else if self.decode_decision(&mut ctx[34]) == 0 {
+                    1
+                } else {
+                    2
+                };
+                let mode = (self.decode_decision(&mut ctx[35]) << 1)
+                    | self.decode_decision(&mut ctx[35]);
+                Ok(24 + mode + 4 * chroma + 12 * luma)
+            },
             14 => Ok(11),
             15 => Ok(22),
             _ => Ok((bits << 1) + self.decode_decision(&mut ctx[32]) - 4),

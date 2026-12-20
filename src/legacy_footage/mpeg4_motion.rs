@@ -231,7 +231,9 @@ pub(super) fn direct_vectors(
     fn components(value: i16, delta: i16, trb: u64, trd: u64) -> Result<(i16, i16), String> {
         let (trb, trd) = (i128::from(trb), i128::from(trd));
         let forward = i128::from(value) * trb / trd + i128::from(delta);
-        let backward = if delta == 0 {
+        // Without a coded delta each temporal displacement is truncated
+        // independently. Otherwise preserve the exact anchor displacement.
+        let backward = if delta != 0 {
             forward - i128::from(value)
         } else {
             i128::from(value) * (trb - trd) / trd + i128::from(delta)

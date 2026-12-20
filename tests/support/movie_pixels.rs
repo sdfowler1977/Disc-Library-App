@@ -10,6 +10,24 @@ fn reference_pictures() {
     compare(Path::new(&input), &reference);
 }
 
+#[test]
+#[ignore = "Needs the recorded movie corpus and independent RGB decodes in bloat/samples"]
+fn recorded_pictures() {
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/samples");
+    for (name, frames) in [
+        ("recorded.mp4", 5),
+        ("recorded.m2ts", 5),
+        ("recorded.avi", 5),
+        ("recorded.wmv", 5),
+        ("detail.mp4", 5),
+        ("key.wmv", 1),
+    ] {
+        let reference = fs::read(samples.join(format!("{name}.rgb"))).unwrap();
+        assert_eq!(reference.len(), frames * 320 * 240 * 3, "{name}");
+        compare(&samples.join(name), &reference);
+    }
+}
+
 fn compare(path: &Path, reference: &[u8]) {
     let clip = match crate::media_pipeline::source::detect(path) {
         Ok(crate::media_pipeline::source::SourceKind::TransportStream) => {

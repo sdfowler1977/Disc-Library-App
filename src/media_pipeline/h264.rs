@@ -8,7 +8,7 @@
 // stay quiet rather than hiding the ones that matter.
 #![allow(dead_code)]
 
-use super::h264_deblock::{deblock_frame_yuv420p, MbDeblockInfo};
+use super::h264_deblock::{deblock_frame_yuv420p, deblock_frame_yuv420p_with_chroma_offsets, MbDeblockInfo};
 use super::h264_cabac::{init_cabac_contexts, CabacCtx, CabacDecoder, CabacEncoder, CabacSliceType};
 use super::compute::{parallel_map, ComputeTopology};
 use super::types::ExecReceipt;
@@ -5262,6 +5262,7 @@ pub struct BaselineH264Decoder {
     num_ref_l1_default_minus1: u32,
     weighted_pred: bool,
     chroma_qp_index_offset: i32,
+    second_chroma_qp_index_offset: i32,
     ref_y: Vec<u8>,
     ref_u: Vec<u8>,
     ref_v: Vec<u8>,
@@ -5331,6 +5332,7 @@ impl BaselineH264Decoder {
         let mut num_ref_l1_default_minus1 = 0u32;
         let mut weighted_pred = false;
         let mut chroma_qp_index_offset = 0i32;
+        let mut second_chroma_qp_index_offset = 0i32;
         let pps_count_off = 8 + sps_len;
         if pps_count_off + 3 <= avcc.len() && avcc[pps_count_off] >= 1 {
             let pps_len = u16::from_be_bytes([avcc[pps_count_off + 1], avcc[pps_count_off + 2]]) as usize;
@@ -5350,14 +5352,21 @@ impl BaselineH264Decoder {
                         let _ = pbr.read_bits(2);
                         pic_init_qp_minus26 = pbr.read_se().unwrap_or(0);
                         let _pic_init_qs = pbr.read_se();
-                        chroma_qp_index_offset = pbr.read_se().unwrap_or(0);
+                        chroma_qp_index_offset = pbr.read_se()?;
+                        second_chroma_qp_index_offset = chroma_qp_index_offset;
                         let _ = pbr.read_bit();
                         let _ = pbr.read_bit();
                         let _ = pbr.read_bit();
-                        if pbr.bit_pos + 3 <= pps_rbsp.len() * 8 {
-                            if let Ok(t8) = pbr.read_bit() {
-                                transform_8x8_mode_flag = t8 != 0;
-                            }
+                        let trailing = pbr.bit_pos < pps_rbsp.len()*8
+                            && ((pps_rbsp[pbr.bit_pos/8] >> (7-pbr.bit_pos%8)) & 1)!=0
+                            && (pbr.bit_pos+1..pps_rbsp.len()*8).all(|bit| ((pps_rbsp[bit/8] >> (7-bit%8)) & 1)==0);
+                        if !trailing && pbr.bit_pos < pps_rbsp.len()*8 {
+                            transform_8x8_mode_flag=pbr.read_bit()?!=0;
+                            if pbr.read_bit()?!=0 {return Err("AVC picture scaling lists are unsupported".into());}
+                            second_chroma_qp_index_offset=pbr.read_se()?;
+                        }
+                        if !(-12..=12).contains(&chroma_qp_index_offset) || !(-12..=12).contains(&second_chroma_qp_index_offset) {
+                            return Err("AVC chroma QP offset is outside the syntax range".into());
                         }
                     }
                 }
@@ -5381,6 +5390,7 @@ impl BaselineH264Decoder {
             num_ref_l1_default_minus1,
             weighted_pred,
             chroma_qp_index_offset,
+            second_chroma_qp_index_offset,
             ref_y: vec![128u8; width * height],
             ref_u: vec![128u8; (width / 2) * (height / 2)],
             ref_v: vec![128u8; (width / 2) * (height / 2)],
@@ -5812,19 +5822,22 @@ impl BaselineH264Decoder {
                     let top_not_i4 = mby > 0 && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
                     cabac.decode_mb_type_i(&mut ctx, left_not_i4, top_not_i4)
                 };
-                if is_b_slice && mb_type > 22 {
-                    return Err(format!("B picture macroblock type {mb_type} requires unsupported partition or direct prediction"));
+                if is_b_slice && mb_type >= 48 {
+                    return Err("AVC B-slice PCM macroblocks are unsupported".to_string());
                 }
 
                 b_direct[mb_idx]=is_b_slice && mb_type==0;
                 let is_i16 = if is_p_slice {
                     (6..=29).contains(&mb_type)
                 } else if is_b_slice {
-                    false
+                    (24..=47).contains(&mb_type)
                 } else {
                     (1..=24).contains(&mb_type)
                 };
-                if (mb_type == 0 && !is_p_slice && !is_b_slice) || (mb_type == 5 && is_p_slice) {
+                if (mb_type == 0 && !is_p_slice && !is_b_slice)
+                    || (mb_type == 5 && is_p_slice)
+                    || (mb_type == 23 && is_b_slice)
+                {
                     let mut use_8x8 = false;
                     if self.transform_8x8_mode_flag {
                         let left_8x8 = mbx > 0 && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
@@ -5917,6 +5930,7 @@ impl BaselineH264Decoder {
                     }}
                     // Chroma residual follows the luma blocks in the same macroblock.
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
                     let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
                     let mut dc = [[0i32; 4]; 2];
@@ -5939,11 +5953,11 @@ impl BaselineH264Decoder {
                             let present = cabac.decode_residual_block(&mut ctx, 4, &mut zz, ca, cb);
                             cbf[gy * w2 + gx] = u8::from(present);
                             if present { let mut q = [0i32; 16]; for z in 1..16 { q[ZIGZAG_4X4[z]] = zz[z - 1]; }
-                                ac[plane][by4 * 2 + bx4] = dequantize_4x4(&q, qpc); }
+                                ac[plane][by4 * 2 + bx4] = dequantize_4x4(&q, if plane==0 {qpc} else {qpc_v}); }
                         }}}
                     }
                     for plane in 0..2 {
-                        let dc_dq = dequantize_chroma_dc_2x2(&dc[plane], qpc);
+                        let dc_dq = dequantize_chroma_dc_2x2(&dc[plane], if plane==0 {qpc} else {qpc_v});
                         let (out, pred) = if plane == 0 { (&mut out_u, &pred_u) } else { (&mut out_v, &pred_v) };
                         for by4 in 0..2 { for bx4 in 0..2 {
                             let b = by4 * 2 + bx4;
@@ -5957,7 +5971,13 @@ impl BaselineH264Decoder {
                         }}
                     }
                 } else if is_i16 {
-                    let t = if is_p_slice { mb_type - 6 } else { mb_type - 1 };
+                    let t = if is_p_slice {
+                        mb_type - 6
+                    } else if is_b_slice {
+                        mb_type - 24
+                    } else {
+                        mb_type - 1
+                    };
                     let pred_mode = t % 4;
                     let cbp_chroma = ((t / 4) % 3) as u8;
                     let has_luma_ac = t >= 12;
@@ -6031,6 +6051,7 @@ impl BaselineH264Decoder {
                     }
 
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
                     let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
                     let mut u_dc_zz = [0i32; 4];
@@ -6045,7 +6066,7 @@ impl BaselineH264Decoder {
                         st.cbf_chroma_dc_v[mb_idx] = 0;
                     }
                     let u_dc_dq = dequantize_chroma_dc_2x2(&u_dc_zz, qpc);
-                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc);
+                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc_v);
                     let mut u_ac_dq = [[0i32; 16]; 4];
                     let mut v_ac_dq = [[0i32; 16]; 4];
                     if cbp_chroma == 2 {
@@ -6075,7 +6096,7 @@ impl BaselineH264Decoder {
                                 if cbf {
                                     let mut q = [0i32; 16];
                                     for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
+                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc_v);
                                 }
                             }
                         }
@@ -6845,6 +6866,7 @@ impl BaselineH264Decoder {
                     }
 
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let mut pred_u = [128u8; 64];
                     let mut pred_v = [128u8; 64];
                     for dy in 0..8 {
@@ -6888,7 +6910,7 @@ impl BaselineH264Decoder {
                         st.cbf_chroma_dc_v[mb_idx] = 0;
                     }
                     let u_dc_dq = dequantize_chroma_dc_2x2(&u_dc_zz, qpc);
-                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc);
+                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc_v);
                     let mut u_ac_dq = [[0i32; 16]; 4];
                     let mut v_ac_dq = [[0i32; 16]; 4];
                     if cbp_chroma == 2 {
@@ -6918,7 +6940,7 @@ impl BaselineH264Decoder {
                                 if cbf {
                                     let mut q = [0i32; 16];
                                     for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
+                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc_v);
                                 }
                             }
                         }
@@ -7012,9 +7034,10 @@ impl BaselineH264Decoder {
                             }}
                         }
                         let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                         let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
                         let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                        decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
+                        decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, qpc_v, &pred_u, &pred_v,
                             &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
                         continue;
                     }
@@ -7078,12 +7101,14 @@ impl BaselineH264Decoder {
 
                     // Chroma DC + AC
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
                     let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
                     decode_chroma_residual(
                         &mut br,
                         cbp_chroma,
                         qpc,
+                        qpc_v,
                         &pred_u,
                         &pred_v,
                         &mut out_u,
@@ -7178,9 +7203,10 @@ impl BaselineH264Decoder {
                         }}
                     }
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
                     let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                    decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
+                    decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, qpc_v, &pred_u, &pred_v,
                         &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
                     grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: -1, vector: (0, 0) });
                     dec_mb_intra[mb_idx] = true;
@@ -7249,12 +7275,14 @@ impl BaselineH264Decoder {
                     }
 
                     let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                     let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
                     let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
                     decode_chroma_residual(
                         &mut br,
                         cbp_chroma,
                         qpc,
+                        qpc_v,
                         &pred_u,
                         &pred_v,
                         &mut out_u,
@@ -7399,10 +7427,12 @@ impl BaselineH264Decoder {
                     }
                 }
                 let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let qpc_v = QPC_TABLE[(i32::from(cur_qp) + self.second_chroma_qp_index_offset).clamp(0,51) as usize];
                 decode_chroma_residual(
                     &mut br,
                     cbp_chroma,
                     qpc,
+                    qpc_v,
                     &pred_u,
                     &pred_v,
                     &mut out_u,
@@ -7447,7 +7477,7 @@ impl BaselineH264Decoder {
                     });
                 }
             }
-            deblock_frame_yuv420p(&mut out_y, &mut out_u, &mut out_v, w, h, &dinfo, alpha_off, beta_off);
+            deblock_frame_yuv420p_with_chroma_offsets(&mut out_y, &mut out_u, &mut out_v, w, h, &dinfo, alpha_off, beta_off, [self.chroma_qp_index_offset,self.second_chroma_qp_index_offset]);
         }
         if nal_ref_idc != 0 {
             // A picture that is not a reference is not kept, so the pictures
@@ -7633,6 +7663,7 @@ fn decode_chroma_residual(
     br: &mut BitReader<'_>,
     cbp_chroma: u32,
     qpc: u8,
+    qpc_v: u8,
     pred_u: &[u8; 64],
     pred_v: &[u8; 64],
     out_u: &mut [u8],
@@ -7652,7 +7683,7 @@ fn decode_chroma_residual(
         read_cavlc_block(br, -1, &mut v_dc)?;
     }
     let dq_u_dc = dequantize_chroma_dc_2x2(&u_dc, qpc);
-    let dq_v_dc = dequantize_chroma_dc_2x2(&v_dc, qpc);
+    let dq_v_dc = dequantize_chroma_dc_2x2(&v_dc, qpc_v);
 
     let w2 = mb_w * 2;
     let mut u_ac_dq = [[0i32; 16]; 4];
@@ -7685,7 +7716,7 @@ fn decode_chroma_residual(
                 for z in 1..16 {
                     q[ZIGZAG_4X4[z]] = zz[z - 1];
                 }
-                v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
+                v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc_v);
             }
         }
     }
