@@ -10,7 +10,8 @@
 //! The chain on every track is fixed and ordered:
 //!
 //! 1. the sync offset, which places the source on the timeline;
-//! 2. the three-band parametric equalizer;
+//! 2. the parametric equalizer, whose bands are as many as the track is
+//!    given;
 //! 3. the noise gate;
 //! 4. the downward compressor;
 //! 5. the sidechain duck, when the compressor carries a key.
@@ -211,17 +212,22 @@ impl EqBand {
     }
 }
 
-/// The three-band parametric equalizer of a track.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The parametric equalizer of a track.
+///
+/// The equalizer holds as many bands as the track is given, in the order the
+/// signal passes through them. Three bands are the default; nothing here
+/// counts the bands or refuses them, so a band the track is given is a band
+/// the equalizer carries.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EqSettings {
-    /// The three bands, applied in order.
-    pub bands: [EqBand; 3],
+    /// The bands the equalizer holds, applied in order.
+    pub bands: Vec<EqBand>,
 }
 
 impl Default for EqSettings {
     fn default() -> Self {
         EqSettings {
-            bands: [
+            bands: vec![
                 EqBand::low_shelf(120.0, 0.0, 0.7071752369554193),
                 EqBand::peaking(1000.0, 0.0, 1.0),
                 EqBand::high_shelf(8000.0, 0.0, 0.7071752369554193),
@@ -634,7 +640,7 @@ pub fn true_peak(block: &Block) -> f64 {
 /// One track: its settings and the state its chain carries between calls.
 struct Track {
     settings: TrackSettings,
-    equalizer: [Biquad; 3],
+    equalizer: Vec<Biquad>,
     gate: Option<GateState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
@@ -644,11 +650,12 @@ impl Track {
     fn new(settings: &TrackSettings, sample_rate: u32) -> Self {
         let mut track = Track {
             settings: settings.clone(),
-            equalizer: [
-                Biquad::new(settings.channels),
-                Biquad::new(settings.channels),
-                Biquad::new(settings.channels),
-            ],
+            equalizer: settings
+                .eq
+                .bands
+                .iter()
+                .map(|_| Biquad::new(settings.channels))
+                .collect(),
             gate: None,
             compressor: None,
             sidechain: None,
@@ -660,8 +667,18 @@ impl Track {
     /// Takes the settings and rebuilds the chain around them.
     fn apply(&mut self, settings: &TrackSettings, sample_rate: u32) {
         let rate = sample_rate.max(1) as f64;
-        for band in 0..3 {
-            let band_settings = settings.eq.bands[band];
+        // The filters follow the bands: when the number of bands changes the
+        // filters are rebuilt, because a band the track was given no filter
+        // to run cannot keep a state it never held.
+        if self.equalizer.len() != settings.eq.bands.len() {
+            self.equalizer = settings
+                .eq
+                .bands
+                .iter()
+                .map(|_| Biquad::new(settings.channels))
+                .collect();
+        }
+        for (band_settings, filter) in settings.eq.bands.iter().zip(self.equalizer.iter_mut()) {
             let coefficients = match band_settings.kind {
                 EqKind::LowShelf => low_shelf_coefficients(
                     band_settings.frequency_hz,
@@ -682,7 +699,7 @@ impl Track {
                     rate,
                 ),
             };
-            self.equalizer[band].set(coefficients);
+            filter.set(coefficients);
         }
         self.gate = settings
             .gate
@@ -1091,8 +1108,8 @@ fn process_track(
         }
     }
     apply_sync_offset(&mut signal, track.settings.sync_offset_ms, sample_rate);
-    for band in 0..3 {
-        track.equalizer[band].process(&mut signal);
+    for filter in &mut track.equalizer {
+        filter.process(&mut signal);
     }
     if let Some(gate) = &mut track.gate {
         gate.process(&mut signal);

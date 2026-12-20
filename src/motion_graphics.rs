@@ -9,6 +9,12 @@
 //! shadows, lays glyphs into a box, and renders a template - a saved stack of
 //! layers with the parameters the operator fills in - into a picture.
 //!
+//! It reads a TrueType or OpenType font file into letters of its own,
+//! cutting the outline of each letter into cells, and it draws the layers of
+//! a template side by side - each onto a picture of its own, laid back
+//! together in the order the template gives them - so that a frame takes
+//! every core the machine has rather than one.
+//!
 //! # Precision
 //!
 //! The picture is held at 16-bit precision and its colour channels are
@@ -33,11 +39,16 @@
 //!
 //! The module holds no unsafe code, starts no program, reads no clock and
 //! names no module of the crate: it depends on the standard library and on
-//! the crate's own JSON dependency alone. The same shape and the same
-//! template always produce the same picture.
+//! the crate's own JSON dependency alone. It reads font files from the
+//! places it is handed and it draws the layers of a template on threads of
+//! its own. The same shape and the same template always produce the same
+//! picture, whatever number of threads drew it.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 
 /// The result of an operation the module can refuse. The message names what
 /// was asked for and what was wrong with it.
@@ -2871,6 +2882,14 @@ fn baseline_name(baseline: TextBaseline) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// The picture a template draws into.
+///
+/// The layers are drawn side by side: each of them is drawn onto a picture
+/// of its own and the pictures are laid over one another in the order the
+/// template gives them. The work of the layers is taken up as the threads
+/// come to it, so no layer waits for another and none is left behind. The
+/// picture that comes out is the picture the layers would have drawn onto
+/// one picture in order, because a layer is laid over the picture beneath
+/// it one pixel at a time and the order of the layers is kept.
 pub fn render_template(
     template: &Template,
     fonts: &FontBook,
@@ -2879,8 +2898,63 @@ pub fn render_template(
 ) -> R<Surface> {
     let parameters = template.resolved_parameters(given)?;
     let mut surface = Surface::new(template.width, template.height)?;
-    for layer in &template.layers {
-        draw_layer(&mut surface, layer, fonts, options, &parameters, 1.0)?;
+    let layers = &template.layers;
+    if layers.len() <= 1 {
+        for layer in layers {
+            draw_layer(&mut surface, layer, fonts, options, &parameters, 1.0)?;
+        }
+        return Ok(surface);
+    }
+    // Every layer is drawn onto a picture of its own. The layers are taken
+    // up as the threads come to them, so the work is shared over every core
+    // the machine has and no layer is drawn twice.
+    let count = layers.len();
+    let workers = std::thread::available_parallelism()
+        .map(|places| places.get())
+        .unwrap_or(1)
+        .min(count);
+    let drawn = Mutex::new((0..count).map(|_| None).collect::<Vec<Option<R<Surface>>>>());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                let mut picture = match Surface::new(template.width, template.height) {
+                    Ok(picture) => picture,
+                    // The size of the template was proved sound above, so
+                    // this can only be the same refusal.
+                    Err(error) => {
+                        if let Ok(mut slot) = drawn.lock() {
+                            slot[index] = Some(Err(error));
+                        }
+                        continue;
+                    }
+                };
+                let outcome =
+                    draw_layer(&mut picture, &layers[index], fonts, options, &parameters, 1.0);
+                if let Ok(mut slot) = drawn.lock() {
+                    slot[index] = Some(outcome.map(|()| picture));
+                }
+            });
+        }
+    });
+    // The pictures are laid over one another in the order of the layers.
+    let drawn = drawn.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for outcome in drawn {
+        let layer = outcome.ok_or_else(|| {
+            "motion_graphics: a layer of the template was never drawn".to_string()
+        })??;
+        for (row, row_pixels) in layer.pixels().chunks(template.width as usize).enumerate() {
+            for (column, pixel) in row_pixels.iter().enumerate() {
+                if pixel.a == 0 {
+                    continue;
+                }
+                surface.blend(column as u32, row as u32, *pixel);
+            }
+        }
     }
     Ok(surface)
 }
@@ -3002,4 +3076,804 @@ impl fmt::Display for Template {
             self.layers.len()
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Font files
+// ---------------------------------------------------------------------------
+
+/// The number of cells one full em of a font file stands in when the letters
+/// of the file are cut into cells.
+///
+/// A letter is cut at this one resolution whatever size it is later drawn
+/// at: the cells stretch and shrink with the rest of the letter, so the
+/// letters of one file keep the same proportion to one another and stand on
+/// one line.
+const CELLS_PER_EM: f64 = 64.0;
+
+/// A TrueType or OpenType font file read into a set of letters.
+///
+/// The file is read whole: the offset table at its head, the tables the
+/// offset table names - head, hhea, maxp, cmap, loca, glyf and hmtx - and
+/// the letters the character map of the file holds. The outline of each
+/// letter is cut into cells at the given flatness, the greatest distance a
+/// straight piece of a curve may lie from the curve it stands for, and each
+/// letter carries the advance, the ascent and the descent the file gives it.
+/// Every letter of the file is cut into the one box, so that the letters
+/// stand on one line. A file that is not a font, or that is missing a table
+/// the letters cannot be cut without, is refused with a message that names
+/// what is wrong.
+pub fn read_font_file(file: &[u8], flatness: f64) -> R<Font> {
+    if !(flatness > 0.0) {
+        return Err(
+            "motion_graphics: the flatness a curve is cut to must be greater than zero"
+                .to_string(),
+        );
+    }
+    FontFile::new(file)?.read(flatness)
+}
+
+/// A font file read from the given place into a set of letters.
+pub fn load_font_file(place: &std::path::Path, flatness: f64) -> R<Font> {
+    let file = std::fs::read(place).map_err(|error| {
+        format!(
+            "motion_graphics: the font file at {} could not be read: {error}",
+            place.display()
+        )
+    })?;
+    read_font_file(&file, flatness)
+}
+
+/// The bytes of a font file and the tables found in them.
+struct FontFile<'a> {
+    file: &'a [u8],
+}
+
+/// One table of a font file: the tag that names it and the bytes it holds.
+struct Table<'a> {
+    tag: [u8; 4],
+    bytes: &'a [u8],
+}
+
+impl<'a> FontFile<'a> {
+    fn new(file: &'a [u8]) -> R<FontFile<'a>> {
+        if file.len() < 12 {
+            return Err("motion_graphics: the file is too short to hold a font".to_string());
+        }
+        Ok(FontFile { file })
+    }
+
+    /// The place the offset table of the font sits at, following the header
+    /// of a collection when the file holds more than one font. The first
+    /// font of the collection is the one that is read.
+    fn font_start(&self) -> R<usize> {
+        match read_u32(self.file, 0)? {
+            0x0001_0000 | 0x4F54_544F | 0x7472_7565 => Ok(0),
+            0x7474_6366 => {
+                let count = read_u32(self.file, 8)?;
+                if count == 0 {
+                    return Err(
+                        "motion_graphics: the font file holds a collection with no font in it"
+                            .to_string(),
+                    );
+                }
+                Ok(read_u32(self.file, 12)? as usize)
+            }
+            other => Err(format!(
+                "motion_graphics: the font file opens with {other:#010x}, which is not the head of a font"
+            )),
+        }
+    }
+
+    /// The tables the offset table of the font names.
+    fn tables(&self, start: usize) -> R<Vec<Table<'a>>> {
+        let count = read_u16(self.file, start + 4)? as usize;
+        let mut tables = Vec::with_capacity(count);
+        for index in 0..count {
+            let record = start + 12 + index * 16;
+            let mut tag = [0u8; 4];
+            for (place, slot) in tag.iter_mut().enumerate() {
+                *slot = read_u8(self.file, record + place)?;
+            }
+            let offset = read_u32(self.file, record + 8)? as usize;
+            let length = read_u32(self.file, record + 12)? as usize;
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| "motion_graphics: a table of the font file holds a place past the end of the file".to_string())?;
+            if end > self.file.len() {
+                return Err(format!(
+                    "motion_graphics: a table of the font file reaches to {end}, past the end of the file at {}",
+                    self.file.len()
+                ));
+            }
+            tables.push(Table {
+                tag,
+                bytes: &self.file[offset..end],
+            });
+        }
+        Ok(tables)
+    }
+
+    /// The bytes of the table of the given tag, if the font holds it.
+    fn table(&self, tables: &[Table<'a>], tag: &[u8; 4]) -> R<&[u8]> {
+        for table in tables {
+            if table.tag == *tag {
+                return Ok(table.bytes);
+            }
+        }
+        Err(format!(
+            "motion_graphics: the font file holds no {} table",
+            String::from_utf8_lossy(tag)
+        ))
+    }
+
+    /// The letters of the font.
+    fn read(&self, flatness: f64) -> R<Font> {
+        let start = self.font_start()?;
+        let tables = self.tables(start)?;
+
+        // The head of the file: the size of one em and the way the index
+        // table is written.
+        let head = self.table(&tables, b"head")?;
+        let units_per_em = read_u16(head, 18)?;
+        if units_per_em == 0 {
+            return Err(
+                "motion_graphics: the head of the font file gives the em no size".to_string(),
+            );
+        }
+        let index_format = read_i16(head, 50)?;
+        if index_format != 0 && index_format != 1 {
+            return Err(format!(
+                "motion_graphics: the head of the font file gives the index table the form {index_format}, which is neither the short nor the long form"
+            ));
+        }
+
+        // The vertical metrics of the font: where the letters stand on the
+        // line and how far the index table reaches.
+        let hhea = self.table(&tables, b"hhea")?;
+        let ascender = read_i16(hhea, 4)? as f64;
+        let descender = read_i16(hhea, 6)? as f64;
+        let hmetrics = read_u16(hhea, 34)? as usize;
+
+        // The number of letters the font holds.
+        let maxp = self.table(&tables, b"maxp")?;
+        let glyph_count = read_u16(maxp, 4)? as usize;
+
+        // The advance of each letter.
+        let hmtx = self.table(&tables, b"hmtx")?;
+        if hmetrics == 0 || hmetrics > glyph_count {
+            return Err(format!(
+                "motion_graphics: the hhea of the font file names {hmetrics} advances, which the font of {glyph_count} letters cannot hold"
+            ));
+        }
+
+        // The index table: where each letter sits in the glyph data.
+        let loca = self.table(&tables, b"loca")?;
+        let entry = if index_format == 0 { 2 } else { 4 };
+        if loca.len() < (glyph_count + 1) * entry {
+            return Err(
+                "motion_graphics: the index table of the font file ends before the letters it names"
+                    .to_string(),
+            );
+        }
+        let mut offsets = Vec::with_capacity(glyph_count + 1);
+        for index in 0..=glyph_count {
+            let value = if index_format == 0 {
+                read_u16(loca, index * 2)? as usize * 2
+            } else {
+                read_u32(loca, index * 4)? as usize
+            };
+            offsets.push(value);
+        }
+
+        // The glyph data itself.
+        let glyf = self.table(&tables, b"glyf")?;
+        for pair in offsets.windows(2) {
+            if pair[1] < pair[0] {
+                return Err(
+                    "motion_graphics: the index table of the font file runs backwards".to_string(),
+                );
+            }
+            if pair[1] > glyf.len() {
+                return Err(
+                    "motion_graphics: the index table of the font file points past the end of the glyph data"
+                        .to_string(),
+                );
+            }
+        }
+
+        // The character map: the letters the font holds, by the character
+        // each of them stands for.
+        let cmap = self.table(&tables, b"cmap")?;
+        let mappings = character_map(cmap)?;
+
+        // The outline of every letter, in the units of the file.
+        let mut outlines: Vec<Vec<Contour>> = Vec::with_capacity(glyph_count);
+        let mut advances: Vec<f64> = Vec::with_capacity(glyph_count);
+        for glyph in 0..glyph_count {
+            let advance = if glyph < hmetrics {
+                read_u16(hmtx, glyph * 4)?
+            } else {
+                read_u16(hmtx, (hmetrics - 1) * 4)?
+            } as f64;
+            advances.push(advance);
+            let place = offsets[glyph];
+            let cut = if place == offsets[glyph + 1] {
+                Vec::new()
+            } else {
+                let mut stack = Vec::new();
+                glyph_contours(glyf, place, &offsets, glyph_count, flatness, &mut stack)?
+            };
+            outlines.push(cut);
+        }
+
+        // The cells every letter is cut into. Every letter of the font is
+        // cut into the one box, so that the letters stand on one line and
+        // keep the proportion the file gives them.
+        let scale = CELLS_PER_EM / units_per_em as f64;
+        let mut min_x = f64::MAX;
+        let mut max_x = f64::MIN;
+        let mut min_y = f64::MAX;
+        let mut max_y = f64::MIN;
+        let mut ink = false;
+        for outlines in &outlines {
+            for contour in outlines {
+                for point in &contour.points {
+                    ink = true;
+                    min_x = min_x.min(point.x);
+                    max_x = max_x.max(point.x);
+                    min_y = min_y.min(point.y);
+                    max_y = max_y.max(point.y);
+                }
+            }
+        }
+        let (left, right, top, bottom) = if ink {
+            let left = min_x.min(0.0);
+            let right = max_x.max(left + 1.0);
+            let top = max_y.max(ascender);
+            let bottom = min_y.min(descender);
+            (left, right, top, bottom)
+        } else {
+            (0.0, 1.0, ascender.max(0.0), descender.min(0.0))
+        };
+        let box_width = ((right - left) * scale).ceil() as u32;
+        let box_height = ((top - bottom) * scale).ceil() as u32;
+
+        // Each letter is cut into its cells and given to the font.
+        let mut font = Font::new();
+        for (character, glyph) in mappings {
+            let glyph = glyph as usize;
+            if glyph >= glyph_count {
+                continue;
+            }
+            let coverage = if box_width == 0 || box_height == 0 || outlines[glyph].is_empty() {
+                GlyphCoverage::Bitmap {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                }
+            } else {
+                let mut contours = Vec::with_capacity(outlines[glyph].len());
+                for contour in &outlines[glyph] {
+                    let points = contour
+                        .points
+                        .iter()
+                        .map(|point| {
+                            Point::new((point.x - left) * scale, (top - point.y) * scale)
+                        })
+                        .collect();
+                    contours.push(Contour::new(points, contour.closed));
+                }
+                let raster =
+                    rasterize_path(&Path::new(contours), box_width, box_height, FillRule::NonZero);
+                let mut data = vec![0.0f64; box_width as usize * box_height as usize];
+                for row in 0..raster.height {
+                    for column in 0..raster.width {
+                        data[(raster.y0 + row) as usize * box_width as usize
+                            + (raster.x0 + column) as usize] = raster.at(column, row);
+                    }
+                }
+                GlyphCoverage::Bitmap {
+                    width: box_width,
+                    height: box_height,
+                    data,
+                }
+            };
+            font.insert(
+                character,
+                Glyph::new(
+                    advances[glyph] * scale,
+                    top * scale,
+                    -bottom * scale,
+                    coverage,
+                ),
+            );
+        }
+        Ok(font)
+    }
+}
+
+/// The lines of one letter, cut from the glyph data.
+fn glyph_contours(
+    glyf: &[u8],
+    place: usize,
+    offsets: &[usize],
+    glyph_count: usize,
+    flatness: f64,
+    stack: &mut Vec<u32>,
+) -> R<Vec<Contour>> {
+    let lines = read_i16(glyf, place)?;
+    if lines >= 0 {
+        simple_contours(glyf, place, lines as usize, flatness)
+    } else {
+        composite_contours(glyf, place, offsets, glyph_count, flatness, stack)
+    }
+}
+
+/// The lines of a letter that holds its own outline.
+fn simple_contours(glyf: &[u8], place: usize, lines: usize, flatness: f64) -> R<Vec<Contour>> {
+    // The place of each point the line ends at.
+    let ends_at = place + 10;
+    let mut ends = Vec::with_capacity(lines);
+    for line in 0..lines {
+        ends.push(read_u16(glyf, ends_at + line * 2)? as usize);
+    }
+    let instructions = read_u16(glyf, ends_at + lines * 2)? as usize;
+    let points_at = ends_at + lines * 2 + 2 + instructions;
+
+    // The points of the letter, each with a mark of whether it sits on the
+    // curve or pulls it off. Each point is given as a movement from the
+    // point before it.
+    let total = ends.last().map(|last| last + 1).unwrap_or(0);
+    let mut points: Vec<(Point, bool)> = Vec::with_capacity(total);
+    let mut across = 0i32;
+    let mut down = 0i32;
+    let mut cursor = points_at;
+    while points.len() < total {
+        let flags = read_u8(glyf, cursor)?;
+        cursor += 1;
+        let mut repeats = 1usize;
+        if flags & 0x08 != 0 {
+            // The number of further times this mark stands for the points
+            // that follow.
+            repeats = read_u8(glyf, cursor)? as usize + 1;
+            cursor += 1;
+        }
+        for _ in 0..repeats {
+            if points.len() >= total {
+                break;
+            }
+            let on_curve = flags & 0x01 != 0;
+            let short_across = flags & 0x02 != 0;
+            let short_down = flags & 0x04 != 0;
+            let same_across = flags & 0x10 != 0;
+            let same_down = flags & 0x20 != 0;
+            let move_across = if short_across {
+                if same_across {
+                    read_u8(glyf, cursor)? as i32
+                } else {
+                    read_i8(glyf, cursor)? as i32
+                }
+            } else if same_across {
+                0
+            } else {
+                read_i16(glyf, cursor)? as i32
+            };
+            cursor += if short_across {
+                1
+            } else if same_across {
+                0
+            } else {
+                2
+            };
+            let move_down = if short_down {
+                if same_down {
+                    read_u8(glyf, cursor)? as i32
+                } else {
+                    read_i8(glyf, cursor)? as i32
+                }
+            } else if same_down {
+                0
+            } else {
+                read_i16(glyf, cursor)? as i32
+            };
+            cursor += if short_down {
+                1
+            } else if same_down {
+                0
+            } else {
+                2
+            };
+            across += move_across;
+            down += move_down;
+            points.push((Point::new(across as f64, down as f64), on_curve));
+        }
+    }
+
+    // The points are cut into the lines they bound.
+    let mut contours = Vec::with_capacity(lines);
+    let mut start = 0usize;
+    for end in ends {
+        if end < start.saturating_sub(1) {
+            return Err(
+                "motion_graphics: the lines of a letter of the font file run backwards".to_string(),
+            );
+        }
+        let slice = if end + 1 > start {
+            points[start..=end].to_vec()
+        } else {
+            Vec::new()
+        };
+        contours.push(contour_from_points(&slice, flatness)?);
+        start = end + 1;
+    }
+    Ok(contours)
+}
+
+/// The lines of a letter built from other letters.
+///
+/// Each part of the letter names another letter of the font, a place to
+/// move it to and a shape to put it through. The parts are cut in the
+/// order the letter gives them; a letter that is built from itself is
+/// refused, because it would never end.
+fn composite_contours(
+    glyf: &[u8],
+    place: usize,
+    offsets: &[usize],
+    glyph_count: usize,
+    flatness: f64,
+    stack: &mut Vec<u32>,
+) -> R<Vec<Contour>> {
+    let mut cursor = place + 10; // past the count and the bounding box
+    let mut contours: Vec<Contour> = Vec::new();
+    let mut last = false;
+    while !last {
+        let flags = read_u16(glyf, cursor)?;
+        cursor += 2;
+        let part = read_u16(glyf, cursor)? as usize;
+        cursor += 2;
+        last = flags & 0x0002 == 0;
+        // The place the part is moved to.
+        let (move_across, move_down) = if flags & 0x0001 != 0 {
+            let across = read_i16(glyf, cursor)? as f64;
+            let down = read_i16(glyf, cursor + 2)? as f64;
+            cursor += 4;
+            (across, down)
+        } else {
+            let across = read_i8(glyf, cursor)? as f64;
+            let down = read_i8(glyf, cursor + 1)? as f64;
+            cursor += 2;
+            (across, down)
+        };
+        // The shape the part is put through.
+        let (xx, xy, yx, yy) = if flags & 0x0080 != 0 {
+            let xx = fixed(read_i16(glyf, cursor)?);
+            let xy = fixed(read_i16(glyf, cursor + 2)?);
+            let yx = fixed(read_i16(glyf, cursor + 4)?);
+            let yy = fixed(read_i16(glyf, cursor + 6)?);
+            cursor += 8;
+            (xx, xy, yx, yy)
+        } else if flags & 0x0040 != 0 {
+            let xx = fixed(read_i16(glyf, cursor)?);
+            let yy = fixed(read_i16(glyf, cursor + 2)?);
+            cursor += 4;
+            (xx, 0.0, 0.0, yy)
+        } else if flags & 0x0008 != 0 {
+            let scale = fixed(read_i16(glyf, cursor)?);
+            cursor += 2;
+            (scale, 0.0, 0.0, scale)
+        } else {
+            (1.0, 0.0, 0.0, 1.0)
+        };
+        if part >= glyph_count {
+            return Err(format!(
+                "motion_graphics: a letter of the font file is built from letter {part}, which the font does not hold"
+            ));
+        }
+        if stack.contains(&(part as u32)) {
+            return Err(format!(
+                "motion_graphics: the letter {part} of the font file is built from itself"
+            ));
+        }
+        // The lines of the part, moved and shaped as the letter says. A
+        // part that holds no outline adds nothing.
+        let part_place = offsets[part];
+        if part_place != offsets[part + 1] {
+            stack.push(part as u32);
+            let parts = glyph_contours(glyf, part_place, offsets, glyph_count, flatness, stack)?;
+            stack.pop();
+            for contour in parts {
+                let points = contour
+                    .points
+                    .iter()
+                    .map(|point| {
+                        Point::new(
+                            xx * point.x + xy * point.y + move_across,
+                            yx * point.x + yy * point.y + move_down,
+                        )
+                    })
+                    .collect();
+                contours.push(Contour::new(points, contour.closed));
+            }
+        }
+    }
+    Ok(contours)
+}
+
+/// A value of the file's fixed point, as a share of one.
+fn fixed(value: i16) -> f64 {
+    value as f64 / 16384.0
+}
+
+/// The line of one contour of a letter, cut into straight pieces.
+///
+/// A contour of a TrueType letter mixes points that sit on the curve with
+/// points that pull it off. The line is walked from a point that sits on
+/// the curve: where a point that pulls the curve off is followed by
+/// another, the point between them is taken to stand at the middle of the
+/// two, which is how the format itself reads them, and a line of nothing
+/// but pulling points starts at the middle of its last and first points.
+/// Every curve is cut into straight pieces until each piece lies within
+/// the given flatness of the curve it stands for.
+fn contour_from_points(points: &[(Point, bool)], flatness: f64) -> R<Contour> {
+    if points.is_empty() {
+        return Ok(Contour::new(Vec::new(), true));
+    }
+    // The walk starts at a point that sits on the curve.
+    let mut walked: Vec<(Point, bool)> = Vec::with_capacity(points.len() + 1);
+    match points.iter().position(|(_, on)| *on) {
+        Some(index) => {
+            walked.extend_from_slice(&points[index..]);
+            walked.extend_from_slice(&points[..index]);
+        }
+        None => {
+            let middle = midpoint(points[points.len() - 1].0, points[0].0);
+            walked.push((middle, true));
+            walked.extend_from_slice(points);
+        }
+    }
+    let count = walked.len();
+    let first = walked[0].0;
+    let mut cut: Vec<Point> = vec![first];
+    let mut current = first;
+    let mut index = 1usize;
+    while index < count {
+        let (point, on) = walked[index];
+        if on {
+            // A point that sits on the curve is drawn as it stands: the
+            // run from the point before it to it is a straight side of
+            // the letter.
+            cut.push(point);
+            current = point;
+            index += 1;
+            continue;
+        }
+        // A point that pulls the curve off. The point after it says
+        // whether the curve runs on to a point that sits on the curve or
+        // to another that pulls it off.
+        let after = walked[(index + 1) % count];
+        let end = if after.1 {
+            after.0
+        } else {
+            midpoint(point, after.0)
+        };
+        flatten_quadratic(current, point, end, flatness, &mut cut);
+        current = end;
+        index += 1;
+        if after.1 {
+            // The point the curve runs on to has already been drawn by
+            // the cut of the curve, so the walk moves past it.
+            index += 1;
+        }
+    }
+    Ok(Contour::new(cut, true))
+}
+
+/// The curve of one quadratic segment, cut into straight pieces.
+///
+/// Each piece lies within the given flatness of the curve it stands for:
+/// the pulling point of a segment that lies close to the chord between its
+/// ends is left as a straight chord, and a segment that pulls far away is
+/// cut in two at its middle until every piece is near enough to a straight
+/// line.
+fn flatten_quadratic(start: Point, control: Point, end: Point, flatness: f64, cut: &mut Vec<Point>) {
+    // The distance of the pulling point from the chord between the ends.
+    let across = end.x - start.x;
+    let down = end.y - start.y;
+    let length = (across * across + down * down).sqrt();
+    let distance = if length > 0.0 {
+        ((control.x - start.x) * down - (control.y - start.y) * across).abs() / length
+    } else {
+        control.distance(start)
+    };
+    if distance <= flatness {
+        cut.push(end);
+        return;
+    }
+    // The segment is cut at its middle and each half is cut again.
+    let first = midpoint(start, control);
+    let second = midpoint(control, end);
+    let middle = midpoint(first, second);
+    flatten_quadratic(start, first, middle, flatness, cut);
+    flatten_quadratic(middle, second, end, flatness, cut);
+}
+
+/// The point at the middle of two points.
+fn midpoint(first: Point, second: Point) -> Point {
+    Point::new((first.x + second.x) / 2.0, (first.y + second.y) / 2.0)
+}
+
+/// The letters a font file's character map holds: each character the map
+/// knows and the letter of the font it stands for.
+fn character_map(cmap: &[u8]) -> R<Vec<(char, u32)>> {
+    let count = read_u16(cmap, 2)? as usize;
+    let mut chosen: Option<(i32, usize)> = None;
+    for index in 0..count {
+        let record = 4 + index * 8;
+        let platform = read_u16(cmap, record)?;
+        let encoding = read_u16(cmap, record + 2)?;
+        let offset = read_u32(cmap, record + 4)? as usize;
+        if offset + 2 > cmap.len() {
+            return Err(
+                "motion_graphics: the character map of the font file holds a record that points past the end of the map"
+                    .to_string(),
+            );
+        }
+        let format = read_u16(cmap, offset)?;
+        if format != 4 && format != 12 {
+            continue;
+        }
+        // The map of the Windows platform is taken before the map of the
+        // Unicode platform, and the full form of each before the short.
+        let rank = match (platform, encoding) {
+            (3, 10) => 0,
+            (3, 1) => 1,
+            (0, 4) => 2,
+            (0, 3) => 3,
+            (0, _) => 4,
+            _ => 5,
+        };
+        if chosen.map(|(best, _)| rank < best).unwrap_or(true) {
+            chosen = Some((rank, offset));
+        }
+    }
+    let (_, offset) = chosen.ok_or_else(|| {
+        "motion_graphics: the font file holds no character map that can be read".to_string()
+    })?;
+    if read_u16(cmap, offset)? == 12 {
+        format_twelve_characters(cmap, offset)
+    } else {
+        format_four_characters(cmap, offset)
+    }
+}
+
+/// The letters a format 4 character map holds.
+fn format_four_characters(cmap: &[u8], at: usize) -> R<Vec<(char, u32)>> {
+    let length = read_u16(cmap, at + 2)? as usize;
+    let end = at + length.min(cmap.len() - at);
+    let segments = read_u16(cmap, at + 6)? as usize;
+    if segments % 2 != 0 {
+        return Err(
+            "motion_graphics: the format 4 character map of the font file gives an odd number of half-segments"
+                .to_string(),
+        );
+    }
+    let segments = segments / 2;
+    let ends_at = at + 14;
+    let starts_at = ends_at + segments * 2 + 2;
+    let deltas_at = starts_at + segments * 2;
+    let ranges_at = deltas_at + segments * 2;
+    if ranges_at + segments * 2 > end {
+        return Err(
+            "motion_graphics: the format 4 character map of the font file ends before the segments it names"
+                .to_string(),
+        );
+    }
+    let mut characters = Vec::new();
+    for segment in 0..segments {
+        let start = read_u16(cmap, starts_at + segment * 2)?;
+        let stop = read_u16(cmap, ends_at + segment * 2)?;
+        if stop < start {
+            continue;
+        }
+        let delta = read_i16(cmap, deltas_at + segment * 2)? as i32;
+        let range = read_u16(cmap, ranges_at + segment * 2)? as usize;
+        for code in start as u32..=stop as u32 {
+            let glyph = if range == 0 {
+                (code as i32 + delta).rem_euclid(65536) as u32
+            } else {
+                let address = ranges_at + segment * 2 + range + (code - start as u32) as usize * 2;
+                if address + 2 > end {
+                    return Err(
+                        "motion_graphics: the format 4 character map of the font file ends inside a letter"
+                            .to_string(),
+                    );
+                }
+                let value = read_u16(cmap, address)? as i32;
+                if value == 0 {
+                    0
+                } else {
+                    (value + delta).rem_euclid(65536) as u32
+                }
+            };
+            if let Some(character) = char::from_u32(code) {
+                characters.push((character, glyph));
+            }
+        }
+    }
+    Ok(characters)
+}
+
+/// The letters a format 12 character map holds.
+fn format_twelve_characters(cmap: &[u8], at: usize) -> R<Vec<(char, u32)>> {
+    let length = read_u32(cmap, at + 4)? as usize;
+    let end = at + length.min(cmap.len() - at);
+    let groups = read_u32(cmap, at + 12)? as usize;
+    let groups_at = at + 16;
+    if groups_at + groups.saturating_mul(12) > end {
+        return Err(
+            "motion_graphics: the format 12 character map of the font file ends before the groups it names"
+                .to_string(),
+        );
+    }
+    let mut characters = Vec::new();
+    for group in 0..groups {
+        let record = groups_at + group * 12;
+        let start = read_u32(cmap, record)?;
+        let stop = read_u32(cmap, record + 4)?.min(0x0010_FFFF);
+        let glyph = read_u32(cmap, record + 8)?;
+        if stop < start {
+            continue;
+        }
+        for code in start..=stop {
+            if let Some(character) = char::from_u32(code) {
+                characters.push((character, glyph + (code - start)));
+            }
+        }
+    }
+    Ok(characters)
+}
+
+/// One byte of a font file.
+fn read_u8(bytes: &[u8], at: usize) -> R<u8> {
+    bytes.get(at).copied().ok_or_else(|| {
+        format!("motion_graphics: the font file ends before the byte at {at} of it")
+    })
+}
+
+/// One byte of a font file, taken as a signed value.
+fn read_i8(bytes: &[u8], at: usize) -> R<i8> {
+    Ok(read_u8(bytes, at)? as i8)
+}
+
+/// Two bytes of a font file, in the order the format writes them: the
+/// greatest end first.
+fn read_u16(bytes: &[u8], at: usize) -> R<u16> {
+    if at.saturating_add(2) > bytes.len() {
+        return Err(format!(
+            "motion_graphics: the font file ends before the value at {at} of it"
+        ));
+    }
+    Ok(u16::from_be_bytes([bytes[at], bytes[at + 1]]))
+}
+
+/// Two bytes of a font file, taken as a signed value.
+fn read_i16(bytes: &[u8], at: usize) -> R<i16> {
+    Ok(read_u16(bytes, at)? as i16)
+}
+
+/// Four bytes of a font file, in the order the format writes them: the
+/// greatest end first.
+fn read_u32(bytes: &[u8], at: usize) -> R<u32> {
+    if at.saturating_add(4) > bytes.len() {
+        return Err(format!(
+            "motion_graphics: the font file ends before the value at {at} of it"
+        ));
+    }
+    Ok(u32::from_be_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+    ]))
 }

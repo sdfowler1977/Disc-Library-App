@@ -263,7 +263,7 @@ fn the_equalizer_boosts_and_cuts_its_band() {
         let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
         let mut settings = TrackSettings::default();
         settings.eq = EqSettings {
-            bands: [
+            bands: vec![
                 EqBand::low_shelf(120.0, 0.0, 0.7071752369554193),
                 EqBand::peaking(1000.0, gain_db, 1.0),
                 EqBand::high_shelf(8000.0, 0.0, 0.7071752369554193),
@@ -300,6 +300,166 @@ fn an_equalizer_at_zero_holds_the_source_where_it_is() {
     assert!(
         (measured - input_level).abs() < 0.05,
         "the equalizer holds {input_level} decibels, found {measured}"
+    );
+}
+
+#[test]
+fn the_default_equalizer_holds_three_bands() {
+    assert_eq!(
+        EqSettings::default().bands.len(),
+        3,
+        "the default equalizer holds three bands"
+    );
+}
+
+#[test]
+fn the_equalizer_carries_whatever_number_of_bands_it_is_given() {
+    let frames = RATE as usize;
+    let source = stereo_of(&tone(frames, 1000.0, 0.5, 0.0));
+    let input_level = level_db(source.samples());
+
+    // Seven bands, the fourth of which peaks on the tone itself. A band the
+    // track is given has to be a band the equalizer carries and processes,
+    // whatever the count.
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
+    let mut settings = TrackSettings::default();
+    settings.eq = EqSettings {
+        bands: vec![
+            EqBand::peaking(250.0, 0.0, 1.0),
+            EqBand::peaking(500.0, 0.0, 1.0),
+            EqBand::peaking(750.0, 0.0, 1.0),
+            EqBand::peaking(1000.0, 6.0, 1.0),
+            EqBand::peaking(1500.0, 0.0, 1.0),
+            EqBand::peaking(2000.0, 0.0, 1.0),
+            EqBand::peaking(4000.0, 0.0, 1.0),
+        ],
+    };
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("a track");
+
+    let report = mixer.mix(&[source]).expect("a mix of one track");
+    // The second half of the block, so the filters have settled.
+    let settled = &report.output.samples()[report.output.channels() * frames / 2..];
+    let measured = level_db(settled);
+    let expected = input_level + 6.0;
+    assert!(
+        (measured - expected).abs() < 0.1,
+        "the fourth band of seven holds the tone at {expected} decibels, found {measured}"
+    );
+}
+
+#[test]
+fn a_track_takes_more_bands_when_it_is_given_them() {
+    let frames = RATE as usize;
+    let source = stereo_of(&tone(frames, 1000.0, 0.5, 0.0));
+    let input_level = level_db(source.samples());
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
+    let mut settings = TrackSettings::default();
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let track = mixer.add_track(settings.clone()).expect("a track");
+
+    let report = mixer.mix(&[source.clone()]).expect("a mix of one track");
+    let settled = &report.output.samples()[report.output.channels() * frames / 2..];
+    assert!(
+        (level_db(settled) - input_level).abs() < 0.05,
+        "the default equalizer holds the tone where it is"
+    );
+
+    // Five bands, the last of which peaks on the tone. The track has to take
+    // the bands it is given, whatever their count.
+    settings.eq = EqSettings {
+        bands: vec![
+            EqBand::peaking(250.0, 0.0, 1.0),
+            EqBand::peaking(500.0, 0.0, 1.0),
+            EqBand::peaking(750.0, 0.0, 1.0),
+            EqBand::peaking(1500.0, 0.0, 1.0),
+            EqBand::peaking(1000.0, 6.0, 1.0),
+        ],
+    };
+    mixer
+        .set_track_settings(track, settings)
+        .expect("the new settings");
+
+    let report = mixer.mix(&[source]).expect("a mix of one track");
+    let settled = &report.output.samples()[report.output.channels() * frames / 2..];
+    let measured = level_db(settled);
+    let expected = input_level + 6.0;
+    assert!(
+        (measured - expected).abs() < 0.1,
+        "the fifth band of five holds the tone at {expected} decibels, found {measured}"
+    );
+}
+
+#[test]
+fn no_count_refuses_the_bands() {
+    let frames = RATE as usize;
+    let source = stereo_of(&tone(frames, 1000.0, 0.5, 0.0));
+    let input_level = level_db(source.samples());
+
+    // Sixty-four bands, every one of them flat: nothing counts the bands and
+    // refuses them, so the whole equalizer passes the tone through.
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
+    let mut settings = TrackSettings::default();
+    settings.eq = EqSettings {
+        bands: (0..64)
+            .map(|index| EqBand::peaking(200.0 + index as f64 * 100.0, 0.0, 1.0))
+            .collect(),
+    };
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("a track");
+
+    let report = mixer.mix(&[source]).expect("a mix of one track");
+    let settled = &report.output.samples()[report.output.channels() * frames / 2..];
+    let measured = level_db(settled);
+    assert!(
+        (measured - input_level).abs() < 0.05,
+        "sixty-four flat bands hold {input_level} decibels, found {measured}"
+    );
+}
+
+#[test]
+fn two_desks_of_the_same_settings_hold_the_same_numbers() {
+    // The channel strips run across the cores the machine has and the results
+    // are put back together in a fixed order, so two desks of the same
+    // settings hold the same numbers, sample for sample.
+    let frames = 2048;
+    let sources: Vec<Block> = (0..8)
+        .map(|index| stereo_of(&tone(frames, 300.0 + index as f64 * 150.0, 0.4, 0.0)))
+        .collect();
+
+    let build = || {
+        let mut mixer = Mixer::new(RATE);
+        let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
+        for index in 0..8usize {
+            let mut settings = TrackSettings::default();
+            settings.name = format!("Track {index}");
+            settings.eq = EqSettings {
+                bands: vec![
+                    EqBand::peaking(400.0 + index as f64 * 200.0, 3.0, 1.0),
+                    EqBand::peaking(2000.0, -2.0, 0.7),
+                ],
+            };
+            settings.routes = vec![Route::post_fader(bus, 0.0)];
+            mixer.add_track(settings).expect("a track");
+        }
+        mixer
+    };
+
+    let first = build().mix(&sources).expect("a mix of eight tracks");
+    let second = build().mix(&sources).expect("a mix of eight tracks");
+    assert_eq!(
+        first.output.samples(),
+        second.output.samples(),
+        "two desks of the same settings hold the same numbers"
+    );
+    assert_eq!(
+        first.monitor.samples(),
+        second.monitor.samples(),
+        "two desks of the same settings hold the same monitor numbers"
     );
 }
 

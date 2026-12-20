@@ -10,15 +10,25 @@
 //! frame; effect ranges re-encode their frames plus the GOP tail that
 //! restores the reference chain; and the planner imposes no cap on the
 //! number of segments, their length, or the size of the timeline.
+//!
+//! The generation checks prove the proxy media file is real bytes on disk:
+//! the file is written, read back, and verified against its own digest and
+//! against the profile it was generated from; the frames decode back to
+//! the downscaled source pictures; the worker count, the keyframe layout,
+//! and the target rate ride at whatever value they are given, and no worker
+//! count changes a single byte of the file.
 
 #[path = "../src/proxy_smartrender.rs"]
 mod proxy_smartrender;
 
 use proxy_smartrender::{
     plan_segments, EditList, EffectRange, EffectSpan, FrameRate, GopPlan, KeptSpan, MediaSource,
-    PlannedSegment, ProxyProfile, ProxyToggleMapper, ProxyWorkflow, ReencodeReason, SourceMedia,
-    ToggleSwitch, Treatment,
+    PlannedSegment, ProxyFileSettings, ProxyMedia, ProxyProfile, ProxyToggleMapper, ProxyWorkflow,
+    ReencodeReason, SourceFrame, SourceMedia, ToggleSwitch, Treatment,
 };
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn rate(num: u32, den: u32) -> FrameRate {
     FrameRate::new(num, den).expect("the check frame rate is valid")
@@ -760,4 +770,418 @@ fn the_plan_receipt_is_a_single_deterministic_line() {
         receipt,
         "segment plan: 4 segments, 235 output frames, 182 passthrough frames, 53 re-encode frames"
     );
+}
+// ---------------------------------------------------------------------------
+// The proxy media file generation
+// ---------------------------------------------------------------------------
+
+/// A unique scratch path inside the project's target directory. The name
+/// carries a counter, not a clock, so checks running in parallel never
+/// share a file.
+fn scratch_path(name: &str) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let directory = PathBuf::from(
+        std::env::var("CARGO_TARGET_TMPDIR")
+            .unwrap_or_else(|_| "target/tmp".to_string()),
+    );
+    fs::create_dir_all(&directory).expect("the scratch directory can be made");
+    directory.join(format!(
+        "proxy-check-{}-{}-{}.dlprx",
+        std::process::id(),
+        name,
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ))
+}
+
+/// A proxy profile with the given picture size, keyframe layout, rate, and
+/// target rate.
+fn profile_at(
+    width: u32,
+    height: u32,
+    gop: GopPlan,
+    rate: FrameRate,
+    bitrate_bps: u64,
+) -> ProxyProfile {
+    ProxyProfile::new(
+        "check proxy media",
+        width,
+        height,
+        rate,
+        12,
+        gop,
+        bitrate_bps,
+        "h264",
+    )
+    .expect("the check proxy profile is valid")
+}
+
+/// `count` frames of the given picture size, every pixel of every frame
+/// filled by `fill`.
+fn source_frames(
+    width: u32,
+    height: u32,
+    count: u64,
+    fill: impl Fn(u32, u32) -> u8,
+) -> Vec<SourceFrame> {
+    (0..count)
+        .map(|_| {
+            let mut data = vec![0u8; width as usize * height as usize];
+            for row in 0..height {
+                for column in 0..width {
+                    data[row as usize * width as usize + column as usize] = fill(column, row);
+                }
+            }
+            SourceFrame::new(width, height, data).expect("the check source frame is valid")
+        })
+        .collect()
+}
+
+/// The area average of an exact whole-number downscale, computed here on
+/// its own and sharing no arithmetic with the module.
+fn box_downscale(
+    data: &[u8],
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    assert_eq!(source_width % width, 0, "the check downscale is exact");
+    assert_eq!(source_height % height, 0, "the check downscale is exact");
+    let source_width = u64::from(source_width);
+    let width = u64::from(width);
+    let step_x = source_width / width;
+    let step_y = u64::from(source_height) / u64::from(height);
+    let mut picture = vec![0u8; width as usize * u64::from(height) as usize];
+    for row in 0..u64::from(height) {
+        for column in 0..width {
+            let mut accumulated = 0u64;
+            for sample_y in 0..step_y {
+                for sample_x in 0..step_x {
+                    let place =
+                        (row * step_y + sample_y) * source_width + column * step_x + sample_x;
+                    accumulated += data[place as usize] as u64;
+                }
+            }
+            picture[(row * width + column) as usize] =
+                ((accumulated + (step_x * step_y) / 2) / (step_x * step_y)) as u8;
+        }
+    }
+    picture
+}
+
+#[test]
+fn the_proxy_media_file_is_real_bytes_on_disk_and_read_back_verified() {
+    let path = scratch_path("on-disk");
+    let frames = source_frames(640, 360, 12, |column, _row| (column / 5) as u8);
+    let gop = GopPlan::new_regular(4, 0).unwrap();
+    let proxy = profile_at(320, 180, gop.clone(), rate(24, 1), 4_000_000);
+    let media = ProxyMedia::generate(&proxy, &frames, &ProxyFileSettings::new(&path, 2))
+        .expect("the proxy media file is generated");
+
+    assert!(path.exists(), "the proxy media file stands on disk");
+    let on_disk = fs::read(&path).expect("the proxy media file reads back");
+    assert_eq!(&on_disk[..6], b"DLPRX1", "the file carries the proxy media magic");
+    assert_eq!(
+        u16::from_le_bytes([on_disk[6], on_disk[7]]),
+        1,
+        "the file carries version one"
+    );
+    assert_eq!(
+        u32::from_le_bytes([on_disk[8], on_disk[9], on_disk[10], on_disk[11]]),
+        320,
+        "the header carries the picture width"
+    );
+    assert_eq!(
+        u32::from_le_bytes([on_disk[12], on_disk[13], on_disk[14], on_disk[15]]),
+        180,
+        "the header carries the picture height"
+    );
+
+    let read_back = ProxyMedia::read(&path).expect("the proxy media file reads back verified");
+    assert_eq!(read_back.width(), 320);
+    assert_eq!(read_back.height(), 180);
+    assert_eq!(read_back.frame_count(), 12);
+    assert_eq!(read_back.rate(), rate(24, 1));
+    assert_eq!(read_back.gop(), &gop);
+    assert_eq!(read_back.label(), "check proxy media");
+    assert_eq!(read_back.codec(), "h264");
+    assert_eq!(read_back.file_bytes(), on_disk.len() as u64);
+    assert_eq!(read_back.digest(), media.digest());
+    assert_eq!(read_back.path(), path.as_path());
+    assert!(media.file_bytes() > 0, "the file carries real bytes");
+
+    fs::remove_file(&path).expect("the scratch file is removed");
+}
+
+#[test]
+fn the_generated_proxy_media_decodes_back_to_the_source_picture() {
+    let proxy = profile_at(
+        320,
+        180,
+        GopPlan::new_regular(4, 0).unwrap(),
+        rate(24, 1),
+        4_000_000,
+    );
+
+    // A flat picture comes back byte for byte, at a keyframe and at the
+    // predicted frames after it.
+    let flat_path = scratch_path("flat");
+    let flat = source_frames(640, 360, 12, |_column, _row| 128u8);
+    let media = ProxyMedia::generate(&proxy, &flat, &ProxyFileSettings::new(&flat_path, 0))
+        .expect("the flat proxy media is generated");
+    for index in [0u64, 5, 11] {
+        let decoded = media.decode_frame(index).expect("the frame decodes");
+        assert_eq!(
+            decoded.len(),
+            320 * 180,
+            "the decoded frame carries the proxy picture"
+        );
+        assert!(
+            decoded.iter().all(|&pixel| pixel == 128),
+            "the flat picture decodes byte for byte at frame {index}"
+        );
+    }
+    fs::remove_file(&flat_path).expect("the scratch file is removed");
+
+    // A gradient comes back within the rounding and quantization tolerance
+    // of an independent box downscale, and its structure survives.
+    let gradient_path = scratch_path("gradient");
+    let gradient = source_frames(640, 360, 12, |column, _row| (column * 255 / 639) as u8);
+    let media = ProxyMedia::generate(&proxy, &gradient, &ProxyFileSettings::new(&gradient_path, 0))
+        .expect("the gradient proxy media is generated");
+    let reference = box_downscale(&gradient[0].data, 640, 360, 320, 180);
+    for index in [0u64, 7, 11] {
+        let decoded = media.decode_frame(index).expect("the frame decodes");
+        let worst = decoded
+            .iter()
+            .zip(reference.iter())
+            .map(|(&pixel, &expected)| (pixel as i32 - expected as i32).abs())
+            .max()
+            .expect("the pictures carry pixels");
+        assert!(
+            worst <= 6,
+            "frame {index} decodes within {worst} of the source picture"
+        );
+    }
+    let decoded = media.decode_frame(11).expect("the frame decodes");
+    let lowest = decoded.iter().min().expect("the picture carries pixels");
+    let highest = decoded.iter().max().expect("the picture carries pixels");
+    assert!(
+        highest - lowest >= 100,
+        "the gradient structure survives the downscale and the codec"
+    );
+    fs::remove_file(&gradient_path).expect("the scratch file is removed");
+}
+
+#[test]
+fn the_proxy_media_file_carries_real_stream_bytes_far_smaller_than_the_source() {
+    let path = scratch_path("smaller");
+    let frames = source_frames(960, 540, 12, |column, _row| (column * 255 / 959) as u8);
+    let source_bytes = 12 * 960 * 540;
+    let proxy = profile_at(320, 180, GopPlan::new_regular(6, 0).unwrap(), rate(30, 1), 8_000_000);
+    let media = ProxyMedia::generate(&proxy, &frames, &ProxyFileSettings::new(&path, 0))
+        .expect("the proxy media is generated");
+    assert!(
+        media.file_bytes() < 200_000,
+        "the file carries {} bytes of real stream",
+        media.file_bytes()
+    );
+    assert!(
+        (media.file_bytes() as u128) * 10 < source_bytes as u128,
+        "the file is at least ten times smaller than the source it carries"
+    );
+    let decoded = media.decode_frame(11).expect("the frame decodes");
+    assert_eq!(decoded.len(), 320 * 180, "the frames of the file decode");
+    fs::remove_file(&path).expect("the scratch file is removed");
+}
+
+#[test]
+fn a_corrupted_proxy_media_file_is_refused_on_read() {
+    let path = scratch_path("corrupt");
+    let frames = source_frames(640, 360, 12, |_column, _row| 100u8);
+    let proxy = profile_at(320, 180, GopPlan::new_regular(4, 0).unwrap(), rate(24, 1), 4_000_000);
+    let media = ProxyMedia::generate(&proxy, &frames, &ProxyFileSettings::new(&path, 1))
+        .expect("the proxy media is generated");
+    assert_eq!(media.frame_count(), 12);
+
+    // A flipped payload byte breaks the digest.
+    let mut bytes = fs::read(&path).expect("the file reads");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&path, &bytes).expect("the corrupted file is written");
+    let error = ProxyMedia::read(&path).expect_err("the corrupted file is refused");
+    assert!(error.contains("digest"), "the refusal names the digest: {error}");
+
+    // A broken magic is refused.
+    let mut bytes = fs::read(&path).expect("the file reads");
+    bytes[0] = b'X';
+    fs::write(&path, &bytes).expect("the corrupted file is written");
+    let error = ProxyMedia::read(&path).expect_err("the broken magic is refused");
+    assert!(error.contains("magic"), "the refusal names the magic: {error}");
+
+    // A truncated file is refused.
+    let bytes = fs::read(&path).expect("the file reads");
+    fs::write(&path, &bytes[..bytes.len() / 2]).expect("the truncated file is written");
+    ProxyMedia::read(&path).expect_err("the truncated file is refused");
+
+    fs::remove_file(&path).expect("the scratch file is removed");
+}
+
+#[test]
+fn the_worker_count_changes_no_byte_of_the_generated_file() {
+    let frames = source_frames(640, 360, 12, |column, _row| (column * 255 / 639) as u8);
+    let proxy = profile_at(
+        320,
+        180,
+        GopPlan::new_regular(4, 0).unwrap(),
+        rate(24, 1),
+        4_000_000,
+    );
+    let mut reference: Option<Vec<u8>> = None;
+    // One worker, a few, far more than the work carries, and the machine's
+    // own: every one of them generates the same file.
+    for workers in [1usize, 2, 3, 64, 0] {
+        let path = scratch_path("workers");
+        ProxyMedia::generate(&proxy, &frames, &ProxyFileSettings::new(&path, workers))
+            .unwrap_or_else(|error| panic!("the generation with {workers} workers succeeds: {error}"));
+        let bytes = fs::read(&path).expect("the file reads");
+        match &reference {
+            None => reference = Some(bytes),
+            Some(reference) => assert_eq!(
+                reference, &bytes,
+                "the file with {workers} workers is byte for byte the first file"
+            ),
+        }
+        fs::remove_file(&path).expect("the scratch file is removed");
+    }
+}
+
+#[test]
+fn the_keyframe_layout_and_the_target_rate_ride_at_any_value() {
+    let frames = source_frames(640, 360, 12, |_column, _row| 200u8);
+    let layouts = vec![
+        GopPlan::new_regular(1, 0).unwrap(),
+        GopPlan::new_regular(1000, 7).unwrap(),
+        GopPlan::new_explicit(vec![3, 9]).unwrap(),
+    ];
+    for (index, gop) in layouts.into_iter().enumerate() {
+        let path = scratch_path("layout");
+        let proxy = ProxyProfile::new(
+            "check proxy media",
+            320,
+            180,
+            rate(30_000, 1001),
+            12,
+            gop.clone(),
+            250_000,
+            "h264",
+        )
+        .expect("the check proxy profile is valid");
+        let media = ProxyMedia::generate(&proxy, &frames, &ProxyFileSettings::new(&path, 2))
+            .expect("the generation succeeds at the given layout");
+        assert_eq!(media.gop(), &gop, "the layout rides in the file at {index}");
+        assert_eq!(media.rate(), rate(30_000, 1001));
+        for frame in [0u64, 3, 8, 11] {
+            let decoded = media.decode_frame(frame).expect("the frame decodes");
+            let lowest = decoded.iter().min().expect("the picture carries pixels");
+            let highest = decoded.iter().max().expect("the picture carries pixels");
+            assert_eq!(
+                lowest, highest,
+                "the flat picture stays flat at layout {index}"
+            );
+            assert!(
+                (200i32 - *lowest as i32).abs() <= 3,
+                "the flat picture decodes near its source at layout {index}: {lowest}"
+            );
+        }
+        fs::remove_file(&path).expect("the scratch file is removed");
+    }
+
+    // A target rate whose per-frame budget rounds to nothing still
+    // encodes: the rate arrives at runtime and nothing caps it.
+    let path = scratch_path("tiny-rate");
+    let tiny = ProxyProfile::new(
+        "check proxy media",
+        320,
+        180,
+        rate(30_000, 1001),
+        12,
+        GopPlan::new_regular(4, 0).unwrap(),
+        1,
+        "h264",
+    )
+    .expect("the check proxy profile is valid");
+    let media = ProxyMedia::generate(&tiny, &frames, &ProxyFileSettings::new(&path, 0))
+        .expect("a one-bit rate still generates");
+    assert_eq!(media.rate(), rate(30_000, 1001));
+    let decoded = media.decode_frame(5).expect("the frame decodes");
+    let lowest = decoded.iter().min().expect("the picture carries pixels");
+    let highest = decoded.iter().max().expect("the picture carries pixels");
+    assert_eq!(
+        lowest, highest,
+        "the flat picture stays flat at the one-bit rate"
+    );
+    fs::remove_file(&path).expect("the scratch file is removed");
+}
+
+#[test]
+fn the_generation_refuses_a_frame_set_the_profile_does_not_hold() {
+    let path = scratch_path("mismatch");
+    let gop = GopPlan::new_regular(4, 0).unwrap();
+    let proxy = profile_at(320, 180, gop.clone(), rate(24, 1), 4_000_000);
+
+    // The profile carries twelve frames and the set carries eleven.
+    let short = source_frames(640, 360, 11, |_column, _row| 128u8);
+    let error = ProxyMedia::generate(&proxy, &short, &ProxyFileSettings::new(&path, 1))
+        .expect_err("the short frame set is refused");
+    assert!(
+        error.contains("frames"),
+        "the refusal names the frame count: {error}"
+    );
+
+    // The frames do not all carry the same picture size.
+    let small = ProxyProfile::new(
+        "check proxy media",
+        320,
+        180,
+        rate(24, 1),
+        3,
+        gop.clone(),
+        4_000_000,
+        "h264",
+    )
+    .expect("the check proxy profile is valid");
+    let mixed = vec![
+        SourceFrame::new(640, 360, vec![0u8; 640 * 360]).unwrap(),
+        SourceFrame::new(320, 360, vec![0u8; 320 * 360]).unwrap(),
+        SourceFrame::new(640, 360, vec![0u8; 640 * 360]).unwrap(),
+    ];
+    let error = ProxyMedia::generate(&small, &mixed, &ProxyFileSettings::new(&path, 1))
+        .expect_err("the mixed picture sizes are refused");
+    assert!(
+        error.contains("same picture size"),
+        "the refusal names the picture sizes: {error}"
+    );
+
+    // A picture with no pixels is refused.
+    let empty = ProxyProfile::new(
+        "check proxy media",
+        320,
+        180,
+        rate(24, 1),
+        1,
+        gop,
+        4_000_000,
+        "h264",
+    )
+    .expect("the check proxy profile is valid");
+    let blank = vec![SourceFrame::new(0, 0, Vec::new()).unwrap()];
+    let error = ProxyMedia::generate(&empty, &blank, &ProxyFileSettings::new(&path, 1))
+        .expect_err("the picture with no pixels is refused");
+    assert!(
+        error.contains("no pixels"),
+        "the refusal names the empty picture: {error}"
+    );
+
+    assert!(!path.exists(), "a refused generation writes no file");
 }
