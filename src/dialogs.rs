@@ -518,6 +518,23 @@ impl App {
     fn input(&mut self, s: &str) {
         if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
+        if self.page == Page::Settings {
+            if let Some((_, draft)) = self.accelerator_editing.as_mut() {
+                for ch in s.chars() {
+                    if self.all && (ch == '\u{8}' || !ch.is_control()) {
+                        draft.clear();
+                        self.all = false;
+                    }
+                    if ch == '\u{8}' { draft.pop(); }
+                    else if ch == '\r' || ch == '\n' {
+                        if let Err(error) = self.commit_accelerator_edit() { self.status = error; }
+                        return;
+                    }
+                    else if !ch.is_control() { draft.push(ch); }
+                }
+            }
+            return;
+        }
         if self.page == Page::Capture && self.capture.is_none() {
             // Keyboard input routes to the capture title, or to the Advanced capture
             // setting whose field was clicked last (cap_editing).
@@ -560,14 +577,43 @@ impl App {
         }
     }
     fn apply(&mut self) -> R<()> {
+        self.commit_accelerator_edit()?;
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
-        if !self.edit.dest.is_empty() || self.page != Page::Connections {
+        let accelerator_only_without_folder = if self.page == Page::Settings && self.edit.dest.is_empty() {
+            let mut permitted = self.cfg.clone();
+            permitted.extra.accelerator = self.edit.extra.accelerator.clone();
+            permitted.extra.accelerator_tile = self.edit.extra.accelerator_tile;
+            permitted.extra.accelerator_halo = self.edit.extra.accelerator_halo;
+            permitted.extra.accelerator_budget_ms = self.edit.extra.accelerator_budget_ms;
+            permitted.extra.denoise_grain_mode = self.edit.extra.denoise_grain_mode.clone();
+            permitted.extra.invalid_policy_rows = self.edit.extra.invalid_policy_rows.clone();
+            self.edit == permitted
+        } else {
+            false
+        };
+        if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
+        }
+        let accelerator = &self.edit.extra;
+        if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
+            return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
+        }
+        if !matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
+            || accelerator.accelerator_tile == 0
+            || !accelerator.accelerator_budget_ms.is_finite()
+            || accelerator.accelerator_budget_ms <= 0.0 {
+            return Err("Choose a valid accelerator and frame budget.".into());
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        crate::accelerator::configure(
+            &accelerator.accelerator,
+            accelerator.accelerator_tile,
+            accelerator.accelerator_halo,
+            accelerator.accelerator_budget_ms,
+        )?;
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
@@ -598,6 +644,7 @@ impl App {
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
+        if key == "reset" { self.accelerator_editing = None; }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;

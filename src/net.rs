@@ -98,6 +98,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
         let k = k.trim_end_matches('?');
         props[k] = match kind {
             "n" => json!({"type":"integer","minimum":0}),
+            "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
@@ -306,6 +307,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
             Some("integer") => v.is_u64(),
+            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
@@ -385,7 +387,8 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
     if b.get("id").is_none() {
         return None;
     }
-    let p = &b["params"];
+    let empty = json!({});
+    let p = b.get("params").filter(|value| !value.is_null()).unwrap_or(&empty);
     let value = match b["method"].as_str()? {
         "initialize" => {
             let ver = match p["protocolVersion"].as_str() {
@@ -395,6 +398,12 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
+        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+            match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
         "tools/list" => json!({"tools":catalog(a)}),
         "resources/list" => {
             json!({"resources":[
@@ -937,6 +946,28 @@ impl Client {
     }
 }
 
+// Adapter IDs are host-local. Prefer an exact match, then a verified device
+// of the same class. Earlier peers expose only a list of optional GPU slots.
+fn peer_device<'a>(capabilities: &'a V, requested: &str) -> &'a str {
+    if requested == "cpu" { return "cpu"; }
+    let class = requested.split(':').next().unwrap_or(requested);
+    let class = if class == "cuda" { "gpu" } else { class };
+    if let Some(entries) = capabilities["devices"].as_array() {
+        let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
+            .filter_map(|d| d["id"].as_str());
+        return eligible.clone().find(|id| *id == requested)
+            .or_else(|| eligible.into_iter().next()).unwrap_or("cpu");
+    }
+    if class == "gpu" {
+        if let Some(slots) = capabilities["optional_devices"].as_array() {
+            let ids = slots.iter().filter_map(V::as_str).filter(|id| id.starts_with("cuda:"));
+            return ids.clone().find(|id| *id == requested)
+                .or_else(|| ids.into_iter().next()).unwrap_or("cpu");
+        }
+    }
+    "cpu"
+}
+
 impl Client {
     pub fn render(
         &self,
@@ -951,6 +982,11 @@ impl Client {
         stop: &AtomicBool,
     ) -> R<()> {
         let engines = self.negotiate()?;
+        let requested = device;
+        let device = peer_device(&engines, requested);
+        if requested != device {
+            tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
+        }
         if !engines["engines"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == engine))
@@ -1143,6 +1179,18 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn paired_devices_resolve_against_peer_inventory() {
+        let peer = json!({"devices":[
+            {"id":"gpu:offline","backend":"gpu","available":false},
+            {"id":"gpu:local","backend":"gpu","available":true},
+            {"id":"gpu:second","backend":"gpu","available":true}]});
+        assert_eq!(peer_device(&peer, "gpu:other"), "gpu:local");
+        assert_eq!(peer_device(&peer, "gpu:second"), "gpu:second");
+        assert_eq!(peer_device(&peer, "npu:absent"), "cpu");
+        assert_eq!(peer_device(&peer, "cpu"), "cpu");
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local"), "cuda:0");
+    }
     struct Test(PathBuf);
     impl App for Test {
         fn name(&self) -> &str {

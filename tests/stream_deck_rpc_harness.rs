@@ -325,12 +325,16 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // The thirteen shared tools, the fourteen product tools and the thirteen
-    // studio tools plus eighteen media operations.
-    assert_eq!(tools.len(), 58, "the catalog carries every tool");
+    // Shared, product, studio and picture tools plus registered file operations.
+    let operations = disc_library::settings_registry::OPERATIONS;
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for (name, _, _) in disc_library::settings_registry::OPERATIONS { assert!(names.contains(name), "missing {name}"); }
+    for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
+        "accelerator.probe",
+        "accelerator.select",
+        "accelerator.bench",
+        "denoise_grain.process",
         "get_capabilities",
         "begin_upload",
         "upload_video",
@@ -412,7 +416,7 @@ fn stream_deck_rpc_harness() {
     // The product tools still answer beside the studio tools.
     let caps = server.ok("get_capabilities", json!({}));
     assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
-    assert!(caps["tools"].as_array().expect("the tools").len() == 58);
+    assert_eq!(caps["tools"], json!(names), "capabilities must match the served catalog");
     let queue = server.ok("movie_queue", json!({}));
     let _ = queue;
     let jobs = server.ok("list_jobs", json!({"limit":5}));

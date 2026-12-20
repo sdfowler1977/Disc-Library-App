@@ -3,6 +3,7 @@ pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;
 pub mod settings_registry;
+pub mod denoise_grain;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 

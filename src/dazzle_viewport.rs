@@ -46,6 +46,11 @@ use crate::paint::CYAN;
 use crate::preview_viewport::{Rect, Size};
 use crate::smart_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
 
+/// Current image compute selection, shared with the preview settings surface.
+pub fn accelerator_status() -> serde_json::Value {
+    crate::accelerator::status()
+}
+
 // ---------------------------------------------------------------------------
 // The picture that travels from the decoder to the surface
 // ---------------------------------------------------------------------------

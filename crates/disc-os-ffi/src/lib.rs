@@ -3,10 +3,12 @@
 
 pub mod accel;
 pub mod capture_devices;
+pub mod compute;
 pub mod drives;
 pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
+pub mod signal;
 pub mod tls_http;
 pub mod tray_win;
 pub mod umask;
