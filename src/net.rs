@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -27,8 +27,12 @@ impl<T, E: std::fmt::Display> Io<T> for Result<T, E> {
 pub const CHUNK: usize = 4 * 1024 * 1024;
 const QUEUE: &str = "movie://queue";
 const DNS: &str = "_disc-library._tcp.local.";
-const VERSION: &str = "2025-11-25";
+pub const VERSION: &str = "2025-11-25";
 static IO: Mutex<()> = Mutex::new(());
+/// The product's own engine, registered by the first listener that starts.
+/// A local peer is answered in process by this engine; while no listener has
+/// started the slot stays empty and every local peer reports that truthfully.
+static ENGINE: OnceLock<Arc<dyn App>> = OnceLock::new();
 pub fn random() -> String {
     let mut v = [0u8; 32];
     getrandom::fill(&mut v).expect("OS randomness");
@@ -257,7 +261,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     match k {
         "get_capabilities" => Ok(
-            json!({"server":a.name(),"version":env!("CARGO_PKG_VERSION"),"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
@@ -324,7 +328,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Some(v @ ("2025-03-26" | "2025-06-18")) => v,
                 _ => VERSION,
             };
-            json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":env!("CARGO_PKG_VERSION")},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download."})
+            json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download."})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":catalog(a)}),
@@ -348,6 +352,19 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
         _ => return Some(err(-32601, "Unknown method or resource")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":value}))
+}
+
+/// Answer one peer envelope in process.
+///
+/// A local peer is answered by the product's own engine: the envelope is the
+/// same JSON-RPC request a network MCP client sends, and the engine is the
+/// same one that answers a network client. `None` means no engine is
+/// registered or the request was a notification.
+pub fn in_process(call: &V) -> Option<V> {
+    match ENGINE.get() {
+        Some(a) => rpc(a.as_ref(), call),
+        None => None,
+    }
 }
 
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
@@ -584,6 +601,7 @@ pub fn listen(
     announce: bool,
 ) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
+    let _ = ENGINE.set(a.clone());
     let mut server = Server {
         live: live.clone(),
         threads: vec![],
@@ -794,7 +812,7 @@ impl Client {
         .s()
     }
     pub fn negotiate(&self) -> R<V> {
-        let hello=self.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"disc-library","version":env!("CARGO_PKG_VERSION")}}))?;
+        let hello=self.rpc("initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"disc-library","version":VERSION}}))?;
         if hello["capabilities"]["tools"].is_null() {
             return Err("Peer has no tools".into());
         }

@@ -13,7 +13,7 @@ fn main() -> Result<(), String> {
     let f = AtomicBool::new(false);
     match a[2].as_str() {
         "list" => {
-            println!("{}",c.rpc("initialize",serde_json::json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"disc-client","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}))?);
+            println!("{}",c.rpc("initialize",serde_json::json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"disc-client","version":net::VERSION},"capabilities":{}}))?);
             c.rpc("notifications/initialized", serde_json::json!({}))?;
             println!("{}", c.rpc("tools/list", serde_json::json!({}))?)
         }

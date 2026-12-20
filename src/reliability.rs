@@ -35,7 +35,7 @@ fn append(mut v: V) -> R<()> {
     let dir = queue::home();
     fs::create_dir_all(&dir).msg()?;
     v["time_ms"] = json!(now());
-    v["version"] = json!(env!("CARGO_PKG_VERSION"));
+    v["version"] = json!(crate::net::VERSION);
     v["internal_build"] = json!(env!("DISC_INTERNAL_BUILD"));
     v["platform"] = json!(std::env::consts::OS);
     let mut line = v.to_string();

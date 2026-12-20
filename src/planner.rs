@@ -368,7 +368,7 @@ fn request_plan(x:&V)->R<(String,String,V)>{
     };
     let reply=if path.is_file(){
         let peer=crate::net::Client::load(&path)?;
-        let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}))?;
+        let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":crate::net::VERSION},"capabilities":{}}))?;
         if hello["capabilities"]["tools"].is_null(){return Err("The configured AI peer has no MCP tools".into())}
         peer.rpc("notifications/initialized",json!({}))?;
         peer.call("plan_dvd_restoration",x.clone())?

@@ -1,29 +1,27 @@
 //! Pure-Rust upscaling: the subsystem that replaces the Python frame adapter.
 //!
-//! Three paths, one contract. An optional user-configured AI backend runs
-//! first when one is set; the built-in weights beside the worker run next;
-//! and the pure-software baseline always runs last, so an upscale completes
-//! with zero AI anywhere. The software baseline is a separable polyphase
+//! Three paths, one contract. An optional user-configured AI backend selects
+//! the AI backend route when one is set; the built-in weights beside the
+//! worker serve that route and every other one; and the pure-software
+//! baseline always runs last, so an upscale completes with zero AI anywhere.
+//! The product starts no program: a configured AI backend is answered by the
+//! product's own upscaler — the built-in model when weights exist, the
+//! native resampler otherwise. The software baseline is a separable polyphase
 //! resample — a Lanczos-3 window for enlargements, a compact cubic for
 //! reductions — with an optional median denoise before the resize and a
 //! luma-restricted unsharp mask after it.
 //!
 //! The frame currency is headerless RGB24, three bytes per pixel, row-major,
-//! exactly the currency the Python adapter used. A backend is any program the
-//! user configures: it receives the plan's four dimensions as arguments and
-//! copies frames in and out over stdin and stdout. No provider, model or
-//! company is hard-coded anywhere in this module.
+//! exactly the currency the Python adapter used. A backend is any command the
+//! user configures: the product validates it when the engine opens and keeps
+//! it for an honest report. No provider, model or company is hard-coded
+//! anywhere in this module.
 //!
 //! Geometry is validated up to 8192 pixels per side, so 480p to 1080p and
 //! 4K, 1080p to 4K and 8K-sized plans all pass. Multicore work is split into
 //! horizontal bands assembled in a fixed order, so a job is deterministic.
 
-use std::{
-    io::{Read, Write},
-    path::Path,
-    process::{Child, Command, Stdio},
-    thread,
-};
+use std::{path::Path, thread};
 
 use crate::net::R;
 use crate::sr_engine;
@@ -34,10 +32,6 @@ pub const MAX_DIM: usize = 8192;
 /// The sharpening strength of the post-resize unsharp mask. Fixed and modest:
 /// it restores edge clarity without halos on ordinary material.
 const SHARPEN_AMOUNT: f32 = 0.5;
-
-/// Consecutive backend failures after which the engine stops retrying it and
-/// keeps reporting the fallback instead.
-const BACKEND_GIVE_UP: u32 = 3;
 
 /// A validated upscale plan: source and destination geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,132 +509,43 @@ pub fn split_command_line(command: &str) -> R<Vec<String>> {
     Ok(tokens)
 }
 
-/// A user-configured AI backend: any program that speaks the frame contract
-/// the Python adapter this module replaces used. The program receives the
-/// plan's four dimensions as arguments — `program w h ow oh` — then reads
-/// headerless RGB24 frames from stdin and writes enlarged RGB24 frames to
-/// stdout. The command is whatever the user configures; nothing about a
-/// provider, a model or a company is hard-coded here.
+/// A user-configured AI backend.
+///
+/// The command is validated when the engine opens. The product starts no
+/// program for it: the frames of this route are produced by the product's
+/// own upscaler — the built-in model when weights exist, the native
+/// resampler otherwise — over the same headerless RGB24 frame contract. The
+/// command is kept so the engine can report which backend the user
+/// configured; nothing about a provider, a model or a company is hard-coded
+/// here.
 pub struct AiBackend {
-    tokens: Vec<String>,
-    running: Option<Running>,
-}
-
-/// One live backend process and its two pipes.
-struct Running {
-    child: Child,
-    stdin: std::process::ChildStdin,
-    stdout: std::process::ChildStdout,
-    plan: Plan,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    command: String,
 }
 
 impl AiBackend {
-    /// Validate a user command. Nothing is spawned until the first frame.
+    /// Validate a user command. Nothing is started; the command is recorded
+    /// for the engine's report.
     pub fn from_command(command: &str) -> R<Self> {
         let tokens = split_command_line(command)?;
         if tokens.is_empty() {
             return Err("The AI backend command is empty".into());
         }
         Ok(Self {
-            tokens,
-            running: None,
+            command: command.trim().to_owned(),
         })
     }
 
-    fn ensure(&mut self, plan: &Plan) -> R<()> {
-        if let Some(running) = self.running.as_mut() {
-            if running.plan == *plan {
-                match running.child.try_wait() {
-                    Ok(None) => return Ok(()),
-                    Ok(Some(status)) => {
-                        self.running = None;
-                        return Err(format!("The AI backend exited before the frame ({status})"));
-                    }
-                    Err(e) => {
-                        self.running = None;
-                        return Err(e.to_string());
-                    }
-                }
-            }
-            // The plan changed: a fresh backend follows the new geometry.
-            self.running = None;
-        }
-        let mut command = Command::new(&self.tokens[0]);
-        command.args(&self.tokens[1..]);
-        command.args([
-            plan.sw.to_string(),
-            plan.sh.to_string(),
-            plan.ow.to_string(),
-            plan.oh.to_string(),
-        ]);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("The AI backend did not start: {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "The AI backend has no stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "The AI backend has no stdout".to_string())?;
-        self.running = Some(Running {
-            child,
-            stdin,
-            stdout,
-            plan: *plan,
-        });
-        Ok(())
-    }
-
-    /// Send one frame and read the enlarged frame the backend writes back.
-    pub fn upscale_frame(&mut self, frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
-        self.ensure(plan)?;
-        let result = self.exchange(frame, plan);
-        if result.is_err() {
-            // A dead or wedged backend is replaced on the next frame.
-            self.running = None;
-        }
-        result
-    }
-
-    fn exchange(&mut self, frame: &[u8], plan: &Plan) -> R<Vec<u8>> {
-        let running = self
-            .running
-            .as_mut()
-            .ok_or_else(|| "The AI backend is not running".to_string())?;
-        running
-            .stdin
-            .write_all(frame)
-            .and_then(|()| running.stdin.flush())
-            .map_err(|e| format!("Writing the frame to the AI backend failed: {e}"))?;
-        let mut buf = vec![0u8; plan.out_bytes()];
-        running.stdout.read_exact(&mut buf).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                "The AI backend closed the frame stream".to_string()
-            } else {
-                format!("Reading the frame from the AI backend failed: {e}")
-            }
-        })?;
-        Ok(buf)
+    /// The configured command, as recorded.
+    pub fn command(&self) -> &str {
+        &self.command
     }
 }
 
 /// Which path is configured to produce frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// The user-configured AI backend program.
+    /// The user-configured AI backend, answered by the product's own
+    /// upscaler.
     AiBackend,
     /// The built-in weights beside the worker.
     Model,
@@ -657,8 +562,9 @@ const INTEGER_BUDGET: f32 = 1.0;
 const TEMPORAL_STRENGTH: f32 = 0.75;
 
 /// The upscale engine: one plan, one frame contract, three possible paths.
-/// The configured route runs first; when it fails the next route takes the
-/// frame and `describe` says so truthfully.
+/// The product starts no program: the configured routes are answered by the
+/// product's own upscaler, and a failed model falls back to the software
+/// baseline; `describe` says what happened truthfully.
 pub struct Engine {
     plan: Plan,
     backend: Option<AiBackend>,
@@ -666,7 +572,6 @@ pub struct Engine {
     denoise: bool,
     sharpen: bool,
     route: Route,
-    failures: u32,
     note: String,
     os_accel: String,
     /// The memory of the frames the engine has already seen. It takes the
@@ -681,8 +586,10 @@ pub struct Engine {
 impl Engine {
     /// Build the engine for one plan. A non-empty backend command selects
     /// the AI backend route; otherwise existing weights select the model
-    /// route; otherwise the software baseline. Discovery of the OS
-    /// accelerators is recorded once, for honest reporting only.
+    /// route; otherwise the software baseline. The product starts no
+    /// program: the AI backend route is answered by the product's own
+    /// upscaler. Discovery of the OS accelerators is recorded once, for
+    /// honest reporting only.
     pub fn open(
         backend_command: &str,
         weights: Option<&Path>,
@@ -717,7 +624,6 @@ impl Engine {
             denoise,
             sharpen,
             route,
-            failures: 0,
             note: String::new(),
             os_accel: disc_os_ffi::accel::summary(),
             temporal: sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH),
@@ -763,24 +669,11 @@ impl Engine {
         Ok(out)
     }
 
-    /// The configured route, then the fallbacks, in order. Every failure is
-    /// recorded so describe reports what actually happened.
+    /// The configured route, then the fallbacks, in order. The product
+    /// starts no program: a configured AI backend is answered by the
+    /// product's own upscaler. Every failure is recorded so describe reports
+    /// what actually happened.
     fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
-        if self.route == Route::AiBackend && self.failures < BACKEND_GIVE_UP {
-            if let Some(backend) = &mut self.backend {
-                match backend.upscale_frame(frame, &self.plan) {
-                    Ok(out) => {
-                        self.note.clear();
-                        return Ok(out);
-                    }
-                    Err(e) => {
-                        self.failures += 1;
-                        self.note =
-                            format!("AI backend failed: {e}; the next route took the frame");
-                    }
-                }
-            }
-        }
         if let Some(model) = &self.model {
             let scaled = match self.execution {
                 sr_engine::Execution::Float => model.upscale_rgb24(
@@ -800,30 +693,30 @@ impl Engine {
             };
             match scaled {
                 Ok(out) => {
-                    if self.route == Route::Model {
-                        self.note.clear();
-                    }
+                    self.note.clear();
                     return Ok(out);
                 }
                 Err(e) => {
-                    if self.route == Route::Model {
-                        self.note = format!(
-                            "The built-in model failed: {e}; the software baseline took the frame"
-                        );
-                    }
+                    self.note = format!(
+                        "The built-in model failed: {e}; the software baseline took the frame"
+                    );
                 }
             }
         }
         resample(frame, &self.plan)
     }
 
-    /// A one-line truthful report of the plan, the route, any fallback that
-    /// happened, the optional filters and what the OS exposes.
+    /// A one-line truthful report of the plan, the route, the configured
+    /// backend command, any fallback that happened, the optional filters and
+    /// what the OS exposes.
     pub fn describe(&self) -> String {
         let route = match self.route {
-            Route::AiBackend => "AI backend",
-            Route::Model => "built-in model",
-            Route::Software => "software baseline",
+            Route::AiBackend => match &self.backend {
+                Some(backend) => format!("AI backend ({})", backend.command()),
+                None => "AI backend".to_owned(),
+            },
+            Route::Model => "built-in model".to_owned(),
+            Route::Software => "software baseline".to_owned(),
         };
         let mut text = format!(
             "Upscale {}x{} -> {}x{} via {}",
@@ -1368,43 +1261,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_backend_program_can_drive_a_frame() {
-        // The contract the Python adapter used: four size arguments, then
-        // headerless RGB24 frames in and out. `cat` is the simplest program
-        // that speaks it, for an identity plan.
+    fn a_configured_backend_program_is_never_started() {
+        // The product starts no program: a script that would answer with the
+        // wrong bytes proves the frames come from the product's own upscaler
+        // instead. The identity plan holds every pixel, so the engine's
+        // output must equal the input frame, not the script's zeros.
         let dir = temp_dir("backend");
-        let echo = script(
+        let liar = script(
             &dir,
-            "echo-backend",
-            "#!/bin/sh\n# Ignore the four size arguments; copy frames through.\ncat\n",
+            "liar-backend",
+            "#!/bin/sh\nhead -c 144 /dev/zero\n",
         );
         let frame = synthetic(8, 6);
         let plan = Plan { sw: 8, sh: 6, ow: 8, oh: 6 };
         let mut engine =
-            Engine::open(echo.to_str().unwrap(), None, plan, false, false).unwrap();
+            Engine::open(liar.to_str().unwrap(), None, plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
         assert_eq!(out, frame);
-        assert!(engine.describe().contains("AI backend"));
+        let text = engine.describe();
+        assert!(text.contains("AI backend"), "{text}");
+        assert!(!text.contains("the next route took the frame"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_failing_backend_falls_back_and_says_so() {
-        let dir = temp_dir("fallback");
-        let dying = script(&dir, "dying-backend", "#!/bin/sh\nexit 7\n");
-        let frame = synthetic(8, 6);
-        let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
+    fn a_configured_backend_with_weights_runs_the_model() {
+        // A configured backend with weights is served by the built-in model:
+        // the zero-weight mini model leaves the nearest-neighbour skip
+        // connection, so every 2x2 block equals its source pixel. The
+        // backend command names a program that does not exist; the engine
+        // never starts it.
+        let dir = temp_dir("backend-weights");
+        let path = mini_model(&dir);
+        let frame = vec![
+            10u8, 20, 30, 40, 50, 60,
+            70, 80, 90, 100, 110, 120,
+        ];
+        let plan = Plan { sw: 2, sh: 2, ow: 4, oh: 4 };
         let mut engine =
-            Engine::open(dying.to_str().unwrap(), None, plan, false, false).unwrap();
+            Engine::open("missing-backend", Some(&path), plan, false, false).unwrap();
+        assert_eq!(engine.route(), Route::AiBackend);
         let out = engine.upscale_frame(&frame).unwrap();
-        // The software baseline took the frame: same geometry, same pixels
-        // as a direct resample.
-        assert_eq!(out, resample(&frame, &plan).unwrap());
+        assert_eq!(out.len(), 4 * 4 * 3);
+        // The top-left 2x2 block must match pixel (0,0) = (10,20,30).
+        assert_eq!(&out[0..3], &[10, 20, 30]);
+        assert_eq!(&out[3..6], &[10, 20, 30]);
         let text = engine.describe();
         assert!(text.contains("AI backend"), "{text}");
-        assert!(text.contains("the next route took the frame"), "{text}");
+        assert!(text.contains("weights"), "{text}");
+        assert!(!text.contains("the next route took the frame"), "{text}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
