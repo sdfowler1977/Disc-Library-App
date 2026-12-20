@@ -323,15 +323,7 @@ fn inventory(
             "gpu" => report.gpu.is_ok(),
             _ => false,
         };
-        // Windows dispatch selects the first viable adapter of each class.
-        // Other adapters are discovered, but have no individual readback yet.
-        let available = verified
-            && (!cfg!(windows)
-                || report
-                    .devices
-                    .iter()
-                    .find(|d| d.backend == device.backend)
-                    .is_some_and(|d| d.id == device.id));
+        let available = verified;
         listed.push(
             json!({"id":format!("{}:{}",device.backend, device.id),"name":device.name,
             "backend":device.backend,"available":available,"dedicated_bytes":device.dedicated_bytes,

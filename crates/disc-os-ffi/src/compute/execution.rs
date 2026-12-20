@@ -179,7 +179,7 @@ unsafe impl Sync for CachedGraph {}
 
 #[derive(Default)]
 struct GraphCache {
-    entries: HashMap<(bool, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
+    entries: HashMap<(bool, String, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
     clock: u64,
 }
 
@@ -208,7 +208,7 @@ fn reserve(cache: &mut GraphCache, bytes: u64) -> Result<Reservation, String> {
             .iter()
             .filter(|(_, item)| Arc::strong_count(item) == 1)
             .min_by_key(|(_, item)| item.last_used.load(Ordering::Relaxed))
-            .map(|(key, _)| *key);
+            .map(|(key, _)| key.clone());
         match oldest {
             Some(key) => {
                 cache.entries.remove(&key);
@@ -705,22 +705,21 @@ unsafe fn bind_buffers(table: Raw, index: usize, bindings: &[BufferBinding]) {
 }
 
 unsafe fn bind_single(table: Raw, index: usize, binding: Option<&BufferBinding>) {
-    let descriptor = binding.map(|item| BindingDesc {
-        kind: 1,
-        desc: item as *const _ as *const c_void,
-    });
-    let f: unsafe extern "system" fn(Raw, *const BindingDesc) = transmute(method(table, index));
-    f(
-        table,
-        descriptor.as_ref().map_or(null(), |item| item as *const _),
+    let descriptor = binding.map_or(
+        BindingDesc {
+            kind: 0,
+            desc: null(),
+        },
+        |item| BindingDesc {
+            kind: 1,
+            desc: item as *const _ as *const c_void,
+        },
     );
+    let f: unsafe extern "system" fn(Raw, *const BindingDesc) = transmute(method(table, index));
+    f(table, &descriptor);
 }
 
 unsafe fn bind_initializer(table: Raw, persistent: Option<&BufferBinding>) {
-    let none = BindingDesc {
-        kind: 0,
-        desc: null(),
-    };
     let output = persistent.map_or(
         BindingDesc {
             kind: 0,
@@ -735,7 +734,7 @@ unsafe fn bind_initializer(table: Raw, persistent: Option<&BufferBinding>) {
         transmute(method(table, 8));
     let outputs: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
         transmute(method(table, 9));
-    inputs(table, 1, &none);
+    inputs(table, 0, null());
     outputs(table, 1, &output);
 }
 
@@ -1020,8 +1019,10 @@ fn dispatch_inner(
         u32::try_from(input_channels).map_err(|_| "input channels exceed device limits")?;
     let out_u32 =
         u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
+    let device_key = super::JOB_DEVICE.with_borrow(|choice| choice.clone()).unwrap_or_default();
     let key = (
         npu,
+        device_key,
         width_u32,
         height_u32,
         in_u32,
@@ -1063,7 +1064,7 @@ fn dispatch_inner(
                 &mut cache,
             )?;
             graph.last_used.store(now, Ordering::Relaxed);
-            cache.entries.insert(key, Arc::new(graph));
+            cache.entries.insert(key.clone(), Arc::new(graph));
         }
         let cached = Arc::clone(
             cache

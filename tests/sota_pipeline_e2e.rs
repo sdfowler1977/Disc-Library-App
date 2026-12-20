@@ -1425,12 +1425,33 @@ mod quality;
 mod overrides;
 #[path = "../src/snapshot_png.rs"]
 mod snapshot_png;
+#[cfg(windows)]
+#[path = "../src/media.rs"]
+mod media;
 #[cfg(target_os = "linux")]
 #[path = "../src/linux_media.rs"]
 mod media;
+#[cfg(windows)]
+#[path = "../src/win_platform.rs"]
+mod native;
 #[cfg(target_os = "linux")]
 #[path = "../src/linux_platform.rs"]
 mod native;
+#[cfg(windows)]
+#[path = "../src/capture.rs"]
+mod capture;
+#[cfg(windows)]
+#[path = "../src/mp4_mux.rs"]
+mod mp4_mux;
+#[cfg(windows)]
+#[path = "../src/replay_buffer.rs"]
+mod replay_buffer;
+#[cfg(windows)]
+mod planner {
+    pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
+        Err("planner unavailable in standalone e2e test".into())
+    }
+}
 
 /// The one crate reference the capture tree consumes.
 mod queue {
@@ -1443,16 +1464,31 @@ mod queue {
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]
     pub mod frame;
+    #[cfg(windows)]
+    #[path = "../../src/settings.rs"]
+    pub mod settings;
     #[path = "../../src/capture/analysis.rs"]
     pub mod analysis;
     #[path = "../../src/capture/config.rs"]
     pub mod config;
     #[path = "../../src/capture/automation.rs"]
     pub mod automation;
+    #[cfg(windows)]
+    #[path = "../../src/capture/ai.rs"]
+    pub mod ai;
     #[path = "../../src/capture/upscale.rs"]
     pub mod upscale;
+    #[cfg(windows)]
+    #[path = "../../src/capture/replay.rs"]
+    pub mod replay;
     #[path = "../../src/capture/basic.rs"]
     pub mod basic;
+    #[cfg(windows)]
+    #[path = "../../src/capture/studio.rs"]
+    pub mod studio;
+    #[cfg(windows)]
+    #[path = "../../src/capture/engine.rs"]
+    pub mod engine;
 }
 
 // ---------------------------------------------------------------------------

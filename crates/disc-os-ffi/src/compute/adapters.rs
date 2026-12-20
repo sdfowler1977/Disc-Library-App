@@ -264,7 +264,7 @@ fn viable(adapter: &Com, feature_level: u32) -> bool {
     hr >= 0 && !device.is_null()
 }
 
-fn scan(npu: bool) -> Result<(Vec<DeviceInfo>, Option<(String, Com, u32)>), String> {
+fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
@@ -340,15 +340,16 @@ fn scan(npu: bool) -> Result<(Vec<DeviceInfo>, Option<(String, Com, u32)>), Stri
                     None
                 };
                 descriptions.push(DeviceInfo {
-                    id,
+                    id: id.clone(),
                     name: description.clone(),
                     backend: if npu { "npu" } else { "gpu" }.into(),
                     dedicated_bytes,
                     shared_bytes: memory(&adapter, 9),
                 });
             }
-            if selected.is_none() && usable {
-                selected = Some((description, adapter, level));
+            let id_matches = requested_id.is_none_or(|req| req == id);
+            if selected.is_none() && usable && id_matches {
+                selected = Some((id, description, adapter, level));
             }
         }
     }
@@ -356,14 +357,26 @@ fn scan(npu: bool) -> Result<(Vec<DeviceInfo>, Option<(String, Com, u32)>), Stri
 }
 
 pub(super) fn select(npu: bool) -> Result<Device, String> {
-    let (_, chosen) = scan(npu)?;
-    let (_, adapter, feature_level) = chosen.ok_or_else(|| {
-        if npu {
-            "NPU unavailable"
-        } else {
-            "GPU unavailable"
+    let job = super::JOB_DEVICE.with_borrow(|choice| choice.clone());
+    let requested_id = match job.as_deref() {
+        Some(choice) => {
+            let prefix = if npu { "npu:" } else { "gpu:" };
+            let target = choice.strip_prefix(prefix).ok_or_else(|| {
+                format!("job device {choice} does not match requested {}", if npu { "NPU" } else { "GPU" })
+            })?;
+            Some(target)
         }
-        .to_string()
+        None => None,
+    };
+    let (_, chosen) = scan(npu, requested_id)?;
+    let (_, _, adapter, feature_level) = chosen.ok_or_else(|| {
+        if let Some(choice) = &job {
+            format!("selected device {choice} unavailable")
+        } else if npu {
+            "NPU unavailable".to_string()
+        } else {
+            "GPU unavailable".to_string()
+        }
     })?;
     let pointer = adapter.0;
     std::mem::forget(adapter);
@@ -375,8 +388,8 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
 }
 
 pub(super) fn probe() -> Report {
-    let npu = scan(true);
-    let gpu = scan(false);
+    let npu = scan(true, None);
+    let gpu = scan(false, None);
     let mut devices = npu.as_ref().map(|r| r.0.clone()).unwrap_or_default();
     if let Ok((gpu_devices, _)) = &gpu {
         devices.extend(gpu_devices.iter().cloned());
@@ -384,12 +397,12 @@ pub(super) fn probe() -> Report {
     let adapters = devices.iter().map(|item| item.name.clone()).collect();
     let npu = npu.and_then(|(_, device)| {
         device
-            .map(|(name, _, _)| name)
+            .map(|(_, name, _, _)| name)
             .ok_or_else(|| "NPU unavailable".into())
     });
     let gpu = gpu.and_then(|(_, device)| {
         device
-            .map(|(name, _, _)| name)
+            .map(|(_, name, _, _)| name)
             .ok_or_else(|| "GPU unavailable".into())
     });
     Report {

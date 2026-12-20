@@ -834,7 +834,10 @@ mod windows_driver {
             .parent()
             .ok_or("product executable directory unavailable")?
             .to_path_buf();
-        if !own_dir.join("disc_signal.so").is_file() {
+        let has_skeleton = own_dir.join("disc_signal.so").is_file()
+            || (own_dir.file_name().is_some_and(|n| n == "deps")
+                && own_dir.parent().is_some_and(|p| p.join("disc_signal.so").is_file()));
+        if !has_skeleton {
             return Err("product CDSP skeleton is not installed beside the executable".into());
         }
         let library = Library::open(&package.join("libcdsprpc.dll"))?;
@@ -1049,7 +1052,16 @@ mod windows_driver {
             .parent()
             .ok_or("product executable directory unavailable")?
             .to_path_buf();
-        let skeleton = own_dir.join("disc_signal.so");
+        let skeleton = if own_dir.join("disc_signal.so").is_file() {
+            own_dir.join("disc_signal.so")
+        } else if own_dir.file_name().is_some_and(|n| n == "deps") {
+            own_dir
+                .parent()
+                .map(|p| p.join("disc_signal.so"))
+                .unwrap_or_else(|| own_dir.join("disc_signal.so"))
+        } else {
+            own_dir.join("disc_signal.so")
+        };
         if !skeleton.is_file() {
             return Err("product CDSP skeleton is not installed beside the executable".into());
         }

@@ -67,66 +67,67 @@ pub fn probe() -> Report {
     #[cfg(windows)]
     {
         let mut report = adapters::probe();
-        for npu in [true, false] {
-            let advertised = if npu {
-                &mut report.npu
-            } else {
-                &mut report.gpu
-            };
-            if advertised.is_ok() {
+        let verify_adapter = |npu: bool, device_id: &str| -> Result<(), String> {
+            let prev = JOB_DEVICE.with_borrow(|c| c.clone());
+            JOB_DEVICE.set(Some(format!("{}:{}", if npu { "npu" } else { "gpu" }, device_id)));
+            let outcome = (|| {
                 let mut impulse = [0.0f32; 25];
                 impulse[18] = 1.0;
-                let measured = dispatch(npu, &impulse, 5, 5, 1).and_then(|one| {
-                    if one.len() != 25
-                        || (one[12] - 0.015625).abs() > 0.01
-                        || (one[18] - 0.5625).abs() > 0.02
-                    {
-                        return Err("device returned incorrect denoise impulse response".into());
-                    }
-                    Ok(one)
-                });
-                match measured {
-                    Ok(_) => {
-                        let constant = [0.5f32; 25];
-                        match dispatch(npu, &constant, 5, 5, 2) {
-                            Ok(values)
-                                if values.len() == 100
-                                    && values.iter().all(|v| (*v - 0.5).abs() <= 0.02) =>
-                            {
-                                let mut impulse = [0.0f32; 25];
-                                impulse[12] = 1.0;
-                                match dispatch(npu, &impulse, 5, 5, 2) {
-                                    Ok(output)
-                                        if output.len() == 100
-                                            && [44, 45, 54, 55].iter().all(|&i| {
-                                                (output[i] - 0.75201416).abs() < 0.003
-                                            })
-                                            && (output[43] - 0.19647217).abs() < 0.003 => {}
-                                    Ok(_) => {
-                                        *advertised =
-                                            Err("device bicubic impulse phases failed".into())
-                                    }
-                                    Err(error) => {
-                                        *advertised =
-                                            Err(format!("device bicubic impulse failed: {error}"))
-                                    }
-                                }
-                            }
-                            Ok(_) => {
-                                *advertised =
-                                    Err("device bicubic constant-field probe failed".into())
-                            }
-                            Err(error) => {
-                                *advertised = Err(format!("device bicubic probe failed: {error}"))
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        *advertised = Err(format!("device execution probe failed: {error}"))
-                    }
+                let one = dispatch(npu, &impulse, 5, 5, 1)
+                    .map_err(|error| format!("device execution probe failed: {error}"))?;
+                if one.len() != 25
+                    || (one[12] - 0.015625).abs() > 0.01
+                    || (one[18] - 0.5625).abs() > 0.02
+                {
+                    return Err("device returned incorrect denoise impulse response".into());
+                }
+                let constant = [0.5f32; 25];
+                let values = dispatch(npu, &constant, 5, 5, 2)
+                    .map_err(|error| format!("device bicubic probe failed: {error}"))?;
+                if values.len() != 100 || !values.iter().all(|v| (*v - 0.5).abs() <= 0.02) {
+                    return Err("device bicubic constant-field probe failed".into());
+                }
+                let mut impulse2 = [0.0f32; 25];
+                impulse2[12] = 1.0;
+                let output = dispatch(npu, &impulse2, 5, 5, 2)
+                    .map_err(|error| format!("device bicubic impulse failed: {error}"))?;
+                if output.len() != 100
+                    || ![44, 45, 54, 55]
+                        .iter()
+                        .all(|&i| (output[i] - 0.75201416).abs() < 0.003)
+                    || (output[43] - 0.19647217).abs() >= 0.003
+                {
+                    return Err("device bicubic impulse phases failed".into());
+                }
+                Ok(())
+            })();
+            JOB_DEVICE.set(prev);
+            outcome
+        };
+        let mut verified = Vec::with_capacity(report.devices.len());
+        let mut npu_err: Option<String> = None;
+        let mut gpu_err: Option<String> = None;
+        for device in report.devices {
+            let npu = device.backend == "npu";
+            match verify_adapter(npu, &device.id) {
+                Ok(()) => verified.push(device),
+                Err(error) => {
+                    if npu { npu_err = Some(error); } else { gpu_err = Some(error); }
                 }
             }
         }
+        report.npu = verified
+            .iter()
+            .find(|d| d.backend == "npu")
+            .map(|d| d.name.clone())
+            .ok_or_else(|| npu_err.unwrap_or_else(|| report.npu.err().unwrap_or_else(|| "NPU unavailable".into())));
+        report.gpu = verified
+            .iter()
+            .find(|d| d.backend == "gpu")
+            .map(|d| d.name.clone())
+            .ok_or_else(|| gpu_err.unwrap_or_else(|| report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())));
+        report.adapters = verified.iter().map(|d| d.name.clone()).collect();
+        report.devices = verified;
         if report.npu.is_ok() || report.gpu.is_ok() {
             report.direct_ml = Ok("graph execution verified by impulse readback".into());
         }

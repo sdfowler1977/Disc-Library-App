@@ -57,9 +57,17 @@ fn main() {
         println!("cargo:rerun-if-changed={}", source.display());
         if source.is_file() {
             let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-            let profile = out.ancestors().nth(3).expect("Cargo output profile");
+            let profile = out
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == "build"))
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| out.ancestors().nth(3).expect("Cargo output profile"));
             fs::copy(&source, profile.join("disc_signal.so"))
                 .expect("copy DSP kernel beside Windows executable");
+            let deps = profile.join("deps");
+            if deps.is_dir() {
+                let _ = fs::copy(&source, deps.join("disc_signal.so"));
+            }
         }
     }
 }
