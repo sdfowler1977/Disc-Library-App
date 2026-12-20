@@ -90,6 +90,16 @@ mod grain_dither;
 mod video_filters;
 #[allow(dead_code)]
 mod capture_playbooks;
+#[allow(dead_code)]
+mod transport_srt;
+#[allow(dead_code)]
+mod multicam_sync;
+#[allow(dead_code)]
+mod studio_audio_mixer;
+#[allow(dead_code)]
+mod hotkey_macros;
+#[allow(dead_code)]
+mod proxy_smartrender;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
