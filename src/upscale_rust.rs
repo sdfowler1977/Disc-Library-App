@@ -581,7 +581,7 @@ pub struct Engine {
     /// How the built-in model runs.
     execution: sr_engine::Execution,
     /// The difference the measured execution paths showed on the probe.
-    deviation: f32,
+    deviation: Option<f32>,
     grain_mode: crate::denoise_grain::Mode,
 }
 
@@ -617,7 +617,7 @@ impl Engine {
         };
         let (execution, deviation) = match &model {
             Some(model) => measure_execution(model),
-            None => (sr_engine::Execution::Float, 0.0),
+            None => (sr_engine::Execution::Float, None),
         };
         Ok(Self {
             plan,
@@ -689,6 +689,15 @@ impl Engine {
             let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
                 .map(|(pixels, receipt)| {
                     self.note = format!("model backend {:?}{}: {} device operators, {} CPU operators", receipt.backend, if receipt.device_dispatches > 0 && receipt.cpu_dispatches > 0 { " + CPU (mixed)" } else { "" }, receipt.device_dispatches, receipt.cpu_dispatches);
+                    if let Some(precision) = receipt.device_precision {
+                        self.note.push_str(&format!("; device convolution precision {precision}, FP32 bias/activation"));
+                    }
+                    if receipt.cpu_dispatches > 0 {
+                        self.note.push_str(match receipt.cpu_precision {
+                            sr_engine::Execution::Float => "; CPU execution FP32",
+                            sr_engine::Execution::Integer => "; CPU execution quantized integer weights/activations",
+                        });
+                    }
                     if !receipt.errors.is_empty() {
                         self.note.push_str(&format!("; model accelerator fell back to CPU: {}", receipt.errors.join("; ")));
                     }
@@ -762,8 +771,8 @@ impl Engine {
                 sr_engine::Execution::Integer => "integer weights",
             };
             text.push_str(&format!(
-                " · {weights} (measured difference {0:.2} levels)",
-                self.deviation
+                " · CPU calibration plan: {weights} ({})",
+                self.deviation.map(|value| format!("measured difference {value:.2} levels")).unwrap_or_else(|| "measurement unavailable".into())
             ));
             let layout = match plan.layers.first().map(|layer| layer.weight_layout) {
                 Some(sr_engine::WeightLayout::SignedBytesChannels) => {
@@ -779,7 +788,7 @@ impl Engine {
             let count = plan.layers.len();
             let layers = if count == 1 { "layer" } else { "layers" };
             text.push_str(&format!(
-                " · {count} {layers}, {} to {} channels, {layout}, {bits}-bit activations",
+                " · model: {count} {layers}, {} to {} channels; CPU quantization plan: {layout}, {bits}-bit activations",
                 plan.in_channels, plan.out_channels
             ));
         }
@@ -829,10 +838,10 @@ fn plan_is_sound(model: &sr_engine::SrModel, plan: &sr_engine::KernelPlan) -> bo
 /// Measure the two execution paths of a model against each other on a
 /// probe frame, and pick the path that stays inside the budget. The
 /// measurement is reported, never assumed.
-fn measure_execution(model: &sr_engine::SrModel) -> (sr_engine::Execution, f32) {
+fn measure_execution(model: &sr_engine::SrModel) -> (sr_engine::Execution, Option<f32>) {
     let plan = model.kernel_plan();
     if !plan_is_sound(model, &plan) {
-        return (sr_engine::Execution::Float, 0.0);
+        return (sr_engine::Execution::Float, None);
     }
     let (w, h) = (16usize, 16usize);
     let probe = probe_frame(w, h);
@@ -841,16 +850,16 @@ fn measure_execution(model: &sr_engine::SrModel) -> (sr_engine::Execution, f32) 
         model.upscale_rgb24(&probe, w, h, ow, oh),
         model.upscale_rgb24_int8(&probe, w, h, ow, oh),
     ) else {
-        return (sr_engine::Execution::Float, 0.0);
+        return (sr_engine::Execution::Float, None);
     };
     let mut worst = 0.0f32;
     for (a, b) in float.iter().zip(integer.iter()) {
         worst = worst.max((*a as f32 - *b as f32).abs());
     }
     if worst <= INTEGER_BUDGET {
-        (sr_engine::Execution::Integer, worst)
+        (sr_engine::Execution::Integer, Some(worst))
     } else {
-        (sr_engine::Execution::Float, worst)
+        (sr_engine::Execution::Float, Some(worst))
     }
 }
 

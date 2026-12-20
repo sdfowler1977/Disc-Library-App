@@ -99,6 +99,8 @@ pub struct ModelReceipt {
     pub device_dispatches: usize,
     pub cpu_dispatches: usize,
     pub errors: Vec<String>,
+    pub cpu_precision: Execution,
+    pub device_precision: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -650,6 +652,8 @@ impl SrModel {
         Ok((out_rgb, ModelReceipt {
             backend: if device_dispatches == 0 { ModelBackend::Cpu } else { selected },
             device_dispatches,
+            cpu_precision: execution,
+            device_precision: if device_dispatches == 0 { None } else { Some(match selected { ModelBackend::Gpu | ModelBackend::Npu => "FP16", ModelBackend::Dsp => "FP32", ModelBackend::Cpu => "FP32" }) },
             cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
             errors: device_errors.into_inner().map_err(|_| "model error receipt lock poisoned")?,
         }))
@@ -658,6 +662,10 @@ impl SrModel {
     fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution, selected: ModelBackend, device_used: &std::sync::atomic::AtomicUsize, cpu_used: &std::sync::atomic::AtomicUsize, device_errors: &std::sync::Mutex<Vec<String>>) -> Vec<f32> {
         let mut cur = input.to_vec();
         for layer in &self.layers {
+            let cpu = || match execution {
+                Execution::Float => conv3x3_winograd(&cur, layer, h, w),
+                Execution::Integer => conv3x3_integer(&cur, layer, h, w),
+            };
             cur = if selected != ModelBackend::Cpu {
                 match model_convolution(&cur, layer, w, h, selected) {
                     Ok(mut output) => {
@@ -673,15 +681,13 @@ impl SrModel {
                         if let Ok(mut errors) = device_errors.lock() {
                             if errors.is_empty() { errors.push(error); }
                         }
-                        conv3x3_winograd(&cur, layer, h, w)
+                        cpu()
                     },
                 }
             } else {
                 cpu_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match execution {
-                Execution::Float => conv3x3_winograd(&cur, layer, h, w),
-                Execution::Integer => conv3x3_integer(&cur, layer, h, w),
-            }};
+                cpu()
+            };
         }
         // PixelShuffle(scale) + nearest-neighbor residual skip from input
         let s = self.scale;
@@ -2844,6 +2850,25 @@ mod tests {
         assert_eq!(&up[0..3], &[10, 20, 30]);
         assert_eq!(&up[3..6], &[10, 20, 30]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_device_preserves_integer_cpu_precision() {
+        let dir = std::env::temp_dir().join(format!("model-precision-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let weights: Vec<f32> = (0..12 * 3 * 9).map(|i| ((i % 7) as f32 - 3.0) / 40.0).collect();
+        let model = SrModel::load(&write_model(&dir, "weights.safetensors", &[(12, 3)], &weights)).unwrap();
+        let frame: Vec<u8> = (0..5 * 3 * 3).map(|i| (i * 5) as u8).collect();
+        let cpu = model.upscale_rgb24_int8(&frame, 5, 3, 10, 6).unwrap();
+        let (fallback, receipt) = model.upscale_with_report(&frame, 5, 3, 10, 6, Execution::Integer, ModelBackend::Dsp).unwrap();
+        assert_eq!(fallback, cpu);
+        assert_eq!(receipt.backend, ModelBackend::Cpu);
+        assert_eq!(receipt.device_dispatches, 0);
+        assert!(receipt.cpu_dispatches > 0);
+        assert!(!receipt.errors.is_empty());
+        assert_eq!(receipt.cpu_precision, Execution::Integer);
+        assert_eq!(receipt.device_precision, None);
     }
 
     #[test]
