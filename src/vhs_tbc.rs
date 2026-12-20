@@ -1,6 +1,6 @@
 //! VHS time-base, chroma-delay, head-switching and dropout engine.
 //!
-//! Four stages run over the 8-bit 4:2:0 planar pictures of a capture, in this
+//! Six stages run over the 8-bit 4:2:0 planar pictures of a capture, in this
 //! order:
 //!
 //! 1. Head-switching crop and inpaint. The head switch at a field join leaves
@@ -25,15 +25,38 @@
 //!    detail they carry, the residual horizontal delay is measured to subpixel
 //!    accuracy by normalised cross-correlation, and both chroma planes are
 //!    resampled by it.
+//! 5. Sub-line refinement. The [`line_refine`] module measures the residual
+//!    time-base error line by line and segment by segment, corrects it with a
+//!    fixed-point cubic resampler, carries the correction along to the chroma
+//!    planes, and locks the chroma edges onto the luma detail they carry.
+//! 6. Crosstalk separation. The [`comb`] module separates the dot-crawl
+//!    crosstalk the alignment exposes between adjacent lines, with a no-harm
+//!    backoff that carries a clean picture through unchanged.
 //!
 //! The stages run in this order on purpose: the band and the dropouts are
 //! removed first so the time-base measurement sees clean lines, the time base
-//! is corrected next so the chroma measurement sees the corrected luma, and
-//! the chroma delay is aligned last against that corrected luma.
+//! is corrected next so the chroma measurement sees the corrected luma, the
+//! chroma delay is aligned against that corrected luma, the sub-line
+//! refinement then removes the residual transport error on the aligned
+//! picture, and the comb separates the crosstalk last, because its two-line
+//! cancellation assumes the line alignment the refinement supplies.
+//!
+//! Precision. Every internal processing plane is a 16-bit plane: a code value
+//! `c` is held as `c << 8`, so a stage never rounds an intermediate back to a
+//! code value between stages, and the boundary adapters [`Plane16::from_u8`]
+//! and [`Plane16::to_u8`] convert the 8-bit code values of a capture to and
+//! from that form. The [`comb`] and [`line_refine`] modules keep 8-bit
+//! code-value boundaries and run their own 16-bit fixed point inside; the
+//! pipeline converts across their boundaries where it calls them.
 //!
 //! Everything is plain Rust over byte planes: no pointer, no operating system
 //! call beyond the thread count, no third-party runtime. A banded run writes
 //! the same bytes as a single-threaded one.
+
+#[path = "vhs_tbc/comb.rs"]
+pub mod comb;
+#[path = "vhs_tbc/line_refine.rs"]
+pub mod line_refine;
 
 use crate::disc::R;
 use crate::vhs_restore::Clip;
@@ -78,6 +101,10 @@ pub struct Settings {
     /// Drift, in code values, between the temporal reference and the current
     /// picture that still counts as a static scene.
     pub temporal_motion_limit: f64,
+    /// Separate the crosstalk the comb filter finds between adjacent lines.
+    /// A picture whose consistent crosstalk evidence stays below the backoff
+    /// fraction is carried through unchanged.
+    pub crosstalk: bool,
 }
 
 impl Default for Settings {
@@ -97,6 +124,7 @@ impl Default for Settings {
             dropout_max_run: 8,
             temporal_reference: true,
             temporal_motion_limit: 24.0,
+            crosstalk: true,
         }
     }
 }
@@ -184,6 +212,69 @@ impl Totals {
     }
 }
 
+// ------------------------------------------------------- 16-bit planes
+
+/// One internal processing plane at 16-bit precision.
+///
+/// Every stage of the restoration runs on these planes, so an intermediate
+/// value is never rounded back to a code value between stages. The sample of
+/// a code value `c` is `c << 8`: the code value sits in the high byte and the
+/// low byte carries the 1/256th precision the sub-code-value corrections
+/// need. The boundary adapters [`Plane16::from_u8`] and [`Plane16::to_u8`]
+/// convert to and from the 8-bit code values a capture stores, and the
+/// [`comb`] and [`line_refine`] modules are reached across those same
+/// adapters at their 8-bit boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plane16 {
+    /// Plane width in samples.
+    pub width: usize,
+    /// Plane height in rows.
+    pub height: usize,
+    /// The plane samples, row major, one code value at `c << 8`.
+    pub samples: Vec<u16>,
+}
+
+impl Plane16 {
+    /// The boundary adapter: one 8-bit plane into the 16-bit internal form.
+    pub fn from_u8(plane: &[u8], width: usize, height: usize) -> Self {
+        assert!(
+            plane.len() >= width * height,
+            "the plane must hold the picture"
+        );
+        Self {
+            width,
+            height,
+            samples: plane[..width * height]
+                .iter()
+                .map(|&value| (value as u16) << 8)
+                .collect(),
+        }
+    }
+
+    /// The boundary adapter: one 16-bit internal plane back to 8-bit code
+    /// values, rounded to the nearest code value and held inside the code
+    /// range.
+    pub fn to_u8(&self) -> Vec<u8> {
+        self.samples
+            .iter()
+            .map(|&sample| (((sample as u32) + 128) >> 8).min(255) as u8)
+            .collect()
+    }
+}
+
+/// The code value one 16-bit plane sample carries, at 1/256th precision.
+#[inline]
+fn sample_code(sample: u16) -> f64 {
+    sample as f64 / 256.0
+}
+
+/// Store one code value into a 16-bit plane sample, rounded to the nearest
+/// 1/256th and held inside the code range.
+#[inline]
+fn set_sample(out: &mut [u16], index: usize, code: f64) {
+    out[index] = (code * 256.0).round().clamp(0.0, 65280.0) as u16;
+}
+
 // ---------------------------------------------------------------- resampling
 
 /// Resample one line by a fractional pixel offset.
@@ -192,15 +283,18 @@ impl Totals {
 /// picture to the left. A Catmull-Rom cubic kernel is used and the samples are
 /// clamped at the line ends. An integer shift reproduces the input exactly,
 /// and a linear ramp is reproduced exactly at any shift, so the kernel adds no
-/// bias of its own.
-pub fn resample(source: &[u8], width: usize, shift: f64, out: &mut [u8]) {
+/// bias of its own. The plane is a 16-bit internal plane: the kernel runs on
+/// code values at 1/256th precision and the result keeps that precision, so
+/// a stage downstream of this one never sees a value an earlier stage rounded
+/// to a code value.
+pub fn resample(source: &[u16], width: usize, shift: f64, out: &mut [u16]) {
     assert!(out.len() >= width && !source.is_empty());
     let last = width as i64 - 1;
     for x in 0..width {
         let pos = x as f64 + shift;
         let base = pos.floor() as i64;
         let t = pos - base as f64;
-        let at = |index: i64| source[index.clamp(0, last) as usize] as f64;
+        let at = |index: i64| sample_code(source[index.clamp(0, last) as usize]);
         let p0 = at(base - 1);
         let p1 = at(base);
         let p2 = at(base + 1);
@@ -210,7 +304,7 @@ pub fn resample(source: &[u8], width: usize, shift: f64, out: &mut [u8]) {
                 + (-p0 + p2) * t
                 + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
                 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
-        out[x] = value.round().clamp(0.0, 255.0) as u8;
+        set_sample(out, x, value);
     }
 }
 
@@ -347,14 +441,17 @@ fn median(values: &mut [f64]) -> f64 {
 
 /// Measure the horizontal time-base error of one luma plane.
 ///
-/// Every line is matched against the line above it over shifts of up to
-/// `limit` pixels, with a parabolic subpixel refinement of the integer match.
-/// A step whose match margin falls below `confidence_floor` is replaced by the
-/// median of the trusted steps around it before the steps are integrated, so
-/// one untrustworthy line cannot drag the whole picture. The integrated
-/// offsets are recentred on the picture mean, which is the tape reference.
+/// The plane is a 16-bit internal plane: the match runs on the code values at
+/// 1/256th precision the plane carries, so the sub-code-value structure of the
+/// picture reaches the measurement. Every line is matched against the line
+/// above it over shifts of up to `limit` pixels, with a parabolic subpixel
+/// refinement of the integer match. A step whose match margin falls below
+/// `confidence_floor` is replaced by the median of the trusted steps around it
+/// before the steps are integrated, so one untrustworthy line cannot drag the
+/// whole picture. The integrated offsets are recentred on the picture mean,
+/// which is the tape reference.
 pub fn measure_jitter(
-    luma: &[u8],
+    luma: &[u16],
     width: usize,
     height: usize,
     limit: usize,
@@ -369,8 +466,10 @@ pub fn measure_jitter(
     if width < 8 || height < 3 {
         return measure;
     }
-    let limit = limit.clamp(1, 32);
-    // Centre every line so a brightness ramp does not read as a shift.
+    let limit = limit.max(1);
+    // Centre every line so a brightness ramp does not read as a shift. The
+    // centred values carry the 16-bit plane precision, so the match sees the
+    // sub-code-value structure of the picture.
     let mut centred = vec![0i32; width * height];
     for (y, row) in centred.chunks_mut(width).enumerate() {
         let source = &luma[y * width..(y + 1) * width];
@@ -460,16 +559,18 @@ fn chroma_corrections(shifts: &[f64], chroma_height: usize, luma_height: usize) 
 }
 
 /// Resample every row of one plane by its own correction. A banded run writes
-/// the same bytes as a single-threaded one.
+/// the same bytes as a single-threaded one. The plane is a 16-bit internal
+/// plane, so the correction keeps the 1/256th precision the resampler
+/// produces.
 fn apply_corrections(
-    plane: &[u8],
+    plane: &[u16],
     width: usize,
     height: usize,
     corrections: &[f64],
     limit: f64,
     strength: f64,
     bands: usize,
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
     parallel_rows(height, width, bands, out, &|first, last, band, base| {
         for y in first..last {
@@ -491,8 +592,8 @@ fn parallel_rows(
     rows: usize,
     stride: usize,
     bands: usize,
-    out: &mut [u8],
-    work: &(impl Fn(usize, usize, &mut [u8], usize) + Sync),
+    out: &mut [u16],
+    work: &(impl Fn(usize, usize, &mut [u16], usize) + Sync),
 ) {
     let bands = bands.clamp(1, rows.max(1)).max(1);
     if bands <= 1 || rows <= 1 {
@@ -557,16 +658,18 @@ fn gradient(plane: &[f64], width: usize, height: usize) -> Vec<f64> {
 /// Measure the horizontal delay between the chroma plane and the luma detail
 /// it carries.
 ///
-/// The luma is reduced to the chroma geometry with a 2x2 box average, both
-/// planes are reduced to zero-meaned horizontal gradients, and the delay that
-/// maximises their normalised cross-correlation is found to subpixel accuracy
-/// by a parabolic refinement of the integer peak. A flat chroma plane reads as
-/// zero delay.
+/// Both planes are 16-bit internal planes: the reduction and the gradients
+/// run on the code values at 1/256th precision the planes carry. The luma is
+/// reduced to the chroma geometry with a 2x2 box average, both planes are
+/// reduced to zero-meaned horizontal gradients, and the delay that maximises
+/// their normalised cross-correlation is found to subpixel accuracy by a
+/// parabolic refinement of the integer peak. A flat chroma plane reads as zero
+/// delay.
 pub fn measure_chroma_delay(
-    luma: &[u8],
+    luma: &[u16],
     luma_width: usize,
     luma_height: usize,
-    chroma: &[u8],
+    chroma: &[u16],
     chroma_width: usize,
     chroma_height: usize,
     limit: usize,
@@ -574,7 +677,7 @@ pub fn measure_chroma_delay(
     if luma_width < 4 || luma_height < 4 || chroma_width < 4 || chroma_height < 4 {
         return ChromaDelay::default();
     }
-    let limit = limit.clamp(1, 16);
+    let limit = limit.max(1);
     // Reduce the luma to the chroma geometry.
     let mut reduced = vec![0f64; chroma_width * chroma_height];
     for y in 0..chroma_height {
@@ -583,15 +686,15 @@ pub fn measure_chroma_delay(
             let y0 = (2 * y).min(luma_height - 1);
             let x1 = (2 * x + 1).min(luma_width - 1);
             let y1 = (2 * y + 1).min(luma_height - 1);
-            let sum = luma[y0 * luma_width + x0] as f64
-                + luma[y0 * luma_width + x1] as f64
-                + luma[y1 * luma_width + x0] as f64
-                + luma[y1 * luma_width + x1] as f64;
+            let sum = sample_code(luma[y0 * luma_width + x0])
+                + sample_code(luma[y0 * luma_width + x1])
+                + sample_code(luma[y1 * luma_width + x0])
+                + sample_code(luma[y1 * luma_width + x1]);
             reduced[y * chroma_width + x] = sum / 4.0;
         }
     }
     let gx = gradient(&reduced, chroma_width, chroma_height);
-    let chroma_f64: Vec<f64> = chroma.iter().map(|&v| v as f64).collect();
+    let chroma_f64: Vec<f64> = chroma.iter().map(|&v| sample_code(v)).collect();
     let gc = gradient(&chroma_f64, chroma_width, chroma_height);
     // Cross-correlate the two gradient fields over candidate delays.
     let span = 2 * limit + 1;
@@ -656,12 +759,12 @@ pub fn measure_chroma_delay(
 /// Resample both chroma planes by the measured delay, so the chroma sits under
 /// the luma detail it carries.
 fn apply_chroma_delay(
-    plane: &[u8],
+    plane: &[u16],
     width: usize,
     height: usize,
     delay: f64,
     bands: usize,
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
     parallel_rows(height, width, bands, out, &|first, last, band, base| {
         for y in first..last {
@@ -693,12 +796,17 @@ const HEAD_SWITCH_MIN_LINES: usize = 2;
 /// Energy multiple of the quiet floor that marks a band row.
 const HEAD_SWITCH_RATIO: f64 = 2.0;
 
-/// Mean absolute high-frequency energy of one picture row.
-fn line_energy(plane: &[u8], width: usize, y: usize) -> f64 {
+/// Mean absolute high-frequency energy of one picture row, in code values.
+/// The plane is a 16-bit internal plane; the energy is reported at code-value
+/// scale so the quiet floor and the band threshold keep their meaning.
+fn line_energy(plane: &[u16], width: usize, y: usize) -> f64 {
     let mut total = 0f64;
     for x in 1..width.saturating_sub(1) {
         let i = y * width + x;
-        total += (2.0 * plane[i] as f64 - plane[i - 1] as f64 - plane[i + 1] as f64).abs();
+        total += (2.0 * sample_code(plane[i])
+            - sample_code(plane[i - 1])
+            - sample_code(plane[i + 1]))
+            .abs();
     }
     total / (width - 2).max(1) as f64
 }
@@ -784,7 +892,7 @@ fn edge_band(
 /// A picture whose middle carries no energy at all reads as no band, because
 /// there is no quiet floor to compare against.
 pub fn detect_head_switch(
-    luma: &[u8],
+    luma: &[u16],
     width: usize,
     height: usize,
     max_lines: usize,
@@ -822,8 +930,16 @@ pub fn chroma_band(band: &Band, chroma_height: usize) -> Band {
 /// Every band row takes a smoothstep blend of the nearest clean row above and
 /// the nearest clean row below it, so the join to the clean picture has no
 /// step and no corner. A band that reaches a picture edge is extended from the
-/// clean side that exists.
-pub fn inpaint_band(plane: &[u8], width: usize, height: usize, band: &Band, out: &mut [u8]) {
+/// clean side that exists. The plane is a 16-bit internal plane: the blend
+/// runs on code values at 1/256th precision and keeps it, so the rebuilt rows
+/// carry the precision of the clean rows they were built from.
+pub fn inpaint_band(
+    plane: &[u16],
+    width: usize,
+    height: usize,
+    band: &Band,
+    out: &mut [u16],
+) {
     out.copy_from_slice(plane);
     let have_above = band.first > 0;
     let above = band.first.saturating_sub(1);
@@ -834,18 +950,18 @@ pub fn inpaint_band(plane: &[u8], width: usize, height: usize, band: &Band, out:
             let i = y * width + x;
             let value = match (have_above, have_below) {
                 (true, true) => {
-                    let a = plane[above * width + x] as f64;
-                    let b = plane[below * width + x] as f64;
+                    let a = sample_code(plane[above * width + x]);
+                    let b = sample_code(plane[below * width + x]);
                     let span = (below - above) as f64;
                     let t = ((y - above) as f64 / span).clamp(0.0, 1.0);
                     let smooth = t * t * (3.0 - 2.0 * t);
                     a + (b - a) * smooth
                 }
-                (true, false) => plane[above * width + x] as f64,
-                (false, true) => plane[below * width + x] as f64,
-                (false, false) => plane[i] as f64,
+                (true, false) => sample_code(plane[above * width + x]),
+                (false, true) => sample_code(plane[below * width + x]),
+                (false, false) => sample_code(plane[i]),
             };
-            out[i] = value.round().clamp(0.0, 255.0) as u8;
+            set_sample(out, i, value);
         }
     }
 }
@@ -890,7 +1006,7 @@ const DROPOUT_ROW_FRACTION: f64 = 0.5;
 /// samples reach [`DROPOUT_ROW_FRACTION`] of its width is reported as lost
 /// whole. A run longer than `max_run` is picture content and is left alone.
 pub fn detect_dropouts(
-    plane: &[u8],
+    plane: &[u16],
     width: usize,
     height: usize,
     threshold: f64,
@@ -914,10 +1030,10 @@ pub fn detect_dropouts(
             let lo = x.saturating_sub(half);
             let hi = (x + half + 1).min(width);
             for (slot, &value) in window[..hi - lo].iter_mut().zip(&row[lo..hi]) {
-                *slot = value as f64;
+                *slot = sample_code(value);
             }
             let med = median(&mut window[..hi - lo]);
-            let flagged = (row[x] as f64 - med).abs() > threshold;
+            let flagged = (sample_code(row[x]) - med).abs() > threshold;
             if flagged {
                 marked += 1;
                 if run_start.is_none() {
@@ -952,8 +1068,10 @@ pub fn detect_dropouts(
     found
 }
 
-/// Replace one lost whole row from the rows around it.
-fn conceal_row(plane: &[u8], width: usize, height: usize, y: usize, out: &mut [u8]) {
+/// Replace one lost whole row from the rows around it. The plane is a 16-bit
+/// internal plane; the rebuild keeps the 1/256th precision of the rows it is
+/// built from.
+fn conceal_row(plane: &[u16], width: usize, height: usize, y: usize, out: &mut [u16]) {
     let have_above = y > 0;
     let above = y.saturating_sub(1);
     let have_below = y + 1 < height;
@@ -962,30 +1080,32 @@ fn conceal_row(plane: &[u8], width: usize, height: usize, y: usize, out: &mut [u
         let i = y * width + x;
         let value = match (have_above, have_below) {
             (true, true) => {
-                let a = plane[above * width + x] as f64;
-                let b = plane[below * width + x] as f64;
+                let a = sample_code(plane[above * width + x]);
+                let b = sample_code(plane[below * width + x]);
                 (a + b) * 0.5
             }
-            (true, false) => plane[above * width + x] as f64,
-            (false, true) => plane[below * width + x] as f64,
-            (false, false) => plane[i] as f64,
+            (true, false) => sample_code(plane[above * width + x]),
+            (false, true) => sample_code(plane[below * width + x]),
+            (false, false) => sample_code(plane[i]),
         };
-        out[i] = value.round().clamp(0.0, 255.0) as u8;
+        set_sample(out, i, value);
     }
 }
 
 /// Replace one short run. Where a temporal reference is given and the scene is
 /// static around the run, the reference sample is used instead, because a
 /// dropout is random from picture to picture while the scene underneath it is
-/// not.
+/// not. The planes are 16-bit internal planes; the reference sample is copied
+/// at full precision and the interpolation keeps the 1/256th precision of the
+/// samples it is built from.
 fn conceal_run(
-    plane: &[u8],
+    plane: &[u16],
     width: usize,
     height: usize,
-    reference: Option<&[u8]>,
+    reference: Option<&[u16]>,
     motion_limit: f64,
     run: &DropoutRun,
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
     let y = run.row;
     let row = y * width;
@@ -1002,7 +1122,7 @@ fn conceal_run(
             if x >= run.first && x <= run.last {
                 continue;
             }
-            drift += (reference[row + x] as f64 - plane[row + x] as f64).abs();
+            drift += (sample_code(reference[row + x]) - sample_code(plane[row + x])).abs();
             count += 1.0;
         }
         if count > 0.0 {
@@ -1020,26 +1140,26 @@ fn conceal_run(
     for x in run.first..=run.last {
         let value = match (have_left, have_right) {
             (true, true) => {
-                let a = plane[row + run.first - 1] as f64;
-                let b = plane[row + run.last + 1] as f64;
+                let a = sample_code(plane[row + run.first - 1]);
+                let b = sample_code(plane[row + run.last + 1]);
                 let span = (run.last + 1 - (run.first - 1)) as f64;
                 let t = (x - (run.first - 1)) as f64 / span;
                 a + (b - a) * t
             }
-            (true, false) => plane[row + run.first - 1] as f64,
-            (false, true) => plane[row + run.last + 1] as f64,
+            (true, false) => sample_code(plane[row + run.first - 1]),
+            (false, true) => sample_code(plane[row + run.last + 1]),
             (false, false) => {
-                let above = y.checked_sub(1).map(|r| plane[r * width + x] as f64);
-                let below = (y + 1 < height).then(|| plane[(y + 1) * width + x] as f64);
+                let above = y.checked_sub(1).map(|r| sample_code(plane[r * width + x]));
+                let below = (y + 1 < height).then(|| sample_code(plane[(y + 1) * width + x]));
                 match (above, below) {
                     (Some(a), Some(b)) => (a + b) * 0.5,
                     (Some(a), None) => a,
                     (None, Some(b)) => b,
-                    (None, None) => plane[row + x] as f64,
+                    (None, None) => sample_code(plane[row + x]),
                 }
             }
         };
-        out[row + x] = value.round().clamp(0.0, 255.0) as u8;
+        set_sample(out, row + x, value);
     }
 }
 
@@ -1048,13 +1168,13 @@ fn conceal_run(
 /// where the scene is static there, and by interpolation across the run
 /// otherwise.
 pub fn conceal_dropouts(
-    plane: &[u8],
+    plane: &[u16],
     width: usize,
     height: usize,
     found: &Dropouts,
-    reference: Option<&[u8]>,
+    reference: Option<&[u16]>,
     motion_limit: f64,
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
     out.copy_from_slice(plane);
     for &y in &found.rows {
@@ -1070,15 +1190,18 @@ pub fn conceal_dropouts(
 
 // ---------------------------------------------------------------- engine
 
-/// How many worker bands a pass may use. Zero asks the machine.
+/// How many worker bands a pass may use. Zero asks the machine. The requested
+/// count and the core count are the caller's runtime configuration: neither
+/// carries an artificial ceiling, and the only bound is the picture itself —
+/// one band per row at most.
 fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
-        return requested.clamp(1, 64);
+        return requested.max(1);
     }
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    cores.clamp(1, 64).min(rows.max(1))
+    cores.max(1).min(rows.max(1))
 }
 
 fn rms(values: &[f64]) -> f64 {
@@ -1088,12 +1211,27 @@ fn rms(values: &[f64]) -> f64 {
     (values.iter().map(|v| v * v).sum::<f64>() / values.len() as f64).sqrt()
 }
 
+/// The field order of a clip in the refinement module's own terms.
+fn refine_field_order(order: crate::vhs_restore::FieldOrder) -> line_refine::FieldOrder {
+    match order {
+        crate::vhs_restore::FieldOrder::Progressive => line_refine::FieldOrder::Progressive,
+        crate::vhs_restore::FieldOrder::TopFieldFirst => line_refine::FieldOrder::TopFieldFirst,
+        crate::vhs_restore::FieldOrder::BottomFieldFirst => {
+            line_refine::FieldOrder::BottomFieldFirst
+        }
+        crate::vhs_restore::FieldOrder::Unknown => line_refine::FieldOrder::Unknown,
+    }
+}
+
 /// Correct one capture in place.
 ///
-/// The four stages run in the documented order over every picture. The time
-/// base and the chroma delay are measured before their stage repairs the
-/// picture and measured again afterwards, so the report carries the real
-/// before and after condition of the capture and not a claim.
+/// The stages run in the documented order over every picture, on 16-bit
+/// internal planes: the capture crosses the engine through the [`Plane16`]
+/// boundary adapters, and the [`comb`] and [`line_refine`] modules are reached
+/// across their 8-bit boundaries where they are called. The time base and the
+/// chroma delay are measured before the pass repairs the picture and measured
+/// again after every stage has run, so the report carries the real before and
+/// after condition of the capture and not a claim.
 pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
     let Some(first) = frames.first() else {
         return Err("The capture holds no pictures".into());
@@ -1114,12 +1252,17 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         ..Default::default()
     };
     let jitter_enabled = settings.jitter_limit >= 1.0 && settings.jitter_strength > 0.0;
-    let jitter_limit = settings.jitter_limit.clamp(1.0, 32.0);
-    let mut reference: Option<Vec<u8>> = None;
+    let jitter_limit = settings.jitter_limit;
+    let mut reference: Option<Vec<u16>> = None;
     let mut before = Totals::default();
     let mut after = Totals::default();
     for clip in frames.iter_mut() {
         let (cw, ch) = (clip.chroma_width(), clip.chroma_height());
+        // The boundary adapter: the 8-bit capture planes become the 16-bit
+        // internal planes every stage runs on.
+        let mut luma = Plane16::from_u8(&clip.luma, w, h);
+        let mut cb = Plane16::from_u8(&clip.cb, cw, ch);
+        let mut cr = Plane16::from_u8(&clip.cr, cw, ch);
         let mut pre = Metrics {
             luma_noise: Clip::plane_noise(&clip.luma),
             chroma_noise: (Clip::plane_noise(&clip.cb) + Clip::plane_noise(&clip.cr)) * 0.5,
@@ -1133,7 +1276,7 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         let mut band_frames = 0usize;
         if settings.head_switch {
             let (top, bottom) =
-                detect_head_switch(&clip.luma, w, h, settings.head_switch_max_lines);
+                detect_head_switch(&luma.samples, w, h, settings.head_switch_max_lines);
             let mut found: Vec<Band> = Vec::new();
             found.extend(top);
             found.extend(bottom);
@@ -1141,16 +1284,16 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
             band_rows = found.iter().map(|band| band.last + 1 - band.first).sum();
             if settings.head_switch_inpaint {
                 for band in &found {
-                    let mut plane = vec![0u8; w * h];
-                    inpaint_band(&clip.luma, w, h, band, &mut plane);
-                    clip.luma = plane;
+                    let mut plane = vec![0u16; w * h];
+                    inpaint_band(&luma.samples, w, h, band, &mut plane);
+                    luma.samples = plane;
                     let damaged = chroma_band(band, ch);
-                    let mut cb = vec![0u8; cw * ch];
-                    inpaint_band(&clip.cb, cw, ch, &damaged, &mut cb);
-                    clip.cb = cb;
-                    let mut cr = vec![0u8; cw * ch];
-                    inpaint_band(&clip.cr, cw, ch, &damaged, &mut cr);
-                    clip.cr = cr;
+                    let mut cb_plane = vec![0u16; cw * ch];
+                    inpaint_band(&cb.samples, cw, ch, &damaged, &mut cb_plane);
+                    cb.samples = cb_plane;
+                    let mut cr_plane = vec![0u16; cw * ch];
+                    inpaint_band(&cr.samples, cw, ch, &damaged, &mut cr_plane);
+                    cr.samples = cr_plane;
                 }
             }
         }
@@ -1161,7 +1304,7 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         let mut samples = 0usize;
         if settings.dropouts {
             let found = detect_dropouts(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
                 settings.dropout_threshold,
@@ -1170,9 +1313,9 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
             runs = found.runs.len();
             samples = found.runs.iter().map(|run| run.last + 1 - run.first).sum::<usize>()
                 + found.rows.len() * w;
-            let mut plane = vec![0u8; w * h];
+            let mut plane = vec![0u16; w * h];
             conceal_dropouts(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
                 &found,
@@ -1180,18 +1323,19 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 settings.temporal_motion_limit,
                 &mut plane,
             );
-            clip.luma = plane;
+            luma.samples = plane;
         }
         if settings.temporal_reference {
-            reference = Some(clip.luma.clone());
+            reference = Some(luma.samples.clone());
         }
 
-        // Stage three: the time base is measured on the cleaned picture,
-        // applied to the luma and the chroma together, and measured again so
-        // the report carries the residual rather than a claim.
+        // Stage three: the time base is measured on the cleaned picture and
+        // applied to the luma and the chroma together. The residual is
+        // measured after every stage has run, so the report carries the real
+        // after condition rather than a claim.
         if jitter_enabled {
             let measure = measure_jitter(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
                 jitter_limit.round() as usize,
@@ -1203,9 +1347,9 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 .shifts
                 .iter()
                 .fold(0.0f64, |peak, v| peak.max(v.abs()));
-            let mut plane = vec![0u8; w * h];
+            let mut plane = vec![0u16; w * h];
             apply_corrections(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
                 &measure.shifts,
@@ -1214,34 +1358,122 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 bands,
                 &mut plane,
             );
-            clip.luma = plane;
+            luma.samples = plane;
             let corrections = chroma_corrections(&measure.shifts, ch, h);
-            let mut cb = vec![0u8; cw * ch];
+            let mut cb_plane = vec![0u16; cw * ch];
             apply_corrections(
-                &clip.cb,
+                &cb.samples,
                 cw,
                 ch,
                 &corrections,
                 jitter_limit,
                 settings.jitter_strength,
                 bands,
-                &mut cb,
+                &mut cb_plane,
             );
-            clip.cb = cb;
-            let mut cr = vec![0u8; cw * ch];
+            cb.samples = cb_plane;
+            let mut cr_plane = vec![0u16; cw * ch];
             apply_corrections(
-                &clip.cr,
+                &cr.samples,
                 cw,
                 ch,
                 &corrections,
                 jitter_limit,
                 settings.jitter_strength,
                 bands,
-                &mut cr,
+                &mut cr_plane,
             );
-            clip.cr = cr;
+            cr.samples = cr_plane;
+        }
+
+        // Stage four: the chroma delay is measured against the corrected luma
+        // and removed.
+        if settings.chroma_align {
+            let delay = measure_chroma_delay(
+                &luma.samples,
+                w,
+                h,
+                &cb.samples,
+                cw,
+                ch,
+                settings.chroma_delay_limit,
+            );
+            pre.chroma_delay = delay.delay.abs();
+            let mut cb_plane = vec![0u16; cw * ch];
+            apply_chroma_delay(&cb.samples, cw, ch, delay.delay, bands, &mut cb_plane);
+            cb.samples = cb_plane;
+            let mut cr_plane = vec![0u16; cw * ch];
+            apply_chroma_delay(&cr.samples, cw, ch, delay.delay, bands, &mut cr_plane);
+            cr.samples = cr_plane;
+        }
+
+        // Stage five: the sub-line refinement removes the residual transport
+        // error on the aligned picture, carries the correction along to the
+        // chroma planes, and locks the chroma edges onto the luma detail. It
+        // runs whenever either half of it is wanted. The module keeps an 8-bit
+        // code-value boundary; the internal planes convert across it.
+        if jitter_enabled || settings.chroma_align {
+            let refine_settings = line_refine::Settings {
+                workers: settings.workers,
+                jitter_limit: settings.jitter_limit,
+                jitter_strength: settings.jitter_strength,
+                confidence_floor: settings.jitter_confidence,
+                search_limit: (settings.jitter_limit.ceil() as usize).max(1),
+                chroma_limit: settings.chroma_delay_limit,
+                chroma_lock: settings.chroma_align,
+                field_order: refine_field_order(clip.field_order),
+                ..Default::default()
+            };
+            let luma_u8 = luma.to_u8();
+            let cb_u8 = cb.to_u8();
+            let cr_u8 = cr.to_u8();
+            let refined = line_refine::refine(
+                &luma_u8,
+                w,
+                h,
+                &cb_u8,
+                &cr_u8,
+                cw,
+                ch,
+                &refine_settings,
+            );
+            luma = Plane16::from_u8(&refined.luma, w, h);
+            cb = Plane16::from_u8(&refined.cb, cw, ch);
+            cr = Plane16::from_u8(&refined.cr, cw, ch);
+        }
+
+        // Stage six: the comb separates the crosstalk the alignment exposes.
+        // A picture whose consistent crosstalk evidence stays below the
+        // backoff fraction is carried through unchanged. The module keeps an
+        // 8-bit code-value boundary; the internal planes convert across it.
+        if settings.crosstalk {
+            let comb_settings = comb::Settings {
+                workers: settings.workers,
+                ..Default::default()
+            };
+            let luma_u8 = luma.to_u8();
+            let cb_u8 = cb.to_u8();
+            let cr_u8 = cr.to_u8();
+            let separated = comb::separate_planar(
+                &luma_u8,
+                w,
+                h,
+                &cb_u8,
+                &cr_u8,
+                cw,
+                ch,
+                &comb_settings,
+            );
+            luma = Plane16::from_u8(&separated.luma, w, h);
+            cb = Plane16::from_u8(&separated.cb, cw, ch);
+            cr = Plane16::from_u8(&separated.cr, cw, ch);
+        }
+
+        // The residual is measured on the final picture, after every stage
+        // that ran, so the report carries the real after condition.
+        if jitter_enabled {
             let residual = measure_jitter(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
                 jitter_limit.round() as usize,
@@ -1254,37 +1486,24 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 .iter()
                 .fold(0.0f64, |peak, v| peak.max(v.abs()));
         }
-
-        // Stage four: the chroma delay is measured against the corrected luma
-        // and removed last.
         if settings.chroma_align {
-            let delay = measure_chroma_delay(
-                &clip.luma,
-                w,
-                h,
-                &clip.cb,
-                cw,
-                ch,
-                settings.chroma_delay_limit,
-            );
-            pre.chroma_delay = delay.delay.abs();
-            let mut cb = vec![0u8; cw * ch];
-            apply_chroma_delay(&clip.cb, cw, ch, delay.delay, bands, &mut cb);
-            clip.cb = cb;
-            let mut cr = vec![0u8; cw * ch];
-            apply_chroma_delay(&clip.cr, cw, ch, delay.delay, bands, &mut cr);
-            clip.cr = cr;
             let residual = measure_chroma_delay(
-                &clip.luma,
+                &luma.samples,
                 w,
                 h,
-                &clip.cb,
+                &cb.samples,
                 cw,
                 ch,
                 settings.chroma_delay_limit,
             );
             post.chroma_delay = residual.delay.abs();
         }
+
+        // The boundary adapter: the repaired 16-bit planes become the 8-bit
+        // code values the capture carries again.
+        clip.luma = luma.to_u8();
+        clip.cb = cb.to_u8();
+        clip.cr = cr.to_u8();
 
         post.luma_noise = Clip::plane_noise(&clip.luma);
         post.chroma_noise = (Clip::plane_noise(&clip.cb) + Clip::plane_noise(&clip.cr)) * 0.5;
@@ -1374,38 +1593,59 @@ mod tests {
         }
     }
 
+    /// The boundary adapter form of a test plane: the code values the stages
+    /// take, at 1/256th precision.
+    fn plane16(plane: &[u8]) -> Vec<u16> {
+        plane.iter().map(|&value| (value as u16) << 8).collect()
+    }
+
+    /// The 8-bit code values one 16-bit plane holds, through the production
+    /// boundary adapter.
+    fn to_u8(samples: &[u16], width: usize, height: usize) -> Vec<u8> {
+        Plane16 {
+            width,
+            height,
+            samples: samples.to_vec(),
+        }
+        .to_u8()
+    }
+
     // ------------------------------------------------------------ resampling
 
     #[test]
     fn resample_reproduces_an_integer_shift_exactly() {
         let row: Vec<u8> = (0..64).map(|x| (x * 3 + 10) as u8).collect();
-        let mut out = vec![0u8; 64];
-        resample(&row, 64, 0.0, &mut out);
-        assert_eq!(out, row, "A zero shift must be the identity");
-        resample(&row, 64, 2.0, &mut out);
+        let row16 = plane16(&row);
+        let mut out = vec![0u16; 64];
+        resample(&row16, 64, 0.0, &mut out);
+        assert_eq!(out, row16, "A zero shift must be the identity");
+        resample(&row16, 64, 2.0, &mut out);
         for x in 0..62 {
-            assert_eq!(out[x], row[x + 2], "Shift {x}");
+            assert_eq!(out[x], row16[x + 2], "Shift {x}");
         }
-        assert_eq!(out[62], row[63], "The right end clamps");
-        assert_eq!(out[63], row[63], "The right end clamps");
-        resample(&row, 64, -3.0, &mut out);
+        assert_eq!(out[62], row16[63], "The right end clamps");
+        assert_eq!(out[63], row16[63], "The right end clamps");
+        resample(&row16, 64, -3.0, &mut out);
         for x in 3..64 {
-            assert_eq!(out[x], row[x - 3], "Shift {x}");
+            assert_eq!(out[x], row16[x - 3], "Shift {x}");
         }
         for x in 0..3 {
-            assert_eq!(out[x], row[0], "The left end clamps");
+            assert_eq!(out[x], row16[0], "The left end clamps");
         }
     }
 
     #[test]
     fn resample_reproduces_a_ramp_at_a_fractional_shift() {
         // The cubic kernel reproduces a linear ramp exactly, so a half sample
-        // shift of a ramp is the ramp sampled at a half sample.
+        // shift of a ramp is the ramp sampled at a half sample. The 16-bit
+        // internal plane keeps the result at 1/256th precision, so the exact
+        // ramp values survive the shift and read back through the adapter.
         let row: Vec<u8> = (0..64).map(|x| (x * 2) as u8).collect();
-        let mut out = vec![0u8; 64];
-        resample(&row, 64, 0.5, &mut out);
+        let row16 = plane16(&row);
+        let mut out = vec![0u16; 64];
+        resample(&row16, 64, 0.5, &mut out);
         for x in 1..62 {
-            assert_eq!(out[x], (2 * x + 1) as u8, "Ramp sample {x}");
+            assert_eq!(out[x], ((2 * x + 1) as u16) << 8, "Ramp sample {x}");
         }
     }
 
@@ -1449,7 +1689,7 @@ mod tests {
                 luma[y * w + x] = row[x.saturating_sub(2)];
             }
         }
-        let measure = measure_jitter(&luma, w, h, 8, 0.05, 1);
+        let measure = measure_jitter(&plane16(&luma), w, h, 8, 0.05, 1);
         let step = measure.shifts[h / 2] - measure.shifts[h / 2 - 1];
         assert!(
             (step - 2.0).abs() < 0.75,
@@ -1465,10 +1705,11 @@ mod tests {
         let base = textured(w, h);
         // Every line from the half way down is displaced one and a half
         // samples to the right with the cubic kernel.
-        let mut luma = base.clone();
-        let mut row_buf = vec![0u8; w];
+        let base16 = plane16(&base);
+        let mut luma = base16.clone();
+        let mut row_buf = vec![0u16; w];
         for y in h / 2..h {
-            resample(&base[y * w..(y + 1) * w], w, -1.5, &mut row_buf);
+            resample(&base16[y * w..(y + 1) * w], w, -1.5, &mut row_buf);
             luma[y * w..(y + 1) * w].copy_from_slice(&row_buf);
         }
         let measure = measure_jitter(&luma, w, h, 8, 0.05, 1);
@@ -1486,15 +1727,15 @@ mod tests {
         let k = h / 2;
         // A single line displaced three samples, and that line is pure noise,
         // so its own match carries no information.
-        let mut luma = base.clone();
+        let mut luma = plane16(&base);
         for y in k..h {
             let row = &base[y * w..(y + 1) * w];
             for x in 0..w {
-                luma[y * w + x] = row[x.saturating_sub(3)];
+                luma[y * w + x] = (row[x.saturating_sub(3)] as u16) << 8;
             }
         }
         for x in 0..w {
-            luma[k * w + x] = (noise(k as u64 * 31 + x as u64) * 255.0) as u8;
+            luma[k * w + x] = ((noise(k as u64 * 31 + x as u64) * 255.0) as u8 as u16) << 8;
         }
         let measure = measure_jitter(&luma, w, h, 8, 0.05, 1);
         let peak = measure
@@ -1515,11 +1756,11 @@ mod tests {
         let (w, h) = (96, 64);
         let base = textured(w, h);
         let k = h / 2;
-        let mut luma = base.clone();
+        let mut luma = plane16(&base);
         for y in k..h {
             let row = &base[y * w..(y + 1) * w];
             for x in 0..w {
-                luma[y * w + x] = row[x.saturating_sub(3)];
+                luma[y * w + x] = (row[x.saturating_sub(3)] as u16) << 8;
             }
         }
         let measure = measure_jitter(&luma, w, h, 8, 0.05, 1);
@@ -1534,15 +1775,15 @@ mod tests {
     fn apply_corrections_removes_the_measured_jitter() {
         let (w, h) = (96, 64);
         let base = textured(w, h);
-        let mut luma = base.clone();
+        let mut luma = plane16(&base);
         for y in h / 2..h {
             let row = &base[y * w..(y + 1) * w];
             for x in 0..w {
-                luma[y * w + x] = row[x.saturating_sub(2)];
+                luma[y * w + x] = (row[x.saturating_sub(2)] as u16) << 8;
             }
         }
         let measure = measure_jitter(&luma, w, h, 8, 0.05, 1);
-        let mut fixed = vec![0u8; w * h];
+        let mut fixed = vec![0u16; w * h];
         apply_corrections(&luma, w, h, &measure.shifts, 8.0, 1.0, 1, &mut fixed);
         // A fresh measurement on the corrected picture must find little left.
         let residual = measure_jitter(&fixed, w, h, 8, 0.05, 1);
@@ -1556,10 +1797,11 @@ mod tests {
         assert!(rms < 0.5, "The correction must remove the jitter, {rms}");
         // And every line of the corrected picture must carry the same
         // structure, which is what alignment means.
-        let first = &fixed[0..w];
+        let fixed_u8 = to_u8(&fixed, w, h);
+        let first = &fixed_u8[0..w];
         for y in 1..h {
             assert!(
-                psnr(first, &fixed[y * w..(y + 1) * w]) > 30.0,
+                psnr(first, &fixed_u8[y * w..(y + 1) * w]) > 30.0,
                 "Line {y} must align with line 0"
             );
         }
@@ -1635,7 +1877,15 @@ mod tests {
         let luma = smooth_luma(w, h);
         let reduced = reduce_luma(&luma, w, h, cw, ch);
         let chroma = displaced_chroma(&reduced, cw, ch, 2.0);
-        let delay = measure_chroma_delay(&luma, w, h, &chroma, cw, ch, 4);
+        let delay = measure_chroma_delay(
+            &plane16(&luma),
+            w,
+            h,
+            &plane16(&chroma),
+            cw,
+            ch,
+            4,
+        );
         assert!(
             (delay.delay - 2.0).abs() < 0.35,
             "The delay must be recovered, got {}",
@@ -1651,7 +1901,15 @@ mod tests {
         let luma = smooth_luma(w, h);
         let reduced = reduce_luma(&luma, w, h, cw, ch);
         let chroma = displaced_chroma(&reduced, cw, ch, 1.5);
-        let delay = measure_chroma_delay(&luma, w, h, &chroma, cw, ch, 4);
+        let delay = measure_chroma_delay(
+            &plane16(&luma),
+            w,
+            h,
+            &plane16(&chroma),
+            cw,
+            ch,
+            4,
+        );
         assert!(
             (delay.delay - 1.5).abs() < 0.5,
             "The subpixel delay must be recovered, got {}",
@@ -1664,7 +1922,7 @@ mod tests {
         let (w, h) = (64, 32);
         let luma = textured(w, h);
         let chroma = vec![128u8; (w / 2) * (h / 2)];
-        let delay = measure_chroma_delay(&luma, w, h, &chroma, w / 2, h / 2, 4);
+        let delay = measure_chroma_delay(&plane16(&luma), w, h, &plane16(&chroma), w / 2, h / 2, 4);
         assert_eq!(delay.delay, 0.0, "A flat chroma carries no delay");
         assert_eq!(delay.confidence, 0.0);
     }
@@ -1676,10 +1934,33 @@ mod tests {
         let luma = smooth_luma(w, h);
         let reduced = reduce_luma(&luma, w, h, cw, ch);
         let chroma = displaced_chroma(&reduced, cw, ch, 2.0);
-        let delay = measure_chroma_delay(&luma, w, h, &chroma, cw, ch, 4);
-        let mut aligned = vec![0u8; cw * ch];
-        apply_chroma_delay(&chroma, cw, ch, delay.delay, 1, &mut aligned);
-        let residual = measure_chroma_delay(&luma, w, h, &aligned, cw, ch, 4);
+        let delay = measure_chroma_delay(
+            &plane16(&luma),
+            w,
+            h,
+            &plane16(&chroma),
+            cw,
+            ch,
+            4,
+        );
+        let mut aligned = vec![0u16; cw * ch];
+        apply_chroma_delay(
+            &plane16(&chroma),
+            cw,
+            ch,
+            delay.delay,
+            1,
+            &mut aligned,
+        );
+        let residual = measure_chroma_delay(
+            &plane16(&luma),
+            w,
+            h,
+            &aligned,
+            cw,
+            ch,
+            4,
+        );
         assert!(
             residual.delay.abs() < 0.4,
             "Alignment must remove the delay, got {}",
@@ -1711,7 +1992,7 @@ mod tests {
         let mut luma = textured(w, h);
         damage_band(&mut luma, w, h, true, 5, 11);
         damage_band(&mut luma, w, h, false, 5, 977);
-        let (top, bottom) = detect_head_switch(&luma, w, h, 16);
+        let (top, bottom) = detect_head_switch(&plane16(&luma), w, h, 16);
         let top = top.expect("The top band must be found");
         let bottom = bottom.expect("The bottom band must be found");
         assert!(top.first <= 1, "The top band must reach the edge, {top:?}");
@@ -1725,7 +2006,7 @@ mod tests {
         let (w, h) = (96, 64);
         let mut luma = textured(w, h);
         damage_band(&mut luma, w, h, true, 5, 11);
-        let (top, bottom) = detect_head_switch(&luma, w, h, 16);
+        let (top, bottom) = detect_head_switch(&plane16(&luma), w, h, 16);
         assert!(top.is_some(), "The damaged edge must be found");
         assert!(bottom.is_none(), "The clean edge must read as clean");
     }
@@ -1734,7 +2015,7 @@ mod tests {
     fn detect_head_switch_ignores_a_clean_picture() {
         let (w, h) = (96, 64);
         let luma = textured(w, h);
-        let (top, bottom) = detect_head_switch(&luma, w, h, 16);
+        let (top, bottom) = detect_head_switch(&plane16(&luma), w, h, 16);
         assert!(top.is_none(), "A clean picture has no top band");
         assert!(bottom.is_none(), "A clean picture has no bottom band");
     }
@@ -1747,14 +2028,19 @@ mod tests {
             .flat_map(|y| (0..w).map(move |x| (4 * y + 2 * x) as u8))
             .collect();
         let band = Band { first: 10, last: 14 };
-        let mut out = vec![0u8; w * h];
-        inpaint_band(&plane, w, h, &band, &mut out);
+        let mut out = vec![0u16; w * h];
+        inpaint_band(&plane16(&plane), w, h, &band, &mut out);
+        let out_u8 = to_u8(&out, w, h);
         // The clean rows are kept exactly.
         for y in 0..h {
             if band.first <= y && y <= band.last {
                 continue;
             }
-            assert_eq!(out[y * w..(y + 1) * w], plane[y * w..(y + 1) * w], "Row {y}");
+            assert_eq!(
+                out_u8[y * w..(y + 1) * w],
+                plane[y * w..(y + 1) * w],
+                "Row {y}"
+            );
         }
         // The band rows sit between the two clean rows beside them and rise
         // smoothly across the band.
@@ -1763,7 +2049,7 @@ mod tests {
             let below = plane[15 * w + x] as i32;
             let mut previous = above;
             for y in band.first..=band.last {
-                let value = out[y * w + x] as i32;
+                let value = out_u8[y * w + x] as i32;
                 assert!(value > above && value < below, "Band row {y} at {x}");
                 assert!(value >= previous, "The blend must rise, row {y} at {x}");
                 previous = value;
@@ -1778,15 +2064,16 @@ mod tests {
             .flat_map(|y| (0..w).map(move |x| (4 * y + 2 * x) as u8))
             .collect();
         let band = Band { first: 0, last: 4 };
-        let mut out = vec![0u8; w * h];
-        inpaint_band(&plane, w, h, &band, &mut out);
+        let mut out = vec![0u16; w * h];
+        inpaint_band(&plane16(&plane), w, h, &band, &mut out);
+        let out_u8 = to_u8(&out, w, h);
         // A band at the edge has no clean row above, so every band row takes
         // the first clean row below it.
         for y in 0..=4 {
-            assert_eq!(out[y * w..(y + 1) * w], plane[5 * w..6 * w], "Row {y}");
+            assert_eq!(out_u8[y * w..(y + 1) * w], plane[5 * w..6 * w], "Row {y}");
         }
         for y in 5..h {
-            assert_eq!(out[y * w..(y + 1) * w], plane[y * w..(y + 1) * w], "Row {y}");
+            assert_eq!(out_u8[y * w..(y + 1) * w], plane[y * w..(y + 1) * w], "Row {y}");
         }
     }
 
@@ -1799,8 +2086,9 @@ mod tests {
         let band = Band { first: 0, last: 5 };
         let mut damaged = plane.clone();
         damage_band(&mut damaged, w, h, true, 6, 5);
-        let mut repaired = vec![0u8; w * h];
-        inpaint_band(&damaged, w, h, &band, &mut repaired);
+        let mut repaired = vec![0u16; w * h];
+        inpaint_band(&plane16(&damaged), w, h, &band, &mut repaired);
+        let repaired = to_u8(&repaired, w, h);
         assert!(
             psnr(&plane, &repaired) > psnr(&plane, &damaged),
             "The rebuild must beat the damage, {} against {}",
@@ -1833,7 +2121,7 @@ mod tests {
             plane[(h / 2) * w + x] = 0;
         }
         plane[(h / 4) * w + 40] = 255;
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
         assert_eq!(found.runs.len(), 2, "Both losses must be found, {found:?}");
         assert!(
             found.runs.contains(&DropoutRun { row: h / 2, first: 20, last: 22 }),
@@ -1857,7 +2145,7 @@ mod tests {
         for x in 20..40 {
             plane[y * w + x] = 0;
         }
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
         assert!(found.runs.is_empty(), "Content is not a dropout, {found:?}");
         assert!(found.rows.is_empty(), "Content is not a lost row, {found:?}");
     }
@@ -1870,7 +2158,7 @@ mod tests {
         for x in 0..w {
             plane[y * w + x] = (noise(y as u64 * 131 + x as u64) * 255.0) as u8;
         }
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
         assert!(found.rows.contains(&y), "The lost row must be found, {found:?}");
     }
 
@@ -1878,7 +2166,7 @@ mod tests {
     fn detect_dropouts_ignores_a_clean_picture() {
         let (w, h) = (64, 32);
         let plane = bars(w, h);
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
         assert!(found.runs.is_empty(), "A clean picture, {found:?}");
         assert!(found.rows.is_empty(), "A clean picture, {found:?}");
     }
@@ -1891,19 +2179,20 @@ mod tests {
         for x in 20..23 {
             plane[y * w + x] = 0;
         }
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
-        let mut out = vec![0u8; w * h];
-        conceal_dropouts(&plane, w, h, &found, None, 24.0, &mut out);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
+        let mut out = vec![0u16; w * h];
+        conceal_dropouts(&plane16(&plane), w, h, &found, None, 24.0, &mut out);
+        let out_u8 = to_u8(&out, w, h);
         // Both samples beside the run carry the bar value, so the interpolation
         // restores it across the run.
         for x in 20..23 {
-            assert_eq!(out[y * w + x], 60, "Sample {x}");
+            assert_eq!(out_u8[y * w + x], 60, "Sample {x}");
         }
         for x in 0..w {
             if (20..23).contains(&x) {
                 continue;
             }
-            assert_eq!(out[y * w + x], plane[y * w + x], "Sample {x}");
+            assert_eq!(out_u8[y * w + x], plane[y * w + x], "Sample {x}");
         }
     }
 
@@ -1937,14 +2226,23 @@ mod tests {
             runs: vec![run],
             rows: Vec::new(),
         };
-        let mut out = vec![0u8; w * 16];
+        let mut out = vec![0u16; w * 16];
         // The reference is the clean picture, so the scene is static and the
         // reference carries the true content under the run: the hard edge
         // survives instead of being smeared across it.
-        conceal_dropouts(&damaged, w, 16, &found, Some(&clean), 24.0, &mut out);
-        assert_eq!(out[y * w + 15], 0, "The temporal reference must win");
-        assert_eq!(out[y * w + 16], 200, "The temporal reference must win");
-        assert_eq!(out[y * w + 17], 200, "The temporal reference must win");
+        conceal_dropouts(
+            &plane16(&damaged),
+            w,
+            16,
+            &found,
+            Some(&plane16(&clean)),
+            24.0,
+            &mut out,
+        );
+        let out_u8 = to_u8(&out, w, 16);
+        assert_eq!(out_u8[y * w + 15], 0, "The temporal reference must win");
+        assert_eq!(out_u8[y * w + 16], 200, "The temporal reference must win");
+        assert_eq!(out_u8[y * w + 17], 200, "The temporal reference must win");
     }
 
     #[test]
@@ -1961,13 +2259,22 @@ mod tests {
             runs: vec![run],
             rows: Vec::new(),
         };
-        let mut out = vec![0u8; w * 16];
-        conceal_dropouts(&damaged, w, 16, &found, Some(&moved), 24.0, &mut out);
+        let mut out = vec![0u16; w * 16];
+        conceal_dropouts(
+            &plane16(&damaged),
+            w,
+            16,
+            &found,
+            Some(&plane16(&moved)),
+            24.0,
+            &mut out,
+        );
+        let out_u8 = to_u8(&out, w, 16);
         // Interpolation between the sample before the run (0) and the sample
         // after it (200).
-        assert_eq!(out[y * w + 15], 50, "The fallback must interpolate");
-        assert_eq!(out[y * w + 16], 100, "The fallback must interpolate");
-        assert_eq!(out[y * w + 17], 150, "The fallback must interpolate");
+        assert_eq!(out_u8[y * w + 15], 50, "The fallback must interpolate");
+        assert_eq!(out_u8[y * w + 16], 100, "The fallback must interpolate");
+        assert_eq!(out_u8[y * w + 17], 150, "The fallback must interpolate");
     }
 
     #[test]
@@ -1982,17 +2289,18 @@ mod tests {
         for x in 0..w {
             plane[y * w + x] = (noise(y as u64 * 131 + x as u64) * 255.0) as u8;
         }
-        let found = detect_dropouts(&plane, w, h, 48.0, 8);
+        let found = detect_dropouts(&plane16(&plane), w, h, 48.0, 8);
         assert!(found.rows.contains(&y));
-        let mut out = vec![0u8; w * h];
-        conceal_dropouts(&plane, w, h, &found, None, 24.0, &mut out);
+        let mut out = vec![0u16; w * h];
+        conceal_dropouts(&plane16(&plane), w, h, &found, None, 24.0, &mut out);
+        let out_u8 = to_u8(&out, w, h);
         // The lost row is rebuilt from the rows around it, which both carry
         // the same ramp, so the ramp is restored.
         for x in 0..w {
             assert!(
-                (out[y * w + x] as i32 - true_row[x] as i32).abs() <= 1,
+                (out_u8[y * w + x] as i32 - true_row[x] as i32).abs() <= 1,
                 "Row sample {x} must be rebuilt, got {}",
-                out[y * w + x]
+                out_u8[y * w + x]
             );
         }
     }
@@ -2139,6 +2447,7 @@ mod tests {
             jitter_limit: 0.0,
             chroma_align: false,
             temporal_reference: false,
+            crosstalk: false,
             ..Default::default()
         };
         let mut clip = degraded(96, 64);
@@ -2166,6 +2475,7 @@ mod tests {
             dropouts: false,
             jitter_limit: 0.0,
             chroma_align: false,
+            crosstalk: false,
             ..Default::default()
         };
         let mut clip = degraded(96, 64);

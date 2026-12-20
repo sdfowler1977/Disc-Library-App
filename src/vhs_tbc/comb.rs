@@ -265,15 +265,18 @@ fn evidence_pass(
     (count, sum)
 }
 
-/// The number of worker bands the plane passes use.
+/// The number of worker bands the plane passes use. Zero asks the machine. The
+/// requested count and the core count are the caller's runtime configuration:
+/// neither carries an artificial ceiling, and the only bound is the picture
+/// itself — one band per row at most.
 fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
-        return requested.clamp(1, 64);
+        return requested.max(1);
     }
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    cores.clamp(1, 64).min(rows.max(1))
+    cores.max(1).min(rows.max(1))
 }
 
 /// Separate the rows `[first, last)` of one plane into the band slice of the
