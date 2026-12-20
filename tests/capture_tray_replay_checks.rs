@@ -284,7 +284,7 @@ fn a_step_down_mid_stream_keeps_the_buffer_and_the_feed_alive() {
 #[test]
 fn the_owner_queue_and_the_tray_parity_hold_together() {
     let directory = scratch_directory("owner-queue");
-    let mut controller = TrayReplayController::new(CaptureMode::Advanced);
+    let mut controller = TrayReplayController::new(CaptureMode::Professional);
     controller.show_tray().expect("the tray shows");
     assert!(controller.tray_shown());
     controller.set_save_directory(directory.path().to_path_buf());

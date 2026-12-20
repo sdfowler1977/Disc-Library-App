@@ -991,7 +991,7 @@ impl StudioSink {
             writer: Some(writer),
             encoder,
             clip: Some(InstantClip::new(
-                CaptureMode::Advanced,
+                CaptureMode::Professional,
                 geometry.width,
                 geometry.height,
                 geometry.fps,

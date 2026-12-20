@@ -176,21 +176,21 @@ mod tests {
         let dir = scratch("saved");
         // The configuration record and three pictures: a key frame that opens
         // the window and the differences that follow it.
-        let mut clip = InstantClip::new(CaptureMode::Advanced, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
+        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
         clip.push_picture(0, &sample(5), true).expect("the picture is kept");
         clip.push_picture(40, &sample(1), false)
             .expect("the difference is kept");
         clip.push_picture(80, &sample(1), false)
             .expect("the difference is kept");
         let held = clip.window();
-        assert_eq!(held.mode, CaptureMode::Advanced);
+        assert_eq!(held.mode, CaptureMode::Professional);
         assert_eq!(held.packet_count, 4);
         assert!(held.starts_at_keyframe);
 
         let target = dir.join("clip.mp4");
         let receipt = clip.save(&target, "Clip").expect("the clip is saved");
         assert!(target.is_file());
-        assert_eq!(receipt.mode, CaptureMode::Advanced);
+        assert_eq!(receipt.mode, CaptureMode::Professional);
         assert_eq!(receipt.packet_count, 4);
         assert_eq!(receipt.video_packet_count, 3);
         assert!(receipt.starts_at_keyframe);

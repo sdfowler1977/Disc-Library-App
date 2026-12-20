@@ -1402,7 +1402,7 @@ mod tests {
     #[test]
     fn the_tray_menu_dispatches_every_entry() {
         let directory = scratch_directory("menu-dispatch");
-        let mut controller = TrayReplayController::new(CaptureMode::Advanced);
+        let mut controller = TrayReplayController::new(CaptureMode::Professional);
         controller.set_save_directory(directory.path().to_path_buf());
         assert_eq!(controller.save_directory(), Some(directory.path()));
 
@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn the_status_snapshot_reports_the_live_state() {
-        let mut controller = TrayReplayController::new(CaptureMode::Advanced);
+        let mut controller = TrayReplayController::new(CaptureMode::Professional);
         controller.start_feed();
         controller
             .ingest(packet(PacketKind::KeyFrame, 0, 32))
@@ -1507,7 +1507,7 @@ mod tests {
         controller.observe_frame(FrameObservation::new(66, 120, 33, false));
         controller.observe_frame(FrameObservation::new(99, 120, 33, false));
         let status = controller.status();
-        assert_eq!(status.mode, CaptureMode::Advanced);
+        assert_eq!(status.mode, CaptureMode::Professional);
         assert_eq!(status.feed, FeedState::Running);
         assert_eq!(status.tier, EncodeTier::Reduced);
         assert_eq!(status.retention_ms, MIN_RETENTION_MS);
