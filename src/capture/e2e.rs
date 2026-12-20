@@ -551,8 +551,9 @@ fn run_basic(
         if let Some(frame) = held {
             let window = u64::from(options.silent_seconds.max(1)) * u64::from(fps.max(1));
             for _ in 0..window {
-                let chunk = sound.chunk(index as usize, fps);
-                stopped = run.step(&frame, chunk.as_ref(), &target_file)?;
+                // Tail holds the last picture with silence (None) so real decoded audio
+                // past max_frames does not mask the hands-free silence stop window.
+                stopped = run.step(&frame, None, &target_file)?;
                 index += 1;
                 if stopped {
                     break;
