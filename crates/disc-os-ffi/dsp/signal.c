@@ -22,6 +22,32 @@ static int run_request(const DiscSignalRequest *request,
                                (uint16_t *)output->buf.data);
 }
 
+static int run_convolve(const DiscSignalArg *args) {
+    if (!args || !args[0].buf.data || !args[1].buf.data ||
+        !args[2].buf.data || !args[3].buf.data ||
+        args[0].buf.bytes != (int32_t)sizeof(DiscSignalRequest)) return -1;
+    const DiscSignalRequest *r = (const DiscSignalRequest *)args[0].buf.data;
+    uint64_t pixels = (uint64_t)r->width * r->height;
+    if (!pixels || !r->scale || !r->reserved ||
+        pixels > 0x1fffffffu ||
+        r->scale > 0x1fffffffu / pixels ||
+        r->reserved > 0x1fffffffu / pixels ||
+        r->scale > 0x1fffffffu / 9u ||
+        r->reserved > 0x1fffffffu / ((uint64_t)r->scale * 9u)) return -1;
+    uint64_t input = pixels * r->scale;
+    uint64_t output = pixels * r->reserved;
+    uint64_t weights = (uint64_t)r->scale * r->reserved * 9u;
+    if (
+        input > 0x1fffffffu || output > 0x1fffffffu ||
+        weights > 0x1fffffffu ||
+        args[1].buf.bytes != (int32_t)(input * 4u) ||
+        args[2].buf.bytes != (int32_t)(weights * 4u) ||
+        args[3].buf.bytes != (int32_t)(output * 4u)) return -1;
+    return disc_signal_convolve(r, (const float *)args[1].buf.data,
+                                (const float *)args[2].buf.data,
+                                (float *)args[3].buf.data);
+}
+
 int disc_signal_skel_open(const char *name, uint64_t *handle) {
     if (!name || !handle) return -1;
     *handle = 1;
@@ -62,6 +88,7 @@ static int run_queue(DiscSignalArg *args) {
     return status;
 }
 
+__attribute__((visibility("default")))
 int disc_signal_skel_handle_invoke(uint64_t handle, uint32_t scalars,
                                    DiscSignalArg *args) {
     if (!args) return -1;
@@ -75,5 +102,6 @@ int disc_signal_skel_handle_invoke(uint64_t handle, uint32_t scalars,
     if (handle == 0 && scalars == 0x01000010u)
         return disc_signal_skel_close(args[0].handle);
     if (handle == 1 && scalars == 0x03020100u) return run_queue(args);
+    if (handle == 1 && scalars == 0x04030100u) return run_convolve(args);
     return disc_signal_skel_invoke(handle, scalars, args);
 }

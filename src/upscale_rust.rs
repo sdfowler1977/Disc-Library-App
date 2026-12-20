@@ -326,11 +326,6 @@ fn horizontal_row(src: &[u8], sw: usize, row: usize, xt: &Axis, dw: usize) -> Ve
 /// specks while keeping edges sharp, which a blur would soften before an
 /// enlargement. Borders clamp, so no edge handling is invented.
 pub fn denoise(frame: &[u8], w: usize, h: usize) -> R<Vec<u8>> {
-    if sr_engine::filter_requested() {
-        if let Ok(filtered) = sr_engine::filter_rgb24(frame, w, h, 1) {
-            return Ok(filtered);
-        }
-    }
     let mut out = vec![0u8; frame.len()];
     // The worker count follows the cores the machine has and the resident
     // memory the policy allows, measured against the band one worker holds.
@@ -571,6 +566,7 @@ const TEMPORAL_STRENGTH: f32 = 0.75;
 /// product's own upscaler, and a failed model falls back to the software
 /// baseline; `describe` says what happened truthfully.
 pub struct Engine {
+    enlargement_backend: Option<String>,
     plan: Plan,
     backend: Option<AiBackend>,
     model: Option<sr_engine::SrModel>,
@@ -586,6 +582,7 @@ pub struct Engine {
     execution: sr_engine::Execution,
     /// The difference the measured execution paths showed on the probe.
     deviation: f32,
+    grain_mode: crate::denoise_grain::Mode,
 }
 
 impl Engine {
@@ -630,14 +627,20 @@ impl Engine {
             sharpen,
             route,
             note: String::new(),
+            enlargement_backend: None,
             os_accel: disc_os_ffi::accel::summary(),
             temporal: sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH),
             execution,
             deviation,
+            grain_mode: crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode())?,
         })
     }
 
     /// The configured route.
+    pub fn enlargement_backend(&self) -> Option<&str> {
+        self.enlargement_backend.as_deref()
+    }
+
     pub fn route(&self) -> Route {
         self.route
     }
@@ -662,6 +665,7 @@ impl Engine {
             rgb.to_vec()
         };
         let mut out = self.upscale_raw(&frame)?;
+        crate::denoise_grain::process_rgb24(self.plan.ow, self.plan.oh, &mut out, self.grain_mode)?;
         // The temporal accumulator folds the frame into the one it carried
         // forward, so the flicker of a sequence is taken out while the
         // detail of this frame is kept.
@@ -680,43 +684,36 @@ impl Engine {
     /// what actually happened.
     fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
         self.note.clear();
+        self.enlargement_backend = None;
         if let Some(model) = &self.model {
-            let scaled = match self.execution {
-                sr_engine::Execution::Float => model.upscale_rgb24(
-                    frame,
-                    self.plan.sw,
-                    self.plan.sh,
-                    self.plan.ow,
-                    self.plan.oh,
-                ),
-                sr_engine::Execution::Integer => model.upscale_rgb24_int8(
-                    frame,
-                    self.plan.sw,
-                    self.plan.sh,
-                    self.plan.ow,
-                    self.plan.oh,
-                ),
-            };
+            let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
+                .map(|(pixels, receipt)| {
+                    self.note = format!("model backend {:?}{}: {} device operators, {} CPU operators", receipt.backend, if receipt.device_dispatches > 0 && receipt.cpu_dispatches > 0 { " + CPU (mixed)" } else { "" }, receipt.device_dispatches, receipt.cpu_dispatches);
+                    if !receipt.errors.is_empty() {
+                        self.note.push_str(&format!("; model accelerator fell back to CPU: {}", receipt.errors.join("; ")));
+                    }
+                    pixels
+                });
             match scaled {
                 Ok(out) => {
-                    self.note.clear();
                     return Ok(out);
                 }
                 Err(e) => {
-                    self.note = format!("The built-in model failed: {e}");
+                    return Err(format!("The built-in model failed: {e}"));
                 }
             }
         }
-        if sr_engine::filter_requested()
-            && self.plan.ow == self.plan.sw.saturating_mul(2)
+        if self.plan.ow == self.plan.sw.saturating_mul(2)
             && self.plan.oh == self.plan.sh.saturating_mul(2)
         {
-            if let Ok((filtered, backend)) = sr_engine::filter_rgb24_report(frame, self.plan.sw, self.plan.sh, 2) {
-                if !self.note.is_empty() {
-                    self.note.push_str("; ");
+            match sr_engine::hardware_upscale_rgb24_report(frame, self.plan.sw, self.plan.sh) {
+                Ok(Some((filtered, backend))) => {
+                    self.note = format!("2x enlargement ran on {backend}");
+                    self.enlargement_backend = Some(backend);
+                    return Ok(filtered);
                 }
-                self.note.push_str(&format!("fixed compute filter ran on {backend}"));
-                return Ok(filtered);
+                Ok(None) => {}
+                Err(error) => self.note = format!("hardware enlargement failed: {error}"),
             }
         }
         let output = resample(frame, &self.plan)?;
@@ -730,8 +727,8 @@ impl Engine {
     /// backend command, any fallback that happened, the optional filters and
     /// what the OS exposes.
     pub fn describe(&self) -> String {
-        let route = if self.note.contains("fixed compute filter ran on") {
-            "fixed compute filter".to_owned()
+        let route = if self.enlargement_backend.is_some() {
+            "hardware enlargement".to_owned()
         } else { match self.route {
             Route::AiBackend => match &self.backend {
                 Some(backend) => format!("AI backend ({})", backend.command()),
@@ -1194,6 +1191,11 @@ mod tests {
         let mut engine = Engine::open("", Some(&path), plan, false, false).unwrap();
         assert_eq!(engine.route(), Route::Model);
         let out = engine.upscale_frame(&frame).unwrap();
+        let file_input = dir.join("model-input.rgb");
+        let file_output = dir.join("model-output.rgb");
+        fs::write(&file_input, &frame).unwrap();
+        run_file(&file_input, &file_output, plan, "", Some(&path), false, false).unwrap();
+        assert_eq!(fs::read(&file_output).unwrap(), out, "file route changed loaded model pixels");
         assert_eq!(out.len(), 4 * 4 * 3);
         // The top-left 2x2 block must match pixel (0,0) = (10,20,30).
         assert_eq!(&out[0..3], &[10, 20, 30]);
@@ -1211,8 +1213,16 @@ mod tests {
         assert_eq!(engine.plan(), plan);
         let out = engine.upscale_frame(&frame).unwrap();
         assert_eq!(out.len(), plan.out_bytes());
+        if engine.enlargement_backend().is_none() {
+            assert_eq!(out, resample(&frame, &plan).unwrap(), "CPU upscale pixels changed");
+        }
         let text = engine.describe();
-        assert!(text.contains("software baseline"), "{text}");
+        if let Some(backend) = engine.enlargement_backend() {
+            assert!(matches!(backend, "gpu" | "npu" | "dsp"));
+            assert!(text.contains(&format!("2x enlargement ran on {backend}")), "{text}");
+        } else {
+            assert!(text.contains("software baseline"), "{text}");
+        }
         assert!(text.contains("16x12 -> 32x24"), "{text}");
         // The OS accelerator discovery is part of the honest report.
         assert!(text.contains(&disc_os_ffi::accel::summary()), "{text}");
@@ -1258,7 +1268,8 @@ mod tests {
         fs::write(&input, &blob).unwrap();
         let plan = Plan { sw: 8, sh: 6, ow: 16, oh: 12 };
         let report = run_file(&input, &output, plan, "", None, false, false).unwrap();
-        assert!(report.contains("software baseline"), "{report}");
+        assert!(report.contains("software baseline") ||
+            ["gpu", "npu", "dsp"].iter().any(|backend| report.contains(&format!("2x enlargement ran on {backend}"))), "{report}");
         let out = fs::read(&output).unwrap();
         assert_eq!(out.len(), 2 * 16 * 12 * 3);
         for pixel in out.chunks_exact(3) {

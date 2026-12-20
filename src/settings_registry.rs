@@ -735,6 +735,9 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None, SettingValue::Int(16), Rule::NonNegative, BOTH_MODES, 2),
         descriptor("accelerator_budget_ms", "Picture frame budget", ValueType::Float,
             Unit::None, SettingValue::Float(16.667), Rule::Positive, BOTH_MODES, 2),
+        descriptor("denoise_grain.mode", "Grain handling", ValueType::Text,
+            Unit::Choice, SettingValue::Text("off".into()),
+            Rule::Choice(&["off", "remove", "preserve", "synthesize"]), BOTH_MODES, 2),
         // The registry itself.
         descriptor(
             MODE_KEY,

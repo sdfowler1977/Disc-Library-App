@@ -191,16 +191,52 @@ pub(super) fn compile(
     height: u32,
     scale: u32,
 ) -> Result<CompiledGraph, String> {
-    if d3d_device.is_null() || width == 0 || height == 0 || !matches!(scale, 1 | 2) {
+    compile_inner(d3d_device, width, height, 1, scale * scale, scale, false)
+}
+
+pub(super) fn compile_convolution(
+    d3d_device: Raw,
+    width: u32,
+    height: u32,
+    input_channels: u32,
+    output_channels: u32,
+) -> Result<CompiledGraph, String> {
+    compile_inner(
+        d3d_device,
+        width,
+        height,
+        input_channels,
+        output_channels,
+        1,
+        true,
+    )
+}
+
+fn compile_inner(
+    d3d_device: Raw,
+    width: u32,
+    height: u32,
+    input_channels: u32,
+    output_channels: u32,
+    scale: u32,
+    learned: bool,
+) -> Result<CompiledGraph, String> {
+    if d3d_device.is_null()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || !matches!(scale, 1 | 2)
+    {
         return Err("invalid DirectML graph inputs".into());
     }
     let out_width = width.checked_mul(scale).ok_or("output width overflow")?;
     let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
-    let channels = scale * scale;
-    let input_shape = [1, 1, height, width];
-    let filter_shape = [channels, 1, 3, 3];
+    let channels = output_channels;
+    let input_shape = [1, input_channels, height, width];
+    let filter_shape = [channels, input_channels, 3, 3];
     let conv_shape = [1, channels, height, width];
-    let output_shape = [1, 1, out_height, out_width];
+    let output_shape = [1, if learned { channels } else { 1 }, out_height, out_width];
     let input_buf = tensor(&input_shape)?;
     let filter_buf = tensor(&filter_shape)?;
     let conv_buf = tensor(&conv_shape)?;
@@ -243,7 +279,7 @@ pub(super) fn compile(
         end_padding: padding.as_ptr(),
         output_padding: zero.as_ptr(),
         group_count: 1,
-        activation: &relu,
+        activation: if learned { null() } else { &relu },
     };
     let conv_desc = Operator {
         kind: 53,
@@ -280,10 +316,19 @@ pub(super) fn compile(
         unsafe { core::mem::transmute(create) };
     let mut dml_device = null_mut();
     // SAFETY: The caller supplies a live ID3D12Device and the output pointer is writable.
-    let hr = unsafe { create(d3d_device, 0, 0x6200, &IID_DEVICE, &mut dml_device) };
+    let mut hr = unsafe { create(d3d_device, 0, 0x6200, &IID_DEVICE, &mut dml_device) };
+    if hr < 0 || dml_device.is_null() {
+        // SAFETY: A failed COM creation may still return a partial interface.
+        unsafe { release(dml_device) };
+        dml_device = null_mut();
+        // The convolution graph uses operators available from feature level 1_0.
+        // SAFETY: The same live D3D12 device and writable output are used.
+        hr = unsafe { create(d3d_device, 0, 0x1000, &IID_DEVICE, &mut dml_device) };
+    }
     if hr < 0 || dml_device.is_null() {
         // SAFETY: `library` is owned by this function on this error path.
         unsafe {
+            release(dml_device);
             FreeLibrary(library);
         }
         return Err(format!("DirectML device creation failed: {hr:#x}"));
@@ -421,27 +466,29 @@ pub(super) fn compile(
         }
         return Err(format!("DirectML graph compilation failed: {hr:#x}"));
     }
-    let mut filters = Vec::with_capacity((channels * 9) as usize);
-    for phase in 0..channels {
-        let x = phase % scale;
-        let y = phase / scale;
-        let horizontal: [f32; 3] = if scale == 1 {
-            [0.125, 0.75, 0.125]
-        } else if x == 0 {
-            [0.25, 0.75, 0.0]
-        } else {
-            [0.0, 0.75, 0.25]
-        };
-        let vertical: [f32; 3] = if scale == 1 {
-            [0.125, 0.75, 0.125]
-        } else if y == 0 {
-            [0.25, 0.75, 0.0]
-        } else {
-            [0.0, 0.75, 0.25]
-        };
-        for row in vertical {
-            for col in horizontal {
-                filters.push(super::half::to_f16(row * col));
+    let mut filters = Vec::new();
+    if !learned {
+        for phase in 0..channels {
+            let x = phase % scale;
+            let y = phase / scale;
+            let horizontal: [f32; 3] = if scale == 1 {
+                [0.125, 0.75, 0.125]
+            } else if x == 0 {
+                [0.25, 0.75, 0.0]
+            } else {
+                [0.0, 0.75, 0.25]
+            };
+            let vertical: [f32; 3] = if scale == 1 {
+                [0.125, 0.75, 0.125]
+            } else if y == 0 {
+                [0.25, 0.75, 0.0]
+            } else {
+                [0.0, 0.75, 0.25]
+            };
+            for row in vertical {
+                for col in horizontal {
+                    filters.push(super::half::to_f16(row * col));
+                }
             }
         }
     }

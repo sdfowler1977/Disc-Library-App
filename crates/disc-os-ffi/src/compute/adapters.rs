@@ -295,11 +295,18 @@ fn scan(npu: bool) -> Result<(Vec<String>, Option<(String, Com, u32)>), String> 
                 descriptions.push(description.clone());
             }
             let lower = description.to_ascii_lowercase();
+            let graphics = attribute(&adapter, &GRAPHICS);
+            let gpu_type = attribute(&adapter, &GPU);
             let matches = if npu {
-                (attribute(&adapter, &COMPUTE) || attribute(&adapter, &NPU))
-                    && (lower.contains("hexagon") || lower.contains("qcom0d0a"))
+                !graphics
+                    && !gpu_type
+                    && (attribute(&adapter, &NPU)
+                        || (attribute(&adapter, &CORE)
+                            && attribute(&adapter, &ML)
+                            && attribute(&adapter, &COMPUTE)
+                            && (lower.contains("hexagon") || lower.contains("qcom0d0a"))))
             } else {
-                attribute(&adapter, &GPU) && lower.contains("adreno")
+                !attribute(&adapter, &NPU) && (gpu_type || graphics)
             };
             if selected.is_none() && matches && viable(&adapter, level) {
                 selected = Some((description, adapter, level));
@@ -313,9 +320,9 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
     let (_, chosen) = scan(npu)?;
     let (_, adapter, feature_level) = chosen.ok_or_else(|| {
         if npu {
-            "Hexagon NPU unavailable"
+            "NPU unavailable"
         } else {
-            "Adreno GPU unavailable"
+            "GPU unavailable"
         }
         .to_string()
     })?;
@@ -339,12 +346,12 @@ pub(super) fn probe() -> Report {
     let npu = npu.and_then(|(_, device)| {
         device
             .map(|(name, _, _)| name)
-            .ok_or_else(|| "Hexagon NPU unavailable".into())
+            .ok_or_else(|| "NPU unavailable".into())
     });
     let gpu = gpu.and_then(|(_, device)| {
         device
             .map(|(name, _, _)| name)
-            .ok_or_else(|| "Adreno GPU unavailable".into())
+            .ok_or_else(|| "GPU unavailable".into())
     });
     Report {
         adapters,

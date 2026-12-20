@@ -21,6 +21,8 @@ typedef union {
 
 int disc_signal_process(const DiscSignalRequest *request,
                         const uint16_t *input, uint16_t *output);
+int disc_signal_convolve(const DiscSignalRequest *request,
+                         const float *input, const float *weights, float *output);
 int disc_signal_skel_open(const char *name, uint64_t *handle);
 int disc_signal_skel_invoke(uint64_t handle, uint32_t scalars,
                             DiscSignalArg *args);

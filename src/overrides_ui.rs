@@ -478,6 +478,47 @@ impl App {
     }
 
     fn handle_advanced_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(mode) = key.strip_prefix("grain:") {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            if !matches!(mode, "off" | "remove" | "preserve" | "synthesize") { return Some(Err("Unknown grain mode".into())); }
+            self.edit.extra.denoise_grain_mode = mode.into();
+            return Some(Ok(()));
+        }
+        if matches!(key, "tile:less" | "tile:more" | "halo:less" | "halo:more" | "budget:less" | "budget:more") {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            match key {
+                "tile:less" => self.edit.extra.accelerator_tile = (self.edit.extra.accelerator_tile / 2).max(1),
+                "tile:more" => {
+                    let Some(next) = self.edit.extra.accelerator_tile.checked_mul(2) else {
+                        return Some(Err("Tile size exceeds the supported integer range".into()));
+                    };
+                    if next > i64::MAX as usize { return Some(Err("Tile size exceeds the supported integer range".into())); }
+                    self.edit.extra.accelerator_tile = next;
+                }
+                "halo:less" => self.edit.extra.accelerator_halo = self.edit.extra.accelerator_halo.saturating_sub(1),
+                "halo:more" => {
+                    let Some(next) = self.edit.extra.accelerator_halo.checked_add(1) else {
+                        return Some(Err("Tile halo exceeds the supported integer range".into()));
+                    };
+                    if next > i64::MAX as usize { return Some(Err("Tile halo exceeds the supported integer range".into())); }
+                    self.edit.extra.accelerator_halo = next;
+                }
+                "budget:less" => {
+                    let current = self.edit.extra.accelerator_budget_ms;
+                    let next = if current > 1.0 { current - 1.0 } else { current / 2.0 };
+                    if next == 0.0 { return Some(Err("Frame budget cannot be reduced further".into())); }
+                    self.edit.extra.accelerator_budget_ms = next;
+                }
+                "budget:more" => {
+                    let current = self.edit.extra.accelerator_budget_ms;
+                    let next = if current < 1.0 { (current * 2.0).min(1.0) } else { current + 1.0 };
+                    if !next.is_finite() { return Some(Err("Frame budget exceeds the supported range".into())); }
+                    self.edit.extra.accelerator_budget_ms = next;
+                }
+                _ => unreachable!(),
+            }
+            return Some(Ok(()));
+        }
         if let Some(selection) = key.strip_prefix("accel:") {
             if self.locked(key) {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));

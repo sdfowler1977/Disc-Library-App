@@ -245,11 +245,13 @@ impl Drop for Server {
 }
 impl Server {
     fn start(data: &Path) -> Self {
-        fs::write(
-            data.join("settings"),
-            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
-        )
-        .unwrap();
+        if !data.join("settings").exists() {
+            fs::write(
+                data.join("settings"),
+                "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            )
+            .unwrap();
+        }
         let port = port();
         let mut child = Command::new(binary())
             .arg("--serve")
@@ -298,11 +300,16 @@ fn rpc_frame_and_failed_request_are_isolated() {
     let input = data.join("input.ppm");
     let src = frame(&input, 260, 259);
     let server = Server::start(&data);
+    let base_rows: Vec<_> = fs::read_to_string(data.join("settings")).unwrap().lines().take(16).map(str::to_owned).collect();
+    assert_eq!(base_rows.len(), 15);
     let select = server.call(
         "accelerator.select",
         json!({"accelerator":"cpu","tile":32,"halo":2,"budget_ms":16.667}),
     );
     assert_ne!(select["isError"], true, "{select}");
+    let after_rows: Vec<_> = fs::read_to_string(data.join("settings")).unwrap().lines().take(16).map(str::to_owned).collect();
+    assert_eq!(&after_rows[..15], base_rows.as_slice());
+    assert_eq!(after_rows[15], "off");
     let probe = server.call("accelerator.probe", json!({}));
     assert_eq!(probe["structuredContent"]["selected"], "cpu");
     assert_eq!(probe["structuredContent"]["tile"], 32);
@@ -318,11 +325,54 @@ fn rpc_frame_and_failed_request_are_isolated() {
     );
     assert_ne!(bench["isError"], true, "{bench}");
     assert_eq!(bench["structuredContent"]["backend"], "cpu");
+    assert_eq!(bench["structuredContent"]["active_backend"], "cpu");
+    assert_eq!(bench["structuredContent"]["device_tile_count"], 0);
+    assert_eq!(bench["structuredContent"]["cpu_tile_count"], bench["structuredContent"]["tiles"]);
     assert_eq!(bench["structuredContent"]["width"], 520);
     assert_eq!(bench["structuredContent"]["height"], 518);
     check_frame(&out.join("frame.ppm"), &src, 260, 259, 2);
     let after = server.call("accelerator.probe", json!({}));
     assert_eq!(after["structuredContent"]["selected"], "cpu");
+    assert_eq!(after["structuredContent"]["active_backend"], "cpu");
+    assert_eq!(after["structuredContent"]["cpu_tile_count"], bench["structuredContent"]["tiles"]);
+    drop(server);
+    let restarted = Server::start(&data);
+    let persisted = restarted.call("accelerator.probe", json!({}));
+    assert_eq!(persisted["structuredContent"]["tile"], 32);
+    assert_eq!(persisted["structuredContent"]["halo"], 2);
+    assert_eq!(persisted["structuredContent"]["active_backend"], "none");
+    let selection = restarted.call("accelerator.select", json!({"accelerator":"gpu","tile":48,"halo":3,"budget_ms":23.5}));
+    assert_ne!(selection["isError"], true, "{selection}");
+    drop(restarted);
+    let final_server = Server::start(&data);
+    let restored = final_server.call("accelerator.probe", json!({}));
+    assert_eq!(restored["structuredContent"]["requested"], "gpu");
+    assert_eq!(restored["structuredContent"]["tile"], 48);
+    assert_eq!(restored["structuredContent"]["halo"], 3);
+    assert_eq!(restored["structuredContent"]["budget_ms"], 23.5);
+}
+
+#[test]
+fn denoise_rpc_is_registered_and_invalid_input_is_scoped() {
+    let data = data_dir();
+    let server = Server::start(&data);
+    let catalog = server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    assert!(catalog["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "denoise_grain.process"));
+    let result = server.request(json!({"jsonrpc":"2.0","id":2,"method":"denoise_grain.process","params":{"width":1,"height":1,"rgba":"11223344","mode":"off"}}));
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["result"]["rgba"], "11223344");
+    let mut pixels: Vec<u8> = (0..64).map(|i| ((i * 37 + (i / 4) * 11) % 256) as u8).collect();
+    let input_hex: String = pixels.iter().map(|byte| format!("{byte:02x}")).collect();
+    disc_library::denoise_grain::process_rgba(4, 4, &mut pixels, disc_library::denoise_grain::Mode::Remove).unwrap();
+    let expected_hex: String = pixels.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_ne!(expected_hex, input_hex, "remove mode did not change the noisy picture");
+    let processed = server.request(json!({"jsonrpc":"2.0","id":4,"method":"denoise_grain.process","params":{"width":4,"height":4,"rgba":input_hex,"mode":"remove"}}));
+    assert!(processed["error"].is_null(), "{processed}");
+    assert_eq!(processed["result"]["rgba"], expected_hex);
+    let invalid = server.request(json!({"jsonrpc":"2.0","id":3,"method":"denoise_grain.process","params":{"width":1,"height":1,"rgba":"bad","mode":"remove"}}));
+    assert!(invalid["error"].is_object(), "{invalid}");
+    let probe = server.call("accelerator.probe", json!({}));
+    assert_ne!(probe["isError"], true, "{probe}");
 }
 
 #[test]
@@ -541,6 +591,9 @@ fn host_probe_and_execution_receipts_are_truthful() {
         );
         let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert_eq!(probe["requested"], mode);
+        assert_eq!(probe["active_backend"], "none");
+        assert_eq!(probe["device_tile_count"], 0);
+        assert_eq!(probe["cpu_tile_count"], 0);
         let selected = probe["selected"].as_str().expect("selected backend");
         assert!(matches!(selected, "cpu" | "npu" | "gpu" | "dsp"));
         for scale in [1, 2] {
@@ -577,7 +630,10 @@ fn host_probe_and_execution_receipts_are_truthful() {
             let used = ["npu_tiles", "gpu_tiles", "cpu_tiles", "dsp_tiles"]
                 .map(|key| receipt[key].as_u64().expect("device tile count"));
             assert_eq!(used.iter().sum::<u64>(), tiles, "{receipt}");
+            assert_eq!(receipt["device_tile_count"], used[0] + used[1] + used[3]);
+            assert_eq!(receipt["cpu_tile_count"], used[2]);
             let backend = receipt["backend"].as_str().expect("actual backend");
+            assert_eq!(receipt["active_backend"], backend);
             if selected == mode {
                 let index = match mode {
                     "npu" => 0,

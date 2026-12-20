@@ -1105,6 +1105,33 @@ fn inspect(p: &Path) -> R<V> {
         json!({"width":i.size.0,"height":i.size.1,"duration":i.ticks as f64/1e7,"frame_rate":[i.fps.0,i.fps.1],"pixel_aspect":[i.par.0,i.par.1],"video":if i.video==0x34363248{"h264".into()}else{format!("{:08x}",i.video)},"audio":if i.audio==0x1610{"aac".into()}else{format!("{:08x}",i.audio)}}),
     )
 }
+fn denoise_frame(args: &V) -> R<V> {
+    let width = usize::try_from(args["width"].as_u64().ok_or("Missing width")?)
+        .map_err(|_| "Invalid width")?;
+    let height = usize::try_from(args["height"].as_u64().ok_or("Missing height")?)
+        .map_err(|_| "Invalid height")?;
+    let expected = width.checked_mul(height).and_then(|n| n.checked_mul(4))
+        .ok_or("Frame dimensions overflow")?;
+    let encoded = args["rgba"].as_str().ok_or("Missing RGBA frame")?;
+    if encoded.len() != expected.checked_mul(2).ok_or("Frame dimensions overflow")? {
+        return Err("RGBA frame length does not match dimensions".into());
+    }
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(expected).map_err(|e| e.to_string())?;
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let digit = |byte: u8| (byte as char).to_digit(16).ok_or("Invalid RGBA hex") ;
+        rgba.push(((digit(pair[0])? << 4) | digit(pair[1])?) as u8);
+    }
+    let mode = crate::denoise_grain::Mode::parse(args["mode"].as_str().ok_or("Missing mode")?)?;
+    crate::denoise_grain::process_rgba(width, height, &mut rgba, mode)?;
+    let mut output = String::with_capacity(encoded.len());
+    for byte in rgba {
+        use std::fmt::Write;
+        write!(&mut output, "{byte:02x}").map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"width":width,"height":height,"rgba":output,"mode":args["mode"]}))
+}
+
 fn settings(c: &Config) -> V {
     json!({"movie_folder_selected":!c.dest.is_empty(),"height":c.height,"bitrate":c.quality.rate(),"cleanup":c.quality.texture(),"hardware":c.hw,"auto_start":c.auto,"eject":c.eject,"engine":if c.queen{"queen"}else if c.remote{if c.ai=="@paired"{"realesrgan"}else{"exchange"}}else if c.detail{"adaptive"}else{"standard"},"device":c.device,"intake":!c.watch.is_empty(),"tailscale":c.share,"discovery":c.advertise,"worker_paired":home().join("worker.peer").is_file()})
 }
@@ -1242,7 +1269,8 @@ impl App for Desktop {
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
- tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n")
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
+ tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
@@ -1299,6 +1327,7 @@ impl App for Desktop {
             .unwrap_or_else(Config::load);
         match k {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
+            "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()
@@ -1338,6 +1367,7 @@ impl App for Desktop {
                 }
                 let mut guard = self.cfg.lock().unwrap();
                 let mut c = guard.clone().ok_or("No settings")?;
+                c.extra = Config::load().extra;
                 change(&mut c, x)?;
                 crate::queue::save(&home().join("settings"), &c.data())?;
                 *guard = Some(c.clone());

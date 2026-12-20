@@ -128,3 +128,55 @@ pub fn dispatch(
         )
     }
 }
+
+/// Execute signed CHW convolution with OIHW 3×3 filters, unit stride and
+/// one-pixel zero padding. A device error leaves CPU fallback to the caller.
+pub fn convolve(
+    npu: bool,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    input_channels: usize,
+    output_channels: usize,
+    weights: &[f32],
+) -> Result<Vec<f32>, String> {
+    let plane = width
+        .checked_mul(height)
+        .ok_or("convolution dimensions overflow")?;
+    let input = plane
+        .checked_mul(input_channels)
+        .ok_or("convolution input size overflow")?;
+    let filter = output_channels
+        .checked_mul(input_channels)
+        .and_then(|n| n.checked_mul(9))
+        .ok_or("convolution filter size overflow")?;
+    if width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != input
+        || weights.len() != filter
+    {
+        return Err("convolution dimensions do not match tensor lengths".into());
+    }
+    if pixels.iter().chain(weights).any(|v| !v.is_finite()) {
+        return Err("convolution contains non-finite values".into());
+    }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        execution::convolve(
+            npu,
+            pixels,
+            width,
+            height,
+            input_channels,
+            output_channels,
+            weights,
+        )
+    }
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    {
+        let _ = npu;
+        Err("DirectML convolution requires Windows ARM64; use CPU fallback".into())
+    }
+}

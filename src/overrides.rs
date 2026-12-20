@@ -144,6 +144,7 @@ pub struct ExtraSettings {
     pub accelerator_tile: usize,
     pub accelerator_halo: usize,
     pub accelerator_budget_ms: f64,
+    pub denoise_grain_mode: String,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
     pub data_dir: String,
     // Row 51: Media encoder path (DISC_FFMPEG / DVD engines.txt)
@@ -259,6 +260,7 @@ impl Default for ExtraSettings {
             accelerator_tile: 256,
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
+            denoise_grain_mode: "off".into(),
             data_dir: String::new(),
             ffmpeg_path: String::new(),
             vlc_path: String::new(),
@@ -327,6 +329,7 @@ impl ExtraSettings {
                 "adv.accelerator_tile" => self.accelerator_tile = v.parse().unwrap_or(256),
                 "adv.accelerator_halo" => self.accelerator_halo = v.parse().unwrap_or(16),
                 "adv.accelerator_budget_ms" => self.accelerator_budget_ms = v.parse().unwrap_or(16.667),
+                "adv.denoise_grain_mode" if matches!(v, "off" | "remove" | "preserve" | "synthesize") => self.denoise_grain_mode = v.to_owned(),
                 "adv.data_dir" => self.data_dir = v.to_owned(),
                 "adv.ffmpeg_path" => self.ffmpeg_path = v.to_owned(),
                 "adv.vlc_path" => self.vlc_path = v.to_owned(),
@@ -401,6 +404,7 @@ impl ExtraSettings {
         if self.accelerator_tile != 256 { out.push_str(&format!("adv.accelerator_tile={}\n", self.accelerator_tile)); }
         if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
         if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
+        if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
         push_str(&mut out, "adv.ffprobe_path", &self.ffprobe_path);
@@ -728,6 +732,61 @@ pub fn accelerator_options() -> (String, usize, usize, f64) {
         16.667
     };
     (accelerator, tile, saved.accelerator_halo, budget_ms)
+}
+
+/// Saved grain handling for the local picture path.
+pub fn denoise_grain_mode() -> String {
+    get_cli_override("denoise_grain_mode")
+        .map(|(_, value)| value)
+        .filter(|value| matches!(value.as_str(), "off" | "remove" | "preserve" | "synthesize"))
+        .unwrap_or_else(|| load_extra_settings().denoise_grain_mode)
+}
+
+/// Save a grain choice in the unified settings file while retaining other rows.
+pub fn save_grain_mode(mode: &str) -> Result<(), String> {
+    if !matches!(mode, "off" | "remove" | "preserve" | "synthesize") {
+        return Err("Invalid grain mode".into());
+    }
+    save_setting_lines(&[("adv.denoise_grain_mode", mode.to_owned())])
+}
+
+/// Persist the accelerator policy without changing other settings.
+pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, budget_ms: f64) -> Result<(), String> {
+    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp")
+        || tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+        return Err("Invalid accelerator policy".into());
+    }
+    save_setting_lines(&[
+        ("adv.accelerator", accelerator.to_owned()),
+        ("adv.accelerator_tile", tile.to_string()),
+        ("adv.accelerator_halo", halo.to_string()),
+        ("adv.accelerator_budget_ms", budget_ms.to_string()),
+    ])
+}
+
+fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
+    let path = unified_data_dir().join("settings");
+    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;
+    let current = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines: Vec<String> = current.lines().filter(|line| !changes.iter().any(|(key, _)| line.starts_with(&format!("{key}=")))).map(str::to_owned).collect();
+    let base_count = lines.iter().position(|line| line.split_once('=').is_some_and(|(key, _)|
+        !key.is_empty() && key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+    )).unwrap_or(lines.len()).min(16);
+    if base_count < 16 {
+        let defaults = default_base_rows();
+        lines.splice(base_count..base_count, defaults[base_count..].iter().map(|row| (*row).to_owned()));
+    }
+    lines.extend(changes.iter().map(|(key, value)| format!("{key}={value}")));
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(format!("{}\n", lines.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// The data directory that holds the unified settings file, resolved the way
@@ -1410,6 +1469,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accelerator_save_keeps_short_existing_settings() {
+        let _env_lock = env_read_lock();
+        let _data = TestDataDir::new("short-accelerator-settings");
+        let path = unified_data_dir().join("settings");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "custom.note=keep\n").unwrap();
+        save_accelerator_options("cpu", 1, 0, 1000.0).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("custom.note=keep\n"));
+        assert_eq!(load_extra_settings().accelerator_tile, 1);
+        assert_eq!(accelerator_options(), ("cpu".into(), 1, 0, 1000.0));
+    }
+
+    #[test]
+    fn accelerator_save_keeps_positional_equals_values() {
+        let _env_lock = env_read_lock();
+        let _data = TestDataDir::new("positional-equals-settings");
+        let path = unified_data_dir().join("settings");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "/media/films=mine\n1080\nadv.denoise_grain_mode=preserve\n").unwrap();
+        save_accelerator_options("cpu", 2, 3, 5.0).unwrap();
+        let lines = fs::read_to_string(&path).unwrap();
+        let rows: Vec<&str> = lines.lines().collect();
+        assert_eq!(rows[0], "/media/films=mine");
+        assert_eq!(rows[1], "1080");
+        assert_eq!(rows[16], "adv.denoise_grain_mode=preserve");
+        assert_eq!(accelerator_options(), ("cpu".into(), 2, 3, 5.0));
+    }
+
+    #[test]
     fn extra_settings_roundtrip_and_default_compatibility() {
         let def = ExtraSettings::default();
         assert_eq!(def.serialize_lines(), "");
@@ -1419,6 +1508,7 @@ mod tests {
             accelerator_tile: 128,
             accelerator_halo: 8,
             accelerator_budget_ms: 12.5,
+            denoise_grain_mode: "preserve".into(),
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
             vlc_path: "C:\\tools\\reader.exe".into(),
@@ -1601,6 +1691,7 @@ mod tests {
             accelerator_tile: 256,
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
+            denoise_grain_mode: "off".into(),
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),
             vlc_path: "C:\\gui\\reader.exe".into(),

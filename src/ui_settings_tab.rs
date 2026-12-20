@@ -143,19 +143,30 @@ impl App {
                 0
             },
         );
-        c.txt(x, top + 294, sw, "Picture accelerator", 15, true, WHITE);
+        c.txt(x, top + 278, sw, "Picture accelerator", 15, true, WHITE);
         let requested = self.edit.extra.accelerator.clone();
         let choices = crate::dazzle_catalog_widgets::accelerator_choices();
         for (i, value) in choices.iter().enumerate() {
             let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
-            self.btn(c, x + i as i32 * 94, top + 324, 88, 36,
+            self.btn(c, x + i as i32 * 94, top + 306, 88, 32,
                 &format!("accel:{value}"), &label, if requested == *value { 2 } else { 0 });
         }
         let status = crate::dazzle_viewport::accelerator_status();
         let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
         let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-        c.txt(x, top + 373, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
-        c.txt(x, top + 395, sw, reason, 12, false, MUTED);
+        c.txt(x, top + 339, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
+        c.txt(x, top + 356, sw, reason, 12, false, MUTED);
+        let controls = [
+            ("Tile size", self.edit.extra.accelerator_tile.to_string(), "tile:less", "tile:more"),
+            ("Tile halo", self.edit.extra.accelerator_halo.to_string(), "halo:less", "halo:more"),
+            ("Frame budget", format!("{} ms", self.edit.extra.accelerator_budget_ms), "budget:less", "budget:more"),
+        ];
+        for (index, (label, value, less, more)) in controls.iter().enumerate() {
+            let y = top + 375 + index as i32 * 29;
+            c.txt(x, y + 5, sw - 115, &format!("{label}: {value}"), 13, true, WHITE);
+            self.btn(c, x + sw - 102, y, 44, 25, less, "−", 0);
+            self.btn(c, x + sw - 50, y, 44, 25, more, "+", 0);
+        }
         // Automation and enhancement column.
         c.panel(rx, top, rw, ph, 14, PANEL, LINE);
         let x2 = rx + 24;
@@ -229,6 +240,12 @@ impl App {
             false,
             SOFT,
         );
+        c.txt(x2, top + 314, sw2, "Grain handling", 14, true, WHITE);
+        for (i, (value, label)) in [("off", "Off"), ("remove", "Remove"), ("preserve", "Preserve"), ("synthesize", "Synthesize")].iter().enumerate() {
+            self.btn(c, x2 + i as i32 * (sw2 / 4), top + 338, sw2 / 4 - 8, 32,
+                &format!("grain:{value}"), label,
+                if self.edit.extra.denoise_grain_mode == *value { 2 } else { 0 });
+        }
         // Footer: revert, export and save the pending settings.
         self.btn(c, 24, bottom - 60, 89, 40, "reset", "Reset", 0);
         self.btn(c, 122, bottom - 60, 92, 40, "export", design::EXPORT, 0);

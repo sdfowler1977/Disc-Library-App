@@ -347,7 +347,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
-        "accelerator.probe" | "accelerator.select" | "accelerator.bench" => {
+        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
             match command(a, b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),
@@ -626,6 +626,7 @@ pub struct Server {
     threads: Vec<thread::JoinHandle<()>>,
     mdns: Option<mdns_sd::ServiceDaemon>,
     fullname: String,
+    port: u16,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -666,6 +667,7 @@ pub fn listen(
         threads: vec![],
         mdns: None,
         fullname: String::new(),
+        port,
     };
     let mut addresses = vec![Ipv4Addr::LOCALHOST];
     if let Some(i) = ip {
@@ -679,7 +681,8 @@ pub fn listen(
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
     for host in addresses {
-        let sock = TcpListener::bind((host, port)).s()?;
+        let sock = TcpListener::bind((host, server.port)).s()?;
+        server.port = sock.local_addr().s()?.port();
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
         let a = a.clone();
@@ -719,7 +722,7 @@ pub fn listen(
             &title,
             &format!("{title}.local."),
             addr.as_str(),
-            port,
+            server.port,
             &[
                 ("path", "/mcp"),
                 ("role", a.name()),
@@ -1151,13 +1154,9 @@ mod checks {
         use std::io::{BufRead, BufReader};
         let root = std::env::temp_dir().join(random());
         fs::create_dir(&root).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let key = random();
-        let _server = listen(Arc::new(Test(root.clone())), &key, port, None, false).unwrap();
+        let server = listen(Arc::new(Test(root.clone())), &key, 0, None, false).unwrap();
+        let port = server.port;
         let file = root.join("test.peer");
         fs::write(&file, format!("127.0.0.1:{port}\n{key}")).unwrap();
         let peer = Client::load(&file).unwrap();

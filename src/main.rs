@@ -80,7 +80,6 @@ mod recipe_history;
 mod restoration;
 mod vhs_restore;
 mod vhs_tbc;
-mod denoise_grain;
 mod grain_dither;
 use disc_library::*;
 mod edit;

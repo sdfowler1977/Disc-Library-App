@@ -79,9 +79,51 @@ pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usi
     Ok((output, receipt["backend"].as_str().unwrap_or("unknown").to_owned()))
 }
 
-/// An explicit compute selection or detected hardware activates the filter.
-pub fn filter_requested() -> bool {
-    crate::accelerator::options().accelerator != "auto" || crate::accelerator::hardware_selected()
+/// Try the selected accelerator for exact 2x enlargement. The fixed kernel is
+/// accepted only when its receipt confirms hardware executed every plane.
+/// A CPU fallback within the accelerator layer is left to the caller's own
+/// upscale path, which retains its existing interpolation or model semantics.
+pub fn hardware_upscale_rgb24_report(frame: &[u8], width: usize, height: usize) -> R<Option<(Vec<u8>, String)>> {
+    if !crate::accelerator::hardware_selected() {
+        return Ok(None);
+    }
+    let (pixels, backend) = filter_rgb24_report(frame, width, height, 2)?;
+    if matches!(backend.as_str(), "cpu" | "mixed" | "unknown") {
+        return Ok(None);
+    }
+    Ok(Some((pixels, backend)))
+}
+
+pub struct ModelReceipt {
+    pub backend: ModelBackend,
+    pub device_dispatches: usize,
+    pub cpu_dispatches: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ModelBackend { Cpu, Gpu, Npu, Dsp }
+impl ModelBackend {
+    fn selected() -> Self {
+        if !crate::accelerator::hardware_selected() { return Self::Cpu; }
+        match crate::accelerator::status()["selected"].as_str() {
+            Some("gpu") => Self::Gpu, Some("npu") => Self::Npu,
+            Some("dsp") => Self::Dsp, _ => Self::Cpu,
+        }
+    }
+}
+
+fn model_convolution(input: &[f32], layer: &ConvLayer, width: usize, height: usize, selected: ModelBackend) -> R<Vec<f32>> {
+    let output = match selected {
+        ModelBackend::Npu => disc_os_ffi::compute::convolve(true, input, width, height, layer.in_c, layer.out_c, &layer.weights),
+        ModelBackend::Gpu => disc_os_ffi::compute::convolve(false, input, width, height, layer.in_c, layer.out_c, &layer.weights),
+        ModelBackend::Dsp => disc_os_ffi::signal::convolve(input, width, height, layer.in_c, layer.out_c, &layer.weights),
+        _ => return Err("no selected model accelerator".into()),
+    }?;
+    if output.len() != layer.out_c * width * height || output.iter().any(|value| !value.is_finite()) {
+        return Err("model accelerator returned invalid pixels".into());
+    }
+    Ok(output)
 }
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -323,6 +365,7 @@ struct ConvLayer {
     out_c: usize,
     in_c: usize,
     bias: Vec<f32>, // [out_c]
+    weights: Vec<f32>,
     prelu: Option<Vec<f32>>,
     /// The weights in the Winograd domain: [out_c, in_c, 16].
     winograd: Vec<f32>,
@@ -384,6 +427,7 @@ impl SrModel {
                 out_c,
                 in_c,
                 bias,
+                weights: weight,
                 prelu,
                 winograd,
                 quant,
@@ -437,6 +481,11 @@ impl SrModel {
         self.upscale_with(rgb, w, h, ow, oh, Execution::Float)
     }
 
+    /// Return the frame and whether a selected device executed model weights.
+    pub fn upscale_rgb24_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> R<(Vec<u8>, ModelReceipt)> {
+        self.upscale_with_report(rgb, w, h, ow, oh, Execution::Float, ModelBackend::selected())
+    }
+
     /// The same frame through the integer path: the byte weights, the byte
     /// activations and the integer accumulation.
     pub fn upscale_rgb24_int8(
@@ -450,6 +499,10 @@ impl SrModel {
         self.upscale_with(rgb, w, h, ow, oh, Execution::Integer)
     }
 
+    pub fn upscale_calibrated_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, execution: Execution) -> R<(Vec<u8>, ModelReceipt)> {
+        self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::selected())
+    }
+
     fn upscale_with(
         &self,
         rgb: &[u8],
@@ -459,6 +512,10 @@ impl SrModel {
         oh: usize,
         execution: Execution,
     ) -> R<Vec<u8>> {
+        self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::Cpu).map(|(frame, _)| frame)
+    }
+
+    fn upscale_with_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, execution: Execution, selected: ModelBackend) -> R<(Vec<u8>, ModelReceipt)> {
         if rgb.len() != w * h * 3 {
             return Err(format!(
                 "RGB24 buffer size mismatch: got {}, expected {}",
@@ -479,8 +536,9 @@ impl SrModel {
         let sh = h * s;
         let sw = w * s;
         let mut y_out = vec![0.0f32; 3 * sh * sw];
-        let tile = 192usize;
-        let pad = 32usize;
+        let options = crate::accelerator::options();
+        let tile = options.tile.max(1).min(w.max(h).max(1));
+        let pad = options.halo.max(self.layers.len()).min(w.max(h));
 
         let mut tiles = Vec::new();
         let mut j = 0;
@@ -497,15 +555,22 @@ impl SrModel {
         // resident-memory ceiling the policy allows, measured against the
         // working set of one tile.
         let topology = SrTopology::discover();
-        let patch = (tile + pad).max(1);
-        let bytes_per_tile = (3 + self.channels) * patch * patch * std::mem::size_of::<f32>();
+        let patch_w = tile.saturating_add(pad.saturating_mul(2)).min(w);
+        let patch_h = tile.saturating_add(pad.saturating_mul(2)).min(h);
+        let bytes_per_tile = (3 + 2 * self.channels + self.out_channels * s * s).saturating_mul(patch_w).saturating_mul(patch_h).saturating_mul(std::mem::size_of::<f32>());
         let max_workers = topology.workers(tiles.len(), bytes_per_tile).max(1);
 
-        let results: Vec<(usize, usize, usize, usize, Vec<f32>)> = std::thread::scope(|scope| {
+        let device_used = std::sync::atomic::AtomicUsize::new(0);
+        let cpu_used = std::sync::atomic::AtomicUsize::new(0);
+        let device_errors = std::sync::Mutex::new(Vec::new());
+        let results: R<Vec<(usize, usize, usize, usize, Vec<f32>)>> = std::thread::scope(|scope| {
             let chunk_size = (tiles.len() + max_workers - 1) / max_workers.max(1);
             let mut handles = Vec::new();
             for chunk in tiles.chunks(chunk_size.max(1)) {
                 let x_ref = &x;
+                let device_used = &device_used;
+                let cpu_used = &cpu_used;
+                let device_errors = &device_errors;
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
                     for &(j, i) in chunk {
@@ -526,7 +591,7 @@ impl SrModel {
                                     .copy_from_slice(&x_ref[src_row..src_row + tw]);
                             }
                         }
-                        let out_patch = self.forward_chw(&patch, th, tw, execution);
+                        let out_patch = self.forward_chw(&patch, th, tw, execution, selected, device_used, cpu_used, device_errors);
                         // Crop valid region
                         let crop_h = (c - j) * s;
                         let crop_w = (d - i) * s;
@@ -550,11 +615,12 @@ impl SrModel {
             }
             handles
                 .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
+                .map(|h| h.join().map_err(|_| "model upscale worker panicked".to_owned()))
+                .collect::<R<Vec<_>>>()
+                .map(|parts| parts.into_iter().flatten().collect())
         });
 
-        for (y0, x0, ch_h, ch_w, patch) in results {
+        for (y0, x0, ch_h, ch_w, patch) in results? {
             for ch in 0..3 {
                 for py in 0..ch_h {
                     let src_row = ch * ch_h * ch_w + py * ch_w;
@@ -580,16 +646,42 @@ impl SrModel {
                 }
             }
         }
-        Ok(out_rgb)
+        let device_dispatches = device_used.load(std::sync::atomic::Ordering::Relaxed);
+        Ok((out_rgb, ModelReceipt {
+            backend: if device_dispatches == 0 { ModelBackend::Cpu } else { selected },
+            device_dispatches,
+            cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
+            errors: device_errors.into_inner().map_err(|_| "model error receipt lock poisoned")?,
+        }))
     }
 
-    fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution) -> Vec<f32> {
+    fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution, selected: ModelBackend, device_used: &std::sync::atomic::AtomicUsize, cpu_used: &std::sync::atomic::AtomicUsize, device_errors: &std::sync::Mutex<Vec<String>>) -> Vec<f32> {
         let mut cur = input.to_vec();
         for layer in &self.layers {
-            cur = match execution {
+            cur = if selected != ModelBackend::Cpu {
+                match model_convolution(&cur, layer, w, h, selected) {
+                    Ok(mut output) => {
+                        for (channel, plane) in output.chunks_exact_mut(h * w).enumerate() {
+                            for value in plane { *value += layer.bias[channel]; }
+                        }
+                        apply_prelu(&mut output, layer, h * w);
+                        device_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        output
+                    }
+                    Err(error) => {
+                        cpu_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut errors) = device_errors.lock() {
+                            if errors.is_empty() { errors.push(error); }
+                        }
+                        conv3x3_winograd(&cur, layer, h, w)
+                    },
+                }
+            } else {
+                cpu_used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match execution {
                 Execution::Float => conv3x3_winograd(&cur, layer, h, w),
                 Execution::Integer => conv3x3_integer(&cur, layer, h, w),
-            };
+            }};
         }
         // PixelShuffle(scale) + nearest-neighbor residual skip from input
         let s = self.scale;
@@ -2026,12 +2118,14 @@ impl RecurrentSrEngine {
         let out_height = height * factor;
         let frame = match model {
             Some(model) => {
-                model.upscale_rgb24(&last.frame, width, height, out_width, out_height)?
+                model.upscale_rgb24_report(&last.frame, width, height, out_width, out_height)?.0
             }
             None => {
-                if factor == 2 && filter_requested() {
-                    filter_rgb24(&last.frame, width, height, 2)
-                        .or_else(|_| bicubic_enlarge(&last.frame, width, height, factor))?
+                if factor == 2 {
+                    match hardware_upscale_rgb24_report(&last.frame, width, height) {
+                        Ok(Some((pixels, _))) => pixels,
+                        _ => bicubic_enlarge(&last.frame, width, height, factor)?,
+                    }
                 } else {
                     bicubic_enlarge(&last.frame, width, height, factor)?
                 }
@@ -2463,6 +2557,7 @@ mod tests {
             out_c,
             in_c,
             bias,
+            weights: weight,
             prelu: None,
             winograd,
             quant,

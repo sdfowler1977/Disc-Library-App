@@ -763,6 +763,101 @@ mod windows_arm {
             unsigned,
         }
     }
+    /// FP32 CHW/OIHW signed convolution; the DSP returns raw accumulations.
+    pub fn convolve(
+        pixels: &[f32], width: usize, height: usize,
+        input_channels: usize, output_channels: usize, weights: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let count = width.checked_mul(height).ok_or("CDSP dimensions overflow")?;
+        let input_count = count.checked_mul(input_channels).ok_or("CDSP input count overflow")?;
+        let output_count = count.checked_mul(output_channels).ok_or("CDSP output count overflow")?;
+        let weight_count = input_channels.checked_mul(output_channels)
+            .and_then(|n| n.checked_mul(9)).ok_or("CDSP weight count overflow")?;
+        if count == 0 || input_channels == 0 || output_channels == 0 ||
+            width > u32::MAX as usize || height > u32::MAX as usize ||
+            input_channels > u32::MAX as usize || output_channels > u32::MAX as usize ||
+            pixels.len() != input_count || weights.len() != weight_count ||
+            pixels.iter().chain(weights).any(|v| !v.is_finite()) {
+            return Err("CDSP convolution input invalid".into());
+        }
+        let input_bytes = input_count.checked_mul(4).ok_or("CDSP input bytes overflow")?;
+        let output_bytes = output_count.checked_mul(4).ok_or("CDSP output bytes overflow")?;
+        let weight_bytes = weight_count.checked_mul(4).ok_or("CDSP weight bytes overflow")?;
+        if [input_bytes, output_bytes, weight_bytes].iter().any(|&n| n > i32::MAX as usize) {
+            return Err("CDSP convolution buffer exceeds FastRPC ABI".into());
+        }
+        let _guard = DSP_LOCK.lock().map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
+        if RETIRED.load(Ordering::Acquire) {
+            return Err("CDSP mapping ownership unresolved; DSP submissions retired".into());
+        }
+        let package = driver_package()?;
+        if !package.join("CDSP").join("fastrpc_shell_unsigned_3").is_file() {
+            return Err("installed CDSP unsigned shell unavailable".into());
+        }
+        let own_dir = std::env::current_exe()
+            .map_err(|err| format!("product executable path unavailable: {err}"))?
+            .parent().ok_or("product executable directory unavailable")?.to_path_buf();
+        if !own_dir.join("disc_signal.so").is_file() {
+            return Err("product CDSP skeleton is not installed beside the executable".into());
+        }
+        let library = Library::open(&package.join("libcdsprpc.dll"))?;
+        session(&library)?;
+        // SAFETY: signatures follow the installed FastRPC ABI; library outlives the handle.
+        let open: RemoteOpen = unsafe { library.symbol(c"remote_handle64_open")? };
+        let invoke: RemoteInvoke = unsafe { library.symbol(c"remote_handle64_invoke")? };
+        let close: RemoteClose = unsafe { library.symbol(c"remote_handle64_close")? };
+        let uri = b"file:///disc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp\0";
+        let mut handle = 0u64;
+        let code = unsafe { open(uri.as_ptr(), &mut handle) };
+        if code != 0 || handle == 0 {
+            return Err(format!("OEM CDSP skeleton open failed: {code:#x}"));
+        }
+        struct HandleGuard<'a> { value: u64, close: RemoteClose, lib: &'a Library }
+        impl Drop for HandleGuard<'_> {
+            fn drop(&mut self) {
+                if self.value != 0 && unsafe { (self.close)(self.value) } != 0 {
+                    self.lib.retain();
+                }
+            }
+        }
+        let mut handle = HandleGuard { value: handle, close, lib: &library };
+        let input = shared(&library, input_bytes)?;
+        let kernel = shared(&library, weight_bytes)?;
+        let output = shared(&library, output_bytes)?;
+        // SAFETY: mapped allocations have the exact lengths checked above.
+        unsafe {
+            std::slice::from_raw_parts_mut(input.ptr.cast::<f32>(), input_count).copy_from_slice(pixels);
+            std::slice::from_raw_parts_mut(kernel.ptr.cast::<f32>(), weight_count).copy_from_slice(weights);
+            std::slice::from_raw_parts_mut(output.ptr.cast::<f32>(), output_count).fill(f32::NAN);
+        }
+        let request = Request {
+            width: width as u32, height: height as u32,
+            scale: input_channels as u32, reserved: output_channels as u32,
+        };
+        let mut args = [
+            RemoteArg { pointer: (&request as *const Request).cast_mut().cast(), bytes: std::mem::size_of::<Request>() },
+            RemoteArg { pointer: input.ptr, bytes: input.bytes },
+            RemoteArg { pointer: kernel.ptr, bytes: kernel.bytes },
+            RemoteArg { pointer: output.ptr, bytes: output.bytes },
+        ];
+        let code = unsafe { invoke(handle.value, 0x0403_0100, args.as_mut_ptr()) };
+        if code != 0 {
+            output.retire(); kernel.retire(); input.retire();
+            library.retain(); handle.value = 0;
+            return Err(format!("OEM CDSP convolution invocation failed: {code:#x}"));
+        }
+        let result = unsafe { std::slice::from_raw_parts(output.ptr.cast::<f32>(), output_count) }.to_vec();
+        output.finish()?;
+        kernel.finish()?;
+        input.finish()?;
+        let code = unsafe { close(handle.value) };
+        handle.value = 0;
+        if code != 0 { library.retain(); return Err(format!("OEM CDSP handle close failed: {code:#x}")); }
+        if result.iter().any(|v| !v.is_finite()) {
+            return Err("CDSP convolution returned invalid output".into());
+        }
+        Ok(result)
+    }
     pub fn dispatch(
         pixels: &[f32],
         width: usize,
@@ -967,5 +1062,12 @@ mod windows_arm {
     }
 }
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+pub fn convolve(
+    _: &[f32], _: usize, _: usize, _: usize, _: usize, _: &[f32],
+) -> Result<Vec<f32>, String> {
+    Err("CDSP FastRPC requires Windows ARM64".into())
+}
+
 #[cfg(all(windows, target_arch = "aarch64"))]
-pub use windows_arm::{dispatch, probe};
+pub use windows_arm::{convolve, dispatch, probe};

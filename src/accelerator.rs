@@ -10,9 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-#[path = "settings_registry.rs"]
-mod settings_registry;
-use settings_registry::{SettingValue, SettingsRegistry};
+use disc_library::settings_registry::{SettingValue, SettingsRegistry};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -40,6 +38,8 @@ struct State {
     frame_ms: VecDeque<f64>,
     frame_geometry: Option<(usize, usize)>,
     last_retry: Instant,
+    last_execution: Option<(String, usize, usize)>,
+    selection_epoch: u64,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -78,6 +78,8 @@ fn state() -> &'static Mutex<State> {
             frame_ms: VecDeque::new(),
             frame_geometry: None,
             last_retry: Instant::now(),
+            last_execution: None,
+            selection_epoch: 0,
         })
     })
 }
@@ -126,6 +128,14 @@ pub fn configure(
     halo: usize,
     budget_ms: f64,
 ) -> Result<(), String> {
+    configure_inner(accelerator, tile, halo, budget_ms, false)
+}
+
+pub fn configure_persistent(accelerator: &str, tile: usize, halo: usize, budget_ms: f64) -> Result<(), String> {
+    configure_inner(accelerator, tile, halo, budget_ms, true)
+}
+
+fn configure_inner(accelerator: &str, tile: usize, halo: usize, budget_ms: f64, persistent: bool) -> Result<(), String> {
     if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
         return Err("unknown accelerator".into());
     }
@@ -154,12 +164,18 @@ pub fn configure(
     .map_err(|e| e.to_string())?;
     next.set_session("accelerator_budget_ms", SettingValue::Float(budget_ms))
         .map_err(|e| e.to_string())?;
-    guard.options = read_options(&next)?;
+    let resolved = read_options(&next)?;
+    if persistent {
+        crate::overrides::save_accelerator_options(accelerator, tile, halo, budget_ms)?;
+    }
+    guard.options = resolved;
     guard.registry = next;
     guard.npu_ms.clear();
     guard.frame_ms.clear();
     guard.frame_geometry = None;
     guard.last_retry = Instant::now();
+    guard.last_execution = None;
+    guard.selection_epoch = guard.selection_epoch.wrapping_add(1);
     Ok(())
 }
 
@@ -217,12 +233,15 @@ pub fn probe() -> Value {
 }
 
 pub fn status() -> Value {
-    let compute = if cfg!(all(windows, target_arch = "aarch64")) {
+    let requested = options().accelerator;
+    let compute = if matches!(requested.as_str(), "dsp" | "cpu") {
+        None
+    } else if cfg!(all(windows, target_arch = "aarch64")) {
         COMPUTE.get()
     } else {
         Some(compute_report())
     };
-    report(compute, SIGNAL.get())
+    report(compute, if requested == "dsp" { Some(signal_report()) } else { SIGNAL.get() })
 }
 
 fn report(
@@ -233,12 +252,15 @@ fn report(
     let frame_p95 = guard
         .frame_geometry
         .and_then(|(tiles, channels)| frame_estimate(percentile(&guard.npu_ms), tiles, channels));
-    let (selected, reason) = if c.is_none() && guard.options.accelerator != "cpu" {
+    let (selected, reason) = if c.is_none() && !matches!(guard.options.accelerator.as_str(), "cpu" | "dsp") {
         ("cpu", "Accelerator probe pending; CPU baseline".to_string())
     } else {
         selection(&guard.options, c, s, frame_p95)
     };
     json!({"requested":guard.options.accelerator,"selected":selected,"reason":reason,
+        "active_backend":guard.last_execution.as_ref().map(|r|r.0.as_str()).unwrap_or("none"),
+        "device_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.1),
+        "cpu_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.2),
         "adapters":c.map(|r|&r.adapters),"direct_ml":c.map(|r|result_status(&r.direct_ml)),"npu":c.map(|r|result_status(&r.npu)),"gpu":c.map(|r|result_status(&r.gpu)),
         "file":s.map(|r|result_status(&r.file)),"library":s.map(|r|result_status(&r.library)),"shell":s.map(|r|result_status(&r.shell)),
         "request":s.map(|r|r.request),"session":s.map(|r|result_status(&r.session)),"queue":s.map(|r|result_status(&r.queue)),"transport":s.map(|r|result_status(&r.transport)),"unsigned":s.map(|r|result_status(&r.unsigned)),
@@ -257,7 +279,7 @@ pub fn hardware_selected() -> bool {
     // temporarily shed to CPU. `status().selected` reports the active route.
     match options().accelerator.as_str() {
         "cpu" => false,
-        "dsp" => SIGNAL.get().is_some_and(|r| r.unsigned.is_ok()),
+        "dsp" => signal_report().unsigned.is_ok(),
         "gpu" => compute_report().gpu.is_ok(),
         "npu" | "auto" => {
             let report = compute_report();
@@ -436,7 +458,10 @@ pub fn process_channels(
     if width == 0 || height == 0 || !matches!(scale, 1 | 2) {
         return Err("invalid image dimensions or scale".into());
     }
-    let o = options();
+    let (o, selection_epoch) = {
+        let guard = state().lock().unwrap();
+        (guard.options.clone(), guard.selection_epoch)
+    };
     let frame_started = Instant::now();
     let plane = width
         .checked_mul(height)
@@ -485,14 +510,20 @@ pub fn process_channels(
         }
         percentile(&g.frame_ms)
     };
-    Ok((
-        output,
-        json!({"backend":backend,"requested":first["requested"],"selected":first["selected"],
+    let device_tiles = sum("npu_tiles") + sum("gpu_tiles") + sum("dsp_tiles");
+    let cpu_tiles = sum("cpu_tiles");
+    let receipt = json!({"backend":backend,"active_backend":backend,"requested":first["requested"],"selected":first["selected"],
         "elapsed_us":sum("elapsed_us"),"tiles":sum("tiles"),"cpu_tiles":sum("cpu_tiles"),"npu_tiles":sum("npu_tiles"),
+        "device_tile_count":device_tiles,"cpu_tile_count":cpu_tiles,
         "gpu_tiles":sum("gpu_tiles"),"dsp_tiles":sum("dsp_tiles"),"fallback_errors":errors,
         "p95_tile_ms":receipts.last().unwrap()["p95_tile_ms"],"p95_estimated_frame_ms":receipts.last().unwrap()["p95_estimated_frame_ms"],
-        "p95_ms":receipts.last().unwrap()["p95_ms"],"p95_frame_elapsed_ms":frame_p95,"channels":channels,"planes":receipts}),
-    ))
+        "p95_ms":receipts.last().unwrap()["p95_ms"],"p95_frame_elapsed_ms":frame_p95,"channels":channels,"planes":receipts});
+    let mut guard = state().lock().unwrap();
+    if guard.selection_epoch == selection_epoch && guard.options.accelerator == o.accelerator && guard.options.tile == o.tile
+        && guard.options.halo == o.halo && guard.options.budget_ms == o.budget_ms {
+        guard.last_execution = Some((backend.to_string(), device_tiles as usize, cpu_tiles as usize));
+    }
+    Ok((output, receipt))
 }
 
 fn process_plane(
@@ -667,7 +698,8 @@ fn process_plane(
         };
         return Ok((
             output,
-            json!({"backend":"cpu","selected":"cpu","requested":o.accelerator,
+            json!({"backend":"cpu","active_backend":"cpu","selected":"cpu","requested":o.accelerator,
+            "device_tile_count":0,"cpu_tile_count":count,
             "elapsed_us":elapsed.as_micros(),"tiles":count,"cpu_tiles":count,"npu_tiles":0,"gpu_tiles":0,"dsp_tiles":0,
             "p95_tile_ms":p95_tile_ms,"p95_estimated_frame_ms":frame_estimate(p95_tile_ms,count,channels),"p95_ms":p95_tile_ms,"tile_budget_ms":o.budget_ms/(count as f64*channels as f64),"fallback_errors":[]}),
         ));
@@ -833,7 +865,8 @@ fn process_plane(
     };
     Ok((
         output,
-        json!({"backend":backend,"selected":first_selected,"requested":requested,"elapsed_us":elapsed.as_micros(),"tiles":count,
+        json!({"backend":backend,"active_backend":backend,"selected":first_selected,"requested":requested,"elapsed_us":elapsed.as_micros(),"tiles":count,
+            "device_tile_count":npu_count+gpu_count+dsp_count,"cpu_tile_count":cpu_count,
             "p95_tile_ms":p95,"p95_estimated_frame_ms":frame_estimate(p95,count,channels),"p95_ms":p95,
             "fallback_errors":fallback_errors,"npu_tiles":npu_count,"gpu_tiles":gpu_count,"cpu_tiles":cpu_count,"dsp_tiles":dsp_count,"tile_budget_ms":per_tile_budget,"channels":channels}),
     ))

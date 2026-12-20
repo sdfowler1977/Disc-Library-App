@@ -1172,6 +1172,27 @@ fn fidelity_json(fidelity: &crate::detail_reconstruct::Fidelity) -> Value {
 
 // ---------------------------------------------------------------------------
 // grain, debanding and dither
+
+/// Apply the selected policy to a raw RGBA frame. The input and output are
+/// explicit files, so this command does not depend on a UI session.
+pub fn denoise_grain_file(a: &[String]) -> R<String> {
+    if a.len() != 4 { return Err("--denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize".into()); }
+    let input = std::path::Path::new(&a[0]);
+    let output = std::path::Path::new(&a[1]);
+    let (width, height) = crate::upscale_rust::parse_size(&a[2])?;
+    let mode = crate::denoise_grain::Mode::parse(&a[3])?;
+    let mut pixels = std::fs::read(input).map_err(|e| e.to_string())?;
+    crate::denoise_grain::process_rgba(
+        usize::try_from(width).map_err(|_| "Width exceeds host address space")?,
+        usize::try_from(height).map_err(|_| "Height exceeds host address space")?,
+        &mut pixels,
+        mode,
+    )?;
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(|e| e.to_string())?;
+    file.write_all(&pixels).map_err(|e| e.to_string())?;
+    Ok(format!("Processed {width}x{height} RGBA frame with {} mode", mode.label()))
+}
 // ---------------------------------------------------------------------------
 
 /// The command line entry for the grain, debanding and dither measurement of
@@ -2649,6 +2670,10 @@ pub fn help() -> String {
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
          --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE\n\
          --pipeline SOURCE OUTPUT [PROFILE] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
+         --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
+         --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
+         --accel-probe | --accel-bench INPUT --out DIR [--scale 1|2]\n\
+         --accelerator auto|npu|gpu|cpu|dsp [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
@@ -2701,15 +2726,50 @@ pub fn operation_name(flag: &str) -> Option<&'static str> {
         .map(|op| op.0)
 }
 
+const UNIFIED_KEYS: [&str; 5] = [
+    "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
+];
+
+fn remove_unified_overrides(document: &mut Value) {
+    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+        for key in UNIFIED_KEYS { saved.remove(key); }
+    }
+}
+
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
-    use crate::settings_registry::SettingsRegistry;
+    use crate::settings_registry::{SettingsRegistry, SettingValue};
     let path = crate::queue::home().join("studio.json");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => SettingsRegistry::from_json(&text)
-            .map_err(|e| format!("{}: {e}", path.display())),
+    let mut settings = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut document: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            remove_unified_overrides(&mut document);
+            SettingsRegistry::from_json_value(&document)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }?;
+    let (accelerator, tile, halo, budget) = crate::overrides::accelerator_options();
+    let unified = [
+        ("accelerator", SettingValue::Text(accelerator)),
+        ("accelerator_tile", SettingValue::Int(tile as i64)),
+        ("accelerator_halo", SettingValue::Int(halo as i64)),
+        ("accelerator_budget_ms", SettingValue::Float(budget)),
+        ("denoise_grain.mode", SettingValue::Text(crate::overrides::denoise_grain_mode())),
+    ];
+    let saved = std::fs::read_to_string(crate::queue::home().join("settings")).unwrap_or_default();
+    for (key, value) in unified {
+        let saved_key = format!("adv.{}=", key.replace("denoise_grain.mode", "denoise_grain_mode"));
+        let explicit = saved.lines().any(|line| line.starts_with(&saved_key));
+        let cli = key == "denoise_grain.mode" && crate::overrides::get_cli_override("denoise_grain_mode").is_some();
+        if cli {
+            settings.set_session(key, value).map_err(|e| e.to_string())?;
+        } else if explicit {
+            settings.set_user(key, value).map_err(|e| e.to_string())?;
+        }
     }
+    Ok(settings)
 }
 
 fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
@@ -2854,6 +2914,22 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
+            if row.key == "denoise_grain.mode" {
+                crate::overrides::save_grain_mode(row.value.as_text().ok_or("Expected grain mode")?)?;
+                return Ok(view_to_json(&row).to_string());
+            }
+            if matches!(row.key, "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms") {
+                let (mut accelerator, mut tile, mut halo, mut budget) = crate::overrides::accelerator_options();
+                match row.key {
+                    "accelerator" => accelerator = row.value.as_text().ok_or("Expected accelerator")?.to_owned(),
+                    "accelerator_tile" => tile = usize::try_from(row.value.as_int().ok_or("Expected tile")?).map_err(|_| "Invalid tile")?,
+                    "accelerator_halo" => halo = usize::try_from(row.value.as_int().ok_or("Expected halo")?).map_err(|_| "Invalid halo")?,
+                    "accelerator_budget_ms" => budget = row.value.as_float().ok_or("Expected budget")?,
+                    _ => unreachable!(),
+                }
+                crate::overrides::save_accelerator_options(&accelerator, tile, halo, budget)?;
+                return Ok(view_to_json(&row).to_string());
+            }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;
@@ -2863,7 +2939,22 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 .map_err(|e| e.to_string())?;
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            crate::queue::save(&dir.join("studio.json"), &settings.to_json_string())?;
+            let mut document = settings.to_json();
+            // Retain older Studio values as user data, even though the
+            // unified settings file is now authoritative for these controls.
+            remove_unified_overrides(&mut document);
+            if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
+                if let Ok(previous) = serde_json::from_str::<Value>(&text) {
+                    for key in UNIFIED_KEYS {
+                        if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
+                            if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+                                saved.insert(key.to_owned(), value);
+                            }
+                        }
+                    }
+                }
+            }
+            crate::queue::save(&dir.join("studio.json"), &document.to_string())?;
             view_to_json(&row)
         }
     };

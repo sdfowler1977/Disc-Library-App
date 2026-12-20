@@ -11,6 +11,7 @@
 //! assertions run against the real code, not a re-implementation.
 
 use std::fs;
+use disc_library::denoise_grain;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2535,7 +2536,13 @@ fn simd_vsr_engine_routes_and_describes_truthfully() {
     let out = baseline.upscale_frame(&frame).expect("the baseline upscales");
     assert_eq!(out.len(), plan.out_bytes());
     let text = baseline.describe();
-    assert!(text.contains("software baseline"), "{text}");
+    if let Some(backend) = baseline.enlargement_backend() {
+        assert!(matches!(backend, "gpu" | "npu" | "dsp"));
+        assert!(text.contains(&format!("2x enlargement ran on {backend}")), "{text}");
+    } else {
+        assert!(text.contains("software baseline"), "{text}");
+        assert_eq!(out, upscale_rust::resample(&frame, &plan).unwrap());
+    }
     assert!(text.contains("16x12 -> 32x24"), "{text}");
 
     // A frame of the wrong size is refused before any work is done.

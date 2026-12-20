@@ -14,6 +14,7 @@ mod memory_budget;
 mod npu_scheduler;
 mod accel_kernels;
 mod grain_dither;
+use disc_library::denoise_grain;
 mod media_pipeline;
 mod upscale_rust;
 #[cfg(windows)] mod hw_encoder_tuning;

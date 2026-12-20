@@ -524,7 +524,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -1300,6 +1300,16 @@ mod ui_tests {
             "accel:gpu",
             "accel:cpu",
             "accel:dsp",
+            "grain:off",
+            "grain:remove",
+            "grain:preserve",
+            "grain:synthesize",
+            "tile:less",
+            "tile:more",
+            "halo:less",
+            "halo:more",
+            "budget:less",
+            "budget:more",
             "auto",
             "eject",
             "hw",
@@ -1347,10 +1357,37 @@ mod ui_tests {
         assert!(app.action("apply").is_err());
         app.edit.auto = app.cfg.auto;
         app.action("accel:cpu").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for key in ["tile:more", "halo:more", "budget:more", "grain:preserve"] {
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing visible control");
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("control has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+        }
         assert_eq!(app.edit.extra.accelerator, "cpu");
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(app.edit.extra.denoise_grain_mode, "preserve");
+        for (less, more) in [("tile:less", "tile:more"), ("halo:less", "halo:more"), ("budget:less", "budget:more")] {
+            app.action(less).unwrap();
+            app.action(more).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
         app.action("apply").unwrap();
-        assert_eq!(crate::queue::Config::load().extra.accelerator, "cpu");
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 512);
+        assert_eq!(saved.accelerator_halo, 17);
+        assert!((saved.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options(), ("cpu".into(), 512, 17, 17.667));
+        assert_eq!(crate::overrides::denoise_grain_mode(), "preserve");
     }
 
     #[test]

@@ -8,21 +8,32 @@ phase filters `[1, 3, 0] / 4` and `[0, 3, 1] / 4` on both axes, then writes
 the four phases in depth-to-space order. Inputs are clamped at tile edges.
 The output is clamped to `[0, 1]`. Error is `-1`; success is `0`.
 
+Method four executes FP32 learned 3x3 convolution with scalar `0x04030100`.
+The same 16-byte request carries width, height, input channels in `scale`,
+and output channels in `reserved`. Buffers are CHW input, OIHW weights, and
+CHW output. Convolution is cross correlation with zero padding, signed
+accumulation, and no activation, bias, or clamping. The C shim validates
+all buffer sizes before calling the Rust kernel.
+
 Build the shared object offline with Rust, upstream LLVM Clang and the installed
 LLVM linker:
 
 ```sh
+build_dir=$(mktemp -d)
 RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-cpu=hexagonv73' \
   CUDA_VISIBLE_DEVICES="" nice -n 19 cargo build -Z build-std=core \
   --manifest-path crates/disc-os-ffi/dsp/Cargo.toml \
   --target hexagon-unknown-none-elf --release --offline \
-  --target-dir /tmp/disc-kernel-target
+  --target-dir "$build_dir/kernel"
 clang --target=hexagon -mcpu=hexagonv73 -mhvx -mhvx-length=128b \
-  -O2 -ffreestanding -fPIC -Wall -Wextra -Werror \
-  -c crates/disc-os-ffi/dsp/signal.c -o signal-hexagon.o
+  -O2 -ffreestanding -fPIC -ffunction-sections -fdata-sections \
+  -fvisibility=hidden -Wall -Wextra -Werror \
+  -c crates/disc-os-ffi/dsp/signal.c -o "$build_dir/signal-hexagon.o"
 "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
-  -flavor gnu -shared -o crates/disc-os-ffi/dsp/disc_signal.so signal-hexagon.o \
-  /tmp/disc-kernel-target/hexagon-unknown-none-elf/release/libdisc_signal_kernel.a
+  -flavor gnu -shared --gc-sections --strip-all --exclude-libs ALL \
+  -T crates/disc-os-ffi/dsp/sections.ld \
+  -o crates/disc-os-ffi/dsp/disc_signal.so "$build_dir/signal-hexagon.o" \
+  "$build_dir/kernel/hexagon-unknown-none-elf/release/libdisc_signal_kernel.a"
 ```
 
 FastRPC method zero opens the module, method one closes it. Method two
@@ -34,7 +45,7 @@ it with a one-second timeout and writes a four-byte signed completion status.
 The queue functions are weak symbols so their absence leaves method two usable.
 
 The repository contains the resulting `disc_signal.so`: an ELF32 Hexagon V73
-shared object with no required library dependencies. Its optional queue
+shared object with only its skeleton entry point exported and no required library dependencies. Its optional queue
 symbols are weak references. This is not
 an installed FastRPC service. The matching host URI candidate is
 `file:///disc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp`.

@@ -179,7 +179,7 @@ unsafe impl Sync for CachedGraph {}
 
 #[derive(Default)]
 struct GraphCache {
-    entries: HashMap<(bool, u32, u32, u32), Arc<CachedGraph>>,
+    entries: HashMap<(bool, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
     clock: u64,
 }
 
@@ -913,20 +913,90 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    dispatch_inner(npu, pixels, width, height, 1, scale * scale, scale, None)
+}
+
+pub(super) fn convolve(
+    npu: bool,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    input_channels: usize,
+    output_channels: usize,
+    weights: &[f32],
+) -> Result<Vec<f32>, String> {
+    // Reject values the binary16 device path cannot faithfully carry as finite
+    // nonzero data. The caller owns the full precision CPU fallback.
+    if pixels.iter().chain(weights.iter()).any(|&value| {
+        let converted = half::from_f16(half::to_f16(value));
+        !converted.is_finite() || (value != 0.0 && converted == 0.0)
+    }) {
+        return Err("compute values exceed binary16 device precision; use CPU fallback".into());
+    }
+    dispatch_inner(
+        npu,
+        pixels,
+        width,
+        height,
+        input_channels,
+        output_channels,
+        1,
+        Some(weights),
+    )
+}
+
+fn dispatch_inner(
+    npu: bool,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    input_channels: usize,
+    output_channels: usize,
+    scale: usize,
+    weights: Option<&[f32]>,
+) -> Result<Vec<f32>, String> {
     let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
     let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
     let output_count = width
         .checked_mul(height)
-        .and_then(|count| count.checked_mul(scale))
-        .and_then(|count| count.checked_mul(scale))
+        .and_then(|count| {
+            count.checked_mul(if weights.is_some() {
+                output_channels
+            } else {
+                scale * scale
+            })
+        })
         .ok_or("output dimensions overflow")?;
-    let key = (npu, width_u32, height_u32, scale as u32);
+    let in_u32 =
+        u32::try_from(input_channels).map_err(|_| "input channels exceed device limits")?;
+    let out_u32 =
+        u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
+    let key = (
+        npu,
+        width_u32,
+        height_u32,
+        in_u32,
+        out_u32,
+        if weights.is_some() { 0 } else { scale as u32 },
+    );
     let (cached, _operation_reservation) = {
         let mut cache = graphs().lock().map_err(|_| "compute cache state failed")?;
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
         if !cache.entries.contains_key(&key) {
-            let projected = projected_graph_bytes(width_u32, height_u32, scale as u32)?;
+            let projected = if weights.is_some() {
+                let input = u64::try_from(pixels.len()).map_err(|_| "input size overflow")?;
+                let filter =
+                    u64::try_from(weights.unwrap().len()).map_err(|_| "filter size overflow")?;
+                let output = u64::try_from(output_count).map_err(|_| "output size overflow")?;
+                input
+                    .checked_add(filter)
+                    .and_then(|v| v.checked_add(output))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or("compute tensor projection overflow")?
+            } else {
+                projected_graph_bytes(width_u32, height_u32, scale as u32)?
+            };
             let reservation = reserve(&mut cache, projected)?;
             let device = adapters::select(npu)?;
             if device.npu != npu {
@@ -937,6 +1007,9 @@ pub(super) fn dispatch(
                 width_u32,
                 height_u32,
                 scale as u32,
+                in_u32,
+                out_u32,
+                weights.is_some(),
                 reservation,
                 &mut cache,
             )?;
@@ -969,6 +1042,7 @@ pub(super) fn dispatch(
         output_count,
         shared_allowed,
         &_operation_reservation,
+        weights,
     ) {
         Err(_) if shared_allowed && check_pending(cached.npu).is_ok() => execute(
             &cached,
@@ -976,6 +1050,7 @@ pub(super) fn dispatch(
             output_count,
             false,
             &_operation_reservation,
+            weights,
         ),
         other => other,
     };
@@ -998,11 +1073,18 @@ fn prepare(
     width: u32,
     height: u32,
     scale: u32,
+    input_channels: u32,
+    output_channels: u32,
+    learned: bool,
     mut reservation: Reservation,
     cache: &mut GraphCache,
 ) -> Result<CachedGraph, String> {
     let d3d = create_device(device)?;
-    let graph = graph::compile(d3d.0, width, height, scale)?;
+    let graph = if learned {
+        graph::compile_convolution(d3d.0, width, height, input_channels, output_channels)?
+    } else {
+        graph::compile(d3d.0, width, height, scale)?
+    };
     let exec_props = unsafe { binding_properties(graph.compiled) };
     let cache_bytes = graph
         .input_bytes
@@ -1096,6 +1178,7 @@ fn execute(
     output_count: usize,
     shared_allowed: bool,
     operation_reservation: &Arc<Reservation>,
+    weights: Option<&[f32]>,
 ) -> Result<Vec<f32>, String> {
     let d3d = &cached.d3d;
     let graph = &cached.graph;
@@ -1160,9 +1243,15 @@ fn execute(
             upload_pixels.as_ref().map_or(input.0, |item| item.0),
             &input_values,
         )?;
+        let filter_values = weights.map(|values| {
+            values
+                .iter()
+                .map(|&value| half::to_f16(value))
+                .collect::<Vec<_>>()
+        });
         upload(
             upload_filters.as_ref().map_or(filters.0, |item| item.0),
-            &graph.filters,
+            filter_values.as_deref().unwrap_or(&graph.filters),
         )?;
         let exec_temp = if exec_props.temporary_bytes > 0 {
             Some(create_buffer(d3d.0, 1, exec_props.temporary_bytes, 8, 4)?)

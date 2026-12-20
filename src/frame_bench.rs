@@ -154,7 +154,7 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         "Accelerator dispatch failed; fallback executed"
     };
     Ok(
-        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"reason":reason,"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
+        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"active_backend":receipt["active_backend"],"device_tile_count":receipt["device_tile_count"],"cpu_tile_count":receipt["cpu_tile_count"],"reason":reason,"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
     )
 }
 
@@ -274,7 +274,7 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
             if let Some(v) = args.get("budget_ms") {
                 options.budget_ms = v.as_f64().ok_or("Invalid budget_ms")?;
             }
-            crate::accelerator::configure(
+            crate::accelerator::configure_persistent(
                 &options.accelerator,
                 options.tile,
                 options.halo,

@@ -11,7 +11,13 @@ The accelerator accepts concatenated planar channels. A P6 PPM benchmark separat
 --accel-tile N
 --accel-halo N
 --accel-budget-ms MS
+--upscale INPUT.rgb OUTPUT.rgb WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]
+--denoise-grain INPUT.rgba OUTPUT.rgba WxH off|remove|preserve|synthesize
 ```
+
+The Settings tab groups the device, tile size, halo and frame budget under Picture accelerator. Apply saves the choices for subsequent runs. The same settings are available through `--settings-get` and `--settings-set KEY=VALUE`. Grain handling uses the key `denoise_grain.mode` and defaults to `off`. The command-line grain override affects the current upscale only.
+
+The file upscaler uses packed RGB bytes. A loaded model supplies its own convolution weights to the selected device. Bias, activation, channel rearrangement and residual addition run on the host. A device that cannot run a layer falls back to the CPU. Without model weights, exact twofold enlargement can use the device's spatial phases. Choosing a device alone never requests denoising. The standalone grain operation reads one packed RGBA frame, preserves alpha and writes a new file.
 
 The selection and geometry flags work with the normal pipeline commands as well as the benchmark, and may precede the command. The benchmark defaults to scale 2. The default selection is `auto`, tile size is 256 pixels, halo is 16 pixels, and frame budget is 16.667 ms. Selection, tile size, halo, and budget can also come from the app settings (`accelerator`, `accelerator_tile`, `accelerator_halo`, `accelerator_budget_ms`). Command-line overrides apply to the current process.
 
@@ -19,17 +25,29 @@ Probe returns JSON with the requested and selected routes, availability and reas
 
 ## Local JSON-RPC
 
-`--serve [PORT]` starts the product's MCP HTTP endpoint at `/mcp` (default port 18767). By default it binds loopback. Configured remote sharing uses a private overlay address. Requests require the server's bearer token; use the product's pairing flow to obtain access. The server validates the HTTP host and authorization before dispatch. These operations are available as direct JSON-RPC methods and through MCP `tools/call`:
+Enable MCP in Connections before starting `--serve [PORT]`. The HTTP endpoint is `/mcp` and the default port is 18767. By default it binds loopback. Configured remote sharing uses a private overlay address. Use the pairing flow to obtain the server's bearer token. The server validates the HTTP host and authorization before dispatch. The following operations are available as direct JSON-RPC methods and through MCP `tools/call`.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"accelerator.probe","params":{}}
 {"jsonrpc":"2.0","id":2,"method":"accelerator.select","params":{"accelerator":"cpu","tile":256,"halo":16,"budget_ms":16.667}}
 {"jsonrpc":"2.0","id":3,"method":"accelerator.bench","params":{"input":"/path/to/input.ppm","out":"/path/to/output","scale":2}}
+{"jsonrpc":"2.0","id":4,"method":"denoise_grain.process","params":{"width":2,"height":1,"rgba":"707070ff808080ff","mode":"remove"}}
 ```
 
-`accelerator.probe` also accepts omitted parameters. `accelerator.select` changes this server process only and returns the resulting status. The benchmark accepts `scale` 1 or 2 and defaults to 2. It writes only the new frame in the requested output directory. A malformed frame, invalid configuration, or output collision fails that request without changing server readiness.
+`accelerator.probe` also accepts omitted parameters. `accelerator.select` saves the validated policy to the shared settings file before publishing it to the running server. A restart retains the policy. The benchmark accepts `scale` 1 or 2 and defaults to 2. It writes only the new frame in the requested output directory. A malformed frame, invalid configuration, or output collision fails that request without changing server readiness. `denoise_grain.process` takes and returns hexadecimal RGBA bytes in row order.
 
 ## Hardware verification
+
+On the Windows ARM64 host, use a developer console with the ARM64 toolchain and SDK libraries available. Supply an eight-bit P6 image and a fresh output directory. Run from the repository root.
+
+```powershell
+cargo build --target aarch64-pc-windows-msvc --bin disc-library
+$app = "./target/aarch64-pc-windows-msvc/debug/disc-library.exe"
+& $app --accelerator npu --accel-probe
+& $app --accelerator npu --accel-bench input.ppm --out result --scale 2
+```
+
+Read the **benchmark** response to verify execution. Each tile represents one region of one colour plane. `device_tile_count` sums `npu_tiles`, `gpu_tiles` and `dsp_tiles`. Adding `cpu_tile_count` must give `tiles`. A positive device count establishes hardware work. For NPU proof require `npu_tiles > 0` as well, since the GPU can take over. `active_backend` identifies the actual route or `mixed`. A fresh probe reports `none` and zero frame tiles until a frame runs. In the same server process, a subsequent probe reports the last frame for the current selection. Changing the selection clears those counts.
 
 Inspect `requested`, `selected`, `backend`, per-device tile counts, and `fallback_errors` together. Device discovery alone does not prove execution. To verify a hardware route, select it, process a real frame, confirm that its device tile count is positive and the actual backend reports that route, then inspect the output frame. On a host without that route, the scheduler uses the deterministic CPU path and reports the fallback. `p95_tile_ms` is the measured NPU tile latency percentile; `p95_estimated_frame_ms` estimates a frame from that tile value; `p95_frame_elapsed_ms` is the measured complete frame percentile. The legacy `p95_ms` field aliases `p95_tile_ms`. These remain null until their respective measurements exist. No fixed device speed or availability is assumed.
 

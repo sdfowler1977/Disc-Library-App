@@ -38,8 +38,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../src/net.rs"]
-mod net;
 use ai_providers::{Capability, Registry};
 use overrides::{ExtraSettings, OverrideSource};
 

@@ -569,6 +569,7 @@ impl App {
             permitted.extra.accelerator_tile = self.edit.extra.accelerator_tile;
             permitted.extra.accelerator_halo = self.edit.extra.accelerator_halo;
             permitted.extra.accelerator_budget_ms = self.edit.extra.accelerator_budget_ms;
+            permitted.extra.denoise_grain_mode = self.edit.extra.denoise_grain_mode.clone();
             self.edit == permitted
         } else {
             false
