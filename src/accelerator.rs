@@ -420,44 +420,48 @@ fn cpu(src: &[f32], w: usize, h: usize, scale: usize, parallel: bool) -> Vec<f32
             for x in 0..w {
                 for py in 0..scale {
                     for px in 0..scale {
-                        let wx = if scale == 1 {
-                            [1.0, 6.0, 1.0]
-                        } else {
-                            let phase = if px == 0 { -0.25 } else { 0.25 };
-                            std::array::from_fn(|k| {
-                                crate::accel_kernels::kernel_weight(
-                                    crate::accel_kernels::KernelKind::Bilinear,
-                                    k as f64 - 1.0 - phase,
-                                ) as f32
-                                    * 4.0
-                            })
+                        // Scale 1 keeps the [1,6,1] kernel. Scale 2 uses the
+                        // same normalized Catmull-Rom phases as the device
+                        // kernels, over the four taps either side of the
+                        // source sample.
+                        let taps: usize = if scale == 1 { 3 } else { 5 };
+                        let axis = |phase: usize| -> Vec<f32> {
+                            if scale == 1 {
+                                return vec![1.0, 6.0, 1.0];
+                            }
+                            let center =
+                                (phase as f64 + 0.5) / scale as f64 - 0.5;
+                            let mut weights: Vec<f32> = (0..taps)
+                                .map(|k| {
+                                    crate::accel_kernels::kernel_weight(
+                                        crate::accel_kernels::KernelKind::Bicubic,
+                                        k as f64 - 2.0 - center,
+                                    ) as f32
+                                })
+                                .collect();
+                            let sum: f32 = weights.iter().sum();
+                            for weight in &mut weights {
+                                *weight /= sum;
+                            }
+                            weights
                         };
-                        let wy = if scale == 1 {
-                            [1.0, 6.0, 1.0]
-                        } else {
-                            let phase = if py == 0 { -0.25 } else { 0.25 };
-                            std::array::from_fn(|k| {
-                                crate::accel_kernels::kernel_weight(
-                                    crate::accel_kernels::KernelKind::Bilinear,
-                                    k as f64 - 1.0 - phase,
-                                ) as f32
-                                    * 4.0
-                            })
-                        };
-                        let norm = if scale == 1 { 64.0 } else { 16.0 };
+                        let wx = axis(px);
+                        let wy = axis(py);
+                        let radius = (taps / 2) as isize;
                         let mut value = 0.0;
-                        for ky in 0..3 {
-                            for kx in 0..3 {
+                        for (ky, &ay) in wy.iter().enumerate() {
+                            for (kx, &ax) in wx.iter().enumerate() {
                                 value += sample(
                                     src,
                                     w,
                                     h,
-                                    x as isize + kx as isize - 1,
-                                    y as isize + ky as isize - 1,
-                                ) * wx[kx]
-                                    * wy[ky];
+                                    x as isize + kx as isize - radius,
+                                    y as isize + ky as isize - radius,
+                                ) * ax
+                                    * ay;
                             }
                         }
+                        let norm = if scale == 1 { 64.0 } else { 1.0 };
                         part[((y - y_start) * scale + py) * (w * scale) + (x * scale + px)] =
                             (value / norm).max(0.0);
                     }
@@ -499,8 +503,11 @@ fn cpu_tiled(
                     let y = rect.y as usize;
                     let w = rect.width as usize;
                     let h = rect.height as usize;
-                    let iw = w + 2;
-                    let ih = h + 2;
+                    // The tile carries the kernel radius on every side: one
+                    // source sample for scale 1, two for the scale 2 cubic.
+                    let halo = if scale == 1 { 1 } else { 2 };
+                    let iw = w + 2 * halo;
+                    let ih = h + 2 * halo;
                     let mut input = Vec::with_capacity(iw * ih);
                     for yy in 0..ih {
                         for xx in 0..iw {
@@ -508,15 +515,15 @@ fn cpu_tiled(
                                 pixels,
                                 width,
                                 height,
-                                x as isize + xx as isize - 1,
-                                y as isize + yy as isize - 1,
+                                x as isize + xx as isize - halo as isize,
+                                y as isize + yy as isize - halo as isize,
                             ));
                         }
                     }
                     let all = cpu(&input, iw, ih, scale, rects.len() == 1);
                     let mut core = Vec::with_capacity(w * h * scale * scale);
                     for yy in 0..h * scale {
-                        let start = ((yy + scale) * iw + 1) * scale;
+                        let start = ((yy + halo * scale) * iw + halo) * scale;
                         core.extend_from_slice(&all[start..start + w * scale]);
                     }
                     done.push((*rect, core));

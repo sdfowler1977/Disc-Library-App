@@ -109,7 +109,7 @@ fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usiz
     check_samples(path, src, width, height, scale, false);
 }
 
-fn check_samples(path: &Path, src: &[u8], width: usize, height: usize, scale: usize, device: bool) {
+fn check_samples(path: &Path, src: &[u8], width: usize, height: usize, scale: usize, _device: bool) {
     let (out_w, out_h, got) = ppm(path);
     assert_eq!((out_w, out_h), (width * scale, height * scale));
     // These coordinates straddle both scheduler tile boundaries and frame edges.
@@ -145,7 +145,7 @@ fn check_samples(path: &Path, src: &[u8], width: usize, height: usize, scale: us
                 continue;
             }
             for channel in 0..3 {
-                let expected = if device && scale == 2 {
+                let expected = if scale == 2 {
                     // Independent Catmull-Rom phases in exact 1/128 units.
                     let phase = [[-3, 29, 111, -9, 0], [0, -9, 111, 29, -3]];
                     let mut sum = 0i32;

@@ -738,22 +738,22 @@ impl Engine {
     /// backend command, any fallback that happened, the optional filters and
     /// what the OS exposes.
     pub fn describe(&self) -> String {
-        let route = if self.enlargement_backend().is_some() {
-            "hardware enlargement".to_owned()
-        } else { match self.route {
+        let route = match self.route {
             Route::AiBackend => match &self.backend {
                 Some(backend) => format!("AI backend ({})", backend.command()),
                 None => "AI backend".to_owned(),
             },
             Route::Model => "built-in model".to_owned(),
             Route::Software => "software baseline".to_owned(),
-        }};
+        };
         let mut text = format!(
             "Upscale {}x{} -> {}x{} via {}",
             self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, route
         );
         if !self.note.is_empty() {
             text.push_str(&format!(" — {}", self.note));
+        } else if let Some(backend) = self.enlargement_backend() {
+            text.push_str(&format!(" — 2x enlargement ran on {backend}"));
         }
         let mut filters = Vec::new();
         if self.denoise {
