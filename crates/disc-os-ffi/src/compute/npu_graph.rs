@@ -231,7 +231,9 @@ struct Handles {
     backend_free: Free,
     device_free: Free,
     context_free: FreeContext,
-    log_free: Free,
+    // A logger only exists when the provider exposed both logCreate and
+    // logFree, so a non-null logger always carries its free function.
+    log_free: Option<Free>,
 }
 impl Handles {
     fn close(&mut self, trace: &mut String) -> Result<(), String> {
@@ -259,9 +261,14 @@ impl Handles {
                 self.backend = null_mut();
             }
             if !self.logger.is_null() {
-                let code = (self.log_free)(self.logger);
-                trace.push_str(&format!("; logFree={code:#x}"));
-                failed |= code != 0;
+                // A non-null logger implies the provider exposed logFree;
+                // the graph layer creates a logger only when both are
+                // present, so the free function is always available here.
+                if let Some(log_free) = self.log_free {
+                    let code = log_free(self.logger);
+                    trace.push_str(&format!("; logFree={code:#x}"));
+                    failed |= code != 0;
+                }
                 self.logger = null_mut();
             }
         }
@@ -287,7 +294,9 @@ impl Drop for Handles {
                 (self.backend_free)(self.backend);
             }
             if !self.logger.is_null() {
-                (self.log_free)(self.logger);
+                if let Some(log_free) = self.log_free {
+                    log_free(self.logger);
+                }
             }
         }
     }
@@ -426,7 +435,11 @@ pub(super) fn execute(
     if list.is_null() {
         return Err(format!("{trace}; null provider list"));
     }
-    let mut selected = None;
+    // Every provider the DLL returned is inspected; the selection is a
+    // version negotiation, not a position, so a library that lists a
+    // lower HTP provider first still resolves to the highest compatible
+    // one.
+    let mut candidates = Vec::new();
     for i in 0..len {
         // SAFETY: a successful provider query supplies an array of `len`
         // pointers valid until the library is unloaded.
@@ -436,16 +449,18 @@ pub(super) fn execute(
         }
         // Read only the stable provider header before selecting the core ABI.
         let header = unsafe { &*ptr };
-        if (header.backend_id == 6 || (header.backend_id == 0 && len == 1))
-            && header.versions[0] == 2
-        {
-            // SAFETY: the HTP DLL exposes core major 2; the SDK also permits
-            // backend ID zero for a library with exactly one provider.
-            selected = Some(unsafe { &*ptr.cast::<Provider>() });
-            break;
-        }
+        candidates.push(super::npu_provider::Candidate {
+            index: i as usize,
+            header: super::npu_provider::Header {
+                backend_id: header.backend_id,
+                versions: header.versions,
+            },
+        });
     }
-    let p = selected.ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
+    let selected = super::npu_provider::negotiate(&candidates, len)
+        .ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
+    // SAFETY: selected is the DLL list position of a live provider entry.
+    let p = unsafe { &*list.add(selected).cast::<Provider>() };
     trace.push_str(&format!(
         "; backend_id={}; core={}.{}.{}; backend={}.{}.{}",
         p.backend_id,
@@ -473,8 +488,9 @@ pub(super) fn execute(
     let get_infra = f
         .get_infra
         .ok_or("QNN deviceGetInfrastructure unavailable")?;
-    let log_create = f.log_create.ok_or("QNN logCreate unavailable")?;
-    let log_free = f.log_free.ok_or("QNN logFree unavailable")?;
+    // The log pair is optional: an older or newer ABI may leave logCreate
+    // null, and the backend then runs on its default logger, which is the
+    // behaviour this layer had before it owned a stderr logger.
     let mut h = Handles {
         backend: null_mut(),
         device: null_mut(),
@@ -483,20 +499,23 @@ pub(super) fn execute(
         backend_free,
         device_free,
         context_free,
-        log_free,
+        log_free: f.log_free,
     };
-    // The stderr logger is created first and handed to the backend and device
-    // so every QNN diagnostic lands on stderr instead of the JSON stdout.
-    // VERBOSE captures every level the default stream would have emitted.
-    // SAFETY: logCreate belongs to the selected live provider and the output
-    // slot is writable; the handle is checked before any use.
-    check(
-        "logCreate",
-        unsafe { log_create(log_to_stderr, 4, &mut h.logger) },
-        &mut trace,
-    )?;
-    if h.logger.is_null() {
-        return Err(format!("{trace}; logCreate returned null handle"));
+    if let Some(log_create) = f.log_create.filter(|_| f.log_free.is_some()) {
+        // The stderr logger is created first and handed to the backend and
+        // device so every QNN diagnostic lands on stderr instead of the
+        // JSON stdout. VERBOSE captures every level the default stream
+        // would have emitted.
+        // SAFETY: logCreate belongs to the selected live provider and the
+        // output slot is writable; the handle is checked before any use.
+        check(
+            "logCreate",
+            unsafe { log_create(log_to_stderr, 4, &mut h.logger) },
+            &mut trace,
+        )?;
+        if h.logger.is_null() {
+            return Err(format!("{trace}; logCreate returned null handle"));
+        }
     }
     // SAFETY: all function pointers belong to the selected live provider;
     // the output slots are writable and each returned handle is checked.
@@ -533,44 +552,44 @@ pub(super) fn execute(
         option: 2,
         value: [0; 6],
     };
-    // SDK: option PRECISION=2, union precision FLOAT16=1 (offset 8).
+    // SDK: QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION = 2, QNN_PRECISION_FLOAT16
+    // = 1 at the same union offset. The VTCM size option is deliberately
+    // not set: a hardcoded megabyte cap would constrain or fail on a newer
+    // HTP architecture, so the runtime reserves the full hardware VTCM
+    // itself.
     fp16.value[0] = 1;
-    let mut vtcm = HtpConfig {
-        option: 3,
-        value: [0; 6],
-    };
-    // SDK: option VTCM_SIZE_IN_MB=3, uint32 value at the same union offset.
-    vtcm.value[0] = 8;
-    // These configuration objects and all tensor dimensions/data remain live
+    // This configuration object and all tensor dimensions/data remain live
     // through graph creation, finalization, and synchronous execution.
-    let configs = [
-        GraphConfig {
-            option: 0,
-            custom: (&mut fp16 as *mut HtpConfig).cast(),
-        },
-        GraphConfig {
-            option: 0,
-            custom: (&mut vtcm as *mut HtpConfig).cast(),
-        },
-    ];
-    let config_ptrs = [
-        &configs[0] as *const GraphConfig,
-        &configs[1] as *const GraphConfig,
-        null(),
-    ];
+    let configs = [GraphConfig {
+        option: 0,
+        custom: (&mut fp16 as *mut HtpConfig).cast(),
+    }];
+    let config_ptrs = [&configs[0] as *const GraphConfig, null()];
     let mut graph = null_mut();
-    check(
-        "graphCreate",
-        unsafe {
-            graph_create(
-                h.context,
-                c"tile".as_ptr(),
-                config_ptrs.as_ptr(),
-                &mut graph,
-            )
-        },
-        &mut trace,
-    )?;
+    // SAFETY: context is live, fp16 outlives the call and config_ptrs is a
+    // NUL-terminated array of config pointers; graph is the output slot.
+    let created = unsafe {
+        graph_create(
+            h.context,
+            c"tile".as_ptr(),
+            config_ptrs.as_ptr(),
+            &mut graph,
+        )
+    };
+    trace.push_str(&format!("; graphCreate={created:#x}"));
+    if created != 0 {
+        // A backend may reject the custom graph configuration option on a
+        // different HTP ABI; retry with no custom configs and let the
+        // runtime choose its defaults.
+        trace.push_str("; graphCreate custom config rejected; retrying with runtime defaults");
+        // SAFETY: context is live and graph is the output slot; a NULL
+        // config list asks the runtime for its defaults.
+        check(
+            "graphCreate",
+            unsafe { graph_create(h.context, c"tile".as_ptr(), null(), &mut graph) },
+            &mut trace,
+        )?;
+    }
     if graph.is_null() {
         return Err(format!("{trace}; graphCreate returned null handle"));
     }

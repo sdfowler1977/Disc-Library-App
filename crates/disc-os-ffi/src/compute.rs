@@ -44,10 +44,12 @@ pub(crate) mod interpolation;
 pub(crate) mod interpolation;
 #[cfg(windows)]
 mod npu_graph;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod npu_package;
 #[cfg(windows)]
 mod npu_power;
+#[cfg(any(windows, test))]
+mod npu_provider;
 #[cfg(any(windows, test))]
 mod npu_tiles;
 
