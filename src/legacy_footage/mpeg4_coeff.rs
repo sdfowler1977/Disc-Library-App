@@ -343,34 +343,39 @@ pub(super) fn decode_block_with_prediction<R: CoeffReader>(
     })
 }
 
-fn idct(input: &[i32; 64]) -> [i16; 64] {
-    let mut result = [0_i16; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0_f64;
-            for v in 0..8 {
-                for u in 0..8 {
-                    let cu = if u == 0 {
-                        std::f64::consts::FRAC_1_SQRT_2
-                    } else {
-                        1.0
-                    };
-                    let cv = if v == 0 {
-                        std::f64::consts::FRAC_1_SQRT_2
-                    } else {
-                        1.0
-                    };
-                    sum += cu
-                        * cv
-                        * input[v * 8 + u] as f64
-                        * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos()
-                        * ((2 * y + 1) as f64 * v as f64 * std::f64::consts::PI / 16.0).cos();
+/// Separable inverse cosine transform for 8 by 8 picture blocks. Keep
+/// precision through both passes and round only when storing the samples.
+pub(super) fn idct(input: &[i32; 64]) -> [i16; 64] {
+    static BASIS: std::sync::OnceLock<[[f64; 8]; 8]> = std::sync::OnceLock::new();
+    let matrix = BASIS.get_or_init(|| {
+        std::array::from_fn(|x| {
+            std::array::from_fn(|u| {
+                if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    (((2 * x + 1) * u) as f64 * std::f64::consts::PI / 16.0).cos()
                 }
-            }
-            result[y * 8 + x] = (sum / 4.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            })
+        })
+    });
+    let mut horizontal = [[0.0; 8]; 8];
+    for (row, coefficients) in horizontal.iter_mut().zip(input.chunks_exact(8)) {
+        for (sample, basis) in row.iter_mut().zip(matrix) {
+            *sample = coefficients
+                .iter()
+                .zip(basis)
+                .map(|(&c, &w)| f64::from(c) * w)
+                .sum();
         }
     }
-    result
+    std::array::from_fn(|index| {
+        let sum: f64 = horizontal
+            .iter()
+            .zip(&matrix[index / 8])
+            .map(|(row, &w)| row[index % 8] * w)
+            .sum();
+        (sum * 0.25).round() as i16
+    })
 }
 const INTRA_CODES: [(u32, u8); 103] = [
     (0x2, 2),

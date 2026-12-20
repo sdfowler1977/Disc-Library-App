@@ -106,6 +106,8 @@ fn movie_controls_probe_and_convert_on_canvas() {
     for (name, expected) in [
         ("transport.m2ts", "M2TS"),
         ("video.wmv", "ASF"),
+        ("tagged.wmv", "WMV2"),
+        ("key.wmv", "WMV3"),
         ("animation.bk2", "BINK"),
         ("pictures.avi", "AVI"),
         ("high.mp4", "MP4"),
@@ -123,7 +125,7 @@ fn movie_controls_probe_and_convert_on_canvas() {
             );
             if matches!(
                 name,
-                "transport.m2ts" | "pictures.avi" | "complex.mp4" | "high.mp4"
+                "transport.m2ts" | "pictures.avi" | "complex.mp4" | "high.mp4" | "tagged.wmv"
             ) {
                 let target = output_dir.join(format!("conversion-{stamp}-{name}.mp4"));
                 app.action("op:action:convert").unwrap();

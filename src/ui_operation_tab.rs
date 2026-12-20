@@ -1221,7 +1221,7 @@ impl App {
             140,
             width - 48,
             if self.operation.kind == "movie_file" {
-                "MP4 (AVC or HEVC), TS or M2TS (AVC), AVI (MPEG-4). Probe only for WMV, VC-1 and BK2."
+                "MP4 (AVC or intra HEVC), TS or M2TS (AVC), AVI (MPEG-4), ASF (intra WMV or VC-1). Probe only for BK2."
             } else {
                 "Choose an operation. Run it now or add a step for the next render or recording."
             },

@@ -240,7 +240,7 @@ fn movie_delivery_and_failure_isolation() {
             .output()
             .unwrap(),
     );
-    for container in ["mp4", "m2ts"] {
+    for container in ["mp4", "m2ts", "asf"] {
         let source = root.join(format!("source.{container}"));
         let mut prep = Command::new("ffmpeg");
         prep.args([
@@ -271,13 +271,19 @@ fn movie_delivery_and_failure_isolation() {
             "language=eng",
             "-threads",
             "2",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "high",
-            "-c:a",
-            if container == "mp4" { "aac" } else { "ac3" },
         ]);
+        if container == "asf" {
+            prep.args(["-c:v", "wmv2", "-g", "1", "-c:a", "pcm_s16le"]);
+        } else {
+            prep.args([
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-c:a",
+                if container == "mp4" { "aac" } else { "ac3" },
+            ]);
+        }
         if container == "m2ts" {
             prep.args(["-mpegts_m2ts_mode", "1"]);
         }
@@ -304,7 +310,7 @@ fn movie_delivery_and_failure_isolation() {
             &root,
             &source,
             &server,
-            (container, "h264"),
+            (container, if container == "asf" { "wmv2" } else { "h264" }),
             5,
             (64, 48),
             &["eng", "fra"],
@@ -479,6 +485,8 @@ fn real_movie_corpus() {
         ("complex.mp4", "mp4", "hevc", 5, 64, 48),
         ("main.mp4", "mp4", "hevc", 5, 64, 48),
         ("transport.m2ts", "m2ts", "h264", 5, 64, 48),
+        ("tagged.wmv", "asf", "wmv2", 5, 64, 48),
+        ("key.wmv", "asf", "wmv3", 1, 320, 240),
         ("video.wmv", "asf", "wmv2", 5, 64, 48),
         ("animation.bk2", "bink", "KB2g", 490, 1024, 576),
         ("pictures.avi", "avi", "mpeg4", 5, 64, 48),

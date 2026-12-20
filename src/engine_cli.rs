@@ -2703,7 +2703,7 @@ pub fn help() -> String {
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
          --convert INPUT OUTPUT.mp4 [--bitrate-kbps K] | --transcode INPUT OUTPUT.mp4 [--bitrate-kbps K]\n\
-         Convert supported AVC and HEVC MP4, AVC TS/M2TS and MPEG-4 AVI inputs. Probe WMV, VC-1 and BK2.\n\
+         Convert AVC and intra HEVC MP4, AVC TS/M2TS, MPEG-4 AVI and intra WMV or VC-1 ASF. Probe BK2.\n\
          --settings-set movie.bitrate_kbps=K sets the default movie bitrate.\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\

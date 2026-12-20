@@ -2,8 +2,15 @@
 //!
 //! ASF packetization is kept separate from codec decoding: packet payloads are
 //! reassembled into complete media objects, then passed to the owned MPEG-2,
-//! H.264, AAC, AC-3, or PCM decoder. WMV and WMA bitstreams are identified and
-//! rejected explicitly while their pixel and sample reconstruction is incomplete.
+//! H.264, AAC, AC-3, or PCM decoder. Progressive WMV and VC-1 intra pictures
+//! share block and prediction syntax. Unsupported streams fail before publication.
+
+#[path = "asf/intra.rs"]
+mod intra;
+#[path = "asf/vc1.rs"]
+mod vc1;
+#[path = "asf/vlc.rs"]
+mod vlc;
 
 use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
@@ -35,6 +42,8 @@ enum StreamKind {
 
 #[derive(Clone)]
 struct Stream {
+    language: [u8; 3],
+    frame_ticks: u64,
     number: u8,
     kind: StreamKind,
 }
@@ -238,8 +247,77 @@ fn stream_properties(data: &[u8]) -> Result<Option<Stream>, String> {
     };
     Ok(Some(Stream {
         number: stream_number,
+        language: *b"und",
+        frame_ticks: 0,
         kind,
     }))
+}
+
+// Language lists and extended stream properties can occur in either order.
+#[derive(Default)]
+struct StreamMetadata {
+    languages: Vec<[u8; 3]>,
+    properties: std::collections::BTreeMap<u8, (usize, u64)>,
+}
+
+impl StreamMetadata {
+    fn extension(&mut self, data: &[u8]) -> Result<(), String> {
+        const LANGUAGES: [u8; 16] = [
+            0xa9, 0x46, 0x43, 0x7c, 0xe0, 0xef, 0xfc, 0x4b, 0xb2, 0x29, 0x39, 0x3e, 0xde, 0x41,
+            0x5c, 0x85,
+        ];
+        const EXTENDED: [u8; 16] = [
+            0xcb, 0xa5, 0xe6, 0x14, 0x72, 0xc6, 0x32, 0x43, 0x83, 0x99, 0xa9, 0x69, 0x52, 0x06,
+            0x5b, 0x5a,
+        ];
+        let mut at = 22;
+        if data.len() < at || data.len() - at != u32le(data, 18)? as usize {
+            return Err("Invalid ASF header extension length".into());
+        }
+        while at < data.len() {
+            let (id, body, next) = object(data, at, data.len())?;
+            if id == LANGUAGES {
+                let count = u16le(body, 0)?;
+                let mut pos = 2;
+                for _ in 0..count {
+                    let len = usize::from(*body.get(pos).ok_or("Truncated ASF language length")?);
+                    pos += 1;
+                    let bytes = body
+                        .get(pos..pos + len)
+                        .filter(|_| len % 2 == 0)
+                        .ok_or("Invalid ASF language length")?;
+                    let units = bytes
+                        .chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .collect::<Vec<_>>();
+                    let label =
+                        String::from_utf16(&units).map_err(|_| "Invalid ASF language label")?;
+                    let label = label
+                        .trim_end_matches('\0')
+                        .split(['-', '_'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let code = match label.as_bytes() {
+                        &[a, b] => crate::playback::iso639_2(u16::from_be_bytes([a, b]) as u64)
+                            .as_bytes()
+                            .try_into()
+                            .unwrap_or(*b"und"),
+                        &[a, b, c] if label.bytes().all(|c| c.is_ascii_lowercase()) => [a, b, c],
+                        _ => *b"und",
+                    };
+                    self.languages.push(code);
+                    pos += len;
+                }
+            } else if id == EXTENDED {
+                let number = (u16le(body, 48)? & 0x7f) as u8;
+                self.properties
+                    .insert(number, (u16le(body, 50)? as usize, u64le(body, 52)?));
+            }
+            at = next;
+        }
+        Ok(())
+    }
 }
 
 fn header(data: &[u8]) -> Result<(Vec<Stream>, usize, usize, usize, u64), String> {
@@ -256,6 +334,11 @@ fn header(data: &[u8]) -> Result<(Vec<Stream>, usize, usize, usize, u64), String
     }
     let count = usize::try_from(u32le(data, 24)?).map_err(|_| "ASF object count overflow")?;
     let mut streams = Vec::new();
+    let mut metadata = StreamMetadata::default();
+    const EXTENSION: [u8; 16] = [
+        0xb5, 0x03, 0xbf, 0x5f, 0x2e, 0xa9, 0xcf, 0x11, 0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53,
+        0x65,
+    ];
     let mut min_packet = 0usize;
     let mut max_packet = 0usize;
     let mut declared_packets = 0u64;
@@ -272,6 +355,8 @@ fn header(data: &[u8]) -> Result<(Vec<Stream>, usize, usize, usize, u64), String
                 }
                 streams.push(stream);
             }
+        } else if id == EXTENSION {
+            metadata.extension(body)?;
         } else if id == FILE_PROPERTIES {
             if body.len() < 80 {
                 return Err("Truncated ASF file properties".into());
@@ -283,6 +368,14 @@ fn header(data: &[u8]) -> Result<(Vec<Stream>, usize, usize, usize, u64), String
                 .map_err(|_| "ASF maximum packet size overflow")?;
         }
         at = next;
+    }
+    for stream in &mut streams {
+        if let Some(&(index, ticks)) = metadata.properties.get(&stream.number) {
+            stream.frame_ticks = ticks;
+            if let Some(&language) = metadata.languages.get(index) {
+                stream.language = language;
+            }
+        }
     }
     if at != header_end {
         return Err("ASF header object count or length does not match".into());
@@ -611,7 +704,7 @@ impl<'a> Bits<'a> {
                 .zip(self.bytes.len().checked_mul(8))
                 .is_none_or(|(end, limit)| end > limit)
         {
-            return Err("Truncated WMV2 bitstream".into());
+            return Err("Truncated ASF video bitstream".into());
         }
         let mut value = 0u32;
         for _ in 0..count {
@@ -633,6 +726,8 @@ impl<'a> Bits<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Wmv2Header {
+    slices: usize,
+    payload_bit: usize,
     intra: bool,
     quantizer: u8,
     coefficient_table: Option<(u8, u8)>,
@@ -668,6 +763,8 @@ fn wmv2_header(private: &[u8], sample: &[u8]) -> Result<Wmv2Header, String> {
     }
     if !intra {
         return Ok(Wmv2Header {
+            slices: slices as usize,
+            payload_bit: bits.position,
             intra,
             quantizer,
             coefficient_table: None,
@@ -686,6 +783,8 @@ fn wmv2_header(private: &[u8], sample: &[u8]) -> Result<Wmv2Header, String> {
         dc_table = Some(bits.read(1)? as u8);
     }
     Ok(Wmv2Header {
+        slices: slices as usize,
+        payload_bit: bits.position,
         intra,
         quantizer,
         coefficient_table,
@@ -709,11 +808,17 @@ fn decode_video(
         return Err("ASF video stream contains no complete media objects".into());
     }
     let codec = &format.fourcc;
-    if codec == b"WMV2" {
-        let parsed = wmv2_header(&format.private, &samples[0].bytes)?;
-        return Err(format!("WMV2 {} picture (quantizer {}) parsed; coefficient and motion reconstruction is not implemented", if parsed.intra { "intra" } else { "predicted" }, parsed.quantizer));
+    if matches!(codec, b"WMV2" | b"WMV3") {
+        if codec == b"WMV3" && format.private.len() < 4 {
+            return Err("Missing WMV3 sequence header".into());
+        }
+        let frames = samples
+            .iter()
+            .map(|sample| intra::decode(format, &sample.bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok((format.width, format.height, frames, sample_rate(&samples)));
     }
-    if matches!(codec, b"WMV1" | b"WMV3" | b"WVC1" | b"WMVA") {
+    if matches!(codec, b"WMV1" | b"WVC1" | b"WMVA") {
         return Err(format!(
             "ASF video codec {} is identified, but the owned WMV/VC-1 decoder is not implemented",
             String::from_utf8_lossy(codec)
@@ -874,7 +979,7 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
         .collect::<Vec<_>>();
     packets.sort_by_key(|sample| (sample.timestamp, sample.number));
     if packets.is_empty() {
-        return Ok(None);
+        return Err(format!("ASF audio stream {} has no samples", stream.number));
     }
     let mut sound = match format.tag {
         1 | 3 => {
@@ -930,6 +1035,7 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
     if !format.private.is_empty() {
         sound.name = "Sound".into();
     }
+    sound.language = stream.language;
     Ok(Some(sound))
 }
 
@@ -1012,7 +1118,19 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     let StreamKind::Video(video_format) = &video.kind else {
         return Err("Invalid ASF video stream".into());
     };
-    let (width, height, frames, fps) = decode_video(video_format, &samples, video.number)?;
+    let (width, height, frames, mut fps) = decode_video(video_format, &samples, video.number)?;
+    if video.frame_ticks != 0 {
+        let mut a = 10_000_000;
+        let mut b = video.frame_ticks;
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        fps = (
+            (10_000_000 / a) as u32,
+            u32::try_from(video.frame_ticks / a)
+                .map_err(|_| "ASF picture clock exceeds supported precision")?,
+        );
+    }
     if frames.is_empty() {
         return Err("ASF video stream contains no decodable pictures".into());
     }
@@ -1022,6 +1140,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
             audio.push(sound);
         }
     }
+    audio.sort_by_key(|sound| !sound.language.eq_ignore_ascii_case(b"eng"));
     Ok(Clip {
         width,
         height,
@@ -1035,6 +1154,32 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
 mod tests {
     use super::*;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+    #[test]
+    #[ignore = "Requires ASF_INTRA and ASF_INTRA_RGB reference media"]
+    fn reconstructs_intra_reference() {
+        let input = std::fs::read(std::env::var("ASF_INTRA").unwrap()).unwrap();
+        let expected = std::fs::read(std::env::var("ASF_INTRA_RGB").unwrap()).unwrap();
+        let clip = decode(&input).expect("decode intra ASF");
+        let pixels = clip.frames.concat();
+        assert_eq!(pixels.len(), expected.len());
+        let errors: Vec<_> = pixels
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.abs_diff(*b) as usize)
+            .collect();
+        let mean = errors.iter().sum::<usize>() as f64 / errors.len() as f64;
+        eprintln!(
+            "frames {} audio {} mean {} max {}",
+            clip.frames.len(),
+            clip.audio.len(),
+            mean,
+            errors.iter().max().unwrap()
+        );
+        assert_eq!(clip.frames.len(), 5);
+        assert_eq!(clip.audio.len(), 2);
+        assert!(mean < 2.0, "pixel mean error {mean}");
+    }
 
     fn object(id: &[u8; 16], body: &[u8]) -> Vec<u8> {
         let mut bytes = id.to_vec();
@@ -1153,9 +1298,9 @@ mod tests {
     #[test]
     fn identifies_wmv_without_fabricating_a_picture() {
         let result = decode(&file(&[0; 16], &[0; 4], b"WMV3"));
-        let error = result.expect_err("WMV3 requires a real video decoder");
+        let error = result.expect_err("WMV3 requires a sequence header");
         assert!(error.contains("WMV3"), "{error}");
-        assert!(error.contains("not implemented"), "{error}");
+        assert!(error.contains("sequence header"), "{error}");
     }
 
     #[test]

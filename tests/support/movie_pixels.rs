@@ -107,6 +107,7 @@ fn compressed_pictures_in_presentation_order() {
             "testsrc2=size=64x48:rate=5:duration=3",
             &["-c:v", "mpeg4", "-bf", "2"],
         ),
+        ("intra.wmv", "testsrc2=size=64x48:rate=5:duration=1", &["-c:v","wmv2","-g","1"]),
         (
             "edge.avi",
             "testsrc2=size=62x44:rate=5:duration=1",
