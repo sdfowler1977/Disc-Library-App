@@ -108,6 +108,12 @@ mod keyframe_motion;
 mod interchange_atoms;
 #[allow(dead_code)]
 mod media_organizer;
+#[allow(dead_code)]
+mod dvd_navigator;
+#[allow(dead_code)]
+mod scene_transitions;
+#[allow(dead_code)]
+mod dazzle_studio_mixer_widgets;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
