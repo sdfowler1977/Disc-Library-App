@@ -67,8 +67,16 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const VIDEO_HEVC: u32 = 0x3536_3248; // 'H265'
+pub const VIDEO_VP9: u32 = 0x3930_5056; // 'VP09'
+pub const VIDEO_AV1: u32 = 0x3130_5641; // 'AV01'
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+pub const AUDIO_MP3: u32 = 0x2033_504D; // 'MP3 '
+pub const AUDIO_PCM: u32 = 0x004D_4350; // 'PCM'
+pub const AUDIO_FLAC: u32 = 0x4341_4C46; // 'FLAC'
+pub const AUDIO_ALAC: u32 = 0x4341_4C41; // 'ALAC'
+pub const AUDIO_OPUS: u32 = 0x5355_504F; // 'OPUS'
 
 // The codes of the older codecs the library still holds. Each one is written
 // the same way as the codes above, so the little-endian bytes of the number
@@ -93,6 +101,9 @@ pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
 pub fn codec_name(code: u32) -> &'static str {
     match code {
         VIDEO_H264 => "h264",
+        VIDEO_HEVC => "hevc",
+        VIDEO_VP9 => "vp9",
+        VIDEO_AV1 => "av1",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -108,6 +119,11 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_INDEO => "iv32",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
+        AUDIO_MP3 => "mp3",
+        AUDIO_PCM => "pcm",
+        AUDIO_FLAC => "flac",
+        AUDIO_ALAC => "alac",
+        AUDIO_OPUS => "opus",
         _ => "",
     }
 }
@@ -174,59 +190,278 @@ pub fn detect(path: &Path) -> R<SourceKind> {
 }
 
 pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
+    let (info, shapes) = probe_transport_streams(path)?;
+    Ok((info, shapes.len() as u64))
+}
+
+/// One audio track as the container's own headers state it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioShape {
+    pub codec: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+fn probe_transport_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     use super::transport::{demux, Codec};
     let tracks = demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    let video = tracks.iter().find(|track| track.codec == Codec::Video)
-        .ok_or("Transport stream has no MPEG-2 picture track")?;
-    let sequence = super::mpeg2::find_sequence_header(&video.bytes)
-        .ok_or("Transport stream has no MPEG-2 sequence header")?;
-    let count = tracks.iter().filter(|track| track.codec != Codec::Video).count();
-    let audio = tracks.iter().filter(|track| track.codec != Codec::Video)
-        .min_by_key(|track| !track.language.eq_ignore_ascii_case(b"eng"));
+    let video = tracks
+        .iter()
+        .find(|track| matches!(track.codec, Codec::Video | Codec::H264))
+        .ok_or("Transport stream has no picture track")?;
+    let (size, fps, video_code) = match video.codec {
+        Codec::H264 => {
+            let (size, fps) = h264_transport_shape(&video.bytes)
+                .ok_or("Transport stream has no H.264 sequence parameter set")?;
+            (size, fps, VIDEO_H264)
+        }
+        _ => {
+            let sequence = super::mpeg2::find_sequence_header(&video.bytes)
+                .ok_or("Transport stream has no MPEG-2 sequence header")?;
+            (
+                (sequence.width as u32, sequence.height as u32),
+                (sequence.frame_rate_num, sequence.frame_rate_den),
+                VIDEO_MPEG2,
+            )
+        }
+    };
+    let mut shapes = Vec::new();
+    let mut ordered: Vec<_> = tracks
+        .iter()
+        .filter(|track| !matches!(track.codec, Codec::Video | Codec::H264))
+        .collect();
+    ordered.sort_by_key(|track| (!track.language.eq_ignore_ascii_case(b"eng"), track.pid));
+    for track in ordered {
+        if let Some(shape) = transport_audio_shape(track.codec, &track.bytes) {
+            shapes.push(shape);
+        }
+    }
     let info = Info {
-        size: (sequence.width as u32, sequence.height as u32),
-        fps: (sequence.frame_rate_num, sequence.frame_rate_den),
-        video: VIDEO_MPEG2,
-        audio: match audio.map(|track| track.codec) {
-            Some(Codec::Ac3) => AUDIO_AC3,
-            Some(Codec::Aac) => AUDIO_AAC,
-            _ => 0,
-        },
+        size,
+        fps,
+        video: video_code,
+        audio: shapes.first().map_or(0, |shape| shape.codec),
         ..Info::default()
     };
-    Ok((info, count as u64))
+    Ok((info, shapes))
+}
+
+fn find_start_codes(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 {
+            if bytes[i + 2] == 1 {
+                let start = i + 3;
+                let mut end = start;
+                while end + 3 <= bytes.len()
+                    && !(bytes[end] == 0 && bytes[end + 1] == 0 && bytes[end + 2] == 1)
+                {
+                    end += 1;
+                }
+                while end > start && bytes[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    out.push((start, end));
+                }
+                i = end.max(start);
+                continue;
+            }
+            if i + 4 <= bytes.len() && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                let start = i + 4;
+                let mut end = start;
+                while end + 3 <= bytes.len()
+                    && !(bytes[end] == 0 && bytes[end + 1] == 0 && bytes[end + 2] == 1)
+                {
+                    end += 1;
+                }
+                while end > start && bytes[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    out.push((start, end));
+                }
+                i = end.max(start);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn h264_transport_shape(bytes: &[u8]) -> Option<((u32, u32), (u32, u32))> {
+    for (start, end) in find_start_codes(bytes) {
+        let nal = &bytes[start..end];
+        if nal[0] & 0x1f == 7 {
+            if let Ok((width, height, rate)) = super::h264::sps_dimensions_and_rate(nal) {
+                return Some(((width, height), rate.unwrap_or((25, 1))));
+            }
+        }
+    }
+    None
+}
+
+fn transport_audio_shape(codec: super::transport::Codec, bytes: &[u8]) -> Option<AudioShape> {
+    use super::transport::Codec;
+    match codec {
+        Codec::Ac3 => {
+            let info = super::ac3::parse_frame_header(bytes)?;
+            Some(AudioShape {
+                codec: AUDIO_AC3,
+                sample_rate: info.sample_rate,
+                channels: info.channels,
+            })
+        }
+        Codec::Aac => {
+            let (sample_rate, channels) = adts_shape(bytes)?;
+            Some(AudioShape {
+                codec: AUDIO_AAC,
+                sample_rate,
+                channels,
+            })
+        }
+        Codec::Mp3 => {
+            let (sample_rate, channels) = mp3_frame_shape(bytes)?;
+            Some(AudioShape {
+                codec: AUDIO_MP3,
+                sample_rate,
+                channels,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn adts_shape(bytes: &[u8]) -> Option<(u32, u16)> {
+    let mut pos = 0usize;
+    while pos + 7 <= bytes.len() {
+        if bytes[pos] == 0xFF && bytes[pos + 1] & 0xF0 == 0xF0 {
+            let rate_index = usize::from((bytes[pos + 2] >> 2) & 0x0F);
+            if rate_index < 13 {
+                let rates = [
+                    96_000u32, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000,
+                    12_000, 11_025, 8_000, 7_350,
+                ];
+                let channels = (((bytes[pos + 2] & 0x01) << 2) | (bytes[pos + 3] >> 6)) as u16;
+                return Some((rates[rate_index], channels.max(1)));
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn mp3_frame_shape(bytes: &[u8]) -> Option<(u32, u16)> {
+    let mut pos = 0usize;
+    if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
+        let size = (usize::from(bytes[6] & 0x7f) << 21)
+            | (usize::from(bytes[7] & 0x7f) << 14)
+            | (usize::from(bytes[8] & 0x7f) << 7)
+            | usize::from(bytes[9] & 0x7f);
+        pos = 10 + size;
+    }
+    while pos + 4 <= bytes.len() {
+        let header = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        if header & 0xFFE0_0000 == 0xFFE0_0000 {
+            let version = (header >> 19) & 0x03;
+            let layer = (header >> 17) & 0x03;
+            let rate_index = ((header >> 10) & 0x03) as usize;
+            if version != 1 && layer == 1 && rate_index < 3 {
+                let base = [44_100u32, 48_000, 32_000][rate_index];
+                let rate = match version {
+                    3 => base,
+                    2 => base / 2,
+                    0 => base / 4,
+                    _ => base,
+                };
+                let channels = if (header >> 6) & 0x03 == 3 { 1 } else { 2 };
+                return Some((rate, channels));
+            }
+        }
+        pos += 1;
+    }
+    None
 }
 
 /// Read what the pipeline needs to know about a source.
 pub fn probe(path: &Path) -> R<Info> {
+    probe_streams(path).map(|(info, _)| info)
+}
+
+/// Read what the pipeline needs to know about a source and the shape of every
+/// sound track its own headers state.
+pub fn probe_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     match detect(path)? {
-        SourceKind::Mp4 => probe_mp4(path),
-        SourceKind::Matroska => super::containers::probe_matroska(path),
-        SourceKind::Avi => super::containers::probe_avi(path),
-        SourceKind::Asf => super::containers::probe_asf(path),
-        SourceKind::ProgramStream => probe_program_stream(path),
-        SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
-        SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
-        SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::Mp4 => probe_mp4_streams(path),
+        SourceKind::Matroska => super::containers::probe_matroska_streams(path),
+        SourceKind::Avi => super::containers::probe_avi_streams(path),
+        SourceKind::Asf => super::containers::probe_asf_streams(path),
+        SourceKind::ProgramStream => probe_program_stream(path).map(|info| (info, Vec::new())),
+        SourceKind::TransportStream => probe_transport_streams(path),
+        SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path).map(|info| (info, Vec::new())),
+        SourceKind::Ac3Elementary => probe_ac3_elementary(path).map(|info| (info, Vec::new())),
         SourceKind::Legacy(kind) => match kind {
             super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
-                super::legacy::probe_bink(path)
+                super::legacy::probe_bink(path).map(|info| (info, Vec::new()))
             }
-            super::legacy::Legacy::Smacker => super::legacy::probe_smacker(path),
-            super::legacy::Legacy::Flv => super::legacy::probe_flv(path),
-            super::legacy::Legacy::Dv => super::legacy::probe_dv(path),
+            super::legacy::Legacy::Smacker => {
+                super::legacy::probe_smacker(path).map(|info| (info, Vec::new()))
+            }
+            super::legacy::Legacy::Flv => {
+                let info = super::legacy::probe_flv(path)?;
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                let shapes = flv_audio_shape(&bytes).into_iter().collect();
+                Ok((info, shapes))
+            }
+            super::legacy::Legacy::Dv => {
+                super::legacy::probe_dv(path).map(|info| (info, Vec::new()))
+            }
         },
     }
 }
 
+fn mp4_video_code(track: &super::mp4::Mp4Track) -> u32 {
+    match track.codec.as_str() {
+        "avc1" | "avc3" | "H264" => VIDEO_H264,
+        "hvc1" | "hev1" | "H265" => VIDEO_HEVC,
+        "vp09" | "VP09" => VIDEO_VP9,
+        "av01" | "AV01" => VIDEO_AV1,
+        "mp4v" => VIDEO_MPEG4,
+        "m2v1" => VIDEO_MPEG2,
+        _ if track.codec.to_ascii_lowercase().contains("mpeg2") => VIDEO_MPEG2,
+        _ => 0,
+    }
+}
+
+fn mp4_audio_code(track: &super::mp4::Mp4Track) -> u32 {
+    match track.codec.as_str() {
+        "mp4a" => {
+            // MP3 in an MPEG-4 container uses the same sample entry; its
+            // object type is 0x6b or 0x69 in the audio specific config.
+            if track.audio_specific_config[0] >> 3 == 6 {
+                AUDIO_MP3
+            } else {
+                AUDIO_AAC
+            }
+        }
+        "ac-3" | "ac3 " => AUDIO_AC3,
+        "alac" => AUDIO_ALAC,
+        "fLaC" => AUDIO_FLAC,
+        ".mp3" => AUDIO_MP3,
+        "Opus" => AUDIO_OPUS,
+        "sowt" | "twos" | "lpcm" | "ipcm" => AUDIO_PCM,
+        _ if track.is_ac3 => AUDIO_AC3,
+        _ => 0,
+    }
+}
+
 /// Read the track tables of an MP4 source.
-fn probe_mp4(path: &Path) -> R<Info> {
+fn probe_mp4_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     let tracks = super::mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
-    let audio = tracks.iter().find(|t| !t.is_video());
-    let (width, height) = video
-        .map(|t| (t.width, t.height))
-        .unwrap_or((0, 0));
+    let (width, height) = video.map(|t| (t.width, t.height)).unwrap_or((0, 0));
     let fps = video
         .map(|t| {
             if t.sample_delta == 0 {
@@ -236,29 +471,87 @@ fn probe_mp4(path: &Path) -> R<Info> {
             }
         })
         .unwrap_or((25, 1));
-    let ticks = video
+    let ticks = tracks
+        .iter()
         .map(|t| {
-            let frames = t.sizes.len() as u64;
-            let seconds = frames as f64 * f64::from(t.sample_delta.max(1)) / f64::from(t.timescale.max(1));
+            let seconds = t.duration_ticks as f64 / f64::from(t.timescale.max(1));
             (seconds * 10_000_000.0) as u64
         })
+        .max()
         .unwrap_or(0);
-    Ok(Info {
+    let mut shapes = Vec::new();
+    for track in tracks.iter().filter(|t| !t.is_video()) {
+        shapes.push(AudioShape {
+            codec: mp4_audio_code(track),
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+        });
+    }
+    let info = Info {
         size: (width, height),
         par: (1, 1),
         fps,
         ticks,
-        video: video.map(|_| VIDEO_H264).unwrap_or(0),
-        audio: audio
-            .map(|t| {
-                if t.is_ac3 {
-                    AUDIO_AC3
-                } else {
-                    AUDIO_AAC
-                }
-            })
-            .unwrap_or(0),
-    })
+        video: video.map(mp4_video_code).unwrap_or(0),
+        audio: shapes.first().map_or(0, |shape| shape.codec),
+    };
+    Ok((info, shapes))
+}
+
+/// Read the first sound tag of a Flash video file.
+fn flv_audio_shape(bytes: &[u8]) -> Option<AudioShape> {
+    if bytes.len() < 13 || &bytes[..3] != b"FLV" {
+        return None;
+    }
+    let mut pos = 13usize;
+    while pos + 11 <= bytes.len() {
+        let tag_type = bytes[pos];
+        let size = (usize::from(bytes[pos + 1]) << 16)
+            | (usize::from(bytes[pos + 2]) << 8)
+            | usize::from(bytes[pos + 3]);
+        let data = pos + 11;
+        if data + size > bytes.len() {
+            break;
+        }
+        if tag_type == 8 && size >= 2 {
+            let flags = bytes[data];
+            let rate_index = usize::from((flags >> 2) & 0x03);
+            let rates = [5_500u32, 11_000, 22_000, 44_000];
+            let sample_rate = *rates.get(rate_index)?;
+            let channels = if flags & 0x01 != 0 { 2 } else { 1 };
+            let codec = match flags >> 4 {
+                2 => AUDIO_MP3,
+                10 => AUDIO_AAC,
+                3 | 0 | 1 => AUDIO_PCM,
+                _ => return None,
+            };
+            let is_aac = flags >> 4 == 10;
+            if is_aac && size >= 4 {
+                // AAC sequence header: object type and rate index follow the
+                // five bit audio object type and four bit frequency index.
+                let cfg = &bytes[data + 2..data + 4];
+                let rate_index = usize::from(((cfg[0] & 0x07) << 1) | (cfg[1] >> 7));
+                let table = [
+                    96_000u32, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000,
+                    12_000, 11_025, 8_000, 7_350,
+                ];
+                let rate = table.get(rate_index).copied().unwrap_or(sample_rate);
+                let channel_bits = ((cfg[1] >> 3) & 0x0F) as u16;
+                return Some(AudioShape {
+                    codec,
+                    sample_rate: rate,
+                    channels: channel_bits.max(1),
+                });
+            }
+            return Some(AudioShape {
+                codec,
+                sample_rate,
+                channels,
+            });
+        }
+        pos = data + size + 4;
+    }
+    None
 }
 
 /// Read the geometry and frame rate of a program stream.

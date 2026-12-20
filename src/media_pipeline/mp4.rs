@@ -27,6 +27,12 @@ pub enum AudioCodec {
     Aac { audio_specific_config: [u8; 2] },
     /// Raw AC-3 syncframes passed through without re-encoding.
     Ac3,
+    /// FLAC frames with the 34-byte STREAMINFO metadata payload.
+    Flac { streaminfo: Vec<u8> },
+    /// ALAC frames with the 36-byte `alac` configuration box.
+    Alac { cookie: Vec<u8> },
+    /// MPEG-1 Layer III frames.
+    Mp3,
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -70,6 +76,53 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Ac3,
+        }
+    }
+
+    pub fn flac(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        streaminfo: Vec<u8>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Flac { streaminfo },
+        }
+    }
+
+    pub fn alac(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        cookie: Vec<u8>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Alac { cookie },
+        }
+    }
+
+    pub fn mp3(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Mp3,
         }
     }
 
@@ -152,6 +205,8 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
+    brand: [u8; 4],
+    video_enabled: bool,
 }
 
 impl Mp4Writer {
@@ -164,6 +219,20 @@ impl Mp4Writer {
         fps: u32,
         tags: &MediaTags,
         chapters: &[MarkerSpan],
+    ) -> R<Self> {
+        Self::create_with_brand(target, width, height, fps, tags, chapters, *b"isom")
+    }
+
+    /// Start a new ISO base media file with a caller-selected major brand,
+    /// such as the QuickTime movie brand used by `.mov` delivery.
+    pub fn create_with_brand(
+        target: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+        brand: [u8; 4],
     ) -> R<Self> {
         let video_scratch = scratch_path(target, "video");
         let scratch_file = OpenOptions::new()
@@ -194,6 +263,49 @@ impl Mp4Writer {
             audio: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
+            brand,
+            video_enabled: true,
+        })
+    }
+
+    /// Start a new ISO base media file that carries sound tracks only, such as
+    /// a `.m4a` delivery holding ALAC.
+    pub fn create_audio_only(
+        target: &Path,
+        tags: &MediaTags,
+        brand: [u8; 4],
+    ) -> R<Self> {
+        let video_scratch = scratch_path(target, "video");
+        let scratch_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&video_scratch)
+            .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
+        Ok(Self {
+            target: target.to_path_buf(),
+            scratches: vec![video_scratch.clone()],
+            video_scratch,
+            video_file: Some(BufWriter::new(scratch_file)),
+            audio_scratch: Vec::new(),
+            audio_files: Vec::new(),
+            width: 0,
+            height: 0,
+            fps: 1,
+            picture_rate: None,
+            avcc_record: Vec::new(),
+            video: VideoState {
+                delay_ms: 0,
+                sizes: Vec::new(),
+                keyframes: Vec::new(),
+                durations: Vec::new(),
+                composition_offsets: Vec::new(),
+            },
+            audio: Vec::new(),
+            tags: tags.clone(),
+            chapters: Vec::new(),
+            brand,
+            video_enabled: false,
         })
     }
 
@@ -419,7 +531,7 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = build_ftyp(self.brand);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -555,9 +667,33 @@ impl Mp4Writer {
         order
     }
 
+    fn audio_duration_ms(&self) -> u32 {
+        self.audio
+            .iter()
+            .map(|state| {
+                let sr = u64::from(state.spec.sample_rate.max(1));
+                let samples = if state.durations.is_empty() {
+                    u64::from(state.lead).saturating_add(
+                        state.sizes.len() as u64 * u64::from(state.samples_per_channel.max(1)),
+                    )
+                } else {
+                    state.durations.iter().map(|&d| u64::from(d)).sum()
+                };
+                (samples.saturating_mul(1000) / sr) as u32
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
-        let movie_dur_ms = self.picture_duration_ms().saturating_add(self.video.delay_ms);
-        let next_track_id = (2 + order.len()) as u32;
+        let video_ms = if self.video_enabled {
+            self.picture_duration_ms().saturating_add(self.video.delay_ms)
+        } else {
+            0
+        };
+        let movie_dur_ms = video_ms.max(self.audio_duration_ms());
+        let audio_base = if self.video_enabled { 2 } else { 1 };
+        let next_track_id = (audio_base + order.len()) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -574,9 +710,11 @@ impl Mp4Writer {
 
         let mut moov_body = Vec::new();
         moov_body.extend_from_slice(&mvhd);
-        moov_body.extend_from_slice(&self.build_video_trak(movie_dur_ms, video_offset, use_co64));
+        if self.video_enabled {
+            moov_body.extend_from_slice(&self.build_video_trak(movie_dur_ms, video_offset, use_co64));
+        }
         for (idx, &track) in order.iter().enumerate() {
-            let track_id = (idx + 2) as u32;
+            let track_id = (idx + audio_base) as u32;
             let is_default = idx == 0;
             moov_body.extend_from_slice(&self.build_audio_trak(
                 track,
@@ -846,6 +984,9 @@ impl Mp4Writer {
                 audio_specific_config,
             } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
             AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+            AudioCodec::Flac { streaminfo } => (b"fLaC", write_dfla(streaminfo)),
+            AudioCodec::Alac { cookie } => (b"alac", write_alac_box(cookie)),
+            AudioCodec::Mp3 => (b".mp3", write_esds_mp3(avg_bps)),
         };
 
         let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
@@ -1059,14 +1200,19 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp() -> Vec<u8> {
+fn build_ftyp(brand: [u8; 4]) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"avc1");
-    body.extend_from_slice(b"mp41");
+    body.extend_from_slice(&brand);
+    if brand == *b"qt  " {
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"qt  ");
+    } else {
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(&brand);
+        body.extend_from_slice(b"iso2");
+        body.extend_from_slice(b"avc1");
+        body.extend_from_slice(b"mp41");
+    }
     box_wrap(b"ftyp", &body)
 }
 
@@ -1140,6 +1286,76 @@ fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
     body.push(0x01);
     body.push(0x02);
 
+    full_box(b"esds", 0, 0, &body)
+}
+
+/// Extract the first STREAMINFO payload from the contents of a `dfLa` box.
+fn flac_streaminfo(blocks: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos + 4 <= blocks.len() {
+        let header = blocks[pos];
+        let last = header & 0x80 != 0;
+        let kind = header & 0x7F;
+        let len = (usize::from(blocks[pos + 1]) << 16)
+            | (usize::from(blocks[pos + 2]) << 8)
+            | usize::from(blocks[pos + 3]);
+        let payload = blocks.get(pos + 4..pos + 4 + len)?;
+        if kind == 0 && payload.len() == 34 {
+            return Some(payload);
+        }
+        pos += 4 + len;
+        if last {
+            break;
+        }
+    }
+    None
+}
+
+/// Build the `dfLa` box that carries FLAC STREAMINFO in MP4.
+fn write_dfla(streaminfo: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 4 + streaminfo.len());
+    body.extend_from_slice(&[0u8; 4]);
+    body.push(0x80);
+    let len = streaminfo.len() as u32;
+    body.push(((len >> 16) & 0xFF) as u8);
+    body.push(((len >> 8) & 0xFF) as u8);
+    body.push((len & 0xFF) as u8);
+    body.extend_from_slice(streaminfo);
+    box_wrap(b"dfLa", &body)
+}
+
+/// Build the `alac` configuration box from a stored cookie.
+fn write_alac_box(cookie: &[u8]) -> Vec<u8> {
+    if cookie.len() >= 36 && &cookie[4..8] == b"alac" {
+        return cookie[..36].to_vec();
+    }
+    let mut body = Vec::with_capacity(28);
+    body.extend_from_slice(&[0u8; 4]);
+    if cookie.len() >= 24 {
+        body.extend_from_slice(&cookie[..24]);
+    } else {
+        body.resize(28, 0);
+    }
+    box_wrap(b"alac", &body)
+}
+
+/// Build an `esds` box for MPEG-1 Layer III audio (object type 0x6B).
+fn write_esds_mp3(bitrate_bps: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(32);
+    body.push(0x03);
+    body.push(23);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(0x00);
+    body.push(0x04);
+    body.push(15);
+    body.push(0x6B);
+    body.push(0x15);
+    body.extend_from_slice(&[0x00, 0x06, 0x00]);
+    body.extend_from_slice(&bitrate_bps.to_be_bytes());
+    body.extend_from_slice(&bitrate_bps.to_be_bytes());
+    body.push(0x06);
+    body.push(0x01);
+    body.push(0x02);
     full_box(b"esds", 0, 0, &body)
 }
 
@@ -1266,6 +1482,9 @@ pub struct Mp4Track {
     pub avcc_record: Vec<u8>,
     pub audio_specific_config: [u8; 2],
     pub is_ac3: bool,
+    /// Codec configuration bytes: the FLAC STREAMINFO payload, the 36-byte
+    /// ALAC configuration box, or empty for codecs that need none.
+    pub audio_config: Vec<u8>,
     pub timescale: u32,
     pub sample_delta: u32,
     /// Decode duration of each sample, expanded from the `stts` runs.
@@ -1471,8 +1690,17 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
-        read_stsd(stsd)?;
+    let (
+        codec,
+        width,
+        height,
+        avcc_record,
+        audio_specific_config,
+        is_ac3,
+        channels,
+        sample_rate,
+        audio_config,
+    ) = read_stsd(stsd)?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -1636,6 +1864,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         avcc_record,
         audio_specific_config,
         is_ac3,
+        audio_config,
         timescale,
         sample_delta,
         sample_durations,
@@ -1692,6 +1921,7 @@ type StsdInfo = (
     bool,
     u16,
     u32,
+    Vec<u8>,
 );
 
 fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
@@ -1708,6 +1938,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
+    let mut audio_config = Vec::new();
     if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
@@ -1716,22 +1947,59 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }
-    } else if &code == b"mp4a" || &code == b"ac-3" {
+    } else if matches!(&code, b"mp4a" | b"ac-3" | b"fLaC" | b"alac" | b".mp3" | b"mp3 ") {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_child_box(body, 28, b"esds") {
-            if let Some(asc) = find_audio_specific_config(esds) {
-                audio_specific_config = asc;
-                // MP4 sample entries often say stereo even for a mono AAC stream.
-                if asc[0] >> 3 == 2 {
-                    channels = match (asc[1] >> 3) & 15 {
-                        n @ 1..=6 => u16::from(n),
-                        7 => 8,
-                        _ => channels,
-                    };
+        if &code == b"mp4a" {
+            if let Some(esds) = find_child_box(body, 28, b"esds") {
+                if let Some(asc) = find_audio_specific_config(esds) {
+                    audio_specific_config = asc;
+                    // MP4 sample entries often say stereo even for a mono AAC stream.
+                    if asc[0] >> 3 == 2 {
+                        channels = match (asc[1] >> 3) & 15 {
+                            n @ 1..=6 => u16::from(n),
+                            7 => 8,
+                            _ => channels,
+                        };
+                    }
                 }
+            }
+        } else if &code == b"fLaC" {
+            let child = find_child_box(body, 28, b"dfLa")?;
+            let blocks = child.get(4..)?;
+            let info = flac_streaminfo(blocks)?;
+            if info.len() == 34 {
+                let packed = u64::from_be_bytes(info[10..18].try_into().ok()?);
+                let rate = ((packed >> 44) & 0xF_FFFF) as u32;
+                let ch = (((packed >> 41) & 0x07) as u16) + 1;
+                let bps = (((packed >> 36) & 0x1F) as u8) + 1;
+                if rate != 0 {
+                    sample_rate = rate;
+                }
+                channels = ch;
+                if bps != 0 {
+                    body.get(..28)?;
+                }
+                audio_config = info.to_vec();
+            }
+        } else if &code == b"alac" {
+            let child = find_child_box(body, 28, b"alac")?;
+            if child.len() >= 28 {
+                let mut cookie = Vec::with_capacity(36);
+                cookie.extend_from_slice(&36u32.to_be_bytes());
+                cookie.extend_from_slice(b"alac");
+                cookie.extend_from_slice(&child[..28]);
+                let rate = u32::from_be_bytes([cookie[32], cookie[33], cookie[34], cookie[35]]);
+                let ch = u16::from(cookie[21]);
+                if rate != 0 {
+                    sample_rate = rate;
+                }
+                if ch != 0 {
+                    channels = ch;
+                }
+                audio_config = cookie;
             }
         }
     }
@@ -1744,6 +2012,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         is_ac3,
         channels,
         sample_rate,
+        audio_config,
     ))
 }
 

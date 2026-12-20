@@ -103,6 +103,29 @@ use sha2::{Digest, Sha256};
 /// The codec names the encode profile accepts.
 const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
 
+/// The RPC methods the media batch conversion queue and the A/B compare
+/// engine answer, and the description each one carries.
+///
+/// Each method runs the one action its name states, so a peer needs no action
+/// field and cannot ask the queue for something it does not answer.
+const CONVERT_METHODS: &[(&str, &str)] = &[
+    ("batch_convert.status", "Read the conversion queue: telemetry, jobs and pending actions."),
+    ("batch_convert.add", "Enqueue one file for conversion. States a source, a target profile and optionally a title, tags, priority and post-queue actions."),
+    ("batch_convert.run", "Convert every job the dispatch offers, for real, and report the files written."),
+    ("batch_convert.actions", "Carry out the post-queue actions that became due."),
+    ("batch_convert.hold", "Hold one job back from the dispatch."),
+    ("batch_convert.release", "Return a held job to the dispatch."),
+    ("batch_convert.priority", "Set one job's dispatch priority; higher runs first."),
+    ("batch_convert.pause", "Stop dispatching new jobs and let the running ones finish."),
+    ("batch_convert.resume", "Dispatch again after a pause."),
+    ("batch_convert.remove", "Drop one job from the queue."),
+    ("batch_convert.clear_finished", "Drop every finished job from the queue."),
+    ("batch_convert.probe", "Read the measured facts of one file."),
+    ("batch_convert.checkpoint", "Save the queue's checkpoint now."),
+    ("ab_compare.compare", "Compare a reference file against a candidate file on the media they hold."),
+    ("ab_compare.probe", "Read the measured facts of one file."),
+];
+
 /// One structured studio event: what happened, when, and the bounded detail.
 #[derive(Clone, Debug)]
 struct StudioEvent {
@@ -1482,6 +1505,16 @@ impl App for Desktop {
             entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             tools.push(entry);
         }
+        for (method, description) in CONVERT_METHODS {
+            let mut entry = tool(
+                method,
+                &format!("{description} Pass the request fields as a JSON object or JSON text."),
+                "input?",
+            );
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            tools.push(entry);
+        }
         tools
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1540,6 +1573,27 @@ impl App for Desktop {
                 }
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+        }
+        if let Some((operation, action)) = CONVERT_METHODS
+            .iter()
+            .find(|&&(name, _)| name == k)
+            .map(|&(name, _)| {
+                let (operation, action) = name.rsplit_once('.').unwrap_or((name, "status"));
+                (operation, action.replace('_', "-"))
+            })
+        {
+            let mut values: serde_json::Map<String, V> = match x.get("input") {
+                Some(V::String(text)) => serde_json::from_str(text).map_err(|e| e.to_string())?,
+                Some(V::Object(map)) => map.clone(),
+                Some(V::Null) | None => {
+                    let mut map = x.as_object().cloned().ok_or("Operation input must be a JSON object or JSON text")?;
+                    map.remove("input");
+                    map
+                }
+                _ => return Err("Operation input must be a JSON object or JSON text".into()),
+            };
+            values.insert("action".into(), json!(action));
+            return crate::engine_cli::operation(operation, &V::Object(values).to_string());
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             let input = match x.get("input") {

@@ -794,48 +794,52 @@ pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f
                 .ok_or("AAC length overflow")?,
         )
         .map_err(|_| "Unable to allocate AAC samples")?;
-    for bytes in samples {
-        let mut reader = AudioBits { bytes, bit: 0 };
-        let offset = output.len();
-        output.resize(offset + stride, 0.0);
-        let mut channel = 0;
-        loop {
-            let element = reader.take(3)?;
-            if element == 7 {
-                break;
-            }
-            if element == 6 {
-                reader.skip_fill()?;
-                continue;
-            }
-            if !matches!(element, 0 | 1 | 3) {
-                return Err(format!("Unsupported AAC element {element}"));
-            }
-            reader.take(4)?;
-            let pair = element == 1;
-            let common = if pair && reader.take(1)? != 0 {
-                let bands = reader.bands()?;
-                if reader.take(2)? != 0 {
-                    return Err("Unsupported mid-side AAC".into());
+    for (frame_index, bytes) in samples.iter().enumerate() {
+        (|| -> Result<(), String> {
+            let mut reader = AudioBits { bytes, bit: 0 };
+            let offset = output.len();
+            output.resize(offset + stride, 0.0);
+            let mut channel = 0;
+            loop {
+                let element = reader.take(3)?;
+                if element == 7 {
+                    break;
                 }
-                Some(bands)
-            } else {
-                None
-            };
-            for _ in 0..if pair { 2 } else { 1 } {
-                let index = *layout.get(channel).ok_or("Excess AAC channels")?;
-                synthesis(
-                    &reader.spectral(common)?,
-                    &mut overlap[index],
-                    &mut output[offset + index..],
-                    channels,
-                );
-                channel += 1;
+                if element == 6 {
+                    reader.skip_fill()?;
+                    continue;
+                }
+                if !matches!(element, 0 | 1 | 3) {
+                    return Err(format!("Unsupported AAC element {element}"));
+                }
+                reader.take(4)?;
+                let pair = element == 1;
+                let common = if pair && reader.take(1)? != 0 {
+                    let bands = reader.bands()?;
+                    if reader.take(2)? != 0 {
+                        return Err("Unsupported mid-side AAC".into());
+                    }
+                    Some(bands)
+                } else {
+                    None
+                };
+                for _ in 0..if pair { 2 } else { 1 } {
+                    let index = *layout.get(channel).ok_or("Excess AAC channels")?;
+                    synthesis(
+                        &reader.spectral(common)?,
+                        &mut overlap[index],
+                        &mut output[offset + index..],
+                        channels,
+                    );
+                    channel += 1;
+                }
             }
-        }
-        if channel != channels {
-            return Err("Incomplete AAC channel layout".into());
-        }
+            if channel != channels {
+                return Err("Incomplete AAC channel layout".into());
+            }
+            Ok(())
+        })()
+        .map_err(|error| format!("AAC frame {frame_index}: {error}"))?;
     }
     Ok(output)
 }

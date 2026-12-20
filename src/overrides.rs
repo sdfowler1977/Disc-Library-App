@@ -2457,3 +2457,44 @@ pub fn studio_environment(key: &str) -> Result<Option<(String, String)>, String>
         Err(e) => Err(format!("{variable}: {e}")),
     }
 }
+
+/// The batch conversion limits the environment states.
+///
+/// A limit is named the way the settings registry names its setting, so
+/// `convert.concurrency` reads `DISC_LIBRARY_CONVERT_CONCURRENCY` and
+/// `convert.attempts` reads `DISC_LIBRARY_CONVERT_ATTEMPTS`. A value the
+/// environment carries is parsed and returned with the name that supplied it,
+/// so a diagnostic can name the source; a value that is not a whole number is
+/// reported rather than quietly replaced.
+///
+/// The environment outranks a saved setting, and a per-call request field
+/// outranks both, which is the precedence the product's own operations use.
+pub fn convert_limit(key: &str) -> Result<Option<(String, i64)>, String> {
+    let (variable, raw) = match studio_environment(key)? {
+        Some(entry) => entry,
+        None => return Ok(None),
+    };
+    let value = raw
+        .trim()
+        .parse::<i64>()
+        .map_err(|e| format!("{variable}: {e}"))?;
+    Ok(Some((variable, value)))
+}
+
+/// The batch conversion paths the environment states.
+///
+/// `convert.checkpoint` and `convert.output_dir` are named the same way as the
+/// limits, and a value that is present but blank means the user left the
+/// setting alone, so nothing is reported for it.
+pub fn convert_path(key: &str) -> Result<Option<(String, String)>, String> {
+    let (variable, raw) = match studio_environment(key)? {
+        Some(entry) => entry,
+        None => return Ok(None),
+    };
+    let value = raw.trim().to_owned();
+    Ok(if value.is_empty() {
+        None
+    } else {
+        Some((variable, value))
+    })
+}

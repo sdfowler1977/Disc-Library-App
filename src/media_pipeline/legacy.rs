@@ -211,10 +211,10 @@ fn first_video_tag(bytes: &[u8]) -> Option<(u8, &[u8])> {
         }
         if tag_type == 9 {
             let payload = &bytes[data..data + size];
-            let codec = *payload.first()?;
+            let codec = *payload.first()? & 0x0f;
             return Some((codec, payload));
         }
-        at = data + size;
+        at = data + size + 4;
     }
     None
 }
@@ -254,18 +254,18 @@ pub fn probe_flv(path: &Path) -> R<Info> {
 
 /// The size of the pictures in an advanced video coding configuration record.
 fn avc_size(payload: &[u8]) -> Option<(u32, u32)> {
-    if payload.len() < 6 {
+    // The flash video header is five bytes before the configuration record.
+    let avcc = payload.get(5..)?;
+    if avcc.len() < 8 || avcc[0] != 1 {
         return None;
     }
-    let length = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
-    let sps = payload.get(6..6 + length)?;
-    // The size of the pictures is in the sequence parameter set, in the two
-    // fields that follow the identifier.
-    if sps.len() < 4 {
+    let sps_count = usize::from(avcc[5] & 31);
+    if sps_count == 0 {
         return None;
     }
-    let width = ((u32::from(sps[1]) & 0x0F) << 8) | u32::from(sps[2]);
-    let height = ((u32::from(sps[3]) & 0x0F) << 8) | u32::from(sps[4.min(sps.len() - 1)]);
+    let length = usize::from(u16::from_be_bytes([avcc[6], avcc[7]]));
+    let sps = avcc.get(8..8 + length)?;
+    let (width, height, _) = super::h264::sps_dimensions_and_rate(sps).ok()?;
     Some((width, height))
 }
 

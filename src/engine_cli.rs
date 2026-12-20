@@ -2752,7 +2752,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "batch_convert" | "ab_compare") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -2914,6 +2914,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
+        "batch_convert" => Some("convert."),
+        "ab_compare" => Some("compare."),
         "time_remap" => Some("time_remap."),
         _ => None,
     } {
@@ -2962,6 +2964,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "batch_convert" => media_batch_ops::operation(&x),
+        "ab_compare" => media_batch_ops::ab_compare(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }

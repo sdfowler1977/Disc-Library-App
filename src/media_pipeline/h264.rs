@@ -5217,6 +5217,123 @@ pub struct BaselineH264Decoder {
     history: std::collections::VecDeque<DecodedYuvFrame>,
 }
 
+/// Read the picture size and, when the stream states one, the frame rate from
+/// a sequence parameter set NAL unit, including its one byte NAL header.
+pub fn sps_dimensions_and_rate(
+    sps_nal: &[u8],
+) -> Result<(u32, u32, Option<(u32, u32)>), String> {
+    if sps_nal.len() < 4 || sps_nal[0] & 0x1f != 7 {
+        return Err("not a sequence parameter set".to_string());
+    }
+    let rbsp = ebsp_to_rbsp(sps_nal);
+    let mut br = BitReader::new(&rbsp);
+    let profile = br.read_bits(8)?;
+    let _constraint = br.read_bits(8)?;
+    let _level = br.read_bits(8)?;
+    let _sps_id = br.read_ue()?;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+        let chroma_fmt = br.read_ue()?;
+        if chroma_fmt == 3 {
+            let _ = br.read_bit()?;
+        }
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_bit()?;
+        if br.read_bit()? != 0 {
+            return Err("scaling lists unsupported".to_string());
+        }
+    }
+    let _frame_num_bits = br.read_ue()? + 4;
+    let poc_type = br.read_ue()?;
+    if poc_type == 0 {
+        let _ = br.read_ue()?;
+    } else if poc_type == 1 {
+        let _ = br.read_bit()?;
+        let _ = br.read_se()?;
+        let _ = br.read_se()?;
+        let count = br.read_ue()?;
+        for _ in 0..count {
+            let _ = br.read_se()?;
+        }
+    }
+    let _max_refs = br.read_ue()?;
+    let _gaps = br.read_bit()?;
+    let mb_w = br.read_ue()? + 1;
+    let mb_h_units = br.read_ue()? + 1;
+    let frame_mbs_only = br.read_bit()?;
+    if frame_mbs_only == 0 {
+        let _ = br.read_bit()?;
+    }
+    let _direct_8x8 = br.read_bit()?;
+    let crop_flag = br.read_bit()?;
+    let (crop_right, crop_bottom) = if crop_flag != 0 {
+        let _left = br.read_ue()?;
+        let right = br.read_ue()?;
+        let _top = br.read_ue()?;
+        let bottom = br.read_ue()?;
+        (right, bottom)
+    } else {
+        (0, 0)
+    };
+    let height_units = if frame_mbs_only != 0 { mb_h_units } else { mb_h_units * 2 };
+    let width = mb_w * 16 - crop_right * 2;
+    let height = height_units * 16 - crop_bottom * 2;
+    let mut rate = None;
+    if let Ok(vui) = br.read_bit() {
+        if vui != 0 {
+            let aspect = br.read_bit()?;
+            if aspect != 0 {
+                let idc = br.read_bits(8)?;
+                if idc == 255 {
+                    let _ = br.read_bits(16)?;
+                    let _ = br.read_bits(16)?;
+                }
+            }
+            let overscan = br.read_bit()?;
+            if overscan != 0 {
+                let _ = br.read_bit()?;
+            }
+            let signal = br.read_bit()?;
+            if signal != 0 {
+                let _ = br.read_bits(3)?;
+                let _ = br.read_bit()?;
+                let description = br.read_bit()?;
+                if description != 0 {
+                    let _ = br.read_bits(8)?;
+                    let _ = br.read_bits(8)?;
+                    let _ = br.read_bits(8)?;
+                }
+            }
+            let chroma_loc = br.read_bit()?;
+            if chroma_loc != 0 {
+                let _ = br.read_ue()?;
+                let _ = br.read_ue()?;
+            }
+            let timing = br.read_bit()?;
+            if timing != 0 {
+                let units = br.read_bits(32)?;
+                let scale = br.read_bits(32)?;
+                let _fixed = br.read_bit()?;
+                if units > 0 && scale > 0 {
+                    let divisor = units.saturating_mul(2);
+                    let g = gcd32(scale, divisor);
+                    rate = Some((scale / g, divisor / g));
+                }
+            }
+        }
+    }
+    Ok((width, height, rate))
+}
+
+fn gcd32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
 impl BaselineH264Decoder {
     pub fn from_avcc(avcc: &[u8]) -> Result<Self, String> {
         if avcc.len() < 11 {
@@ -6580,11 +6697,12 @@ impl BaselineH264Decoder {
 fn intra8_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 64] {
     let height = recon.len() / stride;
     let top = by > 0; let left = bx > 0;
+    let top_row = by.saturating_sub(1).min(height - 1);
     let mut t = [128i32; 16]; let mut l = [128i32; 8];
     for i in 0..16 { if top { let sx = bx + if i >= 8 && !top_right { 7 } else { i };
-        t[i] = i32::from(recon[(by - 1) * stride + sx.min(stride - 1)]); } }
+        t[i] = i32::from(recon[top_row * stride + sx.min(stride - 1)]); } }
     for i in 0..8 { if left { l[i] = i32::from(recon[(by + i).min(height - 1) * stride + bx - 1]); } }
-    let corner = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
+    let corner = if top && left { i32::from(recon[top_row * stride + bx - 1]) } else { 128 };
     // Clause 8.3.2.2 reference-sample filtering precedes directional prediction.
     let mut ft = t; let mut fl = l;
     for i in 0..16 { let before = if i == 0 { corner } else { t[i - 1] };
@@ -6621,15 +6739,17 @@ fn intra8_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8
 }
 
 fn intra4_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 16] {
+    let height = recon.len() / stride;
     let top = by > 0;
     let left = bx > 0;
+    let top_row = by.saturating_sub(1).min(height - 1);
     let mut t = [128i32; 8];
     let mut l = [128i32; 8];
     for i in 0..8 {
-        if top { t[i] = i32::from(recon[(by - 1) * stride + (bx + if i >= 4 && !top_right { 3 } else { i }).min(stride - 1)]); }
-        if left { l[i] = i32::from(recon[(by + i.min(3)).min(recon.len() / stride - 1) * stride + bx - 1]); }
+        if top { t[i] = i32::from(recon[top_row * stride + (bx + if i >= 4 && !top_right { 3 } else { i }).min(stride - 1)]); }
+        if left { l[i] = i32::from(recon[(by + i.min(3)).min(height - 1) * stride + bx - 1]); }
     }
-    let tl = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
+    let tl = if top && left { i32::from(recon[top_row * stride + bx - 1]) } else { 128 };
     let avg2 = |a: i32, b: i32| (a + b + 1) >> 1;
     let avg3 = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
     let mut p = [128u8; 16];

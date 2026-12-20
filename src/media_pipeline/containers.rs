@@ -11,13 +11,53 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::profile::Colour;
-use super::source::{AUDIO_AAC, AUDIO_AC3, VIDEO_H264, VIDEO_MPEG2, Info};
+use super::source::{
+    AudioShape, AUDIO_AAC, AUDIO_AC3, AUDIO_ALAC, AUDIO_FLAC, AUDIO_MP3, AUDIO_OPUS, AUDIO_PCM,
+    VIDEO_AV1, VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2, VIDEO_VP9, Info,
+};
 
 type R<T> = Result<T, String>;
 
 /// The Matroska file name of the video codec of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
+const MKV_VIDEO_HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
+
+fn matroska_video_code(codec: &[u8]) -> u32 {
+    if codec.starts_with(MKV_VIDEO_H264) {
+        VIDEO_H264
+    } else if codec.starts_with(MKV_VIDEO_MPEG2) {
+        VIDEO_MPEG2
+    } else if codec.starts_with(MKV_VIDEO_HEVC) {
+        VIDEO_HEVC
+    } else if codec == b"V_VP9" {
+        VIDEO_VP9
+    } else if codec == b"V_AV1" {
+        VIDEO_AV1
+    } else {
+        0
+    }
+}
+
+fn matroska_audio_code(codec: &[u8]) -> u32 {
+    if codec == b"A_AC3" {
+        AUDIO_AC3
+    } else if codec.starts_with(b"A_AAC") {
+        AUDIO_AAC
+    } else if codec == b"A_FLAC" {
+        AUDIO_FLAC
+    } else if codec == b"A_ALAC" {
+        AUDIO_ALAC
+    } else if codec == b"A_MPEG/L3" || codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
+        AUDIO_MP3
+    } else if codec.starts_with(b"A_PCM/") {
+        AUDIO_PCM
+    } else if codec == b"A_OPUS" {
+        AUDIO_OPUS
+    } else {
+        0
+    }
+}
 
 /// A file that is read a piece at a time.
 struct Reader {
@@ -173,10 +213,16 @@ struct MatroskaTracks {
     audio: u32,
     sample_rate: u32,
     channels: u16,
+    audios: Vec<AudioShape>,
 }
 
 /// Read what a Matroska file holds.
 pub fn probe_matroska(path: &Path) -> R<Info> {
+    probe_matroska_streams(path).map(|(info, _)| info)
+}
+
+/// Read what a Matroska file holds and the shape of every sound track.
+pub fn probe_matroska_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     let mut reader = Reader::open(path)?;
     let mut timestamp_scale = 1_000_000u64;
     let mut duration = 0f64;
@@ -252,14 +298,15 @@ pub fn probe_matroska(path: &Path) -> R<Info> {
     } else {
         0
     };
-    Ok(Info {
+    let info = Info {
         size: (tracks.width, tracks.height),
         par: (1, 1),
         fps: (tracks.fps.max(1), 1),
         ticks,
         video: tracks.video,
-        audio: tracks.audio,
-    })
+        audio: tracks.audios.first().map_or(tracks.audio, |shape| shape.codec),
+    };
+    Ok((info, tracks.audios))
 }
 
 /// Read the colour description of a Matroska file.
@@ -568,28 +615,22 @@ fn read_matroska_track(
         1 => {
             tracks.width = width;
             tracks.height = height;
-            tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
-                VIDEO_H264
-            } else if codec.starts_with(MKV_VIDEO_MPEG2) {
-                VIDEO_MPEG2
-            } else {
-                0
-            };
+            tracks.video = matroska_video_code(&codec);
         }
         2 => {
-            tracks.audio = if codec == b"A_AC3" {
-                AUDIO_AC3
-            } else if codec == b"A_AAC" || codec == b"A_AAC/MPEG4/LC" {
-                AUDIO_AAC
-            } else {
-                0
-            };
+            let audio_code = matroska_audio_code(&codec);
+            tracks.audio = audio_code;
             if tracks.sample_rate == 0 {
                 tracks.sample_rate = sample_rate;
             }
             if tracks.channels == 0 {
                 tracks.channels = channels;
             }
+            tracks.audios.push(AudioShape {
+                codec: audio_code,
+                sample_rate,
+                channels,
+            });
         }
         _ => {}
     }
@@ -628,8 +669,36 @@ fn riff_chunks(reader: &mut Reader, start: u64, end: u64) -> R<Vec<Chunk>> {
     Ok(chunks)
 }
 
+fn avi_video_code(handler: &[u8]) -> u32 {
+    let name = String::from_utf8_lossy(handler).to_ascii_uppercase();
+    match name.as_str() {
+        "H264" | "X264" | "AVC1" => VIDEO_H264,
+        "HEVC" | "H265" | "X265" => VIDEO_HEVC,
+        "MPG2" | "MPEG" => VIDEO_MPEG2,
+        "VP09" => VIDEO_VP9,
+        "AV01" => VIDEO_AV1,
+        _ => 0,
+    }
+}
+
+fn avi_audio_code(tag: u16) -> u32 {
+    match tag {
+        1 | 3 | 0xfffe => AUDIO_PCM,
+        0x50 | 0x55 => AUDIO_MP3,
+        0x2000 => AUDIO_AC3,
+        0x00ff => AUDIO_AAC,
+        0x1610 => AUDIO_AAC,
+        _ => 0,
+    }
+}
+
 /// Read what an AVI file holds.
 pub fn probe_avi(path: &Path) -> R<Info> {
+    probe_avi_streams(path).map(|(info, _)| info)
+}
+
+/// Read what an AVI file holds and the shape of every sound track.
+pub fn probe_avi_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     let mut reader = Reader::open(path)?;
     let header = reader.read_at(0, 12)?;
     if header.len() < 12 || &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
@@ -646,9 +715,8 @@ pub fn probe_avi(path: &Path) -> R<Info> {
     let mut height = 0u32;
     let mut fps = 0u32;
     let mut frames = 0u32;
-    let mut sample_rate = 0u32;
-    let mut channels = 0u16;
-    let mut audio = 0u32;
+    let mut video = 0u32;
+    let mut audios: Vec<AudioShape> = Vec::new();
 
     for chunk in riff_chunks(&mut reader, 12, end)? {
         if &chunk.name != b"LIST" {
@@ -667,12 +735,7 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                     if per_frame > 0 {
                         fps = 1_000_000 / per_frame;
                     }
-                    frames = u32::from_le_bytes([
-                        avih[16],
-                        avih[17],
-                        avih[18],
-                        avih[19],
-                    ]);
+                    frames = u32::from_le_bytes([avih[16], avih[17], avih[18], avih[19]]);
                     width = u32::from_le_bytes([avih[32], avih[33], avih[34], avih[35]]);
                     height = u32::from_le_bytes([avih[36], avih[37], avih[38], avih[39]]);
                 }
@@ -683,17 +746,15 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                 }
                 let stream_end = piece.data + piece.size;
                 let mut kind_of_stream: Vec<u8> = Vec::new();
+                let mut handler: Vec<u8> = Vec::new();
                 for stream in riff_chunks(&mut reader, piece.data + 4, stream_end)? {
                     if &stream.name == b"strh" {
                         let head = reader.read_at(stream.data, 32)?;
                         if head.len() >= 32 {
                             kind_of_stream = head[..4].to_vec();
-                            let scale = u32::from_le_bytes([
-                                head[20],
-                                head[21],
-                                head[22],
-                                head[23],
-                            ]);
+                            handler = head[4..8].to_vec();
+                            let scale =
+                                u32::from_le_bytes([head[20], head[21], head[22], head[23]]);
                             let rate =
                                 u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
                             if scale > 0 && kind_of_stream == b"vids" {
@@ -701,18 +762,28 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                             }
                         }
                     } else if &stream.name == b"strf" && kind_of_stream == b"auds" {
-                        let format = reader.read_at(stream.data, 16)?;
-                        if format.len() >= 16 {
-                            channels = u16::from_le_bytes([format[2], format[3]]);
-                            sample_rate = u32::from_le_bytes([
-                                format[4],
-                                format[5],
-                                format[6],
-                                format[7],
-                            ]);
-                            audio = AUDIO_AAC;
+                        let format = reader.read_at(stream.data, 40)?;
+                        if format.len() >= 8 {
+                            let tag = u16::from_le_bytes([format[0], format[1]]);
+                            let channels = u16::from_le_bytes([format[2], format[3]]);
+                            let sample_rate =
+                                u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
+                            let mut tag = tag;
+                            if tag == 0xfffe && format.len() >= 18 {
+                                // The extensible format carries the real tag
+                                // in the first two bytes of its sub-format.
+                                tag = u16::from_le_bytes([format[24], format[25]]);
+                            }
+                            audios.push(AudioShape {
+                                codec: avi_audio_code(tag),
+                                sample_rate,
+                                channels,
+                            });
                         }
                     }
+                }
+                if kind_of_stream == b"vids" && video == 0 && handler.len() >= 4 {
+                    video = avi_video_code(&handler);
                 }
             }
         }
@@ -723,20 +794,15 @@ pub fn probe_avi(path: &Path) -> R<Info> {
     } else {
         0
     };
-    Ok(Info {
+    let info = Info {
         size: (width, height),
         par: (1, 1),
         fps: (fps.max(1), 1),
         ticks,
-        video: if width > 0 { VIDEO_H264 } else { 0 },
-        audio,
-    })
-    .map(|mut info| {
-        if info.audio != 0 && sample_rate > 0 && channels > 0 {
-            info.par = (1, 1);
-        }
-        info
-    })
+        video: if width > 0 { video } else { 0 },
+        audio: audios.first().map_or(0, |shape| shape.codec),
+    };
+    Ok((info, audios))
 }
 
 /// The object identifiers of an advanced systems format file.
@@ -750,14 +816,30 @@ const ASF_STREAM_PROPERTIES: [u8; 16] = [
     0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
 ];
 const ASF_VIDEO_MEDIA: [u8; 16] = [
-    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
 const ASF_AUDIO_MEDIA: [u8; 16] = [
-    0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+    0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
+
+fn asf_audio_code(tag: u16) -> u32 {
+    match tag {
+        1 | 3 | 0xfffe => AUDIO_PCM,
+        0x50 | 0x55 => AUDIO_MP3,
+        0x2000 => AUDIO_AC3,
+        0x00ff | 0x1610 => AUDIO_AAC,
+        _ => 0,
+    }
+}
 
 /// Read what an advanced systems format file holds.
 pub fn probe_asf(path: &Path) -> R<Info> {
+    probe_asf_streams(path).map(|(info, _)| info)
+}
+
+/// Read what an advanced systems format file holds and the shape of every
+/// sound track.
+pub fn probe_asf_streams(path: &Path) -> R<(Info, Vec<AudioShape>)> {
     let mut reader = Reader::open(path)?;
     let header = reader.read_at(0, 30)?;
     if header.len() < 30 || header[..16] != ASF_HEADER {
@@ -767,9 +849,10 @@ pub fn probe_asf(path: &Path) -> R<Info> {
     let end = object_size.min(reader.length);
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut video = 0u32;
     let mut duration = 0u64;
     let mut preroll = 0u64;
-    let mut audio = 0u32;
+    let mut audios: Vec<AudioShape> = Vec::new();
 
     let mut position = 30u64;
     while position + 24 <= end {
@@ -785,32 +868,50 @@ pub fn probe_asf(path: &Path) -> R<Info> {
             end
         };
         if &object[..16] == ASF_FILE_PROPERTIES {
-            let payload = reader.read_at(payload_start, 56)?;
-            if payload.len() >= 56 {
+            let payload = reader.read_at(payload_start, 80)?;
+            if payload.len() >= 64 {
                 duration = u64::from_le_bytes(payload[40..48].try_into().unwrap_or([0; 8]));
-                preroll = u64::from_le_bytes(payload[56..64.min(payload.len())].try_into().unwrap_or([0; 8]));
+                preroll = u64::from_le_bytes(payload[56..64].try_into().unwrap_or([0; 8]));
             }
         } else if &object[..16] == ASF_STREAM_PROPERTIES {
             let payload = reader.read_at(payload_start, 54)?;
             if payload.len() >= 54 {
                 if payload[..16] == ASF_VIDEO_MEDIA {
-                    let header = reader.read_at(payload_start + 54, 40)?;
-                    if header.len() >= 40 {
-                        width = u32::from_le_bytes([
-                            header[4],
-                            header[5],
-                            header[6],
-                            header[7],
-                        ]);
-                        height = u32::from_le_bytes([
-                            header[8],
-                            header[9],
-                            header[10],
-                            header[11],
-                        ]);
+                    let header = reader.read_at(payload_start + 54, 51)?;
+                    if header.len() >= 31 {
+                        let media_width =
+                            u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+                        let media_height =
+                            u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+                        let bitmap_width =
+                            u32::from_le_bytes([header[15], header[16], header[17], header[18]]);
+                        let bitmap_height =
+                            u32::from_le_bytes([header[19], header[20], header[21], header[22]]);
+                        width = if media_width > 0 { media_width } else { bitmap_width };
+                        height = if media_height > 0 { media_height } else { bitmap_height };
+                        let handler = String::from_utf8_lossy(&header[27..31]).to_ascii_uppercase();
+                        video = match handler.as_str() {
+                            "H264" | "X264" | "AVC1" => VIDEO_H264,
+                            "H265" | "HEVC" | "X265" => VIDEO_HEVC,
+                            "MPG2" | "MPEG" => VIDEO_MPEG2,
+                            "VP09" => VIDEO_VP9,
+                            "AV01" => VIDEO_AV1,
+                            _ => 0,
+                        };
                     }
                 } else if payload[..16] == ASF_AUDIO_MEDIA {
-                    audio = AUDIO_AAC;
+                    let format = reader.read_at(payload_start + 54, 16)?;
+                    if format.len() >= 8 {
+                        let tag = u16::from_le_bytes([format[0], format[1]]);
+                        let channels = u16::from_le_bytes([format[2], format[3]]);
+                        let sample_rate =
+                            u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
+                        audios.push(AudioShape {
+                            codec: asf_audio_code(tag),
+                            sample_rate,
+                            channels,
+                        });
+                    }
                 }
             }
         }
@@ -820,15 +921,16 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         position = payload_end.max(position + 24);
     }
 
-    let ticks = duration.saturating_sub(preroll.saturating_mul(10_000)).max(0);
-    Ok(Info {
+    let ticks = duration.saturating_sub(preroll.saturating_mul(10_000));
+    let info = Info {
         size: (width, height),
         par: (1, 1),
         fps: (25, 1),
         ticks,
-        video: if width > 0 { VIDEO_H264 } else { 0 },
-        audio,
-    })
+        video: if width > 0 { video } else { 0 },
+        audio: audios.first().map_or(0, |shape| shape.codec),
+    };
+    Ok((info, audios))
 }
 
 #[cfg(test)]

@@ -167,7 +167,7 @@ fn video_format(data: &[u8]) -> Result<VideoFormat, String> {
         height,
         depth,
         compression,
-        private: bitmap[bitmap_header_size..].to_vec(),
+        private: bitmap[40..].to_vec(),
     })
 }
 
@@ -331,6 +331,9 @@ fn packet_size(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
         length_flags = first;
         at = 1;
     }
+    // The property flags byte sits between the length flags and the packet
+    // length field.
+    at = at.checked_add(1).ok_or("ASF packet flags offset overflow")?;
     let encoded = variable(data, &mut at, (length_flags >> 5) & 3)?;
     let length = if (length_flags >> 5) & 3 == 0 {
         fixed.ok_or("Variable-size ASF packets omit their packet length")?

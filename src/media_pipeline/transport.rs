@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Video,
+    H264,
     Ac3,
     Aac,
+    Mp3,
 }
 pub struct Track {
     pub pid: u16,
@@ -167,8 +169,10 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                     }
                     let mut codec = match kind {
                         2 => Some(Codec::Video),
+                        0x1b => Some(Codec::H264),
                         0x81 => Some(Codec::Ac3),
                         0x0f => Some(Codec::Aac),
+                        0x03 | 0x04 => Some(Codec::Mp3),
                         _ => None,
                     };
                     let mut language = *b"und";
@@ -193,7 +197,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                             language,
                             bytes: Vec::new(),
                         });
-                    } else if matches!(kind, 3 | 4 | 0x11 | 0x80 | 0x82..=0x87) {
+                    } else if matches!(kind, 0x11 | 0x80 | 0x82..=0x87) {
                         return Err(format!(
                             "Unsupported transport audio stream type {kind:#x} on PID {stream_pid}"
                         ));
@@ -221,8 +225,11 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
         return Err(format!("No payload for transport stream {}", missing.pid));
     }
     let result: Vec<_> = tracks.into_values().collect();
-    if !result.iter().any(|track| track.codec == Codec::Video) {
-        return Err("Transport stream has no MPEG-2 picture track".into());
+    if !result
+        .iter()
+        .any(|track| matches!(track.codec, Codec::Video | Codec::H264))
+    {
+        return Err("Transport stream has no picture track".into());
     }
     Ok(result)
 }

@@ -2384,6 +2384,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "MP4 aperture, pixel aspect, field order, colour, timecode, chapters and track name",
         "{}",
     ),
+    (
+        "batch_convert",
+        "Media batch conversion (action status, add, run, actions, hold, release, priority, pause, resume, remove, clear-finished, probe or checkpoint; source, target, title, tags, priority, post, id, video_codec, video_bitrate_kbps, resolution)",
+        "{}",
+    ),
+    (
+        "ab_compare",
+        "Reference and candidate compare (action compare or probe; reference, candidate, source, offset_ms, window_ms, stride_ms)",
+        "{}",
+    ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
         "scene_transitions",
@@ -2454,6 +2464,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             30000,
             Rule::Positive,
         ),
+        (
+            "convert.concurrency",
+            "Conversions running at once",
+            std::thread::available_parallelism().map_or(1, |n| n.get() as i64),
+            Rule::Positive,
+        ),
+        ("convert.attempts", "Attempts per conversion", 5, Rule::Positive),
+        (
+            "convert.video_bitrate_kbps",
+            "Target video bitrate in kbps (zero for the source bitrate)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "compare.window_ms",
+            "Comparison window in milliseconds",
+            1000,
+            Rule::Positive,
+        ),
+        (
+            "compare.stride_ms",
+            "Comparison stride in milliseconds",
+            1000,
+            Rule::Positive,
+        ),
+        ("compare.offset_ms", "Comparison offset in milliseconds", 0, Rule::NonNegative),
     ] {
         entries.push(descriptor(
             key,
@@ -2474,6 +2510,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "srt.role",
             "Connection role",
             Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+        (
+            "convert.checkpoint",
+            "Conversion checkpoint file (blank for the default)",
+            Rule::Text,
+        ),
+        (
+            "convert.output_dir",
+            "Conversion output directory (blank for beside the source)",
+            Rule::Text,
+        ),
+        (
+            "convert.video_codec",
+            "Target video codec (blank to copy the source codec)",
+            Rule::Choice(&["", "h264", "hevc", "av1", "vp9", "mpeg2", "copy"]),
+        ),
+        (
+            "convert.resolution",
+            "Target video resolution as WIDTHxHEIGHT (blank for the source size)",
+            Rule::Text,
         ),
     ] {
         entries.push(descriptor(
