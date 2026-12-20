@@ -30,8 +30,9 @@ fn token(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
 }
 
 pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
-    if scale != 1 && scale != 2 {
-        return Err("Scale must be 1 or 2".into());
+    crate::accelerator::configuration_check()?;
+    if scale == 0 {
+        return Err("Scale must be positive".into());
     }
     let meta = input.symlink_metadata().map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
@@ -78,6 +79,19 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         .checked_mul(oh)
         .and_then(|n| n.checked_mul(3))
         .ok_or("Output size overflow")?;
+    let input_bytes = u64::try_from(length).map_err(|_| "Frame size overflow")?;
+    let output_bytes = u64::try_from(out_len).map_err(|_| "Output size overflow")?;
+    let resident_bytes = input_bytes
+        .checked_mul(5)
+        .and_then(|n| output_bytes.checked_mul(9).and_then(|m| n.checked_add(m)))
+        .ok_or("Frame memory overflow")?;
+    let policy = crate::memory_budget::BudgetPolicy::new(
+        crate::memory_budget::ResourceMode::Standard,
+        crate::memory_budget::measure(),
+    );
+    if resident_bytes > policy.system_ceiling() {
+        return Err("Frame exceeds Standard memory budget".into());
+    }
     let mut output = Vec::new();
     output
         .try_reserve_exact(out_len)
@@ -140,7 +154,12 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let reason = if requested == "cpu" {
+    let reason = if let Some(reason) = receipt["fallback_reason"]
+        .as_str()
+        .or_else(|| receipt["reason"].as_str())
+    {
+        reason
+    } else if requested == "cpu" {
         "CPU requested"
     } else if backend == requested {
         "Requested accelerator executed"
@@ -154,7 +173,7 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         "Accelerator dispatch failed; fallback executed"
     };
     Ok(
-        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"active_backend":receipt["active_backend"],"device_tile_count":receipt["device_tile_count"],"cpu_tile_count":receipt["cpu_tile_count"],"reason":reason,"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
+        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"active_backend":receipt["active_backend"],"device_tile_count":receipt["device_tile_count"],"cpu_tile_count":receipt["cpu_tile_count"],"reason":reason,"fallback_reason":receipt["fallback_reason"],"device_operators":receipt["device_operators"],"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
     )
 }
 
@@ -226,6 +245,7 @@ fn set_option(o: &mut crate::accelerator::Options, field: &str, value: &str) -> 
     Ok(())
 }
 pub fn cli(a: &[String]) -> Result<String, String> {
+    crate::accelerator::configuration_check()?;
     configure_args(a)?;
     if a.iter().any(|v| v == "--accel-probe") {
         return Ok(crate::accelerator::probe().to_string());
@@ -256,8 +276,12 @@ pub fn cli(a: &[String]) -> Result<String, String> {
 
 pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "accelerator.probe" => Ok(crate::accelerator::probe()),
+        "accelerator.probe" => {
+            crate::accelerator::configuration_check()?;
+            Ok(crate::accelerator::probe())
+        }
         "accelerator.select" => {
+            crate::accelerator::configuration_check()?;
             let mut options = crate::accelerator::options();
             options.accelerator = args["accelerator"]
                 .as_str()

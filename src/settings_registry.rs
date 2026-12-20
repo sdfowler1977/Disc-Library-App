@@ -379,7 +379,7 @@ impl Rule {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
-                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 => {
+                SettingValue::Float(v) if *v <= 0.0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
                 _ => Ok(()),
@@ -388,7 +388,7 @@ impl Rule {
                 SettingValue::Int(v) if *v < 0 => {
                     Err("the value must not be below zero".to_owned())
                 }
-                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 => {
+                SettingValue::Float(v) if *v < 0.0 => {
                     Err("the value must not be below zero".to_owned())
                 }
                 _ => Ok(()),

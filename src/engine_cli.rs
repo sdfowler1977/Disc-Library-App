@@ -2672,7 +2672,7 @@ pub fn help() -> String {
          --pipeline SOURCE OUTPUT [PROFILE] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
-         --accel-probe | --accel-bench INPUT --out DIR [--scale 1|2]\n\
+         --accel-probe | --accel-bench INPUT --out DIR [--scale N]\n\
          --accelerator auto|npu|gpu|cpu|dsp [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
@@ -2737,9 +2737,9 @@ fn remove_unified_overrides(document: &mut Value) {
 }
 
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
-    use crate::settings_registry::{SettingsRegistry, SettingValue};
+    use crate::settings_registry::SettingsRegistry;
     let path = crate::queue::home().join("studio.json");
-    let mut settings = match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(&path) {
         Ok(text) => {
             let mut document: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2749,27 +2749,42 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
-    }?;
-    let (accelerator, tile, halo, budget) = crate::overrides::accelerator_options();
-    let unified = [
-        ("accelerator", SettingValue::Text(accelerator)),
-        ("accelerator_tile", SettingValue::Int(tile as i64)),
-        ("accelerator_halo", SettingValue::Int(halo as i64)),
-        ("accelerator_budget_ms", SettingValue::Float(budget)),
-        ("denoise_grain.mode", SettingValue::Text(crate::overrides::denoise_grain_mode())),
-    ];
+    }
+}
+
+// Consult the unified picture store only for requested values. An invalid
+// row must not prevent unrelated Studio work or reads of other settings.
+fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
+    use crate::settings_registry::SettingValue;
+    let policy = crate::overrides::load_extra_settings();
     let saved = std::fs::read_to_string(crate::queue::home().join("settings")).unwrap_or_default();
-    for (key, value) in unified {
-        let saved_key = format!("adv.{}=", key.replace("denoise_grain.mode", "denoise_grain_mode"));
-        let explicit = saved.lines().any(|line| line.starts_with(&saved_key));
+    for key in UNIFIED_KEYS {
+        if requested.is_some_and(|name| name != key) { continue; }
+        let field = format!("adv.{}", key.replace('.', "_"));
         let cli = key == "denoise_grain.mode" && crate::overrides::get_cli_override("denoise_grain_mode").is_some();
+        if !cli {
+            if let Some((_, raw)) = policy.invalid_policy_rows.iter().find(|(name, _)| name == &field) {
+                return Err(format!("Invalid saved {field} value: {raw:?}"));
+            }
+            if !saved.lines().skip(16).any(|line| line.split_once('=').is_some_and(|(name, _)| name == field)) {
+                continue;
+            }
+        }
+        let value = match key {
+            "accelerator" => SettingValue::Text(policy.accelerator.clone()),
+            "accelerator_tile" => SettingValue::Int(policy.accelerator_tile.try_into().map_err(|_| "Invalid saved adv.accelerator_tile")?),
+            "accelerator_halo" => SettingValue::Int(policy.accelerator_halo.try_into().map_err(|_| "Invalid saved adv.accelerator_halo")?),
+            "accelerator_budget_ms" => SettingValue::Float(policy.accelerator_budget_ms),
+            "denoise_grain.mode" => SettingValue::Text(crate::overrides::denoise_grain_mode()?),
+            _ => return Err(format!("Unknown picture setting {key}")),
+        };
         if cli {
             settings.set_session(key, value).map_err(|e| e.to_string())?;
-        } else if explicit {
+        } else {
             settings.set_user(key, value).map_err(|e| e.to_string())?;
         }
     }
-    Ok(settings)
+    Ok(())
 }
 
 fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
@@ -2895,7 +2910,24 @@ pub fn settings_command(args: &[String]) -> R<String> {
     } else {
         None
     };
-    let mut settings = runtime_settings()?;
+    // Validate a replacement against its descriptor without first parsing a
+    // potentially corrupt old value. Only the requested row is persisted.
+    let replacement = args.get(1).and_then(|pair| pair.split_once('='))
+        .filter(|(key, _)| _writer.is_some() && UNIFIED_KEYS.contains(key));
+    let mut settings = if replacement.is_some() {
+        crate::settings_registry::SettingsRegistry::new()
+    } else {
+        runtime_settings()?
+    };
+    match args.first().map(String::as_str) {
+        Some("--settings-describe") => picture_settings(&mut settings, None)?,
+        Some("--settings-get") => {
+            if let Some(key) = args.get(1).filter(|key| UNIFIED_KEYS.contains(&key.as_str())) {
+                picture_settings(&mut settings, Some(key))?;
+            }
+        }
+        _ => {}
+    }
     let value = match cli_dispatch(args, &mut settings) {
         CliOutcome::Described(rows) => {
             for (key, _, _) in OPERATIONS {
@@ -2914,20 +2946,16 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
+            // JSON cannot encode a nonfinite number. Never replace it with null.
+            if row.value.as_float().is_some_and(|number| !number.is_finite()) {
+                return Err(format!("{} requires a finite number", row.key));
+            }
             if row.key == "denoise_grain.mode" {
                 crate::overrides::save_grain_mode(row.value.as_text().ok_or("Expected grain mode")?)?;
                 return Ok(view_to_json(&row).to_string());
             }
-            if matches!(row.key, "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms") {
-                let (mut accelerator, mut tile, mut halo, mut budget) = crate::overrides::accelerator_options();
-                match row.key {
-                    "accelerator" => accelerator = row.value.as_text().ok_or("Expected accelerator")?.to_owned(),
-                    "accelerator_tile" => tile = usize::try_from(row.value.as_int().ok_or("Expected tile")?).map_err(|_| "Invalid tile")?,
-                    "accelerator_halo" => halo = usize::try_from(row.value.as_int().ok_or("Expected halo")?).map_err(|_| "Invalid halo")?,
-                    "accelerator_budget_ms" => budget = row.value.as_float().ok_or("Expected budget")?,
-                    _ => unreachable!(),
-                }
-                crate::overrides::save_accelerator_options(&accelerator, tile, halo, budget)?;
+            if let Some((key, text)) = replacement {
+                crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

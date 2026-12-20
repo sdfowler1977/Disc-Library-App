@@ -83,6 +83,7 @@ struct App {
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
     /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
     cap_editing: String,
+    accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
@@ -146,6 +147,7 @@ impl App {
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
+            accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
             serve: None,
@@ -1386,8 +1388,37 @@ mod ui_tests {
         assert!((saved.accelerator_budget_ms - 17.667).abs() < 0.0001);
         assert_eq!(saved.denoise_grain_mode, "preserve");
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
-        assert_eq!(crate::overrides::accelerator_options(), ("cpu".into(), 512, 17, 17.667));
-        assert_eq!(crate::overrides::denoise_grain_mode(), "preserve");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 512, 17, 17.667));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+        app.page = Page::Settings;
+        app.draw(&mut canvas);
+        let budget = 8.25_f64.to_string();
+        for (field, replacement) in [("tile", "192"), ("halo", "12"), ("budget", budget.as_str())] {
+            let key = format!("{field}:edit");
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing numeric entry");
+            assert!(hit.w >= 24 && hit.h >= 24);
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("entry has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+            let original_len = app.accelerator_editing.as_ref().unwrap().1.len();
+            for _ in 0..original_len { app.input("\u{8}"); }
+            app.input(replacement);
+            app.action(&key).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 192);
+        assert_eq!(app.edit.extra.accelerator_halo, 12);
+        assert_eq!(app.edit.extra.accelerator_budget_ms, 8.25);
+        app.action("apply").unwrap();
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 192);
+        assert_eq!(saved.accelerator_halo, 12);
+        assert_eq!(saved.accelerator_budget_ms, 8.25);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
     }
 
     #[test]

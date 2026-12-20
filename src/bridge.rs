@@ -1135,6 +1135,13 @@ fn denoise_frame(args: &V) -> R<V> {
 fn settings(c: &Config) -> V {
     json!({"movie_folder_selected":!c.dest.is_empty(),"height":c.height,"bitrate":c.quality.rate(),"cleanup":c.quality.texture(),"hardware":c.hw,"auto_start":c.auto,"eject":c.eject,"engine":if c.queen{"queen"}else if c.remote{if c.ai=="@paired"{"realesrgan"}else{"exchange"}}else if c.detail{"adaptive"}else{"standard"},"device":c.device,"intake":!c.watch.is_empty(),"tailscale":c.share,"discovery":c.advertise,"worker_paired":home().join("worker.peer").is_file()})
 }
+fn device_ids() -> Vec<V> {
+    crate::accelerator::devices().into_iter()
+        .filter(|device| device["available"] == true)
+        .map(|device| device["id"].clone())
+        .collect()
+}
+
 fn change(c: &mut Config, x: &V) -> R<()> {
     c.quality = crate::quality::Quality::parse(
         x["bitrate"].as_str().unwrap_or(c.quality.rate()),
@@ -1170,8 +1177,8 @@ fn change(c: &mut Config, x: &V) -> R<()> {
         }
     }
     if let Some(device) = x["device"].as_str() {
-        if !matches!(device, "cpu" | "cuda:0" | "cuda:1") {
-            return Err("Choose CPU, CUDA 0 or CUDA 1".into());
+        if !device_ids().iter().any(|id| id == device) {
+            return Err("Choose an available device from accelerator.probe".into());
         }
         c.device = device.into()
     }
@@ -1243,14 +1250,14 @@ impl App for Desktop {
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
- tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b"),
- tool("request_upscale","Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.","upload_id height:n title? engine?:adaptive|realesrgan|exchange device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
+ tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b"),
+ tool("request_upscale","Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.","upload_id height:n title? engine? device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("disc_programs","List programs for a DVD set, names, chapter counts and verified output IDs for validate_output and download_video.","job_id"),
  tool("review_job","Confirm or retry a job. For multi-title AI DVD review, pass programs as a JSON string with tv (boolean), show, season, first, and items in order. Each item specifies title (listed number), name for a film, optional ranges such as 1-3,4-6. Omitted titles are skipped.","job_id title? feature?:n upload_id? programs?"),
  tool("dvd_recovery_info","Read gap locations, approximate times and official clip search queries for an incomplete DVD. A web-enabled agent can use the queries to look for matching scenes.","job_id"),
  tool("disc_reliability","Read per-disc automation totals and recurring failure categories without paths, titles or tokens.",""),
  tool("get_configuration","Inspect applied settings without reading secrets or directory paths.",""),
- tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?:cpu|cuda:0|cuda:1"),
+ tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
@@ -1272,6 +1279,17 @@ impl App for Desktop {
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
+        let choices = V::Array(device_ids());
+        for entry in &mut tools {
+            if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
+                device["enum"] = choices.clone();
+                entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
+                    json!(["adaptive", "realesrgan", "exchange"])
+                } else {
+                    json!(["standard", "adaptive", "queen", "realesrgan", "exchange"])
+                };
+            }
+        }
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
             entry["inputSchema"]["additionalProperties"] = json!(true);
@@ -1357,6 +1375,7 @@ impl App for Desktop {
             }
             "get_configuration" => {
                 let mut v = settings(&c);
+                v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
                 Ok(v)
             }
@@ -1378,7 +1397,7 @@ impl App for Desktop {
             "plan_dvd_restoration" => crate::planner::local_plan(x),
             "probe_worker" => net::Client::load(&home().join("worker.peer"))?.negotiate(),
             "list_upscalers" => Ok(
-                json!({"local":["standard","adaptive"],"dvd_only":["queen"],"paired":home().join("worker.peer").is_file(),"exchange_configured":!c.ai.is_empty()&&c.ai!="@paired","check_availability":"probe_worker"}),
+                json!({"devices":crate::accelerator::devices(),"local":["standard","adaptive"],"dvd_only":["queen"],"paired":home().join("worker.peer").is_file(),"exchange_configured":!c.ai.is_empty()&&c.ai!="@paired","check_availability":"probe_worker"}),
             ),
             "get_movie_info" => inspect(&net::input(&self.root(), field(x, "upload_id")?)?),
             "validate_output" => inspect(&self.output(field(x, "job_id")?)?),
@@ -1528,14 +1547,24 @@ mod tests {
         base.dest=home().join("Movies").display().to_string();
         base.ai=home().join("Exchange").display().to_string();
         base.watch=home().join("Inbox").display().to_string();
+        let available = device_ids();
+        assert!(available.iter().any(|id| id == "cpu"));
         let mut count=0;
         for engine in ["standard","adaptive","queen","exchange"] {
             for height in [0,1080,2160] {
                 for bitrate in crate::quality::RATES {
                     for cleanup in crate::quality::TEXTURES {
                         for hardware in [true,false] {
-                            for device in ["cpu","cuda:0","cuda:1"] {
-                                let mut c=base.clone();
+                            // Each previously persisted device must be replaceable
+                            // by every currently advertised device.
+                            for previous in ["cpu","cuda:0","cuda:1"] {
+                              let mut original = base.clone();
+                              original.device = previous.into();
+                              if !available.iter().any(|id| id == previous) {
+                                  assert!(change(&mut original.clone(), &json!({"device":previous})).is_err());
+                              }
+                              for device in &available {
+                                let mut c=original.clone();
                                 let args=json!({ "engine":engine, "height":height, "bitrate":bitrate,
                                     "cleanup":cleanup, "hardware":hardware, "device":device });
                                 let result=change(&mut c,&args);
@@ -1547,7 +1576,10 @@ mod tests {
                                 for (key,value) in args.as_object().unwrap(){
                                     assert_eq!(&settings(&c)[key], value);
                                 }
-                                count+=1;
+                              }
+                              if height != 0 || !matches!(engine,"queen"|"exchange") {
+                                  count+=1;
+                              }
                             }
                         }
                     }

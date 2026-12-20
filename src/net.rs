@@ -1,4 +1,5 @@
 //! Shared MCP, HTTP range transfer, authentication and discovery.
+#![allow(dead_code)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
@@ -626,7 +627,6 @@ pub struct Server {
     threads: Vec<thread::JoinHandle<()>>,
     mdns: Option<mdns_sd::ServiceDaemon>,
     fullname: String,
-    port: u16,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -667,7 +667,6 @@ pub fn listen(
         threads: vec![],
         mdns: None,
         fullname: String::new(),
-        port,
     };
     let mut addresses = vec![Ipv4Addr::LOCALHOST];
     if let Some(i) = ip {
@@ -681,8 +680,7 @@ pub fn listen(
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
     for host in addresses {
-        let sock = TcpListener::bind((host, server.port)).s()?;
-        server.port = sock.local_addr().s()?.port();
+        let sock = TcpListener::bind((host, port)).s()?;
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
         let a = a.clone();
@@ -722,7 +720,7 @@ pub fn listen(
             &title,
             &format!("{title}.local."),
             addr.as_str(),
-            server.port,
+            port,
             &[
                 ("path", "/mcp"),
                 ("role", a.name()),
@@ -898,6 +896,28 @@ impl Client {
     }
 }
 
+// Adapter IDs are host-local. Prefer an exact match, then a verified device
+// of the same class. Earlier peers expose only a list of optional GPU slots.
+fn peer_device<'a>(capabilities: &'a V, requested: &str) -> &'a str {
+    if requested == "cpu" { return "cpu"; }
+    let class = requested.split(':').next().unwrap_or(requested);
+    let class = if class == "cuda" { "gpu" } else { class };
+    if let Some(entries) = capabilities["devices"].as_array() {
+        let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
+            .filter_map(|d| d["id"].as_str());
+        return eligible.clone().find(|id| *id == requested)
+            .or_else(|| eligible.into_iter().next()).unwrap_or("cpu");
+    }
+    if class == "gpu" {
+        if let Some(slots) = capabilities["optional_devices"].as_array() {
+            let ids = slots.iter().filter_map(V::as_str).filter(|id| id.starts_with("cuda:"));
+            return ids.clone().find(|id| *id == requested)
+                .or_else(|| ids.into_iter().next()).unwrap_or("cpu");
+        }
+    }
+    "cpu"
+}
+
 impl Client {
     pub fn render(
         &self,
@@ -912,6 +932,11 @@ impl Client {
         stop: &AtomicBool,
     ) -> R<()> {
         let engines = self.negotiate()?;
+        let requested = device;
+        let device = peer_device(&engines, requested);
+        if requested != device {
+            tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
+        }
         if !engines["engines"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == engine))
@@ -1104,6 +1129,18 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn paired_devices_resolve_against_peer_inventory() {
+        let peer = json!({"devices":[
+            {"id":"gpu:offline","backend":"gpu","available":false},
+            {"id":"gpu:local","backend":"gpu","available":true},
+            {"id":"gpu:second","backend":"gpu","available":true}]});
+        assert_eq!(peer_device(&peer, "gpu:other"), "gpu:local");
+        assert_eq!(peer_device(&peer, "gpu:second"), "gpu:second");
+        assert_eq!(peer_device(&peer, "npu:absent"), "cpu");
+        assert_eq!(peer_device(&peer, "cpu"), "cpu");
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local"), "cuda:0");
+    }
     struct Test(PathBuf);
     impl App for Test {
         fn name(&self) -> &str {
@@ -1154,9 +1191,13 @@ mod checks {
         use std::io::{BufRead, BufReader};
         let root = std::env::temp_dir().join(random());
         fs::create_dir(&root).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let key = random();
-        let server = listen(Arc::new(Test(root.clone())), &key, 0, None, false).unwrap();
-        let port = server.port;
+        let _server = listen(Arc::new(Test(root.clone())), &key, port, None, false).unwrap();
         let file = root.join("test.peer");
         fs::write(&file, format!("127.0.0.1:{port}\n{key}")).unwrap();
         let peer = Client::load(&file).unwrap();

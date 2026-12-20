@@ -632,7 +632,7 @@ impl Engine {
             temporal: sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH),
             execution,
             deviation,
-            grain_mode: crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode())?,
+            grain_mode: crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?,
         })
     }
 
@@ -685,6 +685,7 @@ impl Engine {
     fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
         self.note.clear();
         self.enlargement_backend = None;
+        let mut model_failed = false;
         if let Some(model) = &self.model {
             let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
                 .map(|(pixels, receipt)| {
@@ -708,11 +709,12 @@ impl Engine {
                     return Ok(out);
                 }
                 Err(e) => {
-                    return Err(format!("The built-in model failed: {e}"));
+                    self.note = format!("built-in model failed: {e}");
+                    model_failed = true;
                 }
             }
         }
-        if self.plan.ow == self.plan.sw.saturating_mul(2)
+        if !model_failed && self.plan.ow == self.plan.sw.saturating_mul(2)
             && self.plan.oh == self.plan.sh.saturating_mul(2)
         {
             match sr_engine::hardware_upscale_rgb24_report(frame, self.plan.sw, self.plan.sh) {
@@ -736,7 +738,7 @@ impl Engine {
     /// backend command, any fallback that happened, the optional filters and
     /// what the OS exposes.
     pub fn describe(&self) -> String {
-        let route = if self.enlargement_backend.is_some() {
+        let route = if self.enlargement_backend().is_some() {
             "hardware enlargement".to_owned()
         } else { match self.route {
             Route::AiBackend => match &self.backend {

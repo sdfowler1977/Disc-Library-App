@@ -244,7 +244,7 @@ fn projected_graph_bytes(width: u32, height: u32, scale: u32) -> Result<u64, Str
         .ok_or("output dimensions overflow")?;
     pixels
         .checked_add(output)
-        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * 9))
+        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * if scale == 2 { 25 } else { 9 }))
         .and_then(|sum| sum.checked_mul(2))
         .ok_or_else(|| "compute tensor projection overflow".into())
 }
@@ -913,7 +913,56 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
-    dispatch_inner(npu, pixels, width, height, 1, scale * scale, scale, None)
+    if scale == 1 {
+        return dispatch_inner(npu, pixels, width, height, 1, 1, 1, None);
+    }
+    if scale != 2 {
+        return Err("device bicubic kernel supports scale two only".into());
+    }
+    let padded_width = width.checked_add(4).ok_or("padded width overflow")?;
+    let padded_height = height.checked_add(4).ok_or("padded height overflow")?;
+    let count = padded_width
+        .checked_mul(padded_height)
+        .ok_or("padded tile overflow")?;
+    let mut padded = Vec::new();
+    padded
+        .try_reserve_exact(count)
+        .map_err(|_| "padded tile allocation failed")?;
+    for y in 0..padded_height {
+        let source_y = y.saturating_sub(2).min(height - 1);
+        for x in 0..padded_width {
+            let source_x = x.saturating_sub(2).min(width - 1);
+            padded.push(pixels[source_y * width + source_x]);
+        }
+    }
+    let output = dispatch_inner(npu, &padded, padded_width, padded_height, 1, 4, 2, None)?;
+    let stride = padded_width
+        .checked_mul(2)
+        .ok_or("device output stride overflow")?;
+    let out_width = width.checked_mul(2).ok_or("device output width overflow")?;
+    let out_height = height
+        .checked_mul(2)
+        .ok_or("device output height overflow")?;
+    let mut cropped = Vec::new();
+    cropped
+        .try_reserve_exact(
+            out_width
+                .checked_mul(out_height)
+                .ok_or("device output size overflow")?,
+        )
+        .map_err(|_| "device output allocation failed")?;
+    for y in 0..out_height {
+        let start = (y + 4)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(4))
+            .ok_or("device crop overflow")?;
+        cropped.extend_from_slice(
+            output
+                .get(start..start + out_width)
+                .ok_or("device crop out of bounds")?,
+        );
+    }
+    Ok(cropped)
 }
 
 pub(super) fn convolve(

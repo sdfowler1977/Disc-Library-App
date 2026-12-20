@@ -1,6 +1,7 @@
 //! DirectML graph construction for the tile convolution and spatial shuffle.
 //! The caller owns command recording, resource binding, and readback.
 
+use super::interpolation::phase_weights;
 use core::ffi::{c_char, c_void};
 use core::ptr::{null, null_mut};
 
@@ -9,6 +10,12 @@ type Raw = *mut c_void;
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 const IID_DEVICE: Guid = Guid(
+    0x6dbd6437,
+    0x96fd,
+    0x423f,
+    [0xa9, 0x8c, 0xae, 0x5e, 0x7c, 0x2a, 0x57, 0x3f],
+);
+const IID_GRAPH_DEVICE: Guid = Guid(
     0xa0884f9a,
     0xd2be,
     0x4355,
@@ -183,7 +190,7 @@ fn tensor(sizes: &[u32; 4]) -> Result<BufferTensor, String> {
     })
 }
 
-/// Compiles a convolution with a fused ReLU, followed by spatial shuffle for scale two.
+/// Compiles denoise with a fused ReLU or signed bicubic phases followed by spatial shuffle.
 /// `d3d_device` must be a live ID3D12Device on the selected adapter.
 pub(super) fn compile(
     d3d_device: Raw,
@@ -234,7 +241,8 @@ fn compile_inner(
     let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
     let channels = output_channels;
     let input_shape = [1, input_channels, height, width];
-    let filter_shape = [channels, input_channels, 3, 3];
+    let kernel = if !learned && scale == 2 { 5 } else { 3 };
+    let filter_shape = [channels, input_channels, kernel, kernel];
     let conv_shape = [1, channels, height, width];
     let output_shape = [1, if learned { channels } else { 1 }, out_height, out_width];
     let input_buf = tensor(&input_shape)?;
@@ -263,7 +271,7 @@ fn compile_inner(
         desc: relu_desc.as_ptr() as _,
     };
     let strides = [1, 1];
-    let padding = [1, 1];
+    let padding = [kernel / 2, kernel / 2];
     let zero = [0, 0];
     let conv = Convolution {
         input: &input,
@@ -279,7 +287,7 @@ fn compile_inner(
         end_padding: padding.as_ptr(),
         output_padding: zero.as_ptr(),
         group_count: 1,
-        activation: if learned { null() } else { &relu },
+        activation: if learned || scale == 2 { null() } else { &relu },
     };
     let conv_desc = Operator {
         kind: 53,
@@ -321,9 +329,9 @@ fn compile_inner(
         // SAFETY: A failed COM creation may still return a partial interface.
         unsafe { release(dml_device) };
         dml_device = null_mut();
-        // The convolution graph uses operators available from feature level 1_0.
+        // Graph compilation requires at least feature level 2.1.
         // SAFETY: The same live D3D12 device and writable output are used.
-        hr = unsafe { create(d3d_device, 0, 0x1000, &IID_DEVICE, &mut dml_device) };
+        hr = unsafe { create(d3d_device, 0, 0x2100, &IID_DEVICE, &mut dml_device) };
     }
     if hr < 0 || dml_device.is_null() {
         // SAFETY: `library` is owned by this function on this error path.
@@ -332,6 +340,22 @@ fn compile_inner(
             FreeLibrary(library);
         }
         return Err(format!("DirectML device creation failed: {hr:#x}"));
+    }
+    // SAFETY: The base device owns a live IUnknown interface. QueryInterface
+    // supplies an independent reference only if graph compilation is supported.
+    let base = dml_device;
+    let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(base, 0) };
+    dml_device = null_mut();
+    let hr = unsafe { query(base, &IID_GRAPH_DEVICE, &mut dml_device) };
+    unsafe { release(base) };
+    if hr < 0 || dml_device.is_null() {
+        // SAFETY: No graph interface escapes this failure path.
+        unsafe {
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
     }
     // SAFETY: IDMLDevice1 inherits IDMLDevice; CreateOperator is vtable slot 8.
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
@@ -471,22 +495,10 @@ fn compile_inner(
         for phase in 0..channels {
             let x = phase % scale;
             let y = phase / scale;
-            let horizontal: [f32; 3] = if scale == 1 {
-                [0.125, 0.75, 0.125]
-            } else if x == 0 {
-                [0.25, 0.75, 0.0]
-            } else {
-                [0.0, 0.75, 0.25]
-            };
-            let vertical: [f32; 3] = if scale == 1 {
-                [0.125, 0.75, 0.125]
-            } else if y == 0 {
-                [0.25, 0.75, 0.0]
-            } else {
-                [0.0, 0.75, 0.25]
-            };
+            let horizontal = phase_weights(x, scale);
+            let vertical = phase_weights(y, scale);
             for row in vertical {
-                for col in horizontal {
+                for &col in &horizontal {
                     filters.push(super::half::to_f16(row * col));
                 }
             }

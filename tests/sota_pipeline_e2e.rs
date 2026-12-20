@@ -10,6 +10,8 @@
 //! the same `#[path]` convention the other integration tests use, so the
 //! assertions run against the real code, not a re-implementation.
 
+#![allow(dead_code)]
+
 use std::fs;
 use disc_library::denoise_grain;
 use std::path::{Path, PathBuf};

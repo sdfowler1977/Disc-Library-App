@@ -46,19 +46,15 @@ pub type R<T> = Result<T, String>;
 
 /// Run the shared planar filter on an RGB frame. The caller owns the final
 /// resampling or denoise policy; this returns the filter's measured pixels.
-pub fn filter_rgb24(frame: &[u8], width: usize, height: usize, scale: usize) -> R<Vec<u8>> {
-    filter_rgb24_report(frame, width, height, scale).map(|(pixels, _)| pixels)
-}
-
 pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usize) -> R<(Vec<u8>, String)> {
     let count = width.checked_mul(height).ok_or("filter dimensions overflow")?;
     if width == 0 || height == 0 || frame.len() != count.checked_mul(3).ok_or("filter size overflow")? {
         return Err("filter input is not an RGB24 frame".into());
     }
-    if scale != 1 && scale != 2 {
-        return Err("filter scale must be one or two".into());
+    if scale == 0 {
+        return Err("filter scale must be positive".into());
     }
-    let output_count = count.checked_mul(scale * scale).ok_or("filter output overflows")?;
+    let output_count = width.checked_mul(scale).and_then(|w| height.checked_mul(scale).and_then(|h| w.checked_mul(h))).ok_or("filter output overflows")?;
     let output_bytes = output_count.checked_mul(3).ok_or("filter output overflows")?;
     let mut input = vec![0.0f32; count * 3];
     for (index, pixel) in frame.chunks_exact(3).enumerate() {
@@ -79,7 +75,7 @@ pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usi
     Ok((output, receipt["backend"].as_str().unwrap_or("unknown").to_owned()))
 }
 
-/// Try the selected accelerator for exact 2x enlargement. The fixed kernel is
+/// Try the selected accelerator for exact 2x enlargement. The bicubic result is
 /// accepted only when its receipt confirms hardware executed every plane.
 /// A CPU fallback within the accelerator layer is left to the caller's own
 /// upscale path, which retains its existing interpolation or model semantics.
@@ -502,7 +498,10 @@ impl SrModel {
     }
 
     pub fn upscale_calibrated_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, execution: Execution) -> R<(Vec<u8>, ModelReceipt)> {
-        self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::selected())
+        match execution {
+            Execution::Float => self.upscale_rgb24_report(rgb, w, h, ow, oh),
+            _ => self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::selected()),
+        }
     }
 
     fn upscale_with(
@@ -573,7 +572,9 @@ impl SrModel {
                 let device_used = &device_used;
                 let cpu_used = &cpu_used;
                 let device_errors = &device_errors;
+                let device = disc_os_ffi::compute::JOB_DEVICE.with_borrow(|id| id.clone());
                 handles.push(scope.spawn(move || {
+                    disc_os_ffi::compute::JOB_DEVICE.set(device);
                     let mut local = Vec::with_capacity(chunk.len());
                     for &(j, i) in chunk {
                         let a = j.saturating_sub(pad);
@@ -653,7 +654,11 @@ impl SrModel {
             backend: if device_dispatches == 0 { ModelBackend::Cpu } else { selected },
             device_dispatches,
             cpu_precision: execution,
-            device_precision: if device_dispatches == 0 { None } else { Some(match selected { ModelBackend::Gpu | ModelBackend::Npu => "FP16", ModelBackend::Dsp => "FP32", ModelBackend::Cpu => "FP32" }) },
+            device_precision: if device_dispatches == 0 { None } else { Some(match selected {
+                ModelBackend::Gpu if cfg!(target_os = "linux") => "FP32",
+                ModelBackend::Gpu | ModelBackend::Npu => "FP16",
+                ModelBackend::Dsp | ModelBackend::Cpu => "FP32",
+            }) },
             cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
             errors: device_errors.into_inner().map_err(|_| "model error receipt lock poisoned")?,
         }))
@@ -1070,6 +1075,36 @@ fn cubic_weight(t: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+pub(crate) fn bicubic_tile_chw(plane: &[f32], sw: usize, sh: usize, scale: usize, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<f32> {
+    let dw = sw * scale;
+    let dh = sh * scale;
+    let tile_w = tw * scale;
+    let tile_h = th * scale;
+    let mut dst = vec![0.0; tile_w * tile_h];
+    for y in 0..tile_h {
+        let gy = ((y0 * scale + y) as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let iy = gy.floor() as isize;
+        for x in 0..tile_w {
+            let gx = ((x0 * scale + x) as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let ix = gx.floor() as isize;
+            let mut sum = 0.0;
+            let mut weights = 0.0;
+            for ky in -1..=2 {
+                let py = (iy + ky).clamp(0, sh as isize - 1) as usize;
+                let wy = cubic_weight(gy - (iy + ky) as f32);
+                for kx in -1..=2 {
+                    let px = (ix + kx).clamp(0, sw as isize - 1) as usize;
+                    let weight = wy * cubic_weight(gx - (ix + kx) as f32);
+                    sum += plane[py * sw + px] * weight;
+                    weights += weight;
+                }
+            }
+            dst[y * tile_w + x] = if weights != 0.0 { sum / weights } else { sum };
+        }
+    }
+    dst
 }
 
 pub fn bicubic_resize_chw(

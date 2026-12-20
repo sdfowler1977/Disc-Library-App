@@ -106,6 +106,10 @@ fn reference(
 }
 
 fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usize) {
+    check_samples(path, src, width, height, scale, false);
+}
+
+fn check_samples(path: &Path, src: &[u8], width: usize, height: usize, scale: usize, device: bool) {
     let (out_w, out_h, got) = ppm(path);
     assert_eq!((out_w, out_h), (width * scale, height * scale));
     // These coordinates straddle both scheduler tile boundaries and frame edges.
@@ -141,7 +145,21 @@ fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usiz
                 continue;
             }
             for channel in 0..3 {
-                let expected = reference(src, width, height, x, y, scale, channel);
+                let expected = if device && scale == 2 {
+                    // Independent Catmull-Rom phases in exact 1/128 units.
+                    let phase = [[-3, 29, 111, -9, 0], [0, -9, 111, 29, -3]];
+                    let mut sum = 0i32;
+                    for (ky, wy) in phase[y % 2].iter().enumerate() {
+                        for (kx, wx) in phase[x % 2].iter().enumerate() {
+                            let sx = (x / 2 + kx).saturating_sub(2).min(width - 1);
+                            let sy = (y / 2 + ky).saturating_sub(2).min(height - 1);
+                            sum += wx * wy * i32::from(src[(sy * width + sx) * 3 + channel]);
+                        }
+                    }
+                    ((sum + 8192) / 16384).clamp(0, 255) as u8
+                } else {
+                    reference(src, width, height, x, y, scale, channel)
+                };
                 let actual = got[(y * out_w + x) * 3 + channel];
                 assert!(
                     actual.abs_diff(expected) <= 2,
@@ -458,7 +476,6 @@ fn direct_rpc_catalog_color_planes_and_tile_determinism() {
     assert!(second["result"]["tiles"].as_u64().unwrap() < plane_tiles);
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 #[test]
 fn unavailable_accelerators_use_identical_cpu_output() {
     let data = data_dir();
@@ -466,6 +483,14 @@ fn unavailable_accelerators_use_identical_cpu_output() {
     let source = color_frame(&input, 1, 4096);
     let mut expected = Vec::new();
     for mode in ["cpu", "npu", "gpu", "dsp", "auto"] {
+        // Availability depends on installed drivers, not on the host architecture.
+        let probe = Command::new(binary()).args(["--accelerator",mode,"--accel-probe"])
+            .env("DISC_LIBRARY_DATA", &data).output().unwrap();
+        assert!(probe.status.success());
+        if serde_json::from_slice::<Value>(&probe.stdout).unwrap()["selected"] != "cpu" {
+            // The hardware exercise below checks execution for these routes.
+            continue;
+        }
         let out = data.join(mode);
         let run = Command::new(binary())
             .args([
@@ -686,7 +711,128 @@ fn host_probe_and_execution_receipts_are_truthful() {
             if used[0] == 0 {
                 assert!(receipt["p95_ms"].is_null(), "{receipt}");
             }
-            check_frame(&out.join("frame.ppm"), &source, 35, 29, scale);
+            let operators = receipt["device_operators"].as_array().unwrap();
+            assert_eq!(operators.len() as u64, used[0] + used[1] + used[3]);
+            check_samples(&out.join("frame.ppm"), &source, 35, 29, scale, backend != "cpu");
         }
     }
+}
+
+#[test]
+fn larger_scales_match_across_cli_and_rpc_with_exact_receipts() {
+    let data = data_dir();
+    let input = data.join("color.ppm");
+    color_frame(&input, 13, 9);
+    let server = Server::start(&data);
+    let select = server.call("accelerator.select", json!({"accelerator":"npu","tile":5,"halo":0}));
+    assert_ne!(select["isError"], true, "{select}");
+    for scale in [3, 4, 7] {
+        let cli_dir = data.join(format!("cli-{scale}"));
+        let rpc_dir = data.join(format!("rpc-{scale}"));
+        let run = Command::new(binary()).env("DISC_LIBRARY_DATA", &data)
+            .args(["--accelerator","cpu","--accel-tile","192","--accel-bench"])
+            .arg(&input).arg("--out").arg(&cli_dir).arg("--scale").arg(scale.to_string())
+            .output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let cli: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(cli["cpu_tile_count"], 3);
+        let rpc = server.request(json!({"jsonrpc":"2.0","id":1,"method":"accelerator.bench",
+            "params":{"input":input,"out":rpc_dir,"scale":scale}}));
+        assert!(rpc["error"].is_null(), "{rpc}");
+        let receipt = &rpc["result"];
+        assert_eq!(receipt["active_backend"], "cpu");
+        assert_eq!(receipt["tiles"], 3 * 3 * 2);
+        assert_eq!(receipt["cpu_tile_count"], receipt["tiles"]);
+        assert_eq!(receipt["device_tile_count"], 0);
+        assert!(receipt["fallback_reason"].as_str().unwrap().contains(&scale.to_string()));
+        assert_eq!(receipt["device_operators"], json!([]));
+        let probe = server.call("accelerator.probe", json!({}));
+        for key in ["cpu_tile_count","device_tile_count","tiles","cpu_tiles","gpu_tiles","npu_tiles",
+                    "dsp_tiles","active_backend","fallback_reason","device_operators"] {
+            assert_eq!(probe["structuredContent"][key], receipt[key], "{key}");
+        }
+        let output = ppm(&rpc_dir.join("frame.ppm"));
+        assert_eq!((output.0,output.1), (13*scale,9*scale));
+        assert_eq!(output, ppm(&cli_dir.join("frame.ppm")));
+        assert!(output.2.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+    for scale in [0, usize::MAX] {
+        let bad = server.call("accelerator.bench", json!({"input":input,"out":data.join("bad"),"scale":scale}));
+        assert_eq!(bad["isError"],true,"{bad}");
+        assert!(!data.join("bad/frame.ppm").exists());
+    }
+    assert_eq!(server.call("accelerator.probe",json!({}))["structuredContent"]["tiles"],18);
+}
+
+#[test]
+fn bad_stored_values_survive_unrelated_writes_and_can_be_repaired() {
+    let data = data_dir();
+    let cli = |flag: &str, value: &str| Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data).args([flag,value]).output().unwrap();
+    let set = |pair: &str| {
+        let run = cli("--settings-set",pair);
+        assert!(run.status.success(), "{pair}: {}",String::from_utf8_lossy(&run.stderr));
+    };
+    set("accelerator_tile=192");
+    let path = data.join("settings");
+    let mut saved = fs::read_to_string(&path).unwrap();
+    saved = saved.replace("adv.accelerator_tile=192","adv.accelerator_tile=broken");
+    saved.push_str("adv.accelerator_budget_ms=NaN\nadv.accelerator_halo=-4\nadv.denoise_grain_mode=missing\n");
+    fs::write(&path, &saved).unwrap();
+    let bad = cli("--settings-get", "accelerator_tile");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("adv.accelerator_tile"));
+    set("accelerator=cpu");
+    let status = cli("--render-queue", "status");
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("id is required"));
+    let run = cli("--render-queue", "run");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&run.stdout).unwrap()["jobs"], json!([]));
+    assert!(cli("--settings-get", "accelerator").status.success());
+    assert!(cli("--settings-get", "render.workers").status.success());
+    let studio = data.join("studio.json");
+    let before = fs::read(&studio).ok();
+    for invalid in ["NaN", "inf", "-inf"] {
+        let result = cli("--settings-set", &format!("cap.basic.min_area_fraction={invalid}"));
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&studio).ok(), before);
+    }
+    let after = fs::read_to_string(&path).unwrap();
+    for row in saved.lines().filter(|line| line.starts_with("adv.")) {
+        assert!(after.lines().any(|line| line == row), "{row}");
+    }
+    for (key, value) in [("accelerator_tile","192"),("accelerator_budget_ms","7.5"),
+                         ("accelerator_halo","0"),("denoise_grain.mode","preserve")] {
+        let bad = cli("--settings-get",key);
+        assert!(!bad.status.success(),"{key}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(&key.replace('.',"_")));
+        set(&format!("{key}={value}"));
+    }
+    let fixed = cli("--settings-get","accelerator_tile");
+    assert!(fixed.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&fixed.stdout).unwrap()["value"],192);
+}
+
+#[test]
+fn rpc_device_schema_matches_measured_inventory() {
+    let data = data_dir();
+    let server = Server::start(&data);
+    let probe = server.call("accelerator.probe",json!({}));
+    let devices = probe["structuredContent"]["devices"].as_array().unwrap();
+    assert!(devices.iter().any(|d| d["backend"] == "cpu" && d["available"] == true));
+    for d in devices {
+        assert!(d["id"].is_string() && d["backend"].is_string());
+        for key in ["dedicated_bytes","shared_bytes"] {
+            assert!(d.get(key).is_some_and(|value| value.is_null() || value.is_u64()));
+        }
+    }
+    let ids: Vec<_> = devices.iter().filter(|d| d["available"] == true).map(|d| &d["id"]).collect();
+    let catalog = server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    for name in ["set_configuration","start_conversion","request_upscale"] {
+        let tool = catalog["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["device"]["enum"],json!(ids));
+    }
+    assert_eq!(server.call("set_configuration",json!({"device":"absent"}))["isError"],true);
+    assert_eq!(server.call("get_configuration",json!({}))["structuredContent"]["devices"],json!(devices));
 }

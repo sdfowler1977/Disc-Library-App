@@ -2,9 +2,6 @@
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
     fn start_settings_accelerator_probe(&mut self) {
-        if !cfg!(all(windows, target_arch = "aarch64")) {
-            return;
-        }
         let requested = crate::accelerator::options().accelerator;
         let status = crate::dazzle_viewport::accelerator_status();
         let pending_compute = status.get("reason").and_then(|v| v.as_str())
@@ -155,7 +152,11 @@ impl App {
         let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
         let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
         c.txt(x, top + 339, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
-        c.txt(x, top + 356, sw, reason, 12, false, MUTED);
+        if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
+            c.txt(x, top + 356, sw, &format!("Invalid saved {key} value {value:?}"), 12, true, AMBER);
+        } else {
+            c.txt(x, top + 356, sw, reason, 12, false, MUTED);
+        }
         let controls = [
             ("Tile size", self.edit.extra.accelerator_tile.to_string(), "tile:less", "tile:more"),
             ("Tile halo", self.edit.extra.accelerator_halo.to_string(), "halo:less", "halo:more"),
@@ -163,7 +164,15 @@ impl App {
         ];
         for (index, (label, value, less, more)) in controls.iter().enumerate() {
             let y = top + 375 + index as i32 * 29;
-            c.txt(x, y + 5, sw - 115, &format!("{label}: {value}"), 13, true, WHITE);
+            c.txt(x, y + 5, sw - 225, label, 13, true, WHITE);
+            let field = ["tile", "halo", "budget"][index];
+            let shown = self.accelerator_editing.as_ref()
+                .filter(|(active, _)| *active == field)
+                .map(|(_, draft)| draft.clone()).unwrap_or_else(|| value.clone());
+            let hot = self.hit(c, x + sw - 222, y, 112, 25, &format!("{field}:edit"));
+            let editing = self.accelerator_editing.as_ref().is_some_and(|(key, _)| *key == field);
+            c.panel(x + sw - 222, y, 112, 25, 5, if editing && self.all { 0x20516b } else { FIELD }, if hot || editing { CYAN } else { LINE });
+            c.txt(x + sw - 216, y + 4, 100, &shown, 13, true, WHITE);
             self.btn(c, x + sw - 102, y, 44, 25, less, "−", 0);
             self.btn(c, x + sw - 50, y, 44, 25, more, "+", 0);
         }

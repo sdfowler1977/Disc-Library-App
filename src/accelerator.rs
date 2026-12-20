@@ -32,6 +32,7 @@ impl Default for Options {
 }
 
 struct State {
+    configuration_error: Option<String>,
     options: Options,
     registry: SettingsRegistry,
     npu_ms: VecDeque<f64>,
@@ -39,6 +40,9 @@ struct State {
     frame_geometry: Option<(usize, usize)>,
     last_retry: Instant,
     last_execution: Option<(String, usize, usize)>,
+    last_operators: Vec<Value>,
+    last_backend_tiles: (usize, usize, usize, usize),
+    last_fallback_reason: Option<String>,
     selection_epoch: u64,
 }
 
@@ -53,25 +57,33 @@ fn signal_report() -> &'static disc_os_ffi::signal::Report {
 }
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
-        let (accelerator, tile, halo, budget_ms) = crate::overrides::accelerator_options();
         let mut registry = SettingsRegistry::new();
-        let values = [
-            ("accelerator", SettingValue::Text(accelerator)),
-            (
-                "accelerator_tile",
-                SettingValue::Int(i64::try_from(tile).unwrap_or(i64::MAX)),
-            ),
-            (
-                "accelerator_halo",
-                SettingValue::Int(i64::try_from(halo).unwrap_or(i64::MAX)),
-            ),
-            ("accelerator_budget_ms", SettingValue::Float(budget_ms)),
-        ];
-        for (key, value) in values {
-            let _ = registry.set_user(key, value);
-        }
-        let resolved = read_options(&registry).unwrap_or_default();
+        let loaded = crate::overrides::accelerator_options().and_then(
+            |(accelerator, tile, halo, budget)| {
+                let values = [
+                    ("accelerator", SettingValue::Text(accelerator)),
+                    (
+                        "accelerator_tile",
+                        SettingValue::Int(tile.try_into().map_err(|_| "Invalid stored tile")?),
+                    ),
+                    (
+                        "accelerator_halo",
+                        SettingValue::Int(halo.try_into().map_err(|_| "Invalid stored halo")?),
+                    ),
+                    ("accelerator_budget_ms", SettingValue::Float(budget)),
+                ];
+                for (key, value) in values {
+                    registry.set_user(key, value).map_err(|e| e.to_string())?;
+                }
+                read_options(&registry)
+            },
+        );
+        let configuration_error = loaded.as_ref().err().cloned();
+        // UI drafts remain editable on malformed input. Execution checks the
+        // stored error before using a policy or publishing any replacement.
+        let resolved = loaded.unwrap_or_default();
         Mutex::new(State {
+            configuration_error,
             options: resolved,
             registry,
             npu_ms: VecDeque::new(),
@@ -79,6 +91,9 @@ fn state() -> &'static Mutex<State> {
             frame_geometry: None,
             last_retry: Instant::now(),
             last_execution: None,
+            last_operators: Vec::new(),
+            last_backend_tiles: (0, 0, 0, 0),
+            last_fallback_reason: None,
             selection_epoch: 0,
         })
     })
@@ -118,8 +133,27 @@ fn read_options(registry: &SettingsRegistry) -> Result<Options, String> {
     })
 }
 
+fn job_options(mut options: Options) -> Options {
+    disc_os_ffi::compute::JOB_DEVICE.with_borrow(|id| {
+        if let Some(id) = id {
+            options.accelerator = id
+                .split_once(':')
+                .map_or(id.as_str(), |(backend, _)| backend)
+                .into();
+        }
+    });
+    options
+}
+
 pub fn options() -> Options {
-    state().lock().unwrap().options.clone()
+    job_options(state().lock().unwrap().options.clone())
+}
+
+pub fn configuration_check() -> Result<(), String> {
+    match &state().lock().unwrap().configuration_error {
+        Some(error) => Err(format!("accelerator configuration: {error}")),
+        None => Ok(()),
+    }
 }
 
 pub fn configure(
@@ -131,11 +165,22 @@ pub fn configure(
     configure_inner(accelerator, tile, halo, budget_ms, false)
 }
 
-pub fn configure_persistent(accelerator: &str, tile: usize, halo: usize, budget_ms: f64) -> Result<(), String> {
+pub fn configure_persistent(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+) -> Result<(), String> {
     configure_inner(accelerator, tile, halo, budget_ms, true)
 }
 
-fn configure_inner(accelerator: &str, tile: usize, halo: usize, budget_ms: f64, persistent: bool) -> Result<(), String> {
+fn configure_inner(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+    persistent: bool,
+) -> Result<(), String> {
     if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
         return Err("unknown accelerator".into());
     }
@@ -169,12 +214,16 @@ fn configure_inner(accelerator: &str, tile: usize, halo: usize, budget_ms: f64, 
         crate::overrides::save_accelerator_options(accelerator, tile, halo, budget_ms)?;
     }
     guard.options = resolved;
+    guard.configuration_error = None;
     guard.registry = next;
     guard.npu_ms.clear();
     guard.frame_ms.clear();
     guard.frame_geometry = None;
     guard.last_retry = Instant::now();
     guard.last_execution = None;
+    guard.last_operators.clear();
+    guard.last_backend_tiles = (0, 0, 0, 0);
+    guard.last_fallback_reason = None;
     guard.selection_epoch = guard.selection_epoch.wrapping_add(1);
     Ok(())
 }
@@ -201,24 +250,36 @@ fn selection(
     let npu = compute.is_some_and(|c| c.npu.is_ok());
     let gpu = compute.is_some_and(|c| c.gpu.is_ok());
     let dsp = signal.is_some_and(|s| s.unsigned.is_ok());
+    let unavailable = |name: &str, result: Option<&Result<String, String>>| match result {
+        Some(Err(error)) => format!("{name}: {error}"),
+        _ => format!("{name} unavailable"),
+    };
     match o.accelerator.as_str() {
         "cpu" => ("cpu", "CPU requested".into()),
         "npu" if npu => ("npu", "NPU available".into()),
-        "npu" if gpu => ("gpu", "NPU unavailable; GPU fallback".into()),
+        "npu" if gpu => ("gpu", unavailable("NPU", compute.map(|c| &c.npu))),
         "gpu" if gpu => ("gpu", "GPU available".into()),
         "dsp" if dsp => ("dsp", "DSP available".into()),
         "auto" if npu && p95.is_none_or(|p| p <= o.budget_ms) => {
             ("npu", "NPU available within measured frame budget".into())
         }
-        "auto" if gpu => (
-            "gpu",
-            "GPU available or NPU exceeded measured frame budget".into(),
-        ),
+        "auto" if gpu && npu => ("gpu", "NPU exceeded the measured frame budget".into()),
+        "auto" if gpu => ("gpu", "GPU available".into()),
         "auto" if npu => (
             "cpu",
             "NPU exceeded measured frame budget; CPU fallback".into(),
         ),
-        "auto" => ("cpu", "No compatible accelerator; CPU baseline".into()),
+        "auto" => (
+            "cpu",
+            format!(
+                "{}. {}",
+                unavailable("NPU", compute.map(|c| &c.npu)),
+                unavailable("GPU", compute.map(|c| &c.gpu))
+            ),
+        ),
+        "npu" => ("cpu", unavailable("NPU", compute.map(|c| &c.npu))),
+        "gpu" => ("cpu", unavailable("GPU", compute.map(|c| &c.gpu))),
+        "dsp" => ("cpu", unavailable("DSP", signal.map(|s| &s.unsigned))),
         _ => (
             "cpu",
             "requested accelerator unavailable; CPU fallback".into(),
@@ -228,20 +289,60 @@ fn selection(
 
 pub fn probe() -> Value {
     let c = compute_report();
-    let s = signal_report();
-    report(Some(c), Some(s))
+    let s = if options().accelerator == "dsp" {
+        Some(signal_report())
+    } else {
+        SIGNAL.get()
+    };
+    report(Some(c), s)
+}
+
+pub fn devices() -> Vec<Value> {
+    inventory(Some(compute_report()), SIGNAL.get())
+}
+
+fn inventory(
+    compute: Option<&disc_os_ffi::compute::Report>,
+    signal: Option<&disc_os_ffi::signal::Report>,
+) -> Vec<Value> {
+    let memory = crate::memory_budget::measure();
+    let mut listed = vec![
+        json!({"id":"cpu","name":"CPU","backend":"cpu","available":true,
+        "dedicated_bytes":null,"shared_bytes":memory.system_total}),
+    ];
+    if signal.is_some_and(|s| s.unsigned.is_ok()) {
+        listed.push(
+            json!({"id":"dsp","name":"Signal processor","backend":"dsp","available":true,
+            "dedicated_bytes":null,"shared_bytes":null}),
+        );
+    }
+    let Some(report) = compute else { return listed };
+    for device in &report.devices {
+        let verified = match device.backend.as_str() {
+            "npu" => report.npu.is_ok(),
+            "gpu" => report.gpu.is_ok(),
+            _ => false,
+        };
+        // Windows dispatch selects the first viable adapter of each class.
+        // Other adapters are discovered, but have no individual readback yet.
+        let available = verified
+            && (!cfg!(windows)
+                || report
+                    .devices
+                    .iter()
+                    .find(|d| d.backend == device.backend)
+                    .is_some_and(|d| d.id == device.id));
+        listed.push(
+            json!({"id":format!("{}:{}",device.backend, device.id),"name":device.name,
+            "backend":device.backend,"available":available,"dedicated_bytes":device.dedicated_bytes,
+            "shared_bytes":device.shared_bytes}),
+        );
+    }
+    listed
 }
 
 pub fn status() -> Value {
-    let requested = options().accelerator;
-    let compute = if matches!(requested.as_str(), "dsp" | "cpu") {
-        None
-    } else if cfg!(all(windows, target_arch = "aarch64")) {
-        COMPUTE.get()
-    } else {
-        Some(compute_report())
-    };
-    report(compute, if requested == "dsp" { Some(signal_report()) } else { SIGNAL.get() })
+    report(COMPUTE.get(), SIGNAL.get())
 }
 
 fn report(
@@ -249,15 +350,23 @@ fn report(
     s: Option<&disc_os_ffi::signal::Report>,
 ) -> Value {
     let guard = state().lock().unwrap();
+    let options = job_options(guard.options.clone());
     let frame_p95 = guard
         .frame_geometry
         .and_then(|(tiles, channels)| frame_estimate(percentile(&guard.npu_ms), tiles, channels));
-    let (selected, reason) = if c.is_none() && !matches!(guard.options.accelerator.as_str(), "cpu" | "dsp") {
-        ("cpu", "Accelerator probe pending; CPU baseline".to_string())
-    } else {
-        selection(&guard.options, c, s, frame_p95)
-    };
-    json!({"requested":guard.options.accelerator,"selected":selected,"reason":reason,
+    let (selected, reason) =
+        if c.is_none() && !matches!(options.accelerator.as_str(), "cpu" | "dsp") {
+            ("cpu", "Accelerator probe pending; CPU baseline".to_string())
+        } else {
+            selection(&options, c, s, frame_p95)
+        };
+    json!({"requested":options.accelerator,"selected":selected,"reason":reason,
+        "configuration_error":guard.configuration_error,
+        "devices":inventory(c,s),"device_operators":guard.last_operators,
+        "npu_tiles":guard.last_backend_tiles.0,"gpu_tiles":guard.last_backend_tiles.1,
+        "dsp_tiles":guard.last_backend_tiles.2,"cpu_tiles":guard.last_backend_tiles.3,
+        "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| (selected != options.accelerator && (options.accelerator != "auto" || selected == "cpu")).then_some(&reason)),
+        "tiles":guard.last_execution.as_ref().map_or(0,|r| r.1+r.2),
         "active_backend":guard.last_execution.as_ref().map(|r|r.0.as_str()).unwrap_or("none"),
         "device_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.1),
         "cpu_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.2),
@@ -436,15 +545,6 @@ fn cpu_tiled(
     Ok(output)
 }
 
-pub fn process(
-    pixels: &[f32],
-    width: usize,
-    height: usize,
-    scale: usize,
-) -> Result<(Vec<f32>, Value), String> {
-    process_channels(pixels, width, height, scale, 1)
-}
-
 pub fn process_channels(
     pixels: &[f32],
     width: usize,
@@ -455,12 +555,15 @@ pub fn process_channels(
     if channels == 0 {
         return Err("channel count must be positive".into());
     }
-    if width == 0 || height == 0 || !matches!(scale, 1 | 2) {
+    if width == 0 || height == 0 || scale == 0 {
         return Err("invalid image dimensions or scale".into());
     }
     let (o, selection_epoch) = {
         let guard = state().lock().unwrap();
-        (guard.options.clone(), guard.selection_epoch)
+        if let Some(error) = &guard.configuration_error {
+            return Err(format!("accelerator configuration: {error}"));
+        }
+        (job_options(guard.options.clone()), guard.selection_epoch)
     };
     let frame_started = Instant::now();
     let plane = width
@@ -469,12 +572,13 @@ pub fn process_channels(
     if plane.checked_mul(channels) != Some(pixels.len()) {
         return Err("planar channel length mismatch".into());
     }
-    let mut output = Vec::new();
-    let capacity = pixels
-        .len()
-        .checked_mul(scale)
-        .and_then(|n| n.checked_mul(scale))
+    let out_width = width.checked_mul(scale).ok_or("output width overflow")?;
+    let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
+    let capacity = out_width
+        .checked_mul(out_height)
+        .and_then(|n| n.checked_mul(channels))
         .ok_or("output length overflow")?;
+    let mut output = Vec::new();
     output
         .try_reserve_exact(capacity)
         .map_err(|e| e.to_string())?;
@@ -482,6 +586,11 @@ pub fn process_channels(
     for (channel, source) in pixels.chunks_exact(plane).enumerate() {
         let (result, mut receipt) = process_plane(source, width, height, scale, channels, &o)?;
         receipt["channel"] = json!(channel);
+        if let Some(operators) = receipt["device_operators"].as_array_mut() {
+            for op in operators {
+                op["channel"] = json!(channel);
+            }
+        }
         output.extend(result);
         receipts.push(receipt);
     }
@@ -501,6 +610,15 @@ pub fn process_channels(
         .iter()
         .flat_map(|r| r["fallback_errors"].as_array().cloned().unwrap_or_default())
         .collect();
+    let operators: Vec<Value> = receipts
+        .iter()
+        .flat_map(|r| {
+            r["device_operators"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
     let frame_elapsed_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
     let frame_p95 = {
         let mut g = state().lock().unwrap();
@@ -512,16 +630,47 @@ pub fn process_channels(
     };
     let device_tiles = sum("npu_tiles") + sum("gpu_tiles") + sum("dsp_tiles");
     let cpu_tiles = sum("cpu_tiles");
+    let fallback = if scale > 2 && o.accelerator != "cpu" {
+        Some(format!(
+            "No device kernel for scale {scale}. CPU bicubic executed."
+        ))
+    } else if !errors.is_empty() {
+        Some(format!(
+            "Device dispatch failed. Actual backend: {backend}. {}",
+            errors[0]
+        ))
+    } else {
+        receipts
+            .iter()
+            .find_map(|r| r["fallback_reason"].as_str().map(str::to_owned))
+    };
     let receipt = json!({"backend":backend,"active_backend":backend,"requested":first["requested"],"selected":first["selected"],
         "elapsed_us":sum("elapsed_us"),"tiles":sum("tiles"),"cpu_tiles":sum("cpu_tiles"),"npu_tiles":sum("npu_tiles"),
         "device_tile_count":device_tiles,"cpu_tile_count":cpu_tiles,
         "gpu_tiles":sum("gpu_tiles"),"dsp_tiles":sum("dsp_tiles"),"fallback_errors":errors,
+        "device_operators":operators,"fallback_reason":fallback,
         "p95_tile_ms":receipts.last().unwrap()["p95_tile_ms"],"p95_estimated_frame_ms":receipts.last().unwrap()["p95_estimated_frame_ms"],
         "p95_ms":receipts.last().unwrap()["p95_ms"],"p95_frame_elapsed_ms":frame_p95,"channels":channels,"planes":receipts});
     let mut guard = state().lock().unwrap();
-    if guard.selection_epoch == selection_epoch && guard.options.accelerator == o.accelerator && guard.options.tile == o.tile
-        && guard.options.halo == o.halo && guard.options.budget_ms == o.budget_ms {
-        guard.last_execution = Some((backend.to_string(), device_tiles as usize, cpu_tiles as usize));
+    if guard.selection_epoch == selection_epoch
+        && guard.options.accelerator == o.accelerator
+        && guard.options.tile == o.tile
+        && guard.options.halo == o.halo
+        && guard.options.budget_ms == o.budget_ms
+    {
+        guard.last_execution = Some((
+            backend.to_string(),
+            device_tiles as usize,
+            cpu_tiles as usize,
+        ));
+        guard.last_operators = operators;
+        guard.last_backend_tiles = (
+            sum("npu_tiles") as usize,
+            sum("gpu_tiles") as usize,
+            sum("dsp_tiles") as usize,
+            cpu_tiles as usize,
+        );
+        guard.last_fallback_reason = receipt["fallback_reason"].as_str().map(str::to_owned);
     }
     Ok((output, receipt))
 }
@@ -534,7 +683,7 @@ fn process_plane(
     channels: usize,
     o: &Options,
 ) -> Result<(Vec<f32>, Value), String> {
-    if width == 0 || height == 0 || !matches!(scale, 1 | 2) {
+    if width == 0 || height == 0 || scale == 0 {
         return Err("invalid image dimensions or scale".into());
     }
     let len = width
@@ -551,6 +700,57 @@ fn process_plane(
     {
         return Err("invalid pixel buffer".into());
     }
+    // Keep the scheduler's tile unit (one region of one colour plane)
+    // even when only the host can run the requested scale.
+    if scale > 2 {
+        let started = Instant::now();
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(output_len)
+            .map_err(|e| e.to_string())?;
+        output.resize(output_len, 0.0);
+        let tile = o.tile.min(width.max(height));
+        let rows = height.div_ceil(tile);
+        let count = width.div_ceil(tile) * rows;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(rows);
+        let band_height = rows.div_ceil(workers) * tile.min(height);
+        let stride = width * scale;
+        std::thread::scope(|scope| {
+            for (band, dst) in output
+                .chunks_mut(band_height.min(height) * scale * stride)
+                .enumerate()
+            {
+                scope.spawn(move || {
+                    let start = band * band_height;
+                    for y in (start..(start + band_height).min(height)).step_by(tile) {
+                        let th = tile.min(height - y);
+                        for x in (0..width).step_by(tile) {
+                            let tw = tile.min(width - x);
+                            let part = crate::sr_engine::bicubic_tile_chw(
+                                pixels, width, height, scale, x, y, tw, th,
+                            );
+                            for (row, samples) in part.chunks_exact(tw * scale).enumerate() {
+                                let i = ((y - start) * scale + row) * stride + x * scale;
+                                dst[i..i + samples.len()].copy_from_slice(samples);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        return Ok((
+            output,
+            json!({
+                "requested":o.accelerator, "selected":"cpu", "backend":"cpu", "active_backend":"cpu",
+                "operator":"bicubic", "elapsed_us":started.elapsed().as_micros(), "tiles":count,
+                "cpu_tiles":count, "cpu_tile_count":count, "device_tile_count":0,
+                "npu_tiles":0, "gpu_tiles":0, "dsp_tiles":0, "device_operators":[],
+                "fallback_errors":[], "p95_ms":null, "p95_tile_ms":null, "p95_estimated_frame_ms":null
+            }),
+        ));
+    }
     let c = if o.accelerator == "cpu" {
         None
     } else {
@@ -561,6 +761,7 @@ fn process_plane(
     } else {
         None
     };
+    let halo = o.halo.max(if scale == 2 { 2 } else { 1 });
     let tile = TileShape::new(
         o.tile
             .min(width)
@@ -597,8 +798,7 @@ fn process_plane(
             BudgetPolicy::new(ResourceMode::Standard, crate::memory_budget::measure()),
         ),
         tile,
-        o.halo
-            .min(width.max(height))
+        halo.min(width.max(height))
             .try_into()
             .map_err(|_| "halo exceeds scheduler geometry")?,
     );
@@ -615,10 +815,10 @@ fn process_plane(
     );
     let plan = scheduler.tile_plan(&spec).map_err(|e| format!("{e:?}"))?;
     let tile_w = (tile.width as usize)
-        .saturating_add(o.halo.min(width).saturating_mul(2))
+        .saturating_add(halo.min(width).saturating_mul(2))
         .min(width.saturating_add(2));
     let tile_h = (tile.height as usize)
-        .saturating_add(o.halo.min(height).saturating_mul(2))
+        .saturating_add(halo.min(height).saturating_mul(2))
         .min(height.saturating_add(2));
     let input_tile = TensorSpec::new(
         TensorShape::new(vec![
@@ -673,11 +873,10 @@ fn process_plane(
     if rects.len() != count {
         return Err("kernel grid differs from scheduler plan".into());
     }
-    let initial_selected = selection(&o, c, s, {
+    let (initial_selected, selection_reason) = selection(&o, c, s, {
         let g = state().lock().unwrap();
         frame_estimate(percentile(&g.npu_ms), count, channels)
-    })
-    .0;
+    });
     let recovery_due = o.accelerator == "auto"
         && initial_selected == "cpu"
         && routing.engine != Engine::Cpu
@@ -699,6 +898,7 @@ fn process_plane(
         return Ok((
             output,
             json!({"backend":"cpu","active_backend":"cpu","selected":"cpu","requested":o.accelerator,
+            "fallback_reason": if o.accelerator == "cpu" { None } else if initial_selected == "cpu" { Some(selection_reason.as_str()) } else { Some("Device tile exceeds the scheduler memory budget") },
             "device_tile_count":0,"cpu_tile_count":count,
             "elapsed_us":elapsed.as_micros(),"tiles":count,"cpu_tiles":count,"npu_tiles":0,"gpu_tiles":0,"dsp_tiles":0,
             "p95_tile_ms":p95_tile_ms,"p95_estimated_frame_ms":frame_estimate(p95_tile_ms,count,channels),"p95_ms":p95_tile_ms,"tile_budget_ms":o.budget_ms/(count as f64*channels as f64),"fallback_errors":[]}),
@@ -716,9 +916,11 @@ fn process_plane(
     let mut gpu_count = 0usize;
     let mut cpu_count = 0usize;
     let mut dsp_count = 0usize;
+    let mut device_operators = Vec::new();
     let per_tile_budget = o.budget_ms / (count as f64 * channels as f64);
     let requested = o.accelerator.clone();
     let mut first_selected = "cpu";
+    let mut fallback_reason = None;
     for rect in rects {
         let (p95, retry) = {
             let mut g = state().lock().unwrap();
@@ -728,13 +930,18 @@ fn process_plane(
             }
             (percentile(&g.npu_ms), retry)
         };
-        let (mut selected, _) = selection(&o, c, s, frame_estimate(p95, count, channels));
+        let (mut selected, reason) = selection(&o, c, s, frame_estimate(p95, count, channels));
         if o.accelerator == "auto"
             && (selected == "gpu" || selected == "cpu")
             && c.is_some_and(|r| r.npu.is_ok())
             && retry
         {
             selected = "npu";
+        }
+        if (o.accelerator != "auto" && selected != o.accelerator)
+            || (o.accelerator == "auto" && selected != "npu" && c.is_some_and(|r| r.npu.is_ok()))
+        {
+            fallback_reason.get_or_insert(reason);
         }
         if actual.is_empty() {
             first_selected = selected;
@@ -743,8 +950,7 @@ fn process_plane(
         let y = rect.y as usize;
         let cw = rect.width as usize;
         let ch = rect.height as usize;
-        // The requested halo is respected up to the image boundary. The kernel requires one pixel.
-        let halo = o.halo.max(1);
+        // The support radius is included even for a smaller user halo.
         let left = halo.min(x);
         let top = halo.min(y);
         let right = halo.min(width - x - cw);
@@ -846,6 +1052,9 @@ fn process_plane(
             "dsp" => dsp_count += 1,
             _ => cpu_count += 1,
         }
+        if backend != "cpu" {
+            device_operators.push(json!({"tile":actual.len(),"backend":backend,"operator":if scale == 1 { "denoise" } else { "bicubic" },"input_width":ow,"input_height":oh,"scale":scale}));
+        }
         actual.push(backend);
         for yy in 0..ch * scale {
             let src = (((top + 1) * scale + yy) * ow + left + 1) * scale;
@@ -868,7 +1077,7 @@ fn process_plane(
         json!({"backend":backend,"active_backend":backend,"selected":first_selected,"requested":requested,"elapsed_us":elapsed.as_micros(),"tiles":count,
             "device_tile_count":npu_count+gpu_count+dsp_count,"cpu_tile_count":cpu_count,
             "p95_tile_ms":p95,"p95_estimated_frame_ms":frame_estimate(p95,count,channels),"p95_ms":p95,
-            "fallback_errors":fallback_errors,"npu_tiles":npu_count,"gpu_tiles":gpu_count,"cpu_tiles":cpu_count,"dsp_tiles":dsp_count,"tile_budget_ms":per_tile_budget,"channels":channels}),
+            "fallback_errors":fallback_errors,"fallback_reason":fallback_reason,"device_operators":device_operators,"npu_tiles":npu_count,"gpu_tiles":gpu_count,"cpu_tiles":cpu_count,"dsp_tiles":dsp_count,"tile_budget_ms":per_tile_budget,"channels":channels}),
     ))
 }
 

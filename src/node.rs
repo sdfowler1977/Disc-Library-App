@@ -1,23 +1,24 @@
-mod disc_optical;
-mod overrides;
-mod disc;
-mod bdmv_reader;
-mod restoration;
+#[allow(dead_code)] mod disc_optical;
+#[allow(dead_code)] mod overrides;
+#[allow(dead_code)] mod disc;
+#[allow(dead_code)] mod bdmv_reader;
+#[allow(dead_code)] mod restoration;
 use restoration::Quality;
 mod detail;
-mod mp4_mux;
+#[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
 mod accelerator;
+mod frame_bench;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
 // modules at this root; the worker itself does not call them.
-mod memory_budget;
-mod npu_scheduler;
-mod accel_kernels;
-mod grain_dither;
+#[allow(dead_code)] mod memory_budget;
+#[allow(dead_code)] mod npu_scheduler;
+#[allow(dead_code)] mod accel_kernels;
+#[allow(dead_code)] mod grain_dither;
 use disc_library::denoise_grain;
-mod media_pipeline;
-mod upscale_rust;
-#[cfg(windows)] mod hw_encoder_tuning;
+#[allow(dead_code)] mod media_pipeline;
+#[allow(dead_code)] mod upscale_rust;
+#[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
 #[cfg(windows)] use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};
@@ -112,7 +113,11 @@ fn probe(p: &Path) -> R<V> {
             "frame_rate":format!("{}/{}",i.fps.0,i.fps.1),"aspect":format!("{x}:{y}")}),
     )
 }
-static LANES: [Mutex<()>; 3] = [Mutex::new(()), Mutex::new(()), Mutex::new(())];
+fn worker_devices() -> Vec<V> {
+    accelerator::devices().into_iter().filter(|d| d["available"] == true).collect()
+}
+
+static LANES: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 fn process(
     task: &Task,
     input: &Path,
@@ -123,14 +128,14 @@ fn process(
     let mode = field(params, "engine")?;
     let quality = quality_request(params)?;
     let device = field(params, "device")?;
-    let lane = match device {
-        "cuda:0" => 1,
-        "cuda:1" => 2,
-        _ => 0,
-    };
+    // This thread handles one job. Its tile workers inherit the same device
+    // without changing another job's settings or the process-wide defaults.
+    disc_os_ffi::compute::JOB_DEVICE.set(Some(device.to_owned()));
+    let lane = LANES.lock().map_err(|_| "worker device lock unavailable")?
+        .entry(device.to_owned()).or_default().clone();
     let _permit = loop {
         task.check()?;
-        if let Ok(g) = LANES[lane].try_lock() {
+        if let Ok(g) = lane.try_lock() {
             break g;
         }
         thread::sleep(Duration::from_millis(250))
@@ -267,7 +272,9 @@ impl Node {
             }
         }
         let device = x["device"].as_str().unwrap_or("cpu");
-        if !matches!(device,"cpu"|"cuda:0"|"cuda:1"){return Err("Unknown device".into())}
+        if !worker_devices().iter().any(|d| d["id"] == device) {
+            return Err("Requested worker device unavailable".into());
+        }
         if mode != "realesrgan" && device != "cpu" {
             return Err("Choose CPU for non-neural scaling".into());
         }
@@ -339,12 +346,20 @@ impl App for Node {
         V::Array(list)
     }
     fn tools(&self) -> Vec<V> {
-        vec![
- tool("request_upscale","Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.","upload_id width:n height:n engine:standard|adaptive|realesrgan device?:cpu|cuda:0|cuda:1 bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
+        let mut tools = vec![
+ tool("accelerator.probe","Inspect the worker picture accelerator and measured execution.",""),
+ tool("request_upscale","Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. Choose an available worker device for neural scaling.","upload_id width:n height:n engine device? bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("start_conversion","Convert an uploaded movie to H.264/AAC using the requested dimensions.","upload_id width:n height:n bitrate?:normal|high|maximum cleanup?:off|balanced|grain"),
  tool("get_configuration","Inspect processing limits and available engines.",""),
  tool("discover_services","Browse local DNS-SD for three seconds. Pair a trusted endpoint explicitly.","")
- ]
+ ];
+        for item in &mut tools {
+            if let Some(field) = item["inputSchema"]["properties"].get_mut("device") {
+                field["enum"] = V::Array(worker_devices().into_iter().map(|d| d["id"].clone()).collect());
+                item["inputSchema"]["properties"]["engine"]["enum"] = json!(["standard", "adaptive", "realesrgan"]);
+            }
+        }
+        tools
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let p = self.root.join("jobs").join(uid(id)?).join("result.mp4");
@@ -355,12 +370,15 @@ impl App for Node {
     }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
         match k {
+            "accelerator.probe" => frame_bench::rpc(k, x),
             "get_movie_info" => probe(&net::input(&self.root, field(x, "upload_id")?)?),
             "validate_output" => probe(&self.output(field(x, "job_id")?)?),
             "list_upscalers" | "get_configuration" => {
                 let neural = self.neural() || ai_backend_configured();
+                let devices = worker_devices();
+                let optional: Vec<_> = devices.iter().filter(|d| d["backend"] != "cpu").map(|d| &d["id"]).collect();
                 Ok(
-                    json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","optional_devices":["cuda:0","cuda:1"],"gpu_status":"Only accessed for explicitly requested GPU jobs","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
+                    json!({"engines":if neural {vec!["standard","adaptive","realesrgan"]}else{vec!["standard","adaptive"]},"bitrate":restoration::RATES,"cleanup":restoration::TEXTURES,"full_decode":true,"max_width":3840,"max_height":2160,"device_default":"cpu","devices":devices,"optional_devices":optional,"gpu_status":"See verified worker devices","neural_input_pixel_limit":2304000,"ai_backend":ai_backend_configured()}),
                 )
             }
             "request_upscale" => self.begin(x),
@@ -415,6 +433,12 @@ fn worker_roundtrip(){
 }
 fn main() -> R<()> {
     overrides::apply_env_aliases();
+    let args: Vec<_> = env::args().collect();
+    if args.iter().any(|arg| matches!(arg.as_str(), "--accel-probe" | "--accel-bench")) {
+        println!("{}", frame_bench::cli(&args)?);
+        return Ok(());
+    }
+    frame_bench::configure_and_strip(&args)?;
     let extra = load_node_extra();
     let root = PathBuf::from(overrides::resolve_node_home(&extra).value);
     fs::create_dir_all(root.join("jobs")).s()?;

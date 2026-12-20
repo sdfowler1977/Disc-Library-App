@@ -1,23 +1,43 @@
 //! Operating-system compute discovery and tile execution.
 
+thread_local! {
+    /// A worker sets this only for the lifetime of its dedicated job thread.
+    /// Local interactive work keeps automatic device placement.
+    pub static JOB_DEVICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub adapters: Vec<String>,
+    pub devices: Vec<DeviceInfo>,
     pub npu: Result<String, String>,
     pub gpu: Result<String, String>,
     pub direct_ml: Result<String, String>,
 }
 
-#[cfg(all(windows, target_arch = "aarch64"))]
-mod adapters;
-#[cfg(all(windows, target_arch = "aarch64"))]
-mod execution;
-#[cfg(all(windows, target_arch = "aarch64"))]
-mod graph;
-#[cfg(all(windows, target_arch = "aarch64"))]
-pub(crate) mod half;
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub backend: String,
+    pub dedicated_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+}
 
-#[cfg(all(windows, target_arch = "aarch64"))]
+#[cfg(windows)]
+pub(crate) mod adapters;
+#[cfg(target_os = "linux")]
+mod driver;
+#[cfg(windows)]
+mod execution;
+#[cfg(windows)]
+mod graph;
+#[cfg(windows)]
+pub(crate) mod half;
+#[cfg(windows)]
+pub(crate) mod interpolation;
+
+#[cfg(windows)]
 pub(super) struct Device {
     /// Owned DXCore adapter interface, selected from the live adapter factory.
     pub(super) adapter: *mut core::ffi::c_void,
@@ -25,7 +45,7 @@ pub(super) struct Device {
     pub(super) feature_level: u32,
 }
 
-#[cfg(all(windows, target_arch = "aarch64"))]
+#[cfg(windows)]
 impl Drop for Device {
     fn drop(&mut self) {
         if self.adapter.is_null() {
@@ -44,7 +64,7 @@ impl Drop for Device {
 }
 
 pub fn probe() -> Report {
-    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[cfg(windows)]
     {
         let mut report = adapters::probe();
         for npu in [true, false] {
@@ -63,17 +83,44 @@ pub fn probe() -> Report {
                     {
                         return Err("device returned incorrect denoise impulse response".into());
                     }
-                    dispatch(npu, &impulse, 5, 5, 2)
+                    Ok(one)
                 });
                 match measured {
-                    Ok(two)
-                        if two.len() == 100
-                            && two[44].abs() <= 0.01
-                            && two[45].abs() <= 0.01
-                            && two[54].abs() <= 0.01
-                            && (two[55] - 0.0625).abs() <= 0.02
-                            && (two[66] - 0.5625).abs() <= 0.02 => {}
-                    Ok(_) => *advertised = Err("device returned incorrect spatial phases".into()),
+                    Ok(_) => {
+                        let constant = [0.5f32; 25];
+                        match dispatch(npu, &constant, 5, 5, 2) {
+                            Ok(values)
+                                if values.len() == 100
+                                    && values.iter().all(|v| (*v - 0.5).abs() <= 0.02) =>
+                            {
+                                let mut impulse = [0.0f32; 25];
+                                impulse[12] = 1.0;
+                                match dispatch(npu, &impulse, 5, 5, 2) {
+                                    Ok(output)
+                                        if output.len() == 100
+                                            && [44, 45, 54, 55].iter().all(|&i| {
+                                                (output[i] - 0.75201416).abs() < 0.003
+                                            })
+                                            && (output[43] - 0.19647217).abs() < 0.003 => {}
+                                    Ok(_) => {
+                                        *advertised =
+                                            Err("device bicubic impulse phases failed".into())
+                                    }
+                                    Err(error) => {
+                                        *advertised =
+                                            Err(format!("device bicubic impulse failed: {error}"))
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                *advertised =
+                                    Err("device bicubic constant-field probe failed".into())
+                            }
+                            Err(error) => {
+                                *advertised = Err(format!("device bicubic probe failed: {error}"))
+                            }
+                        }
+                    }
                     Err(error) => {
                         *advertised = Err(format!("device execution probe failed: {error}"))
                     }
@@ -85,11 +132,23 @@ pub fn probe() -> Report {
         }
         report
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(target_os = "linux")]
     {
-        let unavailable = || Err("DirectML acceleration requires Windows ARM64".to_string());
+        let (devices, gpu) = driver::probe();
+        Report {
+            adapters: devices.iter().map(|device| device.name.clone()).collect(),
+            devices,
+            npu: Err("no supported Linux NPU execution path".into()),
+            direct_ml: Err("DirectML acceleration requires Windows".into()),
+            gpu,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let unavailable = || Err("DirectML acceleration requires Windows".to_string());
         Report {
             adapters: Vec::new(),
+            devices: Vec::new(),
             npu: unavailable(),
             gpu: unavailable(),
             direct_ml: unavailable(),
@@ -109,23 +168,31 @@ pub fn dispatch(
     if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
         return Err("tile dimensions do not match pixel count".to_string());
     }
-    if scale != 1 && scale != 2 {
-        return Err("compute scale must be 1 or 2".to_string());
+    if scale == 0 {
+        return Err("compute scale must be positive".to_string());
+    }
+    if width.checked_mul(scale).is_none() || height.checked_mul(scale).is_none() {
+        return Err("compute output dimensions overflow".to_string());
     }
     if pixels.iter().any(|value| !value.is_finite()) {
         return Err("compute input contains a non-finite pixel".to_string());
     }
-    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[cfg(windows)]
     {
         execution::dispatch(npu, pixels, width, height, scale)
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(target_os = "linux")]
+    {
+        if npu {
+            Err("no supported Linux NPU execution path".into())
+        } else {
+            driver::dispatch(pixels, width, height, scale)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = npu;
-        Err(
-            "DirectML acceleration requires Windows ARM64; use the deterministic CPU path"
-                .to_string(),
-        )
+        Err("DirectML acceleration requires Windows; use the deterministic CPU path".to_string())
     }
 }
 
@@ -162,7 +229,7 @@ pub fn convolve(
     if pixels.iter().chain(weights).any(|v| !v.is_finite()) {
         return Err("convolution contains non-finite values".into());
     }
-    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[cfg(windows)]
     {
         execution::convolve(
             npu,
@@ -174,9 +241,24 @@ pub fn convolve(
             weights,
         )
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(target_os = "linux")]
+    {
+        if npu {
+            Err("no supported Linux NPU execution path".into())
+        } else {
+            driver::convolve(
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            )
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = npu;
-        Err("DirectML convolution requires Windows ARM64; use CPU fallback".into())
+        Err("DirectML convolution requires Windows; use CPU fallback".into())
     }
 }

@@ -1,7 +1,7 @@
 //! Windows compute adapter discovery. DXCore supplies hardware identity; a
 //! successful device creation is required before an adapter is selectable.
 
-use super::{Device, Report};
+use super::{Device, DeviceInfo, Report};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
@@ -153,7 +153,7 @@ impl Drop for Com {
     }
 }
 
-fn factory() -> Result<Com, String> {
+pub(crate) fn factory_export() -> Result<*mut c_void, String> {
     let dll = dxcore()?;
     // SAFETY: the module remains loaded for process lifetime and the symbol
     // name is a NUL-terminated static byte string.
@@ -161,6 +161,11 @@ fn factory() -> Result<Com, String> {
     if symbol.is_null() {
         return Err("DXCore factory export is unavailable".into());
     }
+    Ok(symbol)
+}
+
+fn factory() -> Result<Com, String> {
+    let symbol = factory_export()?;
     // SAFETY: the named export has the Win32 DXCoreCreateAdapterFactory ABI.
     let create: CreateFactory = unsafe { std::mem::transmute(symbol) };
     let mut pointer = ptr::null_mut();
@@ -227,6 +232,12 @@ fn name(adapter: &Com) -> Option<String> {
     String::from_utf8(bytes.to_vec()).ok()
 }
 
+fn memory(adapter: &Com, kind: u32) -> Option<u64> {
+    let bytes = property(adapter, kind)?;
+    let value: [u8; 8] = bytes.as_slice().try_into().ok()?;
+    Some(u64::from_le_bytes(value))
+}
+
 fn viable(adapter: &Com, feature_level: u32) -> bool {
     type Valid = unsafe extern "system" fn(*mut c_void) -> bool;
     // SAFETY: slot three is IsValid on a live adapter.
@@ -253,20 +264,24 @@ fn viable(adapter: &Com, feature_level: u32) -> bool {
     hr >= 0 && !device.is_null()
 }
 
-fn scan(npu: bool) -> Result<(Vec<String>, Option<(String, Com, u32)>), String> {
+fn scan(npu: bool) -> Result<(Vec<DeviceInfo>, Option<(String, Com, u32)>), String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
     // The hardware-type lists include devices that have no Direct3D user-mode
     // driver. They are reported as discovered, but only selected if D3D12
     // device creation also succeeds.
+    const GENERIC: u32 = 0x100;
+    const CORE_LEVEL: u32 = 0x1000;
+    const GRAPHICS_LEVEL: u32 = 0xb000;
     for (filter, level) in [
-        (&ML, 0x100),
-        (&CORE, 0x1000),
-        (&GRAPHICS, 0x1000),
-        (&NPU, 0x100),
-        (&NPU, 0x1000),
-        (&GPU, 0x1000),
+        (&GRAPHICS, GRAPHICS_LEVEL),
+        (&ML, GENERIC),
+        (&CORE, CORE_LEVEL),
+        (&GRAPHICS, CORE_LEVEL),
+        (&NPU, GENERIC),
+        (&NPU, CORE_LEVEL),
+        (&GPU, CORE_LEVEL),
     ] {
         let Ok(list) = list(&factory, filter) else {
             continue;
@@ -291,9 +306,6 @@ fn scan(npu: bool) -> Result<(Vec<String>, Option<(String, Com, u32)>), String> 
             let Some(description) = name(&adapter) else {
                 continue;
             };
-            if !descriptions.contains(&description) {
-                descriptions.push(description.clone());
-            }
             let lower = description.to_ascii_lowercase();
             let graphics = attribute(&adapter, &GRAPHICS);
             let gpu_type = attribute(&adapter, &GPU);
@@ -308,7 +320,34 @@ fn scan(npu: bool) -> Result<(Vec<String>, Option<(String, Com, u32)>), String> 
             } else {
                 !attribute(&adapter, &NPU) && (gpu_type || graphics)
             };
-            if selected.is_none() && matches && viable(&adapter, level) {
+            let id = property(&adapter, 0)
+                .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
+                .map(|luid| format!("{luid:016x}"))
+                .unwrap_or_default();
+            let usable = matches && viable(&adapter, level);
+            if usable
+                && !descriptions
+                    .iter()
+                    .any(|item: &DeviceInfo| item.id == id && item.name == description)
+            {
+                let adapter_bytes = memory(&adapter, 7);
+                let system_bytes = memory(&adapter, 8);
+                let dedicated_bytes = if adapter_bytes.is_some() || system_bytes.is_some() {
+                    adapter_bytes
+                        .unwrap_or(0)
+                        .checked_add(system_bytes.unwrap_or(0))
+                } else {
+                    None
+                };
+                descriptions.push(DeviceInfo {
+                    id,
+                    name: description.clone(),
+                    backend: if npu { "npu" } else { "gpu" }.into(),
+                    dedicated_bytes,
+                    shared_bytes: memory(&adapter, 9),
+                });
+            }
+            if selected.is_none() && usable {
                 selected = Some((description, adapter, level));
             }
         }
@@ -338,11 +377,11 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
 pub(super) fn probe() -> Report {
     let npu = scan(true);
     let gpu = scan(false);
-    let adapters = npu
-        .as_ref()
-        .map(|r| r.0.clone())
-        .or_else(|_| gpu.as_ref().map(|r| r.0.clone()))
-        .unwrap_or_default();
+    let mut devices = npu.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+    if let Ok((gpu_devices, _)) = &gpu {
+        devices.extend(gpu_devices.iter().cloned());
+    }
+    let adapters = devices.iter().map(|item| item.name.clone()).collect();
     let npu = npu.and_then(|(_, device)| {
         device
             .map(|(name, _, _)| name)
@@ -355,6 +394,7 @@ pub(super) fn probe() -> Report {
     });
     Report {
         adapters,
+        devices,
         npu,
         gpu,
         direct_ml: directml().map(|()| "system library available; graph support unverified".into()),

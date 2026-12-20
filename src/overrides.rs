@@ -145,6 +145,8 @@ pub struct ExtraSettings {
     pub accelerator_halo: usize,
     pub accelerator_budget_ms: f64,
     pub denoise_grain_mode: String,
+    /// Invalid persisted policy rows, retained verbatim until that key is repaired.
+    pub invalid_policy_rows: Vec<(String, String)>,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
     pub data_dir: String,
     // Row 51: Media encoder path (DISC_FFMPEG / DVD engines.txt)
@@ -261,6 +263,7 @@ impl Default for ExtraSettings {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            invalid_policy_rows: Vec::new(),
             data_dir: String::new(),
             ffmpeg_path: String::new(),
             vlc_path: String::new(),
@@ -318,18 +321,28 @@ impl Default for ExtraSettings {
 }
 
 impl ExtraSettings {
+    /// Discard a malformed saved policy row only after the user repairs that key.
+    pub fn clear_invalid_policy_row(&mut self, key: &str) {
+        self.invalid_policy_rows.retain(|(stored, _)| stored != key);
+    }
+
     pub fn load_from_lines<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
         for line in lines {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            let raw_value = v;
             let v = v.trim();
+            if matches!(k.trim(), "adv.accelerator" | "adv.accelerator_tile" | "adv.accelerator_halo" | "adv.accelerator_budget_ms" | "adv.denoise_grain_mode") {
+                self.invalid_policy_rows.retain(|(key, _)| key != k.trim());
+            }
             match k.trim() {
-                "adv.accelerator" => self.accelerator = v.to_owned(),
-                "adv.accelerator_tile" => self.accelerator_tile = v.parse().unwrap_or(256),
-                "adv.accelerator_halo" => self.accelerator_halo = v.parse().unwrap_or(16),
-                "adv.accelerator_budget_ms" => self.accelerator_budget_ms = v.parse().unwrap_or(16.667),
+                "adv.accelerator" if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp") => self.accelerator = v.to_owned(),
+                "adv.accelerator_tile" if v.parse::<usize>().is_ok_and(|n| n > 0 && i64::try_from(n).is_ok()) => self.accelerator_tile = v.parse().expect("validated tile"),
+                "adv.accelerator_halo" if v.parse::<usize>().is_ok_and(|n| i64::try_from(n).is_ok()) => self.accelerator_halo = v.parse().expect("validated halo"),
+                "adv.accelerator_budget_ms" if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) => self.accelerator_budget_ms = v.parse().expect("validated budget"),
                 "adv.denoise_grain_mode" if matches!(v, "off" | "remove" | "preserve" | "synthesize") => self.denoise_grain_mode = v.to_owned(),
+                key @ ("adv.accelerator" | "adv.accelerator_tile" | "adv.accelerator_halo" | "adv.accelerator_budget_ms" | "adv.denoise_grain_mode") => self.invalid_policy_rows.push((key.to_owned(), raw_value.to_owned())),
                 "adv.data_dir" => self.data_dir = v.to_owned(),
                 "adv.ffmpeg_path" => self.ffmpeg_path = v.to_owned(),
                 "adv.vlc_path" => self.vlc_path = v.to_owned(),
@@ -405,6 +418,7 @@ impl ExtraSettings {
         if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
         if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
         if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
+        for (key, value) in &self.invalid_policy_rows { out.push_str(&format!("{key}={value}\n")); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
         push_str(&mut out, "adv.ffprobe_path", &self.ffprobe_path);
@@ -718,28 +732,25 @@ pub fn load_extra_settings() -> ExtraSettings {
 }
 
 /// Saved accelerator policy shared by the UI and the headless engine.
-pub fn accelerator_options() -> (String, usize, usize, f64) {
+pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
     let saved = load_extra_settings();
-    let accelerator = if matches!(saved.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp") {
-        saved.accelerator
-    } else {
-        "auto".into()
-    };
-    let tile = if saved.accelerator_tile > 0 { saved.accelerator_tile } else { 256 };
-    let budget_ms = if saved.accelerator_budget_ms.is_finite() && saved.accelerator_budget_ms > 0.0 {
-        saved.accelerator_budget_ms
-    } else {
-        16.667
-    };
-    (accelerator, tile, saved.accelerator_halo, budget_ms)
+    if let Some((key, value)) = saved.invalid_policy_rows.iter().find(|(key, _)| key != "adv.denoise_grain_mode") {
+        return Err(format!("Invalid saved {key} value: {value:?}"));
+    }
+    Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
 }
 
 /// Saved grain handling for the local picture path.
-pub fn denoise_grain_mode() -> String {
-    get_cli_override("denoise_grain_mode")
-        .map(|(_, value)| value)
-        .filter(|value| matches!(value.as_str(), "off" | "remove" | "preserve" | "synthesize"))
-        .unwrap_or_else(|| load_extra_settings().denoise_grain_mode)
+pub fn denoise_grain_mode() -> Result<String, String> {
+    if let Some(value) = get_cli_override("denoise_grain_mode").map(|(_, value)| value) {
+        if matches!(value.as_str(), "off" | "remove" | "preserve" | "synthesize") { return Ok(value); }
+        return Err(format!("Invalid grain override: {value:?}"));
+    }
+    let saved = load_extra_settings();
+    if let Some((key, value)) = saved.invalid_policy_rows.iter().find(|(key, _)| key == "adv.denoise_grain_mode") {
+        return Err(format!("Invalid saved {key} value: {value:?}"));
+    }
+    Ok(saved.denoise_grain_mode)
 }
 
 /// Save a grain choice in the unified settings file while retaining other rows.
@@ -762,6 +773,19 @@ pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, bud
         ("adv.accelerator_halo", halo.to_string()),
         ("adv.accelerator_budget_ms", budget_ms.to_string()),
     ])
+}
+
+/// Repair one persisted policy row without rewriting other policy rows.
+pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
+    let valid = match key {
+        "adv.accelerator" => matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp"),
+        "adv.accelerator_tile" => value.parse::<usize>().is_ok_and(|n| n > 0),
+        "adv.accelerator_halo" => value.parse::<usize>().is_ok(),
+        "adv.accelerator_budget_ms" => value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0),
+        _ => return Err(format!("Unknown accelerator setting: {key}")),
+    };
+    if !valid { return Err(format!("Invalid {key} value: {value:?}")); }
+    save_setting_lines(&[(key, value.to_owned())])
 }
 
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
@@ -1479,7 +1503,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("custom.note=keep\n"));
         assert_eq!(load_extra_settings().accelerator_tile, 1);
-        assert_eq!(accelerator_options(), ("cpu".into(), 1, 0, 1000.0));
+        assert_eq!(accelerator_options().unwrap(), ("cpu".into(), 1, 0, 1000.0));
     }
 
     #[test]
@@ -1495,7 +1519,32 @@ mod tests {
         assert_eq!(rows[0], "/media/films=mine");
         assert_eq!(rows[1], "1080");
         assert_eq!(rows[16], "adv.denoise_grain_mode=preserve");
-        assert_eq!(accelerator_options(), ("cpu".into(), 2, 3, 5.0));
+        assert_eq!(accelerator_options().unwrap(), ("cpu".into(), 2, 3, 5.0));
+    }
+
+    #[test]
+    fn invalid_policy_rows_remain_visible_and_round_trip_until_repaired() {
+        let _lock = env_read_lock();
+        let _data = TestDataDir::new("invalid-policy-rows");
+        let path = unified_data_dir().join("settings");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{}\nadv.accelerator=unknown\nadv.accelerator_tile=abc\nadv.accelerator_halo=bad\nadv.accelerator_budget_ms=NaN\nadv.denoise_grain_mode=wrong\n", default_base_rows().join("\n"))).unwrap();
+        assert!(accelerator_options().unwrap_err().contains("adv.accelerator"));
+        assert!(denoise_grain_mode().unwrap_err().contains("adv.denoise_grain_mode"));
+        let extra = load_extra_settings();
+        let serialized = extra.serialize_lines();
+        for row in ["adv.accelerator=unknown", "adv.accelerator_tile=abc", "adv.accelerator_halo=bad", "adv.accelerator_budget_ms=NaN", "adv.denoise_grain_mode=wrong"] {
+            assert!(serialized.contains(row));
+        }
+        save_accelerator_setting("adv.accelerator", "cpu").unwrap();
+        assert!(accelerator_options().unwrap_err().contains("adv.accelerator_tile"));
+        assert!(fs::read_to_string(&path).unwrap().contains("adv.accelerator_budget_ms=NaN"));
+        save_accelerator_setting("adv.accelerator_tile", "512").unwrap();
+        save_accelerator_setting("adv.accelerator_halo", "3").unwrap();
+        save_accelerator_setting("adv.accelerator_budget_ms", "10.5").unwrap();
+        save_grain_mode("preserve").unwrap();
+        assert_eq!(accelerator_options().unwrap(), ("cpu".into(), 512, 3, 10.5));
+        assert_eq!(denoise_grain_mode().unwrap(), "preserve");
     }
 
     #[test]
@@ -1509,6 +1558,7 @@ mod tests {
             accelerator_halo: 8,
             accelerator_budget_ms: 12.5,
             denoise_grain_mode: "preserve".into(),
+            invalid_policy_rows: Vec::new(),
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
             vlc_path: "C:\\tools\\reader.exe".into(),
@@ -1692,6 +1742,7 @@ mod tests {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            invalid_policy_rows: Vec::new(),
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),
             vlc_path: "C:\\gui\\reader.exe".into(),
