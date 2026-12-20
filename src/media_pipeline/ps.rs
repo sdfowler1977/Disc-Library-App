@@ -2,21 +2,14 @@
 //!
 //! A program stream interleaves an MPEG-2 video elementary stream and one or
 //! more audio elementary streams inside MPEG-2 pack and PES packets. The
-//! demuxer pulls the two elementary streams apart and classifies them by their
-//! contents rather than by their packet identifiers, because a disc can put
-//! AC-3 in a private stream or in a dedicated audio stream.
+//! demuxer routes complete PES payloads by stream identifier. Payload bytes
+//! are never interpreted as program-stream packet boundaries.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 type R<T> = Result<T, String>;
-
-const PACK_START: u32 = 0x0000_01BA;
-const SYSTEM_HEADER_START: u32 = 0x0000_01BB;
-const PROGRAM_MAP_START: u32 = 0x0000_01BC;
-const PRIVATE_STREAM_1: u32 = 0x0000_01BD;
-const PADDING_STREAM: u32 = 0x0000_01BE;
 
 /// What the demuxer found in a program stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,16 +41,19 @@ pub enum EsKind {
 pub struct EsChunk {
     pub kind: EsKind,
     pub data: Vec<u8>,
+    pub stream_id: u8,
+    pub substream_id: Option<u8>,
+    /// Presentation time in 90 kHz clock ticks, when supplied by this PES.
+    pub pts: Option<u64>,
+    /// Decode time in 90 kHz clock ticks, when supplied by this PES.
+    pub dts: Option<u64>,
 }
 
 /// Reads a program stream and hands back the video and audio elementary
 /// streams in chunks.
 pub struct PsDemuxer {
     reader: BufReader<File>,
-    buffer: Vec<u8>,
     file_offset: u64,
-    video: Vec<u8>,
-    audio: Vec<u8>,
     eof: bool,
     saw_video: bool,
     saw_ac3: bool,
@@ -66,38 +62,42 @@ pub struct PsDemuxer {
     fps: (u32, u32),
     sample_rate: u32,
     channels: u16,
-    pending: Vec<EsChunk>,
     audio_filter: Option<u8>,
+    sequence_tail: Vec<u8>,
+    last_clock: Option<u64>,
+    elapsed_clock: u64,
+    discard_before: u64,
+    probing: bool,
 }
 
-/// The size of one elementary-stream chunk handed back to the caller.
-const CHUNK_TARGET: usize = 1 << 20;
+/// Maximum source prefix inspected for stream metadata.
+const PROBE_LIMIT: u64 = 4 << 20;
 
 impl PsDemuxer {
-    /// Open a program stream for reading.
+    /// Open a program stream from its beginning.
     pub fn open(path: &Path) -> R<Self> {
         Self::open_at(path, 0)
     }
 
-    /// Open a program stream for reading, starting at the given byte.
-    ///
-    /// The reading starts in the middle of the source, so a part of a film
-    /// can be looked at on its own. The packets are found by their start
-    /// codes, so the place the reading starts at does not have to be the
-    /// start of a packet.
+    /// Open near a byte offset, resynchronizing at a DVD sector pack when present.
     pub fn open_at(path: &Path, offset: u64) -> R<Self> {
+        use std::io::{Seek, SeekFrom};
         let mut file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+        let mut start = offset;
         if offset > 0 {
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(offset))
+            let sector = offset / 2048 * 2048;
+            file.seek(SeekFrom::Start(sector))
+                .map_err(|e| format!("Cannot seek in the source: {e}"))?;
+            let mut prefix = [0u8; 4];
+            if file.read_exact(&mut prefix).is_ok() && prefix == [0, 0, 1, 0xBA] {
+                start = sector;
+            }
+            file.seek(SeekFrom::Start(start))
                 .map_err(|e| format!("Cannot seek in the source: {e}"))?;
         }
         Ok(Self {
             reader: BufReader::with_capacity(1 << 20, file),
-            buffer: Vec::with_capacity(4 << 20),
-            file_offset: offset,
-            video: Vec::new(),
-            audio: Vec::new(),
+            file_offset: start,
             eof: false,
             saw_video: false,
             saw_ac3: false,
@@ -105,27 +105,27 @@ impl PsDemuxer {
             height: 0,
             fps: (25, 1),
             sample_rate: 48_000,
-            channels: 2,
-            pending: Vec::new(),
+            channels: 0,
             audio_filter: None,
+            sequence_tail: Vec::new(),
+            last_clock: None,
+            elapsed_clock: 0,
+            discard_before: offset,
+            probing: false,
         })
     }
 
-    /// Keep only the audio stream with the given packet identifier.
-    ///
-    /// A DVD title carries several Dolby Digital tracks, each in a stream of
-    /// its own. Selecting one keeps the other tracks out of the result.
+    /// Select an MPEG audio packet ID or DVD private substream ID.
+    /// Video packets continue to be returned.
     pub fn only_audio(mut self, stream_id: u8) -> Self {
         self.audio_filter = Some(stream_id);
         self
     }
 
-    /// Read the head of the stream and report what it contains.
     pub fn probe(path: &Path) -> R<PsStreamInfo> {
         let mut demuxer = Self::open(path)?;
-        // The headers sit at the front, so a bounded read is enough to see them.
-        demuxer.fill(4 << 20)?;
-        demuxer.parse()?;
+        demuxer.probing = true;
+        while demuxer.file_offset < PROBE_LIMIT && demuxer.next_chunk()?.is_some() {}
         Ok(PsStreamInfo {
             has_video: demuxer.saw_video,
             has_ac3: demuxer.saw_ac3,
@@ -137,255 +137,332 @@ impl PsDemuxer {
         })
     }
 
-    /// Pull the next elementary-stream chunk.
-    pub fn next_chunk(&mut self) -> R<Option<EsChunk>> {
-        if let Some(chunk) = self.pending.pop() {
-            return Ok(Some(chunk));
-        }
-        loop {
-            let before = self.buffer.len();
-            self.parse()?;
-            if self.video.len() >= CHUNK_TARGET {
-                let data = std::mem::take(&mut self.video);
-                return Ok(Some(EsChunk {
-                    kind: EsKind::Video,
-                    data,
-                }));
-            }
-            if self.audio.len() >= CHUNK_TARGET {
-                let data = std::mem::take(&mut self.audio);
-                return Ok(Some(EsChunk {
-                    kind: EsKind::Audio,
-                    data,
-                }));
-            }
-            if self.eof {
-                if !self.video.is_empty() {
-                    let data = std::mem::take(&mut self.video);
-                    return Ok(Some(EsChunk {
-                        kind: EsKind::Video,
-                        data,
-                    }));
-                }
-                if !self.audio.is_empty() {
-                    let data = std::mem::take(&mut self.audio);
-                    return Ok(Some(EsChunk {
-                        kind: EsKind::Audio,
-                        data,
-                    }));
-                }
-                return Ok(None);
-            }
-            if self.buffer.len() == before {
-                // No packet could be completed from what is buffered, so read
-                // more of the source and try again.
-                self.fill(self.buffer.len() + (1 << 20))?;
-            }
-        }
-    }
-
-    /// The number of bytes taken from the source so far.
     pub fn bytes_read(&self) -> u64 {
         self.file_offset
     }
 
-    /// Read more bytes into the parse buffer.
-    fn fill(&mut self, want: usize) -> R<()> {
-        while self.buffer.len() < want && !self.eof {
-            let mut block = vec![0u8; 1 << 20];
-            let read = self
-                .reader
-                .read(&mut block)
-                .map_err(|e| format!("Cannot read the source: {e}"))?;
-            if read == 0 {
-                self.eof = true;
-                break;
-            }
-            block.truncate(read);
-            self.buffer.extend_from_slice(&block);
-            self.file_offset += read as u64;
+    fn record_clock(&mut self, clock: u64) {
+        if let Some(previous) = self.last_clock {
+            let modulus = (1u64 << 33) * 300;
+            let delta = if clock >= previous {
+                clock - previous
+            } else if previous - clock > modulus / 2 {
+                modulus - previous + clock
+            } else {
+                0
+            };
+            self.elapsed_clock = self.elapsed_clock.saturating_add(delta);
         }
+        self.last_clock = Some(clock);
+    }
+
+    fn read_exact(&mut self, data: &mut [u8]) -> R<()> {
+        self.reader
+            .read_exact(data)
+            .map_err(|e| format!("Truncated program stream at byte {}: {e}", self.file_offset))?;
+        self.file_offset += data.len() as u64;
         Ok(())
     }
 
-    /// Parse as many complete packets as the buffer holds.
-    fn parse(&mut self) -> R<()> {
+    fn prefix(&mut self) -> R<Option<u8>> {
+        if self.eof {
+            return Ok(None);
+        }
+        // Offset reads may begin inside a packet. Limit resynchronization and
+        // never use a payload signature after a valid packet length is known.
+        let mut window = [0u8; 4];
+        let mut filled = 0usize;
+        let mut searched = 0usize;
         loop {
-            let Some(start) = find_start_code(&self.buffer) else {
-                if self.eof {
-                    self.buffer.clear();
+            let mut byte = [0u8; 1];
+            match self.reader.read(&mut byte) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(None);
                 }
-                return Ok(());
-            };
-            if start > 0 {
-                self.buffer.drain(..start);
+                Ok(_) => {
+                    self.file_offset += 1;
+                }
+                Err(e) => return Err(format!("Cannot read the source: {e}")),
             }
-            if self.buffer.len() < 4 {
-                if !self.eof {
-                    self.fill(self.buffer.len() + (1 << 20))?;
-                    continue;
-                }
-                return Ok(());
+            if filled < 4 {
+                window[filled] = byte[0];
+                filled += 1;
+            } else {
+                window.copy_within(1..4, 0);
+                window[3] = byte[0];
             }
-            let code = u32::from_be_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
-            ]) & 0x00FF_FFFF;
-            match code {
-                PACK_START => {
-                    // An MPEG-2 pack header is 14 bytes and its last byte says
-                    // how many stuffing bytes follow.
-                    if self.buffer.len() < 14 {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    let stuffing = (self.buffer[13] & 0x07) as usize;
-                    let total = 14 + stuffing;
-                    if self.buffer.len() < total {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    self.buffer.drain(..total);
+            if filled == 4 && window[..3] == [0, 0, 1] {
+                let id = window[3];
+                if matches!(id, 0xB9..=0xBF | 0xC0..=0xEF | 0xF0..=0xFF) {
+                    return Ok(Some(id));
                 }
-                SYSTEM_HEADER_START | PROGRAM_MAP_START => {
-                    if self.buffer.len() < 6 {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    let len = u16::from_be_bytes([self.buffer[4], self.buffer[5]]) as usize;
-                    let total = 6 + len;
-                    if self.buffer.len() < total {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    self.buffer.drain(..total);
-                }
-                PADDING_STREAM => {
-                    if self.buffer.len() < 6 {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    let len = u16::from_be_bytes([self.buffer[4], self.buffer[5]]) as usize;
-                    let total = 6 + len;
-                    if self.buffer.len() < total {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    self.buffer.drain(..total);
-                }
-                _ => {
-                    if !(0x0000_01C0..=0x0000_01EF).contains(&code)
-                        && code != PRIVATE_STREAM_1
-                        && !(0x0000_01F0..=0x0000_01FF).contains(&code)
-                    {
-                        // A start code we do not handle: step over it.
-                        self.buffer.drain(..4);
-                        continue;
-                    }
-                    if self.buffer.len() < 6 {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    let len = u16::from_be_bytes([self.buffer[4], self.buffer[5]]) as usize;
-                    let total = 6 + len;
-                    if self.buffer.len() < total {
-                        if self.eof {
-                            return Ok(());
-                        }
-                        self.fill(self.buffer.len() + (1 << 20))?;
-                        continue;
-                    }
-                    let header_len = if len >= 3 {
-                        self.buffer[8] as usize
-                    } else {
-                        0
-                    };
-                    let payload_start = (9 + header_len).min(total);
-                    if total > payload_start {
-                        let payload = self.buffer[payload_start..total].to_vec();
-                        self.classify(code, &payload);
-                    }
-                    self.buffer.drain(..total);
-                }
+            }
+            searched += 1;
+            if searched > (1 << 20) {
+                return Err(format!(
+                    "Program stream sync not found near byte {}",
+                    self.file_offset
+                ));
             }
         }
     }
 
-    /// Decide which elementary stream a payload belongs to and keep it.
-    fn classify(&mut self, code: u32, payload: &[u8]) {
-        if payload.is_empty() {
-            return;
-        }
-        // A DVD title keeps each of its Dolby Digital tracks in a stream of
-        // its own, so a selected track leaves the others behind.
-        if let Some(wanted) = self.audio_filter {
-            if (0x0000_0180..=0x0000_0187).contains(&code) && (code as u8) != wanted {
-                return;
+    fn packet(&mut self) -> R<Option<EsChunk>> {
+        loop {
+            if self.probing && self.file_offset >= PROBE_LIMIT {
+                return Ok(None);
             }
-        }
-        let looks_video = payload.len() >= 4
-            && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[3] == 0xB3;
-        let looks_ac3 = payload.len() >= 2 && payload[0] == 0x0B && payload[1] == 0x77;
-        let id_range = 0x0000_01E0..=0x0000_01EF;
-        let is_audio_id = (0x0000_01C0..=0x0000_01DF).contains(&code);
-
-        let kind = if looks_video {
-            EsKind::Video
-        } else if looks_ac3 {
-            EsKind::Audio
-        } else if id_range.contains(&code) {
-            EsKind::Video
-        } else if is_audio_id {
-            EsKind::Audio
-        } else {
-            EsKind::Audio
-        };
-
-        match kind {
-            EsKind::Video => {
+            let Some(id) = self.prefix()? else {
+                return Ok(None);
+            };
+            let packet_start = self.file_offset - 4;
+            if id == 0xB9 {
+                self.eof = true;
+                return Ok(None);
+            }
+            if id == 0xBA {
+                let mut first = [0u8; 1];
+                self.read_exact(&mut first)?;
+                if first[0] & 0xC0 == 0x40 {
+                    let mut head = [0u8; 10];
+                    head[0] = first[0];
+                    self.read_exact(&mut head[1..])?;
+                    let mut clock = pack_clock(&head);
+                    if clock.is_none()
+                        && head[8] & 3 != 3
+                        && (head[7] >> 4) & 3 >= 2
+                        && head[9] & 0x10 != 0
+                        && head[9] & 7 == 0
+                    {
+                        // A legacy mux places six clock bytes in an unframed
+                        // gap. Accept only when a packet prefix follows it.
+                        let peek = self
+                            .reader
+                            .fill_buf()
+                            .map_err(|e| format!("Cannot read the source: {e}"))?;
+                        if peek.len() >= 10 && peek[..3] != [0, 0, 1] && peek[6..9] == [0, 0, 1] {
+                            let extra = &peek[..6];
+                            clock = Some(
+                                (u64::from(extra[0]) << 25)
+                                    | (u64::from(extra[1]) << 15)
+                                    | (u64::from(extra[2] >> 1) << 8)
+                                    | u64::from(extra[3]),
+                            );
+                        }
+                    }
+                    if let Some(clock) = clock {
+                        self.record_clock(clock);
+                    }
+                    let mut stuffing = [0u8; 7];
+                    self.read_exact(&mut stuffing[..(head[9] & 7) as usize])?;
+                } else if first[0] & 0xF0 == 0x20 {
+                    let mut rest = [0u8; 7];
+                    self.read_exact(&mut rest)?;
+                    let mut head = [0u8; 8];
+                    head[0] = first[0];
+                    head[1..].copy_from_slice(&rest);
+                    if let Some(clock) = pack_clock(&head) {
+                        self.record_clock(clock);
+                    }
+                } else {
+                    return Err(format!(
+                        "Invalid pack header near byte {}",
+                        self.file_offset - 1
+                    ));
+                }
+                continue;
+            }
+            let mut length = [0u8; 2];
+            self.read_exact(&mut length)?;
+            let length = u16::from_be_bytes(length) as usize;
+            if length == 0 && !matches!(id, 0xBB | 0xBC | 0xBE | 0xBF | 0xF0..=0xFF) {
+                return Err(format!(
+                    "Unbounded PES packet at byte {}",
+                    self.file_offset - 6
+                ));
+            }
+            let mut packet = vec![0u8; length];
+            self.read_exact(&mut packet)?;
+            if matches!(id, 0xBB | 0xBC | 0xBE | 0xBF | 0xF0..=0xFF) {
+                continue;
+            }
+            let (start, pts, dts) = pes_header(&packet)?;
+            let payload = &packet[start..];
+            let (kind, substream, skip) = match id {
+                0xE0..=0xEF => (EsKind::Video, None, 0),
+                0xC0..=0xDF => (EsKind::Audio, None, 0),
+                0xBD => {
+                    let Some(&sub) = payload.first() else {
+                        continue;
+                    };
+                    if !matches!(sub, 0x80..=0x8F | 0xA0..=0xA7) {
+                        continue;
+                    }
+                    if self.audio_filter.is_some_and(|wanted| wanted != sub) {
+                        continue;
+                    }
+                    let skip = if (0xA0..=0xA7).contains(&sub) { 7 } else { 4 };
+                    if payload.len() < skip {
+                        return Err(format!(
+                            "Truncated DVD audio subheader at byte {}",
+                            packet_start
+                        ));
+                    }
+                    (EsKind::Audio, Some(sub), skip)
+                }
+                _ => continue,
+            };
+            if kind == EsKind::Audio
+                && self
+                    .audio_filter
+                    .is_some_and(|wanted| wanted != substream.unwrap_or(id))
+            {
+                continue;
+            }
+            let data = payload[skip..].to_vec();
+            if packet_start < self.discard_before {
+                continue;
+            }
+            if data.is_empty() {
+                continue;
+            }
+            if kind == EsKind::Video {
                 self.saw_video = true;
-                if self.width == 0 {
-                    if let Some(info) = super::mpeg2::find_sequence_header(payload) {
+                if self.probing && self.width == 0 {
+                    let mut joined = self.sequence_tail.clone();
+                    joined.extend_from_slice(&data);
+                    if let Some(info) = super::mpeg2::find_sequence_header(&joined) {
                         self.width = info.width as u32;
                         self.height = info.height as u32;
                         self.fps = (info.frame_rate_num, info.frame_rate_den);
                     }
+                    self.sequence_tail = joined[joined.len().saturating_sub(256)..].to_vec();
                 }
-                self.video.extend_from_slice(payload);
-            }
-            EsKind::Audio => {
+            } else if self.probing && matches!(substream, Some(0x80..=0x87)) {
                 self.saw_ac3 = true;
                 if self.channels == 0 {
-                    if let Some(info) = super::ac3::parse_frame_header(payload) {
+                    let pointer = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+                    if let Some(info) = data
+                        .get(pointer.saturating_sub(1)..)
+                        .and_then(super::ac3::parse_frame_header)
+                    {
                         self.sample_rate = info.sample_rate;
                         self.channels = info.channels;
                     }
                 }
-                self.audio.extend_from_slice(payload);
+            } else if self.probing && (0xC0..=0xDF).contains(&id) && !self.saw_ac3 {
+                // Existing dedicated-ID sources can carry AC-3. Require one
+                // complete CRC-valid frame at byte zero; never search audio.
+                if let Some(info) = super::ac3::parse_frame_header(&data) {
+                    if data.get(5).is_some_and(|_| data[5] >> 3 == 8)
+                        && data.len() >= info.frame_bytes
+                        && super::ac3::crc16(&data[2..info.frame_bytes]) == 0
+                    {
+                        self.saw_ac3 = true;
+                        self.sample_rate = info.sample_rate;
+                        self.channels = info.channels;
+                    }
+                }
             }
+            return Ok(Some(EsChunk {
+                kind,
+                data,
+                stream_id: id,
+                substream_id: substream,
+                pts,
+                dts,
+            }));
+        }
+    }
+
+    /// Return the next complete elementary payload and its PES metadata.
+    pub fn next_chunk(&mut self) -> R<Option<EsChunk>> {
+        self.packet()
+    }
+}
+
+fn timestamp(data: &[u8], marker: u8) -> Option<u64> {
+    if data.len() < 5
+        || data[0] >> 4 != marker
+        || data[0] & 1 == 0
+        || data[2] & 1 == 0
+        || data[4] & 1 == 0
+    {
+        return None;
+    }
+    Some(
+        (u64::from((data[0] >> 1) & 7) << 30)
+            | (u64::from(u16::from_be_bytes([data[1], data[2]]) >> 1) << 15)
+            | u64::from(u16::from_be_bytes([data[3], data[4]]) >> 1),
+    )
+}
+
+fn pes_header(packet: &[u8]) -> R<(usize, Option<u64>, Option<u64>)> {
+    if packet.is_empty() {
+        return Err("Empty PES packet".into());
+    }
+    if packet[0] & 0xC0 == 0x80 {
+        if packet.len() < 3 {
+            return Err("Truncated MPEG-2 PES header".into());
+        }
+        if packet[0] & 0x30 != 0 {
+            return Err("Scrambled PES packet cannot be demultiplexed".into());
+        }
+        let end = 3 + packet[2] as usize;
+        if end > packet.len() {
+            return Err("PES header exceeds packet length".into());
+        }
+        let flags = (packet[1] >> 6) & 3;
+        let header = &packet[..end];
+        if flags == 1 {
+            return Err("Invalid PES timestamp flags".into());
+        }
+        if flags == 2 && packet[2] == 0 {
+            // Some existing sources set PTS-only but omit the optional field.
+            // Its payload is never interpreted as a timestamp.
+            return Ok((end, None, None));
+        }
+        let pts = match flags {
+            2 | 3 => timestamp(
+                header.get(3..8).unwrap_or(&[]),
+                if flags == 2 { 2 } else { 3 },
+            ),
+            _ => None,
+        };
+        let dts = if flags == 3 {
+            timestamp(header.get(8..13).unwrap_or(&[]), 1)
+        } else {
+            None
+        };
+        if (flags == 2 || flags == 3) && pts.is_none() || flags == 3 && dts.is_none() {
+            return Err("Invalid or truncated PES timestamp".into());
+        }
+        Ok((end, pts, dts))
+    } else {
+        let mut i = 0;
+        while i < packet.len() && packet[i] == 0xFF {
+            i += 1;
+        }
+        if i + 2 <= packet.len() && packet[i] & 0xC0 == 0x40 {
+            i += 2;
+        }
+        let Some(&tag) = packet.get(i) else {
+            return Err("Truncated MPEG-1 PES header".into());
+        };
+        match tag >> 4 {
+            2 => {
+                let pts = timestamp(&packet[i..], 2).ok_or("Invalid MPEG-1 PTS")?;
+                Ok((i + 5, Some(pts), None))
+            }
+            3 => {
+                let pts = timestamp(&packet[i..], 3).ok_or("Invalid MPEG-1 PTS")?;
+                let dts =
+                    timestamp(packet.get(i + 5..).unwrap_or(&[]), 1).ok_or("Invalid MPEG-1 DTS")?;
+                Ok((i + 10, Some(pts), Some(dts)))
+            }
+            _ if tag == 0x0F => Ok((i + 1, None, None)),
+            _ => Err("Invalid MPEG-1 PES header".into()),
         }
     }
 }
@@ -459,8 +536,8 @@ pub fn write_video_stream(source: &Path, offset: u64, target: &Path) -> R<u64> {
 pub fn write_audio_stream(source: &Path, stream_id: u8, target: &Path) -> R<u64> {
     use std::io::Write;
     let mut demuxer = PsDemuxer::open(source)?.only_audio(stream_id);
-    let mut file = std::fs::File::create(target)
-        .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+    let mut file =
+        std::fs::File::create(target).map_err(|e| format!("Cannot write the sound track: {e}"))?;
     let mut total = 0u64;
     while let Some(chunk) = demuxer.next_chunk()? {
         if chunk.kind == EsKind::Audio {
@@ -481,87 +558,54 @@ pub fn audio_digest(audio: &[u8]) -> String {
     format!("SHA256={:x}", Sha256::digest(audio))
 }
 
-/// Find the next start code prefix in the buffer.
-fn find_start_code(buffer: &[u8]) -> Option<usize> {
-    if buffer.len() < 3 {
-        return None;
+/// Return the system clock reference in 27 MHz ticks.
+fn pack_clock(head: &[u8]) -> Option<u64> {
+    let first = *head.first()?;
+    if first & 0xC0 == 0x40 {
+        if head.len() < 10
+            || head[0] & 4 == 0
+            || head[2] & 4 == 0
+            || head[4] & 4 == 0
+            || head[5] & 1 == 0
+            || head[8] & 3 != 3
+        {
+            return None;
+        }
+        let base = (u64::from((head[0] >> 3) & 7) << 30)
+            | (u64::from(head[0] & 3) << 28)
+            | (u64::from(head[1]) << 20)
+            | (u64::from(head[2] >> 3) << 15)
+            | (u64::from(head[2] & 3) << 13)
+            | (u64::from(head[3]) << 5)
+            | u64::from(head[4] >> 3);
+        let ext = (u64::from(head[4] & 3) << 7) | u64::from(head[5] >> 1);
+        if ext > 299 {
+            return None;
+        }
+        Some(base * 300 + ext)
+    } else if first & 0xF0 == 0x20 {
+        if head.len() < 8 || head[0] & 1 == 0 || head[2] & 1 == 0 || head[4] & 1 == 0 {
+            return None;
+        }
+        let base = (u64::from((head[0] >> 1) & 7) << 30)
+            | (u64::from(head[1]) << 22)
+            | (u64::from(head[2] >> 1) << 15)
+            | (u64::from(head[3]) << 7)
+            | u64::from(head[4] >> 1);
+        Some(base * 300)
+    } else {
+        None
     }
-    (0..=buffer.len() - 3).find(|&i| buffer[i] == 0 && buffer[i + 1] == 0 && buffer[i + 2] == 1)
 }
 
-/// The clock reference of a pack header, in units of 27 megahertz.
-///
-/// The reference sits in the adaptation field that follows the pack header.
-fn pack_clock(pack: &[u8]) -> Option<u64> {
-    if pack.len() < 14 {
-        return None;
-    }
-    // The twelfth byte holds the control bits and the length of the
-    // adaptation field.
-    let control = (pack[11] >> 4) & 0x03;
-    if control != 2 && control != 3 {
-        return None;
-    }
-    // The adaptation field starts with its own length and then its flags.
-    let flags = *pack.get(13)?;
-    if flags & 0x10 == 0 {
-        return None;
-    }
-    let clock = pack.get(14..20)?;
-    Some(
-        (u64::from(clock[0]) << 25)
-            | (u64::from(clock[1]) << 15)
-            | (u64::from(clock[2] >> 1) << 8)
-            | u64::from(clock[3]),
-    )
-}
-
-/// The length of a program stream in 100-nanosecond ticks.
-///
-/// The clock reference in the pack headers says what time each pack is at,
-/// so the length of the stream is the distance between the first reference
-/// and the last one.
+/// The distance between first and last valid pack clocks, in 100 ns ticks.
 pub fn duration_ticks(path: &Path) -> R<u64> {
-    let mut file = BufReader::with_capacity(
-        1 << 20,
-        File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?,
-    );
-    let mut block = vec![0u8; 4 << 20];
-    let mut carry: Vec<u8> = Vec::with_capacity(16);
-    let mut first: Option<u64> = None;
-    let mut last = 0u64;
-    loop {
-        let read = file
-            .read(&mut block)
-            .map_err(|e| format!("Cannot read the source: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        let mut data = std::mem::take(&mut carry);
-        data.extend_from_slice(&block[..read]);
-        let mut index = 0usize;
-        while index + 4 <= data.len() {
-            if data[index] == 0
-                && data[index + 1] == 0
-                && data[index + 2] == 1
-                && data[index + 3] == 0xBA
-            {
-                if let Some(clock) = pack_clock(&data[index..]) {
-                    if first.is_none() {
-                        first = Some(clock);
-                    }
-                    last = clock;
-                }
-            }
-            index += 1;
-        }
-        // A pack header can straddle the end of the block, so the last bytes
-        // are carried into the next one.
-        let keep = data.len().saturating_sub(19);
-        carry = data[keep..].to_vec();
-    }
-    let first = first.unwrap_or(0);
-    Ok(last.saturating_sub(first) * 10 / 27)
+    let mut demuxer = PsDemuxer::open(path)?;
+    while demuxer.packet()?.is_some() {}
+    let Some(_) = demuxer.last_clock else {
+        return Ok(0);
+    };
+    Ok(demuxer.elapsed_clock.saturating_mul(10) / 27)
 }
 
 #[cfg(test)]
@@ -583,10 +627,12 @@ mod tests {
             luma_level: 16,
         });
         let audio = generate_ac3_stream(3, Ac3Role::Main);
+        let mut dvd_audio = vec![0x80, 0, 0, 1];
+        dvd_audio.extend_from_slice(&audio);
         let mut out = Vec::new();
-        for payload in [video, audio] {
+        for (id, payload) in [(0xE0, video), (0xBD, dvd_audio)] {
             let body_len = payload.len() + 3;
-            out.extend_from_slice(&[0, 0, 1, 0xE0]);
+            out.extend_from_slice(&[0, 0, 1, id]);
             out.extend_from_slice(&(body_len as u16).to_be_bytes());
             out.extend_from_slice(&[0x80, 0x80, 0x00]);
             out.extend_from_slice(&payload);
@@ -617,5 +663,203 @@ mod tests {
         assert!(!audio.is_empty(), "the audio stream must not be empty");
         assert_eq!(&audio[0..2], &[0x0B, 0x77], "the audio stream must be AC-3");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pes(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, id];
+        out.extend_from_slice(&((payload.len() + 3) as u16).to_be_bytes());
+        out.extend_from_slice(&[0x80, 0, 0]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn payload_signatures_and_private_tracks_keep_packet_identity() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "routing");
+        let path = dir.join("routing.mpg");
+        let mut ps = vec![0, 0, 1, 0xBE, 0, 8, 0, 0, 1, 0xE0, 0x0B, 0x77, 0, 0];
+        ps.extend_from_slice(&[0, 0, 1, 0xBF, 0, 8, 0, 0, 1, 0xBD, 0x80, 0, 0, 0]);
+        ps.extend(pes(0xE0, &[0x0B, 0x77, 0xC1]));
+        ps.extend(pes(0xE0, &[0xFF, 0xFB, 0, 0, 1, 0xB3]));
+        ps.extend(pes(0xC0, &[0xFF, 0xFB, 0x80]));
+        ps.extend(pes(0xBD, &[0x80, 0, 0, 0, 0x0B, 0x77]));
+        ps.extend(pes(0xBD, &[0x81, 0, 0, 0, 0x0B, 0x77, 1]));
+        ps.extend(pes(0xBD, &[0x20, 0, 0, 1, 0xE0]));
+        ps.extend_from_slice(&[0, 0, 1, 0xB9]);
+        std::fs::write(&path, ps).unwrap();
+        let mut demux = PsDemuxer::open(&path).unwrap().only_audio(0x81);
+        let mut out = Vec::new();
+        while let Some(chunk) = demux.next_chunk().unwrap() {
+            out.push(chunk);
+        }
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].data, [0x0B, 0x77, 0xC1]);
+        assert_eq!(out[1].data, [0xFF, 0xFB, 0, 0, 1, 0xB3]);
+        assert_eq!(out[2].data, [0x0B, 0x77, 1]);
+        assert_eq!(out[2].substream_id, Some(0x81));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn split_b_picture_decodes_through_demuxer() {
+        use super::super::mpeg2::{decode_mpeg2, picture_starts, Mpeg2Reader};
+        let mut es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 192,
+            height: 80,
+            frame_count: 11,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 64,
+        });
+        es.truncate(es.len() - 4);
+        let last = picture_starts(&es).last().unwrap().0;
+        es[last + 5] |= 0x40;
+        es.extend_from_slice(&[
+            0, 0, 1, 0, 2, 0x9f, 0xff, 0xfb, 0xb8, 0, 0, 1, 0xb5, 0x81, 0x11, 0x13, 0x41, 0x80,
+        ]);
+        for row in 1..=4 {
+            es.extend_from_slice(&[
+                0, 0, 1, row, 0x43, 0x7e, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7e, 0xfd, 0xfb,
+                0xc0,
+            ]);
+        }
+        es.extend_from_slice(&[0, 0, 1, 5, 0x43, 0x7e, 0xfd, 0xf3, 0xe8]);
+        for _ in 0..7 {
+            es.extend_from_slice(&[0x10, 0, 0xa4]);
+        }
+        es.extend_from_slice(&[0x10, 0, 0xa7, 0x43, 0x3e, 0x8a]);
+        let cut = es.len();
+        // The next three bytes continue a coefficient in column ten of the
+        // fifth slice. Losing that PES produces the bit-261 decode failure.
+        es.extend_from_slice(&[
+            0x0b, 0x77, 0xc1, 0x98, 0x10, 0xd8, 0x02, 0x77, 0x80, 0, 0, 1, 0xb7,
+        ]);
+        let expected = decode_mpeg2(&es).expect("elementary reference");
+        assert_eq!(expected.len(), 12);
+        assert_eq!(expected[10].coding_type, 3);
+        let mut ps = Vec::new();
+        for (index, part) in [&es[..cut], &es[cut..cut + 3], &es[cut + 3..]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut sector = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8];
+            if index == 1 {
+                sector.extend_from_slice(&[0, 0, 1, 0xBF, 0, 8, 0, 0, 1, 0xE0, 0, 0, 0, 0]);
+                sector.extend(pes(0xC0, &[0xff, 0xfb, 0, 1]));
+            }
+            sector.extend(pes(0xE0, part));
+            let padding = 2048 - sector.len() - 6;
+            sector.extend_from_slice(&[0, 0, 1, 0xBE]);
+            sector.extend_from_slice(&(padding as u16).to_be_bytes());
+            sector.extend(std::iter::repeat_n(0xff, padding));
+            assert_eq!(sector.len(), 2048);
+            ps.extend(sector);
+        }
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "b-picture");
+        let path = dir.join("feature.mpg");
+        std::fs::write(&path, ps).unwrap();
+        let mut demux = PsDemuxer::open(&path).unwrap();
+        let mut reader = Mpeg2Reader::new();
+        let mut actual = Vec::new();
+        let mut recovered = Vec::new();
+        while let Some(chunk) = demux.next_chunk().unwrap() {
+            if chunk.kind == EsKind::Audio {
+                assert_eq!(chunk.data, [0xff, 0xfb, 0, 1]);
+                continue;
+            }
+            assert_eq!(chunk.kind, EsKind::Video);
+            recovered.extend_from_slice(&chunk.data);
+            reader.push(&chunk.data);
+            actual.extend(reader.next_pictures().unwrap());
+        }
+        assert_eq!(recovered, es);
+        reader.finish();
+        actual.extend(reader.next_pictures().unwrap());
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.y, e.y);
+            assert_eq!(a.cb, e.cb);
+            assert_eq!(a.cr, e.cr);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timestamp_headers_and_scoped_truncation() {
+        let value = (1u64 << 32) | 90_000;
+        let stamp = |tag: u8| -> [u8; 5] {
+            [
+                (tag << 4) | (((value >> 30) as u8 & 7) << 1) | 1,
+                (value >> 22) as u8,
+                (((value >> 15) as u8 & 0x7f) << 1) | 1,
+                (value >> 7) as u8,
+                ((value as u8 & 0x7f) << 1) | 1,
+            ]
+        };
+        let mut header = vec![0x80, 0xC0, 10];
+        header.extend(stamp(3));
+        header.extend(stamp(1));
+        header.extend_from_slice(&[0x0B, 0x77]);
+        assert_eq!(pes_header(&header).unwrap(), (13, Some(value), Some(value)));
+        let mut old = vec![0xFF, 0xFF];
+        old.extend(stamp(2));
+        old.push(0xAB);
+        assert_eq!(pes_header(&old).unwrap(), (7, Some(value), None));
+        assert!(pes_header(&[0x80, 0x80, 5, 0x0B, 0x77]).is_err());
+
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "truncated");
+        let path = dir.join("short.mpg");
+        std::fs::write(&path, [0, 0, 1, 0xE0, 0, 8, 0x80, 0, 0, 0x0B]).unwrap();
+        assert!(PsDemuxer::open(&path).unwrap().next_chunk().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn both_pack_forms_and_private_audio_headers() {
+        let mut ps = vec![0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0, 0];
+        ps.extend_from_slice(&[
+            0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf9, 0xff,
+        ]);
+        ps.extend(pes(0xBD, &[0x88, 0, 0, 1, 0x7f, 0xfe, 0x80, 1]));
+        ps.extend(pes(0xBD, &[0xA0, 0, 0, 1, 0x10, 0, 0, 0x12, 0x34]));
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "pack-forms");
+        let path = dir.join("audio.mpg");
+        std::fs::write(&path, ps).unwrap();
+        let mut demux = PsDemuxer::open(&path).unwrap();
+        let dts = demux.next_chunk().unwrap().unwrap();
+        assert_eq!(dts.substream_id, Some(0x88));
+        assert_eq!(dts.data, [0x7f, 0xfe, 0x80, 1]);
+        let lpcm = demux.next_chunk().unwrap().unwrap();
+        assert_eq!(lpcm.substream_id, Some(0xA0));
+        assert_eq!(lpcm.data, [0x12, 0x34]);
+        assert!(demux.next_chunk().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_packet_rejects_locally_and_next_packet_survives() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "scoped");
+        let path = dir.join("scoped.mpg");
+        let mut ps = pes(0xE0, &[1]);
+        ps[7] = 0xC0; // PTS and DTS flagged, with no optional bytes.
+        ps.extend(pes(0xE0, &[0, 0, 1, 0xB3, 0x11]));
+        std::fs::write(&path, ps).unwrap();
+        let mut demux = PsDemuxer::open(&path).unwrap();
+        assert!(demux.next_chunk().is_err());
+        assert_eq!(
+            demux.next_chunk().unwrap().unwrap().data,
+            [0, 0, 1, 0xB3, 0x11]
+        );
+        let path = dir.join("private.mpg");
+        let mut ps = pes(0xBD, &[0x80, 0, 0]);
+        ps.extend(pes(0xBD, &[0x81, 0, 0, 1, 0x0b, 0x77]));
+        std::fs::write(&path, ps).unwrap();
+        let mut selected = PsDemuxer::open(&path).unwrap().only_audio(0x81);
+        assert_eq!(selected.next_chunk().unwrap().unwrap().data, [0x0b, 0x77]);
+        let mut unfiltered = PsDemuxer::open(&path).unwrap();
+        assert!(unfiltered.next_chunk().is_err());
+        assert_eq!(unfiltered.next_chunk().unwrap().unwrap().data, [0x0b, 0x77]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
