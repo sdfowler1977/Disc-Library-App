@@ -604,14 +604,15 @@ impl Mp4Writer {
     /// amount keeps the order they are shown in.
     fn build_ctts(&self) -> Option<Vec<u8>> {
         let offsets = &self.video.composition_offsets;
-        if offsets.is_empty() || offsets.iter().all(|o| *o == 0) {
+        let delay = self.video_delay_ticks().unwrap_or(0);
+        if offsets.is_empty() || (delay == 0 && offsets.iter().all(|o| *o == 0)) {
             return None;
         }
         let earliest = offsets.iter().copied().min().unwrap_or(0);
         let shift = if earliest < 0 { -earliest } else { 0 };
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for offset in offsets {
-            let ticks = (offset + shift) as u32 * self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
+            let ticks = (offset + shift) as u32 * self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d) + delay;
             match runs.last_mut() {
                 Some(last) if last.1 == ticks => last.0 += 1,
                 _ => runs.push((1, ticks)),
@@ -624,6 +625,19 @@ impl Mp4Writer {
             body.extend_from_slice(&offset.to_be_bytes());
         }
         Some(full_box(b"ctts", 0, 0, &body))
+    }
+
+    // Delaying presentation instead of decode keeps the last sample's
+    // entire interval on the media clock, even for a sub-frame start.
+    fn video_delay_ticks(&self) -> Option<u32> {
+        let (scale, delta) = self.picture_rate.unwrap_or((self.fps.checked_mul(1000)?, VIDEO_SAMPLE_DELTA));
+        let delay = u64::from(self.video.delay_ms) * u64::from(scale);
+        if delay % 1000 != 0 { return None; }
+        let ticks = u32::try_from(delay / 1000).ok()?;
+        let low = self.video.composition_offsets.iter().copied().min().unwrap_or(0).min(0);
+        let high = self.video.composition_offsets.iter().copied().max().unwrap_or(0);
+        high.abs_diff(low).checked_mul(delta)?.checked_add(ticks)?;
+        Some(ticks)
     }
 
     fn build_video_trak(&self, movie_dur_ms: u32, chunk_offset: u64, use_co64: bool) -> Vec<u8> {
@@ -758,7 +772,7 @@ impl Mp4Writer {
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
-        if self.video.delay_ms != 0 {
+        if self.video.delay_ms != 0 && self.video_delay_ticks().is_none() {
             let mut edit = Vec::new();
             edit.extend_from_slice(&2u32.to_be_bytes());
             edit.extend_from_slice(&u64::from(self.video.delay_ms).to_be_bytes());
@@ -1372,6 +1386,13 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
         }
         let trak = &moov[start..end];
         if let Some(mut track) = read_track(trak) {
+            if track.is_video() && track.timescale != 0 && track.media_start == 0 {
+                let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
+                if offset > 0 {
+                    let scale = u64::from(track.timescale);
+                    track.start_delay_ms = (offset as u64 * 1000 + scale / 2) / scale;
+                }
+            }
             if let Some(clock) = movie_clock.filter(|n| *n > 0) {
                 if let Some((_, delay)) = edit_start(trak) {
                     track.start_delay_ms = u64::try_from(

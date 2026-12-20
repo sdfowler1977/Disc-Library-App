@@ -713,7 +713,7 @@ fn build_trak(
     box_of(b"trak", &{
         let mut body = Vec::new();
         body.extend_from_slice(&tkhd);
-        if shape.media_start > 0 || shape.start_delay_ms > 0 {
+        if shape.media_start > 0 || (shape.start_delay_ms > 0 && presentation_delay(shape, tables).is_none()) {
             let mut edit = Vec::new();
             edit.extend_from_slice(&(1 + u32::from(shape.start_delay_ms > 0)).to_be_bytes());
             if shape.start_delay_ms > 0 {
@@ -729,6 +729,17 @@ fn build_trak(
         body.extend_from_slice(&mdia);
         body
     })
+}
+
+/// The fragmented header retains the edit so recovery can rebuild the
+/// presentation timestamps once the complete sample tables are available.
+fn presentation_delay(shape: &TrackShape, tables: Option<&TrackTables>) -> Option<u32> {
+    if shape.handler != *b"vide" || shape.media_start != 0 { return None; }
+    let ticks = shape.start_delay_ms.checked_mul(u64::from(shape.timescale))?;
+    if ticks % 1000 != 0 { return None; }
+    let delay = u32::try_from(ticks / 1000).ok()?;
+    tables?.composition.iter().copied().max().unwrap_or(0).checked_add(delay)?;
+    Some(delay)
 }
 
 fn build_stbl(
@@ -773,7 +784,8 @@ fn build_stbl(
     let mut ctts = Vec::new();
     let mut have_ctts = false;
     if let Some(found) = tables {
-        if found.composition.iter().any(|offset| *offset != 0) {
+        let delay = presentation_delay(shape, tables).unwrap_or(0);
+        if delay != 0 || found.composition.iter().any(|offset| *offset != 0) {
             let mut entries = Vec::new();
             let mut at = 0;
             while at < found.composition.len() {
@@ -783,7 +795,7 @@ fn build_stbl(
                     end += 1;
                 }
                 entries.extend_from_slice(&((end - at) as u32).to_be_bytes());
-                entries.extend_from_slice(&(found.composition[at] as i32).to_be_bytes());
+                entries.extend_from_slice(&(found.composition[at] + delay).to_be_bytes());
                 at = end;
             }
             ctts.extend_from_slice(&((entries.len() / 8) as u32).to_be_bytes());

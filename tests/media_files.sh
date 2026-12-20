@@ -96,6 +96,9 @@ for source in "$run/source.mts" "$run/source.m2ts" "$run/disc/VIDEO_TS/VTS_01_1.
       start=$(cmd ffprobe -v error -select_streams v:0 -show_entries stream=start_time -of csv=p=0 "$input")
       if [[ "$input" == "$source" ]]; then original=$start; fi
       [[ $start == "$original" ]] || fail "$input video starts at $start instead of $original"
+      last=$(cmd ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,duration_time -of csv=p=0 "$input" | tail -n 1)
+      if [[ "$input" == "$source" ]]; then original_last=$last; fi
+      [[ $last == "$original_last" ]] || fail "$input final picture timing $last differs from $original_last"
     done
     for stream in 0 1; do
       cmd ffmpeg -v error -xerror -i "$source" -map "0:a:$((1-stream))" -f s16le "$run/$stem-source-$stream.pcm"
