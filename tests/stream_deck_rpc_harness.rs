@@ -42,6 +42,26 @@ fn scratch(label: &str) -> PathBuf {
 fn seed_settings(data: &Path) {
     let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
+    // Exercise a user-selected track count, gain range and replay window.
+    let settings = json!({"overrides": {
+        "studio.audio_tracks": 8,
+        "studio.replay_min_seconds": 30,
+        "studio.replay_max_seconds": 86400,
+        "studio_audio_mixer": r#"{"minimum_gain_db":-60,"maximum_gain_db":24}"#
+    }});
+    fs::write(data.join("studio.json"), settings.to_string()).unwrap();
+    let mut wave = b"RIFF".to_vec();
+    wave.extend_from_slice(&1636u32.to_le_bytes());
+    wave.extend_from_slice(b"WAVEfmt ");
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    wave.extend_from_slice(&[1,0,1,0]);
+    wave.extend_from_slice(&8000u32.to_le_bytes());
+    wave.extend_from_slice(&16000u32.to_le_bytes());
+    wave.extend_from_slice(&[2,0,16,0]);
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&1600u32.to_le_bytes());
+    for i in 0..800i16 { wave.extend_from_slice(&((i%40 - 20)*500).to_le_bytes()); }
+    fs::write(data.join("audio.wav"), wave).unwrap();
 }
 
 /// One free loopback port, taken and released for the server to bind.
@@ -288,9 +308,10 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // The thirteen shared tools, the fourteen product tools and the thirteen
-    // studio tools, all served side by side.
-    assert_eq!(tools.len(), 40, "the catalog carries every tool");
+    // studio tools plus seventeen file operations.
+    assert_eq!(tools.len(), 57, "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for (name, _, _) in disc_library::settings_registry::OPERATIONS { assert!(names.contains(name), "missing {name}"); }
     for expected in [
         "get_capabilities",
         "begin_upload",
@@ -372,7 +393,7 @@ fn stream_deck_rpc_harness() {
     // The product tools still answer beside the studio tools.
     let caps = server.ok("get_capabilities", json!({}));
     assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
-    assert!(caps["tools"].as_array().expect("the tools").len() == 40);
+    assert!(caps["tools"].as_array().expect("the tools").len() == 57);
     let queue = server.ok("movie_queue", json!({}));
     let _ = queue;
     let jobs = server.ok("list_jobs", json!({"limit":5}));
@@ -508,13 +529,13 @@ audio_gain track=2 gain_db=\"-6\"
     assert!(server.fails("replay_save", json!({"duration_seconds":60,"name":"../escape"})).contains("letters"));
 
     // The first long press grows the ring window from 30 seconds to an hour.
-    let clip = server.ok("replay_save", json!({"duration_seconds":3600,"width":1920,"height":1080,"name":"harness-clip"}));
+    let clip = server.ok("replay_save", json!({"duration_seconds":3600,"width":1920,"height":1080,"name":"harness-clip","source_wav":server.data.join("audio.wav")}));
     assert_eq!(clip["format"], "rcclip 1");
     assert_eq!(clip["requested_duration_seconds"], json!(3600));
     assert_eq!(clip["canvas_width"], json!(1920));
     assert_eq!(clip["canvas_height"], json!(1080));
     assert_eq!(clip["retention_grown"], json!(true));
-    assert_eq!(clip["packet_count"], json!(0), "an empty ring saves an empty clip");
+    assert_eq!(clip["packet_count"], json!(5), "five complete PCM packets");
     let path = Path::new(clip["saved"].as_str().expect("the clip path"));
     assert_eq!(path.file_name().unwrap().to_str().unwrap(), "harness-clip.rcclip");
     verify_clip_file(path, &clip);
@@ -522,12 +543,12 @@ audio_gain track=2 gain_db=\"-6\"
     assert_eq!(status["replay"]["retention_ms"], json!(3600000));
 
     // An hour and a half grows the window further; a short clip does not.
-    let long = server.ok("replay_save", json!({"duration_seconds":5400}));
+    let long = server.ok("replay_save", json!({"duration_seconds":5400,"source_wav":server.data.join("audio.wav")}));
     assert_eq!(long["requested_duration_seconds"], json!(5400));
     assert_eq!(long["retention_grown"], json!(true));
     assert_eq!(long["canvas_width"], json!(null), "an unnamed canvas keeps the studio canvas");
     verify_clip_file(Path::new(long["saved"].as_str().expect("the clip path")), &long);
-    let short = server.ok("replay_save", json!({"duration_seconds":60}));
+    let short = server.ok("replay_save", json!({"duration_seconds":60,"source_wav":server.data.join("audio.wav")}));
     assert_eq!(short["requested_duration_seconds"], json!(60));
     assert_eq!(short["retention_grown"], json!(false));
     verify_clip_file(Path::new(short["saved"].as_str().expect("the clip path")), &short);

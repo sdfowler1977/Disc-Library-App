@@ -325,8 +325,8 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let container = delivery.recorder.finish()?;
 
     report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
-    verify_clean(&request.output)?;
-    let quality = measure_delivery(&request.source, kind, &request.output).ok();
+    verify_clean(&delivery.output)?;
+    let quality = measure_delivery(&delivery.source, kind, &delivery.output).ok();
     let history = record_history(request, &plan, quality.as_ref());
 
     Ok(Report {
@@ -458,9 +458,9 @@ impl Delivery {
         let kind = source::detect(&source)?;
         let progress: &mut dyn Follower = follower;
         match kind {
-            SourceKind::ProgramStream => {
+            SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => {
                 let run = &mut *self;
-                analysis::program_pictures(&source, 0, |frame| {
+                let deliver = |frame: &crate::media_pipeline::mpeg2::DecodedFrame| {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
@@ -477,7 +477,12 @@ impl Delivery {
                         "Delivering the pictures",
                     );
                     Ok(true)
-                })?;
+                };
+                if matches!(kind, SourceKind::Mpeg2Elementary) {
+                    analysis::elementary_pictures(&source, deliver)?;
+                } else {
+                    analysis::program_pictures(&source, 0, deliver)?;
+                }
             }
             SourceKind::Mp4 => {
                 let tracks = mp4::read_tracks(&source)?;

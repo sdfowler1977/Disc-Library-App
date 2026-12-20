@@ -249,6 +249,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
+        // File operations accept either their native argument object or a
+        // single wrapped input. Their engines validate the operation fields.
+        if schema["additionalProperties"] == true {
+            if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+            continue;
+        }
         let ok = match d["type"].as_str() {
             Some("string") => v
                 .as_str()
@@ -363,6 +371,12 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }
+        method if a.tools().iter().any(|tool| {
+            tool["name"] == method && tool["inputSchema"]["additionalProperties"] == true
+        }) => match command(a, method, p) {
+            Ok(result) => result,
+            Err(reason) => return Some(err(-32602, &reason)),
+        },
         _ => return Some(err(-32601, "Unknown method or resource")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":value}))

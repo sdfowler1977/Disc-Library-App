@@ -729,6 +729,16 @@ impl ViewportBridge {
         }
     }
 
+    /// A movie selected from the queue or the library starts a fresh preview.
+    pub fn configure_preview(&mut self, path: &std::path::Path, displays: Vec<DisplayTarget>) {
+        self.set_display_settings(surface_settings());
+        let source = crate::media_pipeline::profile::profile(path).ok()
+            .and_then(|profile| crate::unified_pipeline::source_picture_settings(&profile))
+            .unwrap_or_else(PictureSettings::high_definition);
+        self.set_source_settings(source);
+        self.set_displays(displays);
+    }
+
     /// Put a picture into the ring.
     ///
     /// The picture is moved into the ring, never copied. A picture whose

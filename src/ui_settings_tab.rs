@@ -19,6 +19,7 @@ impl App {
         // pending-changes badge.
         c.icon(33, top - 30, "controls", CYAN);
         c.txt(57, top - 42, 240, "Settings", 21, true, WHITE);
+        self.btn(c, w - 164, top - 44, 140, 28, "operations_page", "Operations", 0);
         self.btn(c, 230, top - 44, 104, 28, "adv:open", "Professional", if self.adv_open { 2 } else { 0 });
         c.text(
             340,

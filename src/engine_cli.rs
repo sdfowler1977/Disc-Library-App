@@ -2632,3 +2632,260 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+pub fn help() -> String {
+    let mut lines = String::from(
+        "Disc Library\n\
+         --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
+         --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE\n\
+         --pipeline SOURCE OUTPUT [PROFILE] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
+         --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
+         Studio operations accept a JSON object with source and output file paths.\n",
+    );
+    for (name, description, _) in crate::settings_registry::OPERATIONS {
+        lines.push_str(&format!(
+            "  --{} JSON    {description}\n",
+            name.replace('_', "-")
+        ));
+    }
+    lines.push_str(r#"
+--transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
+--transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
+--transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
+--render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
+--render-queue run
+--render-queue status   '{"id":1}'
+--render-queue cancel   '{"id":1}'
+Transport roles are caller, listener and rendezvous. Render accepts MPEG video to MP4 or WAV to WAV.
+Settings: render.workers, render.height, render.bitrate_kbps, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets.
+Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
+    lines
+}
+
+pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    let (action, body) = match args {
+        [] => return Ok("{}".into()),
+        [value] if value.trim_start().starts_with('{') => return Ok(value.clone()),
+        [action] => (action, "{}"),
+        [action, body] => (action, body.as_str()),
+        _ => return Err("Expected an operation and a JSON object".into()),
+    };
+    if !matches!(name, "transport_srt" | "render_queue") {
+        return Err("Expected a JSON object".into());
+    }
+    let mut values: serde_json::Map<String, Value> =
+        serde_json::from_str(body).map_err(|e| e.to_string())?;
+    if values.insert("action".into(), json!(action)).is_some() {
+        return Err("Supply the action only once".into());
+    }
+    Ok(Value::Object(values).to_string())
+}
+
+pub fn operation_name(flag: &str) -> Option<&'static str> {
+    let key = flag.strip_prefix("--")?.replace('-', "_");
+    crate::settings_registry::OPERATIONS
+        .iter()
+        .find(|op| op.0 == key)
+        .map(|op| op.0)
+}
+
+pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
+    use crate::settings_registry::SettingsRegistry;
+    let path = crate::queue::home().join("studio.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => SettingsRegistry::from_json(&text)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+    let values =
+        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    for field in ["source", "source_path", "output", "second", "action", "id"] {
+        if values.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    if name == "capture_playbooks" {
+        if let Some(limits) = values.get("limits") {
+            crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
+        }
+    }
+    Ok(values)
+}
+
+pub fn operation(name: &str, input: &str) -> R<Value> {
+    execute_operation(name, input, false)
+}
+
+pub fn gui_operation(name: &str, input: &str) -> R<Value> {
+    execute_operation(name, input, true)
+}
+
+fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+    use crate::*;
+    use settings_registry::{Origin, OPERATIONS};
+    let settings = runtime_settings()?;
+    let built_in = OPERATIONS
+        .iter()
+        .find(|op| op.0 == name)
+        .ok_or("Unknown operation")?;
+    let object = |text: &str| {
+        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())
+    };
+    let mut fields = object(built_in.2)?;
+    let mut explicit = object(input)?;
+    if gui {
+        fields.append(&mut explicit);
+    }
+    // Actions and paths are request-specific. Persisted preferences must
+    // never redirect a GUI run to another file or turn a query into a write.
+    let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
+    if origin != Origin::BuiltInDefault {
+        let saved = defaults.to_json();
+        fields.extend(
+            operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?,
+        );
+    }
+    if let Some(prefix) = match name {
+        "render_queue" => Some("render."),
+        "transport_srt" => Some("srt."),
+        _ => None,
+    } {
+        for descriptor in settings.descriptors() {
+            let key = descriptor.key;
+            let Some(field) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            if explicit.contains_key(field) {
+                continue;
+            }
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            let value = match overrides::studio_environment(key)? {
+                Some((variable, raw)) => {
+                    let value = settings_registry::parse_text_value(descriptor.kind, &raw)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    descriptor
+                        .rule
+                        .check(descriptor.kind, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    value.to_json()
+                }
+                None if origin == Origin::BuiltInDefault
+                    && (fields.contains_key(field) || saved.to_json() == "") =>
+                {
+                    continue
+                }
+                None => saved.to_json(),
+            };
+            fields.insert(field.into(), value);
+        }
+    }
+    fields.append(&mut explicit);
+    let x = Value::Object(fields);
+    match name {
+        "render_queue" => render::operation(&x),
+        "transport_srt" => stream::operation(&x),
+        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
+            picture::operation(name, &x)
+        }
+        "capture_playbooks" => {
+            let limits = playbook_limits(&x)?;
+            capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
+        }
+        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
+            edit::operation(name, &x)
+        }
+        "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
+        | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        _ => Err("Unknown operation".into()),
+    }
+}
+
+pub fn settings_command(args: &[String]) -> R<String> {
+    use crate::settings_registry::{cli_dispatch, view_to_json, CliOutcome, OPERATIONS};
+    let _writer = if args.first().is_some_and(|arg| arg == "--settings-set") {
+        let dir = crate::queue::home();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let lock = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("studio.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| e.to_string())?;
+        Some(lock)
+    } else {
+        None
+    };
+    let mut settings = runtime_settings()?;
+    let value = match cli_dispatch(args, &mut settings) {
+        CliOutcome::Described(rows) => {
+            for (key, _, _) in OPERATIONS {
+                let raw = settings.get_text(key).map_err(|e| e.to_string())?;
+                operation_defaults(key, &raw).map_err(|e| format!("studio.json: {key}: {e}"))?;
+            }
+            Value::Array(rows.iter().map(view_to_json).collect())
+        }
+        CliOutcome::Got(row) => {
+            if OPERATIONS.iter().any(|op| op.0 == row.key) {
+                let raw = settings.get_text(row.key).map_err(|e| e.to_string())?;
+                operation_defaults(row.key, &raw)
+                    .map_err(|e| format!("studio.json: {}: {e}", row.key))?;
+            }
+            view_to_json(&row)
+        }
+        CliOutcome::Failed(e) => return Err(e),
+        CliOutcome::Set(row) => {
+            if OPERATIONS.iter().any(|op| op.0 == row.key) {
+                let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
+                operation_defaults(row.key, &defaults)?;
+            }
+            settings
+                .set_user(row.key, row.value.clone())
+                .map_err(|e| e.to_string())?;
+            let dir = crate::queue::home();
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            crate::queue::save(&dir.join("studio.json"), &settings.to_json_string())?;
+            view_to_json(&row)
+        }
+    };
+    Ok(value.to_string())
+}
+
+pub fn picture_option(
+    settings: &crate::settings_registry::SettingsRegistry,
+    args: &[String],
+    key: &str,
+) -> R<bool> {
+    let yes = format!("--{key}");
+    let no = format!("--no-{key}");
+    if let Some(flag) = args.iter().rev().find(|s| **s == yes || **s == no) {
+        return Ok(*flag == yes);
+    }
+    let key = format!("upscale.{key}");
+    if let Some((variable, raw)) = crate::overrides::studio_environment(&key)? {
+        return match raw.as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(format!("{variable}: expected true or false")),
+        };
+    }
+    let (value, origin) = settings.get_with_origin(&key).map_err(|e| e.to_string())?;
+    Ok(origin != crate::settings_registry::Origin::BuiltInDefault && value.as_bool() == Some(true))
+}
+
+pub fn playbook_limits(options: &Value) -> R<crate::capture_playbooks::PlaybookLimits> {
+    options
+        .get("limits")
+        .map(crate::capture_playbooks::PlaybookLimits::from_json)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}

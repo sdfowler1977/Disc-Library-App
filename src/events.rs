@@ -49,6 +49,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             a.page = Page::Connections
         } else if screen == "settings" {
             a.page = Page::Settings
+        } else if screen == "operations" || screen == "operations-render" {
+            a.page = Page::Operations;
+            if screen == "operations-render" {a.operation.kind="render_queue";a.operation.action="render";}
         } else if screen == "capture" || screen == "capture-advanced" {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
@@ -254,6 +257,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             initial_scan=false;
         }
         dirty |= a.poll();
+        if a.page == Page::Operations && a.operation.running { dirty = true; }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {

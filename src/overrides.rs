@@ -2215,3 +2215,13 @@ mod tests {
         assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "60".to_owned())]);
     }
 }
+
+/// Read per-operation overrides at dispatch time, including for a live server.
+pub fn studio_environment(key: &str) -> Result<Option<(String, String)>, String> {
+    let variable = format!("DISC_LIBRARY_{}", key.replace('.', "_").to_ascii_uppercase());
+    match std::env::var(&variable) {
+        Ok(raw) => Ok(Some((variable, raw))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("{variable}: {e}")),
+    }
+}

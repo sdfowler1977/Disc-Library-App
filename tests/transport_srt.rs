@@ -6,8 +6,44 @@
 
 #[path = "../src/transport_srt.rs"]
 mod transport_srt;
+#[path = "../src/stream.rs"]
+mod stream;
+
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use transport_srt::*;
+
+#[test]
+fn file_stream_delivers_complete_ordered_bytes() {
+    use serde_json::json;
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("reserve address");
+    let address = socket.local_addr().expect("address");
+    drop(socket);
+    let base = std::env::temp_dir();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+    let source = base.join(format!("stream-source-{nonce}"));
+    let output = base.join(format!("stream-output-{nonce}"));
+    let contents: Vec<u8> = (0..100_000).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&source, &contents).expect("source");
+    let destination = output.clone();
+    let listener = thread::spawn(move || stream::operation(&json!({"action":"listen", "role":"listener", "bind":address.to_string(), "output":destination, "timeout_ms":15000})));
+    thread::sleep(Duration::from_millis(30));
+    let sent = stream::operation(&json!({"action":"send", "role":"caller", "peer":address.to_string(), "source":source, "timeout_ms":15000}));
+    let received = listener.join().expect("listener thread");
+    assert!(sent.is_ok() && received.is_ok(), "send={sent:?}, receive={received:?}");
+    let sent = sent.expect("send");
+    let received = received.expect("receive");
+    assert_eq!(sent["bytes"], contents.len());
+    assert_eq!(received["bytes"], contents.len());
+    assert!(sent["packet_count"].as_u64().unwrap() > 1);
+    assert_eq!(std::fs::read(&output).expect("output"), contents);
+    std::fs::remove_file(source).expect("clean source");
+    std::fs::remove_file(output).expect("clean output");
+}
 
 /// Read a number out of its written form.
 fn hex(text: &str) -> Vec<u8> {
@@ -990,4 +1026,295 @@ fn the_module_says_what_it_holds() {
     assert!(link.expire(0).is_empty());
     assert_eq!(link.send_message(b"the picture", 0).expect("the message").len(), 1);
     assert_eq!(link.receiver().base_sequence(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The socket path
+// ---------------------------------------------------------------------------
+
+/// The address every socket in these proofs binds to.
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().expect("the loopback address")
+}
+
+/// The settings the socket proofs run with.
+fn socket_settings() -> TransportConfig {
+    let matrix = FecMatrix::new(4, 4).expect("the matrix");
+    TransportConfig::new(200, 10_000, 1_400, 25, matrix, 512).expect("the settings")
+}
+
+/// The body the socket proofs carry: more bytes than one datagram holds.
+fn body(length: usize) -> Vec<u8> {
+    (0..length).map(|index| (index % 251) as u8).collect()
+}
+
+/// The clock of the machine, in microseconds.
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Read from a socket until the body has all arrived or the time is up.
+fn take_body(socket: &mut SocketLink, length: usize, wait: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + wait;
+    let mut received = Vec::new();
+    while received.len() < length && Instant::now() < deadline {
+        let messages = socket.receive(Duration::from_millis(100)).expect("the read");
+        for message in messages {
+            received.extend(message.payload);
+        }
+    }
+    received
+}
+
+#[test]
+fn the_socket_path_opens_a_link_and_carries_a_payload() {
+    let config = socket_settings();
+    let payload = body(9_000);
+
+    let listener_options = SocketOptions::new(PeerRole::Listener, loopback(), 22, 0xBBBB);
+    let mut listener = SocketLink::bind(listener_options, config.clone()).expect("the listener");
+    let address = listener.local_addr().expect("the address of the listener");
+
+    let caller_options =
+        SocketOptions::new(PeerRole::Caller, loopback(), 11, 0xAAAA).with_peer(address);
+    let mut caller = SocketLink::connect(caller_options, config.clone()).expect("the caller");
+
+    let expected = payload.clone();
+    let listener_thread = thread::spawn(move || {
+        let peer = listener.handshake(Duration::from_secs(5)).expect("the handshake");
+        let received = take_body(&mut listener, expected.len(), Duration::from_secs(5));
+        (peer, received, listener.datagrams_received(), listener.peer_addr())
+    });
+
+    let peer = caller.handshake(Duration::from_secs(5)).expect("the handshake");
+    assert_eq!(peer.socket_id, 22, "the listener states the number of its socket");
+    assert!(caller.established(), "the caller knows the link is open");
+    assert_eq!(caller.peer_addr(), Some(address), "the caller knows the peer");
+
+    let datagrams = caller.send_message(&payload).expect("the message");
+    assert!(datagrams > 1, "the payload travels in more than one datagram");
+
+    // The caller keeps reading while the peer answers, so that the
+    // acknowledgement that closes the send window comes back over the
+    // socket.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !caller.link().sender().is_empty() && Instant::now() < deadline {
+        caller.receive(Duration::from_millis(100)).expect("the read");
+    }
+
+    let (listener_peer, received, datagrams_received, listener_peer_address) =
+        listener_thread.join().expect("the thread");
+    assert_eq!(listener_peer.socket_id, 11, "the caller states the number of its socket");
+    assert_eq!(received, payload, "the payload arrives whole");
+    assert!(datagrams_received > 1, "the listener took the datagrams in");
+    assert!(
+        listener_peer_address.is_some(),
+        "the listener learned the address of the caller"
+    );
+    assert!(
+        caller.link().sender().is_empty(),
+        "the acknowledgement over the socket closes the send window"
+    );
+    assert!(
+        caller.link().acknowledgements() >= 1,
+        "the caller took the acknowledgement in"
+    );
+    assert!(caller.datagrams_sent() > 0, "the caller sent datagrams");
+    assert!(caller.bytes_sent() > 0, "the caller sent bytes");
+    assert!(caller.bytes_received() > 0, "the caller took bytes in");
+    assert_eq!(
+        caller.discarded_datagrams(),
+        0,
+        "every datagram the caller took in carried something it could read"
+    );
+    assert!(
+        !caller.peer_is_idle(),
+        "the peer is talking, so it is not idle"
+    );
+    assert!(
+        caller.expire(now_us()).is_empty(),
+        "nothing waited long enough to be given up on"
+    );
+}
+
+#[test]
+fn the_socket_path_carries_a_protected_feed() {
+    let config = socket_settings();
+    let payload = body(3_000);
+    let encryption = EncryptionConfig::new("the passphrase of the feed", [9u8; 16], 1_000)
+        .expect("the encryption");
+    let key = KeyMaterial::establish(&encryption).expect("the key");
+
+    let listener_options =
+        SocketOptions::new(PeerRole::Listener, loopback(), 22, 0xBBBB).with_key(key.clone());
+    let mut listener = SocketLink::bind(listener_options, config.clone()).expect("the listener");
+    let address = listener.local_addr().expect("the address of the listener");
+
+    let caller_options = SocketOptions::new(PeerRole::Caller, loopback(), 11, 0xAAAA)
+        .with_peer(address)
+        .with_key(key);
+    let mut caller = SocketLink::connect(caller_options, config.clone()).expect("the caller");
+
+    let expected = payload.clone();
+    let listener_thread = thread::spawn(move || {
+        listener.handshake(Duration::from_secs(5)).expect("the handshake");
+        take_body(&mut listener, expected.len(), Duration::from_secs(5))
+    });
+
+    caller.handshake(Duration::from_secs(5)).expect("the handshake");
+    caller.send_message(&payload).expect("the message");
+    let received = listener_thread.join().expect("the thread");
+    assert_eq!(
+        received, payload,
+        "the protected feed arrives whole and readable"
+    );
+}
+
+#[test]
+fn the_socket_path_asks_for_a_lost_packet_again() {
+    let config = socket_settings();
+    let payload = body(6_000);
+
+    // The relay sits between the two ends. It forwards what it receives and
+    // drops one packet in three on the way to the listener, so that the loss
+    // report has something to report. The handshake and the control packets
+    // are never dropped: only the packets that carry the feed are.
+    let front = UdpSocket::bind(loopback()).expect("the front of the relay");
+    let back = UdpSocket::bind(loopback()).expect("the back of the relay");
+    let front_address = front.local_addr().expect("the front address");
+    front
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("the read timeout");
+    back.set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("the read timeout");
+
+    let listener_options = SocketOptions::new(PeerRole::Listener, loopback(), 22, 0xBBBB);
+    let mut listener = SocketLink::bind(listener_options, config.clone()).expect("the listener");
+    let listener_address = listener.local_addr().expect("the address of the listener");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let relay_stop = Arc::clone(&stop);
+    let relay_dropped = Arc::clone(&dropped);
+    let relay_thread = thread::spawn(move || {
+        let mut client: Option<SocketAddr> = None;
+        let mut carried = 0u64;
+        let mut buffer = [0u8; 65_536];
+        while !relay_stop.load(Ordering::Relaxed) {
+            match front.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    client = Some(from);
+                    let control = buffer[0] & 0x80 != 0;
+                    if control {
+                        let _ = back.send_to(&buffer[..read], listener_address);
+                    } else {
+                        carried += 1;
+                        if carried % 3 == 0 {
+                            relay_dropped.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let _ = back.send_to(&buffer[..read], listener_address);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            match back.recv_from(&mut buffer) {
+                Ok((read, _)) => {
+                    if let Some(client) = client {
+                        let _ = front.send_to(&buffer[..read], client);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    });
+
+    let caller_options =
+        SocketOptions::new(PeerRole::Caller, loopback(), 11, 0xAAAA).with_peer(front_address);
+    let mut caller = SocketLink::connect(caller_options, config.clone()).expect("the caller");
+
+    let expected = payload.clone();
+    let listener_thread = thread::spawn(move || {
+        let peer = listener.handshake(Duration::from_secs(5)).expect("the handshake");
+        let received = take_body(&mut listener, expected.len(), Duration::from_secs(10));
+        (peer, received, listener.link().loss_reports())
+    });
+
+    caller.handshake(Duration::from_secs(5)).expect("the handshake");
+    caller.send_message(&payload).expect("the message");
+
+    // The caller keeps reading so that the loss report comes back in and the
+    // packet that was lost goes again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !caller.link().sender().is_empty() && Instant::now() < deadline {
+        caller.receive(Duration::from_millis(100)).expect("the read");
+    }
+
+    let (listener_peer, received, loss_reports) = listener_thread.join().expect("the thread");
+    assert_eq!(listener_peer.socket_id, 11, "the caller states the number of its socket");
+    assert_eq!(received, payload, "the payload arrives whole after the loss");
+    assert!(
+        dropped.load(Ordering::Relaxed) >= 1,
+        "the relay dropped a packet on the way to the listener"
+    );
+    assert!(
+        loss_reports >= 1,
+        "the receiver reported the lost packet over the socket"
+    );
+    assert!(
+        caller.link().loss_repairs() >= 1,
+        "the loss report over the socket sent the lost packet again"
+    );
+    assert!(caller.link().retransmissions() >= 1, "the packet went again");
+
+    stop.store(true, Ordering::Relaxed);
+    relay_thread.join().expect("the relay");
+}
+
+#[test]
+fn the_socket_path_meets_in_the_middle_as_a_rendezvous() {
+    let config = socket_settings();
+    let payload = body(4_000);
+
+    let first_options = SocketOptions::new(PeerRole::Rendezvous, loopback(), 1, 0x1111);
+    let mut first = SocketLink::bind(first_options, config.clone()).expect("the first end");
+    let first_address = first.local_addr().expect("the address of the first end");
+
+    let second_options = SocketOptions::new(PeerRole::Rendezvous, loopback(), 2, 0x2222);
+    let mut second = SocketLink::bind(second_options, config.clone()).expect("the second end");
+    let second_address = second.local_addr().expect("the address of the second end");
+
+    // Each end is told the address of the other, the way the beacon of the
+    // frame path tells one machine where the other one is.
+    first.set_peer(second_address);
+    second.set_peer(first_address);
+
+    // The end that sends waits for the other end to say that its handshake
+    // is done, so that no packet of the feed arrives before the link is
+    // open on both sides.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let expected = payload.clone();
+    let sent = payload.clone();
+    let first_thread = thread::spawn(move || {
+        let peer = first.handshake(Duration::from_secs(5)).expect("the handshake");
+        ready_tx.send(()).expect("the ready signal");
+        let received = take_body(&mut first, expected.len(), Duration::from_secs(5));
+        (peer, received)
+    });
+    let second_thread = thread::spawn(move || {
+        let peer = second.handshake(Duration::from_secs(5)).expect("the handshake");
+        ready_rx.recv().expect("the ready signal");
+        second.send_message(&sent).expect("the message");
+        peer
+    });
+
+    let (peer, received) = first_thread.join().expect("the thread");
+    let other = second_thread.join().expect("the thread");
+
+    assert_eq!(peer.socket_id, 2, "the other end states the number of its socket");
+    assert_eq!(other.socket_id, 1, "the other end states the number of its socket");
+    assert_eq!(received, payload, "the payload arrives whole");
 }

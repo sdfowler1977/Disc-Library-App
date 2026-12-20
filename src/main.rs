@@ -85,41 +85,12 @@ mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 #[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
-#[allow(dead_code)] mod timeline_edl;
-#[allow(dead_code)]
-mod video_filters;
-#[allow(dead_code)]
-mod capture_playbooks;
-#[allow(dead_code)]
-mod transport_srt;
-#[allow(dead_code)]
-mod multicam_sync;
-#[allow(dead_code)]
-mod studio_audio_mixer;
-#[allow(dead_code)]
-mod hotkey_macros;
-#[allow(dead_code)]
-mod proxy_smartrender;
-#[allow(dead_code)]
-mod time_remap;
-#[allow(dead_code)]
-mod keyframe_motion;
-#[allow(dead_code)]
-mod interchange_atoms;
-#[allow(dead_code)]
-mod media_organizer;
-#[allow(dead_code)]
-mod dvd_navigator;
-#[allow(dead_code)]
-mod scene_transitions;
-#[allow(dead_code)]
-mod dazzle_studio_mixer_widgets;
-#[allow(dead_code)]
-mod motion_graphics;
-#[allow(dead_code)]
-mod audio_restoration;
-#[allow(dead_code)]
-mod render_queue;
+use disc_library::*;
+mod edit;
+mod sound;
+mod picture;
+mod render;
+mod stream;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;

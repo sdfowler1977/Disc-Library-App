@@ -245,8 +245,6 @@ impl App {
             self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
             return;
         }
-        let Some(i) = self.index() else { return };
-        let j = self.jobs[i].clone();
         if self.page == Page::Preview {
             c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
             let presented = self.viewport.present(
@@ -337,6 +335,8 @@ impl App {
             self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
             return;
         }
+        let Some(i) = self.index() else { return };
+        let j = self.jobs[i].clone();
         let can = !j.active() && j.phase != "Saved" && j.phase != "Archived";
         c.txt(
             x,
@@ -510,11 +510,13 @@ impl App {
         self.focus = usize::MAX;
         self.cap_editing.clear();
         self.page = match self.page {
+            Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
             _ => Page::Main,
         }
     }
     fn input(&mut self, s: &str) {
+        if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Capture && self.capture.is_none() {
             // Keyboard input routes to the capture title, or to the Advanced capture
@@ -596,6 +598,7 @@ impl App {
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
+        if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }
@@ -806,6 +809,7 @@ impl App {
                             // the environment over those - all uncapped.
                             let mut settings = crate::screen_capture::config::EngineSettings::load();
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             settings.validate()?;
                             let ext = if settings.basic.container.eq_ignore_ascii_case("wmv") {
@@ -830,6 +834,7 @@ impl App {
                                 });
                             let mut settings = capture_engine_settings();
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             let video = crate::screen_capture::settings::video_settings(
                                 &settings,
@@ -859,6 +864,7 @@ impl App {
                             let mut settings = capture_engine_settings_from(&rows);
                             let _ = crate::overrides::save_capture_rows(&rows);
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             let handle = crate::screen_capture::engine::start_capture(
                                 engine_mode,

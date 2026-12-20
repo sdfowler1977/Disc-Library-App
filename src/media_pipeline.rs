@@ -1190,6 +1190,38 @@ pub fn preview_stream(
     source: &Path,
     mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
 ) -> R<()> {
+    if matches!(source::detect(source)?, SourceKind::Mp4) {
+        let tracks = mp4::read_tracks(source)?;
+        let video = tracks.iter().find(|t| t.is_video() && t.codec == "avc1")
+            .ok_or("Preview requires an AVC picture track")?;
+        if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
+            return Err("The movie has no timed pictures".into());
+        }
+        let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+        let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        for index in 0..video.sizes.len() {
+            let sample = mp4::read_sample(&mut file, video, index)?;
+            let picture = decoder.decode_avcc_sample(&sample)?;
+            let (w, h) = fit(picture.width, picture.height);
+            let (y, u, v) = if (w, h) == (picture.width, picture.height) {
+                (picture.y, picture.u, picture.v)
+            } else {
+                scale::upscale_yuv420p(
+                    &topology, &picture.y, &picture.u, &picture.v,
+                    picture.width, picture.height, w, h,
+                )
+            };
+            let ticks = index as i128 * i128::from(video.sample_delta)
+                + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            let ms = i64::try_from(ticks * 1000 / i128::from(video.timescale))
+                .map_err(|_| "Picture time exceeds the preview clock")?;
+            if !frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms) {
+                break;
+            }
+        }
+        return Ok(());
+    }
     let es = read_video(source)?;
     let fps = frame_rate(source::probe(source)?.fps).max(1);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);

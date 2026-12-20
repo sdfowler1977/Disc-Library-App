@@ -1,4 +1,4 @@
-//! Bounded Markdown playbooks: a parser, a runner and an expression engine.
+//! Markdown playbooks: a parser, a runner and an expression engine.
 //!
 //! A playbook is a Markdown file that describes capture automation. It
 //! carries a title, a table that names the variables the automation uses,
@@ -7,7 +7,7 @@
 //! follows a trigger belongs to that trigger; an action block that precedes
 //! every trigger is the playbook's base steps and runs first, unconditionally.
 //!
-//! The file format is a bounded subset of Markdown:
+//! The file format is a subset of Markdown:
 //!
 //! - a heading names the playbook;
 //! - a table with a header row, a separator row and data rows defines
@@ -16,15 +16,15 @@
 //!   one line of expression;
 //! - an ```action block holds one step per line: a command followed by
 //!   `key=value` arguments, where a value may be quoted to carry spaces;
-//! - every other line is prose and is kept, unread, inside the bound.
+//! - every other line is prose and is kept, unread.
 //!
 //! The expression engine is deliberately not Turing complete. Its grammar
 //! offers variables, comparisons, boolean logic, arithmetic and `{name}`
 //! templates, and nothing else: there are no loops, no assignments and no
 //! calls, so every evaluation is one walk of a finite tree. The walk is
-//! bounded a second time by a step counter, and the tree itself is bounded
-//! by the source length, the nesting depth and the variable and string
-//! sizes. The result of a given expression over a given variable table is
+//! optionally bounded by a caller's resource policy. Parsing also limits
+//! recursive nesting to protect the thread stack; callers may tune that
+//! limit for their execution environment. The result of a given expression over a given variable table is
 //! always the same, on every run and on every platform.
 //!
 //! Validation errors carry the line that caused them. A malformed playbook
@@ -38,44 +38,107 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 // ---------------------------------------------------------------------------
-// Bounds
+// Resource policy
 // ---------------------------------------------------------------------------
+/// Explicit resource limits for a playbook operation. `None` disables a
+/// content limit. Nesting retains a stack-safety limit by default.
+#[derive(Clone, Debug)]
+pub struct PlaybookLimits {
+    pub playbook_bytes: Option<usize>,
+    pub playbook_lines: Option<usize>,
+    pub line_len: Option<usize>,
+    pub variables: Option<usize>,
+    pub name_len: Option<usize>,
+    pub value_len: Option<usize>,
+    pub triggers: Option<usize>,
+    pub actions: Option<usize>,
+    pub expression_len: Option<usize>,
+    pub ast_depth: Option<usize>,
+    pub eval_steps: Option<usize>,
+    pub string_len: Option<usize>,
+}
 
-/// The largest playbook file the parser reads, in bytes.
-pub const MAX_PLAYBOOK_BYTES: usize = 1 << 20;
+impl Default for PlaybookLimits {
+    fn default() -> Self {
+        Self {
+            playbook_bytes: None,
+            playbook_lines: None,
+            line_len: None,
+            variables: None,
+            name_len: None,
+            value_len: None,
+            triggers: None,
+            actions: None,
+            expression_len: None,
+            ast_depth: None,
+            eval_steps: None,
+            string_len: None,
+        }
+    }
+}
 
-/// The largest number of lines a playbook may carry.
-pub const MAX_PLAYBOOK_LINES: usize = 4096;
+impl PlaybookLimits {
+    /// Read optional per-operation resource limits from a settings object.
+    /// Absent or null fields leave the corresponding limit disabled.
+    pub fn from_json(value: &serde_json::Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or("playbook limits must be an object")?;
+        let mut limits = Self::default();
+        for (key, value) in object {
+            let parsed = if value.is_null() {
+                None
+            } else {
+                let number = value
+                    .as_u64()
+                    .ok_or_else(|| format!("{key} must be a nonnegative integer or null"))?;
+                Some(
+                    usize::try_from(number)
+                        .map_err(|_| format!("{key} exceeds this platform's address space"))?,
+                )
+            };
+            match key.as_str() {
+                "playbook_bytes" => limits.playbook_bytes = parsed,
+                "playbook_lines" => limits.playbook_lines = parsed,
+                "line_len" => limits.line_len = parsed,
+                "variables" => limits.variables = parsed,
+                "name_len" => limits.name_len = parsed,
+                "value_len" => limits.value_len = parsed,
+                "triggers" => limits.triggers = parsed,
+                "actions" => limits.actions = parsed,
+                "expression_len" => limits.expression_len = parsed,
+                "ast_depth" => limits.ast_depth = parsed,
+                "eval_steps" => limits.eval_steps = parsed,
+                "string_len" => limits.string_len = parsed,
+                _ => return Err(format!("unknown playbook limit: {key}")),
+            }
+        }
+        Ok(limits)
+    }
+}
 
-/// The largest single line, in bytes.
-pub const MAX_LINE_LEN: usize = 8192;
+thread_local! {
+    static ACTIVE_LIMITS: std::cell::RefCell<PlaybookLimits> =
+        std::cell::RefCell::new(PlaybookLimits::default());
+}
 
-/// The largest number of variables one playbook defines.
-pub const MAX_VARIABLES: usize = 64;
+fn limit(select: impl FnOnce(&PlaybookLimits) -> Option<usize>) -> usize {
+    ACTIVE_LIMITS.with(|cell| select(&cell.borrow()).unwrap_or(usize::MAX))
+}
 
-/// The largest name or command, in bytes.
-pub const MAX_NAME_LEN: usize = 64;
-
-/// The largest variable value or action argument, in bytes.
-pub const MAX_VALUE_LEN: usize = 4096;
-
-/// The largest number of triggers one playbook carries.
-pub const MAX_TRIGGERS: usize = 32;
-
-/// The largest number of actions one playbook runs.
-pub const MAX_ACTIONS: usize = 256;
-
-/// The largest expression source, in bytes.
-pub const MAX_EXPRESSION_LEN: usize = 4096;
-
-/// The deepest expression nesting the parser accepts.
-pub const MAX_AST_DEPTH: usize = 32;
-
-/// The largest number of evaluation steps one expression may take.
-pub const MAX_EVAL_STEPS: usize = 100_000;
-
-/// The largest string an expression or a template may build, in bytes.
-pub const MAX_STRING_LEN: usize = 65_536;
+/// Run a parse or evaluation with explicit limits, restoring the prior policy
+/// even if the operation panics. Policies are isolated per thread.
+pub fn with_limits<T>(limits: &PlaybookLimits, operation: impl FnOnce() -> T) -> T {
+    struct Restore(PlaybookLimits);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_LIMITS.with(|cell| *cell.borrow_mut() = self.0.clone());
+        }
+    }
+    let prior = ACTIVE_LIMITS.with(|cell| cell.replace(limits.clone()));
+    let _restore = Restore(prior);
+    operation()
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -220,20 +283,19 @@ impl VariableTable {
     /// letters, digits, underscore and dot, starting with a letter or an
     /// underscore - and the value must fit the size bounds.
     pub fn insert(&mut self, name: &str, value: Value) -> R<()> {
+        let max_value_len = limit(|p| p.value_len);
+        let max_variables = limit(|p| p.variables);
         validate_name(name).map_err(|e| err(1, e))?;
         if let Value::Str(s) = &value {
-            if s.len() > MAX_VALUE_LEN {
+            if s.len() > max_value_len {
                 return Err(err(
                     1,
-                    format!("the value of {name} exceeds the {MAX_VALUE_LEN}-byte bound"),
+                    format!("the value of {name} exceeds the {max_value_len}-byte bound"),
                 ));
             }
         }
-        if !self.entries.contains_key(name) && self.entries.len() >= MAX_VARIABLES {
-            return Err(err(
-                1,
-                format!("more than {MAX_VARIABLES} variables"),
-            ));
+        if !self.entries.contains_key(name) && self.entries.len() >= max_variables {
+            return Err(err(1, format!("more than {max_variables} variables")));
         }
         self.entries.insert(name.to_owned(), value);
         Ok(())
@@ -251,16 +313,19 @@ impl VariableTable {
 
 /// Check that a name is a plain identifier within the bounds.
 fn validate_name(name: &str) -> Result<(), String> {
+    let max_name_len = limit(|p| p.name_len);
     if name.is_empty() {
         return Err("an empty name".to_string());
     }
-    if name.len() > MAX_NAME_LEN {
-        return Err(format!("the name exceeds the {MAX_NAME_LEN}-byte bound"));
+    if name.len() > max_name_len {
+        return Err(format!("the name exceeds the {max_name_len}-byte bound"));
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap_or(' ');
     if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(format!("the name '{name}' does not start with a letter or underscore"));
+        return Err(format!(
+            "the name '{name}' does not start with a letter or underscore"
+        ));
     }
     for c in chars {
         if !(c.is_ascii_alphanumeric() || c == '_' || c == '.') {
@@ -307,7 +372,7 @@ pub enum ArithOp {
 }
 
 /// One node of the expression tree.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Node {
     /// A literal value.
     Literal(Value),
@@ -328,6 +393,82 @@ pub enum Node {
     Arith(ArithOp, Box<Node>, Box<Node>),
 }
 
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        let mut visit = vec![(self, false)];
+        let mut built = Vec::new();
+        while let Some((node, ready)) = visit.pop() {
+            if !ready {
+                visit.push((node, true));
+                match node {
+                    Node::Not(inner) => visit.push((inner, false)),
+                    Node::And(left, right)
+                    | Node::Or(left, right)
+                    | Node::Compare(_, left, right)
+                    | Node::Arith(_, left, right) => {
+                        visit.push((right, false));
+                        visit.push((left, false));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let copy = match node {
+                Node::Literal(value) => Node::Literal(value.clone()),
+                Node::Variable(name) => Node::Variable(name.clone()),
+                Node::Template(name) => Node::Template(name.clone()),
+                Node::Not(_) => Node::Not(Box::new(built.pop().unwrap())),
+                Node::And(_, _) => {
+                    let right = built.pop().unwrap();
+                    let left = built.pop().unwrap();
+                    Node::And(Box::new(left), Box::new(right))
+                }
+                Node::Or(_, _) => {
+                    let right = built.pop().unwrap();
+                    let left = built.pop().unwrap();
+                    Node::Or(Box::new(left), Box::new(right))
+                }
+                Node::Compare(op, _, _) => {
+                    let right = built.pop().unwrap();
+                    let left = built.pop().unwrap();
+                    Node::Compare(*op, Box::new(left), Box::new(right))
+                }
+                Node::Arith(op, _, _) => {
+                    let right = built.pop().unwrap();
+                    let left = built.pop().unwrap();
+                    Node::Arith(*op, Box::new(left), Box::new(right))
+                }
+            };
+            built.push(copy);
+        }
+        built.pop().unwrap()
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        fn detach(node: &mut Node, pending: &mut Vec<Box<Node>>) {
+            let empty = || Box::new(Node::Literal(Value::Bool(false)));
+            match node {
+                Node::Not(inner) => pending.push(std::mem::replace(inner, empty())),
+                Node::And(left, right)
+                | Node::Or(left, right)
+                | Node::Compare(_, left, right)
+                | Node::Arith(_, left, right) => {
+                    pending.push(std::mem::replace(left, empty()));
+                    pending.push(std::mem::replace(right, empty()));
+                }
+                _ => {}
+            }
+        }
+        let mut pending = Vec::new();
+        detach(self, &mut pending);
+        while let Some(mut child) = pending.pop() {
+            detach(&mut child, &mut pending);
+        }
+    }
+}
+
 /// A parsed expression. The tree is finite by construction: the grammar has
 /// no loops, no assignments and no calls, and the parser bounds the source
 /// length and the nesting depth.
@@ -341,23 +482,15 @@ impl Expression {
     /// Parse one expression. The source is a single line; the parser
     /// bounds its length and refuses nesting deeper than the bound.
     pub fn parse(source: &str) -> R<Expression> {
-        if source.len() > MAX_EXPRESSION_LEN {
+        let max_expression_len = limit(|p| p.expression_len);
+        if source.len() > max_expression_len {
             return Err(err(
                 1,
-                format!("the expression exceeds the {MAX_EXPRESSION_LEN}-byte bound"),
+                format!("the expression exceeds the {max_expression_len}-byte bound"),
             ));
         }
         let tokens = tokenize(source)?;
-        let mut parser = Parser {
-            tokens,
-            pos: 0,
-            depth: 0,
-        };
-        let root = parser.parse_expression()?;
-        if parser.pos != parser.tokens.len() {
-            let tok = &parser.tokens[parser.pos];
-            return Err(err(1, format!("unexpected {} after the expression", tok.describe())));
-        }
+        let root = parse_tokens(tokens)?;
         Ok(Expression {
             root,
             source: source.to_owned(),
@@ -378,65 +511,128 @@ impl Expression {
     }
 }
 
-/// Evaluate one node, counting steps against the bound.
-fn eval_node(node: &Node, variables: &VariableTable, steps: &mut usize) -> R<Value> {
-    *steps += 1;
-    if *steps > MAX_EVAL_STEPS {
-        return Err(err(
-            1,
-            format!("the expression exceeds the {MAX_EVAL_STEPS}-step bound"),
-        ));
+/// Evaluate without consuming the call stack, preserving short-circuit logic.
+fn eval_node(root: &Node, variables: &VariableTable, steps: &mut usize) -> R<Value> {
+    enum Task<'a> {
+        Enter(&'a Node),
+        Not,
+        AndLeft(&'a Node),
+        OrLeft(&'a Node),
+        AndRight,
+        OrRight,
+        Compare(CompareOp),
+        Arith(ArithOp),
     }
-    match node {
-        Node::Literal(value) => Ok(value.clone()),
-        Node::Variable(name) => lookup(name, variables),
-        Node::Template(name) => lookup(name, variables),
-        Node::Not(inner) => {
-            let value = eval_node(inner, variables, steps)?;
-            let b = value
-                .as_bool()
-                .ok_or_else(|| err(1, format!("not expects true or false, got {}", value.type_name())))?;
-            Ok(Value::Bool(!b))
-        }
-        Node::And(left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let lb = l
-                .as_bool()
-                .ok_or_else(|| err(1, format!("and expects true or false, got {}", l.type_name())))?;
-            if !lb {
-                return Ok(Value::Bool(false));
+    let max_eval_steps = limit(|p| p.eval_steps);
+    let mut tasks = vec![Task::Enter(root)];
+    let mut values = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Enter(node) => {
+                *steps = steps.saturating_add(1);
+                if *steps > max_eval_steps {
+                    return Err(err(
+                        1,
+                        format!("the expression exceeds the {max_eval_steps}-step bound"),
+                    ));
+                }
+                match node {
+                    Node::Literal(value) => values.push(value.clone()),
+                    Node::Variable(name) | Node::Template(name) => {
+                        values.push(lookup(name, variables)?)
+                    }
+                    Node::Not(inner) => {
+                        tasks.push(Task::Not);
+                        tasks.push(Task::Enter(inner));
+                    }
+                    Node::And(left, right) => {
+                        tasks.push(Task::AndLeft(right));
+                        tasks.push(Task::Enter(left));
+                    }
+                    Node::Or(left, right) => {
+                        tasks.push(Task::OrLeft(right));
+                        tasks.push(Task::Enter(left));
+                    }
+                    Node::Compare(op, left, right) => {
+                        tasks.push(Task::Compare(*op));
+                        tasks.push(Task::Enter(right));
+                        tasks.push(Task::Enter(left));
+                    }
+                    Node::Arith(op, left, right) => {
+                        tasks.push(Task::Arith(*op));
+                        tasks.push(Task::Enter(right));
+                        tasks.push(Task::Enter(left));
+                    }
+                }
             }
-            let r = eval_node(right, variables, steps)?;
-            let rb = r
-                .as_bool()
-                .ok_or_else(|| err(1, format!("and expects true or false, got {}", r.type_name())))?;
-            Ok(Value::Bool(rb))
-        }
-        Node::Or(left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let lb = l
-                .as_bool()
-                .ok_or_else(|| err(1, format!("or expects true or false, got {}", l.type_name())))?;
-            if lb {
-                return Ok(Value::Bool(true));
+            Task::Not => {
+                let value: Value = values.pop().unwrap();
+                let b = value.as_bool().ok_or_else(|| {
+                    err(
+                        1,
+                        format!("not expects true or false, got {}", value.type_name()),
+                    )
+                })?;
+                values.push(Value::Bool(!b));
             }
-            let r = eval_node(right, variables, steps)?;
-            let rb = r
-                .as_bool()
-                .ok_or_else(|| err(1, format!("or expects true or false, got {}", r.type_name())))?;
-            Ok(Value::Bool(rb))
-        }
-        Node::Compare(op, left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let r = eval_node(right, variables, steps)?;
-            compare(*op, &l, &r)
-        }
-        Node::Arith(op, left, right) => {
-            let l = eval_node(left, variables, steps)?;
-            let r = eval_node(right, variables, steps)?;
-            arithmetic(*op, &l, &r)
+            Task::AndLeft(right) => {
+                let value: Value = values.pop().unwrap();
+                let b = value.as_bool().ok_or_else(|| {
+                    err(
+                        1,
+                        format!("and expects true or false, got {}", value.type_name()),
+                    )
+                })?;
+                if b {
+                    tasks.push(Task::AndRight);
+                    tasks.push(Task::Enter(right));
+                } else {
+                    values.push(Value::Bool(false));
+                }
+            }
+            Task::OrLeft(right) => {
+                let value: Value = values.pop().unwrap();
+                let b = value.as_bool().ok_or_else(|| {
+                    err(
+                        1,
+                        format!("or expects true or false, got {}", value.type_name()),
+                    )
+                })?;
+                if b {
+                    values.push(Value::Bool(true));
+                } else {
+                    tasks.push(Task::OrRight);
+                    tasks.push(Task::Enter(right));
+                }
+            }
+            Task::AndRight | Task::OrRight => {
+                let value: Value = values.pop().unwrap();
+                let word = if matches!(task, Task::AndRight) {
+                    "and"
+                } else {
+                    "or"
+                };
+                let b = value.as_bool().ok_or_else(|| {
+                    err(
+                        1,
+                        format!("{word} expects true or false, got {}", value.type_name()),
+                    )
+                })?;
+                values.push(Value::Bool(b));
+            }
+            Task::Compare(op) => {
+                let right = values.pop().unwrap();
+                let left = values.pop().unwrap();
+                values.push(compare(op, &left, &right)?);
+            }
+            Task::Arith(op) => {
+                let right = values.pop().unwrap();
+                let left = values.pop().unwrap();
+                values.push(arithmetic(op, &left, &right)?);
+            }
         }
     }
+    Ok(values.pop().unwrap())
 }
 
 /// Look one name up in the variable table.
@@ -491,24 +687,31 @@ fn compare(op: CompareOp, left: &Value, right: &Value) -> R<Value> {
 /// every other operator works on numbers, and a zero divisor fails with a
 /// reportable error instead of an unbounded value.
 fn arithmetic(op: ArithOp, left: &Value, right: &Value) -> R<Value> {
+    let max_string_len = limit(|p| p.string_len);
     if op == ArithOp::Add {
         if let (Value::Str(a), Value::Str(b)) = (left, right) {
             let joined = format!("{a}{b}");
-            if joined.len() > MAX_STRING_LEN {
+            if joined.len() > max_string_len {
                 return Err(err(
                     1,
-                    format!("the joined text exceeds the {MAX_STRING_LEN}-byte bound"),
+                    format!("the joined text exceeds the {max_string_len}-byte bound"),
                 ));
             }
             return Ok(Value::Str(joined));
         }
     }
-    let a = left
-        .as_num()
-        .ok_or_else(|| err(1, format!("arithmetic expects numbers, got {}", left.type_name())))?;
-    let b = right
-        .as_num()
-        .ok_or_else(|| err(1, format!("arithmetic expects numbers, got {}", right.type_name())))?;
+    let a = left.as_num().ok_or_else(|| {
+        err(
+            1,
+            format!("arithmetic expects numbers, got {}", left.type_name()),
+        )
+    })?;
+    let b = right.as_num().ok_or_else(|| {
+        err(
+            1,
+            format!("arithmetic expects numbers, got {}", right.type_name()),
+        )
+    })?;
     let result = match op {
         ArithOp::Add => a + b,
         ArithOp::Sub => a - b,
@@ -624,9 +827,12 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
                 }
             }
             let text: String = chars[start..i].iter().collect();
-            let value: f64 = text
-                .parse()
-                .map_err(|_| err(1, format!("column {column}: the number '{text}' is malformed")))?;
+            let value: f64 = text.parse().map_err(|_| {
+                err(
+                    1,
+                    format!("column {column}: the number '{text}' is malformed"),
+                )
+            })?;
             tokens.push(Token::Num(value));
             continue;
         }
@@ -643,12 +849,16 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
         if c == '{' {
             let start = i + 1;
             let mut j = start;
-            while j < total && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '.')
+            while j < total
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || chars[j] == '.')
             {
                 j += 1;
             }
             if j == start {
-                return Err(err(1, format!("column {column}: the template holds no name")));
+                return Err(err(
+                    1,
+                    format!("column {column}: the template holds no name"),
+                ));
             }
             if j >= total || chars[j] != '}' {
                 return Err(err(
@@ -669,10 +879,7 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
                 j += 1;
             }
             if j >= total {
-                return Err(err(
-                    1,
-                    format!("column {column}: the text is not closed"),
-                ));
+                return Err(err(1, format!("column {column}: the text is not closed")));
             }
             tokens.push(Token::Str(chars[start..j].iter().collect()));
             i = j + 1;
@@ -711,12 +918,7 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
             continue;
         }
         let one = match c {
-            '=' => {
-                return Err(err(
-                    1,
-                    format!("column {column}: use == for equality"),
-                ))
-            }
+            '=' => return Err(err(1, format!("column {column}: use == for equality"))),
             '!' => Op::Not,
             '<' => Op::Lt,
             '>' => Op::Gt,
@@ -734,7 +936,10 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
             '&' | '|' => {
                 return Err(err(
                     1,
-                    format!("column {column}: use {} twice", if c == '&' { "and" } else { "or" }),
+                    format!(
+                        "column {column}: use {} twice",
+                        if c == '&' { "and" } else { "or" }
+                    ),
                 ))
             }
             other => {
@@ -750,218 +955,182 @@ fn tokenize(source: &str) -> R<Vec<Token>> {
     Ok(tokens)
 }
 
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
-    depth: usize,
+#[derive(Clone, Copy)]
+enum Pending {
+    Open,
+    Neg,
+    Not,
+    Binary(Op),
 }
 
-impl Parser {
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
+fn precedence(op: Pending) -> u8 {
+    match op {
+        Pending::Open => 0,
+        Pending::Binary(Op::Or) => 1,
+        Pending::Binary(Op::And) => 2,
+        Pending::Binary(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) => 3,
+        Pending::Binary(Op::Add | Op::Sub) => 4,
+        Pending::Binary(Op::Mul | Op::Div | Op::Mod) => 5,
+        Pending::Neg | Pending::Not => 6,
+        Pending::Binary(Op::Not) => unreachable!(),
     }
+}
 
-    fn advance(&mut self) {
-        self.pos += 1;
-    }
-
-    fn at_op(&self, op: Op) -> bool {
-        matches!(self.peek(), Some(Token::Op(o)) if *o == op)
-    }
-
-    fn at_word(&self, word: &str) -> bool {
-        matches!(self.peek(), Some(Token::Ident(w)) if w == word)
-    }
-
-    fn expect_rparen(&mut self) -> R<()> {
-        match self.peek() {
-            Some(Token::RParen) => {
-                self.advance();
-                Ok(())
-            }
-            other => Err(err(
-                1,
-                format!("a closing bracket is missing, found {}", {
-                    match other {
-                        Some(t) => t.describe(),
-                        None => "the end of the expression".to_string(),
-                    }
-                }),
-            )),
-        }
-    }
-
-    fn parse_expression(&mut self) -> R<Node> {
-        self.parse_or()
-    }
-
-    fn parse_or(&mut self) -> R<Node> {
-        let mut left = self.parse_and()?;
-        loop {
-            if self.at_op(Op::Or) || self.at_word("or") {
-                self.advance();
-                let right = self.parse_and()?;
-                left = Node::Or(Box::new(left), Box::new(right));
-            } else {
-                break;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> R<Node> {
-        let mut left = self.parse_comparison()?;
-        loop {
-            if self.at_op(Op::And) || self.at_word("and") {
-                self.advance();
-                let right = self.parse_comparison()?;
-                left = Node::And(Box::new(left), Box::new(right));
-            } else {
-                break;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_comparison(&mut self) -> R<Node> {
-        let left = self.parse_additive()?;
-        let op = match self.peek() {
-            Some(Token::Op(o)) => match o {
-                Op::Eq => CompareOp::Eq,
-                Op::Ne => CompareOp::Ne,
-                Op::Lt => CompareOp::Lt,
-                Op::Le => CompareOp::Le,
-                Op::Gt => CompareOp::Gt,
-                Op::Ge => CompareOp::Ge,
-                _ => return Ok(left),
-            },
-            _ => return Ok(left),
-        };
-        self.advance();
-        let right = self.parse_additive()?;
-        Ok(Node::Compare(op, Box::new(left), Box::new(right)))
-    }
-
-    fn parse_additive(&mut self) -> R<Node> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = if self.at_op(Op::Add) {
-                ArithOp::Add
-            } else if self.at_op(Op::Sub) {
-                ArithOp::Sub
-            } else {
-                break;
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = Node::Arith(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> R<Node> {
-        let mut left = self.parse_unary()?;
-        loop {
-            let op = if self.at_op(Op::Mul) {
-                ArithOp::Mul
-            } else if self.at_op(Op::Div) {
-                ArithOp::Div
-            } else if self.at_op(Op::Mod) {
-                ArithOp::Mod
-            } else {
-                break;
-            };
-            self.advance();
-            let right = self.parse_unary()?;
-            left = Node::Arith(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self) -> R<Node> {
-        self.depth += 1;
-        if self.depth > MAX_AST_DEPTH {
-            self.depth -= 1;
-            return Err(err(
-                1,
-                format!("the expression nests deeper than {MAX_AST_DEPTH} levels"),
-            ));
-        }
-        let result = if self.at_op(Op::Sub) {
-            self.advance();
-            let inner = self.parse_unary()?;
-            // A leading minus is a subtraction from zero, which keeps the
-            // tree to one arithmetic shape.
-            Node::Arith(
+fn apply_pending(pending: Pending, nodes: &mut Vec<Node>) -> R<()> {
+    let missing = || err(1, "an operator is missing an operand");
+    match pending {
+        Pending::Open => Err(err(1, "a closing bracket is missing")),
+        Pending::Neg => {
+            let right = nodes.pop().ok_or_else(missing)?;
+            nodes.push(Node::Arith(
                 ArithOp::Sub,
                 Box::new(Node::Literal(Value::Num(0.0))),
-                Box::new(inner),
-            )
-        } else if self.at_op(Op::Not) || self.at_word("not") {
-            self.advance();
-            let inner = self.parse_unary()?;
-            Node::Not(Box::new(inner))
-        } else {
-            self.parse_primary()?
-        };
-        self.depth -= 1;
-        Ok(result)
-    }
-
-    fn parse_primary(&mut self) -> R<Node> {
-        match self.peek() {
-            Some(Token::Num(n)) => {
-                let value = Value::Num(*n);
-                self.advance();
-                Ok(Node::Literal(value))
-            }
-            Some(Token::Str(s)) => {
-                let value = Value::Str(s.clone());
-                self.advance();
-                Ok(Node::Literal(value))
-            }
-            Some(Token::Ident(name)) => {
-                let name = name.clone();
-                self.advance();
-                match name.as_str() {
-                    "true" => Ok(Node::Literal(Value::Bool(true))),
-                    "false" => Ok(Node::Literal(Value::Bool(false))),
-                    "and" | "or" | "not" => Err(err(
-                        1,
-                        format!("the word '{name}' is out of place in the expression"),
-                    )),
-                    _ => Ok(Node::Variable(name)),
-                }
-            }
-            Some(Token::Template(name)) => {
-                let name = name.clone();
-                self.advance();
-                Ok(Node::Template(name))
-            }
-            Some(Token::LParen) => {
-                self.advance();
-                let inner = self.parse_expression()?;
-                self.expect_rparen()?;
-                Ok(inner)
-            }
-            other => Err(err(
-                1,
-                format!("unexpected {}", {
-                    match other {
-                        Some(t) => t.describe(),
-                        None => "the end of the expression".to_string(),
-                    }
-                }),
-            )),
+                Box::new(right),
+            ));
+            Ok(())
+        }
+        Pending::Not => {
+            let right = nodes.pop().ok_or_else(missing)?;
+            nodes.push(Node::Not(Box::new(right)));
+            Ok(())
+        }
+        Pending::Binary(op) => {
+            let right = nodes.pop().ok_or_else(missing)?;
+            let left = nodes.pop().ok_or_else(missing)?;
+            let node = match op {
+                Op::Or => Node::Or(Box::new(left), Box::new(right)),
+                Op::And => Node::And(Box::new(left), Box::new(right)),
+                Op::Eq => Node::Compare(CompareOp::Eq, Box::new(left), Box::new(right)),
+                Op::Ne => Node::Compare(CompareOp::Ne, Box::new(left), Box::new(right)),
+                Op::Lt => Node::Compare(CompareOp::Lt, Box::new(left), Box::new(right)),
+                Op::Le => Node::Compare(CompareOp::Le, Box::new(left), Box::new(right)),
+                Op::Gt => Node::Compare(CompareOp::Gt, Box::new(left), Box::new(right)),
+                Op::Ge => Node::Compare(CompareOp::Ge, Box::new(left), Box::new(right)),
+                Op::Add => Node::Arith(ArithOp::Add, Box::new(left), Box::new(right)),
+                Op::Sub => Node::Arith(ArithOp::Sub, Box::new(left), Box::new(right)),
+                Op::Mul => Node::Arith(ArithOp::Mul, Box::new(left), Box::new(right)),
+                Op::Div => Node::Arith(ArithOp::Div, Box::new(left), Box::new(right)),
+                Op::Mod => Node::Arith(ArithOp::Mod, Box::new(left), Box::new(right)),
+                Op::Not => unreachable!(),
+            };
+            nodes.push(node);
+            Ok(())
         }
     }
 }
 
+fn parse_tokens(tokens: Vec<Token>) -> R<Node> {
+    let mut nodes = Vec::new();
+    let mut operators: Vec<Pending> = Vec::new();
+    let mut expect_operand = true;
+    let mut nesting = 0usize;
+    let depth_limit = limit(|p| p.ast_depth);
+    for token in tokens {
+        if expect_operand {
+            match token {
+                Token::Num(n) => {
+                    nodes.push(Node::Literal(Value::Num(n)));
+                    expect_operand = false;
+                }
+                Token::Str(s) => {
+                    nodes.push(Node::Literal(Value::Str(s)));
+                    expect_operand = false;
+                }
+                Token::Template(name) => {
+                    nodes.push(Node::Template(name));
+                    expect_operand = false;
+                }
+                Token::Ident(name) => match name.as_str() {
+                    "true" => {
+                        nodes.push(Node::Literal(Value::Bool(true)));
+                        expect_operand = false;
+                    }
+                    "false" => {
+                        nodes.push(Node::Literal(Value::Bool(false)));
+                        expect_operand = false;
+                    }
+                    "not" => operators.push(Pending::Not),
+                    "and" | "or" => {
+                        return Err(err(
+                            1,
+                            format!("the word '{name}' is out of place in the expression"),
+                        ))
+                    }
+                    _ => {
+                        nodes.push(Node::Variable(name));
+                        expect_operand = false;
+                    }
+                },
+                Token::Op(Op::Not) => operators.push(Pending::Not),
+                Token::Op(Op::Sub) => operators.push(Pending::Neg),
+                Token::LParen => {
+                    nesting += 1;
+                    if nesting > depth_limit {
+                        return Err(err(
+                            1,
+                            format!("the expression nests deeper than {depth_limit} levels"),
+                        ));
+                    }
+                    operators.push(Pending::Open);
+                }
+                other => return Err(err(1, format!("unexpected {}", other.describe()))),
+            }
+        } else {
+            let binary = match token {
+                Token::Op(Op::Not) => return Err(err(1, "unexpected negation after an operand")),
+                Token::Op(op) => Some(op),
+                Token::Ident(ref name) if name == "and" => Some(Op::And),
+                Token::Ident(ref name) if name == "or" => Some(Op::Or),
+                Token::RParen => {
+                    if nesting == 0 {
+                        return Err(err(1, "unexpected closing bracket"));
+                    }
+                    while let Some(top) = operators.pop() {
+                        if matches!(top, Pending::Open) {
+                            break;
+                        }
+                        apply_pending(top, &mut nodes)?;
+                    }
+                    nesting -= 1;
+                    None
+                }
+                other => {
+                    return Err(err(
+                        1,
+                        format!("unexpected {} after the expression", other.describe()),
+                    ))
+                }
+            };
+            if let Some(op) = binary {
+                let incoming = Pending::Binary(op);
+                while let Some(&top) = operators.last() {
+                    if precedence(top) < precedence(incoming) {
+                        break;
+                    }
+                    apply_pending(operators.pop().unwrap(), &mut nodes)?;
+                }
+                operators.push(incoming);
+                expect_operand = true;
+            }
+        }
+    }
+    if expect_operand {
+        return Err(err(1, "unexpected the end of the expression"));
+    }
+    while let Some(top) = operators.pop() {
+        apply_pending(top, &mut nodes)?;
+    }
+    if nodes.len() != 1 {
+        return Err(err(1, "the expression is malformed"));
+    }
+    Ok(nodes.pop().unwrap())
+}
 /// Replace every `{name}` template in a text with the value the variable
 /// table holds for it. A name with no entry fails with a reportable error;
 /// a brace that opens no template stays literal text.
 pub fn interpolate(text: &str, variables: &VariableTable) -> R<String> {
-    let mut out = String::with_capacity(text.len().min(MAX_STRING_LEN));
+    let max_string_len = limit(|p| p.string_len);
+    let mut out = String::with_capacity(text.len().min(max_string_len));
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -984,10 +1153,10 @@ pub fn interpolate(text: &str, variables: &VariableTable) -> R<String> {
         out.push(chars[i]);
         i += 1;
     }
-    if out.len() > MAX_STRING_LEN {
+    if out.len() > max_string_len {
         return Err(err(
             1,
-            format!("the substituted text exceeds the {MAX_STRING_LEN}-byte bound"),
+            format!("the substituted text exceeds the {max_string_len}-byte bound"),
         ));
     }
     Ok(out)
@@ -1039,22 +1208,28 @@ pub struct Playbook {
 impl Playbook {
     /// Parse a playbook. Every failure carries the line that caused it.
     pub fn parse(source: &str) -> R<Playbook> {
-        if source.len() > MAX_PLAYBOOK_BYTES {
+        let max_playbook_bytes = limit(|p| p.playbook_bytes);
+        let max_playbook_lines = limit(|p| p.playbook_lines);
+        let max_line_len = limit(|p| p.line_len);
+        if source.len() > max_playbook_bytes {
             return Err(err(
                 1,
-                format!("the playbook exceeds the {MAX_PLAYBOOK_BYTES}-byte bound"),
+                format!("the playbook exceeds the {max_playbook_bytes}-byte bound"),
             ));
         }
         let mut p = ParseState::default();
         for (index, raw) in source.lines().enumerate() {
             let line = index + 1;
-            if line > MAX_PLAYBOOK_LINES {
-                return Err(err(line, format!("the playbook exceeds {MAX_PLAYBOOK_LINES} lines")));
-            }
-            if raw.len() > MAX_LINE_LEN {
+            if line > max_playbook_lines {
                 return Err(err(
                     line,
-                    format!("the line exceeds the {MAX_LINE_LEN}-byte bound"),
+                    format!("the playbook exceeds {max_playbook_lines} lines"),
+                ));
+            }
+            if raw.len() > max_line_len {
+                return Err(err(
+                    line,
+                    format!("the line exceeds the {max_line_len}-byte bound"),
                 ));
             }
             let trimmed = raw.trim();
@@ -1126,6 +1301,8 @@ fn open_fence(p: &mut ParseState, line: usize, label: &str) -> R<()> {
 /// Handle one line inside an open fence: either it closes the fence, or it
 /// is collected for the block.
 fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
+    let max_triggers = limit(|p| p.triggers);
+    let max_actions = limit(|p| p.actions);
     if let Some(rest) = trimmed.strip_prefix("```") {
         if !rest.trim().is_empty() {
             return Err(err(
@@ -1142,11 +1319,8 @@ fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
         match kind {
             "trigger" => {
                 let trigger = build_trigger(open, &block)?;
-                if p.triggers.len() >= MAX_TRIGGERS {
-                    return Err(err(
-                        open,
-                        format!("more than {MAX_TRIGGERS} triggers"),
-                    ));
+                if p.triggers.len() >= max_triggers {
+                    return Err(err(open, format!("more than {max_triggers} triggers")));
                 }
                 p.last_trigger = Some(p.triggers.len());
                 p.triggers.push(trigger);
@@ -1156,20 +1330,14 @@ fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
                 match p.last_trigger {
                     Some(index) => {
                         let trigger = &mut p.triggers[index];
-                        if trigger.actions.len() + actions.len() > MAX_ACTIONS {
-                            return Err(err(
-                                open,
-                                format!("more than {MAX_ACTIONS} actions"),
-                            ));
+                        if trigger.actions.len() + actions.len() > max_actions {
+                            return Err(err(open, format!("more than {max_actions} actions")));
                         }
                         trigger.actions.extend(actions);
                     }
                     None => {
-                        if p.base_actions.len() + actions.len() > MAX_ACTIONS {
-                            return Err(err(
-                                open,
-                                format!("more than {MAX_ACTIONS} actions"),
-                            ));
+                        if p.base_actions.len() + actions.len() > max_actions {
+                            return Err(err(open, format!("more than {max_actions} actions")));
                         }
                         p.base_actions.extend(actions);
                     }
@@ -1188,6 +1356,7 @@ fn fence_line(p: &mut ParseState, line: usize, trimmed: &str) -> R<()> {
 
 /// Build one trigger from the lines of its block.
 fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
+    let max_name_len = limit(|p| p.name_len);
     let mut name: Option<String> = None;
     let mut when_source: Option<String> = None;
     let mut when_line = open;
@@ -1205,10 +1374,10 @@ fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
                 if value.is_empty() {
                     return Err(err(*line, "the trigger name is empty"));
                 }
-                if value.len() > MAX_NAME_LEN {
+                if value.len() > max_name_len {
                     return Err(err(
                         *line,
-                        format!("the trigger name exceeds the {MAX_NAME_LEN}-byte bound"),
+                        format!("the trigger name exceeds the {max_name_len}-byte bound"),
                     ));
                 }
                 name = Some(value.to_owned());
@@ -1226,13 +1395,15 @@ fn build_trigger(open: usize, block: &[(usize, String)]) -> R<Trigger> {
             other => {
                 return Err(err(
                     *line,
-                    format!("the unknown trigger key '{other}'; a trigger names a name and a condition"),
+                    format!(
+                        "the unknown trigger key '{other}'; a trigger names a name and a condition"
+                    ),
                 ))
             }
         }
     }
-    let when_source = when_source
-        .ok_or_else(|| err(open, "the trigger block states no condition"))?;
+    let when_source =
+        when_source.ok_or_else(|| err(open, "the trigger block states no condition"))?;
     let when = Expression::parse(&when_source)
         .map_err(|e| err(when_line, format!("the condition: {}", e.message)))?;
     Ok(Trigger {
@@ -1254,18 +1425,21 @@ fn build_actions(block: &[(usize, String)]) -> R<Vec<Action>> {
 
 /// Build one action: a command followed by key=value arguments.
 fn build_action(line: usize, text: &str) -> R<Action> {
+    let max_value_len = limit(|p| p.value_len);
     let tokens = split_action_tokens(line, text)?;
     if tokens.is_empty() {
         return Err(err(line, "the action line is empty"));
     }
     let command = tokens[0].clone();
-    validate_name(&command)
-        .map_err(|e| err(line, format!("the action command: {e}")))?;
+    validate_name(&command).map_err(|e| err(line, format!("the action command: {e}")))?;
     let mut arguments: Vec<(String, String)> = Vec::new();
     for token in &tokens[1..] {
-        let (key, value) = token
-            .split_once('=')
-            .ok_or_else(|| err(line, format!("the argument '{token}' is not a key=value pair")))?;
+        let (key, value) = token.split_once('=').ok_or_else(|| {
+            err(
+                line,
+                format!("the argument '{token}' is not a key=value pair"),
+            )
+        })?;
         let key = key.trim();
         if key.is_empty() {
             return Err(err(line, "an argument key is empty"));
@@ -1274,10 +1448,10 @@ fn build_action(line: usize, text: &str) -> R<Action> {
         if arguments.iter().any(|(k, _)| k == key) {
             return Err(err(line, format!("the argument '{key}' is given twice")));
         }
-        if value.len() > MAX_VALUE_LEN {
+        if value.len() > max_value_len {
             return Err(err(
                 line,
-                format!("the argument '{key}' exceeds the {MAX_VALUE_LEN}-byte bound"),
+                format!("the argument '{key}' exceeds the {max_value_len}-byte bound"),
             ));
         }
         arguments.push((key.to_owned(), value.to_owned()));
@@ -1318,10 +1492,7 @@ fn split_action_tokens(line: usize, text: &str) -> R<Vec<String>> {
                 None => {
                     if c == '"' || c == '\'' {
                         if !(current.is_empty() || current.ends_with('=')) {
-                            return Err(err(
-                                line,
-                                "a quote appears in the middle of an argument",
-                            ));
+                            return Err(err(line, "a quote appears in the middle of an argument"));
                         }
                         quote = Some(c);
                         i += 1;
@@ -1361,14 +1532,13 @@ fn split_row(trimmed: &str) -> Vec<String> {
 
 /// Check one separator cell: dashes, optionally with alignment colons.
 fn is_separator_cell(cell: &str) -> bool {
-    !cell.is_empty()
-        && cell.chars().all(|c| c == '-' || c == ':')
-        && cell.contains('-')
+    !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':') && cell.contains('-')
 }
 
 /// Turn a collected table into variables. The first row is the header, the
 /// second the separator and every row after it a name and a value.
 fn flush_table(p: &mut ParseState) -> R<()> {
+    let max_value_len = limit(|p| p.value_len);
     if p.table.is_empty() {
         return Ok(());
     }
@@ -1381,28 +1551,22 @@ fn flush_table(p: &mut ParseState) -> R<()> {
     }
     for (line, cells) in &rows {
         if cells.len() != 2 {
-            return Err(err(
-                *line,
-                "every table row carries exactly two columns",
-            ));
+            return Err(err(*line, "every table row carries exactly two columns"));
         }
     }
     for cell in &rows[1].1 {
         if !is_separator_cell(cell) {
-            return Err(err(
-                rows[1].0,
-                "the second table row is the separator row",
-            ));
+            return Err(err(rows[1].0, "the second table row is the separator row"));
         }
     }
     for (line, cells) in &rows[2..] {
         let name = cells[0].as_str();
         let value = cells[1].as_str();
         validate_name(name).map_err(|e| err(*line, format!("the table variable: {e}")))?;
-        if value.len() > MAX_VALUE_LEN {
+        if value.len() > max_value_len {
             return Err(err(
                 *line,
-                format!("the value of '{name}' exceeds the {MAX_VALUE_LEN}-byte bound"),
+                format!("the value of '{name}' exceeds the {max_value_len}-byte bound"),
             ));
         }
         p.variables
@@ -1415,14 +1579,15 @@ fn flush_table(p: &mut ParseState) -> R<()> {
 /// Take a heading. The first heading names the playbook; later headings are
 /// prose separators and are kept, unread.
 fn heading_line(p: &mut ParseState, line: usize, heading: &str) -> R<()> {
+    let max_name_len = limit(|p| p.name_len);
     let title = heading.trim();
     if title.is_empty() {
         return Err(err(line, "the heading is empty"));
     }
-    if title.len() > MAX_NAME_LEN {
+    if title.len() > max_name_len {
         return Err(err(
             line,
-            format!("the heading exceeds the {MAX_NAME_LEN}-byte bound"),
+            format!("the heading exceeds the {max_name_len}-byte bound"),
         ));
     }
     if p.name.is_none() {
@@ -1500,7 +1665,10 @@ pub fn run(
             Ok(other) => report.failures.push(ActionFailure {
                 line: trigger.line,
                 command: label,
-                error: format!("the condition is neither true nor false but {}", other.type_name()),
+                error: format!(
+                    "the condition is neither true nor false but {}",
+                    other.type_name()
+                ),
             }),
             Err(e) => report.failures.push(ActionFailure {
                 line: trigger.line,
@@ -1565,6 +1733,81 @@ fn run_block(
 mod tests {
     use super::*;
 
+    const TEST_VALUE_LEN: usize = 4096;
+    const TEST_PLAYBOOK_BYTES: usize = 1 << 20;
+    const TEST_PLAYBOOK_LINES: usize = 4096;
+    const TEST_LINE_LEN: usize = 8192;
+    const TEST_VARIABLES: usize = 64;
+    const TEST_EXPRESSION_LEN: usize = 4096;
+    const TEST_AST_DEPTH: usize = 32;
+
+    fn test_limits() -> PlaybookLimits {
+        PlaybookLimits {
+            playbook_bytes: Some(TEST_PLAYBOOK_BYTES),
+            playbook_lines: Some(TEST_PLAYBOOK_LINES),
+            line_len: Some(TEST_LINE_LEN),
+            variables: Some(TEST_VARIABLES),
+            value_len: Some(TEST_VALUE_LEN),
+            expression_len: Some(TEST_EXPRESSION_LEN),
+            ast_depth: Some(TEST_AST_DEPTH),
+            string_len: Some(65_536),
+            ..PlaybookLimits::default()
+        }
+    }
+
+    #[test]
+    fn default_policy_accepts_content_beyond_former_fixed_limits() {
+        let mut source = String::from("# Recording\n\n| Variable | Value |\n| --- | --- |\n");
+        for index in 0..128 {
+            source.push_str(&format!("| variable_{index} | {index} |\n"));
+        }
+        for _ in 0..4_200 {
+            source.push_str("A prose line.\n");
+        }
+        source.push_str("```trigger\nname: scene\nwhen: variable_127 == '127'\n```\n");
+        let parsed = Playbook::parse(&source).unwrap();
+        assert_eq!(parsed.variables.len(), 128);
+        assert_eq!(parsed.triggers.len(), 1);
+        assert_eq!(
+            parsed.triggers[0].when.eval(&parsed.variables).unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn deeply_nested_expression_uses_explicit_stacks() {
+        let source = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+        let expression = Expression::parse(&source).unwrap();
+        assert_eq!(
+            expression.eval(&VariableTable::new()).unwrap(),
+            Value::Num(1.0)
+        );
+        let unary = format!("{}true", "not ".repeat(10_000));
+        let expression = Expression::parse(&unary).unwrap();
+        assert_eq!(
+            expression.eval(&VariableTable::new()).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            expression.clone().eval(&VariableTable::new()).unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn json_limits_are_explicit_and_reject_invalid_settings() {
+        let limits = PlaybookLimits::from_json(&serde_json::json!({
+            "playbook_lines": 2,
+            "ast_depth": null
+        }))
+        .unwrap();
+        assert_eq!(limits.playbook_lines, Some(2));
+        assert_eq!(limits.ast_depth, None);
+        assert!(with_limits(&limits, || Playbook::parse("# x\nprose\nmore")).is_err());
+        assert!(PlaybookLimits::from_json(&serde_json::json!({"playbook_lines": -1})).is_err());
+        assert!(PlaybookLimits::from_json(&serde_json::json!({"unknown": 2})).is_err());
+    }
+
     /// A deterministic pseudo-random source, so a fuzz failure is always
     /// reproducible from its seed.
     struct Rng(u64);
@@ -1624,9 +1867,7 @@ mod tests {
         // across types is an error.
         assert_eq!(eval("1 == true", &empty), Value::Bool(false));
         assert_eq!(eval("1 != true", &empty), Value::Bool(true));
-        let mixed = Expression::parse("'a' < 1")
-            .unwrap()
-            .eval(&empty);
+        let mixed = Expression::parse("'a' < 1").unwrap().eval(&empty);
         assert!(mixed.is_err());
     }
 
@@ -1658,30 +1899,36 @@ mod tests {
             eval("{scene} == \"living-room\"", &variables),
             Value::Bool(true)
         );
-        assert_eq!(eval("scene", &variables), Value::Str("living-room".to_string()));
-        assert_eq!(eval("capture.running == false", &variables), Value::Bool(true));
+        assert_eq!(
+            eval("scene", &variables),
+            Value::Str("living-room".to_string())
+        );
+        assert_eq!(
+            eval("capture.running == false", &variables),
+            Value::Bool(true)
+        );
         assert_eq!(eval("count + 1", &variables), Value::Num(4.0));
-        let unknown = Expression::parse("{missing}")
-            .unwrap()
-            .eval(&variables);
+        let unknown = Expression::parse("{missing}").unwrap().eval(&variables);
         assert!(unknown.is_err());
     }
 
     #[test]
     fn string_joins_stay_within_the_bound() {
-        let long = "x".repeat(MAX_VALUE_LEN);
-        let mut variables = VariableTable::new();
-        variables.insert("v", Value::Str(long.clone())).unwrap();
-        // Sixteen copies of the largest allowed value stay inside the bound;
-        // one more copy crosses it.
-        let within = format!("{}v", "v + ".repeat(15));
-        let joined = eval(&within, &variables);
-        assert_eq!(joined, Value::Str(long.repeat(16)));
-        let beyond = format!("{}v", "v + ".repeat(16));
-        assert!(Expression::parse(&beyond)
-            .unwrap()
-            .eval(&variables)
-            .is_err());
+        with_limits(&test_limits(), || {
+            let long = "x".repeat(TEST_VALUE_LEN);
+            let mut variables = VariableTable::new();
+            variables.insert("v", Value::Str(long.clone())).unwrap();
+            // Sixteen copies of the largest allowed value stay inside the bound;
+            // one more copy crosses it.
+            let within = format!("{}v", "v + ".repeat(15));
+            let joined = eval(&within, &variables);
+            assert_eq!(joined, Value::Str(long.repeat(16)));
+            let beyond = format!("{}v", "v + ".repeat(16));
+            assert!(Expression::parse(&beyond)
+                .unwrap()
+                .eval(&variables)
+                .is_err());
+        });
     }
 
     #[test]
@@ -1691,7 +1938,10 @@ mod tests {
             interpolate("scene={scene}", &variables).unwrap(),
             "scene=studio"
         );
-        assert_eq!(interpolate("no templates here", &variables).unwrap(), "no templates here");
+        assert_eq!(
+            interpolate("no templates here", &variables).unwrap(),
+            "no templates here"
+        );
         assert!(interpolate("scene={missing}", &variables).is_err());
     }
 
@@ -1724,7 +1974,10 @@ replay_save duration_seconds=90
         assert_eq!(playbook.triggers.len(), 1);
         assert_eq!(playbook.triggers[0].name.as_deref(), Some("movie-night"));
         assert_eq!(playbook.triggers[0].actions.len(), 4);
-        assert_eq!(playbook.triggers[0].actions[1].arguments[0], ("scene".to_string(), "{scene}".to_string()));
+        assert_eq!(
+            playbook.triggers[0].actions[1].arguments[0],
+            ("scene".to_string(), "{scene}".to_string())
+        );
         assert!(playbook.base_actions.is_empty());
         assert_eq!(
             playbook.variables.get("scene"),
@@ -1781,7 +2034,8 @@ capture_start
         assert_eq!(e.line, 5);
 
         // A table row with the wrong number of columns.
-        let e = Playbook::parse("# x\n\n| a | b | c |\n| --- | --- | --- |\n| a | b |\n").unwrap_err();
+        let e =
+            Playbook::parse("# x\n\n| a | b | c |\n| --- | --- | --- |\n| a | b |\n").unwrap_err();
         assert_eq!(e.line, 3);
 
         // A separator row that is not a separator.
@@ -1793,7 +2047,10 @@ capture_start
         assert_eq!(e.line, 4);
 
         // A duplicate argument key.
-        let e = Playbook::parse("# x\n\n```action\nreplay_save duration_seconds=1 duration_seconds=2\n```\n").unwrap_err();
+        let e = Playbook::parse(
+            "# x\n\n```action\nreplay_save duration_seconds=1 duration_seconds=2\n```\n",
+        )
+        .unwrap_err();
         assert_eq!(e.line, 4);
 
         // A malformed expression inside a condition names the condition line.
@@ -1803,64 +2060,72 @@ capture_start
 
     #[test]
     fn oversized_playbooks_are_refused_at_every_bound() {
-        // More bytes than the file bound, inside the line and count bounds.
-        let mut big = String::from("# x\n");
-        while big.len() <= MAX_PLAYBOOK_BYTES {
-            big.push_str("x\n");
-        }
-        assert!(big.len() > MAX_PLAYBOOK_BYTES);
-        let e = Playbook::parse(&big).unwrap_err();
-        assert!(e.message.contains("byte bound"), "{}", e.message);
+        with_limits(&test_limits(), || {
+            // More bytes than the file bound, inside the line and count bounds.
+            let mut big = String::from("# x\n");
+            while big.len() <= TEST_PLAYBOOK_BYTES {
+                big.push_str("x\n");
+            }
+            assert!(big.len() > TEST_PLAYBOOK_BYTES);
+            let e = Playbook::parse(&big).unwrap_err();
+            assert!(e.message.contains("byte bound"), "{}", e.message);
 
-        // More lines than the line bound.
-        let many = format!("{}\n", "x\n".repeat(MAX_PLAYBOOK_LINES + 1));
-        let e = Playbook::parse(&many).unwrap_err();
-        assert!(e.message.contains("lines"), "{}", e.message);
+            // More lines than the line bound.
+            let many = format!("{}\n", "x\n".repeat(TEST_PLAYBOOK_LINES + 1));
+            let e = Playbook::parse(&many).unwrap_err();
+            assert!(e.message.contains("lines"), "{}", e.message);
 
-        // One line longer than the line bound.
-        let long_line = format!("# {}\n", "y".repeat(MAX_LINE_LEN + 1));
-        let e = Playbook::parse(&long_line).unwrap_err();
-        assert!(e.message.contains("line exceeds"), "{}", e.message);
+            // One line longer than the line bound.
+            let long_line = format!("# {}\n", "y".repeat(TEST_LINE_LEN + 1));
+            let e = Playbook::parse(&long_line).unwrap_err();
+            assert!(e.message.contains("line exceeds"), "{}", e.message);
 
-        // More variables than the variable bound.
-        let mut many_variables = String::from("# x\n\n| Variable | Value |\n| --- | --- |\n");
-        for i in 0..=MAX_VARIABLES {
-            many_variables.push_str(&format!("| v{i} | {i} |\n"));
-        }
-        let e = Playbook::parse(&many_variables).unwrap_err();
-        assert!(e.message.contains("variables"), "{}", e.message);
+            // More variables than the variable bound.
+            let mut many_variables = String::from("# x\n\n| Variable | Value |\n| --- | --- |\n");
+            for i in 0..=TEST_VARIABLES {
+                many_variables.push_str(&format!("| v{i} | {i} |\n"));
+            }
+            let e = Playbook::parse(&many_variables).unwrap_err();
+            assert!(e.message.contains("variables"), "{}", e.message);
+        });
     }
 
     #[test]
     fn expression_bounds_refuse_oversized_and_deep_input() {
-        // An expression longer than the source bound.
-        let long = format!("{}1", "1 + ".repeat(MAX_EXPRESSION_LEN / 4));
-        assert!(long.len() > MAX_EXPRESSION_LEN);
-        let e = Expression::parse(&long).unwrap_err();
-        assert!(e.message.contains("byte bound"), "{}", e.message);
+        with_limits(&test_limits(), || {
+            // An expression longer than the source bound.
+            let long = format!("{}1", "1 + ".repeat(TEST_EXPRESSION_LEN / 4));
+            assert!(long.len() > TEST_EXPRESSION_LEN);
+            let e = Expression::parse(&long).unwrap_err();
+            assert!(e.message.contains("byte bound"), "{}", e.message);
 
-        // Nesting deeper than the depth bound is refused, not crashed on.
-        let deep = format!("{}1{}", "(".repeat(MAX_AST_DEPTH + 8), ")".repeat(MAX_AST_DEPTH + 8));
-        let e = Expression::parse(&deep).unwrap_err();
-        assert!(e.message.contains("deeper"), "{}", e.message);
-        // Every paren level costs one parser frame and the outermost frame
-        // counts too, so one level short of the bound sits exactly at it.
-        let at_bound = format!(
-            "{}1{}",
-            "(".repeat(MAX_AST_DEPTH - 1),
-            ")".repeat(MAX_AST_DEPTH - 1)
-        );
-        assert_eq!(
-            Expression::parse(&at_bound)
-                .unwrap()
-                .eval(&VariableTable::new())
-                .unwrap(),
-            Value::Num(1.0)
-        );
+            // Nesting deeper than the depth bound is refused, not crashed on.
+            let deep = format!(
+                "{}1{}",
+                "(".repeat(TEST_AST_DEPTH + 8),
+                ")".repeat(TEST_AST_DEPTH + 8)
+            );
+            let e = Expression::parse(&deep).unwrap_err();
+            assert!(e.message.contains("deeper"), "{}", e.message);
+            // Every paren level costs one parser frame and the outermost frame
+            // counts too, so one level short of the bound sits exactly at it.
+            let at_bound = format!(
+                "{}1{}",
+                "(".repeat(TEST_AST_DEPTH - 1),
+                ")".repeat(TEST_AST_DEPTH - 1)
+            );
+            assert_eq!(
+                Expression::parse(&at_bound)
+                    .unwrap()
+                    .eval(&VariableTable::new())
+                    .unwrap(),
+                Value::Num(1.0)
+            );
 
-        // An unclosed template and an unclosed string are refused.
-        assert!(Expression::parse("{scene").is_err());
-        assert!(Expression::parse("'text").is_err());
+            // An unclosed template and an unclosed string are refused.
+            assert!(Expression::parse("{scene").is_err());
+            assert!(Expression::parse("'text").is_err());
+        });
     }
 
     #[test]
@@ -1877,9 +2142,39 @@ capture_start
     #[test]
     fn random_expression_soup_never_panics_and_stays_deterministic() {
         const POOL: &[&str] = &[
-            "and", "or", "not", "true", "false", "(", ")", "{", "}", "==", "!=", "<=", ">=",
-            "<", ">", "+", "-", "*", "/", "%", "&&", "||", "!", "1", "2.5", "'x'", "\"y\"",
-            "scene", "capture.running", " ", "_v", "0", "abc",
+            "and",
+            "or",
+            "not",
+            "true",
+            "false",
+            "(",
+            ")",
+            "{",
+            "}",
+            "==",
+            "!=",
+            "<=",
+            ">=",
+            "<",
+            ">",
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "&&",
+            "||",
+            "!",
+            "1",
+            "2.5",
+            "'x'",
+            "\"y\"",
+            "scene",
+            "capture.running",
+            " ",
+            "_v",
+            "0",
+            "abc",
         ];
         let variables = table_with(&[
             ("scene", Value::Str("s".to_string())),
@@ -1893,11 +2188,15 @@ capture_start
             for _ in 0..count {
                 source.push_str(POOL[rng.below(POOL.len())]);
             }
-            if source.len() > MAX_EXPRESSION_LEN {
+            if source.len() > TEST_EXPRESSION_LEN {
                 continue;
             }
-            let first = Expression::parse(&source).ok().map(|e| e.eval(&variables).is_ok());
-            let second = Expression::parse(&source).ok().map(|e| e.eval(&variables).is_ok());
+            let first = Expression::parse(&source)
+                .ok()
+                .map(|e| e.eval(&variables).is_ok());
+            let second = Expression::parse(&source)
+                .ok()
+                .map(|e| e.eval(&variables).is_ok());
             assert_eq!(first, second, "nondeterministic result for {source:?}");
         }
     }
@@ -1905,9 +2204,26 @@ capture_start
     #[test]
     fn random_playbook_soup_never_panics() {
         const POOL: &[&str] = &[
-            "#", "##", "```", "```trigger", "```action", "|", "| --- |", "name: x", "when: true",
-            "capture_start", "scene_switch scene=\"a\"", "text prose", "", "  ", "# comment",
-            "| a | b |", "| a | b | c |", "when:", "name:", "```rust",
+            "#",
+            "##",
+            "```",
+            "```trigger",
+            "```action",
+            "|",
+            "| --- |",
+            "name: x",
+            "when: true",
+            "capture_start",
+            "scene_switch scene=\"a\"",
+            "text prose",
+            "",
+            "  ",
+            "# comment",
+            "| a | b |",
+            "| a | b | c |",
+            "when:",
+            "name:",
+            "```rust",
         ];
         let mut rng = Rng(0xc0ffee_0000_0002);
         for _ in 0..4000 {
@@ -1987,7 +2303,13 @@ replay_save duration_seconds=30
         assert_eq!(report.triggers_fired, vec!["yes".to_string()]);
         assert_eq!(report.actions_run, 2);
         assert!(report.failures.is_empty());
-        assert_eq!(recorder.ran(), vec!["capture_start(0)".to_string(), "capture_stop(0)".to_string()]);
+        assert_eq!(
+            recorder.ran(),
+            vec![
+                "capture_start(0)".to_string(),
+                "capture_stop(0)".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -2019,11 +2341,17 @@ replay_save duration_seconds=30
         let recorder = Recorder::new(&["capture_stop"]);
         let report = run(&playbook, &VariableTable::new(), &recorder).unwrap();
         // The first block stops at capture_stop; the second trigger still runs.
-        assert_eq!(report.triggers_fired, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(
+            report.triggers_fired,
+            vec!["first".to_string(), "second".to_string()]
+        );
         assert_eq!(report.actions_run, 2);
         assert_eq!(report.failures.len(), 1);
         assert_eq!(report.failures[0].command, "capture_stop");
-        assert_eq!(recorder.ran(), vec!["capture_start(0)".to_string(), "replay_save(1)".to_string()]);
+        assert_eq!(
+            recorder.ran(),
+            vec!["capture_start(0)".to_string(), "replay_save(1)".to_string()]
+        );
     }
 
     #[test]
@@ -2045,7 +2373,9 @@ capture_start
 ";
         let playbook = Playbook::parse(source).unwrap();
         let mut state = VariableTable::new();
-        state.insert("scene", Value::Str("from-state".to_string())).unwrap();
+        state
+            .insert("scene", Value::Str("from-state".to_string()))
+            .unwrap();
         let recorder = Recorder::new(&[]);
         let report = run(&playbook, &state, &recorder).unwrap();
         assert_eq!(report.triggers_fired.len(), 1);

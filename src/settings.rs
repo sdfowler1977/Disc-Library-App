@@ -163,6 +163,43 @@ fn promote_audio(engine: &mut EngineSettings, extra: &ExtraSettings) {
     }
 }
 
+/// Apply only persisted choices. Unset registry defaults must not override
+/// existing capture preferences or adjustments made in the interface.
+pub fn apply_studio(
+    engine: &mut EngineSettings,
+    registry: &disc_library::settings_registry::SettingsRegistry,
+) -> Result<(), String> {
+    use disc_library::settings_registry::{Origin, SettingValue};
+    use super::config::EncoderPreference;
+    let studio = &mut engine.studio;
+    for descriptor in registry.descriptors() {
+        let key = descriptor.key;
+        if !key.starts_with("cap.") { continue }
+        let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
+        if !matches!(origin, Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession) {continue}
+        let pixels_or_rate = |n:i64| u32::try_from(n).map_err(|_|format!("studio.json: {key} exceeds the encoder field range"));
+        match (key, value) {
+            ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(v)?,
+            ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(v)?,
+            ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(v)?,
+            ("cap.pro.audio_kbps", SettingValue::Int(v)) => studio.audio_bitrate_kbps = pixels_or_rate(v)?,
+            ("cap.pro.output_height", SettingValue::Int(v)) => studio.output_height = pixels_or_rate(v)?,
+            ("cap.pro.upscale_height", SettingValue::Int(v)) => studio.upscale_target = (v != 0).then_some(pixels_or_rate(v)?),
+            ("cap.pro.encoder", SettingValue::Text(v)) => studio.encoder = match v.as_str() {
+                "software" => EncoderPreference::Software,
+                "hardware" => EncoderPreference::Hardware,
+                _ => EncoderPreference::Auto,
+            },
+            ("cap.pro.record", SettingValue::Bool(v)) => studio.record = v,
+            ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
+            ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
+            ("cap.pro.mic_effects", SettingValue::Bool(v)) => studio.mic_effects = v,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Apply the command line and the environment over the stored values.
 ///
 /// These are the two top layers: when one is present it replaces whatever the

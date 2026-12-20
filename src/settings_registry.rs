@@ -725,7 +725,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
 /// profile or an override may hold a different value, and the built-in
 /// default stays the value every layer above it falls back to.
 pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
-    vec![
+    let mut entries = vec![
         // The registry itself.
         descriptor(
             MODE_KEY,
@@ -1427,7 +1427,9 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
-    ]
+    ];
+    studio_entries(&mut entries);
+    entries
 }
 
 /// The values each mode starts from. A preset sits above a saved profile and
@@ -2231,7 +2233,7 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
 }
 
 /// The JSON one setting is described by.
-fn view_to_json(view: &SettingView) -> Value {
+pub fn view_to_json(view: &SettingView) -> Value {
     json!({
         "key": view.key,
         "label": view.label,
@@ -2321,4 +2323,211 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
 /// The answer to a request that was refused.
 fn rpc_error(reason: &str) -> String {
     json!({"ok": false, "error": reason}).to_string()
+}
+
+// Each command accepts the same JSON object locally and over the bridge.
+// A saved partial object supplies defaults. Explicit request fields win.
+pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    (
+        "timeline_edl",
+        "WAV timeline cuts (text, fps, denominator)",
+        r#"{"fps":25,"denominator":1}"#,
+    ),
+    (
+        "video_filters",
+        "PPM sharpening (amount, radius, threshold)",
+        r#"{"amount":1,"radius":1,"threshold":0}"#,
+    ),
+    ("capture_playbooks", "WAV playbook actions (text)", "{}"),
+    ("transport_srt", "SRT send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
+    (
+        "multicam_sync",
+        "WAV synchronization (second, max_lag, window, min_overlap)",
+        "{}",
+    ),
+    (
+        "studio_audio_mixer",
+        "WAV mixing (gain_db, eq_bands)",
+        r#"{}"#,
+    ),
+    ("hotkey_macros", "WAV shortcut actions (stroke, bindings)", "{}"),
+    (
+        "proxy_smartrender",
+        "WAV proxy interval (frame, source_rate, proxy_rate, source_den, proxy_den)",
+        r#"{"source_rate":30,"proxy_rate":25,"source_den":1,"proxy_den":1}"#,
+    ),
+    (
+        "time_remap",
+        "WAV time mapping (speed)",
+        r#"{"speed":1}"#,
+    ),
+    (
+        "keyframe_motion",
+        "PPM rotation (degrees)",
+        r#"{"degrees":0}"#,
+    ),
+    (
+        "interchange_atoms",
+        "MP4 pixel aspect ratio (horizontal, vertical)",
+        r#"{"horizontal":1,"vertical":1}"#,
+    ),
+    ("media_organizer", "WAV title and track metadata", "{}"),
+    (
+        "scene_transitions",
+        "WAV crossfade (second, shape, duration_seconds)",
+        r#"{"shape":"equal_power"}"#,
+    ),
+    (
+        "mixer_widgets",
+        "WAV gain, EQ and loudness measurement",
+        r#"{}"#,
+    ),
+    (
+        "motion_graphics",
+        "PPM composition (template)",
+        "{}",
+    ),
+    (
+        "audio_restoration",
+        "WAV restoration",
+        r#"{}"#,
+    ),
+    (
+        "render_queue",
+        "Render queue (action render, submit, run, status or cancel; id, workers, height, bitrate_kbps)",
+        r#"{}"#,
+    ),
+];
+
+fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    for (key, label, value, rule) in [
+        (
+            "render.workers",
+            "Render workers",
+            std::thread::available_parallelism().map_or(1, |n| n.get() as i64),
+            Rule::Positive,
+        ),
+        (
+            "render.height",
+            "Output height (zero for source)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "render.bitrate_kbps",
+            "Video bitrate in kbps",
+            6000,
+            Rule::Positive,
+        ),
+        (
+            "srt.latency_ms",
+            "Transfer latency in milliseconds",
+            200,
+            Rule::Positive,
+        ),
+        ("srt.mtu", "Datagram bytes", 1400, Rule::Positive),
+        (
+            "srt.window_packets",
+            "Send window in packets",
+            256,
+            Rule::Positive,
+        ),
+        (
+            "srt.timeout_ms",
+            "Transfer timeout in milliseconds",
+            30000,
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, rule) in [
+        ("srt.bind", "Local socket address", Rule::Text),
+        ("srt.peer", "Remote socket address", Rule::Text),
+        (
+            "srt.role",
+            "Connection role",
+            Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "studio.track_page",
+        "Tracks per status page",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(256),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    for &(key, label, defaults) in OPERATIONS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(defaults.into()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value) in [
+        (
+            "studio.audio_tracks",
+            "Mixer tracks (zero for automatic)",
+            0,
+        ),
+        (
+            "studio.playbook_listing",
+            "Playbooks per listing (zero for all)",
+            0,
+        ),
+        (
+            "studio.event_history",
+            "Retained events (zero for all)",
+            256,
+        ),
+        (
+            "studio.replay_min_seconds",
+            "Minimum replay seconds (zero for none)",
+            0,
+        ),
+        (
+            "studio.replay_max_seconds",
+            "Maximum replay seconds (zero for none)",
+            0,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
 }

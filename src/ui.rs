@@ -23,6 +23,7 @@ enum Page {
     Preview,
     Capture,
     Settings,
+    Operations,
 }
 #[derive(Default)]
 struct Hit {
@@ -85,6 +86,7 @@ struct App {
     adv_open: bool,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    operation: OperationPanel,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -145,6 +147,7 @@ impl App {
             cap_editing: String::new(),
             adv_open: false,
             serve: None,
+            operation: OperationPanel::default(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -419,8 +422,13 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
-        let Some(i) = self.index() else { return };
-        let path = self.jobs[i].playable();
+        let path = if self.operation.previewing {
+            let Some(path) = self.operation.preview.clone() else {return};
+            path
+        } else {
+            let Some(i) = self.index() else {return};
+            self.jobs[i].playable()
+        };
         self.prev_error.clear();
         self.viewport.clear();
         self.paused = false;
@@ -428,16 +436,7 @@ impl App {
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
-        self.viewport
-            .set_display_settings(crate::dazzle_viewport::surface_settings());
-        if let Ok(profile) = crate::media_pipeline::profile::profile(&path) {
-            if let Some(source) = crate::unified_pipeline::source_picture_settings(&profile) {
-                self.viewport.set_source_settings(source);
-            }
-        }
-        // The desktop is made of several displays and each of them carries
-        // its own density, so the picture is placed on every one of them.
-        self.viewport.set_displays(Self::display_targets());
+        self.viewport.configure_preview(&path, Self::display_targets());
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -625,7 +624,7 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture);
+        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -633,6 +632,7 @@ impl App {
             Page::Preview => design::PAGE_PREVIEW,
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
+            Page::Operations => design::PAGE_OPERATIONS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -644,6 +644,7 @@ impl App {
         self.btn(c,361,24,92,38,"lib:open","Library",2);
         self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
         self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
+        if right >= 790 { self.btn(c, right - 120, 24, 110, 38, "operations_page", "Operations", if self.page==Page::Operations{2}else{0}); }
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -651,7 +652,7 @@ impl App {
             let b = self.edit.data();
             a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
         };
-        if right>=610{c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
+        if right>=610 && right<790 {c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
         c.txt(
             right - 101,
             32,
@@ -997,6 +998,8 @@ impl App {
         }
         if self.page == Page::Settings {
             self.draw_settings_tab(c, w, h);
+        } else if self.page == Page::Operations {
+            self.draw_operations_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
         }
@@ -1024,6 +1027,7 @@ impl App {
 include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
+include!("ui_operation_tab.rs");
 include!("ui_capture_tab.rs");
 include!("events.rs");
 
