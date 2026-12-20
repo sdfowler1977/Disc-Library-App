@@ -3,6 +3,12 @@ use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
 use std::path::Path;
 
+mod asf;
+mod bink;
+mod dv;
+mod smacker;
+pub(crate) mod hevc;
+
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes(
         data.get(at..at + 2)
@@ -181,7 +187,10 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         .position(|s| s.kind == *b"vids")
         .ok_or("AVI has no video stream")?;
     let video = &streams[video_index];
-    if video.handler != [0; 4] && video.handler != *b"DIB " {
+    let mpeg2 = matches!(&video.handler, b"MPG2" | b"mpg2" | b"MPEG");
+    let digital_video = matches!(&video.handler, b"dvsd" | b"DVSD" | b"dv25" | b"DV25");
+    let avc = matches!(&video.handler, b"H264" | b"h264" | b"AVC1" | b"avc1");
+    if !mpeg2 && !digital_video && !avc && video.handler != [0; 4] && video.handler != *b"DIB " {
         return Err(format!(
             "Unsupported AVI video codec {}",
             String::from_utf8_lossy(&video.handler)
@@ -190,37 +199,74 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
     if video.format.len() < 40 {
         return Err("Truncated AVI bitmap header".into());
     }
-    let width = u32le(&video.format, 4)? as usize;
+    let mut width = u32le(&video.format, 4)? as usize;
     let raw_height = u32le(&video.format, 8)? as i32;
-    let height = raw_height.unsigned_abs() as usize;
+    let mut height = raw_height.unsigned_abs() as usize;
     let depth = u16le(&video.format, 14)?;
-    if width == 0 || height == 0 || !matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0 {
+    if width == 0 || height == 0 || (!mpeg2 && !digital_video && !avc && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0)) {
         return Err("Unsupported AVI bitmap format".into());
     }
     if video.scale == 0 || video.rate == 0 {
         return Err("Invalid AVI frame rate".into());
     }
-    let audio_index = streams.iter().position(|s| s.kind == *b"auds");
-    let mut audio_bytes = Vec::new();
+    let mut audio_bytes = vec![Vec::new(); streams.len()];
+    let mut audio_packets = vec![Vec::new(); streams.len()];
     let mut frames = Vec::new();
+    let mut avc_decoder = if avc {
+        let header_len = u32le(&video.format, 0)? as usize;
+        let config = video.format.get(header_len..).ok_or("AVI AVC configuration offset exceeds stream format")?;
+        Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(config)?)
+    } else { None };
+    let mut compressed_video = Vec::new();
     let movi = movie.ok_or("AVI has no movie data")?;
     chunks(movi, 0, movi.len(), |tag, payload| {
         let index = std::str::from_utf8(&tag[..2])
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
-        if index == Some(video_index) && (&tag[2..] == b"db" || &tag[2..] == b"dc") {
-            frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?);
+        if index == Some(video_index) && (if digital_video { &tag[2..] == b"dc" } else { &tag[2..] == b"db" || &tag[2..] == b"dc" }) {
+            if mpeg2 || digital_video { compressed_video.extend_from_slice(payload); }
+            else if let Some(decoder) = avc_decoder.as_mut() {
+                let picture = decoder.decode_avcc_sample(payload)?;
+                if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+            } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
         }
-        if index == audio_index && &tag[2..] == b"wb" {
-            audio_bytes.extend_from_slice(payload);
+        if &tag[2..] == b"wb" {
+            if let Some(index) = index.filter(|&index| streams.get(index).is_some_and(|s| s.kind == *b"auds")) {
+                audio_bytes[index].extend_from_slice(payload);
+                audio_packets[index].push(payload.to_vec());
+            }
         }
         Ok(())
     })?;
+    if mpeg2 {
+        let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+        decoder.push(&compressed_video);
+        decoder.finish();
+        loop {
+            let pictures = decoder.next_pictures()?;
+            if pictures.is_empty() { break; }
+            for picture in pictures {
+                if (picture.width, picture.height) != (width, height) { return Err("AVI MPEG-2 picture dimensions change".into()); }
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.cb, &picture.cr, width, height)?);
+            }
+        }
+    }
+    let mut embedded_audio = Vec::new();
+    if digital_video {
+        let decoded = dv::decode(&compressed_video)?;
+        width = decoded.width;
+        height = decoded.height;
+        frames = decoded.frames;
+        embedded_audio = decoded.audio;
+    }
     if frames.is_empty() {
         return Err("AVI contains no decodable frames".into());
     }
-    let audio = if let Some(index) = audio_index {
-        let format = &streams[index].format;
+    let mut audio = Vec::new();
+    for (index, track) in streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds") {
+        if audio_bytes[index].is_empty() { continue; }
+        let format = &track.format;
         if format.len() < 16 {
             return Err("Truncated AVI audio format".into());
         }
@@ -231,14 +277,26 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         if channels == 0 || rate == 0 {
             return Err("Invalid AVI audio format".into());
         }
-        let samples = pcm_samples(&audio_bytes, codec, bits)?;
+        let samples = match codec {
+            0x00ff => crate::media_pipeline::decode_audio(&audio_packets[index], channels)?,
+            0x2000 => {
+                let decoded = crate::media_pipeline::ac3::decode_pcm(&audio_bytes[index])?;
+                if decoded.sample_rate != rate || decoded.channels != channels { return Err("AVI AC-3 audio format disagrees with stream header".into()); }
+                let count = decoded.planes.first().map_or(0, Vec::len);
+                let mut pcm = Vec::with_capacity(count * channels);
+                for frame in 0..count { for plane in &decoded.planes { pcm.push(f32::from(plane[frame]) / 32768.0); } }
+                pcm
+            }
+            _ => pcm_samples(&audio_bytes[index], codec, bits)?,
+        };
         if samples.len() % channels != 0 {
             return Err("AVI audio channel alignment mismatch".into());
         }
-        Some(Soundtrack::new(rate, channels, samples))
-    } else {
-        None
-    };
+        let mut sound = Soundtrack::new(rate, channels, samples);
+        sound.name = format!("Sound {}", index + 1);
+        audio.push(sound);
+    }
+    audio.extend(embedded_audio);
     Ok(Clip {
         width,
         height,
@@ -410,7 +468,7 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         height,
         fps,
         frames,
-        audio,
+        audio: audio.into_iter().collect(),
     })
 }
 
@@ -552,9 +610,11 @@ struct MkvTrack {
     rate: u32,
     depth: u64,
     default_duration: u64,
+    language: [u8; 3],
+    name: String,
 }
 fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
-    let mut t = MkvTrack::default();
+    let mut t = MkvTrack { language: *b"eng", ..MkvTrack::default() };
     elements(data, 0, data.len(), |id, p| {
         match id {
             0xD7 => t.number = ebml_uint(p)?,
@@ -566,6 +626,12 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
             }
             0x63A2 => t.private = p.to_vec(),
             0x23E383 => t.default_duration = ebml_uint(p)?,
+            0x22B59C => {
+                if p.len() == 3 && p.iter().all(u8::is_ascii_lowercase) {
+                    t.language.copy_from_slice(p);
+                }
+            }
+            0x536E => t.name = std::str::from_utf8(p).map_err(|_| "Invalid Matroska track name")?.to_owned(),
             0xE0 => elements(p, 0, p.len(), |id, value| {
                 match id {
                     0xB0 => t.width = ebml_uint(value)? as usize,
@@ -605,10 +671,11 @@ fn append_mkv_block(
     duration: Option<u64>,
     default_frame_ticks: Option<u64>,
     video_number: u64,
-    audio_number: Option<u64>,
-    decoder: &mut crate::media_pipeline::h264::BaselineH264Decoder,
+    audio_numbers: &[u64],
+    decoder: &mut Option<crate::media_pipeline::h264::BaselineH264Decoder>,
     frames: &mut Vec<Vec<u8>>,
-    samples: &mut Vec<Vec<u8>>,
+    video_samples: &mut Vec<Vec<u8>>,
+    samples: &mut [Vec<Vec<u8>>],
     ticks: &mut Vec<i64>,
     shape: &mut Option<(usize, usize)>,
 ) -> Result<(), String> {
@@ -625,19 +692,19 @@ fn append_mkv_block(
             return Err("Laced video block has no frame duration".into());
         }
         for (index, body) in parts.iter().enumerate() {
-            let frame = decoder.decode_avcc_sample(body)?;
-            let dimensions = (frame.width, frame.height);
-            if shape.is_some_and(|previous| previous != dimensions) {
-                return Err("Matroska picture dimensions change".into());
+            if let Some(decoder) = decoder.as_mut() {
+                let frame = decoder.decode_avcc_sample(body)?;
+                let dimensions = (frame.width, frame.height);
+                if shape.is_some_and(|previous| previous != dimensions) {
+                    return Err("Matroska picture dimensions change".into());
+                }
+                *shape = Some(dimensions);
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &frame.y, &frame.u, &frame.v, frame.width, frame.height,
+                )?);
+            } else {
+                video_samples.push(body.to_vec());
             }
-            *shape = Some(dimensions);
-            frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
-                &frame.y,
-                &frame.u,
-                &frame.v,
-                frame.width,
-                frame.height,
-            )?);
             let offset = duration
                 .unwrap_or(0)
                 .checked_mul(index as u64)
@@ -649,9 +716,9 @@ fn append_mkv_block(
                     .ok_or("Matroska timestamp overflow")?,
             );
         }
-    } else if audio_number == Some(number) {
+    } else if let Some(index) = audio_numbers.iter().position(|&n| n == number) {
         for body in parts {
-            samples.push(body.to_vec());
+            samples[index].push(body.to_vec());
         }
     }
     Ok(())
@@ -689,12 +756,12 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
         .iter()
         .find(|t| t.kind == 1)
         .ok_or("Matroska has no video track")?;
-    if video.codec != "V_MPEG4/ISO/AVC" {
+    if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
         return Err(format!("Unsupported Matroska video codec {}", video.codec));
     }
-    let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?;
-    let audio = tracks.iter().find(|t| t.kind == 2);
-    if let Some(track) = audio {
+    let mut decoder = if video.codec == "V_MPEG4/ISO/AVC" { Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?) } else { None };
+    let audio: Vec<_> = tracks.iter().filter(|t| t.kind == 2).collect();
+    for track in &audio {
         if !matches!(
             track.codec.as_str(),
             "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AAC" | "A_AC3"
@@ -703,8 +770,9 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
         }
     }
     let mut frames = Vec::new();
-    let mut samples = Vec::new();
-    let mut pcm = Vec::new();
+    let mut video_samples = Vec::new();
+    let audio_numbers: Vec<_> = audio.iter().map(|t| t.number).collect();
+    let mut samples = vec![Vec::new(); audio.len()];
     let mut ticks = Vec::new();
     let mut shape = None;
     for cluster in clusters {
@@ -722,9 +790,10 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
                         .then(|| video.default_duration / scale)
                         .filter(|v| *v > 0),
                     video.number,
-                    audio.map(|track| track.number),
+                    &audio_numbers,
                     &mut decoder,
                     &mut frames,
+                    &mut video_samples,
                     &mut samples,
                     &mut ticks,
                     &mut shape,
@@ -753,9 +822,10 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
                         .then(|| video.default_duration / scale)
                         .filter(|v| *v > 0),
                     video.number,
-                    audio.map(|track| track.number),
+                    &audio_numbers,
                     &mut decoder,
                     &mut frames,
+                    &mut video_samples,
                     &mut samples,
                     &mut ticks,
                     &mut shape,
@@ -763,6 +833,11 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
             }
             Ok(())
         })?;
+    }
+    if decoder.is_none() {
+        let (width, height, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+        shape = Some((width, height));
+        frames = decoded;
     }
     if frames.is_empty() {
         return Err("Matroska contains no decodable pictures".into());
@@ -795,14 +870,16 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
     } else {
         (25, 1)
     };
-    let audio = if let Some(track) = audio {
+    let mut soundtracks = Vec::new();
+    for (track, samples) in audio.iter().zip(samples.into_iter()) {
         if track.channels == 0 || track.rate == 0 {
             return Err("Invalid Matroska audio format".into());
         }
-        match track.codec.as_str() {
+        let mut pcm = Vec::new();
+        let mut sound = match track.codec.as_str() {
             "A_AAC" => {
                 let data = crate::media_pipeline::decode_audio(&samples, track.channels)?;
-                Some(Soundtrack::new(track.rate, track.channels, data))
+                Soundtrack::new(track.rate, track.channels, data)
             }
             "A_AC3" => {
                 let bytes = samples.concat();
@@ -813,7 +890,7 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
                         pcm.push(f32::from(channel[index]) / 32768.0);
                     }
                 }
-                Some(Soundtrack::new(decoded.sample_rate, decoded.channels, pcm))
+                Soundtrack::new(decoded.sample_rate, decoded.channels, pcm)
             }
             "A_PCM/FLOAT/IEEE" if track.depth == 32 => {
                 for sample in samples {
@@ -827,32 +904,41 @@ fn read_matroska(path: &Path) -> Result<Clip, String> {
                         pcm.push(f);
                     }
                 }
-                Some(Soundtrack::new(track.rate, track.channels, pcm))
+                Soundtrack::new(track.rate, track.channels, pcm)
             }
             "A_PCM/INT/LIT" => {
                 for sample in samples {
                     pcm.extend(pcm_samples(&sample, 1, track.depth as u16)?);
                 }
-                Some(Soundtrack::new(track.rate, track.channels, pcm))
+                Soundtrack::new(track.rate, track.channels, pcm)
             }
             _ => return Err(format!("Unsupported Matroska audio depth {}", track.depth)),
+        };
+        if sound.samples.len() % sound.channels != 0 {
+            return Err("Matroska audio channel alignment mismatch".into());
         }
-    } else {
-        None
-    };
+        sound.language = track.language;
+        if !track.name.is_empty() { sound.name = track.name.clone(); }
+        soundtracks.push(sound);
+    }
     Ok(Clip {
         width,
         height,
         fps,
         frames,
-        audio,
+        audio: soundtracks,
     })
 }
 
 pub fn read(path: &Path) -> Result<Clip, String> {
-    match crate::media_pipeline::source::detect(path)? {
+    let kind = crate::media_pipeline::source::detect(path)?;
+    match kind {
         crate::media_pipeline::source::SourceKind::Avi => read_avi(path),
         crate::media_pipeline::source::SourceKind::Matroska => read_matroska(path),
+        crate::media_pipeline::source::SourceKind::Asf => asf::decode(&std::fs::read(path).map_err(|e| e.to_string())?),
+        crate::media_pipeline::source::SourceKind::Legacy(crate::media_pipeline::legacy::Legacy::Bink1 | crate::media_pipeline::legacy::Legacy::Bink2) => bink::decode(&std::fs::read(path).map_err(|e| e.to_string())?),
+        crate::media_pipeline::source::SourceKind::Legacy(crate::media_pipeline::legacy::Legacy::Smacker) => smacker::decode(&std::fs::read(path).map_err(|e| e.to_string())?),
+        crate::media_pipeline::source::SourceKind::Legacy(crate::media_pipeline::legacy::Legacy::Dv) => dv::decode(&std::fs::read(path).map_err(|e| e.to_string())?),
         crate::media_pipeline::source::SourceKind::Legacy(
             crate::media_pipeline::legacy::Legacy::Flv,
         ) => read_flv(path),
@@ -861,6 +947,15 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             kind
         )),
     }
+}
+
+pub(crate) fn read_hevc_annexb(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|error| error.to_string())?;
+    let (width, height, numerator, denominator, frames) = hevc::decode_annexb_timed(&data)?;
+    if numerator == 0 || denominator == 0 || frames.is_empty() {
+        return Err("HEVC elementary stream has no usable picture timing or frames".into());
+    }
+    Ok(Clip { width, height, fps: (numerator, denominator), frames, audio: Vec::new() })
 }
 
 #[cfg(test)]
@@ -909,11 +1004,15 @@ mod tests {
             b"strl",
             &[chunk(b"strh", &ah), chunk(b"strf", &wave)].concat(),
         ));
+        headers.extend(list(
+            b"strl",
+            &[chunk(b"strh", &ah), chunk(b"strf", &wave)].concat(),
+        ));
         let mut body = list(b"hdrl", &headers);
         let pixels = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0];
         body.extend(list(
             b"movi",
-            &[chunk(b"00db", &pixels), chunk(b"01wb", &[0, 0, 255, 127])].concat(),
+            &[chunk(b"00db", &pixels), chunk(b"01wb", &[0, 0, 255, 127]), chunk(b"02wb", &[0, 64])].concat(),
         ));
         let mut file = b"RIFF".to_vec();
         file.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
@@ -926,7 +1025,9 @@ mod tests {
         let clip = read_avi(&path).expect("decode fixture");
         assert_eq!((clip.width, clip.height, clip.fps), (2, 2, (25, 1)));
         assert_eq!(clip.frames[0][..3], [0, 0, 255]);
-        assert_eq!(clip.audio.as_ref().expect("sound").samples.len(), 2);
+        assert_eq!(clip.audio.first().expect("sound").samples.len(), 2);
+        assert_eq!(clip.audio.len(), 2);
+        assert_eq!(clip.audio[1].samples.len(), 1);
     }
     #[test]
     fn parses_all_matroska_lacing_modes_and_blockgroup() {
@@ -964,5 +1065,15 @@ mod tests {
             block_frames(&extracted.expect("Block")).expect("block").2,
             vec![&[7][..]]
         );
+    }
+    #[test]
+    fn reads_matroska_audio_identity() {
+        let track = [0xD7, 0x81, 0x02, 0x83, 0x81, 0x02,
+            0x22, 0xB5, 0x9C, 0x83, b'f', b'r', b'a',
+            0x53, 0x6E, 0x86, b'F', b'r', b'e', b'n', b'c', b'h'];
+        let parsed = mkv_track(&track).expect("track metadata");
+        assert_eq!(parsed.number, 2);
+        assert_eq!(parsed.language, *b"fra");
+        assert_eq!(parsed.name, "French");
     }
 }

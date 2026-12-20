@@ -76,7 +76,7 @@ pub fn write(
     if clip.frames.iter().any(|frame| frame.len() != frame_bytes) {
         return Err("Picture size mismatch".into());
     }
-    if let Some(sound) = &clip.audio {
+    if let Some(sound) = clip.audio.first() {
         if sound.sample_rate == 0
             || sound.channels == 0
             || sound.samples.len() % sound.channels != 0
@@ -119,7 +119,7 @@ pub fn write(
     child(&mut video_track, &[0x63, 0xA2], &encoder.avcc_record())?;
     child(&mut video_track, &[0xE0], &video)?;
     let mut tracks = element(&[0xAE], &video_track)?;
-    if let Some(sound) = &clip.audio {
+    if let Some(sound) = clip.audio.first() {
         let mut audio = Vec::new();
         child(
             &mut audio,
@@ -181,7 +181,7 @@ pub fn write(
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, index == 0);
         cluster.extend(block(1, 0, sample.keyframe, &sample.avcc_sample)?);
-        if let Some(sound) = &clip.audio {
+        if let Some(sound) = clip.audio.first() {
             let end_ms = ((index + 1) as u128 * 1000 * u128::from(clip.fps.1)
                 / u128::from(clip.fps.0)) as u64;
             let end = ((end_ms as u128 * u128::from(sound.sample_rate) / 1000) as usize)
@@ -199,7 +199,7 @@ pub fn write(
         file.write_all(&element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
             .map_err(|e| e.to_string())?;
     }
-    if let Some(sound) = &clip.audio {
+    if let Some(sound) = clip.audio.first() {
         if audio_offset < sound.samples.len() {
             let time_ms = (clip.frames.len() as u128 * 1000 * u128::from(clip.fps.1)
                 / u128::from(clip.fps.0)) as u64;
@@ -255,16 +255,27 @@ mod tests {
             height: 16,
             fps: (25, 1),
             frames,
-            audio: Some(Soundtrack::new(8_000, 1, samples.clone())),
+            audio: vec![Soundtrack::new(8_000, 1, samples.clone())],
         };
-        crate::footage::write(&path, &clip, 400).unwrap();
+        write(&path, &clip, 400, &crate::media_pipeline::types::MediaTags::default()).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() > 100);
         let decoded = crate::legacy_footage::read(&path).unwrap();
         assert_eq!(
             (decoded.width, decoded.height, decoded.frames.len()),
             (16, 16, 2)
         );
-        assert_eq!(decoded.audio.unwrap().samples, samples);
-        assert!(crate::footage::write(&path, &clip, 400).is_err());
+        assert_eq!(decoded.audio[0].samples, samples);
+        let imported = crate::footage::read(&path).unwrap();
+        assert_eq!(imported.audio.len(), 1);
+        assert_eq!(imported.audio[0].samples, samples);
+        let rejected = path.with_extension("out.mkv");
+        assert!(!rejected.exists());
+        assert!(crate::footage::write(&rejected, &clip, 400).is_err());
+        assert!(!rejected.exists());
+        let mp4 = path.with_extension("mp4");
+        crate::footage::write(&mp4, &clip, 400).unwrap();
+        let reopened = crate::footage::read(&mp4).unwrap();
+        assert_eq!(reopened.frames.len(), clip.frames.len());
+        assert_eq!(reopened.audio.len(), 1);
     }
 }

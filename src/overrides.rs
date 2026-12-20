@@ -236,7 +236,7 @@ pub struct ExtraSettings {
     pub capture_lookahead: String,
     // Row 88: Runtime capture - frame timing: cfr (default) or vfr
     pub capture_timing: String,
-    // Row 89: Runtime capture - container: mp4 (default) or wmv
+    // Row 89: Runtime capture - MP4 container
     pub capture_container: String,
     // Row 90: Runtime capture - semicolon-separated audio track list
     pub capture_audio_tracks: String,
@@ -359,7 +359,15 @@ impl ExtraSettings {
                 "adv.capture_bframes" => self.capture_bframes = v.to_owned(),
                 "adv.capture_lookahead" => self.capture_lookahead = v.to_owned(),
                 "adv.capture_timing" => self.capture_timing = v.to_owned(),
-                "adv.capture_container" => self.capture_container = v.to_owned(),
+                "adv.capture_container" => {
+                    self.capture_container = if v.eq_ignore_ascii_case("wmv")
+                        || v.eq_ignore_ascii_case("mp4")
+                    {
+                        "mp4".to_owned()
+                    } else {
+                        v.to_owned()
+                    }
+                }
                 "adv.capture_audio_tracks" => self.capture_audio_tracks = v.to_owned(),
                 "adv.capture_audio_hz" => self.capture_audio_hz = v.to_owned(),
                 "adv.capture_audio_channels" => self.capture_audio_channels = v.to_owned(),
@@ -464,7 +472,15 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_bframes", &self.capture_bframes);
         push_str(&mut out, "adv.capture_lookahead", &self.capture_lookahead);
         push_str(&mut out, "adv.capture_timing", &self.capture_timing);
-        push_str(&mut out, "adv.capture_container", &self.capture_container);
+        let held_container = self.capture_container.trim();
+        let container = if held_container.eq_ignore_ascii_case("wmv")
+            || held_container.eq_ignore_ascii_case("mp4")
+        {
+            "mp4"
+        } else {
+            self.capture_container.as_str()
+        };
+        push_str(&mut out, "adv.capture_container", container);
         push_str(&mut out, "adv.capture_audio_tracks", &self.capture_audio_tracks);
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
         push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
@@ -483,6 +499,14 @@ fn cli_store() -> &'static Mutex<BTreeMap<String, (String, String)>> {
 }
 
 pub fn set_cli_override(key: &str, flag: &str, value: &str) {
+    if key == "capture_container" && !value.trim().eq_ignore_ascii_case("mp4") {
+        return;
+    }
+    let value = if key == "capture_container" {
+        "mp4"
+    } else {
+        value
+    };
     if let Ok(mut map) = cli_store().lock() {
         map.insert(key.to_owned(), (flag.to_owned(), value.to_owned()));
     }
@@ -1477,6 +1501,30 @@ mod tests {
     }
 
     #[test]
+    fn persisted_wmv_capture_container_migrates_to_mp4() {
+        let mut settings = ExtraSettings::default();
+        settings.load_from_lines(["adv.capture_container=WMV"].iter().copied());
+        assert_eq!(settings.capture_container, "mp4");
+        assert_eq!(settings.serialize_lines(), "adv.capture_container=mp4\n");
+
+        settings.capture_container = "wmv".to_owned();
+        assert_eq!(settings.serialize_lines(), "adv.capture_container=mp4\n");
+    }
+
+    #[test]
+    fn capture_cli_override_rejects_a_new_wmv_choice() {
+        let _env_lock = env_read_lock();
+        clear_cli_overrides();
+        set_cli_override("capture_container", "--capture-container", "mp4");
+        set_cli_override("capture_container", "--capture-container", "wmv");
+        assert_eq!(
+            get_cli_override("capture_container"),
+            Some(("--capture-container".to_owned(), "mp4".to_owned()))
+        );
+        clear_cli_overrides();
+    }
+
+    #[test]
     fn precedence_cli_over_env_over_config_over_gui_over_default() {
         let _env_lock = env_read_lock();
         let r_cli = resolve_str(
@@ -1658,7 +1706,7 @@ mod tests {
         set_cli_override("capture_bframes", "--capture-bframes", "4");
         set_cli_override("capture_lookahead", "--capture-lookahead", "8");
         set_cli_override("capture_timing", "--capture-timing", "cfr");
-        set_cli_override("capture_container", "--capture-container", "wmv");
+        set_cli_override("capture_container", "--capture-container", "mp4");
         set_cli_override(
             "capture_audio_tracks",
             "--capture-audio-tracks",
@@ -1717,7 +1765,7 @@ mod tests {
         );
         assert_eq!(
             get_cli_override("capture_container").map(|(_, v)| v),
-            Some("wmv".to_string())
+            Some("mp4".to_string())
         );
         assert_eq!(
             get_cli_override("capture_audio_tracks").map(|(_, v)| v),

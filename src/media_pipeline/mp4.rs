@@ -444,8 +444,8 @@ impl Mp4Writer {
         Ok(())
     }
 
-    /// Order the audio tracks for playback: the English stereo track first,
-    /// then every remaining track in its original disc order.
+    /// Put a main English track first, followed by the other English tracks
+    /// and then the other languages. Preserve source order within each group.
     fn ordered_audio(&self) -> Vec<usize> {
         if self.audio.len() <= 1 {
             return (0..self.audio.len()).collect();
@@ -485,7 +485,12 @@ impl Mp4Writer {
             .unwrap_or(0);
         let mut order = vec![best];
         for idx in 0..self.audio.len() {
-            if idx != best {
+            if idx != best && is_english(&self.audio[idx].spec.language_iso639_2) {
+                order.push(idx);
+            }
+        }
+        for idx in 0..self.audio.len() {
+            if idx != best && !is_english(&self.audio[idx].spec.language_iso639_2) {
                 order.push(idx);
             }
         }
@@ -610,6 +615,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
@@ -1144,6 +1150,10 @@ fn identity_matrix() -> [u8; 36] {
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
     pub handler: [u8; 4],
+    pub language: [u8; 3],
+    pub name: String,
+    pub enabled: bool,
+    pub alternate_group: u16,
     pub codec: String,
     pub width: u32,
     pub height: u32,
@@ -1270,13 +1280,28 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
 }
 
 fn read_track(trak: &[u8]) -> Option<Mp4Track> {
-    find_box(trak, b"tkhd")?;
+    let tkhd = find_box(trak, b"tkhd")?;
     let mdia = find_box(trak, b"mdia")?;
     let mut handler = [0u8; 4];
     let hdlr = find_box(mdia, b"hdlr")?;
     handler.copy_from_slice(&hdlr[8..12]);
+    let name = String::from_utf8_lossy(hdlr.get(24..).unwrap_or_default())
+        .trim_end_matches('\0').to_string();
     let mdhd = find_box(mdia, b"mdhd")?;
     let mdhd_version = mdhd[0];
+    let language_at = if mdhd_version == 1 { 32 } else { 20 };
+    let packed = u16::from_be_bytes([*mdhd.get(language_at)?, *mdhd.get(language_at + 1)?]);
+    let mut language = [
+        ((packed >> 10) as u8 & 31).saturating_add(0x60),
+        ((packed >> 5) as u8 & 31).saturating_add(0x60),
+        (packed as u8 & 31).saturating_add(0x60),
+    ];
+    if !language.iter().all(u8::is_ascii_lowercase) {
+        language = *b"und";
+    }
+    let flags = u32::from_be_bytes([0, *tkhd.get(1)?, *tkhd.get(2)?, *tkhd.get(3)?]);
+    let alternate_at = if tkhd[0] == 1 { 46 } else { 34 };
+    let alternate_group = u16::from_be_bytes([*tkhd.get(alternate_at)?, *tkhd.get(alternate_at + 1)?]);
     let (timescale, _duration) = if mdhd_version == 1 {
         (
             u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
@@ -1446,6 +1471,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     }
     Some(Mp4Track {
         handler,
+        language,
+        name,
+        enabled: flags & 1 != 0,
+        alternate_group,
         codec,
         width,
         height,
@@ -1524,11 +1553,12 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if &code == b"avc1" || &code == b"avc3" {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if let Some(avcc) = find_child_box(body, 78, b"avcC") {
-            avcc_record = avcc.to_vec();
+        let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+        if let Some(config) = find_child_box(body, 78, config_box) {
+            avcc_record = config.to_vec();
         }
     } else if &code == b"mp4a" || &code == b"ac-3" {
         is_ac3 = &code == b"ac-3";
@@ -1689,6 +1719,23 @@ mod tests {
         assert!(moov < mdat, "moov must come before mdat for faststart");
         assert!(bytes.windows(4).any(|w| w == b"chpl"), "chapters must be present");
         verify_clean_metadata(&bytes).expect("clean metadata");
+        let movie = find_box(&bytes, b"moov").expect("movie");
+        let picture = find_box(movie, b"trak").expect("picture track");
+        let header = find_box(picture, b"tkhd").expect("picture header");
+        assert_eq!(header.len(), 84, "picture header has every fixed field");
+        let mut old_header = header.to_vec();
+        old_header.drain(38..40);
+        let old_header = box_wrap(b"tkhd", &old_header);
+        let mut old_picture = old_header;
+        old_picture.extend_from_slice(&picture[8 + header.len()..]);
+        let old_track = read_track(&old_picture).expect("older short picture header remains readable");
+        assert!(old_track.is_video());
+        assert_eq!((old_track.width, old_track.height), (64, 48));
+        let tracks = read_tracks(&target).expect("readback tracks");
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks[0].enabled);
+        assert!(tracks[1].enabled);
+        assert_eq!(tracks[1].alternate_group, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

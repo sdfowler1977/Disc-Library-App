@@ -1978,6 +1978,7 @@ mod tests {
     }
 }
 use disc_library::title_set;
+pub mod subpicture;
 
 /// Decode the final displayed menu subpicture and write a transparent PNG.
 pub fn menu_picture(packet: &Path, palette: &Path, output: &Path) -> R<String> {
@@ -2002,6 +2003,9 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     if input.get("packet").is_some() {
         let path = menu_picture(Path::new(required("packet")?), Path::new(required("palette")?), Path::new(required("output")?))?;
         return Ok(json!({"path": path}));
+    }
+    if input.get("action").and_then(serde_json::Value::as_str) == Some("play") {
+        return play_operation(input);
     }
     let mut nav = Navigator::open(Path::new(required("source")?))?;
     if let Some(title) = input.get("title") {
@@ -2056,6 +2060,82 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         }
     }
     Ok(nav.summary())
+}
+
+fn play_operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let source = input.get("source").and_then(serde_json::Value::as_str).ok_or("play requires source")?;
+    let output = input.get("output").and_then(serde_json::Value::as_str).ok_or("play requires output")?;
+    let output = Path::new(output);
+    if !output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) { return Err("DVD playback output must be MP4".into()); }
+    let title_number = input.get("title").and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok()).ok_or("play requires DVD title")?;
+    let root = Path::new(source);
+    let mut navigator = Navigator::open(root)?;
+    navigator.start_title(title_number)?;
+    let title = navigator.current_title().ok_or("DVD title is unavailable")?.clone();
+    let pgc_number = ifo::read_dvd_structure(root)?.titles.iter()
+        .find(|item| item.title_number == u16::from(title_number))
+        .map(|item| usize::from(item.vts_title_number.max(1)))
+        .ok_or("DVD title map is unavailable")?;
+    let chapter = input.get("chapter").and_then(serde_json::Value::as_u64);
+    if chapter.is_some_and(|n| n >= title.chapter_count() as u64) { return Err("DVD chapter is unavailable".into()); }
+    let angle = input.get("angle").and_then(serde_json::Value::as_u64).unwrap_or(1);
+    let angle_path = title.angles.iter().find(|a| u64::from(a.angle) == angle).ok_or("DVD angle is unavailable")?.cells.clone();
+    let subtitle = input.get("subtitle").filter(|v| !v.is_null()).map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n < 32).ok_or("Invalid DVD subtitle stream")).transpose()?;
+    let audio = input.get("audio").filter(|v| !v.is_null()).map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n < 8).ok_or("Invalid DVD audio stream")).transpose()?;
+    let video_ts = if root.join("VIDEO_TS").is_dir() { root.join("VIDEO_TS") } else { root.to_path_buf() };
+    let ifo_path = video_ts.join(format!("VTS_{:02}_0.IFO", title.title_set));
+    let ifo = fs::read(&ifo_path).map_err(|e| format!("Read {}: {e}", ifo_path.display()))?;
+    let pgc = dvd_reader::parse_vts_pgc(&ifo, title.title_set, pgc_number)?;
+    let palette = if subtitle.is_some() { Some(subpicture::program_palette(&ifo, pgc_number)?) } else { None };
+    let selected_audio = if let Some(number) = audio {
+        if pgc.audio_tracks.is_empty() { Some(0x80 + number) }
+        else { Some(pgc.audio_tracks.iter().find(|track| track.index == usize::from(number) && track.codec == "ac3")
+            .ok_or("Selected DVD AC-3 track is unavailable")?.stream_id) }
+    } else { None };
+    if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let scratch = crate::unified_pipeline::Intermediate::new(output)?;
+    let movie = scratch.path("mpg");
+    let options = dvd_reader::ExtractOptions {
+        start_chapter: chapter.map(|n| n as usize + 1),
+        end_chapter: chapter.map(|n| n as usize + 1),
+        angle_cells: Some(angle_path),
+        keep_all_audio: audio.is_none(),
+        selected_audio_substream: selected_audio,
+        selected_subpicture_substream: subtitle.map(|n| 0x20 + n),
+        ..Default::default()
+    };
+    dvd_reader::extract_vts_title(root, title.title_set, &pgc, &movie, &options, |_, _| Ok(()))?;
+    let mut clip = crate::footage::read(&movie)?;
+    for soundtrack in &mut clip.audio {
+        let stream_id = soundtrack.name.strip_prefix("Sound ")
+            .and_then(|number| number.parse::<u8>().ok())
+            .and_then(|number| (1..=8).contains(&number).then_some(0x80 + number - 1));
+        let Some(track) = stream_id.and_then(|id| pgc.audio_tracks.iter().find(|track| track.stream_id == id)) else { continue; };
+        let (language, label) = match track.language.as_str() {
+            "en" => (*b"eng", "English"), "es" => (*b"spa", "Spanish"),
+            "fr" => (*b"fra", "French"), "de" => (*b"deu", "German"),
+            "it" => (*b"ita", "Italian"), "ja" => (*b"jpn", "Japanese"),
+            "pt" => (*b"por", "Portuguese"), "zh" => (*b"zho", "Chinese"),
+            _ => (*b"und", "Audio"),
+        };
+        soundtrack.language = language;
+        soundtrack.name = format!("{label} track");
+    }
+    if audio.is_none() {
+        clip.audio.sort_by_key(|track| track.language != *b"eng");
+    }
+    let mut cue_count = 0;
+    if let (Some(stream), Some(palette)) = (subtitle, palette) {
+        let bytes = fs::read(&movie).map_err(|e| e.to_string())?;
+        let origin = subpicture::first_video_pts(&bytes).ok_or("DVD video has no presentation clock")?;
+        let cues = subpicture::extract_subpictures(&bytes, 0x20 + stream, &palette, origin)?;
+        cue_count = cues.len();
+        subpicture::composite_subpictures(&mut clip, &cues)?;
+    }
+    crate::footage::write(output, &clip, 8_000)?;
+    Ok(json!({"output": output, "subtitle_cues": cue_count, "subtitle": subtitle}))
 }
 
 fn png_crc(bytes: &[u8]) -> u32 {
@@ -2161,5 +2241,62 @@ mod image_tests {
         };
         assert_eq!(picture.paint_rgba(&title_set::Clut::new(entries)).unwrap(),
             [0, 0, 0, 0, 255, 255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod disc_playback_tests {
+    use super::*;
+    use crate::disc_optical::ifo::{build_vmg_ifo, build_vts_ifo, AspectRatio, CellSpec, PgcSpec, VtsSpec};
+    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+    fn sector(id: u8, payload: &[u8]) -> [u8; 2048] {
+        let mut out = [0xff; 2048];
+        out[..14].copy_from_slice(&[0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0x89, 0xc3, 0xf8, 0]);
+        out[14..18].copy_from_slice(&[0, 0, 1, id]);
+        let size = payload.len() + 8;
+        out[18..20].copy_from_slice(&(size as u16).to_be_bytes());
+        out[20..28].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+        out[28..28 + payload.len()].copy_from_slice(payload);
+        let at = 20 + size;
+        out[at..at + 4].copy_from_slice(&[0, 0, 1, 0xbe]);
+        out[at + 4..at + 6].copy_from_slice(&((2048 - at - 6) as u16).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn play_disc_with_subtitles_off_and_selected() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::current_dir().unwrap().join(format!("bloat/tmp/dvd-playback-{stamp}"));
+        let video_ts = root.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let video = generate_mpeg2_clip(&Mpeg2ClipSpec { width: 64, height: 48, frame_count: 2,
+            aspect: VideoAspect::Ratio4x3, telecined: false, letterboxed: false, luma_level: 60 });
+        let mut sectors = Vec::new();
+        for chunk in video.chunks(1900) { sectors.extend_from_slice(&sector(0xe0, chunk)); }
+        let mut spu = vec![0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3,
+            5, 0, 0, 3, 0, 0, 1, 6, 0, 28, 0, 31, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30];
+        let size = spu.len() as u16;
+        spu[..2].copy_from_slice(&size.to_be_bytes());
+        let mut private = vec![0x20];
+        private.extend(spu);
+        sectors.extend_from_slice(&sector(0xbd, &private));
+        let sector_count = (sectors.len() / 2048) as u32;
+        let spec = VtsSpec { vts_number: 1, aspect: AspectRatio::Ratio4x3, angles: 1,
+            audio_tracks: vec![], pgcs: vec![PgcSpec { chapters: 1,
+                cells: vec![CellSpec { vob_id: 1, cell_id: 1, first_sector: 0,
+                    last_sector: sector_count - 1, duration_secs: 1 }], vm_commands: vec![] }] };
+        fs::write(video_ts.join("VIDEO_TS.IFO"), build_vmg_ifo(std::slice::from_ref(&spec), &[])).unwrap();
+        fs::write(video_ts.join("VTS_01_0.IFO"), build_vts_ifo(&spec)).unwrap();
+        fs::write(video_ts.join("VTS_01_1.VOB"), sectors).unwrap();
+        let plain = root.join("plain.mp4");
+        let result = crate::engine_cli::operation("dvd_nav", &json!({"action": "play", "source": root, "output": plain, "title": 1}).to_string()).unwrap();
+        assert_eq!(result["subtitle_cues"], 0);
+        assert!(plain.is_file());
+        let subtitled = root.join("subtitled.mp4");
+        let result = crate::engine_cli::gui_operation("dvd_nav", &json!({"action": "play", "source": root, "output": subtitled, "title": 1, "subtitle": 0}).to_string()).unwrap();
+        assert_eq!(result["subtitle_cues"], 1);
+        assert!(subtitled.is_file());
+        assert_ne!(fs::read(plain).unwrap(), fs::read(subtitled).unwrap());
     }
 }

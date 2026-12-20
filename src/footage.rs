@@ -19,7 +19,7 @@ pub struct Clip {
     pub height: usize,
     pub fps: (u32, u32),
     pub frames: Vec<Vec<u8>>,
-    pub audio: Option<Soundtrack>,
+    pub audio: Vec<Soundtrack>,
 }
 
 fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
@@ -37,12 +37,22 @@ fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
 fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     let info = source::probe(path)?;
     let (video, audio) = if program {
-        let mut demux = PsDemuxer::open(path)?;
-        let (mut video, mut audio) = (Vec::new(), Vec::new());
+        let mut demux = PsDemuxer::open(path)?.all_audio();
+        let (mut video, mut audio) = (Vec::new(), Vec::<(u8, Vec<u8>)>::new());
         while let Some(chunk) = demux.next_chunk()? {
             match chunk.kind {
                 EsKind::Video => video.extend_from_slice(&chunk.data),
-                EsKind::Audio => audio.extend_from_slice(&chunk.data),
+                EsKind::Audio => {
+                    let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                    if !(0x80..=0x87).contains(&id) {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = audio.iter_mut().find(|(track, _)| *track == id) {
+                        bytes.extend_from_slice(&chunk.data);
+                    } else {
+                        audio.push((id, chunk.data));
+                    }
+                }
             }
         }
         (video, audio)
@@ -77,17 +87,18 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     if frames.is_empty() {
         return Err("The source contains no decodable pictures".into());
     }
-    let audio = if audio.is_empty() {
-        None
-    } else {
-        Some(pcm_from_ac3(&audio)?)
-    };
+    let mut soundtracks = Vec::new();
+    for (id, bytes) in audio {
+        let mut track = pcm_from_ac3(&bytes)?;
+        track.name = format!("Sound {}", id - 0x80 + 1);
+        soundtracks.push(track);
+    }
     Ok(Clip {
         width,
         height,
         fps: info.fps,
         frames,
-        audio,
+        audio: soundtracks,
     })
 }
 
@@ -96,7 +107,7 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (width, height, fps, frames) = if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "avc1" | "avc3") {
+        if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
         if video.timescale == 0
@@ -105,15 +116,32 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
         {
             return Err("The movie has an invalid picture clock".into());
         }
-        let mut decoder =
-            crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
         let mut timed = Vec::with_capacity(video.sizes.len());
         let mut decode_tick = 0i128;
-        for index in 0..video.sizes.len() {
-            let sample = mp4::read_sample(&mut file, video, index)?;
-            let frame = decoder.decode_avcc_sample(&sample)?;
-            let picture =
-                color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?;
+        let pictures = if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+            let mut samples = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                samples.push(mp4::read_sample(&mut file, video, index)?);
+            }
+            let (width, height, pictures) = crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
+            if width != video.width as usize || height != video.height as usize {
+                return Err("HEVC picture dimensions differ from the track".into());
+            }
+            pictures
+        } else {
+            let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = decoder.decode_avcc_sample(&sample)?;
+                pictures.push(color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+            }
+            pictures
+        };
+        if pictures.len() != video.sizes.len() {
+            return Err("Video decoder returned an incomplete picture sequence".into());
+        }
+        for (index, picture) in pictures.into_iter().enumerate() {
             let display_tick = decode_tick
                 + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
             timed.push((display_tick, index, picture));
@@ -152,36 +180,46 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
     } else {
         (0, 0, (0, 1), Vec::new())
     };
-    let sound = tracks.iter().find(|t| &t.handler == b"soun");
-    let audio = match sound {
-        None => None,
-        Some(track) if track.is_ac3 => {
+    let mut audio = Vec::new();
+    let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    sound_tracks.sort_by_key(|track| {
+        let english = track.language.eq_ignore_ascii_case(b"eng");
+        match (english, track.enabled) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    });
+    for track in sound_tracks {
+        let mut sound = if track.is_ac3 {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
                 bytes.extend(mp4::read_sample(&mut file, track, index)?);
             }
-            Some(pcm_from_ac3(&bytes)?)
-        }
-        Some(track) if track.codec == "mp4a" => {
+            pcm_from_ac3(&bytes)?
+        } else if track.codec == "mp4a" {
             let mut samples = Vec::with_capacity(track.sizes.len());
             for index in 0..track.sizes.len() {
                 samples.push(mp4::read_sample(&mut file, track, index)?);
             }
             let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(track.channels))?;
-            Some(Soundtrack::new(
+            Soundtrack::new(
                 track.sample_rate,
                 usize::from(track.channels),
                 pcm,
-            ))
-        }
-        Some(track) => {
+            )
+        } else {
             return Err(format!(
                 "Audio codec {} is not decodable; sound cannot be preserved",
                 track.codec
-            ))
-        }
-    };
-    if frames.is_empty() && audio.is_none() {
+            ));
+        };
+        sound.language = track.language;
+        sound.name = track.name.clone();
+        audio.push(sound);
+    }
+    if frames.is_empty() && audio.is_empty() {
         return Err("The file has no decodable picture or sound track".into());
     }
     Ok(Clip {
@@ -258,7 +296,7 @@ fn read_adts(path: &Path) -> Result<Clip, String> {
         height: 0,
         fps: (0, 1),
         frames: Vec::new(),
-        audio: Some(Soundtrack::new(rate, channels, pcm)),
+        audio: vec![Soundtrack::new(rate, channels, pcm)],
     })
 }
 
@@ -275,7 +313,7 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             height: 0,
             fps: (0, 1),
             frames: Vec::new(),
-            audio: Some(crate::audio_mastering::read_wave(path)?),
+            audio: vec![crate::audio_mastering::read_wave(path)?],
         });
     }
     if length >= 7 && header[0] == 0xff && header[1] & 0xf0 == 0xf0 && header[1] & 0x06 == 0 {
@@ -289,7 +327,16 @@ pub fn read(path: &Path) -> Result<Clip, String> {
     {
         return read_mp4(path);
     }
-    match source::detect(path)? {
+    let detected = match source::detect(path) {
+        Ok(kind) => kind,
+        Err(error) => {
+            if looks_like_hevc_annexb(path)? {
+                return crate::legacy_footage::read_hevc_annexb(path);
+            }
+            return Err(error);
+        }
+    };
+    match detected {
         SourceKind::Mp4 => read_mp4(path),
         SourceKind::ProgramStream => read_mpeg(path, true),
         SourceKind::Mpeg2Elementary => read_mpeg(path, false),
@@ -298,9 +345,9 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             height: 0,
             fps: (0, 1),
             frames: Vec::new(),
-            audio: Some(pcm_from_ac3(
+            audio: vec![pcm_from_ac3(
                 &std::fs::read(path).map_err(|e| e.to_string())?,
-            )?),
+            )?],
         }),
         kind => crate::legacy_footage::read(path).map_err(|error| {
             format!(
@@ -308,6 +355,57 @@ pub fn read(path: &Path) -> Result<Clip, String> {
                 kind
             )
         }),
+    }
+}
+
+/// Recognize a raw HEVC parameter-set sequence from its NAL headers. A lone
+/// MPEG start code is insufficient: the stream must begin with a VPS, then
+/// carry SPS and PPS headers in that order.
+fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buffer = Vec::with_capacity(8198);
+    let mut chunk = [0u8; 8192];
+    let mut first = true;
+    let mut stage = 0u8;
+    let mut base = 0usize;
+    loop {
+        let count = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if count == 0 { return Ok(false); }
+        buffer.extend_from_slice(&chunk[..count]);
+        let mut at = 0usize;
+        while at + 5 <= buffer.len() {
+        let marker = if buffer[at..].starts_with(&[0, 0, 0, 1]) { 4 }
+            else if buffer[at..].starts_with(&[0, 0, 1]) { 3 }
+            else { at += 1; continue };
+        if first && base + at > 4 {
+            return Ok(false);
+        }
+        let nal = at + marker;
+        if nal + 2 > buffer.len() {
+            break;
+        }
+        let lead = buffer[nal];
+        let follow = buffer[nal + 1];
+        let valid = lead & 0x80 == 0 && (lead & 1) == 0 && follow & 0xf8 == 0 && follow & 7 != 0;
+        if !valid {
+            return Ok(false);
+        }
+        let kind = (lead >> 1) & 0x3f;
+        if first {
+            if kind != 32 { return Ok(false); }
+            first = false;
+            stage = 1;
+        } else if stage == 1 && kind == 33 {
+            stage = 2;
+        } else if stage == 2 && kind == 34 {
+            return Ok(true);
+        }
+        at = nal + 2;
+        }
+        let consumed = at.min(buffer.len().saturating_sub(5));
+        buffer.drain(..consumed);
+        base += consumed;
     }
 }
 
@@ -324,12 +422,6 @@ pub fn write_with_tags(
     if path.exists() {
         return Err("The output already exists".into());
     }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
-    {
-        return crate::matroska::write(path, clip, bitrate_kbps, tags);
-    }
     if clip.frames.is_empty() {
         if clip.width != 0 || clip.height != 0 {
             return Err("Video has no pictures".into());
@@ -340,7 +432,10 @@ pub fn write_with_tags(
         {
             return Err("Audio-only output must be WAV".into());
         }
-        let audio = clip.audio.as_ref().ok_or("The clip has no sound")?;
+        let audio = clip.audio.first().ok_or("The clip has no sound")?;
+        if clip.audio.len() != 1 {
+            return Err("WAV output supports one soundtrack".into());
+        }
         return crate::audio_mastering::write_wave(path, audio, WaveFormat::Float32);
     }
     if clip.width < 16
@@ -369,7 +464,7 @@ pub fn write_with_tags(
     {
         return Err("Video output must be MP4".into());
     }
-    if let Some(sound) = &clip.audio {
+    for sound in &clip.audio {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -388,8 +483,8 @@ pub fn write_with_tags(
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
-    let soundtrack = clip.audio.as_ref();
-    let audio_encoder = soundtrack.map(|track| {
+    let mut audio_encoders = Vec::new();
+    for track in &clip.audio {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -398,17 +493,16 @@ pub fn write_with_tags(
         } else {
             48_000
         };
-        AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8)
-    });
-    let audio_track = audio_encoder.as_ref().map(|enc| {
-        writer.add_audio(AudioTrackSpec::aac(
-            "Sound",
-            *b"und",
+        let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8);
+        let index = writer.add_audio(AudioTrackSpec::aac(
+            &track.name,
+            track.language,
             enc.sample_rate,
             enc.channels,
             enc.audio_specific_config(),
-        ))
-    });
+        ));
+        audio_encoders.push((index, enc));
+    }
     for (index, rgb) in clip.frames.iter().enumerate() {
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
         let pts =
@@ -416,7 +510,7 @@ pub fn write_with_tags(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    if let (Some(track), Some(enc), Some(sound)) = (audio_track, audio_encoder, soundtrack) {
+    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()
@@ -435,8 +529,8 @@ pub fn write_with_tags(
             pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
         }
         for sample in enc.encode_pcm(&pcm, 0) {
-            writer.set_audio_frame_samples(track, sample.samples_per_channel as u32);
-            writer.write_audio_sample(track, &sample.data)?;
+            writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
+            writer.write_audio_sample(*track, &sample.data)?;
         }
     }
     writer.finish()
@@ -653,6 +747,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_hevc_signature_requires_ordered_parameter_sets() {
+        let dir = Path::new("bloat/tmp");
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("hevc-signature-{}.bin", std::process::id()));
+        let mut parameter_sets = vec![0, 0, 0, 1, 0x40, 1, 0x11];
+        parameter_sets.extend(std::iter::repeat_n(0x55, (1 << 20) + 16));
+        parameter_sets.extend([0, 0, 1, 0x42, 1, 0x22]);
+        parameter_sets.extend(std::iter::repeat_n(0x55, 9000));
+        parameter_sets.extend([0, 0, 1, 0x44, 1, 0x33]);
+        std::fs::write(&path, parameter_sets).unwrap();
+        assert!(looks_like_hevc_annexb(&path).unwrap());
+        std::fs::write(&path, [0, 0, 1, 0xb3, 0x20, 0x18, 0x13, 0, 0, 1, 0xb8]).unwrap();
+        assert!(!looks_like_hevc_annexb(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn movie_preserves_all_audio_tracks_and_order() {
+        let dir = Path::new("bloat/tmp");
+        std::fs::create_dir_all(dir).unwrap();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = dir.join(format!("multitrack-{stamp}.mp4"));
+        let mut french = Soundtrack::new(48_000, 2, vec![0.1; 4096 * 2]);
+        french.language = *b"fra";
+        french.name = "French".into();
+        let mut english = Soundtrack::new(48_000, 2, vec![0.2; 4096 * 2]);
+        english.language = *b"eng";
+        english.name = "English".into();
+        let mut commentary = Soundtrack::new(48_000, 2, vec![0.3; 4096 * 2]);
+        commentary.language = *b"eng";
+        commentary.name = "English commentary".into();
+        let mut spanish = Soundtrack::new(48_000, 2, vec![0.4; 4096 * 2]);
+        spanish.language = *b"spa";
+        spanish.name = "Spanish".into();
+        let clip = Clip {
+            width: 16,
+            height: 16,
+            fps: (25, 1),
+            frames: vec![vec![90; 16 * 16 * 3]],
+            audio: vec![french, commentary, spanish, english],
+        };
+        write(&path, &clip, 500).unwrap();
+        let tracks = mp4::read_tracks(&path).unwrap();
+        let sound: Vec<_> = tracks.iter().filter(|track| &track.handler == b"soun").collect();
+        assert_eq!(sound.len(), 4);
+        assert_eq!(sound[0].language, *b"eng");
+        assert_eq!(sound[0].name, "English");
+        assert!(sound[0].enabled);
+        assert!(!sound[1].enabled);
+        assert_eq!(sound.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
+            ["English", "English commentary", "French", "Spanish"]);
+        assert!(sound.iter().all(|track| track.alternate_group == 1));
+        assert!(sound.iter().skip(1).all(|track| !track.enabled));
+        let reopened = read(&path).unwrap();
+        assert_eq!(reopened.audio.len(), 4);
+        assert_eq!(reopened.audio[2].language, *b"fra");
+        assert_eq!(reopened.audio[2].name, "French");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn avc_ac3_clip_decodes_with_sound() {
         let dir = Path::new("bloat/tmp");
         std::fs::create_dir_all(dir).unwrap();
@@ -681,13 +836,11 @@ mod tests {
         let clip = read(&path).unwrap();
         assert_eq!((clip.width, clip.height, clip.frames.len()), (16, 16, 4));
         assert_eq!(
-            clip.audio.as_ref().map(|a| (a.sample_rate, a.channels)),
+            clip.audio.first().map(|a| (a.sample_rate, a.channels)),
             Some((48_000, 2))
         );
         assert!(clip
-            .audio
-            .as_ref()
-            .unwrap()
+            .audio.first().unwrap()
             .samples
             .iter()
             .any(|sample| sample.abs() > 0.0001));
@@ -716,7 +869,7 @@ mod tests {
             frames: (0..4)
                 .map(|index| vec![index * 48 + 20; 16 * 16 * 3])
                 .collect(),
-            audio: Some(audio),
+            audio: vec![audio],
         };
         write(&path, &clip, 500).unwrap();
         let reopened = read(&path).unwrap();
@@ -726,12 +879,11 @@ mod tests {
         );
         assert_eq!(reopened.fps, (30_000, 1001));
         assert_eq!(
-            reopened.audio.as_ref().map(|a| (a.sample_rate, a.channels)),
+            reopened.audio.first().map(|a| (a.sample_rate, a.channels)),
             Some((48_000, 2))
         );
         assert!(reopened
-            .audio
-            .unwrap()
+            .audio.first().unwrap()
             .samples
             .iter()
             .any(|sample| sample.abs() > 0.001));
@@ -760,8 +912,7 @@ mod tests {
         let clip = read(&path).unwrap();
         assert_eq!(clip.frames.len(), 3);
         assert!(clip
-            .audio
-            .unwrap()
+            .audio.first().unwrap()
             .samples
             .iter()
             .any(|sample| sample.abs() > 0.001));
@@ -788,7 +939,7 @@ mod tests {
             height: 16,
             fps: (25, 1),
             frames: vec![vec![90; 16 * 16 * 3]],
-            audio: Some(sound),
+            audio: vec![sound],
         };
         write(&movie, &clip, 500).unwrap();
         let mut bytes = std::fs::read(&movie).unwrap();
@@ -805,8 +956,7 @@ mod tests {
             (0, 0, 0)
         );
         assert!(decoded
-            .audio
-            .unwrap()
+            .audio.first().unwrap()
             .samples
             .iter()
             .any(|sample| sample.abs() > 0.001));
@@ -845,13 +995,12 @@ mod tests {
         assert_eq!(
             decoded
                 .audio
-                .as_ref()
+                .first()
                 .map(|track| (track.sample_rate, track.channels)),
             Some((48_000, 2))
         );
         assert!(decoded
-            .audio
-            .unwrap()
+            .audio.first().unwrap()
             .samples
             .iter()
             .any(|sample| sample.abs() > 0.001));

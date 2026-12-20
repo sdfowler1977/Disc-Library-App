@@ -6,7 +6,7 @@ use std::{fs, path::Path, sync::mpsc};
 /// above the environment, the config file and the GUI; any positive value
 /// works, because the command line holds no ceiling. Both the `--flag VALUE`
 /// and the `--flag=VALUE` shapes are accepted.
-fn capture_cli_overrides(a: &[String]) {
+fn capture_cli_overrides(a: &[String]) -> R<()> {
     use crate::overrides::set_cli_override;
     const FLAGS: [(&str, &str); 13] = [
         ("--capture-bitrate", "capture_video_bitrate_kbps"),
@@ -23,6 +23,20 @@ fn capture_cli_overrides(a: &[String]) {
         ("--capture-audio-channels", "capture_audio_channels"),
         ("--capture-audio-bitrate", "capture_audio_bitrate_kbps"),
     ];
+    for (index, value) in a.iter().enumerate() {
+        let container = if value == "--capture-container" {
+            a.get(index + 1).filter(|next| !next.starts_with("--")).map(String::as_str)
+        } else {
+            value.strip_prefix("--capture-container=")
+        };
+        if let Some(container) = container {
+            if !container.trim().eq_ignore_ascii_case("mp4") {
+                return Err(format!(
+                    "--capture-container must be mp4, not {container:?}"
+                ));
+            }
+        }
+    }
     for (flag, key) in FLAGS {
         if let Some(i) = a.iter().position(|s| s == flag) {
             if let Some(v) = a.get(i + 1).filter(|v| !v.starts_with("--")) {
@@ -36,10 +50,24 @@ fn capture_cli_overrides(a: &[String]) {
             }
         }
     }
+    Ok(())
+}
+
+fn capture_test_duration(value: Option<&str>) -> R<u64> {
+    let Some(value) = value else {
+        return Ok(2);
+    };
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|_| "Capture duration must be a positive whole number of seconds".to_owned())?;
+    if seconds == 0 {
+        return Err("Capture duration must be a positive whole number of seconds".to_owned());
+    }
+    Ok(seconds)
 }
 
 pub fn cli(a: &[String]) -> R<String> {
-    capture_cli_overrides(a);
+    capture_cli_overrides(a)?;
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     let mut a: Vec<String> = a.to_vec();
     if guided_dvd {
@@ -53,14 +81,24 @@ pub fn cli(a: &[String]) -> R<String> {
     };
     if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
-        return crate::engine_cli::operation(name, &input).map(|v| v.to_string());
+        let watch_start = name == "render_queue"
+            && serde_json::from_str::<serde_json::Value>(&input)
+                .is_ok_and(|value| value["action"] == "watch_start");
+        let result = crate::engine_cli::operation(name, &input)?;
+        if watch_start {
+            println!("{result}");
+            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+            return crate::render::watch_console();
+        }
+        return Ok(result.to_string());
     }
     match arg(1)?{
     "--studio" => {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
-            | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run") {
+            | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run"
+            | "render_queue" | "dvd_nav") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -141,7 +179,14 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--capture-test"=>{
      let out = std::path::absolute(arg(2)?).msg()?;
-     let secs: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(2).clamp(1, 30);
+     let is_mp4 = out
+         .extension()
+         .and_then(|extension| extension.to_str())
+         .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
+     if !is_mp4 {
+         return Err("Capture output must use the .mp4 extension".to_owned());
+     }
+     let secs = capture_test_duration(a.get(3).map(String::as_str))?;
      let src = crate::capture::list_sources().into_iter().next().ok_or("No capture source")?;
      // The proof records with the runtime settings the product really
      // resolves with: the persisted GUI choices, then the command line and
@@ -288,8 +333,27 @@ pub fn cli(a: &[String]) -> R<String> {
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT or --dvd-nav --subpicture PACKET PALETTE OUTPUT. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4 or audio-only WAV. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
  }
+}
+
+#[cfg(test)]
+mod capture_test_validation_tests {
+    use super::capture_test_duration;
+
+    #[test]
+    fn capture_test_duration_defaults_and_honors_positive_seconds() {
+        assert_eq!(capture_test_duration(None).unwrap(), 2);
+        assert_eq!(capture_test_duration(Some("31")).unwrap(), 31);
+        assert_eq!(capture_test_duration(Some("18446744073709551615")).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn capture_test_duration_rejects_invalid_values() {
+        for value in ["0", "-1", "not-a-number", "18446744073709551616"] {
+            assert!(capture_test_duration(Some(value)).is_err(), "accepted {value}");
+        }
+    }
 }
 
 // The headless disc watch: scan the optical drives, confirm insertions

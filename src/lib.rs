@@ -1,23 +1,8 @@
-//! Shared studio engines used by the desktop, command and integration surfaces.
-pub mod timeline_edl;
-pub mod video_filters;
+//! Caller-facing interfaces used by the desktop, command, and integration surfaces.
 pub mod capture_playbooks;
 pub mod transport_srt;
-pub mod streaming_outputs;
-pub mod multicam_sync;
-pub mod studio_audio_mixer;
 pub mod hotkey_macros;
-pub mod proxy_smartrender;
-pub mod time_remap;
-pub mod keyframe_motion;
-pub mod interchange_atoms;
-pub mod media_organizer;
 pub mod settings_registry;
-pub mod scene_transitions;
-pub mod dazzle_studio_mixer_widgets;
-pub mod motion_graphics;
-pub mod audio_restoration;
-pub mod render_queue;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 
@@ -25,9 +10,9 @@ pub mod title_set;
 /// Run actions in engine order so a macro delay separates the actual actions.
 pub fn dispatch_shortcut(
     input: &serde_json::Value,
-    mut act: impl FnMut(hotkey_macros::Operation) -> Result<serde_json::Value, String>,
+    mut act: impl FnMut(hotkey_macros::ExpandedAction) -> Result<serde_json::Value, String>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    use hotkey_macros::{Binding, Engine, KeyEvent, KeyStroke, Operation, Profile};
+    use hotkey_macros::{Binding, Engine, KeyEvent, KeyStroke, Macro, MacroStep, Operation, Profile};
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
@@ -39,6 +24,19 @@ pub fn dispatch_shortcut(
                 operation: Operation::from_json(operation)?,
             });
         }
+        if let Some(macros) = input.get("macros") {
+            for item in macros.as_array().ok_or("Macros must be an array")? {
+                let name = item["name"].as_str().ok_or("Macro needs a name")?.to_string();
+                let mut steps = Vec::new();
+                for step in item["steps"].as_array().ok_or("Macro needs steps")? {
+                    steps.push(MacroStep {
+                        delay_ms: step["delay_ms"].as_u64().ok_or("Macro step needs delay_ms")?,
+                        operation: Operation::from_json(&step["operation"])?,
+                    });
+                }
+                profile.macros.push(Macro { name, steps });
+            }
+        }
         Engine::new(profile)?
     };
     let mut results = Vec::new();
@@ -48,7 +46,7 @@ pub fn dispatch_shortcut(
         &KeyEvent { pressed: input["pressed"].as_bool().unwrap_or(true), stroke },
         &mut |operation| {
             if !stopped.get() {
-                match act(operation) {
+                match hotkey_macros::ExpandedAction::try_from(operation).and_then(&mut act) {
                     Ok(result) => results.push(result),
                     Err(error) => {
                         stopped.set(true);

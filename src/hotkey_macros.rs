@@ -172,6 +172,42 @@ pub enum Operation {
     RunMacro { name: String },
 }
 
+/// A fully expanded macro step delivered to a live operation handler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExpandedAction {
+    SwitchScene { scene: String },
+    ToggleSourceMute,
+    FlushReplayBuffer,
+    ToggleRecording,
+    ToggleStreaming,
+}
+
+impl ExpandedAction {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::SwitchScene { scene } => Operation::SwitchScene { scene: scene.clone() }.to_json(),
+            Self::ToggleSourceMute => Operation::ToggleSourceMute.to_json(),
+            Self::FlushReplayBuffer => Operation::FlushReplayBuffer.to_json(),
+            Self::ToggleRecording => Operation::ToggleRecording.to_json(),
+            Self::ToggleStreaming => Operation::ToggleStreaming.to_json(),
+        }
+    }
+}
+
+impl TryFrom<Operation> for ExpandedAction {
+    type Error = String;
+    fn try_from(operation: Operation) -> Result<Self, Self::Error> {
+        Ok(match operation {
+            Operation::SwitchScene { scene } => Self::SwitchScene { scene },
+            Operation::ToggleSourceMute => Self::ToggleSourceMute,
+            Operation::FlushReplayBuffer => Self::FlushReplayBuffer,
+            Operation::ToggleRecording => Self::ToggleRecording,
+            Operation::ToggleStreaming => Self::ToggleStreaming,
+            Operation::RunMacro { name } => return Err(format!("Macro {name:?} was not expanded")),
+        })
+    }
+}
+
 impl Operation {
     /// The persisted form of the operation.
     pub fn to_json(&self) -> Value {

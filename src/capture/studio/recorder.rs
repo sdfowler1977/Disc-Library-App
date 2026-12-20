@@ -427,10 +427,9 @@ impl MediaFileSource {
         let clip = crate::footage::read(path)?;
         if clip.frames.is_empty() { return Err("Media source has no video frames".into()); }
         let mut clip = clip;
-        if let Some(sound) = clip.audio.take() {
-            clip.audio = Some(crate::audio_mastering::fold_to_channels(&sound, 2,
-                crate::audio_mastering::LowFrequencyRouting::Drop));
-        }
+        clip.audio = clip.audio.into_iter().map(|sound|
+            crate::audio_mastering::fold_to_channels(&sound, 2,
+                crate::audio_mastering::LowFrequencyRouting::Drop)).collect();
         Ok(Self { clip, clock, audio_at: 0 })
     }
 }
@@ -447,7 +446,7 @@ impl FrameSource for MediaFileSource {
     }
 
     fn take_audio(&mut self, pts_ms: u64) -> R<Option<AudioChunk>> {
-        let Some(sound) = &self.clip.audio else { return Ok(None) };
+        let Some(sound) = self.clip.audio.first() else { return Ok(None) };
         if sound.frames() == 0 || pts_ms <= self.audio_at { return Ok(None) }
         let start = (u128::from(self.audio_at) * 48_000 / 1000) as usize;
         let end = (u128::from(pts_ms) * 48_000 / 1000) as usize;
@@ -933,7 +932,7 @@ mod tests {
         let sound = crate::audio_mastering::Soundtrack::new(48_000, 2,
             vec![0.25; 48_000 * 2]);
         let clip = crate::footage::Clip { width: 16, height: 16, fps: (25, 1),
-            frames: vec![vec![0; 16 * 16 * 3]], audio: Some(sound) };
+            frames: vec![vec![0; 16 * 16 * 3]], audio: vec![sound] };
         let mut source = MediaFileSource { clip, clock: Arc::new(AtomicU64::new(0)), audio_at: 0 };
         let chunk = source.take_audio(20).unwrap().unwrap();
         assert_eq!((chunk.sample_rate, chunk.channels), (48_000, 2));

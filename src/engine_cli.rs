@@ -2638,9 +2638,12 @@ pub fn help() -> String {
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
          --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
+         --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
          --pipeline SOURCE OUTPUT [PROFILE] [--steps JSON_ARRAY] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
+         --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -2658,9 +2661,13 @@ pub fn help() -> String {
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
 --render-queue watch    '{"directory":"incoming","settle_ms":2000,"presets":[{"name":"video","output_suffix":".mp4"}]}'
+--render-queue watch_start '{"directory":"incoming","presets":[{"name":"video","output_suffix":".mp4"}]}'
+--render-queue watch_status
+--render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
-Transport roles are caller, listener and rendezvous. Render writes MP4, Matroska or WAV according to the selected streams.
+Enter stop to end the watch console.
+Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines

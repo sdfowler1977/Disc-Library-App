@@ -23,14 +23,19 @@ fn media_output_with_tags(
     clip: &crate::footage::Clip,
     tags: Option<&crate::media_pipeline::types::MediaTags>,
 ) -> Result<Value, String> {
-    if clip.frames.is_empty() && clip.audio.as_ref().is_none_or(|a| a.frames() == 0) {
+    if clip.frames.is_empty() && clip.audio.iter().all(|a| a.frames() == 0) {
         return Err("Edit produced no media".into());
     }
     let path = field(x, "output")?;
+    let expected = if clip.frames.is_empty() { "wav" } else { "mp4" };
+    if !Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case(expected)) {
+        return Err(format!("Media output must be a {expected} file"));
+    }
     let src = x
         .get("source_path")
         .and_then(Value::as_str)
         .or_else(|| x.get("source").and_then(Value::as_str))
+        .or_else(|| x.get("sources").and_then(Value::as_object).and_then(|v| v.values().next()).and_then(Value::as_str))
         .ok_or("Missing source_path")?;
     if Path::new(path).exists() || Path::new(path) == Path::new(src) {
         return Err("Output already exists or matches source".into());
@@ -45,8 +50,8 @@ fn media_output_with_tags(
         None => crate::footage::write(Path::new(path), clip, bitrate)?,
     }
     Ok(
-        json!({"output":path,"frames":if clip.frames.is_empty() {clip.audio.as_ref().map_or(0, Soundtrack::frames)} else {clip.frames.len()},"width":clip.width,"height":clip.height,
-        "fps":[clip.fps.0,clip.fps.1],"audio_frames":clip.audio.as_ref().map_or(0, Soundtrack::frames)}),
+        json!({"output":path,"frames":if clip.frames.is_empty() {clip.audio.first().map_or(0, Soundtrack::frames)} else {clip.frames.len()},"width":clip.width,"height":clip.height,
+        "fps":[clip.fps.0,clip.fps.1],"audio_frames":clip.audio.first().map_or(0, Soundtrack::frames),"audio_tracks":clip.audio.len()}),
     )
 }
 
@@ -117,6 +122,7 @@ fn source(x: &Value) -> Result<Soundtrack, String> {
         .ok_or("Missing source_path")?;
     crate::footage::read(Path::new(path))?
         .audio
+        .into_iter().next()
         .ok_or_else(|| "Source contains no sound".into())
 }
 fn output(x: &Value, track: &Soundtrack) -> Result<Value, String> {
@@ -124,6 +130,9 @@ fn output(x: &Value, track: &Soundtrack) -> Result<Value, String> {
         return Err("Edit produced no frames".into());
     }
     let path = field(x, "output")?;
+    if !Path::new(path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("wav")) {
+        return Err("Sound output must be a WAV file".into());
+    }
     let source_path = x
         .get("source_path")
         .and_then(Value::as_str)
@@ -141,11 +150,14 @@ fn cut(track: &Soundtrack, start: usize, end: usize) -> Result<Soundtrack, Strin
     if start >= end || end > track.frames() {
         return Err("Invalid cut range".into());
     }
-    Ok(Soundtrack::new(
+    let mut result = Soundtrack::new(
         track.sample_rate,
         track.channels,
         track.samples[start * track.channels..end * track.channels].to_vec(),
-    ))
+    );
+    result.language = track.language;
+    result.name = track.name.clone();
+    Ok(result)
 }
 fn frame_to_sample(frame: u64, fps: u64, denominator: u64, rate: u32) -> Result<usize, String> {
     if fps == 0 || denominator == 0 {
@@ -288,11 +300,11 @@ fn copy_spans(x: &Value, spans: &[Value]) -> Result<Option<Value>, String> {
     }
     for (track, ranges) in audio {
         let spec = if track.is_ac3 {
-            AudioTrackSpec::ac3("Sound", *b"und", track.sample_rate, track.channels)
+            AudioTrackSpec::ac3(&track.name, track.language, track.sample_rate, track.channels)
         } else {
             AudioTrackSpec::aac(
-                "Sound",
-                *b"und",
+                &track.name,
+                track.language,
                 track.sample_rate,
                 track.channels,
                 track.audio_specific_config,
@@ -315,7 +327,14 @@ fn copy_spans(x: &Value, spans: &[Value]) -> Result<Option<Value>, String> {
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
     match name {
         "timeline_edl" => {
-            let media = media_source(x)?;
+            let primary = if x.get("source_path").is_some() || x.get("source").is_some() {
+                media_source(x)?
+            } else {
+                let first = x.get("sources").and_then(Value::as_object)
+                    .and_then(|sources| sources.values().next())
+                    .and_then(Value::as_str).ok_or("Missing EDL source")?;
+                crate::footage::read(Path::new(first))?
+            };
             let fps = integer(x, "fps")?;
             let den = integer(x, "denominator")?;
             let rate = crate::timeline_edl::Rational::checked_new(
@@ -330,7 +349,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 .tracks
                 .iter()
                 .find(|t| {
-                    t.kind == crate::timeline_edl::TrackKind::Video && !media.frames.is_empty()
+                    t.kind == crate::timeline_edl::TrackKind::Video && !primary.frames.is_empty()
                 })
                 .or_else(|| {
                     timeline
@@ -339,11 +358,30 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .find(|t| matches!(t.kind, crate::timeline_edl::TrackKind::Audio(_)))
                 })
                 .ok_or("EDL has no media track")?;
-            let mut rendered = Vec::new();
-            let mut audio = Vec::new();
-            let mut cursor = 0usize;
-            let mut audio_cursor = 0usize;
+            let mut sources = std::collections::BTreeMap::new();
+            if let Some(reels) = x.get("sources").and_then(Value::as_object) {
+                for (reel, path) in reels {
+                    let path = path.as_str().ok_or("Invalid reel path")?;
+                    sources.insert(reel.clone(), crate::footage::read(Path::new(path))?);
+                }
+            }
             for clip in &edit_track.clips {
+                if !sources.contains_key(&clip.reel) {
+                    if sources.is_empty() || clip.reel == "AX" {
+                        sources.insert(clip.reel.clone(), primary.clone());
+                    } else {
+                        return Err(format!("Missing source for reel {}", clip.reel));
+                    }
+                }
+            }
+            let mut rendered = Vec::new();
+            let mut audio: Vec<Soundtrack> = Vec::new();
+            let mut cursor = 0usize;
+            for clip in &edit_track.clips {
+                let media = sources.get(&clip.reel).ok_or("Missing reel")?;
+                if media.width != primary.width || media.height != primary.height || media.fps != primary.fps {
+                    return Err("Reel picture formats differ".into());
+                }
                 if !media.frames.is_empty() {
                     let place = position(clip.timeline_in, media.fps.0, media.fps.1)?;
                     let start = position(clip.source_in, media.fps.0, media.fps.1)?;
@@ -368,40 +406,58 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .checked_add(end - start)
                         .ok_or("EDL output overflow")?;
                 }
-                if let Some(track) = &media.audio {
-                    let ap = time_to_sample(clip.timeline_in, track.sample_rate)?;
-                    let a = time_to_sample(clip.source_in, track.sample_rate)?;
-                    let b = time_to_sample(clip.source_out, track.sample_rate)?;
-                    if ap < audio_cursor {
+                for (source_index, track) in media.audio.iter().enumerate() {
+                    let occurrence = media.audio[..source_index].iter().filter(|a| a.language == track.language && a.name == track.name).count();
+                    if audio.iter().filter(|a| a.language == track.language && a.name == track.name).count() <= occurrence {
+                        let mut blank = track.clone();
+                        blank.samples.clear();
+                        audio.push(blank);
+                    }
+                }
+                for dest_index in 0..audio.len() {
+                    let occurrence = audio[..dest_index].iter().filter(|a| a.language == audio[dest_index].language && a.name == audio[dest_index].name).count();
+                    let dest = &mut audio[dest_index];
+                    let source = media.audio.iter().filter(|track| track.language == dest.language && track.name == dest.name).nth(occurrence);
+                    if let Some(track) = source {
+                        if dest.sample_rate != track.sample_rate || dest.channels != track.channels {
+                            return Err("Reel sound formats differ".into());
+                        }
+                    }
+                    let ap = time_to_sample(clip.timeline_in, dest.sample_rate)?;
+                    if ap < dest.frames() {
                         return Err("Overlapping EDL audio".into());
                     }
-                    let span = cut(track, a, b)?;
-                    audio.resize(
-                        ap.checked_mul(track.channels).ok_or("EDL audio overflow")?,
+                    dest.samples.resize(
+                        ap.checked_mul(dest.channels).ok_or("EDL audio overflow")?,
                         0.0,
                     );
-                    audio.extend_from_slice(&span.samples);
-                    audio_cursor = ap.checked_add(span.frames()).ok_or("EDL audio overflow")?;
+                    if let Some(track) = source {
+                        let a = time_to_sample(clip.source_in, track.sample_rate)?;
+                        let b = time_to_sample(clip.source_out, track.sample_rate)?;
+                        dest.samples.extend_from_slice(&cut(track, a, b)?.samples);
+                    } else {
+                        let end = time_to_sample(clip.timeline_out(), dest.sample_rate)?;
+                        dest.samples.resize(end.checked_mul(dest.channels).ok_or("EDL audio overflow")?, 0.0);
+                    }
                 }
             }
             let result = crate::footage::Clip {
-                width: media.width,
-                height: media.height,
-                fps: media.fps,
+                width: primary.width,
+                height: primary.height,
+                fps: primary.fps,
                 frames: rendered,
-                audio: media
-                    .audio
-                    .as_ref()
-                    .map(|a| Soundtrack::new(a.sample_rate, a.channels, audio)),
+                audio,
             };
             let mut receipt = media_output(x, &result)?;
-            receipt["source_frames"] = json!(if media.frames.is_empty() {
-                media.audio.as_ref().map_or(0, Soundtrack::frames)
+            receipt["source_frames"] = json!(if primary.frames.is_empty() {
+                primary.audio.first().map_or(0, Soundtrack::frames)
             } else {
-                media.frames.len()
+                primary.frames.len()
             });
             receipt["clips"] = json!(edit_track.clips.len());
-            receipt["xml"] = json!(timeline.to_xml().map_err(|e| e.to_string())?);
+            receipt["reels"] = json!(sources.len());
+            let xml = timeline.to_xml().map_err(|e| e.to_string())?;
+            receipt["xml"] = json!(xml);
             Ok(receipt)
         }
         "capture_playbooks" => {
@@ -446,7 +502,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                                 if action.command == "trim" {
                                     media.frames = media.frames[a..b].to_vec();
                                 }
-                                if let Some(track) = &mut media.audio {
+                                for track in &mut media.audio {
                                     let first = usize::try_from(
                                         u128::from(start) * u128::from(track.sample_rate) / 1000,
                                     )
@@ -466,7 +522,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             }
                             "reverse" => {
                                 media.frames.reverse();
-                                if let Some(track) = &mut media.audio {
+                                for track in &mut media.audio {
                                     let channels = track.channels;
                                     for i in 0..track.frames() / 2 {
                                         for c in 0..channels {
@@ -478,7 +534,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                                 Ok(())
                             }
                             "gain" | "normalize" => {
-                                let track = media.audio.as_mut().ok_or("Source has no audio")?;
+                                if media.audio.is_empty() { return Err("Source has no audio".into()); }
                                 let level = if action.command == "gain" {
                                     let v: f32 =
                                         arg("level")?.parse().map_err(|_| "Invalid level")?;
@@ -487,16 +543,17 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                                     }
                                     v
                                 } else {
-                                    let peak =
-                                        track.samples.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+                                    let peak = media.audio.iter().flat_map(|t| t.samples.iter()).fold(0.0_f32, |p, s| p.max(s.abs()));
                                     if peak > 0.0 {
                                         1.0 / peak
                                     } else {
                                         1.0
                                     }
                                 };
-                                for sample in &mut track.samples {
-                                    *sample = (*sample * level).clamp(-1.0, 1.0);
+                                for track in &mut media.audio {
+                                    for sample in &mut track.samples {
+                                        *sample = (*sample * level).clamp(-1.0, 1.0);
+                                    }
                                 }
                                 Ok(())
                             }
@@ -524,10 +581,10 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 receipt["triggers_fired"] = json!(report.triggers_fired);
                 return Ok(receipt);
             }
-            struct Executor(Mutex<Soundtrack>);
+            struct Executor(Mutex<Vec<Soundtrack>>);
             impl ActionExecutor for Executor {
                 fn execute(&self, action: &Action, _vars: &VariableTable) -> Result<(), String> {
-                    let mut track = self.0.lock().map_err(|_| "Capture lock poisoned")?;
+                    let mut tracks = self.0.lock().map_err(|_| "Capture lock poisoned")?;
                     let arg = |key: &str| {
                         action
                             .arguments
@@ -536,6 +593,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             .map(|(_, v)| v.as_str())
                             .ok_or_else(|| format!("Missing {key}"))
                     };
+                    for track in tracks.iter_mut() {
                     match action.command.as_str() {
                         "trim" => {
                             let start: u64 =
@@ -604,11 +662,14 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             Ok(())
                         }
                         _ => Err(format!("Unsupported action {}", action.command)),
+                    }?
                     }
+                    Ok(())
                 }
             }
             let playbook = Playbook::parse(field(x, "text")?).map_err(|e| e.to_string())?;
-            let executor = Executor(Mutex::new(media.audio.ok_or("No captured audio")?));
+            if media.audio.is_empty() { return Err("No captured audio".into()); }
+            let executor = Executor(Mutex::new(media.audio));
             let report = crate::capture_playbooks::run(&playbook, &VariableTable::new(), &executor)
                 .map_err(|e| e.to_string())?;
             if !report.failures.is_empty() {
@@ -617,20 +678,33 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             if report.actions_run == 0 {
                 return Err("Playbook executed no actions".into());
             }
-            let track = executor
+            let tracks = executor
                 .0
                 .into_inner()
                 .map_err(|_| "Capture lock poisoned")?;
-            let mut receipt = output(x, &track)?;
+            let mut receipt = media_output(x, &crate::footage::Clip {
+                width: media.width, height: media.height, fps: media.fps,
+                frames: media.frames, audio: tracks,
+            })?;
             receipt["actions_run"] = json!(report.actions_run);
             receipt["triggers_fired"] = json!(report.triggers_fired);
             Ok(receipt)
         }
         "hotkey_macros" => {
+            if let Some(connection) = x.get("connection_file").and_then(Value::as_str) {
+                let mut request = x.clone();
+                let object = request.as_object_mut().ok_or("Invalid hotkey input")?;
+                object.remove("connection_file");
+                object.remove("source_path");
+                object.remove("source");
+                object.remove("output");
+                return crate::net::Client::load(Path::new(connection))?
+                    .call("hotkey_macros", request);
+            }
             let mut media = media_source(x)?;
             let mut muted = false;
             let actions = crate::dispatch_shortcut(x, |op| {
-                if !matches!(op, crate::hotkey_macros::Operation::ToggleSourceMute) {
+                if !matches!(op, crate::hotkey_macros::ExpandedAction::ToggleSourceMute) {
                     return Err(
                         "Use a live studio session for recording, replay or scene actions".into(),
                     );
@@ -641,9 +715,9 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             if actions.is_empty() {
                 return Err("Unbound stroke".into());
             }
-            let audio = media.audio.as_mut().ok_or("Source has no sound to mute")?;
+            if media.audio.is_empty() { return Err("Source has no sound to mute".into()); }
             if muted {
-                audio.samples.fill(0.0);
+                for audio in &mut media.audio { audio.samples.fill(0.0); }
             }
             let mut receipt = media_output(x, &media)?;
             receipt["dispatched"] = actions[0].clone();
@@ -716,7 +790,8 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .and_then(Value::as_array)
                         .ok_or("Missing spans")?;
                     let mut frames = Vec::new();
-                    let mut samples = Vec::new();
+                    let mut audio = media.audio.clone();
+                    for track in &mut audio { track.samples.clear(); }
                     for span in spans {
                         let start = usize::try_from(
                             span.get("start")
@@ -734,7 +809,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             return Err("Span exceeds source".into());
                         }
                         frames.extend_from_slice(&media.frames[start..end]);
-                        if let Some(a) = &media.audio {
+                        for (index, a) in media.audio.iter().enumerate() {
                             let first = frame_to_sample(
                                 start as u64,
                                 media.fps.0.into(),
@@ -749,16 +824,12 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             )?
                             .min(a.frames());
                             if last > first {
-                                samples.extend_from_slice(
+                                audio[index].samples.extend_from_slice(
                                     &a.samples[first * a.channels..last * a.channels],
                                 );
                             }
                         }
                     }
-                    let audio = media
-                        .audio
-                        .as_ref()
-                        .map(|a| Soundtrack::new(a.sample_rate, a.channels, samples));
                     let rendered = crate::footage::Clip {
                         width: media.width,
                         height: media.height,
@@ -887,6 +958,35 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             Ok(receipt)
         }
         "media_organizer" => {
+            if let Some(folder) = x.get("source_folder").and_then(Value::as_str) {
+                let mut files = crate::media_organizer::media_in_folder(Path::new(folder))?;
+                files.sort();
+                if files.is_empty() { return Err("No supported media in source folder".into()); }
+                let destination = Path::new(field(x, "output")?);
+                if !destination.is_dir() { return Err("Batch output must be a folder".into()); }
+                let mut results = Vec::with_capacity(files.len());
+                for file in files {
+                    let mut item = x.clone();
+                    item.as_object_mut().ok_or("Invalid batch input")?.remove("source_folder");
+                    item["source_path"] = json!(file);
+                    results.push(operation(name, &item)?);
+                }
+                let default_catalog = crate::queue::home().join("recordings.json");
+                let catalog_path = x.get("catalog_path").and_then(Value::as_str)
+                    .map(Path::new).unwrap_or(&default_catalog);
+                let catalog = crate::media_organizer::MediaCatalog::load(catalog_path)?;
+                let duplicates: Vec<Value> = catalog.duplicate_groups().iter().map(|group| json!({
+                    "title":group.keeper().tags.title,
+                    "keeper":group.keeper().file_name,
+                    "copies":group.entries.iter().map(|entry| json!({
+                        "file":entry.file_name,
+                        "size_bytes":entry.facts.map(|f| f.size_bytes),
+                        "height":entry.facts.and_then(|f| f.height),
+                        "audio_channels":entry.facts.and_then(|f| f.audio_channels)
+                    })).collect::<Vec<_>>()
+                })).collect();
+                return Ok(json!({"files":results,"count":results.len(),"duplicate_groups":duplicates,"catalog_entries":catalog.len()}));
+            }
             let media = media_source(x)?;
             let path = x
                 .get("source_path")
@@ -911,9 +1011,17 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 } else {
                     "mp4"
                 };
-                let name = format!("{stem}.{extension}");
+                let mut name = format!("{stem}.{extension}");
                 if stem.is_empty() || name.contains(['/', '\\']) {
                     return Err("Invalid recording name".into());
+                }
+                if destination.join(&name).exists() {
+                    let original = Path::new(path).file_stem().and_then(|s| s.to_str())
+                        .ok_or("Invalid source name")?;
+                    if original.contains(['/', '\\']) || original.chars().any(char::is_control) {
+                        return Err("Invalid source name".into());
+                    }
+                    name = format!("{stem} - {original}.{extension}");
                 }
                 options["output"] = json!(destination.join(name));
             }
@@ -970,10 +1078,12 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .len(),
                     height: u32::try_from(media.height).ok().filter(|v| *v > 0),
                     bitrate_kbps: None,
-                    video_codec: None,
+                    video_codec: if media.frames.is_empty() { None } else {
+                        Some(crate::media_organizer::VideoCodec::H264)
+                    },
                     audio_channels: media
                         .audio
-                        .as_ref()
+                        .first()
                         .and_then(|a| u32::try_from(a.channels).ok()),
                     hdr: None,
                 };

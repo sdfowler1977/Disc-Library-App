@@ -48,9 +48,9 @@ use std::time::Duration;
 pub const CATALOG_FORMAT: &str = "media-catalog";
 
 /// The media file extensions the organizer recognizes.
-const MEDIA_EXTENSIONS: [&str; 16] = [
+const MEDIA_EXTENSIONS: [&str; 18] = [
     "mp4", "mkv", "avi", "m4v", "mov", "mpg", "mpeg", "ts", "webm", "wmv", "flac", "mp3", "m4a",
-    "aac", "ogg", "opus",
+    "aac", "ogg", "opus", "wav", "m2v",
 ];
 
 /// The audio marker words the title drops: they name the audio track, not
@@ -89,6 +89,20 @@ pub fn is_media(path: &Path) -> bool {
         .map_or(false, |extension| {
             MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         })
+}
+
+/// Enumerate recognized regular files in a recording folder for batch ingest.
+pub fn media_in_folder(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_file() && is_media(&entry.path()) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 // ---------------------------------------------------------------------------

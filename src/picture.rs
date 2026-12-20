@@ -100,6 +100,240 @@ fn number(x: &Value, key: &str, default: f64) -> R<f64> {
         Err(format!("Invalid {key}"))
     }
 }
+fn motion_easing(value: Option<&str>) -> R<crate::keyframe_motion::Easing> {
+    use crate::keyframe_motion::{BezierCurve, Easing};
+    match value.unwrap_or("linear") {
+        "linear" => Ok(Easing::Linear),
+        "hold" => Ok(Easing::Hold),
+        "auto" => Ok(Easing::Auto),
+        "ease_in" => Ok(Easing::Bezier(BezierCurve::ease_in())),
+        "ease_out" => Ok(Easing::Bezier(BezierCurve::ease_out())),
+        "ease_in_out" => Ok(Easing::Bezier(BezierCurve::ease_in_out())),
+        _ => Err("Unknown keyframe easing".into()),
+    }
+}
+fn motion_tracks(
+    x: &Value,
+    last: usize,
+    width: usize,
+    height: usize,
+) -> R<crate::keyframe_motion::PropertyTracks> {
+    use crate::keyframe_motion::{Keyframe, Property, PropertyTracks, Track, Value as MotionValue};
+    let mut tracks = PropertyTracks::default();
+    let properties = [
+        ("position", Property::Position),
+        ("scale", Property::Scale),
+        ("rotation", Property::Rotation),
+        ("opacity", Property::Opacity),
+        ("crop", Property::Crop),
+    ];
+    if let Some(keys) = x.get("keyframes").and_then(Value::as_array) {
+        if keys.is_empty() {
+            return Err("Keyframes array is empty".into());
+        }
+        for (name, property) in properties {
+            let mut track = Track::new(property);
+            for key in keys {
+                let Some(raw) = key.get(name).or_else(|| {
+                    if name == "rotation" {
+                        key.get("degrees")
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                let frame = key
+                    .get("frame")
+                    .and_then(Value::as_u64)
+                    .ok_or("Invalid keyframe frame")?;
+                let values: Vec<f64> = if let Some(array) = raw.as_array() {
+                    array
+                        .iter()
+                        .map(|v| {
+                            v.as_f64()
+                                .filter(|n| n.is_finite())
+                                .ok_or_else(|| format!("Invalid {name}"))
+                        })
+                        .collect::<R<_>>()?
+                } else if name == "rotation" || name == "opacity" {
+                    vec![raw
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| format!("Invalid {name}"))?]
+                } else {
+                    return Err(format!("Invalid {name}"));
+                };
+                let values = if name == "rotation" && values.len() == 1 {
+                    vec![0.0, 0.0, values[0]]
+                } else if (name == "position" || name == "scale") && values.len() == 2 {
+                    vec![
+                        values[0],
+                        values[1],
+                        if name == "scale" { 1.0 } else { 0.0 },
+                    ]
+                } else {
+                    values
+                };
+                track
+                    .add_key(Keyframe::new(
+                        frame as f64,
+                        MotionValue::vector(&values),
+                        motion_easing(key.get("easing").and_then(Value::as_str))?,
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+            if !track.keys.is_empty() {
+                match property {
+                    Property::Position => tracks.position = Some(track),
+                    Property::Scale => tracks.scale = Some(track),
+                    Property::Rotation => tracks.rotation = Some(track),
+                    Property::Opacity => tracks.opacity = Some(track),
+                    Property::Crop => tracks.crop = Some(track),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if tracks.rotation.is_none() && (x.get("degrees").is_some() || x.get("end_degrees").is_some()) {
+        let start = number(x, "degrees", 0.0)?;
+        let end = number(x, "end_degrees", start)?;
+        let mut track = Track::new(Property::Rotation);
+        track
+            .add_key(Keyframe::new(
+                0.0,
+                MotionValue::vector(&[0.0, 0.0, start]),
+                motion_easing(x.get("easing").and_then(Value::as_str))?,
+            ))
+            .map_err(|e| e.to_string())?;
+        track
+            .add_key(Keyframe::new(
+                last as f64,
+                MotionValue::vector(&[0.0, 0.0, end]),
+                crate::keyframe_motion::Easing::Linear,
+            ))
+            .map_err(|e| e.to_string())?;
+        tracks.rotation = Some(track);
+    }
+    let _ = (width, height);
+    Ok(tracks)
+}
+fn animated_frame(
+    frame: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    transform: crate::keyframe_motion::Transform,
+) -> R<()> {
+    use crate::keyframe_motion::{Image16, Matrix4, Sampling, Warp};
+    if transform.position[2] != 0.0
+        || transform.rotation[0] != 0.0
+        || transform.rotation[1] != 0.0
+        || transform.scale[2] != 1.0
+    {
+        return Err("Video frame requires a planar transform".into());
+    }
+    if !(0.0..=1.0).contains(&transform.opacity)
+        || transform.scale.iter().any(|v| !v.is_finite() || *v == 0.0)
+    {
+        return Err("Invalid animated transform".into());
+    }
+    let samples = frame
+        .chunks_exact(3)
+        .map(|p| {
+            [
+                u16::from(p[0]) * 257,
+                u16::from(p[1]) * 257,
+                u16::from(p[2]) * 257,
+            ]
+        })
+        .collect();
+    let mut image = Image16::from_samples(width, height, samples).map_err(|e| e.to_string())?;
+    if let Some(crop) = transform.crop {
+        if crop.is_empty() {
+            return Err("Invalid animated crop".into());
+        }
+        for (i, p) in image.samples_mut().iter_mut().enumerate() {
+            let x = (i % width) as f64;
+            let y = (i / width) as f64;
+            if x < crop.left || x >= crop.right || y < crop.top || y >= crop.bottom {
+                *p = [0; 3];
+            }
+        }
+    }
+    let mut dest = Image16::new(width, height);
+    let cx = width as f64 / 2.0;
+    let cy = height as f64 / 2.0;
+    let (s, c) = transform.rotation[2].to_radians().sin_cos();
+    let sx = transform.scale[0];
+    let sy = transform.scale[1];
+    let tx = cx + transform.position[0];
+    let ty = cy + transform.position[1];
+    let matrix = Matrix4::from_rows([
+        [c * sx, -s * sy, 0.0, tx - c * sx * cx + s * sy * cy],
+        [s * sx, c * sy, 0.0, ty - s * sx * cx - c * sy * cy],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    Warp::new(matrix, Sampling::Bilinear)
+        .sample_into(&image, &mut dest)
+        .map_err(|e| e.to_string())?;
+    *frame = dest
+        .samples()
+        .iter()
+        .flat_map(|p| p.map(|v| ((f64::from(v) * transform.opacity).round() as u16 / 257) as u8))
+        .collect();
+    Ok(())
+}
+fn blend_animated_layer(
+    frame: &mut [u8],
+    surface: &crate::motion_graphics::Surface,
+    width: usize,
+    height: usize,
+    transform: crate::keyframe_motion::Transform,
+) -> R<()> {
+    if transform.position[2] != 0.0
+        || transform.rotation[0] != 0.0
+        || transform.rotation[1] != 0.0
+        || transform.scale[2] != 1.0
+    {
+        return Err("Motion layer requires a planar transform".into());
+    }
+    if !(0.0..=1.0).contains(&transform.opacity)
+        || transform.scale[0] == 0.0
+        || transform.scale[1] == 0.0
+    {
+        return Err("Invalid layer transform".into());
+    }
+    let (s, c) = transform.rotation[2].to_radians().sin_cos();
+    let cx = width as f64 / 2.0;
+    let cy = height as f64 / 2.0;
+    let pixels = surface.pixels();
+    for (i, dest) in frame.chunks_exact_mut(3).enumerate() {
+        let dx = i % width;
+        let dy = i / width;
+        let px = dx as f64 - cx - transform.position[0];
+        let py = dy as f64 - cy - transform.position[1];
+        let sx = ((c * px + s * py) / transform.scale[0] + cx).round();
+        let sy = ((-s * px + c * py) / transform.scale[1] + cy).round();
+        if sx < 0.0 || sy < 0.0 || sx >= width as f64 || sy >= height as f64 {
+            continue;
+        }
+        if let Some(crop) = transform.crop {
+            if sx < crop.left || sx >= crop.right || sy < crop.top || sy >= crop.bottom {
+                continue;
+            }
+        }
+        let src = pixels[sy as usize * width + sx as usize];
+        let alpha = (f64::from(src.a) * transform.opacity).round() as u32;
+        for (j, channel) in dest.iter_mut().enumerate() {
+            let sample = [src.r, src.g, src.b][j] as u32;
+            let scaled = (f64::from(sample) * transform.opacity).round() as u32;
+            let mixed = scaled + (u32::from(*channel) * 257 * (65535 - alpha) + 32767) / 65535;
+            *channel = (mixed.min(65535) / 257) as u8;
+        }
+    }
+    Ok(())
+}
 fn paths(x: &Value) -> R<(&Path, &Path)> {
     let a = Path::new(field(x, "source")?);
     let b = Path::new(field(x, "output")?);
@@ -360,8 +594,15 @@ mod filter_tests {
 }
 pub fn operation(name: &str, x: &Value) -> R<Value> {
     let (source, output) = paths(x)?;
-    if name != "interchange_atoms" && source.extension().is_some_and(|e| e != "ppm") {
+    if name == "interchange_atoms" && output.extension().is_none_or(|e| e != "mp4") {
+        return Err("Interchange output must be an MP4 file".into());
+    }
+    let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
+    if name != "interchange_atoms" && !source_is_ppm {
         return video_operation(name, source, output, x);
+    }
+    if name != "interchange_atoms" && output.extension().is_none_or(|e| e != "ppm") {
+        return Err("Picture output must be a PPM file".into());
     }
     match name {
         "video_filters" => {
@@ -374,6 +615,22 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
         "keyframe_motion" => {
             use crate::keyframe_motion::{Image16, Matrix4, Sampling, Warp};
             let (w, h, rgb) = read_ppm(source)?;
+            if x.get("keyframes")
+                .and_then(Value::as_array)
+                .is_some_and(|keys| {
+                    keys.iter().any(|k| {
+                        ["position", "scale", "opacity", "crop", "rotation"]
+                            .iter()
+                            .any(|name| k.get(*name).is_some())
+                    })
+                })
+            {
+                let tracks = motion_tracks(x, 0, w as usize, h as usize)?;
+                let mut out = rgb;
+                animated_frame(&mut out, w as usize, h as usize, tracks.transform_at(0.0))?;
+                write_ppm(output, w, h, &out)?;
+                return Ok(ppm_result(output, w, h));
+            }
             let samples = rgb
                 .chunks_exact(3)
                 .map(|p| {
@@ -471,138 +728,196 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
             clip.height = height as usize;
         }
         "keyframe_motion" => {
-            use crate::keyframe_motion::{
-                BezierCurve, Easing, Image16, Keyframe, Matrix4, Property, Sampling, Track,
-                Value as MotionValue, Warp,
-            };
-            let start = number(x, "degrees", 0.0)?;
-            let end = number(x, "end_degrees", start)?;
-            let easing = x.get("easing").and_then(Value::as_str).unwrap_or("linear");
-            if !matches!(easing, "linear" | "ease_in" | "ease_out" | "ease_in_out") {
-                return Err("Unknown easing".into());
-            }
-            let mut rotation = Track::new(Property::Rotation);
-            if let Some(keys) = x.get("keyframes").and_then(Value::as_array) {
-                if keys.is_empty() {
-                    return Err("Keyframes array is empty".into());
+            if x.get("keyframes")
+                .and_then(Value::as_array)
+                .is_some_and(|keys| {
+                    keys.iter().any(|k| {
+                        ["position", "scale", "opacity", "crop", "rotation"]
+                            .iter()
+                            .any(|name| k.get(*name).is_some())
+                    })
+                })
+            {
+                let tracks = motion_tracks(x, count.saturating_sub(1), clip.width, clip.height)?;
+                for (index, frame) in clip.frames.iter_mut().enumerate() {
+                    animated_frame(
+                        frame,
+                        clip.width,
+                        clip.height,
+                        tracks.transform_at(index as f64),
+                    )?;
                 }
-                for key in keys {
-                    let frame = key
-                        .get("frame")
-                        .and_then(Value::as_u64)
-                        .ok_or("Invalid keyframe frame")?;
-                    let degrees = key
-                        .get("degrees")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite())
-                        .ok_or("Invalid keyframe degrees")?;
-                    let easing = match key
-                        .get("easing")
-                        .and_then(Value::as_str)
-                        .unwrap_or("linear")
-                    {
-                        "linear" => Easing::Linear,
-                        "hold" => Easing::Hold,
+            } else {
+                use crate::keyframe_motion::{
+                    BezierCurve, Easing, Image16, Keyframe, Matrix4, Property, Sampling, Track,
+                    Value as MotionValue, Warp,
+                };
+                let start = number(x, "degrees", 0.0)?;
+                let end = number(x, "end_degrees", start)?;
+                let easing = x.get("easing").and_then(Value::as_str).unwrap_or("linear");
+                if !matches!(easing, "linear" | "ease_in" | "ease_out" | "ease_in_out") {
+                    return Err("Unknown easing".into());
+                }
+                let mut rotation = Track::new(Property::Rotation);
+                if let Some(keys) = x.get("keyframes").and_then(Value::as_array) {
+                    if keys.is_empty() {
+                        return Err("Keyframes array is empty".into());
+                    }
+                    for key in keys {
+                        let frame = key
+                            .get("frame")
+                            .and_then(Value::as_u64)
+                            .ok_or("Invalid keyframe frame")?;
+                        let degrees = key
+                            .get("degrees")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or("Invalid keyframe degrees")?;
+                        let easing = match key
+                            .get("easing")
+                            .and_then(Value::as_str)
+                            .unwrap_or("linear")
+                        {
+                            "linear" => Easing::Linear,
+                            "hold" => Easing::Hold,
+                            "ease_in" => Easing::Bezier(BezierCurve::ease_in()),
+                            "ease_out" => Easing::Bezier(BezierCurve::ease_out()),
+                            "ease_in_out" => Easing::Bezier(BezierCurve::ease_in_out()),
+                            "auto" => Easing::Auto,
+                            _ => return Err("Unknown keyframe easing".into()),
+                        };
+                        rotation
+                            .add_key(Keyframe::new(
+                                frame as f64,
+                                MotionValue::vector(&[0.0, 0.0, degrees]),
+                                easing,
+                            ))
+                            .map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    let curve = match easing {
                         "ease_in" => Easing::Bezier(BezierCurve::ease_in()),
                         "ease_out" => Easing::Bezier(BezierCurve::ease_out()),
                         "ease_in_out" => Easing::Bezier(BezierCurve::ease_in_out()),
-                        "auto" => Easing::Auto,
-                        _ => return Err("Unknown keyframe easing".into()),
+                        _ => Easing::Linear,
                     };
                     rotation
                         .add_key(Keyframe::new(
-                            frame as f64,
-                            MotionValue::vector(&[0.0, 0.0, degrees]),
-                            easing,
+                            0.0,
+                            MotionValue::vector(&[0.0, 0.0, start]),
+                            curve,
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    rotation
+                        .add_key(Keyframe::new(
+                            count.saturating_sub(1) as f64,
+                            MotionValue::vector(&[0.0, 0.0, end]),
+                            Easing::Linear,
                         ))
                         .map_err(|e| e.to_string())?;
                 }
-            } else {
-                let curve = match easing {
-                    "ease_in" => Easing::Bezier(BezierCurve::ease_in()),
-                    "ease_out" => Easing::Bezier(BezierCurve::ease_out()),
-                    "ease_in_out" => Easing::Bezier(BezierCurve::ease_in_out()),
-                    _ => Easing::Linear,
-                };
-                rotation
-                    .add_key(Keyframe::new(
-                        0.0,
-                        MotionValue::vector(&[0.0, 0.0, start]),
-                        curve,
-                    ))
-                    .map_err(|e| e.to_string())?;
-                rotation
-                    .add_key(Keyframe::new(
-                        count.saturating_sub(1) as f64,
-                        MotionValue::vector(&[0.0, 0.0, end]),
-                        Easing::Linear,
-                    ))
-                    .map_err(|e| e.to_string())?;
-            }
-            for (index, frame) in clip.frames.iter_mut().enumerate() {
-                let deg = rotation
-                    .value_at(index as f64)
-                    .and_then(|v| v.component(2))
-                    .ok_or("Rotation track has no angle")?;
-                let samples = frame
-                    .chunks_exact(3)
-                    .map(|p| {
-                        [
-                            u16::from(p[0]) * 257,
-                            u16::from(p[1]) * 257,
-                            u16::from(p[2]) * 257,
-                        ]
-                    })
-                    .collect();
-                let image = Image16::from_samples(clip.width, clip.height, samples)
-                    .map_err(|e| e.to_string())?;
-                let mut dest = Image16::new(clip.width, clip.height);
-                let cx = clip.width as f64 / 2.0;
-                let cy = clip.height as f64 / 2.0;
-                let (s, c) = deg.to_radians().sin_cos();
-                let matrix = Matrix4::from_rows([
-                    [c, -s, 0.0, cx - c * cx + s * cy],
-                    [s, c, 0.0, cy - s * cx - c * cy],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                ]);
-                Warp::new(matrix, Sampling::Bilinear)
-                    .sample_into(&image, &mut dest)
-                    .map_err(|e| e.to_string())?;
-                *frame = dest
-                    .samples()
-                    .iter()
-                    .flat_map(|p| p.map(|v| (v / 257) as u8))
-                    .collect();
+                for (index, frame) in clip.frames.iter_mut().enumerate() {
+                    let deg = rotation
+                        .value_at(index as f64)
+                        .and_then(|v| v.component(2))
+                        .ok_or("Rotation track has no angle")?;
+                    let samples = frame
+                        .chunks_exact(3)
+                        .map(|p| {
+                            [
+                                u16::from(p[0]) * 257,
+                                u16::from(p[1]) * 257,
+                                u16::from(p[2]) * 257,
+                            ]
+                        })
+                        .collect();
+                    let image = Image16::from_samples(clip.width, clip.height, samples)
+                        .map_err(|e| e.to_string())?;
+                    let mut dest = Image16::new(clip.width, clip.height);
+                    let cx = clip.width as f64 / 2.0;
+                    let cy = clip.height as f64 / 2.0;
+                    let (s, c) = deg.to_radians().sin_cos();
+                    let matrix = Matrix4::from_rows([
+                        [c, -s, 0.0, cx - c * cx + s * cy],
+                        [s, c, 0.0, cy - s * cx - c * cy],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ]);
+                    Warp::new(matrix, Sampling::Bilinear)
+                        .sample_into(&image, &mut dest)
+                        .map_err(|e| e.to_string())?;
+                    *frame = dest
+                        .samples()
+                        .iter()
+                        .flat_map(|p| p.map(|v| (v / 257) as u8))
+                        .collect();
+                }
             }
         }
         "motion_graphics" => {
-            let template = title_template(x, width, height)?;
-            if template.layers.is_empty() {
-                return Err("Template has no visible layers".into());
-            }
-            if template.width != width || template.height != height {
-                return Err("Template and video dimensions differ".into());
-            }
-            let start = frame_index(x, "start_frame", 0)?;
-            let end = frame_index(x, "end_frame", count)?;
-            if start >= end || end > count {
-                return Err("Invalid title timeline range".into());
-            }
-            let overlay = crate::motion_graphics::render_template(
-                &template,
-                &crate::motion_graphics::FontBook::new(),
-                &crate::motion_graphics::RenderOptions::new(0.25, 0.25)?,
-                &Default::default(),
-            )?;
-            for frame in &mut clip.frames[start..end] {
-                for (p, src) in frame.chunks_exact_mut(3).zip(overlay.pixels()) {
-                    let a = u32::from(src.a);
-                    for (channel, v) in p.iter_mut().enumerate() {
-                        let s = [src.r, src.g, src.b][channel] as u32;
-                        let background = u32::from(*v) * 257;
-                        *v = ((s + (background * (65535 - a) + 32767) / 65535).min(65535) / 257)
-                            as u8;
+            if let Some(layers) = x.get("layers").and_then(Value::as_array) {
+                if layers.is_empty() {
+                    return Err("No motion layers".into());
+                }
+                for layer in layers {
+                    let start = frame_index(layer, "start_frame", 0)?;
+                    let end = frame_index(layer, "end_frame", count)?;
+                    if start >= end || end > count {
+                        return Err("Invalid layer timeline range".into());
+                    }
+                    let template = title_template(layer, width, height)?;
+                    if template.width != width
+                        || template.height != height
+                        || template.layers.is_empty()
+                    {
+                        return Err("Invalid motion layer template".into());
+                    }
+                    let surface = crate::motion_graphics::render_template(
+                        &template,
+                        &crate::motion_graphics::FontBook::new(),
+                        &crate::motion_graphics::RenderOptions::new(0.25, 0.25)?,
+                        &Default::default(),
+                    )?;
+                    let tracks =
+                        motion_tracks(layer, end - start - 1, width as usize, height as usize)?;
+                    for (relative, frame) in clip.frames[start..end].iter_mut().enumerate() {
+                        blend_animated_layer(
+                            frame,
+                            &surface,
+                            width as usize,
+                            height as usize,
+                            tracks.transform_at(relative as f64),
+                        )?;
+                    }
+                }
+            } else {
+                let template = title_template(x, width, height)?;
+                if template.layers.is_empty() {
+                    return Err("Template has no visible layers".into());
+                }
+                if template.width != width || template.height != height {
+                    return Err("Template and video dimensions differ".into());
+                }
+                let start = frame_index(x, "start_frame", 0)?;
+                let end = frame_index(x, "end_frame", count)?;
+                if start >= end || end > count {
+                    return Err("Invalid title timeline range".into());
+                }
+                let overlay = crate::motion_graphics::render_template(
+                    &template,
+                    &crate::motion_graphics::FontBook::new(),
+                    &crate::motion_graphics::RenderOptions::new(0.25, 0.25)?,
+                    &Default::default(),
+                )?;
+                for frame in &mut clip.frames[start..end] {
+                    for (p, src) in frame.chunks_exact_mut(3).zip(overlay.pixels()) {
+                        let a = u32::from(src.a);
+                        for (channel, v) in p.iter_mut().enumerate() {
+                            let s = [src.r, src.g, src.b][channel] as u32;
+                            let background = u32::from(*v) * 257;
+                            *v = ((s + (background * (65535 - a) + 32767) / 65535).min(65535) / 257)
+                                as u8;
+                        }
                     }
                 }
             }
@@ -611,7 +926,7 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     }
     crate::footage::write(output, &clip, integer(x, "bitrate_kbps", 8000)?)?;
     Ok(
-        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":clip.audio.is_some()}),
+        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":!clip.audio.is_empty()}),
     )
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
@@ -623,18 +938,21 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if videos.is_empty() {
         return Err("MP4 has no video frames".into());
     }
-    let ratio = crate::interchange_atoms::PixelAspectRatio {
-        h_spacing: integer(x, "horizontal", 1)?,
-        v_spacing: integer(x, "vertical", 1)?,
-    };
-    // The interchange stream carries version and flags. Inside a video
-    // sample entry pasp is a plain box with just the two spacing fields.
-    let interchange = crate::interchange_atoms::write_pixel_aspect_ratio(&ratio)?;
-    let mut atom = 16u32.to_be_bytes().to_vec();
-    atom.extend_from_slice(&interchange[4..8]);
-    atom.extend_from_slice(&interchange[12..]);
     let input = fs::read(source).map_err(|e| e.to_string())?;
-    let mut changed = replace_atom(&input, &atom, b"pasp")?;
+    let mut changed = input.clone();
+    if x.get("horizontal").is_some() || x.get("vertical").is_some() {
+        let ratio = crate::interchange_atoms::PixelAspectRatio {
+            h_spacing: integer(x, "horizontal", 1)?,
+            v_spacing: integer(x, "vertical", 1)?,
+        };
+        // The interchange stream carries version and flags. Inside a video
+        // sample entry pasp is a plain box with just the two spacing fields.
+        let interchange = crate::interchange_atoms::write_pixel_aspect_ratio(&ratio)?;
+        let mut atom = 16u32.to_be_bytes().to_vec();
+        atom.extend_from_slice(&interchange[4..8]);
+        atom.extend_from_slice(&interchange[12..]);
+        changed = replace_atom(&changed, &atom, b"pasp")?;
+    }
     let crop_keys = [
         "crop_width_n",
         "crop_width_d",
@@ -675,6 +993,108 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         let crop = crate::interchange_atoms::write_clean_aperture(&aperture)?;
         changed = replace_atom(&changed, &crop, b"clap")?;
     }
+    if let Some(colour) = x.get("colour").and_then(Value::as_str) {
+        let metadata = match colour {
+            "bt709" => crate::interchange_atoms::ColourMetadata::bt709(),
+            "bt2020_sdr" => crate::interchange_atoms::ColourMetadata::bt2020_sdr(),
+            "bt2020_pq" => crate::interchange_atoms::ColourMetadata::bt2020_pq(),
+            "bt2020_hlg" => crate::interchange_atoms::ColourMetadata::bt2020_hlg(),
+            _ => return Err("Unknown colour metadata".into()),
+        };
+        let full = crate::interchange_atoms::write_colour_metadata(&metadata)?;
+        let mut plain = (full.len() as u32 - 4).to_be_bytes().to_vec();
+        plain.extend_from_slice(&full[4..8]);
+        plain.extend_from_slice(&full[12..]);
+        changed = replace_atom(&changed, &plain, b"colr")?;
+    }
+    if x.get("fields").is_some() || x.get("field_detail").is_some() {
+        let fields = u8::try_from(integer(x, "fields", 1)?).map_err(|_| "Invalid fields")?;
+        let detail =
+            u8::try_from(integer(x, "field_detail", 0)?).map_err(|_| "Invalid field_detail")?;
+        let atom =
+            crate::interchange_atoms::write_field_order(&crate::interchange_atoms::FieldOrder {
+                fields,
+                detail,
+            })?;
+        changed = replace_atom(&changed, &atom, b"fiel")?;
+    }
+    if let Some(value) = x.get("timecode") {
+        use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
+        let rate = match value
+            .get("rate")
+            .and_then(Value::as_str)
+            .ok_or("Missing timecode rate")?
+        {
+            "23.976" => FrameRate::Fps23976,
+            "24" => FrameRate::Fps24,
+            "25" => FrameRate::Fps25,
+            "29.97" => FrameRate::Fps2997,
+            "30" => FrameRate::Fps30,
+            "50" => FrameRate::Fps50,
+            "59.94" => FrameRate::Fps5994,
+            "60" => FrameRate::Fps60,
+            _ => return Err("Unknown timecode rate".into()),
+        };
+        let component = |key: &str| -> R<u8> {
+            u8::try_from(integer(value, key, 0)?).map_err(|_| format!("Invalid timecode {key}"))
+        };
+        let description = TimecodeDescription {
+            timecode: Timecode {
+                hours: component("hours")?,
+                minutes: component("minutes")?,
+                seconds: component("seconds")?,
+                frames: component("frames")?,
+                drop_frame: value
+                    .get("drop_frame")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+            rate,
+        };
+        changed = replace_user_atom(
+            &changed,
+            &crate::interchange_atoms::write_timecode_description(&description)?,
+            b"tmcd",
+        )?;
+    }
+    if let Some(values) = x.get("chapters").and_then(Value::as_array) {
+        use crate::interchange_atoms::{Chapter, ChapterTrack};
+        let chapters = values
+            .iter()
+            .map(|v| {
+                Ok(Chapter {
+                    start_ms: v
+                        .get("start_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or("Invalid chapter start_ms")?,
+                    label: v
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .ok_or("Invalid chapter label")?
+                        .to_owned(),
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        changed = replace_user_atom(
+            &changed,
+            &crate::interchange_atoms::write_chpl(&chapters)?,
+            b"chpl",
+        )?;
+        if let Some(duration) = x.get("chapter_duration_ms").and_then(Value::as_u64) {
+            changed = replace_user_atom(
+                &changed,
+                &crate::interchange_atoms::write_chapter_track(&ChapterTrack {
+                    chapters,
+                    duration_ms: duration,
+                })?,
+                b"ctra",
+            )?;
+        }
+    }
+    if let Some(name) = x.get("track_name").and_then(Value::as_str) {
+        let item = crate::interchange_atoms::write_track_name(name)?;
+        changed = replace_user_atom(&changed, &item, b"\xa9nam")?;
+    }
     write_new(output, &changed)?;
     let checked = crate::media_pipeline::mp4::read_tracks(output)?;
     if checked.len() != original.len()
@@ -699,9 +1119,243 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         .filter(|t| t.is_video())
         .map(|t| t.sizes.len())
         .sum();
+    let mut atoms = serde_json::Map::new();
+    if let Some(atom) = video_atom(&changed, b"pasp")? {
+        let full = plain_as_full(atom)?;
+        let read = crate::interchange_atoms::parse_pixel_aspect_ratio(&full)?;
+        atoms.insert(
+            "pixel_aspect_ratio".into(),
+            json!({"horizontal":read.h_spacing,"vertical":read.v_spacing}),
+        );
+    }
+    if let Some(atom) = video_atom(&changed, b"clap")? {
+        let read = crate::interchange_atoms::parse_clean_aperture(atom)?;
+        atoms.insert("clean_aperture".into(),json!({"width":[read.width.0,read.width.1],"height":[read.height.0,read.height.1],"horizontal_offset":[read.horizontal_offset.0,read.horizontal_offset.1],"vertical_offset":[read.vertical_offset.0,read.vertical_offset.1]}));
+    }
+    if let Some(atom) = video_atom(&changed, b"colr")? {
+        let full = plain_as_full(atom)?;
+        let read = crate::interchange_atoms::parse_colour_metadata(&full)?;
+        atoms.insert("colour".into(),json!({"primaries":format!("{:?}",read.primaries),"transfer":format!("{:?}",read.transfer),"matrix":format!("{:?}",read.matrix),"full_range":read.full_range}));
+    }
+    if let Some(atom) = video_atom(&changed, b"fiel")? {
+        let read = crate::interchange_atoms::parse_field_order(atom)?;
+        atoms.insert(
+            "field_order".into(),
+            json!({"fields":read.fields,"detail":read.detail}),
+        );
+    }
+    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"tmcd"])? {
+        let read = crate::interchange_atoms::parse_timecode_description(atom)?;
+        atoms.insert("timecode".into(),json!({"hours":read.timecode.hours,"minutes":read.timecode.minutes,"seconds":read.timecode.seconds,"frames":read.timecode.frames,"drop_frame":read.timecode.drop_frame,"rate":read.rate.label()}));
+    }
+    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"chpl"])? {
+        let read = crate::interchange_atoms::parse_chpl(atom)?;
+        atoms.insert(
+            "chapters".into(),
+            json!(read
+                .iter()
+                .map(|c| json!({"start_ms":c.start_ms,"label":c.label}))
+                .collect::<Vec<_>>()),
+        );
+    }
+    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"ctra"])? {
+        let read = crate::interchange_atoms::parse_chapter_track(atom)?;
+        atoms.insert("chapter_track".into(),json!({"duration_ms":read.duration_ms,"chapters":read.chapters.iter().map(|c|json!({"start_ms":c.start_ms,"label":c.label})).collect::<Vec<_>>()}));
+    }
+    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"meta", *b"ilst", *b"\xa9nam"])? {
+        atoms.insert(
+            "track_name".into(),
+            json!(crate::interchange_atoms::parse_track_name(atom)?),
+        );
+    }
+    let horizontal = atoms
+        .get("pixel_aspect_ratio")
+        .and_then(|v| v.get("horizontal"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let vertical = atoms
+        .get("pixel_aspect_ratio")
+        .and_then(|v| v.get("vertical"))
+        .cloned()
+        .unwrap_or(Value::Null);
     Ok(
-        json!({"output":output,"horizontal":ratio.h_spacing,"vertical":ratio.v_spacing,"bytes_written":changed.len(),"frames":frames}),
+        json!({"output":output,"horizontal":horizontal,"vertical":vertical,"bytes_written":changed.len(),"frames":frames,"atoms":atoms}),
     )
+}
+fn plain_as_full(atom: &[u8]) -> R<Vec<u8>> {
+    let len = u32::try_from(atom.len() + 4).map_err(|_| "MP4 atom too large")?;
+    if atom.len() < 8 {
+        return Err("Invalid MP4 atom".into());
+    }
+    let mut full = len.to_be_bytes().to_vec();
+    full.extend_from_slice(&atom[4..8]);
+    full.extend_from_slice(&[0; 4]);
+    full.extend_from_slice(&atom[8..]);
+    Ok(full)
+}
+fn video_atom<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4 box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid MP4 top-level box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            if let Some((position, _, length)) =
+                locate_atom(bytes, at + 8, at + size, vec![at], tag, false, false)?
+            {
+                if length > 0 {
+                    return Ok(Some(&bytes[position..position + length]));
+                }
+            }
+        }
+        at += size;
+    }
+    Ok(None)
+}
+fn replace_user_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
+    let path: Vec<[u8; 4]> = if tag == b"\xa9nam" {
+        vec![*b"udta", *b"meta", *b"ilst", *tag]
+    } else {
+        vec![*b"udta", *tag]
+    };
+    let mut at = 0;
+    while at + 8 <= input.len() {
+        let size = u32::from_be_bytes(
+            input[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4 box")?,
+        ) as usize;
+        if size < 8 || at + size > input.len() {
+            return Err("Invalid MP4 top-level box".into());
+        }
+        if &input[at + 4..at + 8] == b"moov" {
+            let first = replace_child_box(&input[at..at + size], &path, atom)?;
+            let delta = i32::try_from(first.len() as i64 - size as i64)
+                .map_err(|_| "MP4 metadata exceeds box range")?;
+            let mut adjusted = input.to_vec();
+            adjust_offsets(&mut adjusted, at + 8, at + size, at + size, delta)?;
+            let next = replace_child_box(&adjusted[at..at + size], &path, atom)?;
+            adjusted.splice(at..at + size, next);
+            return Ok(adjusted);
+        }
+        at += size;
+    }
+    Err("MP4 contains no movie box".into())
+}
+fn child_box<'a>(parent: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
+    if parent.len() < 8 {
+        return Err("Invalid MP4 box".into());
+    }
+    let mut at = if &parent[4..8] == b"meta" { 12 } else { 8 };
+    while at + 8 <= parent.len() {
+        let size = u32::from_be_bytes(
+            parent[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4 box")?,
+        ) as usize;
+        if size < 8 || at + size > parent.len() {
+            return Err("Invalid MP4 child".into());
+        }
+        if &parent[at + 4..at + 8] == tag {
+            return Ok(Some(&parent[at..at + size]));
+        }
+        at += size;
+    }
+    if at != parent.len() {
+        return Err("Invalid MP4 trailing bytes".into());
+    }
+    Ok(None)
+}
+fn user_atom<'a>(bytes: &'a [u8], path: &[[u8; 4]]) -> R<Option<&'a [u8]>> {
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4 box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid MP4 top-level box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            let mut current = &bytes[at..at + size];
+            for tag in path {
+                match child_box(current, tag)? {
+                    Some(child) => current = child,
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(current));
+        }
+        at += size;
+    }
+    Ok(None)
+}
+fn replace_child_box(parent: &[u8], path: &[[u8; 4]], atom: &[u8]) -> R<Vec<u8>> {
+    if path.is_empty() {
+        return Ok(atom.to_vec());
+    }
+    if parent.len() < 8 {
+        return Err("Invalid MP4 parent box".into());
+    }
+    let header = if &parent[4..8] == b"meta" { 12 } else { 8 };
+    if parent.len() < header {
+        return Err("Invalid MP4 metadata box".into());
+    }
+    let mut out = parent[..header].to_vec();
+    let mut at = header;
+    let mut found = false;
+    while at + 8 <= parent.len() {
+        let size = u32::from_be_bytes(
+            parent[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4 child")?,
+        ) as usize;
+        if size < 8 || at + size > parent.len() {
+            return Err("Invalid MP4 child size".into());
+        }
+        if !found && parent[at + 4..at + 8] == path[0] {
+            let replacement = if path.len() == 1 {
+                atom.to_vec()
+            } else {
+                replace_child_box(&parent[at..at + size], &path[1..], atom)?
+            };
+            out.extend_from_slice(&replacement);
+            found = true;
+        } else {
+            out.extend_from_slice(&parent[at..at + size]);
+        }
+        at += size;
+    }
+    if at != parent.len() {
+        return Err("Invalid trailing MP4 child".into());
+    }
+    if !found {
+        if path.len() == 1 {
+            out.extend_from_slice(atom);
+        } else {
+            let mut child = vec![0u8; 8];
+            child[4..8].copy_from_slice(&path[0]);
+            if path[0] == *b"meta" {
+                child.extend_from_slice(&[0; 4]);
+                let mut handler = 33u32.to_be_bytes().to_vec();
+                handler.extend_from_slice(b"hdlr");
+                handler.extend_from_slice(&[0; 8]);
+                handler.extend_from_slice(b"mdir");
+                handler.extend_from_slice(&[0; 13]);
+                child.extend_from_slice(&handler);
+            }
+            out.extend_from_slice(&replace_child_box(&child, &path[1..], atom)?);
+        }
+    }
+    let size = u32::try_from(out.len()).map_err(|_| "MP4 metadata box too large")?;
+    out[..4].copy_from_slice(&size.to_be_bytes());
+    Ok(out)
 }
 // Insert within the video sample entry, widening its ancestor boxes and sample offsets.
 fn replace_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
@@ -715,7 +1369,7 @@ fn replace_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
         }
         if &out[pos + 4..pos + 8] == b"moov" {
             if let Some((at, ancestors, existing)) =
-                locate_atom(&out, pos + 8, pos + size, vec![pos], tag)?
+                locate_atom(&out, pos + 8, pos + size, vec![pos], tag, false, true)?
             {
                 if atom.len() < 8 {
                     return Err("Invalid sample entry atom".into());
@@ -748,6 +1402,8 @@ fn locate_atom(
     end: usize,
     parents: Vec<usize>,
     sought: &[u8; 4],
+    in_sample_entry: bool,
+    insert_if_missing: bool,
 ) -> R<Option<(usize, Vec<usize>, usize)>> {
     let mut pos = start;
     while pos + 8 <= end {
@@ -757,7 +1413,7 @@ fn locate_atom(
             return Err("Invalid nested MP4 box".into());
         }
         let tag = &bytes[pos + 4..pos + 8];
-        if tag == sought {
+        if in_sample_entry && tag == sought {
             if size < 8 {
                 return Err("Unsupported sample entry atom".into());
             }
@@ -766,7 +1422,15 @@ fn locate_atom(
         if tag == b"trak" || tag == b"mdia" || tag == b"minf" || tag == b"stbl" {
             let mut chain = parents.clone();
             chain.push(pos);
-            if let Some(p) = locate_atom(bytes, pos + 8, pos + size, chain, sought)? {
+            if let Some(p) = locate_atom(
+                bytes,
+                pos + 8,
+                pos + size,
+                chain,
+                sought,
+                false,
+                insert_if_missing,
+            )? {
                 return Ok(Some(p));
             }
         }
@@ -801,10 +1465,21 @@ fn locate_atom(
                 }
                 let mut chain = parents.clone();
                 chain.extend([pos, entry]);
-                if let Some(p) = locate_atom(bytes, entry + 86, entry + n, chain.clone(), sought)? {
+                if let Some(p) = locate_atom(
+                    bytes,
+                    entry + 86,
+                    entry + n,
+                    chain.clone(),
+                    sought,
+                    true,
+                    insert_if_missing,
+                )? {
                     return Ok(Some(p));
                 }
-                return Ok(Some((entry + n, chain, 0)));
+                if insert_if_missing {
+                    return Ok(Some((entry + n, chain, 0)));
+                }
+                entry += n;
             }
         }
         pos += size

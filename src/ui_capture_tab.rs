@@ -315,7 +315,7 @@ impl App {
                 );
             }
         } else {
-            c.txt(rx + 24, top + 14, rw - 48, "Basic Capture", 15, true, WHITE);
+            c.txt(rx + 24, top + 14, rw - 48, "Basic Mode", 15, true, WHITE);
             c.txt(
                 rx + 24,
                 top + 52,
@@ -369,7 +369,7 @@ impl App {
         let rc_sel = cap_settings.basic.rate_control.trim().to_lowercase();
         let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
         let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
-        let container_sel = cap_settings.basic.container.trim().to_lowercase();
+        let container_sel = "mp4";
         let row_y = band_y + 34;
         c.txt(40, band_y + 20, 130, "Bitrate (kbps)", 12, true, WHITE);
         let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
@@ -480,16 +480,6 @@ impl App {
             "capcontainer:mp4",
             "MP4",
             if container_sel == "mp4" { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            860,
-            row_y,
-            46,
-            26,
-            "capcontainer:wmv",
-            "WMV",
-            if container_sel == "wmv" { 2 } else { 0 },
         );
         c.txt(918, band_y + 20, 260, "Audio tracks", 12, true, WHITE);
         let tracks = self.edit.extra.capture_audio_tracks.clone();

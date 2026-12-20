@@ -73,8 +73,8 @@ impl Mode {
     /// The name the program shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Basic => "Basic",
-            Mode::Professional => "Professional",
+            Mode::Basic => "Basic Mode",
+            Mode::Professional => "Professional Mode",
         }
     }
 
@@ -2328,10 +2328,10 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
-    ("dvd_nav", "DVD navigation (source or packet, palette and output PNG)", "{}"),
+    ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle)", "{}"),
     (
         "timeline_edl",
-        "Timeline cuts (text, fps, denominator)",
+        "Timeline cuts (text, fps, denominator, reel sources)",
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
@@ -2351,7 +2351,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Track mixing (gain_db, eq_bands)",
         r#"{}"#,
     ),
-    ("hotkey_macros", "Studio shortcuts (stroke, bindings)", "{}"),
+    ("hotkey_macros", "Studio shortcuts (stroke, bindings or profile, macros, live connection)", "{}"),
     (
         "proxy_smartrender",
         "Proxy video and smart render (frame, source_rate, proxy_rate, source_den, proxy_den)",
@@ -2364,15 +2364,15 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "keyframe_motion",
-        "Keyframe rotation (degrees)",
+        "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
     ),
     (
         "interchange_atoms",
-        "MP4 clean aperture and pixel aspect ratio (horizontal, vertical)",
-        r#"{"horizontal":1,"vertical":1}"#,
+        "MP4 aperture, pixel aspect, field order, colour, timecode, chapters and track name",
+        "{}",
     ),
-    ("media_organizer", "Recording title and track metadata", "{}"),
+    ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
         "scene_transitions",
         "Scene transition (second, shape, duration_seconds)",
@@ -2385,23 +2385,23 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "motion_graphics",
-        "Timeline composition (template)",
+        "Timeline composition (timed layers, animation or template)",
         "{}",
     ),
     (
         "audio_restoration",
-        "WAV restoration",
+        "Per-track audio restoration for video and WAV",
         r#"{}"#,
     ),
     (
         "render_queue",
-        "Render queue (action render, submit, watch, run, status or cancel; id, workers, height, bitrate_kbps)",
+        "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
-    entries.push(descriptor("pipeline.steps", "Media operations in delivery order", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),

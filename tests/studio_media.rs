@@ -126,12 +126,50 @@ fn watch_video_profiles_inherit_and_override_delivery_settings() {
     for (name, height) in [("review", 16), ("master", 32)] {
         let path = folder.join(format!("scene.{name}.mp4"));
         movie(&path);
-        let read = work.cli("video_filters", json!({
-            "source":path,"output":work.file(&format!("{name}.mp4"))
-        }));
+        let read = work.cli(
+            "video_filters",
+            json!({
+                "source":path,"output":work.file(&format!("{name}.mp4"))
+            }),
+        );
         assert_eq!(read["height"], height);
         assert!(read["frames"].as_u64().unwrap() > 0);
     }
+}
+
+#[test]
+fn served_watch_keeps_scanning_until_stopped() {
+    let work = Work::new();
+    let folder = work.file("live-incoming");
+    fs::create_dir(&folder).unwrap();
+    let server = Server::start(&work);
+    let started = server.tool(
+        "render_queue",
+        json!({
+            "action":"watch_start","directory":folder,"settle_ms":20,"poll_ms":20,
+            "workers":2,"max_attempts":1,
+            "presets":[{"name":"video","output_suffix":".review.mp4"},
+                {"name":"video","output_suffix":".master.mp4"}]
+        }),
+    );
+    assert_eq!(started["enabled"], true, "{started}");
+    fs::copy(work.video(), folder.join("scene.m2v")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut finished = false;
+    while std::time::Instant::now() < deadline {
+        let status = server.tool("render_queue", json!({"action":"watch_status"}));
+        assert_eq!(status["directory"], json!(folder), "{status}");
+        if status["queue"]["completed"].as_u64().unwrap_or(0) == 2 {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let stopped = server.tool("render_queue", json!({"action":"watch_stop"}));
+    assert_eq!(stopped["enabled"], false);
+    assert!(finished, "served watch did not finish both presets");
+    movie(&folder.join("scene.review.mp4"));
+    movie(&folder.join("scene.master.mp4"));
 }
 
 #[test]
@@ -228,28 +266,50 @@ fn scene_listener_records_the_live_program_with_sound() {
     let sound = outgoing.file("sound.wav");
     wave(&sound, 3);
     let program = outgoing.file("program.mp4");
-    outgoing.cli("studio_audio_mixer", json!({
-        "source":video,"output":program,"media":true,
-        "tracks":[{"source":video},{"source":sound}]
-    }));
-    let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    outgoing.cli(
+        "studio_audio_mixer",
+        json!({
+            "source":video,"output":program,"media":true,
+            "tracks":[{"source":video},{"source":sound}]
+        }),
+    );
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let phrase = ("DISC_LIBRARY_SRT_PASSPHRASE", "program return path");
     let receiver = Server::configured(&incoming, &[phrase]);
-    let sender = Server::configured(&outgoing, &[
-        phrase, ("DISC_CAPTURE_STREAM", &format!("srt://{addr}?mode=caller"))
-    ]);
+    let sender = Server::configured(
+        &outgoing,
+        &[
+            phrase,
+            ("DISC_CAPTURE_STREAM", &format!("srt://{addr}?mode=caller")),
+        ],
+    );
     for server in [&receiver, &sender] {
-        server.call("scene_new", json!({"name":"Program","width":64,"height":32}));
+        server.call(
+            "scene_new",
+            json!({"name":"Program","width":64,"height":32}),
+        );
     }
-    receiver.call("source_switch", json!({"kind":"srt","id":format!("srt://{addr}")}));
+    receiver.call(
+        "source_switch",
+        json!({"kind":"srt","id":format!("srt://{addr}")}),
+    );
     sender.call("source_switch", json!({"kind":"media","id":program}));
     let mixer = sender.call("studio_status", json!({}));
-    assert_eq!(mixer["source_tracks"][0], json!({"track":2,"source":program}));
+    assert_eq!(
+        mixer["source_tracks"][0],
+        json!({"track":2,"source":program})
+    );
     sender.call("audio_gain", json!({"track":2,"gain_db":-3.0}));
     receiver.call("capture_start", json!({"name":"incoming"}));
     let started = std::time::Instant::now();
     while UdpSocket::bind(addr).is_ok() {
-        assert!(started.elapsed() < Duration::from_secs(10), "listener did not bind");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "listener did not bind"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     sender.call("capture_start", json!({"name":"outgoing"}));
@@ -267,15 +327,21 @@ fn scene_listener_records_the_live_program_with_sound() {
     let clip = receiver.call("replay_save", json!({"duration_seconds":5,"name":"return"}));
     assert!(clip["audio_packet_count"].as_u64().unwrap() > 0, "{clip}");
     assert!(clip["video_packet_count"].as_u64().unwrap() > 0, "{clip}");
-    let decoded = incoming.cli("video_filters", json!({
-        "source":clip["saved"],"output":incoming.file("readback.mp4")
-    }));
+    let decoded = incoming.cli(
+        "video_filters",
+        json!({
+            "source":clip["saved"],"output":incoming.file("readback.mp4")
+        }),
+    );
     assert_eq!(decoded["frames"], clip["video_packet_count"]);
     assert_eq!(decoded["audio_preserved"], true);
     let returned = incoming.file("returned.wav");
-    incoming.cli("render_queue", json!({
-        "action":"render","source":clip["saved"],"output":returned,"max_attempts":1
-    }));
+    incoming.cli(
+        "render_queue",
+        json!({
+            "action":"render","source":clip["saved"],"output":returned,"max_attempts":1
+        }),
+    );
     assert!(wave_samples(&returned).1, "The returned track is silent");
 }
 impl Drop for Server {

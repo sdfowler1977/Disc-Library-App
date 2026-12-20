@@ -91,7 +91,7 @@ impl App {
             return
         }
         if matches!(self.page, Page::Connections | Page::Details) {
-            self.btn(c, x + s - 196, t + 18, 108, 32, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
+            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
             let paired = home().join("worker.peer").is_file();
@@ -716,7 +716,6 @@ impl App {
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
             "capcontainer:mp4" => self.edit.extra.capture_container = "mp4".into(),
-            "capcontainer:wmv" => self.edit.extra.capture_container = "wmv".into(),
             k if k.starts_with("capedit:") => {
                 self.cap_editing = k["capedit:".len()..].into();
             }
@@ -812,11 +811,7 @@ impl App {
                             crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             settings.validate()?;
-                            let ext = if settings.basic.container.eq_ignore_ascii_case("wmv") {
-                                "wmv"
-                            } else {
-                                "mp4"
-                            };
+                            let ext = "mp4";
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
                                 out_dir.join(format!("{base_name}-{}.{ext}", id()))

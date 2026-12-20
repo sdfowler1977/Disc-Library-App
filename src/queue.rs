@@ -372,7 +372,7 @@ impl Job {
             // Append small stage records separately from the current job.
             // A subsequent retry must not erase the previous failure.
             let record = serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"), "internal_build": env!("DISC_INTERNAL_BUILD"), "phase": phase, "message": note,
+                "phase": phase, "message": note,
                 "time": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
             });
             if let Ok(mut history) = fs::OpenOptions::new().create(true).append(true)

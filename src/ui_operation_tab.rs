@@ -1,5 +1,5 @@
 use serde_json::Value as OperationValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
@@ -69,7 +69,12 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
+    bool_defaults: BTreeMap<String, bool>,
+    configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
+    selected_step: usize,
+    steps_page: usize,
+    list_page: usize,
     rows: BTreeMap<String, Vec<OperationValue>>,
     list: Option<String>,
     queue_updates: Option<Receiver<Result<OperationValue, String>>>,
@@ -82,6 +87,7 @@ struct OperationPanel {
     last_response: Option<OperationValue>,
     next_queue_poll: Instant,
     running: bool,
+    refreshing: bool,
     preview: Option<PathBuf>,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
@@ -102,7 +108,12 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
-            steps: Vec::new(),
+            bool_defaults: BTreeMap::new(),
+            configured_bools: BTreeSet::new(),
+            steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
+            selected_step: 0,
+            steps_page: 0,
+            list_page: 0,
             rows: BTreeMap::new(),
             list: None,
             queue_updates: None,
@@ -115,6 +126,7 @@ impl Default for OperationPanel {
             last_response: None,
             next_queue_poll: Instant::now(),
             running: false,
+            refreshing: false,
             preview: None,
             previewing: false,
             receiver: None,
@@ -122,6 +134,10 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
+    fn effective_bool(&self, key: &str) -> bool {
+        self.fields.get(key).map(|value| value == "true")
+            .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
+    }
     fn field(&self, key: &str) -> &str {
         match key {
             "source" => &self.source,
@@ -168,7 +184,7 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue") {
+        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -178,6 +194,13 @@ impl OperationPanel {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
+            if self.kind == "render_queue" {
+                match self.action {
+                    "watch_status" | "watch_stop" | "list" if key != "action" => continue,
+                    "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    _ => {}
+                }
+            }
             let raw = self.field(key);
             if raw.is_empty() {
                 continue;
@@ -207,13 +230,51 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
+            if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if !rows.is_empty() {
-                values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                if self.kind == "timeline_edl" && key == "sources" {
+                    let mut map = serde_json::Map::new();
+                    for row in rows {
+                        map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
+                            row["path"].as_str().ok_or("Enter reel path")?.into());
+                    }
+                    values.insert(key.clone(), OperationValue::Object(map));
+                } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "interchange_atoms" {
+            if let Some(rate) = values.remove("timecode_rate") {
+                let mut timecode = serde_json::Map::new();
+                timecode.insert("rate".into(), rate);
+                for name in ["hours", "minutes", "seconds", "frames", "drop_frame"] {
+                    if let Some(value) = values.remove(&format!("timecode_{name}")) { timecode.insert(name.into(), value); }
+                }
+                values.insert("timecode".into(), OperationValue::Object(timecode));
+            }
+        }
+        if self.kind == "hotkey_macros" {
+            if let Some(OperationValue::Array(rows)) = values.remove("macros") {
+                let mut grouped: BTreeMap<String, Vec<OperationValue>> = BTreeMap::new();
+                for row in rows {
+                    let name = row["name"].as_str().ok_or("Enter macro name")?.to_owned();
+                    let kind = row["operation_kind"].as_str().ok_or("Enter macro operation")?;
+                    let operation = match kind {
+                        "record" => serde_json::json!({"kind":"toggle_recording"}),
+                        "replay" => serde_json::json!({"kind":"flush_replay_buffer"}),
+                        "mute" => serde_json::json!({"kind":"toggle_source_mute"}),
+                        "stream" => serde_json::json!({"kind":"toggle_streaming"}),
+                        "scene" => serde_json::json!({"kind":"switch_scene","scene":row["scene"]}),
+                        "macro" => serde_json::json!({"kind":"run_macro","name":row["macro_name"]}),
+                        _ => return Err("Unknown macro operation".into()),
+                    };
+                    grouped.entry(name).or_default().push(serde_json::json!({"delay_ms":row["delay_ms"].as_u64().unwrap_or(0),"operation":operation}));
+                }
+                values.insert("macros".into(), OperationValue::Array(grouped.into_iter().map(|(name,steps)| serde_json::json!({"name":name,"steps":steps})).collect()));
             }
         }
         if !self.steps.is_empty()
             && (self.kind == "capture_stop"
-                || (self.kind == "render_queue" && matches!(self.action, "render" | "submit" | "watch")))
+                || (self.kind == "render_queue" && matches!(self.action, "render" | "submit" | "watch_start")))
         {
             values.insert("steps".into(), OperationValue::Array(self.steps.clone()));
         }
@@ -253,15 +314,15 @@ impl OperationPanel {
                         serde_json::json!({"kind":"switch_scene","scene":self.field("scene")})
                     }
                     Some("mute") => serde_json::json!({"kind":"toggle_source_mute"}),
+                    Some("stream") => serde_json::json!({"kind":"toggle_streaming"}),
+                    Some("macro") => serde_json::json!({"kind":"run_macro","name":self.field("name")}),
                     _ => return Err("Unknown shortcut".into()),
                 };
                 values.insert("bindings".into(), serde_json::json!({(stroke): action}));
-                values.remove("source");
-                values.remove("output");
-                values.remove("profile");
+                if values.get("profile").is_some() { values.remove("bindings"); }
             }
         }
-        if self.kind == "render_queue" && self.action == "watch" {
+        if self.kind == "render_queue" && self.action == "watch_start" {
             let preset = self.field("preset");
             let preset = if preset.is_empty() { "video" } else { preset };
             let suffix = if preset == "audio" {
@@ -298,6 +359,13 @@ impl App {
             self.page = Page::Operations;
             return Ok(());
         }
+        if key == "op:action:watch_stop" && self.operation.refreshing {
+            self.operation.receiver = None;
+            self.operation.queue_updates = None;
+            self.operation.running = false;
+            self.operation.refreshing = false;
+            self.operation.last_response = None;
+        }
         if self.operation.running && !key.starts_with("op:jobs:") {
             self.operation.result = "An operation is running".into();
             return Ok(());
@@ -313,12 +381,47 @@ impl App {
             steps.push(step);
             crate::planner::media_steps(&OperationValue::Array(steps.clone()))?;
             self.operation.steps = steps;
+            self.operation.selected_step = self.operation.steps.len() - 1;
             self.operation.result =
                 "Step added. Choose Render queue or Recording stop to apply it.".into();
             return Ok(());
         }
         if key == "op:undo" {
             self.operation.steps.pop();
+            self.operation.selected_step = self.operation.selected_step.min(self.operation.steps.len().saturating_sub(1));
+            return Ok(());
+        }
+        if let Some(index) = key.strip_prefix("op:step-select:") {
+            let index = index.parse::<usize>().map_err(|_| "Invalid step")?;
+            if index >= self.operation.steps.len() { return Err("Unknown step".into()); }
+            self.operation.selected_step = index;
+            return Ok(());
+        }
+        if matches!(key, "op:step-up" | "op:step-down" | "op:step-remove") {
+            let index = self.operation.selected_step;
+            if index >= self.operation.steps.len() { return Err("Choose a step".into()); }
+            let mut steps = self.operation.steps.clone();
+            match key {
+                "op:step-up" if index > 0 => { steps.swap(index, index - 1); self.operation.selected_step -= 1; }
+                "op:step-down" if index + 1 < steps.len() => { steps.swap(index, index + 1); self.operation.selected_step += 1; }
+                "op:step-remove" => { steps.remove(index); self.operation.selected_step = index.min(steps.len().saturating_sub(1)); }
+                _ => return Ok(()),
+            }
+            crate::planner::media_steps(&OperationValue::Array(steps.clone()))?;
+            self.operation.steps = steps;
+            return Ok(());
+        }
+        if key == "op:step-save" {
+            let raw = OperationValue::Array(self.operation.steps.clone()).to_string();
+            crate::planner::pipeline_steps(Some(&raw))?;
+            crate::engine_cli::settings_command(&["--settings-set".into(), format!("pipeline.steps={raw}")])?;
+            self.operation.result = "Media steps saved for future renders and watch jobs".into();
+            return Ok(());
+        }
+        if key == "op:steps-open" { self.operation.list = Some("__steps".into()); return Ok(()); }
+        if key == "op:steps-close" { self.operation.list = None; return Ok(()); }
+        if let Some(page) = key.strip_prefix("op:steps-page:") {
+            self.operation.steps_page = page.parse().map_err(|_| "Invalid step page")?;
             return Ok(());
         }
         if let Some(page) = key.strip_prefix("op:jobs:") {
@@ -327,8 +430,13 @@ impl App {
         }
         if let Some(field) = key.strip_prefix("op:list:") {
             self.operation.list = Some(field.to_owned());
+            self.operation.list_page = 0;
             self.operation.editing = "";
             self.operation.dynamic_editing.clear();
+            return Ok(());
+        }
+        if let Some(page) = key.strip_prefix("op:list-page:") {
+            self.operation.list_page = page.parse().map_err(|_| "Invalid list page")?;
             return Ok(());
         }
         if let Some(column) = key.strip_prefix("op:cell:") {
@@ -351,6 +459,7 @@ impl App {
             return Ok(());
         }
         if let Some(field) = self.operation.list.clone() {
+            if field == "__steps" { return Err("Choose a media step action".into()); }
             if key == "op:row" {
                 let mut row = serde_json::Map::new();
                 for (name, kind) in list_columns(self.operation.kind, &field) {
@@ -362,6 +471,7 @@ impl App {
                         "uint" => OperationValue::from(
                             raw.parse::<u64>().map_err(|_| format!("Invalid {name}"))?,
                         ),
+                        "int" => OperationValue::from(raw.parse::<i64>().map_err(|_| format!("Invalid {name}"))?),
                         "float" => {
                             let number =
                                 raw.parse::<f64>().map_err(|_| format!("Invalid {name}"))?;
@@ -374,6 +484,35 @@ impl App {
                         _ => OperationValue::from(raw),
                     };
                     row.insert(name.to_owned(), value);
+                }
+                if matches!(self.operation.kind, "keyframe_motion" | "motion_graphics") {
+                    let poses: &[(&str, &[&str])] = if self.operation.kind == "keyframe_motion" {
+                        &[("position", &["position_x", "position_y"]), ("scale", &["scale_x", "scale_y"]), ("crop", &["crop_x", "crop_y", "crop_width", "crop_height"])]
+                    } else { &[("start_position", &["start_x", "start_y"]), ("end_position", &["end_x", "end_y"]) ] };
+                    for (name, fields) in poses {
+                        let values: Vec<_> = fields.iter().filter_map(|field| row.remove(*field)).collect();
+                        if !values.is_empty() {
+                            if values.len() != fields.len() { return Err(format!("Complete {name} coordinates")); }
+                            row.insert((*name).into(), OperationValue::Array(values));
+                        }
+                    }
+                    if self.operation.kind == "motion_graphics" {
+                        let start_position = row.remove("start_position");
+                        let end_position = row.remove("end_position");
+                        let start_opacity = row.remove("start_opacity");
+                        let end_opacity = row.remove("end_opacity");
+                        if start_position.is_some() || end_position.is_some() || start_opacity.is_some() || end_opacity.is_some() {
+                            let mut first = serde_json::Map::new(); first.insert("frame".into(), 0.into());
+                            let mut last = serde_json::Map::new();
+                            let duration = row.get("end_frame").and_then(OperationValue::as_u64).unwrap_or(1).saturating_sub(row.get("start_frame").and_then(OperationValue::as_u64).unwrap_or(0));
+                            last.insert("frame".into(), duration.saturating_sub(1).into());
+                            if let Some(v) = start_position { first.insert("position".into(), v); }
+                            if let Some(v) = end_position { last.insert("position".into(), v); }
+                            if let Some(v) = start_opacity { first.insert("opacity".into(), v); }
+                            if let Some(v) = end_opacity { last.insert("opacity".into(), v); }
+                            row.insert("keyframes".into(), OperationValue::Array(vec![OperationValue::Object(first), OperationValue::Object(last)]));
+                        }
+                    }
                 }
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
@@ -404,13 +543,31 @@ impl App {
             self.operation.action = if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
+            } else if value == "dvd_nav" {
+                "play"
             } else {
                 "render"
             };
             self.operation.fields.clear();
+            self.operation.bool_defaults.clear();
+            self.operation.configured_bools.clear();
+            if value == "audio_restoration" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                }
+            }
+            if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
+            self.operation.refreshing = false;
             self.operation.height.clear();
             self.operation.editing = "";
             self.operation.last_response = None;
@@ -459,7 +616,11 @@ impl App {
             {
                 return Err("Unknown toggle".into());
             }
-            let next = if self.operation.field(field) == "true" {
+            if self.operation.configured_bools.contains(field) {
+                self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
+                return Ok(());
+            }
+            let next = if self.operation.effective_bool(field) {
                 "false"
             } else {
                 "true"
@@ -490,6 +651,11 @@ impl App {
                 "cancel" => "cancel",
                 "list" => "list",
                 "watch" => "watch",
+                "watch_start" => "watch_start",
+                "watch_status" => "watch_status",
+                "watch_stop" => "watch_stop",
+                "play" => "play",
+                "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -538,7 +704,10 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            if let Some(path) = pick(self.win, field == "directory", &format!("Choose {field}")) {
+            let folder = matches!(field, "directory" | "source_folder")
+                || (self.operation.kind == "dvd_nav" && field == "source")
+                || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
+            if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {
                     *target = path.to_string_lossy().into_owned();
                 }
@@ -564,6 +733,7 @@ impl App {
             self.operation.last_response = None;
             self.operation.receiver = Some(rx);
             self.operation.running = true;
+            self.operation.refreshing = false;
             self.operation.result = "Running…".into();
             if !crate::settings_registry::OPERATIONS
                 .iter()
@@ -634,6 +804,7 @@ impl App {
             };
             if let Some(result) = result {
                 self.operation.running = false;
+                self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
                         self.operation.last_response = Some(v.clone());
@@ -666,16 +837,15 @@ impl App {
             && !self.operation.running
             && Instant::now() >= self.operation.next_queue_poll
         {
-            if self.operation.action == "list" && self.operation.last_response.is_some() {
+            if (self.operation.action == "list" || (matches!(self.operation.action, "watch_start" | "watch_status") && self.operation.last_response.as_ref().is_some_and(|v| v["enabled"] == true))) && self.operation.last_response.is_some() {
                 let (tx, rx) = mpsc::channel();
                 self.operation.receiver = Some(rx);
                 self.operation.running = true;
+                self.operation.refreshing = true;
                 self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
+                let action = self.operation.action;
                 thread::spawn(move || {
-                    let _ = tx.send(crate::engine_cli::gui_operation(
-                        "render_queue",
-                        r#"{"action":"list"}"#,
-                    ));
+                    let _ = tx.send(crate::engine_cli::gui_operation("render_queue", if matches!(action, "watch_start" | "watch_status") { r#"{"action":"watch_status"}"# } else { r#"{"action":"list"}"# }));
                 });
             }
             if !self.operation.running {
@@ -693,6 +863,7 @@ impl App {
                         let (tx, rx) = mpsc::channel();
                         self.operation.receiver = Some(rx);
                         self.operation.running = true;
+                        self.operation.refreshing = true;
                         self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
                         thread::spawn(move || {
                             let input = serde_json::json!({"action":"status","id":id}).to_string();
@@ -728,6 +899,40 @@ impl App {
         let width = w - 48;
         c.panel(x, 88, width, h - 148, 16, PANEL, LINE);
         if let Some(field) = self.operation.list.clone() {
+            if field == "__steps" {
+                c.txt(x + 24, 106, width - 48, "Media steps", 24, true, WHITE);
+                c.txt(x + 24, 142, width - 48, "Select a step, change its order, then save for future renders.", 14, false, SOFT);
+                let names: Vec<_> = self.operation.steps.iter().map(|step| {
+                    let name = step["operation"].as_str().unwrap_or("Media operation").replace('_', " ");
+                    let parameters = step.as_object().into_iter().flat_map(|fields| fields.iter())
+                        .filter(|(key, _)| key.as_str() != "operation")
+                        .map(|(key, value)| format!("{}: {}", key.replace('_', " "), value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())))
+                        .collect::<Vec<_>>().join("  ·  ");
+                    if parameters.is_empty() { format!("{name}  ·  Default settings") } else { format!("{name}  ·  {parameters}") }
+                }).collect();
+                let per_page = ((h - 330) / 44).max(1) as usize;
+                let max_page = names.len().saturating_sub(1) / per_page;
+                self.operation.steps_page = self.operation.steps_page.min(max_page);
+                let page = self.operation.steps_page;
+                for (index, name) in names.iter().enumerate().skip(page * per_page).take(per_page) {
+                    self.btn(c, x + 24, 180 + (index - page * per_page) as i32 * 44, width - 48, 38,
+                        &format!("op:step-select:{index}"), &format!("{}  {name}", index + 1),
+                        if index == self.operation.selected_step { 2 } else { 0 });
+                }
+                let previous = format!("op:steps-page:{}", page.saturating_sub(1));
+                let next = format!("op:steps-page:{}", page + 1);
+                self.btn(c, x + width - 172, 106, 68, 34,
+                    if page > 0 { &previous } else { "" }, "‹", 0);
+                self.btn(c, x + width - 96, 106, 68, 34,
+                    if page < max_page { &next } else { "" }, "›", 0);
+                let row = h - 130;
+                self.btn(c, x + 24, row, 116, 38, "op:step-up", "Move up", 0);
+                self.btn(c, x + 148, row, 116, 38, "op:step-down", "Move down", 0);
+                self.btn(c, x + 272, row, 116, 38, "op:step-remove", "Remove", 0);
+                self.btn(c, x + 396, row, 116, 38, "op:step-save", "Save steps", 1);
+                self.btn(c, x + 520, row, 116, 38, "op:steps-close", "Done", 2);
+                return;
+            }
             let columns = list_columns(self.operation.kind, &field);
             let count = self.operation.rows.get(&field).map_or(0, Vec::len);
             c.txt(
@@ -740,7 +945,15 @@ impl App {
                 WHITE,
             );
             let col = (width - 64) / 3;
-            for (i, (name, kind)) in columns.iter().enumerate() {
+            let per_page = ((h - 390) / 76).max(1) as usize * 3;
+            let max_page = columns.len().saturating_sub(1) / per_page;
+            self.operation.list_page = self.operation.list_page.min(max_page);
+            let page = self.operation.list_page;
+            let previous = format!("op:list-page:{}", page.saturating_sub(1));
+            let next = format!("op:list-page:{}", page + 1);
+            self.btn(c, x + width - 172, 106, 68, 34, if page > 0 { &previous } else { "" }, "‹", 0);
+            self.btn(c, x + width - 96, 106, 68, 34, if page < max_page { &next } else { "" }, "›", 0);
+            for (i, (name, kind)) in columns.iter().skip(page * per_page).take(per_page).enumerate() {
                 let left = x + 24 + (i % 3) as i32 * (col + 8);
                 let top = 170 + (i / 3) as i32 * 76;
                 let key = format!("cell.{name}");
@@ -785,7 +998,7 @@ impl App {
                     );
                 }
             }
-            let y = 184 + columns.len().div_ceil(3) as i32 * 76;
+            let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
             self.btn(c, x + 24, y, 152, 38, "op:row", "Add row", 1);
             self.btn(c, x + 184, y, 152, 38, "op:row-undo", "Undo last row", 0);
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
@@ -896,12 +1109,12 @@ impl App {
         {
             self.btn(
                 c,
-                x + 24 + i as i32 * 112,
-                216,
+                x + 24 + (i % 5) as i32 * 112,
+                216 + (i / 5) as i32 * 44,
                 105,
                 36,
                 &format!("op:action:{a}"),
-                a,
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -919,7 +1132,7 @@ impl App {
                 );
             }
         }
-        let top = if self.operation.kind == "transport_srt" {
+        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "render_queue" {
             316
         } else {
             274
@@ -931,9 +1144,10 @@ impl App {
                 let key = spec.split(':').next().unwrap_or_default();
                 match self.operation.action {
                     "status" | "cancel" => key == "id",
+                    "watch_status" | "watch_stop" => false,
                     "list" => false,
                     "run" => key == "workers",
-                    "watch" => matches!(
+                    "watch_start" => matches!(
                         key,
                         "directory"
                             | "presets"
@@ -943,6 +1157,9 @@ impl App {
                             | "ignore_suffixes"
                             | "bitrate_kbps"
                             | "height"
+                            | "workers"
+                            | "poll_ms"
+                            | "retries"
                     ),
                     _ => !matches!(
                         key,
@@ -987,11 +1204,12 @@ impl App {
                     35,
                     &format!("op:toggle:{key}"),
                     &format!(
-                        "{}: {}",
+                        "{}: {}{}",
                         key.replace('_', " "),
-                        self.operation.field(key) == "true"
+                        self.operation.effective_bool(key),
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
                     ),
-                    if self.operation.field(key) == "true" {
+                    if self.operation.effective_bool(key) {
                         2
                     } else {
                         0
@@ -1125,9 +1343,20 @@ impl App {
                 0,
             );
         }
+        self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
         let result_y = submit_y + 52;
         if result_y < h - 64 {
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
+            let status_offset = if self.operation.last_response.as_ref().is_some_and(|v| v["enabled"].is_boolean()) { 24 } else { 0 };
+            if let Some(status) = self.operation.last_response.as_ref().filter(|v| v["enabled"].is_boolean()) {
+                let watching = status["enabled"] == true;
+                let count = status["ids"].as_array().map_or(0, Vec::len);
+                let errors = status["source_errors"].as_array().map_or(0, Vec::len);
+                c.txt(x + 24, result_y + 22, width - 48,
+                    &format!("Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
+                        if watching { "running" } else { "stopped" },
+                        status["directory"].as_str().unwrap_or("No folder")), 13, true, CYAN);
+            }
             if let Some(queue) = self
                 .operation
                 .last_response
@@ -1146,14 +1375,14 @@ impl App {
                 .map(|key| format!("{key}: {}", queue[key].as_u64().unwrap_or(0)))
                 .collect::<Vec<_>>()
                 .join("   ");
-                c.txt(x + 24, result_y + 22, width - 48, &counts, 13, true, CYAN);
+                c.txt(x + 24, result_y + 22 + status_offset, width - 48, &counts, 13, true, CYAN);
                 let eta = queue["eta_ms"]
                     .as_u64()
                     .map(|n| format!("{}s", n / 1000))
                     .unwrap_or_else(|| "—".into());
                 c.txt(
                     x + 24,
-                    result_y + 42,
+                    result_y + 42 + status_offset,
                     width - 48,
                     &format!(
                         "Depth {}   ETA {}   Throughput {}/hour",
@@ -1254,6 +1483,190 @@ mod operation_tests {
             thread::sleep(Duration::from_millis(5));
             app.draw(canvas);
         }
+    }
+    #[test]
+    fn media_step_editor_pages_saves_and_reopens() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("media-step-editor");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:time_remap").unwrap();
+        for _ in 0..14 { app.action("op:step").unwrap(); }
+        app.action("op:steps-open").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:steps-page:1"));
+        app.action("op:steps-page:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:step-select:10"));
+        app.action("op:step-select:10").unwrap();
+        app.action("op:step-remove").unwrap();
+        assert_eq!(app.operation.steps.len(), 13);
+        app.action("op:step-save").unwrap();
+        let saved = crate::engine_cli::runtime_settings().unwrap().get_text("pipeline.steps").unwrap();
+        assert_eq!(serde_json::from_str::<OperationValue>(&saved).unwrap().as_array().unwrap().len(), 13);
+        let path = std::env::current_dir().unwrap().join("bloat/tmp/disc-library-media-steps.png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        let reopened = App::new(start(true));
+        assert_eq!(reopened.operation.steps.len(), 13);
+    }
+
+    #[test]
+    fn watch_actions_use_scoped_payloads() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("watch-controls");
+        struct StopWatch;
+        impl Drop for StopWatch {
+            fn drop(&mut self) { let _ = crate::engine_cli::gui_operation("render_queue", r#"{"action":"watch_stop"}"#); }
+        }
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::current_dir().unwrap().join("bloat/tmp").join(format!("watch-controls-{stamp}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder_text = folder.to_string_lossy().into_owned();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:render_queue").unwrap();
+        app.action("op:action:watch_start").unwrap();
+        app.action("op:field:directory").unwrap();
+        app.input(&folder_text);
+        let start: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(start["action"], "watch_start");
+        assert_eq!(start["directory"], folder_text);
+        let started = crate::engine_cli::gui_operation("render_queue", &start.to_string()).unwrap();
+        let _watch_guard = StopWatch;
+        assert_eq!(started["enabled"], true);
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:watch_stop"));
+        app.action("op:action:watch_status").unwrap();
+        let status: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(status, serde_json::json!({"action":"watch_status"}));
+        let current = crate::engine_cli::gui_operation("render_queue", &status.to_string()).unwrap();
+        assert_eq!(current["enabled"], true);
+        assert_eq!(current["directory"], folder_text);
+        app.operation.last_response = Some(current);
+        app.draw(&mut canvas);
+        let path = std::env::current_dir().unwrap().join("bloat/tmp/disc-library-watch-controls.png");
+        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        app.action("op:action:watch_stop").unwrap();
+        assert!(!app.operation.running);
+        assert!(app.operation.last_response.is_none());
+        app.draw(&mut canvas);
+        assert_ne!(app.operation.action, "watch_status");
+        let stop: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(stop, serde_json::json!({"action":"watch_stop"}));
+        let stopped = crate::engine_cli::gui_operation("render_queue", &stop.to_string()).unwrap();
+        assert_eq!(stopped["enabled"], false);
+    }
+    #[test]
+    fn expanded_operation_fields_build_typed_payloads() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("expanded-operation-fields");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:keyframe_motion").unwrap();
+        app.action("op:list:keyframes").unwrap();
+        for (name, value) in [("frame","3"),("position_x","12.5"),("position_y","9"),("scale_x","1.2"),("scale_y","1"),("opacity","0.5"),("crop_x","2"),("crop_y","3"),("crop_width","100"),("crop_height","50")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["keyframes"][0]["position"], serde_json::json!([12.5,9.0]));
+        assert_eq!(payload["keyframes"][0]["scale"], serde_json::json!([1.2,1.0]));
+        assert_eq!(payload["keyframes"][0]["crop"], serde_json::json!([2.0,3.0,100.0,50.0]));
+        assert_eq!(payload["keyframes"][0]["opacity"], 0.5);
+        app.action("op:kind:timeline_edl").unwrap();
+        app.action("op:list:sources").unwrap();
+        for (name, value) in [("reel","AX"),("path","/media/film.mp4")] { app.action(&format!("op:cell:{name}")).unwrap(); app.input(value); }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["sources"]["AX"], "/media/film.mp4");
+        app.action("op:kind:media_organizer").unwrap();
+        app.action("op:field:source_folder").unwrap(); app.input("/media/folder");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["source_folder"], "/media/folder");
+        app.action("op:kind:interchange_atoms").unwrap();
+        app.action("op:field:timecode_hours").unwrap(); app.input("1");
+        app.action("op:choice:timecode_rate:24").unwrap();
+        app.action("op:field:track_name").unwrap(); app.input("Picture");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["timecode"]["rate"], "24");
+        assert_eq!(payload["timecode"]["hours"], 1);
+        assert_eq!(payload["track_name"], "Picture");
+        app.action("op:kind:motion_graphics").unwrap();
+        app.action("op:list:layers").unwrap();
+        for (name, value) in [("title","Caption"),("start_frame","2"),("end_frame","8"),("start_x","10"),("start_y","20"),("end_x","30"),("end_y","40"),("start_opacity","0.2"),("end_opacity","1")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["layers"][0]["keyframes"][0]["position"], serde_json::json!([10.0,20.0]));
+        assert_eq!(payload["layers"][0]["keyframes"][1]["frame"], 5);
+        assert_eq!(payload["layers"][0]["keyframes"][1]["opacity"], 1.0);
+        app.action("op:kind:hotkey_macros").unwrap();
+        app.action("op:list:macros").unwrap();
+        for (name, value) in [("name","Sequence"),("delay_ms","25"),("operation_kind","scene"),("scene","Main")] {
+            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        app.action("op:field:stroke").unwrap(); app.input("Ctrl+M");
+        app.action("op:field:name").unwrap(); app.input("Sequence");
+        app.action("op:choice:shortcut:macro").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["bindings"]["Ctrl+M"]["kind"], "run_macro");
+        assert_eq!(payload["macros"][0]["steps"][0]["operation"]["scene"], "Main");
+    }
+    #[test]
+    fn streaming_shortcut_and_macro_rows_keep_endpoint() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("stream-shortcut-fields");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:hotkey_macros").unwrap();
+        app.action("op:field:stroke").unwrap(); app.input("Ctrl+T");
+        app.action("op:field:endpoint").unwrap(); app.input("srt://127.0.0.1:9000");
+        app.action("op:choice:shortcut:stream").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:shortcut:macro"));
+        let shortcut: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(shortcut["bindings"]["Ctrl+T"]["kind"], "toggle_streaming");
+        assert_eq!(shortcut["endpoint"], "srt://127.0.0.1:9000");
+        app.action("op:list:macros").unwrap();
+        for (field, value) in [("name", "Live"), ("operation_kind", "stream"), ("delay_ms", "25")] {
+            app.action(&format!("op:cell:{field}")).unwrap(); app.input(value);
+        }
+        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        let macro_payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(macro_payload["macros"][0]["steps"][0]["operation"]["kind"], "toggle_streaming");
+        assert_eq!(macro_payload["endpoint"], "srt://127.0.0.1:9000");
+    }
+    #[test]
+    fn restoration_toggles_start_at_effective_defaults_without_overrides() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("restoration-toggle-defaults");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_restoration").unwrap();
+        for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+            assert!(app.operation.effective_bool(key), "{key}");
+        }
+        let before: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(before.get("de_click").is_none());
+        app.action("op:toggle:de_click").unwrap();
+        let after: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(after["de_click"], false);
+        crate::engine_cli::settings_command(&["--settings-set".into(), "audio_restoration={\"de_click\":false}".into()]).unwrap();
+        app.action("op:kind:audio_restoration").unwrap();
+        assert!(!app.operation.effective_bool("de_click"));
+        let configured: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(configured.get("de_click").is_none());
+        app.action("op:toggle:de_click").unwrap();
+        let changed: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(changed.get("de_click").is_none());
+        assert!(!app.operation.effective_bool("de_click"));
+        assert!(app.operation.result.contains("saved operation settings"));
     }
     #[test]
     fn typed_operations_share_the_catalog_and_compose_media_steps() {

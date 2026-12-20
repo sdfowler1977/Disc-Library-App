@@ -96,7 +96,7 @@ use crate::screen_capture::{
 use capture_playbooks::{
     Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue,
 };
-use replay_buffer::{CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, ReplayPacket, DEFAULT_BUDGET_BYTES};
+use replay_buffer::{CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, DEFAULT_BUDGET_BYTES};
 use sha2::{Digest, Sha256};
 
 
@@ -145,6 +145,7 @@ struct StudioState {
     scenes: SceneSet,
     settings: EngineSettings,
     capture: Option<RunningCapture>,
+    stream: Option<RunningCapture>,
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
     track_count: u64,
     profile: EncodeProfile,
@@ -203,6 +204,7 @@ impl StudioState {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
             settings: EngineSettings::load(),
             capture: None,
+            stream: None,
             audio: Default::default(),
             track_count,
             limits,
@@ -353,21 +355,84 @@ fn clip_receipt(
     })
 }
 
-fn write_legacy_wave_clip(path: &Path, clip: &FlushedClip, mut receipt: V) -> R<V> {
-    receipt["format"] = json!("rcclip 1");
-    let header = receipt.to_string();
-    let mut out = Vec::with_capacity(header.len() + clip.byte_count as usize + 16 * clip.packets.len() + 8);
-    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
-    out.extend_from_slice(header.as_bytes());
-    for packet in &clip.packets {
-        out.push(packet.kind.code());
-        out.extend_from_slice(&packet.pts_ms.to_le_bytes());
-        out.extend_from_slice(&(packet.bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&packet.bytes);
+fn write_wave_movie(path: &Path, track: &crate::audio_mastering::Soundtrack, canvas: Option<(u64,u64)>, bitrate: u32) -> R<(usize,usize)> {
+    use crate::media_pipeline::{aac::{AacEncoder,AacPcmStream}, mp4::{AudioTrackSpec,Mp4Writer}};
+    use crate::media_pipeline::compute::ComputeTopology;
+    use crate::media_pipeline::types::MemoryPolicy;
+    use crate::media_pipeline::h264::RealH264Encoder;
+    let channels=u16::try_from(track.channels).map_err(|_|"Too many sound channels")?;
+    if !matches!(channels,1|2|6) { return Err("This soundtrack layout cannot be encoded in AAC".into()); }
+    if track.frames()==0 { return Err("The wave source contains no audio frames".into()); }
+    let duration_ms=(track.frames() as u128 * 1000).div_ceil(u128::from(track.sample_rate));
+    let picture_duration=u32::try_from(duration_ms).map_err(|_|"Wave duration exceeds media clock")?;
+    let (width,height)=canvas.unwrap_or((64,64));
+    // The H.264 encoder rounds smaller dimensions to 16, while the MP4 track
+    // header stores pixel extents in 16.16 fixed-point fields.
+    if width<16 || height<16 || width>u16::MAX as u64 || height>u16::MAX as u64 || width%2!=0 || height%2!=0 {
+        return Err("Replay canvas cannot be represented by the video encoder and MP4 track".into());
     }
-    fs::write(path, out).s()?;
-    receipt["saved"] = json!(path.display().to_string());
-    Ok(receipt)
+    let pixels=usize::try_from(width).ok().and_then(|w|usize::try_from(height).ok().and_then(|h|w.checked_mul(h)))
+        .ok_or("Replay canvas area overflows address space")?;
+    let needed=pixels.checked_mul(64).ok_or("Replay canvas memory estimate overflows address space")?;
+    let capacity=crate::memory_budget::measure();
+    if capacity.system_total==0 || capacity.system_available==0 {
+        return Err("Available system memory cannot be measured for replay encoding".into());
+    }
+    if (needed as u128)>u128::from((capacity.system_total/2).min(capacity.system_available)) {
+        return Err("Replay canvas exceeds measured available memory or the Standard memory budget".into());
+    }
+    let mut y=Vec::new();
+    y.try_reserve_exact(pixels).map_err(|_|"Replay picture allocation failed")?;
+    y.resize(pixels,24);
+    let mut uv=Vec::new();
+    uv.try_reserve_exact(pixels/4).map_err(|_|"Replay chroma allocation failed")?;
+    uv.resize(pixels/4,128);
+    let w=width as usize;
+    let h=height as usize;
+    let mid=h/2;
+    for column in 0..w {
+        let start=(column as u128 * track.frames() as u128 / w as u128) as usize;
+        let end=(((column+1) as u128 * track.frames() as u128).div_ceil(w as u128) as usize).min(track.frames());
+        let peak=track.samples[start*track.channels..end.max(start+1)*track.channels]
+            .iter().fold(0.0f32,|peak,sample|peak.max(sample.abs().min(1.0)));
+        let radius=(peak*(mid.saturating_sub(2)) as f32).round() as usize;
+        y[mid*w+column]=68;
+        for row in mid.saturating_sub(radius)..=(mid+radius).min(h-1) {
+            y[row*w+column]=220;
+        }
+    }
+    let topology=ComputeTopology::discover(MemoryPolicy::Standard,false);
+    let mut video=RealH264Encoder::new(w,h,1,500);
+    let mut movie=Mp4Writer::create(path,width as u32,height as u32,1,&Default::default(),&[])?;
+    movie.set_video_config(video.avcc_record());
+    let (frame,_)=video.encode_yuv420p(&topology,&y,&uv,&uv,0,true);
+    movie.write_video_sample(&frame.avcc_sample,true)?;
+    let mut encoded_bytes=frame.avcc_sample.len();
+    movie.set_video_durations(&[picture_duration])?;
+    let rate=48_000u32;
+    let encoder=AacEncoder::new(rate,channels,bitrate);
+    let audio=movie.add_audio(AudioTrackSpec::aac(&track.name,track.language,rate,channels,encoder.audio_specific_config()));
+    let mut stream=AacPcmStream::new(encoder);
+    let mut packets=0usize;
+    let output_frames=(track.frames() as u128 * u128::from(rate)).div_ceil(u128::from(track.sample_rate)) as usize;
+    for start in (0..output_frames).step_by(4096) {
+        let mut pcm=Vec::with_capacity((output_frames-start).min(4096)*track.channels);
+        for frame in start..(start+4096).min(output_frames) {
+            let source=frame as f64 * f64::from(track.sample_rate) / f64::from(rate);
+            let left=source.floor() as usize;
+            let right=(left+1).min(track.frames()-1);
+            let fraction=(source-left as f64) as f32;
+            for channel in 0..track.channels {
+                let a=track.samples[left*track.channels+channel];
+                let b=track.samples[right*track.channels+channel];
+                pcm.push(((a+(b-a)*fraction).clamp(-1.0,1.0)*32767.0).round() as i16);
+            }
+        }
+        for coded in stream.push(&pcm) { movie.set_audio_frame_samples(audio,coded.samples_per_channel as u32); movie.write_audio_sample(audio,&coded.data)?; packets+=1; encoded_bytes+=coded.data.len(); }
+    }
+    for coded in stream.finish() { movie.set_audio_frame_samples(audio,coded.samples_per_channel as u32); movie.write_audio_sample(audio,&coded.data)?; packets+=1; encoded_bytes+=coded.data.len(); }
+    movie.finish()?;
+    Ok((packets,encoded_bytes))
 }
 
 
@@ -430,6 +495,7 @@ impl Studio {
         };
         Ok(json!({
             "capture": capture,
+            "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
             "scene": {
                 "active": st.scenes.active,
                 "name": st.scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -536,6 +602,29 @@ impl Studio {
                 Err(e)
             }
         }
+    }
+
+    fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
+        let mut st = self.lock();
+        if let Some(running) = st.stream.take() {
+            let summary = running.handle.stop()?;
+            self.log(&mut st,"stream_stopped",&format!("name={} frames={}",running.name,summary.frames));
+            return Ok(json!({"running":false,"frames":summary.frames,"output":summary.output.display().to_string()}));
+        }
+        let mut settings = st.settings.clone();
+        crate::screen_capture::settings::apply_studio(&mut settings,&st.limits)?;
+        crate::screen_capture::settings::apply_overrides(&mut settings);
+        if let Some(endpoint) = endpoint { settings.studio.stream_endpoint = endpoint.to_string(); }
+        if settings.studio.stream_endpoint.trim().is_empty() { return Err("Configure a stream endpoint before starting streaming".into()); }
+        crate::screen_capture::studio::stream::Endpoint::parse(&settings.studio.stream_endpoint)
+            .map_err(|_| "Invalid stream endpoint")?;
+        let name = format!("stream-{}",now_ms());
+        let dir = home().join("captures");
+        fs::create_dir_all(&dir).s()?;
+        let handle = capture_engine::start_capture_with_replay(EngineMode::Studio,&settings,&dir,&name,None,Some(st.control.clone()))?;
+        st.stream = Some(RunningCapture {handle,name:name.clone()});
+        self.log(&mut st,"stream_started",&format!("name={name}"));
+        Ok(json!({"running":true,"name":name}))
     }
 
     fn scene_switch(&self, target: &str) -> R<V> {
@@ -776,35 +865,24 @@ impl Studio {
         } else {
             false
         };
-        let mut audio_format = None;
         if let Some(source) = source_wav {
-            // Imported wave samples have a different representation and clock
-            // from live PCM. Keep the two packet timelines independent.
-            let mut ring = ReplayBuffer::new(st.replay_config);
-            let track = crate::audio_mastering::read_wave(Path::new(source))?;
+            let mut track = crate::audio_mastering::read_wave(Path::new(source))?;
             if track.frames() == 0 { return Err("The wave source contains no audio frames".into()); }
-            audio_format = Some((track.sample_rate, track.channels));
-            let frames_per_packet = (track.sample_rate as usize / 50).max(1);
-            let samples_per_packet = frames_per_packet.checked_mul(track.channels).ok_or("Audio packet size overflow")?;
-            for (index, samples) in track.samples.chunks(samples_per_packet).enumerate() {
-                let frame = index.checked_mul(frames_per_packet).ok_or("Audio timeline overflow")?;
-                let pts_ms = (frame as u128 * 1000 / track.sample_rate as u128) as u64;
-                let mut bytes = Vec::with_capacity(samples.len() * 4);
-                for sample in samples { bytes.extend_from_slice(&sample.to_le_bytes()); }
-                ring.push(ReplayPacket { kind: PacketKind::Audio, pts_ms, bytes }).map_err(|e| e.to_string())?;
-            }
-            let end = ring.newest_pts_ms();
-            let legacy = ring.flush(end, window_ms).map_err(|e| e.to_string())?;
-            drop(ring);
+            let retain_frames=(u128::from(duration_seconds)*u128::from(track.sample_rate)).min(track.frames() as u128) as usize;
+            let discard=track.frames()-retain_frames;
+            if discard>0 { track.samples.drain(..discard*track.channels); }
             let dir = home().join("replay-clips");
             fs::create_dir_all(&dir).s()?;
             let file_name = match name {
-                Some(name) => format!("{}.rcclip", sanitize_name(name)?),
-                None => format!("replay-{}.rcclip", now_ms()),
+                Some(name) => format!("{}.mp4", sanitize_name(name)?),
+                None => format!("replay-{}.mp4", now_ms()),
             };
             let path = dir.join(file_name);
-            let receipt = write_legacy_wave_clip(&path, &legacy, clip_receipt(&legacy, duration_seconds, canvas, grown, audio_format))?;
-            self.log(&mut st, "replay_saved", &format!("path={} packets={}",path.display(),legacy.packets.len()));
+            if path.try_exists().s()? { return Err("Replay output already exists".into()); }
+            let (audio_packets,encoded_bytes)=write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps)?;
+            let measured_canvas=canvas.unwrap_or((64,64));
+            let receipt=json!({"format":"mp4","saved":path.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
+            self.log(&mut st, "replay_saved", &format!("path={} frames={}",path.display(),track.frames()));
             return Ok(receipt);
         }
         // Saving snapshots the ring so an output failure cannot destroy a live replay.
@@ -879,7 +957,7 @@ impl Studio {
         durations.push(nominal_ms);
         writer.set_video_durations(&durations)?;
         writer.finish()?;
-        let mut receipt = clip_receipt(&clip, duration_seconds, Some(measured), grown, audio_format);
+        let mut receipt = clip_receipt(&clip, duration_seconds, Some(measured), grown, None);
         if has_audio {
             receipt["audio_encoding"] = json!("aac");
             receipt["audio_sample_rate"] = json!(48_000);
@@ -1396,7 +1474,7 @@ impl App for Desktop {
                 return crate::engine_cli::operation(k, &input);
             }
             let actions = crate::dispatch_shortcut(x, |operation| {
-                use crate::hotkey_macros::Operation;
+                use crate::hotkey_macros::ExpandedAction as Operation;
                 match operation {
                     Operation::SwitchScene { scene } => self.studio.scene_switch(&scene),
                     Operation::ToggleSourceMute => {
@@ -1409,8 +1487,7 @@ impl App for Desktop {
                         if self.studio.lock().capture.is_some() { self.studio.capture_stop() }
                         else { self.studio.capture_start(x["name"].as_str(), x["scene"].as_str()) }
                     }
-                    Operation::ToggleStreaming => Err("Streaming is configured through the capture endpoint".into()),
-                    Operation::RunMacro { .. } => Err("Macro expansion was incomplete".into()),
+                    Operation::ToggleStreaming => self.studio.stream_toggle(x["endpoint"].as_str()),
                 }
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));

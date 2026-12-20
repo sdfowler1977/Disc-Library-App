@@ -8,6 +8,13 @@ use std::{
 };
 
 struct Server(Child);
+fn wait_receiver_ready(address: std::net::SocketAddr) {
+    for _ in 0..150 {
+        if std::net::UdpSocket::bind(address).is_err() { return; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("stream receiver did not bind {address}");
+}
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -52,6 +59,7 @@ fn served_capture_saves_playable_replay() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    wait_receiver_ready(address);
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .env(
@@ -172,4 +180,26 @@ fn served_capture_saves_playable_replay() {
     assert!(bytes.windows(4).any(|part| part == b"ftyp"));
     assert!(bytes.windows(4).any(|part| part == b"mdat"));
     assert!(bytes.windows(4).any(|part| part == b"moov"));
+    let address = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA",&root)
+        .env("DISC_LIBRARY_SRT_PASSPHRASE",phrase)
+        .args(["--transport-srt","live-receive",&json!({"role":"listener","bind":address.to_string(),"count":2,"timeout_ms":30000}).to_string()])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_receiver_ready(address);
+    let endpoint=format!("srt://{address}?mode=caller");
+    let toggle=json!({"stroke":"Ctrl+S","endpoint":endpoint,"bindings":{"Ctrl+S":{"kind":"toggle_streaming"}}});
+    let started=call("hotkey_macros",toggle.clone());
+    assert_eq!(started["isError"],false,"{started}");
+    assert_eq!(started["structuredContent"]["results"][0]["running"],true);
+    assert!(started.to_string().find(&endpoint).is_none(),"endpoint is private");
+    assert_eq!(call("studio_status",json!({}))["structuredContent"]["stream"]["running"],true);
+    let streamed=receiver.wait_with_output().unwrap();
+    assert!(streamed.status.success(),"{}",String::from_utf8_lossy(&streamed.stderr));
+    let received: Value=serde_json::from_slice(&streamed.stdout).unwrap();
+    assert!(received["packets"].as_array().is_some_and(|packets|!packets.is_empty()));
+    let stopped=call("hotkey_macros",toggle);
+    assert_eq!(stopped["isError"],false,"{stopped}");
+    assert_eq!(stopped["structuredContent"]["results"][0]["running"],false);
+    assert_eq!(call("studio_status",json!({}))["structuredContent"]["stream"]["running"],false);
 }

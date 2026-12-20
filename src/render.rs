@@ -6,9 +6,15 @@ use crate::render_queue::{
 };
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     fs::{self, File, OpenOptions},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -16,9 +22,13 @@ pub struct MediaRender;
 
 fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, String> {
     if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(source) {
-        let track = tracks
-            .iter()
-            .find(|track| &track.handler == b"soun")
+        let sound = tracks.iter().filter(|track| &track.handler == b"soun");
+        let track = sound
+            .clone()
+            .find(|track| track.enabled && track.language == *b"eng")
+            .or_else(|| sound.clone().find(|track| track.language == *b"eng"))
+            .or_else(|| sound.clone().find(|track| track.enabled))
+            .or_else(|| sound.into_iter().next())
             .ok_or("source has no audio track")?;
         let mut file = File::open(source).map_err(|e| e.to_string())?;
         if track.codec == "mp4a" {
@@ -29,11 +39,14 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
                 )?);
             }
             let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(track.channels))?;
-            return Ok(crate::audio_mastering::Soundtrack::new(
+            let mut sound = crate::audio_mastering::Soundtrack::new(
                 track.sample_rate,
                 usize::from(track.channels),
                 pcm,
-            ));
+            );
+            sound.language = track.language;
+            sound.name = track.name.clone();
+            return Ok(sound);
         }
         if track.is_ac3 {
             let mut bytes = Vec::new();
@@ -50,16 +63,18 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
                     samples.push(f32::from(plane[index]) / 32768.0);
                 }
             }
-            return Ok(crate::audio_mastering::Soundtrack::new(
-                pcm.sample_rate,
-                pcm.channels,
-                samples,
-            ));
+            let mut sound =
+                crate::audio_mastering::Soundtrack::new(pcm.sample_rate, pcm.channels, samples);
+            sound.language = track.language;
+            sound.name = track.name.clone();
+            return Ok(sound);
         }
         return Err(format!("audio codec {} is not decodable", track.codec));
     }
     crate::footage::read(source)?
         .audio
+        .into_iter()
+        .next()
         .ok_or("source has no decodable audio track".into())
 }
 
@@ -216,7 +231,7 @@ impl JobHandler for MediaRender {
             }
             let clip = crate::footage::read(&output_path)?;
             let frames = if clip.frames.is_empty() {
-                clip.audio.as_ref().map_or(0, |track| track.frames())
+                clip.audio.first().map_or(0, |track| track.frames())
             } else {
                 clip.frames.len()
             };
@@ -237,17 +252,7 @@ impl JobHandler for MediaRender {
         let audio_output = output_path
             .extension()
             .is_some_and(|part| part.eq_ignore_ascii_case("wav"));
-        let decoded_route = !audio_output
-            && (output_path
-                .extension()
-                .is_some_and(|part| part.eq_ignore_ascii_case("mkv"))
-                || matches!(
-                    crate::media_pipeline::source::detect(&job.source)?,
-                    crate::media_pipeline::source::SourceKind::Matroska
-                        | crate::media_pipeline::source::SourceKind::Avi
-                        | crate::media_pipeline::source::SourceKind::Asf
-                        | crate::media_pipeline::source::SourceKind::Legacy(_)
-                ));
+        let decoded_route = !audio_output && crate::footage::read(&job.source).is_ok();
         if decoded_route {
             let bitrate_kbps = job
                 .preset
@@ -301,14 +306,16 @@ impl JobHandler for MediaRender {
             }
             context.report_progress(0.3);
             context.check_cancelled()?;
-            let mastered = match crate::audio_mastering::master(
+            let mut mastered = match crate::audio_mastering::master(
                 &track,
                 &crate::audio_mastering::MasteringRequest::default(),
             ) {
                 Ok((mastered, _)) => mastered,
-                Err(error) if error == "The soundtrack is too quiet to measure" => track,
+                Err(error) if error == "The soundtrack is too quiet to measure" => track.clone(),
                 Err(error) => return Err(error),
             };
+            mastered.language = track.language;
+            mastered.name = track.name.clone();
             crate::audio_mastering::write_wave(
                 &output_path,
                 &mastered,
@@ -410,32 +417,354 @@ fn number(input: &Value, key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-fn snapshot(path: &Path, id: u64) -> Result<Value, String> {
+struct WatchService {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<Value>>,
+    thread: JoinHandle<()>,
+}
+
+static WATCH_SERVICE: OnceLock<Mutex<Option<WatchService>>> = OnceLock::new();
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+thread_local! { static LIVE_DETECTOR: RefCell<Option<SettleDetector>> = const { RefCell::new(None) }; }
+
+fn service() -> &'static Mutex<Option<WatchService>> {
+    WATCH_SERVICE.get_or_init(|| Mutex::new(None))
+}
+
+fn watch_status() -> Value {
+    let guard = service().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(service) => {
+            let mut status = service
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            status["enabled"] = json!(!service.thread.is_finished());
+            let workers = status["workers"].as_u64().unwrap_or(1).max(1) as usize;
+            if let Ok(queue) = queue_summary(&crate::queue::home().join(CHECKPOINT_FILE), workers) {
+                status["queue"] = queue;
+            }
+            status
+        }
+        None => json!({"enabled":false,"ids":[],"source_errors":[],"queue":null}),
+    }
+}
+
+fn queue_summary(path: &Path, slots: usize) -> Result<Value, String> {
+    let checkpoint: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    queue_summary_value(&checkpoint, slots)
+}
+
+fn queue_summary_value(checkpoint: &Value, slots: usize) -> Result<Value, String> {
+    let jobs = checkpoint["jobs"]
+        .as_array()
+        .ok_or("render queue is invalid")?;
+    let count = |state: &str| jobs.iter().filter(|job| job["state"] == state).count();
+    let depth = count("queued") + count("running") + count("waiting");
+    let telemetry = &checkpoint["telemetry"];
+    let average = telemetry["duration_ema_ms"]
+        .as_f64()
+        .filter(|x| telemetry["completed"].as_u64().unwrap_or(0) > 0 && x.is_finite() && *x >= 0.0);
+    let eta = average.filter(|_| depth > 0).map(|mean| {
+        let waves = depth.div_ceil(slots) as f64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let retry = jobs
+            .iter()
+            .filter(|job| job["state"] == "waiting")
+            .filter_map(|job| job["retry_after_ms"].as_u64())
+            .map(|deadline| deadline.saturating_sub(now) as f64 + mean)
+            .fold(0.0_f64, f64::max);
+        (waves * mean).max(retry).min(u64::MAX as f64) as u64
+    });
+    let span = telemetry["last_finished_ms"]
+        .as_u64()
+        .zip(telemetry["first_started_ms"].as_u64())
+        .map(|(end, start)| end.saturating_sub(start))
+        .filter(|span| *span > 0);
+    let throughput = span.map(|span| {
+        telemetry["completed"].as_u64().unwrap_or(0) as f64 * 3_600_000.0 / span as f64
+    });
+    Ok(
+        json!({"queued":count("queued"),"running":count("running"),"waiting":count("waiting"),
+        "completed":count("completed"),"dead_lettered":count("dead-lettered"),
+        "cancelled":count("cancelled"),"depth":depth,
+        "throughput_per_hour":throughput,"eta_ms":eta}),
+    )
+}
+
+pub fn watch_console() -> Result<String, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send("stop".into());
+    });
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) if line.trim() == "stop" => break,
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let status = watch_status();
+        writeln!(io::stdout(), "{status}").map_err(|e| e.to_string())?;
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        if status["enabled"] == false {
+            break;
+        }
+    }
+    Ok(watch_stop().to_string())
+}
+
+fn watch_start(input: &Value) -> Result<Value, String> {
+    let directory = input
+        .get("directory")
+        .and_then(Value::as_str)
+        .ok_or("directory is required")?;
+    let directory = fs::canonicalize(directory).map_err(|e| format!("watch directory: {e}"))?;
+    if !directory.is_dir() {
+        return Err("watch directory must be a folder".into());
+    }
+    if input
+        .get("presets")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        return Err("presets must contain an output profile".into());
+    }
+    let poll_ms = number(input, "poll_ms", 500)?;
+    if poll_ms == 0 {
+        return Err("poll_ms must be positive".into());
+    }
+    let workers = usize::try_from(number(
+        input,
+        "workers",
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1),
+    )?)
+    .map_err(|_| "workers exceeds platform range")?;
+    if workers == 0 {
+        return Err("workers must be positive".into());
+    }
+    for key in ["max_attempts", "factor"] {
+        u32::try_from(number(input, key, if key == "factor" { 2 } else { 3 })?)
+            .map_err(|_| format!("{key} exceeds platform range"))?;
+    }
+    number(input, "base_ms", 30_000)?;
+    if input.get("max_delay_ms").is_some() {
+        number(input, "max_delay_ms", 0)?;
+    }
+    if let Some(suffixes) = input.get("ignore_suffixes") {
+        let suffixes = suffixes
+            .as_array()
+            .ok_or("ignore_suffixes must be an array")?;
+        if suffixes.iter().any(|suffix| suffix.as_str().is_none()) {
+            return Err("ignore suffix must be text".into());
+        }
+    }
+    let mut outputs = std::collections::BTreeSet::new();
+    for key in ["height", "bitrate_kbps"] {
+        let value = number(input, key, if key == "height" { 0 } else { 6000 })?;
+        if value > u32::MAX as u64 || (key == "bitrate_kbps" && value == 0) {
+            return Err(format!("invalid watch preset {key}"));
+        }
+    }
+    for profile in input["presets"].as_array().expect("presets validated") {
+        let name = profile["name"].as_str().ok_or("preset name is required")?;
+        let suffix = profile["output_suffix"]
+            .as_str()
+            .ok_or("preset output_suffix is required")?;
+        if !suffix.starts_with('.')
+            || suffix.contains(['/', '\\'])
+            || !((name == "video" && suffix.ends_with(".mp4"))
+                || (name == "audio" && suffix.ends_with(".wav")))
+        {
+            return Err(
+                "watch preset must name a supported render handler and output suffix".into(),
+            );
+        }
+        if !outputs.insert(suffix) {
+            return Err("watch presets share an output suffix".into());
+        }
+        if let Some(settings) = profile.get("settings") {
+            let settings = settings
+                .as_object()
+                .ok_or("preset settings must be an object")?;
+            if settings.values().any(|value| value.as_str().is_none()) {
+                return Err("preset settings values must be text".into());
+            }
+            for key in ["height", "bitrate_kbps"] {
+                if let Some(value) = settings.get(key) {
+                    let parsed = value
+                        .as_str()
+                        .expect("settings validated")
+                        .parse::<u32>()
+                        .map_err(|_| format!("Invalid watch preset {key}"))?;
+                    if key == "bitrate_kbps" && parsed == 0 {
+                        return Err("bitrate_kbps must be positive".into());
+                    }
+                }
+            }
+        }
+        if let Some(steps) = profile.get("steps").or_else(|| input.get("steps")) {
+            crate::planner::media_steps(steps)?;
+        }
+    }
+    let mut guard = service().lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|service| !service.thread.is_finished())
+    {
+        return Err("render watch is already enabled".into());
+    }
+    if let Some(service) = guard.take() {
+        let _ = service.thread.join();
+    }
+    WATCH_STOP.store(false, Ordering::Release);
+    let stop = Arc::new(AtomicBool::new(false));
+    let status = Arc::new(Mutex::new(
+        json!({"enabled":true,"directory":directory,"workers":workers,
+        "ids":[],"source_errors":[],"queue":null}),
+    ));
+    let mut request = input.clone();
+    request["action"] = json!("watch");
+    request["persistent"] = json!(true);
+    request["directory"] = json!(directory);
+    let thread_stop = Arc::clone(&stop);
+    let thread_status = Arc::clone(&status);
+    let thread = thread::Builder::new()
+        .name("render-watch".into())
+        .spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                let scan = operation(&request);
+                let mut next = match scan {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        json!({"ids":[],"source_errors":[{"source":directory,"error":error}],
+                    "queue":null})
+                    }
+                };
+                let previous = thread_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                next["enabled"] = json!(true);
+                next["directory"] = json!(directory);
+                next["workers"] = json!(workers);
+                *thread_status.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+                if next["ids"].as_array().is_some_and(|ids| !ids.is_empty()) {
+                    let mut run = json!({"action":"run_selected","ids":next["ids"]});
+                    for key in [
+                        "workers",
+                        "max_attempts",
+                        "base_ms",
+                        "factor",
+                        "max_delay_ms",
+                    ] {
+                        if let Some(value) = request.get(key) {
+                            run[key] = value.clone();
+                        }
+                    }
+                    if let Err(error) = operation(&run) {
+                        next["render_error"] = json!(error);
+                    }
+                    if let Ok(list) = operation(&json!({"action":"list"})) {
+                        let current = next["ids"].as_array().cloned().unwrap_or_default();
+                        let errors: Vec<Value> = list["jobs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|job| {
+                                job["state"] == "dead-lettered" && current.contains(&job["id"])
+                            })
+                            .map(|job| json!({"source":job["source"],"error":job["error"]}))
+                            .collect();
+                        next["source_errors"]
+                            .as_array_mut()
+                            .expect("watch errors are an array")
+                            .extend(errors);
+                    }
+                }
+                next["enabled"] = json!(true);
+                next["directory"] = json!(directory);
+                next["workers"] = json!(workers);
+                let changed: Vec<Value> = next["settled"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(next["growing"].as_array().into_iter().flatten())
+                    .cloned()
+                    .collect();
+                let mut errors = std::collections::BTreeMap::new();
+                for error in previous["source_errors"].as_array().into_iter().flatten() {
+                    if !changed.contains(&error["source"])
+                        && error["source"]
+                            .as_str()
+                            .is_some_and(|path| Path::new(path).exists())
+                    {
+                        errors.insert(error["source"].to_string(), error.clone());
+                    }
+                }
+                for error in next["source_errors"].as_array().into_iter().flatten() {
+                    errors.insert(error["source"].to_string(), error.clone());
+                }
+                next["source_errors"] = json!(errors.into_values().collect::<Vec<_>>());
+                *thread_status.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                let mut elapsed = 0;
+                while elapsed < poll_ms && !thread_stop.load(Ordering::Acquire) {
+                    let step = (poll_ms - elapsed).min(50);
+                    thread::sleep(Duration::from_millis(step));
+                    elapsed += step;
+                }
+            }
+        })
+        .map_err(|e| format!("start render watch: {e}"))?;
+    *guard = Some(WatchService {
+        stop,
+        status,
+        thread,
+    });
+    drop(guard);
+    Ok(watch_status())
+}
+
+fn watch_stop() -> Value {
+    let mut guard = service().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(service) = guard.as_ref() {
+        service.stop.store(true, Ordering::Release);
+    }
+    WATCH_STOP.store(true, Ordering::Release);
+    let service = guard.take();
+    if let Some(service) = service {
+        let _ = service.thread.join();
+    }
+    WATCH_STOP.store(false, Ordering::Release);
+    drop(guard);
+    watch_status()
+}
+
+fn snapshot(path: &Path, id: u64, slots: usize) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let checkpoint: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let jobs = checkpoint["jobs"]
         .as_array()
         .ok_or("render queue is invalid")?;
-    let count = |state: &str| jobs.iter().filter(|job| job["state"] == state).count();
-    let queued = count("queued");
-    let running = count("running");
-    let waiting = count("waiting");
-    let telemetry = &checkpoint["telemetry"];
-    let span = telemetry["last_finished_ms"]
-        .as_u64()
-        .zip(telemetry["first_started_ms"].as_u64())
-        .map(|(last, first)| last.saturating_sub(first))
-        .filter(|span| *span > 0);
-    let throughput = span.map(|span| {
-        telemetry["completed"].as_u64().unwrap_or(0) as f64 * 3_600_000.0 / span as f64
-    });
-    let queue = json!({"queued": queued, "running": running, "waiting": waiting,
-        "completed": count("completed"), "dead_lettered": count("dead-lettered"),
-        "cancelled": count("cancelled"), "depth": queued + running + waiting,
-        "throughput_per_hour": throughput, "eta_ms":null});
-    let job = checkpoint["jobs"]
-        .as_array()
-        .ok_or("render queue is invalid")?
+    let queue = queue_summary_value(&checkpoint, slots)?;
+    let job = jobs
         .iter()
         .find(|job| job["id"].as_u64() == Some(id))
         .ok_or_else(|| format!("render job {id} was not found"))?;
@@ -537,6 +866,12 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("render");
+    match action {
+        "watch_start" => return watch_start(input),
+        "watch_stop" => return Ok(watch_stop()),
+        "watch_status" => return Ok(watch_status()),
+        _ => {}
+    }
     let workers = number(
         input,
         "workers",
@@ -571,7 +906,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         if id == 0 {
             return Err("id is required".into());
         }
-        let job = snapshot(&path, id)?;
+        let job = snapshot(&path, id, workers)?;
         if matches!(
             job["state"].as_str(),
             Some("completed" | "dead-lettered" | "cancelled")
@@ -591,7 +926,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 std::time::SystemTime::now(),
                 "Cancelled by the consumer",
             )?;
-            return snapshot(&path, id);
+            return snapshot(&path, id, workers);
         }
         let marker = crate::render_queue::cancel_path(&path, id);
         File::create(&marker).map_err(|e| e.to_string())?;
@@ -602,12 +937,12 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         if id == 0 {
             return Err("id is required".into());
         }
-        return snapshot(&path, id);
+        return snapshot(&path, id, workers);
     }
     if action == "list" {
         if !path.exists() {
             return Ok(
-                json!({"jobs":[],"queue":{"queued":0,"running":0,"waiting":0,"completed":0,"dead_lettered":0,"cancelled":0,"depth":0,"throughput_per_hour":null}}),
+                json!({"jobs":[],"queue":{"queued":0,"running":0,"waiting":0,"completed":0,"dead_lettered":0,"cancelled":0,"depth":0,"throughput_per_hour":null,"eta_ms":null}}),
             );
         }
         let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -619,7 +954,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             .iter()
             .map(|job| {
                 let id = job["id"].as_u64().ok_or("render job id is invalid")?;
-                snapshot(&path, id)
+                snapshot(&path, id, workers)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let queue = states
@@ -627,7 +962,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             .map(|state| state["queue"].clone())
             .unwrap_or(json!({
             "queued":0,"running":0,"waiting":0,"completed":0,"dead_lettered":0,
-            "cancelled":0,"depth":0,"throughput_per_hour":null}));
+            "cancelled":0,"depth":0,"throughput_per_hour":null,"eta_ms":null}));
         return Ok(json!({"jobs":states,"queue":queue}));
     }
     let lock_path = path.with_extension("lock");
@@ -687,7 +1022,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 if name.is_empty() || suffix.is_empty() {
                     return Err("preset name and suffix must not be empty".into());
                 }
-                if !((name == "video" && (suffix.ends_with(".mp4") || suffix.ends_with(".mkv")))
+                if !((name == "video" && suffix.ends_with(".mp4"))
                     || (name == "audio" && suffix.ends_with(".wav")))
                 {
                     return Err(
@@ -718,7 +1053,8 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 }
                 if name == "video" {
                     for key in ["height", "bitrate_kbps"] {
-                        let number = preset.settings[key].parse::<u32>()
+                        let number = preset.settings[key]
+                            .parse::<u32>()
                             .map_err(|_| format!("Invalid watch preset {key}"))?;
                         if key == "bitrate_kbps" && number == 0 {
                             return Err("bitrate_kbps must be positive".into());
@@ -735,15 +1071,30 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             let priority =
                 i32::try_from(input.get("priority").and_then(Value::as_i64).unwrap_or(0))
                     .map_err(|_| "priority exceeds range")?;
-            let mut detector = SettleDetector::new(WatchPolicy {
+            let detector = SettleDetector::new(WatchPolicy {
                 settle_window: Duration::from_millis(settle_ms),
                 ignore_suffixes: suffixes,
             });
-            detector.scan(&directory, std::time::SystemTime::now())?;
-            if settle_ms > 0 {
-                std::thread::sleep(Duration::from_millis(settle_ms));
-            }
-            let scan = detector.scan(&directory, std::time::SystemTime::now())?;
+            let scan = if input["persistent"] == true {
+                LIVE_DETECTOR.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    slot.get_or_insert(detector)
+                        .scan(&directory, std::time::SystemTime::now())
+                })?
+            } else {
+                let mut detector = detector;
+                detector.scan(&directory, std::time::SystemTime::now())?;
+                let mut elapsed = 0;
+                while elapsed < settle_ms {
+                    if WATCH_STOP.load(Ordering::Acquire) {
+                        return Err("render watch stopped".into());
+                    }
+                    let step = (settle_ms - elapsed).min(50);
+                    std::thread::sleep(Duration::from_millis(step));
+                    elapsed += step;
+                }
+                detector.scan(&directory, std::time::SystemTime::now())?
+            };
             let mut ids = Vec::new();
             let mut source_errors = Vec::new();
             let owned_outputs: Vec<PathBuf> = pool
@@ -762,7 +1113,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     continue;
                 }
                 let (video_available, audio_available) = match crate::footage::read(source) {
-                    Ok(clip) => (!clip.frames.is_empty(), clip.audio.is_some()),
+                    Ok(clip) => (!clip.frames.is_empty(), !clip.audio.is_empty()),
                     Err(video_error) => match read_audio(source) {
                         Ok(_) => (false, true),
                         Err(audio_error) => {
@@ -828,13 +1179,12 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 return Err("source has no decodable pictures".into());
             }
             let expected = if audio { "wav" } else { "mp4" };
-            if output.extension().and_then(|x| x.to_str()).is_none_or(|x| {
-                !x.eq_ignore_ascii_case(expected) && !(!audio && x.eq_ignore_ascii_case("mkv"))
-            }) {
-                return Err(format!(
-                    "output must have a .{expected}{} extension",
-                    if audio { "" } else { " or .mkv" }
-                ));
+            if output
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_none_or(|x| !x.eq_ignore_ascii_case(expected))
+            {
+                return Err(format!("output must have a .{expected} extension"));
             }
             let height = number(input, "height", 0)?;
             let bitrate = number(input, "bitrate_kbps", 6000)?;
@@ -877,8 +1227,21 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     .to_owned())
             }
         }
-        "run" => {
-            let ids: Vec<u64> = pool.pending().iter().map(|job| job.id).collect();
+        "run" | "run_selected" => {
+            let ids: Vec<u64> = if action == "run_selected" {
+                input
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .ok_or("ids array is required")?
+                    .iter()
+                    .map(|id| id.as_u64().ok_or("render id must be a positive integer"))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                pool.pending().iter().map(|job| job.id).collect()
+            };
+            if action == "run_selected" {
+                pool.restrict_to(ids.clone());
+            }
             pool.start()?;
             pool.dispatch()?;
             while !pool.wait_idle(Duration::from_secs(60)) {}

@@ -593,7 +593,6 @@ fn cadence_rate(cadence: Cadence) -> (u32, u32) {
 
 fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String> {
     let (_, fps, frame_ms) = cadence.timing();
-    let cut=idx["batch"]==true && !idx["range_start"].is_null();
     let bytes=crate::playback::complete_read(job)?;
     let elementary=episode_cut(idx) && !job.join("sectors.json").exists();
     let (q,height)=Quality::from_job(job)?;

@@ -42,7 +42,7 @@ fn captured_packets_save_as_decodable_movie() {
         height,
         fps: (25, 1),
         frames,
-        audio: None,
+        audio: Vec::new(),
     };
     let output = std::path::PathBuf::from(format!(
         "bloat/tmp/live-replay-{}-{}.mp4",

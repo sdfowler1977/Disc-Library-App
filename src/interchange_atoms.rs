@@ -565,6 +565,36 @@ pub struct PixelAspectRatio {
     pub v_spacing: u32,
 }
 
+/// Video field order carried by the sample entry field information box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldOrder {
+    pub fields: u8,
+    pub detail: u8,
+}
+
+pub fn write_field_order(order: &FieldOrder) -> R<Vec<u8>> {
+    if !matches!(order.fields, 1 | 2)
+        || (order.fields == 1 && order.detail != 0)
+        || (order.fields == 2 && !matches!(order.detail, 1 | 6 | 9 | 14))
+    {
+        return Err("Invalid field order".into());
+    }
+    write_box(b"fiel", &[order.fields, order.detail])
+}
+
+pub fn parse_field_order(bytes: &[u8]) -> R<FieldOrder> {
+    let body = read_box_payload(bytes, b"fiel")?;
+    if body.len() != 2 {
+        return Err("Invalid field order size".into());
+    }
+    let order = FieldOrder {
+        fields: body[0],
+        detail: body[1],
+    };
+    write_field_order(&order)?;
+    Ok(order)
+}
+
 /// Write the pixel aspect ratio as a `pasp` box.
 pub fn write_pixel_aspect_ratio(ratio: &PixelAspectRatio) -> R<Vec<u8>> {
     if ratio.h_spacing == 0 || ratio.v_spacing == 0 {

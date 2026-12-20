@@ -821,7 +821,7 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
 
     let mut colormap = [0u8; 4];
     let mut alpha = [0xFFu8; 4];
-    let mut out = Vec::new();
+    let mut out: Vec<SpuSubPicture> = Vec::new();
     let mut carried_start: u64 = 0;
     let mut carried_end: u64 = 0;
     let mut carried_highlight = false;
@@ -923,6 +923,13 @@ pub fn parse_spu(data: &[u8]) -> Result<Vec<SpuSubPicture>, String> {
 
         let start = start_ms.unwrap_or(carried_start);
         let end = end_ms.unwrap_or(carried_end);
+        if end_ms.is_some() {
+            if let Some(displayed) = out.last_mut() {
+                if displayed.end_ms <= displayed.start_ms && end >= displayed.start_ms {
+                    displayed.end_ms = end;
+                }
+            }
+        }
         carried_start = start;
         carried_end = end;
         if highlighted {

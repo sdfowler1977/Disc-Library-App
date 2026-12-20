@@ -48,6 +48,8 @@ const NOT_A_SYNC_SAMPLE: u32 = 0x0C00_0000;
 /// a track half described: either the header is on disk and whole, or the
 /// recording holds no fragments at all.
 pub struct Track {
+    /// A playback label for this track.
+    pub name: String,
     /// `vide` for a picture track, `soun` for a sound track.
     pub handler: [u8; 4],
     /// The sample entry fourcc, such as `avc1`, `mp4a` or `ac-3`.
@@ -89,6 +91,7 @@ impl Track {
         entry.extend_from_slice(&(-1i16).to_be_bytes());
         entry.extend_from_slice(&box_of(b"avcC", avc_config));
         Track {
+            name: "Picture".into(),
             handler: *b"vide",
             codec: *b"avc1",
             timescale,
@@ -121,6 +124,7 @@ impl Track {
         entry.extend_from_slice(&(sample_rate << 16).to_be_bytes());
         entry.extend_from_slice(config);
         Track {
+            name: "Sound".into(),
             handler: *b"soun",
             codec,
             timescale: sample_rate,
@@ -205,6 +209,7 @@ struct PendingSample {
 /// and the recovery pass need.
 #[derive(Clone)]
 struct TrackShape {
+    name: String,
     handler: [u8; 4],
     codec: [u8; 4],
     timescale: u32,
@@ -260,7 +265,8 @@ impl Recorder {
                 return Err(format!("track {index} carries no sample entry"));
             }
             states.push(TrackState {
-                shape: shape_of(track, index as u32 + 1),
+                shape: shape_of(track, index as u32 + 1,
+                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun")),
                 decoded: 0,
                 pending: Vec::new(),
             });
@@ -405,8 +411,9 @@ impl Recorder {
     }
 }
 
-fn shape_of(track: &Track, track_id: u32) -> TrackShape {
+fn shape_of(track: &Track, track_id: u32, first_sound: bool) -> TrackShape {
     TrackShape {
+        name: track.name.clone(),
         handler: track.handler,
         codec: track.codec,
         timescale: track.timescale,
@@ -414,7 +421,7 @@ fn shape_of(track: &Track, track_id: u32) -> TrackShape {
         height: track.height,
         language: track.language,
         track_id,
-        flags: if track.handler == *b"soun" { 0x000002 } else { 0x000003 },
+        flags: if track.handler == *b"soun" && !first_sound { 0x000002 } else { 0x000003 },
         entry: track.sample_entry.clone(),
     }
 }
@@ -627,9 +634,9 @@ fn build_trak(
     tkhd.extend_from_slice(&shape.track_id.to_be_bytes());
     tkhd.extend_from_slice(&0u32.to_be_bytes());
     tkhd.extend_from_slice(&duration_ms.to_be_bytes());
-    // The eight zero bytes cover the reserved field, the layer and the
-    // alternate group; the volume and the second reserved field follow.
     tkhd.extend_from_slice(&[0u8; 8]);
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&if shape.handler == *b"soun" { 1u16 } else { 0u16 }.to_be_bytes());
     tkhd.extend_from_slice(&if shape.handler == *b"soun" {
         0x0100u16
     } else {
@@ -655,10 +662,11 @@ fn build_trak(
     mdhd.extend_from_slice(&0u16.to_be_bytes());
     let mdhd = full_box(b"mdhd", 0, 0, &mdhd);
 
-    let mut hdlr = Vec::with_capacity(21);
+    let mut hdlr = Vec::with_capacity(21 + shape.name.len());
     hdlr.extend_from_slice(&0u32.to_be_bytes());
     hdlr.extend_from_slice(&shape.handler);
     hdlr.extend_from_slice(&[0u8; 12]);
+    hdlr.extend_from_slice(shape.name.as_bytes());
     hdlr.push(0);
     let hdlr = full_box(b"hdlr", 0, 0, &hdlr);
 
@@ -1433,6 +1441,7 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
         // The handler of a handler box is a four-byte field, so the unknown
         // sentinel carries a trailing zero byte.
         let mut handler = *b"und\0";
+        let mut name = String::new();
         let mut timescale = 0u32;
         let mut language = *b"und";
         let mut tables = TrackTables::empty();
@@ -1464,8 +1473,12 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                     let _ = reader.take(8)?;
                     let _ = reader.take(2)?;
                     let _ = reader.take(2)?;
+                    if outer_body.len() >= 84 {
+                        let _ = reader.take(4)?;
+                    }
                     let _ = reader.take(36)?;
                     shape = Some(TrackShape {
+                        name: String::new(),
                         handler,
                         codec: *b"\0\0\0\0",
                         timescale,
@@ -1509,6 +1522,8 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
                                     reader.u8()?,
                                     reader.u8()?,
                                 ];
+                                name = String::from_utf8_lossy(inner_body.get(24..).unwrap_or_default())
+                                    .trim_end_matches('\0').to_owned();
                             }
                             b"minf" => {
                                 for leaf in spans_of(inner_body) {
@@ -1678,6 +1693,7 @@ fn parse_moov(bytes: &[u8]) -> Result<Vec<ParsedTrack>, String> {
         if shape.handler == *b"und\0" && handler != *b"und\0" {
             shape.handler = handler;
         }
+        shape.name = name;
         if shape.entry.is_empty() {
             continue;
         }

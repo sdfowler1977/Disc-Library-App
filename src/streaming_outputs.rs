@@ -1590,15 +1590,13 @@ impl FileNameTemplate {
                 "profile" => name_part(&ctx.profile, "profile")?,
                 "title" => name_part(&ctx.title, "untitled")?,
                 "ext" => {
-                    let cleaned: String = ctx
-                        .extension
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .collect();
-                    if cleaned.is_empty() {
-                        "media".to_string()
+                    let extension = ctx.extension.trim().trim_start_matches('.');
+                    if extension.eq_ignore_ascii_case("mp4") {
+                        "mp4".to_string()
+                    } else if extension.eq_ignore_ascii_case("wav") {
+                        "wav".to_string()
                     } else {
-                        cleaned
+                        return Err("recording output must be MP4 video or WAV audio-only".into());
                     }
                 }
                 other => {
@@ -1735,12 +1733,16 @@ impl RecordingSplitter {
     }
 
     fn roll(&mut self, ctx: &TemplateContext, now_ms: u64, trigger: SplitTrigger) -> R<Split> {
+        if self.current.is_none() {
+            return Err("the recording is not writing a file".into());
+        }
+        let next_name = self.template.render(ctx)?;
         let completed = self
             .current
             .take()
             .ok_or("the recording is not writing a file")?;
         let started = Segment {
-            name: self.template.render(ctx)?,
+            name: next_name,
             started_at_ms: now_ms,
             bytes: 0,
         };

@@ -30,7 +30,11 @@ fn source(x: &Value) -> Result<Soundtrack, String> {
     let sound = if path.to_ascii_lowercase().ends_with(".wav") {
         read_wave(Path::new(path)).map_err(|e| e.to_string())?
     } else {
-        media_source(path)?.audio.ok_or("Source has no audio")?
+        media_source(path)?
+            .audio
+            .into_iter()
+            .next()
+            .ok_or("Source has no audio")?
     };
     if sound.frames() == 0 || sound.samples.iter().any(|v| !v.is_finite()) {
         return Err("Empty or nonfinite source".into());
@@ -44,6 +48,8 @@ fn second(x: &Value, first: &Soundtrack) -> Result<Soundtrack, String> {
     } else {
         media_source(path)?
             .audio
+            .into_iter()
+            .next()
             .ok_or("Second source has no audio")?
     };
     if sound.sample_rate != first.sample_rate
@@ -59,6 +65,9 @@ fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
         return Err("Invalid output audio".into());
     }
     let path = field(x, "output")?;
+    if !path.to_ascii_lowercase().ends_with(".wav") {
+        return Err("Audio-only output requires a WAV path".into());
+    }
     let destination = Path::new(path);
     if destination.exists()
         || ["source", "second"]
@@ -113,6 +122,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             | "scene_transitions"
             | "time_remap"
             | "multicam_sync"
+            | "audio_restoration"
     ) && (x.get("tracks").is_some()
         || x.get("angles").is_some()
         || x.get("speed_points").is_some()
@@ -186,35 +196,8 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
             )
         }
         "audio_restoration" => {
-            use crate::audio_restoration::{AudioProgram, RestorationRack};
-            let mut program =
-                AudioProgram::new(input.sample_rate, input.channels).map_err(|e| e.to_string())?;
-            for channel in 0..input.channels {
-                program
-                    .set_channel(
-                        channel,
-                        input.channel(channel).into_iter().map(f64::from).collect(),
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            let mut rack = RestorationRack::new(Default::default()).map_err(|e| e.to_string())?;
-            let report = rack.process(&mut program).map_err(|e| e.to_string())?;
-            let mut samples = vec![0.0; input.samples.len()];
-            for channel in 0..input.channels {
-                for (frame, sample) in program
-                    .channel(channel)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .enumerate()
-                {
-                    samples[frame * input.channels + channel] = *sample as f32;
-                }
-            }
-            save(
-                x,
-                &Soundtrack::new(input.sample_rate, input.channels, samples),
-                json!({"clicks_repaired": report.clicks_repaired, "pops_repaired": report.pops_repaired}),
-            )
+            let (restored, report) = restore_track(&input, x)?;
+            save(x, &restored, report)
         }
         "scene_transitions" => {
             let other = second(x, &input)?;
@@ -363,6 +346,14 @@ fn media_source(path: &str) -> Result<crate::footage::Clip, String> {
 
 fn media_save(x: &Value, clip: &crate::footage::Clip, sources: &[String]) -> Result<Value, String> {
     let output = field(x, "output")?;
+    let suffix = if clip.frames.is_empty() {
+        ".wav"
+    } else {
+        ".mp4"
+    };
+    if !output.to_ascii_lowercase().ends_with(suffix) {
+        return Err(format!("Output requires a {suffix} path"));
+    }
     if Path::new(output).exists() || sources.iter().any(|source| source == output) {
         return Err("Output must be a new path, distinct from the sources".into());
     }
@@ -373,7 +364,7 @@ fn media_save(x: &Value, clip: &crate::footage::Clip, sources: &[String]) -> Res
     let bitrate = u32::try_from(bitrate).map_err(|_| "Invalid bitrate_kbps")?;
     crate::footage::write(Path::new(output), clip, bitrate)?;
     Ok(
-        json!({"output":output,"video_frames":clip.frames.len(),"audio_frames":clip.audio.as_ref().map(Soundtrack::frames).unwrap_or(0),"width":clip.width,"height":clip.height}),
+        json!({"output":output,"video_frames":clip.frames.len(),"audio_frames":clip.audio.iter().map(Soundtrack::frames).max().unwrap_or(0),"audio_tracks":clip.audio.len(),"width":clip.width,"height":clip.height}),
     )
 }
 
@@ -388,17 +379,129 @@ fn media_match(a: &crate::footage::Clip, b: &crate::footage::Clip) -> Result<(),
     if a.width != b.width || a.height != b.height || a.fps != b.fps {
         return Err("Video sources require matching dimensions and frame rates".into());
     }
-    if let (Some(a), Some(b)) = (&a.audio, &b.audio) {
-        if a.channels != b.channels || a.sample_rate != b.sample_rate {
-            return Err("Audio sources require matching channels and sample rates".into());
+    Ok(())
+}
+
+fn restore_track(input: &Soundtrack, options: &Value) -> Result<(Soundtrack, Value), String> {
+    use crate::audio_restoration::{
+        AudioProgram, DenoiseMethod, ImpulseDetector, LevelMeasure, NoiseLearning, RestorationRack,
+    };
+    if input.frames() == 0 || input.samples.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid restoration soundtrack".into());
+    }
+    let mut program = AudioProgram::mono(
+        input.sample_rate,
+        input.channel(0).into_iter().map(f64::from).collect(),
+    );
+    for channel in 1..input.channels {
+        program.add_channel(input.channel(channel).into_iter().map(f64::from).collect());
+    }
+    let mut rack = RestorationRack::new(Default::default()).map_err(|e| e.to_string())?;
+    let settings = rack.settings_mut();
+    for (key, enabled) in [
+        ("de_click", &mut settings.de_click.enabled),
+        ("de_hum", &mut settings.de_hum.enabled),
+        ("denoise", &mut settings.denoise.enabled),
+        ("de_esser", &mut settings.de_esser.enabled),
+        ("leveler", &mut settings.leveler.enabled),
+    ] {
+        if let Some(value) = options.get(key) {
+            *enabled = value.as_bool().ok_or_else(|| format!("Invalid {key}"))?;
         }
     }
-    Ok(())
+    if let Some(value) = options.get("noise_learning") {
+        settings.denoise.learning = match value.as_str().ok_or("Invalid noise_learning")? {
+            "quietest" => NoiseLearning::QuietestFrames {
+                share: number(options, "noise_share", 0.15)?,
+            },
+            "leading" => NoiseLearning::LeadingSamples {
+                count: options
+                    .get("noise_leading_samples")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("Invalid noise_leading_samples")?,
+            },
+            _ => return Err("Unknown noise_learning".into()),
+        };
+    }
+    if let Some(value) = options.get("denoise_method") {
+        settings.denoise.method = match value.as_str().ok_or("Invalid denoise_method")? {
+            "wiener" => DenoiseMethod::Wiener,
+            "spectral_subtraction" => DenoiseMethod::SpectralSubtraction,
+            _ => return Err("Unknown denoise_method".into()),
+        };
+    }
+    if let Some(value) = options.get("impulse_detector") {
+        settings.de_click.detector = match value.as_str().ok_or("Invalid impulse_detector")? {
+            "median" => ImpulseDetector::Median,
+            "linear_prediction" => ImpulseDetector::LinearPrediction,
+            "both" => ImpulseDetector::Both,
+            _ => return Err("Unknown impulse_detector".into()),
+        };
+    }
+    if let Some(value) = options.get("level_measure") {
+        settings.leveler.measure = match value.as_str().ok_or("Invalid level_measure")? {
+            "rms" => LevelMeasure::Rms,
+            "loudness" => LevelMeasure::Loudness,
+            _ => return Err("Unknown level_measure".into()),
+        };
+    }
+    settings.de_hum.base_hz = number(options, "hum_hz", settings.de_hum.base_hz)?;
+    settings.leveler.target = number(options, "target_level", settings.leveler.target)?;
+    let selected = rack.settings();
+    let settings_detail = json!({"noise_learning": match selected.denoise.learning {NoiseLearning::QuietestFrames{..}=>"quietest",NoiseLearning::LeadingSamples{..}=>"leading"},
+        "denoise_method":match selected.denoise.method {DenoiseMethod::Wiener=>"wiener",DenoiseMethod::SpectralSubtraction=>"spectral_subtraction"},
+        "level_measure":match selected.leveler.measure {LevelMeasure::Rms=>"rms",LevelMeasure::Loudness=>"loudness"},
+        "hum_hz":selected.de_hum.base_hz,"target_level":selected.leveler.target});
+    let report = rack.process(&mut program).map_err(|e| e.to_string())?;
+    let mut output = input.clone();
+    for channel in 0..input.channels {
+        for (frame, sample) in program
+            .channel(channel)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .enumerate()
+        {
+            output.samples[frame * input.channels + channel] = *sample as f32;
+        }
+    }
+    Ok((
+        output,
+        json!({"sample_rate":program.sample_rate(),"frames":program.length(),"channels":program.channel_count(),
+        "clicks_repaired":report.clicks_repaired,"pops_repaired":report.pops_repaired,"hum_frequencies_hz":report.hum_frequencies_hz,
+        "hum_notches":report.hum_notches,"noise_profile_bins":report.noise_profile_bins,"noise_frames":report.noise_frames,
+        "noise_floor_db":report.noise_floor_db,"sibilance_frames":report.sibilance_frames,"sibilance_reduction_db":report.sibilance_reduction_db,
+        "level_in_db":report.level_in_db,"level_out_db":report.level_out_db,"gain_db":report.gain_db,"settings":settings_detail}),
+    ))
 }
 
 fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     use crate::footage::Clip;
     let mut sources = Vec::new();
+    if name == "audio_restoration" {
+        let path = field(x, "source")?;
+        let mut clip = media_source(path)?;
+        if clip.audio.is_empty() {
+            return Err("Source has no audio".into());
+        }
+        let mut reports = Vec::new();
+        for track in &mut clip.audio {
+            let (restored, report) = restore_track(track, x)?;
+            *track = restored;
+            reports.push(report);
+        }
+        let clicks: u64 = reports
+            .iter()
+            .filter_map(|report| report["clicks_repaired"].as_u64())
+            .sum();
+        let pops: u64 = reports
+            .iter()
+            .filter_map(|report| report["pops_repaired"].as_u64())
+            .sum();
+        let mut result = media_save(x, &clip, &[path.into()])?;
+        result["detail"] = json!({"clicks_repaired":clicks,"pops_repaired":pops,"tracks":reports});
+        return Ok(result);
+    }
     let result: Clip = match name {
         "studio_audio_mixer" | "mixer_widgets" => {
             let tracks = x.get("tracks").and_then(Value::as_array);
@@ -425,70 +528,96 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 if picture.is_none() && !clip.frames.is_empty() {
                     picture = Some((clip.width, clip.height, clip.fps, clip.frames));
                 }
-                if let Some(sound) = clip.audio {
+                for (track_index, sound) in clip.audio.into_iter().enumerate() {
                     if sound.frames() == 0 {
                         return Err("Empty mixer track".into());
                     }
-                    loaded.push((spec, sound));
+                    loaded.push((spec, track_index, sound));
                 }
             }
             if loaded.is_empty() {
                 return Err("Mixer requires at least one audio source".into());
             }
-            let rate = loaded[0].1.sample_rate;
-            let channels = loaded[0].1.channels;
-            let mut frames = 0usize;
-            for (spec, sound) in &loaded {
-                if sound.sample_rate != rate || sound.channels != channels {
-                    return Err("Mixer tracks require matching sample rates and channels".into());
+            let mut output_tracks = Vec::new();
+            let track_count = loaded.iter().map(|(_, index, _)| *index).max().unwrap_or(0) + 1;
+            for track_index in 0..track_count {
+                let reference = &loaded
+                    .iter()
+                    .find(|(_, index, _)| *index == track_index)
+                    .ok_or("Missing mixer track")?
+                    .2;
+                let rate = reference.sample_rate;
+                let channels = reference.channels;
+                let mut frames = 0usize;
+                for (spec, index, sound) in &loaded {
+                    if *index != track_index {
+                        continue;
+                    }
+                    if sound.sample_rate != rate || sound.channels != channels {
+                        return Err(
+                            "Mixer tracks require matching sample rates and channels".into()
+                        );
+                    }
+                    let offset = number(spec, "offset_seconds", 0.0)?;
+                    if offset < 0.0 {
+                        return Err("offset_seconds must be nonnegative".into());
+                    }
+                    let start = (offset * rate as f64).round();
+                    if !start.is_finite() || start > usize::MAX as f64 {
+                        return Err("Track offset overflow".into());
+                    }
+                    frames = frames.max(
+                        (start as usize)
+                            .checked_add(sound.frames())
+                            .ok_or("Mix duration overflow")?,
+                    );
                 }
-                let offset = number(spec, "offset_seconds", 0.0)?;
-                if offset < 0.0 {
-                    return Err("offset_seconds must be nonnegative".into());
-                }
-                let start = (offset * rate as f64).round();
-                if !start.is_finite() || start > usize::MAX as f64 {
-                    return Err("Track offset overflow".into());
-                }
-                frames = frames.max(
-                    (start as usize)
-                        .checked_add(sound.frames())
-                        .ok_or("Mix duration overflow")?,
-                );
-            }
-            let mut samples = output_samples(frames, channels)?;
-            let any_solo = loaded
-                .iter()
-                .any(|(spec, _)| spec["solo"].as_bool() == Some(true));
-            for (spec, sound) in &loaded {
-                if spec["mute"].as_bool() == Some(true)
-                    || (any_solo && spec["solo"].as_bool() != Some(true))
-                {
-                    continue;
-                }
-                let gain_db = number(spec, "gain_db", 0.0)?;
-                check_gain(x, gain_db)?;
-                let gain = 10_f64.powf(gain_db / 20.0) as f32;
-                let pan = number(spec, "pan", 0.0)?;
-                if !(-1.0..=1.0).contains(&pan) {
-                    return Err("pan must be between -1 and 1".into());
-                }
-                let start = (number(spec, "offset_seconds", 0.0)? * rate as f64).round() as usize;
-                for frame in 0..sound.frames() {
-                    for channel in 0..channels {
-                        let balance = if channels == 2 {
-                            if channel == 0 {
-                                (1.0 - pan.max(0.0)) as f32
+                let mut samples = output_samples(frames, channels)?;
+                let any_solo = loaded.iter().any(|(spec, index, _)| {
+                    *index == track_index && spec["solo"].as_bool() == Some(true)
+                });
+                for (spec, index, sound) in &loaded {
+                    if *index != track_index {
+                        continue;
+                    }
+                    if spec["mute"].as_bool() == Some(true)
+                        || (any_solo && spec["solo"].as_bool() != Some(true))
+                    {
+                        continue;
+                    }
+                    let gain_db = number(spec, "gain_db", 0.0)?;
+                    check_gain(x, gain_db)?;
+                    let gain = 10_f64.powf(gain_db / 20.0) as f32;
+                    let pan = number(spec, "pan", 0.0)?;
+                    if !(-1.0..=1.0).contains(&pan) {
+                        return Err("pan must be between -1 and 1".into());
+                    }
+                    let start =
+                        (number(spec, "offset_seconds", 0.0)? * rate as f64).round() as usize;
+                    for frame in 0..sound.frames() {
+                        for channel in 0..channels {
+                            let balance = if channels == 2 {
+                                if channel == 0 {
+                                    (1.0 - pan.max(0.0)) as f32
+                                } else {
+                                    (1.0 + pan.min(0.0)) as f32
+                                }
                             } else {
-                                (1.0 + pan.min(0.0)) as f32
-                            }
-                        } else {
-                            1.0
-                        };
-                        samples[(start + frame) * channels + channel] +=
-                            sound.samples[frame * channels + channel] * gain * balance;
+                                1.0
+                            };
+                            samples[(start + frame) * channels + channel] +=
+                                sound.samples[frame * channels + channel] * gain * balance;
+                        }
                     }
                 }
+                let mut soundtrack = loaded
+                    .iter()
+                    .find(|(_, index, _)| *index == track_index)
+                    .ok_or("Missing mixer track")?
+                    .2
+                    .clone();
+                soundtrack.samples = samples;
+                output_tracks.push(soundtrack);
             }
             let (width, height, fps, frames) = picture.unwrap_or((0, 0, (0, 1), Vec::new()));
             Clip {
@@ -496,7 +625,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 height,
                 fps,
                 frames,
-                audio: Some(Soundtrack::new(rate, channels, samples)),
+                audio: output_tracks,
             }
         }
         "scene_transitions" => {
@@ -563,11 +692,14 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 frames.push(blended);
             }
             frames.extend(second.frames.into_iter().skip(overlap));
-            let audio = if first.audio.is_some() || second.audio.is_some() {
-                let format = first.audio.as_ref().or(second.audio.as_ref()).unwrap();
+            let mut audio = Vec::new();
+            for track_index in 0..first.audio.len().max(second.audio.len()) {
+                let a_track = first.audio.get(track_index);
+                let b_track = second.audio.get(track_index);
+                let format = a_track.or(b_track).ok_or("Missing transition soundtrack")?;
                 let sample_rate = format.sample_rate;
                 let channels = format.channels;
-                if let (Some(a), Some(b)) = (&first.audio, &second.audio) {
+                if let (Some(a), Some(b)) = (a_track, b_track) {
                     if a.sample_rate != b.sample_rate || a.channels != b.channels {
                         return Err("Transition soundtracks require matching formats".into());
                     }
@@ -604,17 +736,13 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                         (shape.fall(p), shape.rise(p))
                     };
                     for channel in 0..channels {
-                        let a = first
-                            .audio
-                            .as_ref()
+                        let a = a_track
                             .and_then(|sound| sound.samples.get(frame * channels + channel))
                             .copied()
                             .unwrap_or(0.0);
                         let b_frame = frame.saturating_sub(second_start);
                         let b = if frame >= second_start {
-                            second
-                                .audio
-                                .as_ref()
+                            b_track
                                 .and_then(|sound| sound.samples.get(b_frame * channels + channel))
                                 .copied()
                                 .unwrap_or(0.0)
@@ -624,10 +752,10 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                         samples[frame * channels + channel] = a * gain_a as f32 + b * gain_b as f32;
                     }
                 }
-                Some(Soundtrack::new(sample_rate, channels, samples))
-            } else {
-                None
-            };
+                let mut soundtrack = format.clone();
+                soundtrack.samples = samples;
+                audio.push(soundtrack);
+            }
             Clip {
                 width: first.width,
                 height: first.height,
@@ -640,7 +768,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
             use crate::time_remap::{Direction, RampSegment, RampShape, SpeedProfile, SpeedRamp};
             let path = field(x, "source")?;
             sources.push(path.into());
-            let mut clip = media_source(path)?;
+            let clip = media_source(path)?;
             if clip.frames.is_empty() {
                 return Err("Time remap requires video".into());
             }
@@ -746,7 +874,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 .collect();
             let audio = clip
                 .audio
-                .take()
+                .into_iter()
                 .map(|a| -> Result<Soundtrack, String> {
                     if a.frames() == 0 {
                         return Err("Empty soundtrack".into());
@@ -772,9 +900,11 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                                 a.samples[source.min(a.frames() - 1) * a.channels + channel];
                         }
                     }
-                    Ok(Soundtrack::new(a.sample_rate, a.channels, samples))
+                    let mut track = a;
+                    track.samples = samples;
+                    Ok(track)
                 })
-                .transpose()?;
+                .collect::<Result<Vec<_>, _>>()?;
             Clip {
                 width: clip.width,
                 height: clip.height,
@@ -848,8 +978,8 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     number(&specs[index], "timecode_seconds", 0.0)?
                         - number(&specs[0], "timecode_seconds", 0.0)?
                 } else if method == "audio" {
-                    let a = master.audio.as_ref().ok_or("Master angle has no audio")?;
-                    let b = angles[index].audio.as_ref().ok_or("Angle has no audio")?;
+                    let a = master.audio.first().ok_or("Master angle has no audio")?;
+                    let b = angles[index].audio.first().ok_or("Angle has no audio")?;
                     if a.sample_rate != b.sample_rate {
                         return Err("Audio rates differ".into());
                     }
@@ -934,42 +1064,52 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
             let audio = if audio_mode == "master" {
                 master.audio.clone()
             } else if audio_mode == "follow" {
-                let base = master.audio.as_ref().ok_or("Master angle has no audio")?;
-                let mut samples = Vec::new();
-                for frame in start..end {
-                    let preferred = selected
-                        .iter()
-                        .take_while(|(at, _)| *at <= frame - start)
-                        .last()
-                        .map(|(_, angle)| *angle)
-                        .unwrap_or(0);
-                    let angle = &angles[preferred];
-                    let soundtrack = angle.audio.as_ref().ok_or("Selected angle has no audio")?;
-                    if soundtrack.sample_rate != base.sample_rate
-                        || soundtrack.channels != base.channels
-                    {
-                        return Err("Angle audio format mismatch".into());
-                    }
-                    let first = (((frame - offsets[preferred]) as f64 / rate)
-                        * base.sample_rate as f64)
-                        .round() as isize;
-                    let last = ((((frame + 1 - offsets[preferred]) as f64 / rate)
-                        * base.sample_rate as f64)
-                        .round() as isize)
-                        .max(first);
-                    for sample in first..last {
-                        for channel in 0..base.channels {
-                            samples.push(
-                                if sample >= 0 && (sample as usize) < soundtrack.frames() {
-                                    soundtrack.samples[sample as usize * base.channels + channel]
-                                } else {
-                                    0.0
-                                },
-                            );
+                let mut output_tracks = Vec::new();
+                for track_index in 0..master.audio.len() {
+                    let base = &master.audio[track_index];
+                    let mut samples = Vec::new();
+                    for frame in start..end {
+                        let preferred = selected
+                            .iter()
+                            .take_while(|(at, _)| *at <= frame - start)
+                            .last()
+                            .map(|(_, angle)| *angle)
+                            .unwrap_or(0);
+                        let angle = &angles[preferred];
+                        let soundtrack = angle
+                            .audio
+                            .get(track_index)
+                            .ok_or("Selected angle has no matching audio track")?;
+                        if soundtrack.sample_rate != base.sample_rate
+                            || soundtrack.channels != base.channels
+                        {
+                            return Err("Angle audio format mismatch".into());
+                        }
+                        let first = (((frame - offsets[preferred]) as f64 / rate)
+                            * base.sample_rate as f64)
+                            .round() as isize;
+                        let last = ((((frame + 1 - offsets[preferred]) as f64 / rate)
+                            * base.sample_rate as f64)
+                            .round() as isize)
+                            .max(first);
+                        for sample in first..last {
+                            for channel in 0..base.channels {
+                                samples.push(
+                                    if sample >= 0 && (sample as usize) < soundtrack.frames() {
+                                        soundtrack.samples
+                                            [sample as usize * base.channels + channel]
+                                    } else {
+                                        0.0
+                                    },
+                                );
+                            }
                         }
                     }
+                    let mut soundtrack = base.clone();
+                    soundtrack.samples = samples;
+                    output_tracks.push(soundtrack);
                 }
-                Some(Soundtrack::new(base.sample_rate, base.channels, samples))
+                output_tracks
             } else {
                 return Err("Unknown audio_mode".into());
             };

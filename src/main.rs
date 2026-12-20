@@ -88,9 +88,7 @@ mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 #[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
-use disc_library::*;
 mod footage;
-mod matroska;
 mod legacy_footage;
 mod edit;
 mod sound;
@@ -108,7 +106,26 @@ mod picture_clock;
 mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
+mod timeline_edl;
+mod video_filters;
+mod streaming_outputs;
+mod multicam_sync;
+mod studio_audio_mixer;
+mod proxy_smartrender;
+mod time_remap;
+mod keyframe_motion;
+mod interchange_atoms;
+mod media_organizer;
+mod scene_transitions;
+mod dazzle_studio_mixer_widgets;
+mod motion_graphics;
+mod audio_restoration;
+mod render_queue;
+use disc_library::{capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
 mod ui;
+#[cfg(test)]
+#[path = "../tests/support/container_input.rs"]
+mod container_input;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     overrides::apply_env_aliases();
