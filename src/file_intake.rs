@@ -47,6 +47,7 @@ pub enum Container {
     TransportStream,
     /// Advanced systems format container.
     Asf,
+    Bink,
     /// Flash media container.
     Flv,
     /// Ogg container.
@@ -67,6 +68,7 @@ impl Container {
             Self::ProgramStream => "program-stream",
             Self::TransportStream => "transport-stream",
             Self::Asf => "asf",
+            Self::Bink => "bink",
             Self::Flv => "flv",
             Self::Ogg => "ogg",
             Self::Elementary => "elementary",
@@ -90,6 +92,7 @@ pub enum VideoCodec {
     Mjpeg,
     Dv,
     Wmv,
+    Bink,
     Vc1,
     Theora,
     #[default]
@@ -111,6 +114,7 @@ impl VideoCodec {
             Self::Mjpeg => "mjpeg",
             Self::Dv => "dv",
             Self::Wmv => "wmv",
+            Self::Bink => "bink",
             Self::Vc1 => "vc1",
             Self::Theora => "theora",
             Self::Unknown => "unknown",
@@ -124,15 +128,16 @@ impl VideoCodec {
             "V_VP8" | "vp08" => Self::Vp8,
             "V_VP9" | "vp09" => Self::Vp9,
             "V_AV1" | "av01" => Self::Av1,
-            "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" | "mp4v" | "MP4V" => {
+            "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" | "mp4v" | "MP4V"
+            | "FMP4" | "DIVX" | "DX50" | "XVID" => {
                 Self::Mpeg4Asp
             }
             "V_MPEG2" | "mpg2" | "MPG2" => Self::Mpeg2,
             "V_MPEG1" | "mpg1" | "MPG1" => Self::Mpeg1,
             "V_MJPEG" | "MJPG" | "mjpg" => Self::Mjpeg,
             "V_DV" | "dvhd" | "DVS " | "DVSD" => Self::Dv,
-            "V_WMV1" | "V_WMV2" | "V_WMV3" | "WMV2" | "WMV3" => Self::Wmv,
-            "V_VC1" | "VC-1" => Self::Vc1,
+            "V_WMV1" | "V_WMV2" | "V_WMV3" | "WMV1" | "WMV2" | "WMV3" => Self::Wmv,
+            "V_VC1" | "VC-1" | "WVC1" | "WMVA" => Self::Vc1,
             "V_THEORA" => Self::Theora,
             "FLV1" | "Sorenson" => Self::H263,
             _ => Self::Unknown,
@@ -245,10 +250,10 @@ impl MediaInfo {
 }
 
 /// File extensions the survey accepts, including the legacy ones.
-pub const EXTENSIONS: [&str; 34] = [
+pub const EXTENSIONS: [&str; 37] = [
     "mkv", "mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "m2v", "mpv", "vob", "ts",
     "m2ts", "mts", "asf", "wmv", "flv", "f4v", "ogv", "ogg", "webm", "rm", "rmvb", "3gp", "3g2",
-    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac",
+    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac", "bk2", "bik", "hevc",
 ];
 
 fn extension(path: &Path) -> String {
@@ -311,7 +316,11 @@ pub fn detect_container(head: &[u8]) -> Container {
     if head.len() >= 4 && head[..4] == [0x00, 0x00, 0x01, 0xBA] {
         return Container::ProgramStream;
     }
-    if head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47 {
+    if head.len() >= 4 && matches!(&head[..3], b"BIK" | b"KB2") {
+        return Container::Bink;
+    }
+    if crate::media_pipeline::transport::packet_layout(head).is_some()
+        || (head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47) {
         return Container::TransportStream;
     }
     if head.len() >= 16
@@ -351,11 +360,75 @@ fn read_head(path: &Path, limit: usize) -> R<Vec<u8>> {
     Ok(buffer)
 }
 
+// Prefer the same track tables and packet timing used by conversion. The
+// header survey below also handles legacy formats outside the decode path.
+fn movie_tracks(path: &Path, container: Container) -> Option<MediaInfo> {
+    use crate::media_pipeline::{mp4, source};
+    if container == Container::IsoBaseMedia {
+        let tracks = mp4::read_tracks(path).ok()?;
+        let video = tracks.iter().find(|track| track.is_video())?;
+        let codec = VideoCodec::from_label(&video.codec);
+        if !matches!(codec, VideoCodec::H264 | VideoCodec::Hevc) || video.timescale == 0 {
+            return None;
+        }
+        let audio = tracks.iter().filter(|t| t.handler == *b"soun")
+            .min_by_key(|t| (!t.language.eq_ignore_ascii_case(b"eng"), !t.enabled))
+            .map(|t| AudioTrack {
+                codec: AudioCodec::from_label(&t.codec),
+                sample_rate: (t.sample_rate > 0).then_some(t.sample_rate),
+                channels: (t.channels > 0).then_some(t.channels.into()),
+            });
+        return Some(MediaInfo {
+            container, audio,
+            video: Some(VideoTrack {
+                codec, width: video.width, height: video.height,
+                fps: (video.sample_delta > 0).then_some((video.timescale, video.sample_delta)),
+                interlaced: None,
+            }),
+            duration_ms: u64::try_from(u128::from(video.duration_ticks) * 1000 / u128::from(video.timescale)).ok(),
+            ..MediaInfo::default()
+        });
+    }
+    if !matches!(container, Container::Asf | Container::Avi | Container::TransportStream | Container::Bink) {
+        return None;
+    }
+    let track = source::probe(path).ok()?;
+    let codec = match source::codec_name(track.video) {
+        "h264" => VideoCodec::H264,
+        "mpeg4" => VideoCodec::Mpeg4Asp,
+        "wmv1" | "wmv2" | "wmv3" => VideoCodec::Wmv,
+        "vc1" => VideoCodec::Vc1,
+        "bink" => VideoCodec::Bink,
+        _ => return None,
+    };
+    let audio = match track.audio {
+        source::AUDIO_AAC => AudioCodec::Aac,
+        source::AUDIO_AC3 => AudioCodec::Ac3,
+        tag => audio_codec_tag(u16::try_from(tag).unwrap_or_default()),
+    };
+    Some(MediaInfo {
+        container,
+        video: Some(VideoTrack {
+            codec, width: track.size.0, height: track.size.1,
+            fps: (container != Container::Asf).then_some(track.fps),
+            interlaced: None,
+        }),
+        audio: (audio != AudioCodec::Unknown).then_some(AudioTrack {codec: audio, ..AudioTrack::default()}),
+        duration_ms: (track.ticks != 0).then_some(track.ticks / 10_000),
+        ..MediaInfo::default()
+    })
+}
+
 /// Survey a file and report what its container states.
 pub fn probe(path: &Path) -> R<MediaInfo> {
     let size = fs::metadata(path)
         .map_err(|e| format!("Cannot read the file: {e}"))?
         .len();
+    let kind = detect_container(&read_head(path, 576)?);
+    if let Some(mut movie) = movie_tracks(path, kind) {
+        movie.size_bytes = size;
+        return Ok(movie);
+    }
     let head = read_head(path, HEAD)?;
     let mut info = match detect_container(&head) {
         Container::IsoBaseMedia => probe_iso(path, size),
@@ -364,6 +437,7 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::ProgramStream => probe_program_stream(&head),
         Container::TransportStream => probe_transport_stream(&head),
         Container::Asf => probe_asf(&head),
+        Container::Bink => return Err("Invalid Bink header or timing".into()),
         Container::Flv => probe_flv(&head),
         Container::Ogg => probe_ogg(&head),
         Container::Elementary => probe_elementary(path, &head, size),

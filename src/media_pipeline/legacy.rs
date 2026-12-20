@@ -122,28 +122,21 @@ pub fn probe_bink(path: &Path) -> R<Info> {
     if bytes.len() < 28 {
         return Err("The Bink file has no header".into());
     }
-    let second_generation = &bytes[..3] == b"KB2";
-    let (width, height, frames, fps) = if second_generation {
-        (
-            le32(&bytes, 8).unwrap_or(0),
-            le32(&bytes, 12).unwrap_or(0),
-            le32(&bytes, 16).unwrap_or(0),
-            le32(&bytes, 20).unwrap_or(0),
-        )
+    let frames = le32(&bytes, 8).unwrap_or(0);
+    let (width, height, fps) = if bytes.len() >= 44 {
+        (le32(&bytes, 20).unwrap_or(0), le32(&bytes, 24).unwrap_or(0),
+         (le32(&bytes, 28).unwrap_or(0), le32(&bytes, 32).unwrap_or(0)))
+    } else if &bytes[..3] == b"BIK" {
+        (le32(&bytes, 12).unwrap_or(0), le32(&bytes, 16).unwrap_or(0),
+         frame_rate(le32(&bytes, 20).unwrap_or(0)))
     } else {
-        (
-            le32(&bytes, 12).unwrap_or(0),
-            le32(&bytes, 16).unwrap_or(0),
-            le32(&bytes, 8).unwrap_or(0),
-            le32(&bytes, 20).unwrap_or(0),
-        )
+        return Err("Truncated Bink movie header".into());
     };
-    let fps = frame_rate(fps);
-    let ticks = if fps.0 > 0 {
-        (u64::from(frames) * 10_000_000) / u64::from(fps.0)
-    } else {
-        0
-    };
+    if width == 0 || height == 0 || frames == 0 || fps.0 == 0 || fps.1 == 0 {
+        return Err("Invalid Bink movie geometry or timing".into());
+    }
+    let ticks = u64::try_from(u128::from(frames) * 10_000_000 * u128::from(fps.1) / u128::from(fps.0))
+        .map_err(|_| "Bink duration exceeds the movie clock")?;
     Ok(Info {
         size: (width, height),
         par: (1, 1),

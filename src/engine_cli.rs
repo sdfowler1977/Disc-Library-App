@@ -2702,6 +2702,9 @@ pub fn help() -> String {
     let mut lines = String::from(
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
+         --convert INPUT OUTPUT.mp4 [--bitrate-kbps K] | --transcode INPUT OUTPUT.mp4 [--bitrate-kbps K]\n\
+         Convert supported AVC and HEVC MP4, AVC TS/M2TS and MPEG-4 AVI inputs. Probe WMV, VC-1 and BK2.\n\
+         --settings-set movie.bitrate_kbps=K sets the default movie bitrate.\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
          --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
@@ -3030,6 +3033,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
+            if row.key == "movie.bitrate_kbps" {
+                disc_library::movie_bitrate(&settings)?;
+            }
             if row.key == "pipeline.steps" {
                 crate::planner::pipeline_steps(Some(&settings.get_text(row.key).map_err(|e| e.to_string())?))?;
             }

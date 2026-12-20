@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Video,
+    Avc,
     Ac3,
     Aac,
 }
@@ -12,6 +13,9 @@ pub struct Track {
     pub codec: Codec,
     pub language: [u8; 3],
     pub bytes: Vec<u8>,
+    // Byte ranges in the contiguous elementary stream. A PES may be only
+    // part of an access unit, so keep its timestamp without copying payload.
+    pub samples: Vec<(Option<u64>, std::ops::Range<usize>)>,
 }
 
 pub fn packet_layout(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -21,6 +25,226 @@ pub fn packet_layout(bytes: &[u8]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+pub fn annexb_nals(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i..].starts_with(&[0, 0, 1]) {
+            starts.push((i, i + 3));
+            i += 3;
+        } else if bytes[i..].starts_with(&[0, 0, 0, 1]) {
+            starts.push((i, i + 4));
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    if starts.is_empty() {
+        return Err("AVC transport stream has no Annex B start code".into());
+    }
+    let mut nals = Vec::new();
+    for (index, &(_, begin)) in starts.iter().enumerate() {
+        let mut end = starts.get(index + 1).map_or(bytes.len(), |next| next.0);
+        while end > begin && bytes[end - 1] == 0 {
+            end -= 1;
+        }
+        if begin < end {
+            nals.push(&bytes[begin..end]);
+        }
+    }
+    Ok(nals)
+}
+
+struct Bits<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+impl Bits<'_> {
+    fn bit(&mut self) -> Result<u32, String> {
+        let byte = *self.bytes.get(self.pos / 8).ok_or("Truncated AVC SPS")?;
+        let value = u32::from((byte >> (7 - self.pos % 8)) & 1);
+        self.pos += 1;
+        Ok(value)
+    }
+    fn bits(&mut self, count: usize) -> Result<u32, String> {
+        let mut value = 0;
+        for _ in 0..count {
+            value = (value << 1) | self.bit()?;
+        }
+        Ok(value)
+    }
+    fn ue(&mut self) -> Result<u32, String> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 30 {
+                return Err("Invalid AVC SPS integer".into());
+            }
+        }
+        Ok((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+}
+
+fn sequence(bytes: &[u8]) -> Result<((u32, u32), Option<(u32, u32)>), String> {
+    let nals = annexb_nals(bytes)?;
+    let sps = nals
+        .iter()
+        .find(|nal| nal[0] & 31 == 7)
+        .ok_or("AVC stream has no SPS")?;
+    let mut rbsp = Vec::with_capacity(sps.len());
+    let mut zeroes = 0;
+    for &byte in &sps[1..] {
+        if zeroes == 2 && byte == 3 {
+            zeroes = 0;
+            continue;
+        }
+        rbsp.push(byte);
+        zeroes = if byte == 0 { zeroes + 1 } else { 0 };
+    }
+    let mut bits = Bits {
+        bytes: &rbsp,
+        pos: 0,
+    };
+    let profile = bits.bits(8)?;
+    bits.bits(16)?;
+    bits.ue()?;
+    let mut chroma = 1;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+        chroma = bits.ue()?;
+        if chroma == 3 {
+            bits.bit()?;
+        }
+        bits.ue()?;
+        bits.ue()?;
+        bits.bit()?;
+        if bits.bit()? != 0 {
+            return Err("AVC scaling list SPS is unsupported".into());
+        }
+    }
+    bits.ue()?;
+    let poc = bits.ue()?;
+    if poc == 0 {
+        bits.ue()?;
+    } else if poc == 1 {
+        bits.bit()?;
+        bits.ue()?;
+        bits.ue()?;
+        let count = bits.ue()?;
+        if count > 255 {
+            return Err("Invalid AVC picture order cycle".into());
+        }
+        for _ in 0..count {
+            bits.ue()?;
+        }
+    }
+    bits.ue()?;
+    bits.bit()?;
+    let width = (bits.ue()? + 1)
+        .checked_mul(16)
+        .ok_or("AVC width overflow")?;
+    let map_height = bits.ue()? + 1;
+    let frame_only = bits.bit()?;
+    if frame_only == 0 {
+        bits.bit()?;
+    }
+    bits.bit()?;
+    let height = map_height
+        .checked_mul(16 * (2 - frame_only))
+        .ok_or("AVC height overflow")?;
+    let (mut crop_l, mut crop_r, mut crop_t, mut crop_b) = (0, 0, 0, 0);
+    if bits.bit()? != 0 {
+        crop_l = bits.ue()?;
+        crop_r = bits.ue()?;
+        crop_t = bits.ue()?;
+        crop_b = bits.ue()?;
+    }
+    let crop_x = if chroma == 0 || chroma == 3 { 1 } else { 2 };
+    let crop_y = if chroma == 1 {
+        2 * (2 - frame_only)
+    } else {
+        2 - frame_only
+    };
+    let crop_width = (crop_l + crop_r)
+        .checked_mul(crop_x)
+        .ok_or("Invalid AVC crop")?;
+    let crop_height = (crop_t + crop_b)
+        .checked_mul(crop_y)
+        .ok_or("Invalid AVC crop")?;
+    let width = width.checked_sub(crop_width).ok_or("Invalid AVC crop")?;
+    let height = height.checked_sub(crop_height).ok_or("Invalid AVC crop")?;
+    if width == 0 || height == 0 {
+        return Err("Empty AVC picture".into());
+    }
+    let timing = if bits.bit()? != 0 {
+        if bits.bit()? != 0 && bits.bits(8)? == 255 {
+            bits.bits(32)?;
+        }
+        if bits.bit()? != 0 {
+            bits.bit()?;
+        }
+        if bits.bit()? != 0 {
+            bits.bits(4)?;
+            if bits.bit()? != 0 {
+                bits.bits(24)?;
+            }
+        }
+        if bits.bit()? != 0 {
+            bits.ue()?;
+            bits.ue()?;
+        }
+        if bits.bit()? != 0 {
+            let units = bits.bits(32)?;
+            let scale = bits.bits(32)?;
+            bits.bit()?;
+            if scale == 0 || units == 0 {
+                return Err("Invalid AVC timing information".into());
+            }
+            Some(reduced_rate(scale.into(), 2 * u64::from(units))?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(((width, height), timing))
+}
+
+pub fn avc_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    Ok(sequence(bytes)?.0)
+}
+
+pub fn picture_rate(track: &Track) -> Result<(u32, u32), String> {
+    let mut timestamps: Vec<_> = track.samples.iter().filter_map(|(pts, _)| *pts).collect();
+    timestamps.sort_unstable();
+    if timestamps.len() < 2 {
+        return sequence(&track.bytes)?
+            .1
+            .ok_or("Transport picture clock is unavailable".into());
+    }
+    if timestamps.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Duplicate transport picture presentation timestamp".into());
+    }
+    // Use the whole presentation interval. Fractional frame rates can
+    // alternate between adjacent integer durations in the transport clock.
+    let span = timestamps[timestamps.len() - 1] - timestamps[0];
+    let ticks = 90_000u64
+        .checked_mul((timestamps.len() - 1) as u64)
+        .ok_or("Transport picture duration overflow")?;
+    reduced_rate(ticks, span)
+}
+
+fn reduced_rate(ticks: u64, span: u64) -> Result<(u32, u32), String> {
+    let mut a = ticks;
+    let mut b = span;
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Ok((
+        u32::try_from(ticks / a).map_err(|_| "Picture rate overflow")?,
+        u32::try_from(span / a).map_err(|_| "Picture rate overflow")?,
+    ))
 }
 
 fn sections(buffer: &mut Vec<u8>, data: &[u8], result: &mut Vec<Vec<u8>>) -> Result<(), String> {
@@ -60,7 +284,9 @@ fn table_packet(
     let mut result = Vec::new();
     if start {
         let pointer = usize::from(*payload.first().ok_or("Missing program table pointer")?);
-        let body = payload.get(1 + pointer..).ok_or("Invalid program table pointer")?;
+        let body = payload
+            .get(1 + pointer..)
+            .ok_or("Invalid program table pointer")?;
         // A new section may share its packet with the end of the previous one.
         if !buffer.is_empty() {
             sections(buffer, &payload[1..1 + pointer], &mut result)?;
@@ -75,16 +301,55 @@ fn table_packet(
     Ok(result)
 }
 
-fn pes_payload(bytes: &[u8]) -> Result<&[u8], String> {
+fn pes_payload(bytes: &[u8]) -> Result<(Option<u64>, &[u8]), String> {
     if bytes.len() < 9 || bytes[..3] != [0, 0, 1] {
         return Err("Invalid transport PES header".into());
     }
     let length = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
     let end = if length == 0 { bytes.len() } else { 6 + length };
     let offset = 9 + usize::from(bytes[8]);
-    bytes
+    let pts = if bytes[7] & 0x80 != 0 {
+        if offset < 14 {
+            return Err("Missing transport timestamp field".into());
+        }
+        let stamp = bytes.get(9..14).ok_or("Truncated transport timestamp")?;
+        if stamp[0] >> 4 != bytes[7] >> 6
+            || stamp[0] & 1 == 0
+            || stamp[2] & 1 == 0
+            || stamp[4] & 1 == 0
+        {
+            return Err("Invalid transport timestamp".into());
+        }
+        Some(
+            (u64::from(stamp[0] & 0x0e) << 29)
+                | (u64::from(stamp[1]) << 22)
+                | (u64::from(stamp[2] & 0xfe) << 14)
+                | (u64::from(stamp[3]) << 7)
+                | u64::from(stamp[4] >> 1),
+        )
+    } else {
+        None
+    };
+    let payload = bytes
         .get(offset..end)
-        .ok_or_else(|| "Truncated transport PES packet".into())
+        .ok_or_else(|| "Truncated transport PES packet".to_string())?;
+    Ok((pts, payload))
+}
+
+fn append_pes(track: &mut Track, pes: &[u8]) -> Result<(), String> {
+    let (pts, payload) = pes_payload(pes)?;
+    let start = track.bytes.len();
+    track.bytes.extend_from_slice(payload);
+    if track.codec == Codec::Avc && pts.is_none() {
+        let (_, range) = track
+            .samples
+            .last_mut()
+            .ok_or("Missing first AVC timestamp")?;
+        range.end = track.bytes.len();
+    } else {
+        track.samples.push((pts, start..track.bytes.len()));
+    }
+    Ok(())
 }
 
 pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
@@ -167,6 +432,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                     }
                     let mut codec = match kind {
                         2 => Some(Codec::Video),
+                        0x1b => Some(Codec::Avc),
                         0x81 => Some(Codec::Ac3),
                         0x0f => Some(Codec::Aac),
                         _ => None,
@@ -192,6 +458,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                             codec,
                             language,
                             bytes: Vec::new(),
+                            samples: Vec::new(),
                         });
                     } else if matches!(kind, 3 | 4 | 0x11 | 0x80 | 0x82..=0x87) {
                         return Err(format!(
@@ -204,7 +471,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
         } else if let Some(track) = tracks.get_mut(&pid) {
             if start {
                 if let Some(previous) = pending.remove(&pid) {
-                    track.bytes.extend_from_slice(pes_payload(&previous)?);
+                    append_pes(track, &previous)?;
                 }
                 pending.insert(pid, payload.to_vec());
             } else if let Some(current) = pending.get_mut(&pid) {
@@ -214,15 +481,35 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
     }
     for (pid, previous) in pending {
         if let Some(track) = tracks.get_mut(&pid) {
-            track.bytes.extend_from_slice(pes_payload(&previous)?);
+            append_pes(track, &previous)?;
         }
     }
     if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty()) {
         return Err(format!("No payload for transport stream {}", missing.pid));
     }
-    let result: Vec<_> = tracks.into_values().collect();
-    if !result.iter().any(|track| track.codec == Codec::Video) {
-        return Err("Transport stream has no MPEG-2 picture track".into());
+    // PTS is a wrapping 33-bit clock. Match all streams to the same era,
+    // then use signed shortest differences in decode order. B pictures
+    // legitimately have earlier timestamps than the preceding reference.
+    let mut result: Vec<_> = tracks.into_values().collect();
+    const PERIOD: u64 = 1 << 33;
+    if let Some(first) = result.iter().flat_map(|t| &t.samples).find_map(|s| s.0) {
+        for track in &mut result {
+            let mut previous = PERIOD + first;
+            for stamp in track.samples.iter_mut().filter_map(|s| s.0.as_mut()) {
+                let advance = (*stamp + PERIOD + PERIOD / 2 - previous % PERIOD) % PERIOD;
+                previous = previous
+                    .checked_add(advance)
+                    .and_then(|v| v.checked_sub(PERIOD / 2))
+                    .ok_or("Transport presentation clock overflow")?;
+                *stamp = previous;
+            }
+        }
+    }
+    if !result
+        .iter()
+        .any(|track| matches!(track.codec, Codec::Video | Codec::Avc))
+    {
+        return Err("Transport stream has no supported picture track".into());
     }
     Ok(result)
 }
@@ -252,12 +539,17 @@ mod tests {
         let first = [0, 0xb0, 9, 0, 1, 0xc1, 0, 0, 0, 0, 0, 0];
         let mut head = vec![0];
         head.extend_from_slice(&first[..9]);
-        assert!(table_packet(0, true, &head, &mut buffers).unwrap().is_empty());
+        assert!(table_packet(0, true, &head, &mut buffers)
+            .unwrap()
+            .is_empty());
         let mut next = vec![3];
         next.extend_from_slice(&first[9..]);
         next.extend_from_slice(&first);
         next.push(0xff);
-        assert_eq!(table_packet(0, true, &next, &mut buffers).unwrap(), [first, first]);
+        assert_eq!(
+            table_packet(0, true, &next, &mut buffers).unwrap(),
+            [first, first]
+        );
         assert!(table_packet(0, true, &[2, 0], &mut buffers).is_err());
     }
 

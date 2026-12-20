@@ -180,8 +180,22 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--drives"=>Ok(drives().iter().map(|d|format!("{} {} {}",d.root.display(),d.kind,lookup(&d.label))).collect::<Vec<_>>().join("\n")),
  "--watch-drives"=>watch_drives(a),
- "--probe"=>{
+ "--convert" | "--transcode" | "convert" | "transcode" => {
+     let source = Path::new(arg(2)?);
+     let output = Path::new(arg(3)?);
+     let rate = match &a[4..] {
+         [] => None,
+         [flag, value] if flag == "--bitrate-kbps" => Some(value.parse::<u32>()
+             .map_err(|_| "Expected a positive movie bitrate in kb/s")?),
+         _ => return Err("Use INPUT OUTPUT.mp4 [--bitrate-kbps K]".into()),
+     };
+     crate::movie::convert(source, output, rate).map(|v| v.to_string())
+ },
+ "--probe" | "probe"=>{
      let path=Path::new(arg(2)?);
+     if let Ok(value) = crate::movie::probe(path) {
+         return Ok(value.to_string());
+     }
      match media::probe(path){
          Ok(info)=>Ok(format!("{info:?}")),
          Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)

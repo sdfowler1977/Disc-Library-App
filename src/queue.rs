@@ -658,7 +658,8 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
-            let in_process = cfg!(not(windows)) || cfg.quality.cleanup();
+            let file_decoder = crate::movie::file_decoder(&input)?;
+            let in_process = file_decoder || cfg!(not(windows)) || cfg.quality.cleanup();
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -678,7 +679,13 @@ impl Job {
                     }
                     Ok(())
                 };
-                let result = if !cfg.remote && cfg.quality.cleanup() {
+                let result = if file_decoder {
+                    crate::movie::import(
+                        &input, &local, target,
+                        if cfg.remote { Default::default() } else { cfg.quality },
+                        cfg.detail && !cfg.remote, &mut notify,
+                    )
+                } else if !cfg.remote && cfg.quality.cleanup() {
                     crate::quality::encode(
                         &input,
                         &local,
@@ -711,7 +718,7 @@ impl Job {
                     Err(e) => {
                         let _ = fs::remove_file(&local);
                         self.check()?;
-                        if !hw {
+                        if !hw || file_decoder {
                             return Err(e);
                         }
                     }

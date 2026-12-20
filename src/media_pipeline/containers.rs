@@ -644,8 +644,9 @@ pub fn probe_avi(path: &Path) -> R<Info> {
     let end = (8 + riff_size).min(reader.length);
     let mut width = 0u32;
     let mut height = 0u32;
-    let mut fps = 0u32;
+    let mut picture_rate = None;
     let mut frames = 0u32;
+    let mut video = 0u32;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
     let mut audio = 0u32;
@@ -665,7 +666,7 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                 if avih.len() >= 40 {
                     let per_frame = u32::from_le_bytes([avih[0], avih[1], avih[2], avih[3]]);
                     if per_frame > 0 {
-                        fps = 1_000_000 / per_frame;
+                        picture_rate = Some((1_000_000, per_frame));
                     }
                     frames = u32::from_le_bytes([
                         avih[16],
@@ -688,6 +689,9 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                         let head = reader.read_at(stream.data, 32)?;
                         if head.len() >= 32 {
                             kind_of_stream = head[..4].to_vec();
+                            if kind_of_stream == b"vids" {
+                                video = u32::from_le_bytes(head[4..8].try_into().unwrap());
+                            }
                             let scale = u32::from_le_bytes([
                                 head[20],
                                 head[21],
@@ -696,9 +700,14 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                             ]);
                             let rate =
                                 u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
-                            if scale > 0 && kind_of_stream == b"vids" {
-                                fps = (rate / scale).max(1);
+                            if scale > 0 && rate > 0 && kind_of_stream == b"vids" {
+                                picture_rate = Some((rate, scale));
                             }
+                        }
+                    } else if &stream.name == b"strf" && kind_of_stream == b"vids" && stream.size >= 20 {
+                        let bitmap = reader.read_at(stream.data, 20)?;
+                        if bitmap.len() == 20 && (video == 0 || video == u32::from_le_bytes(*b"DIB ")) {
+                            video = u32::from_le_bytes(bitmap[16..20].try_into().unwrap());
                         }
                     } else if &stream.name == b"strf" && kind_of_stream == b"auds" {
                         let format = reader.read_at(stream.data, 16)?;
@@ -710,7 +719,7 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                                 format[6],
                                 format[7],
                             ]);
-                            audio = AUDIO_AAC;
+                            audio = u32::from(u16::from_le_bytes([format[0], format[1]]));
                         }
                     }
                 }
@@ -718,17 +727,18 @@ pub fn probe_avi(path: &Path) -> R<Info> {
         }
     }
 
-    let ticks = if fps > 0 {
-        (u64::from(frames) * 10_000_000) / u64::from(fps)
-    } else {
-        0
-    };
+    let (rate, scale) = picture_rate.ok_or("AVI has no picture clock")?;
+    let (mut a, mut b) = (rate, scale);
+    while b != 0 { (a,b) = (b,a%b); }
+    let fps = (rate/a, scale/a);
+    let ticks = u64::try_from(u128::from(frames) * 10_000_000 * u128::from(fps.1) / u128::from(fps.0))
+        .map_err(|_| "AVI picture duration overflow")?;
     Ok(Info {
         size: (width, height),
         par: (1, 1),
-        fps: (fps.max(1), 1),
+        fps,
         ticks,
-        video: if width > 0 { VIDEO_H264 } else { 0 },
+        video,
         audio,
     })
     .map(|mut info| {
@@ -750,10 +760,10 @@ const ASF_STREAM_PROPERTIES: [u8; 16] = [
     0x91, 0x07, 0xDC, 0xB7, 0xB7, 0xA9, 0xCF, 0x11, 0x8E, 0xE6, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65,
 ];
 const ASF_VIDEO_MEDIA: [u8; 16] = [
-    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+    0xC0, 0xEF, 0x19, 0xBC, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
 const ASF_AUDIO_MEDIA: [u8; 16] = [
-    0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0x11, 0xCF, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
+    0x40, 0x9E, 0x69, 0xF8, 0x4D, 0x5B, 0xCF, 0x11, 0xA8, 0xFD, 0x00, 0x80, 0x5F, 0x5C, 0x44, 0x2B,
 ];
 
 /// Read what an advanced systems format file holds.
@@ -769,6 +779,7 @@ pub fn probe_asf(path: &Path) -> R<Info> {
     let mut height = 0u32;
     let mut duration = 0u64;
     let mut preroll = 0u64;
+    let mut video = 0u32;
     let mut audio = 0u32;
 
     let mut position = 30u64;
@@ -779,38 +790,30 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         }
         let size = u64::from_le_bytes(object[16..24].try_into().unwrap_or([0; 8]));
         let payload_start = position + 24;
-        let payload_end = if size >= 24 {
-            position + size
-        } else {
-            end
-        };
+        if size < 24 || size > end - position {
+            return Err("Invalid ASF object extent".into());
+        }
+        let payload_end = position + size;
         if &object[..16] == ASF_FILE_PROPERTIES {
-            let payload = reader.read_at(payload_start, 56)?;
-            if payload.len() >= 56 {
+            let payload = reader.read_at(payload_start, 64)?;
+            if size >= 88 && payload.len() >= 64 {
                 duration = u64::from_le_bytes(payload[40..48].try_into().unwrap_or([0; 8]));
-                preroll = u64::from_le_bytes(payload[56..64.min(payload.len())].try_into().unwrap_or([0; 8]));
+                preroll = u64::from_le_bytes(payload[56..64].try_into().unwrap());
             }
         } else if &object[..16] == ASF_STREAM_PROPERTIES {
             let payload = reader.read_at(payload_start, 54)?;
-            if payload.len() >= 54 {
+            if size >= 78 && payload.len() >= 54 {
+                let length = u64::from(u32::from_le_bytes(payload[40..44].try_into().unwrap()));
+                if length > size - 78 { return Err("Truncated ASF stream format".into()); }
                 if payload[..16] == ASF_VIDEO_MEDIA {
-                    let header = reader.read_at(payload_start + 54, 40)?;
-                    if header.len() >= 40 {
-                        width = u32::from_le_bytes([
-                            header[4],
-                            header[5],
-                            header[6],
-                            header[7],
-                        ]);
-                        height = u32::from_le_bytes([
-                            header[8],
-                            header[9],
-                            header[10],
-                            header[11],
-                        ]);
-                    }
-                } else if payload[..16] == ASF_AUDIO_MEDIA {
-                    audio = AUDIO_AAC;
+                    if length < 51 { return Err("Truncated ASF video format".into()); }
+                    let header = reader.read_at(payload_start + 54, 51)?;
+                    width = u32::from_le_bytes(header[..4].try_into().unwrap());
+                    height = u32::from_le_bytes(header[4..8].try_into().unwrap());
+                    video = u32::from_le_bytes(header[27..31].try_into().unwrap());
+                } else if payload[..16] == ASF_AUDIO_MEDIA && length >= 2 {
+                    let tag = reader.read_at(payload_start + 54, 2)?;
+                    audio = u32::from(u16::from_le_bytes([tag[0], tag[1]]));
                 }
             }
         }
@@ -820,13 +823,13 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         position = payload_end.max(position + 24);
     }
 
-    let ticks = duration.saturating_sub(preroll.saturating_mul(10_000)).max(0);
+    let ticks = duration.saturating_sub(preroll.saturating_mul(10_000));
     Ok(Info {
         size: (width, height),
         par: (1, 1),
         fps: (25, 1),
         ticks,
-        video: if width > 0 { VIDEO_H264 } else { 0 },
+        video,
         audio,
     })
 }

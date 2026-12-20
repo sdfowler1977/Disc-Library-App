@@ -3,6 +3,13 @@ pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;
 pub mod settings_registry;
+
+/// Resolve the movie encoder rate without narrowing a persisted whole number
+/// or replacing an invalid request with a default.
+pub fn movie_bitrate(settings: &settings_registry::SettingsRegistry) -> Result<u32, String> {
+    let value = settings.get_int("movie.bitrate_kbps").map_err(|e| e.to_string())?;
+    u32::try_from(value).map_err(|_| "Movie bitrate exceeds encoder representation".into())
+}
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_studio_mixer_widgets;

@@ -89,6 +89,7 @@ mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 mod grain_dither;
 mod footage;
+mod movie;
 mod legacy_footage;
 mod edit;
 mod sound;
@@ -113,6 +114,9 @@ mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/movie_pixels.rs"]
+mod movie_pixels;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     overrides::apply_env_aliases();

@@ -2413,6 +2413,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor("movie.bitrate_kbps", "Movie video bitrate", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(6000), Rule::Positive, BOTH_MODES, 1));
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),

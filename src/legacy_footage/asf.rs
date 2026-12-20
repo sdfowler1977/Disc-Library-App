@@ -3,7 +3,7 @@
 //! ASF packetization is kept separate from codec decoding: packet payloads are
 //! reassembled into complete media objects, then passed to the owned MPEG-2,
 //! H.264, AAC, AC-3, or PCM decoder. WMV and WMA bitstreams are identified and
-//! rejected explicitly because this crate does not yet contain those codecs.
+//! rejected explicitly while their pixel and sample reconstruction is incomplete.
 
 use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
@@ -161,13 +161,20 @@ fn video_format(data: &[u8]) -> Result<VideoFormat, String> {
         .map_err(|_| "Truncated ASF video codec identifier")?;
     let depth = u16le(bitmap, 14)?;
     let compression = u32le(bitmap, 16)?;
+    // Some ASF writers count codec initialization bytes in biSize itself.
+    let private_start = match &fourcc {
+        b"WMV1" | b"WMV2" | b"WMV3" | b"WVC1" | b"WMVA" => 40,
+        _ => bitmap_header_size,
+    };
+    let mut private = bitmap[private_start..].to_vec();
+    private.extend_from_slice(&data[format_end..]);
     Ok(VideoFormat {
         fourcc,
         width,
         height,
         depth,
         compression,
-        private: bitmap[bitmap_header_size..].to_vec(),
+        private,
     })
 }
 
@@ -240,7 +247,10 @@ fn header(data: &[u8]) -> Result<(Vec<Stream>, usize, usize, usize, u64), String
         return Err("Not an ASF file".into());
     }
     let header_size = usize::try_from(u64le(data, 16)?).map_err(|_| "ASF header is too large")?;
-    let header_end = header_size.max(30);
+    if header_size < 30 {
+        return Err("Invalid ASF header object size".into());
+    }
+    let header_end = header_size;
     if header_end > data.len() {
         return Err("Truncated ASF header object".into());
     }
@@ -430,8 +440,11 @@ fn extract_packet(
         at = replicated_end;
         let payload_end = if multiple && !legacy {
             let length = variable(packet, &mut at, payload_length_type)? as usize;
-            if length == 0 { return Err("ASF multiple-payload packet has an empty payload".into()); }
-            at.checked_add(length).ok_or("ASF payload length overflow")?
+            if length == 0 {
+                return Err("ASF multiple-payload packet has an empty payload".into());
+            }
+            at.checked_add(length)
+                .ok_or("ASF payload length overflow")?
         } else {
             packet_end
         };
@@ -447,7 +460,9 @@ fn extract_packet(
                 let size = usize::from(*packet.get(at).ok_or("Truncated ASF sub-payload size")?);
                 at += 1;
                 let finish = at.checked_add(size).ok_or("ASF sub-payload overflow")?;
-                if finish > payload_end { return Err("Truncated ASF sub-payload".into()); }
+                if finish > payload_end {
+                    return Err("Truncated ASF sub-payload".into());
+                }
                 let bytes = packet.get(at..finish).ok_or("Truncated ASF sub-payload")?;
                 samples.push(Sample {
                     stream,
@@ -578,6 +593,107 @@ fn pcm_samples(data: &[u8], format: &AudioFormat) -> Result<Vec<f32>, String> {
         .collect()
 }
 
+struct Bits<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn read(&mut self, count: usize) -> Result<u32, String> {
+        if count > 32
+            || self
+                .position
+                .checked_add(count)
+                .zip(self.bytes.len().checked_mul(8))
+                .is_none_or(|(end, limit)| end > limit)
+        {
+            return Err("Truncated WMV2 bitstream".into());
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let bit = (self.bytes[self.position / 8] >> (7 - self.position % 8)) & 1;
+            value = (value << 1) | u32::from(bit);
+            self.position += 1;
+        }
+        Ok(value)
+    }
+
+    fn read012(&mut self) -> Result<u8, String> {
+        if self.read(1)? == 0 {
+            Ok(0)
+        } else {
+            Ok(1 + self.read(1)? as u8)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Wmv2Header {
+    intra: bool,
+    quantizer: u8,
+    coefficient_table: Option<(u8, u8)>,
+    dc_table: Option<u8>,
+    joint_transform: bool,
+}
+
+fn wmv2_header(private: &[u8], sample: &[u8]) -> Result<Wmv2Header, String> {
+    if private.len() < 4 {
+        return Err("WMV2 codec private data is missing".into());
+    }
+    let mut sequence = Bits::new(private);
+    let _frame_rate = sequence.read(5)?;
+    let _bit_rate = sequence.read(11)?;
+    let _motion_precision = sequence.read(1)?;
+    let _loop_filter = sequence.read(1)?;
+    let _block_transform = sequence.read(1)?;
+    let joint_transform_enabled = sequence.read(1)? != 0;
+    let _motion_prediction = sequence.read(1)?;
+    let per_macroblock_table = sequence.read(1)? != 0;
+    let slices = sequence.read(3)?;
+    if slices == 0 {
+        return Err("WMV2 sequence has no slices".into());
+    }
+    let mut bits = Bits::new(sample);
+    let intra = bits.read(1)? == 0;
+    if intra {
+        let _picture_code = bits.read(7)?;
+    }
+    let quantizer = bits.read(5)? as u8;
+    if quantizer == 0 {
+        return Err("WMV2 picture quantizer is zero".into());
+    }
+    if !intra {
+        return Ok(Wmv2Header {
+            intra,
+            quantizer,
+            coefficient_table: None,
+            dc_table: None,
+            joint_transform: false,
+        });
+    }
+    let joint_transform = joint_transform_enabled && bits.read(1)? != 0;
+    let mut coefficient_table = None;
+    let mut dc_table = None;
+    if !joint_transform {
+        let table_per_macroblock = per_macroblock_table && bits.read(1)? != 0;
+        if !table_per_macroblock {
+            coefficient_table = Some((bits.read012()?, bits.read012()?));
+        }
+        dc_table = Some(bits.read(1)? as u8);
+    }
+    Ok(Wmv2Header {
+        intra,
+        quantizer,
+        coefficient_table,
+        dc_table,
+        joint_transform,
+    })
+}
+
 fn decode_video(
     format: &VideoFormat,
     samples: &[Sample],
@@ -593,7 +709,11 @@ fn decode_video(
         return Err("ASF video stream contains no complete media objects".into());
     }
     let codec = &format.fourcc;
-    if matches!(codec, b"WMV1" | b"WMV2" | b"WMV3" | b"WVC1") {
+    if codec == b"WMV2" {
+        let parsed = wmv2_header(&format.private, &samples[0].bytes)?;
+        return Err(format!("WMV2 {} picture (quantizer {}) parsed; coefficient and motion reconstruction is not implemented", if parsed.intra { "intra" } else { "predicted" }, parsed.quantizer));
+    }
+    if matches!(codec, b"WMV1" | b"WMV3" | b"WVC1" | b"WMVA") {
         return Err(format!(
             "ASF video codec {} is identified, but the owned WMV/VC-1 decoder is not implemented",
             String::from_utf8_lossy(codec)
@@ -1036,6 +1156,53 @@ mod tests {
         let error = result.expect_err("WMV3 requires a real video decoder");
         assert!(error.contains("WMV3"), "{error}");
         assert!(error.contains("not implemented"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "Needs ASF_REFERENCE pointing at the two-picture WMV2 reference"]
+    fn recognizes_external_compressed_reference() {
+        let path = std::env::var("ASF_REFERENCE").expect("ASF_REFERENCE");
+        let bytes = std::fs::read(path).expect("read ASF reference");
+        let (streams, header_end, minimum, maximum, declared) = header(&bytes).expect("ASF header");
+        let video = streams
+            .iter()
+            .find_map(|stream| match &stream.kind {
+                StreamKind::Video(format) => Some(format),
+                _ => None,
+            })
+            .expect("video stream");
+        assert_eq!(&video.fourcc, b"WMV2");
+        let (body, _) = data_object(&bytes, header_end).expect("data object");
+        let packet_count = usize::try_from(u64le(body, 16).unwrap())
+            .unwrap()
+            .max(declared as usize);
+        let fixed = (minimum > 0 && minimum == maximum).then_some(minimum);
+        let mut samples = Vec::new();
+        let mut assemblies = Vec::new();
+        let mut at = 26;
+        for _ in 0..packet_count {
+            let size = packet_size(&body[at..], fixed).expect("packet size");
+            extract_packet(&body[at..at + size], &mut samples, &mut assemblies).expect("packet");
+            at += size;
+        }
+        let video_samples = samples
+            .iter()
+            .filter(|sample| sample.stream == 1)
+            .collect::<Vec<_>>();
+        assert_eq!(video_samples.len(), 2);
+        assert_eq!(
+            video_samples
+                .iter()
+                .map(|sample| sample.bytes.len())
+                .collect::<Vec<_>>(),
+            [941, 236]
+        );
+        let first =
+            wmv2_header(&video.private, &video_samples[0].bytes).expect("first WMV2 header");
+        let second =
+            wmv2_header(&video.private, &video_samples[1].bytes).expect("second WMV2 header");
+        assert!(first.intra);
+        assert!(!second.intra);
     }
 
     #[test]

@@ -1,15 +1,21 @@
-//! HEVC parameter parsing and a bounded PCM picture decoder.
+//! HEVC parameter parsing and bounded Main picture reconstruction.
 //!
-//! This subset decodes layer-zero IDR pictures with one intra slice whose
-//! whole picture is coded as an integer grid of 8 by 8, 8-bit 4:2:0 PCM
-//! coding units. It reads the samples from the coded picture. Cropped
-//! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
-//! syntax are rejected instead of being approximated.
+//! Layer-zero IDR pictures may use the existing 8 by 8 PCM units or compressed
+//! 16 by 16 intra units with transform residuals. Both paths decode
+//! 8-bit 4:2:0 samples from coded picture data. Additional slices,
+//! inter prediction and tools outside these paths are errors.
 
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
+
+#[path = "hevc_cabac.rs"]
+mod cabac;
+#[path = "hevc_coeff.rs"]
+mod coeff;
+#[path = "hevc_intra.rs"]
+mod intra;
 
 type R<T> = Result<T, String>;
 
@@ -21,12 +27,15 @@ struct Sequence {
     id: u32,
     width: usize,
     height: usize,
-    conformance_window: bool,
+    display: (usize, usize, usize, usize),
     pcm_enabled: bool,
     pcm_bit_depth_luma: u8,
     pcm_bit_depth_chroma: u8,
     min_cb_log2: u8,
     max_cb_log2: u8,
+    min_tb_log2: u8,
+    max_tb_log2: u8,
+    max_intra_transform_depth: u32,
     min_pcm_log2: u8,
     max_pcm_log2: u8,
     pcm_loop_filter_disabled: bool,
@@ -52,6 +61,11 @@ struct Picture {
     tiles: bool,
     entropy_coding_sync: bool,
     transquant_bypass: bool,
+    cu_qp_delta: bool,
+    slice_chroma_qp_offsets: bool,
+    sign_data_hiding: bool,
+    cb_qp_offset: i32,
+    cr_qp_offset: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -339,7 +353,9 @@ fn skip_short_term_sets(bits: &mut BitReader<'_>, count: usize) -> R<()> {
         } else {
             let negative = bits.ue()? as usize;
             let positive = bits.ue()? as usize;
-            let total = negative.checked_add(positive).ok_or("HEVC reference count overflow")?;
+            let total = negative
+                .checked_add(positive)
+                .ok_or("HEVC reference count overflow")?;
             if total > 64 {
                 return Err("HEVC reference set exceeds 64 entries".into());
             }
@@ -363,28 +379,48 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     let video_parameter_set_id = bits.bits(4)? as u8;
     let max_sub_layers_minus1 = bits.bits(3)? as u8;
     if max_sub_layers_minus1 != 0 {
-        return Err("HEVC PCM decoding supports one temporal layer".into());
+        return Err("HEVC decoding supports one temporal layer".into());
     }
     bits.bit()?;
     skip_profile_tier_level(&mut bits, max_sub_layers_minus1)?;
     let id = bits.ue()?;
     let chroma_format = bits.ue()?;
     if chroma_format != 1 {
-        return Err("HEVC PCM decoding supports 4:2:0 chroma only".into());
+        return Err("HEVC decoding supports 4:2:0 chroma only".into());
     }
     let width = usize::try_from(bits.ue()?).map_err(|_| "HEVC width exceeds this host")?;
     let height = usize::try_from(bits.ue()?).map_err(|_| "HEVC height exceeds this host")?;
-    let conformance_window = bits.bit()?;
-    if conformance_window {
-        for _ in 0..4 {
-            bits.ue()?;
+    // In a 4:2:0 sequence each window offset spans two luma samples.
+    // Prediction uses the complete coded raster, including the hidden border.
+    let mut offsets = [0usize; 4];
+    if bits.bit()? {
+        for offset in &mut offsets {
+            *offset = (bits.ue()? as usize)
+                .checked_mul(2)
+                .ok_or("HEVC picture window overflow")?;
         }
     }
+    let [left, right, top, bottom] = offsets;
+    let extent = |length: usize, low: usize, high: usize| {
+        length
+            .checked_sub(low)
+            .and_then(|n| n.checked_sub(high))
+            .filter(|&n| n > 0)
+            .ok_or("HEVC conformance window exceeds the picture")
+    };
+    let display = (
+        left,
+        top,
+        extent(width, left, right)?,
+        extent(height, top, bottom)?,
+    );
     if bits.ue()? != 0 || bits.ue()? != 0 {
-        return Err("HEVC PCM decoding supports 8-bit luma and chroma only".into());
+        return Err("HEVC decoding supports 8-bit luma and chroma only".into());
     }
-    let log2_max_pic_order_cnt_lsb = bits.ue()?.checked_add(4)
-        .ok_or("HEVC picture-order field width overflow")? as usize;
+    let log2_max_pic_order_cnt_lsb =
+        bits.ue()?
+            .checked_add(4)
+            .ok_or("HEVC picture-order field width overflow")? as usize;
     if log2_max_pic_order_cnt_lsb > 32 {
         return Err("HEVC picture-order field exceeds 32 bits".into());
     }
@@ -398,9 +434,17 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
             u8::try_from(bits.ue()?).map_err(|_| "HEVC coding block difference is too large")?,
         )
         .ok_or("HEVC coding block size overflow")?;
-    for _ in 0..4 {
-        bits.ue()?;
-    }
+    let min_tb_log2 = u8::try_from(
+        bits.ue()?
+            .checked_add(2)
+            .ok_or("HEVC transform size overflow")?,
+    )
+    .map_err(|_| "HEVC transform size exceeds host")?;
+    let max_tb_log2 = min_tb_log2
+        .checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC transform range exceeds host")?)
+        .ok_or("HEVC transform size overflow")?;
+    bits.ue()?; // inter transform hierarchy depth
+    let max_intra_transform_depth = bits.ue()?;
     let scaling_list_enabled = bits.bit()?;
     if scaling_list_enabled && bits.bit()? {
         skip_scaling_list(&mut bits)?;
@@ -408,17 +452,25 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     bits.bit()?;
     let sao_enabled = bits.bit()?;
     let pcm_enabled = bits.bit()?;
-    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, min_pcm_log2, max_pcm_log2, pcm_loop_filter_disabled) =
-        if pcm_enabled {
-            let luma = (bits.bits(4)? + 1) as u8;
-            let chroma = (bits.bits(4)? + 1) as u8;
-            let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
-            let max = min.checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?)
-                .ok_or("HEVC PCM block size overflow")?;
-            (luma, chroma, min, max, bits.bit()?)
-        } else {
-            (0, 0, 0, 0, false)
-        };
+    let (
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        min_pcm_log2,
+        max_pcm_log2,
+        pcm_loop_filter_disabled,
+    ) = if pcm_enabled {
+        let luma = (bits.bits(4)? + 1) as u8;
+        let chroma = (bits.bits(4)? + 1) as u8;
+        let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
+        let max = min
+            .checked_add(
+                u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?,
+            )
+            .ok_or("HEVC PCM block size overflow")?;
+        (luma, chroma, min, max, bits.bit()?)
+    } else {
+        (0, 0, 0, 0, false)
+    };
     let short_term_count = bits.ue()? as usize;
     skip_short_term_sets(&mut bits, short_term_count)?;
     if bits.bit()? {
@@ -440,7 +492,7 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
         None
     };
     if bits.bit()? {
-        return Err("HEVC PCM decoding rejects sequence extensions".into());
+        return Err("HEVC decoding rejects sequence extensions".into());
     }
     if width == 0 || height == 0 {
         return Err("HEVC picture dimensions must be nonzero".into());
@@ -450,12 +502,15 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
         id,
         width,
         height,
-        conformance_window,
+        display,
         pcm_enabled,
         pcm_bit_depth_luma,
         pcm_bit_depth_chroma,
         min_cb_log2,
         max_cb_log2,
+        min_tb_log2,
+        max_tb_log2,
+        max_intra_transform_depth,
         min_pcm_log2,
         max_pcm_log2,
         pcm_loop_filter_disabled,
@@ -484,7 +539,7 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     let dependent_slices = bits.bit()?;
     let output_flag_present = bits.bit()?;
     let extra_header_bits = bits.bits(3)? as u8;
-    bits.bit()?;
+    let sign_data_hiding = bits.bit()?;
     let cabac_init_present = bits.bit()?;
     bits.ue()?;
     bits.ue()?;
@@ -495,9 +550,12 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     if cu_qp_delta {
         bits.ue()?;
     }
-    bits.se()?;
-    bits.se()?;
-    bits.bit()?;
+    let cb_qp_offset = bits.se()?;
+    let cr_qp_offset = bits.se()?;
+    let slice_chroma_qp_offsets = bits.bit()?;
+    if !(-12..=12).contains(&cb_qp_offset) || !(-12..=12).contains(&cr_qp_offset) {
+        return Err("Invalid HEVC chroma quantizer offset".into());
+    }
     bits.bit()?;
     bits.bit()?;
     let transquant_bypass = bits.bit()?;
@@ -506,11 +564,8 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     if tiles {
         let columns = bits.ue()? as usize;
         let rows = bits.ue()? as usize;
-        if columns > 1024 || rows > 1024 {
-            return Err("HEVC tile grid exceeds the supported syntax range".into());
-        }
         if !bits.bit()? {
-            for _ in 0..columns + rows {
+            for _ in 0..columns.checked_add(rows).ok_or("HEVC tile grid overflow")? {
                 bits.ue()?;
             }
         }
@@ -560,6 +615,11 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
         tiles,
         entropy_coding_sync,
         transquant_bypass,
+        cu_qp_delta,
+        slice_chroma_qp_offsets,
+        sign_data_hiding,
+        cb_qp_offset,
+        cr_qp_offset,
     })
 }
 
@@ -643,7 +703,6 @@ fn decode_pcm_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec<u
         return Err("HEVC PCM decoding accepts IDR pictures from layer zero only".into());
     }
     if !sequence.pcm_enabled
-        || sequence.conformance_window
         || sequence.width % 8 != 0
         || sequence.height % 8 != 0
         || sequence.min_cb_log2 != 3
@@ -753,6 +812,417 @@ fn decode_pcm_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec<u
     yuv420p_to_rgb24(&y, &cb, &cr, width, height)
 }
 
+// Entry-point offsets count escaped bytes. Translate once to positions in the
+// already unescaped slice, without treating a prevention byte as sample data.
+fn row_starts(bits: &mut BitReader<'_>, escaped: &[u8], rows: usize) -> R<Vec<usize>> {
+    let count = bits.ue()? as usize;
+    if count + 1 != rows {
+        return Err("HEVC row count disagrees with slice entry points".into());
+    }
+    let mut lengths = Vec::new();
+    if count > 0 {
+        let width = bits.ue()? as usize + 1;
+        if width > 32 {
+            return Err("Invalid HEVC entry point field width".into());
+        }
+        for _ in 0..count {
+            lengths.push(bits.bits(width)? as usize + 1);
+        }
+    }
+    bits.byte_align_one()?;
+    let mut starts = vec![bits.position / 8];
+    let mut raw = 0usize;
+    let mut decoded = 0usize;
+    let mut zeros = 0;
+    for length in lengths {
+        let mut end = None;
+        loop {
+            if Some(&decoded) == starts.last() && end.is_none() {
+                end = Some(raw.checked_add(length).ok_or("HEVC entry point overflow")?);
+            }
+            if Some(raw) == end {
+                break;
+            }
+            let byte = *escaped
+                .get(raw)
+                .ok_or("HEVC entry point exceeds the slice")?;
+            raw += 1;
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            decoded += 1;
+        }
+        starts.push(decoded);
+    }
+    Ok(starts)
+}
+
+// The compressed Main path decodes raster-ordered 16-sample intra coding units.
+// Tools outside this syntax path return an error before any picture is emitted.
+fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec<u8>> {
+    let header = parse_nal_header(nal)?;
+    if !matches!(header.unit_type, 19 | 20) || header.layer_id != 0 {
+        return Err("HEVC compressed decoder requires a layer-zero IDR intra picture".into());
+    }
+    if sequence.width % 16 != 0
+        || sequence.height % 16 != 0
+        || sequence.max_cb_log2 != 4
+        || sequence.min_cb_log2 > 4
+        || sequence.min_tb_log2 > 4
+        || sequence.max_tb_log2 < 4
+        || sequence.sao_enabled
+        || sequence.pcm_enabled
+        || picture.dependent_slices
+        || picture.output_flag_present
+        || picture.extra_header_bits != 0
+        || picture.cabac_init_present
+        || picture.slice_chroma_qp_offsets
+        || picture.tiles
+        || picture.transquant_bypass
+        || picture.slice_header_extension
+        || picture.deblocking_override_present
+        || !picture.deblocking_disabled
+    {
+        return Err("Unsupported HEVC slice tools. Compressed input requires aligned intra pictures with 16-sample coding trees, without sample offsets or deblocking".into());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = BitReader::new(&rbsp);
+    if !bits.bit()? {
+        return Err("HEVC compressed picture requires its first slice".into());
+    }
+    bits.bit()?; // no_output_of_prior_pics_flag
+    if bits.ue()? != picture.id {
+        return Err("HEVC compressed slice references another picture set".into());
+    }
+    if bits.ue()? != 2 {
+        return Err("HEVC compressed slice is not intra coded".into());
+    }
+    let delta_qp = bits.se()?;
+    if picture.deblocking_control_present && picture.deblocking_override_present {
+        return Err("HEVC compressed slice overrides deblocking".into());
+    }
+    let mut starts = if picture.entropy_coding_sync {
+        row_starts(&mut bits, &nal[2..], sequence.height / 16)?
+    } else {
+        bits.byte_align_one()?;
+        vec![bits.position / 8]
+    };
+    starts.push(rbsp.len());
+    let qp = 26i32
+        .checked_add(picture.init_qp_minus26)
+        .and_then(|base| base.checked_add(delta_qp))
+        .filter(|q| (0..=51).contains(q))
+        .ok_or("Invalid HEVC slice quantizer")?;
+    let width = sequence.width;
+    let height = sequence.height;
+    let chroma_width = width / 2;
+    let mut y = zeroed_plane(
+        width
+            .checked_mul(height)
+            .ok_or("HEVC luma dimensions overflow")?,
+    )?;
+    let mut cb = zeroed_plane(
+        chroma_width
+            .checked_mul(height / 2)
+            .ok_or("HEVC chroma dimensions overflow")?,
+    )?;
+    let mut cr = zeroed_plane(cb.len())?;
+    let columns = width / 16;
+    let rows = height / 16;
+    let count = columns
+        .checked_mul(rows)
+        .ok_or("HEVC coding unit count overflow")?;
+    let mut modes = vec![1u8; count * 4];
+    let mut split_context = cabac::Context::new(139, qp);
+    let mut part_context = cabac::Context::new(184, qp);
+    let mut prev_context = cabac::Context::new(184, qp);
+    let mut chroma_context = cabac::Context::new(63, qp);
+    let mut transform_context = cabac::Context::new(138, qp);
+    let mut chroma_cbf = [94, 138].map(|n| cabac::Context::new(n, qp));
+    let mut luma_cbf = [141, 111].map(|n| cabac::Context::new(n, qp));
+    let mut qp_delta_context = cabac::Context::new(154, qp);
+    let mut coefficient_models = coeff::Models::new(qp);
+    let mut saved = None;
+    for (row, extent) in starts.windows(2).enumerate() {
+        let stream = rbsp
+            .get(extent[0]..extent[1])
+            .ok_or("Invalid HEVC row offset")?;
+        let mut row_bits = BitReader::new(stream);
+        let mut arithmetic = cabac::Decoder::new(&mut row_bits)?;
+        if let Some(contexts) = saved.take() {
+            (
+                split_context,
+                part_context,
+                prev_context,
+                chroma_context,
+                transform_context,
+                chroma_cbf,
+                luma_cbf,
+                qp_delta_context,
+                coefficient_models,
+            ) = contexts;
+        }
+        let end = if picture.entropy_coding_sync {
+            (row + 1) * columns
+        } else {
+            count
+        };
+        for index in row * columns..end {
+            let cx = index % columns;
+            let cy = index / columns;
+            let x = cx * 16;
+            let y_at = cy * 16;
+            if sequence.min_cb_log2 < 4 && arithmetic.bin(&mut split_context)? {
+                return Err("Unsupported HEVC coding-unit subdivision".into());
+            }
+
+            let partitioned = sequence.min_cb_log2 == 4 && !arithmetic.bin(&mut part_context)?;
+            let mut predicted = [false; 4];
+            let partitions = if partitioned { 4 } else { 1 };
+            for flag in &mut predicted[..partitions] {
+                *flag = arithmetic.bin(&mut prev_context)?;
+            }
+            let origin = cy * columns * 4 + cx * 2;
+            for (part, &in_list) in predicted[..partitions].iter().enumerate() {
+                let at = origin + (part & 1) + (part >> 1) * columns * 2;
+                let left = if cx == 0 && part & 1 == 0 {
+                    1
+                } else {
+                    modes[at - 1]
+                };
+                let top = if part < 2 { 1 } else { modes[at - columns * 2] };
+                let candidates = if left == top {
+                    if left < 2 {
+                        [0, 1, 26]
+                    } else {
+                        [left, 2 + ((left + 29) % 32), 2 + ((left + 31) % 32)]
+                    }
+                } else {
+                    [
+                        left,
+                        top,
+                        if left != 0 && top != 0 {
+                            0
+                        } else if left + top < 2 {
+                            26
+                        } else {
+                            1
+                        },
+                    ]
+                };
+                let luma_mode = if in_list {
+                    let selected = if !arithmetic.bypass()? {
+                        0
+                    } else if !arithmetic.bypass()? {
+                        1
+                    } else {
+                        2
+                    };
+                    candidates[selected]
+                } else {
+                    let mut rem = 0u8;
+                    for _ in 0..5 {
+                        rem = (rem << 1) | u8::from(arithmetic.bypass()?);
+                    }
+                    let mut sorted = candidates;
+                    sorted.sort_unstable();
+                    let mut mode = rem;
+                    for excluded in sorted {
+                        if mode >= excluded {
+                            mode += 1;
+                        }
+                    }
+                    mode
+                };
+                modes[at] = luma_mode;
+                if !partitioned {
+                    modes[at + 1] = luma_mode;
+                    modes[at + columns * 2] = luma_mode;
+                    modes[at + columns * 2 + 1] = luma_mode;
+                }
+            }
+            let luma_mode = modes[origin];
+            let chroma_mode = if !arithmetic.bin(&mut chroma_context)? {
+                luma_mode
+            } else {
+                let selected =
+                    (u8::from(arithmetic.bypass()?) << 1) | u8::from(arithmetic.bypass()?);
+                let selected = [0, 26, 10, 1][usize::from(selected)];
+                if selected == luma_mode {
+                    34
+                } else {
+                    selected
+                }
+            };
+
+            let split = partitioned
+                || (sequence.max_intra_transform_depth > 0
+                    && sequence.min_tb_log2 < 4
+                    && arithmetic.bin(&mut transform_context)?);
+            let cb_root = arithmetic.bin(&mut chroma_cbf[0])?;
+            let cr_root = arithmetic.bin(&mut chroma_cbf[0])?;
+            let depth = usize::from(split);
+            let log = 4 - depth as u8;
+            let size = 1usize << log;
+            let mut qp_pending = picture.cu_qp_delta;
+            for block in 0..if split { 4 } else { 1 } {
+                let bx = x + (block & 1) * size;
+                let by = y_at + (block >> 1) * size;
+                let luma_mode = modes[origin + (block & 1) + (block >> 1) * columns * 2];
+                if split
+                    && sequence.min_tb_log2 < 3
+                    && sequence.max_intra_transform_depth > u32::from(!partitioned)
+                {
+                    return Err("HEVC four-sample luma transforms are unsupported".into());
+                }
+                let cbf_cb = cb_root && (!split || arithmetic.bin(&mut chroma_cbf[1])?);
+                let cbf_cr = cr_root && (!split || arithmetic.bin(&mut chroma_cbf[1])?);
+                let cbf_y = arithmetic.bin(&mut luma_cbf[depth])?;
+                if qp_pending && (cbf_y || cbf_cb || cbf_cr) {
+                    qp_pending = false;
+                    if arithmetic.bin(&mut qp_delta_context)? {
+                        return Err(
+                            "HEVC nonzero coding-unit quantisation delta is unsupported".into()
+                        );
+                    }
+                }
+                for (channel, plane, mode, coded, q) in [
+                    (0, &mut y, luma_mode, cbf_y, qp),
+                    (
+                        1,
+                        &mut cb,
+                        chroma_mode,
+                        cbf_cb,
+                        chroma_qp(qp + picture.cb_qp_offset),
+                    ),
+                    (
+                        2,
+                        &mut cr,
+                        chroma_mode,
+                        cbf_cr,
+                        chroma_qp(qp + picture.cr_qp_offset),
+                    ),
+                ] {
+                    let chroma = channel != 0;
+                    let scale = u8::from(chroma);
+                    let log_size = log - scale;
+                    let stride = width >> scale;
+                    let (px, py) = (bx >> scale, by >> scale);
+                    intra::predict(plane, stride, px, py, 1 << log_size, mode, !chroma)?;
+                    if !coded {
+                        continue;
+                    }
+                    let scan = match (log_size + scale, mode) {
+                        (..=3, 6..=14) => coeff::Scan::Vertical,
+                        (..=3, 22..=30) => coeff::Scan::Horizontal,
+                        _ => coeff::Scan::Diagonal,
+                    };
+                    let values = coeff::decode(
+                        &mut arithmetic,
+                        &mut coefficient_models,
+                        log_size,
+                        chroma,
+                        q,
+                        scan,
+                        picture.sign_data_hiding,
+                    )?;
+                    match log_size {
+                        2 => add_residual_block(
+                            plane,
+                            stride,
+                            px,
+                            py,
+                            4,
+                            &intra::inverse_transform_dct_4x4(
+                                values
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| "Invalid HEVC chroma block")?,
+                            ),
+                        ),
+                        3 => add_residual_block(
+                            plane,
+                            stride,
+                            px,
+                            py,
+                            8,
+                            &intra::inverse_transform_8x8(
+                                values
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| "Invalid HEVC transform block")?,
+                            ),
+                        ),
+                        4 => add_residual_block(
+                            plane,
+                            stride,
+                            px,
+                            py,
+                            16,
+                            &intra::inverse_transform_16x16(
+                                values
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| "Invalid HEVC luma block")?,
+                            ),
+                        ),
+                        _ => return Err("Invalid HEVC transform size".into()),
+                    }
+                }
+            }
+            if picture.entropy_coding_sync && cx == 1 && cy + 1 < rows {
+                saved = Some((
+                    split_context,
+                    part_context,
+                    prev_context,
+                    chroma_context,
+                    transform_context,
+                    chroma_cbf,
+                    luma_cbf,
+                    qp_delta_context,
+                    coefficient_models.clone(),
+                ));
+            }
+            if arithmetic.terminate()? != (index + 1 == count) {
+                return Err(format!("HEVC compressed slice termination disagrees with picture geometry at unit {index} of {count}, bit {}", arithmetic.bit_position()).into());
+            }
+        }
+        if end != count && !arithmetic.terminate()? {
+            return Err("Missing HEVC end of row".into());
+        }
+    }
+    yuv420p_to_rgb24(&y, &cb, &cr, width, height)
+}
+
+fn chroma_qp(index: i32) -> i32 {
+    const MAP: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
+    let index = index.clamp(0, 57);
+    match index {
+        0..=29 => index,
+        30..=43 => MAP[(index - 30) as usize],
+        _ => index - 6,
+    }
+}
+
+fn add_residual_block(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    residual: &[i16],
+) {
+    for row in 0..size {
+        for column in 0..size {
+            let sample = &mut plane[(y + row) * stride + x + column];
+            *sample =
+                (i32::from(*sample) + i32::from(residual[row * size + column])).clamp(0, 255) as u8;
+        }
+    }
+}
+
 fn zeroed_plane(length: usize) -> R<Vec<u8>> {
     let mut plane = Vec::new();
     plane
@@ -769,30 +1239,13 @@ fn yuv420p_to_rgb24(y: &[u8], cb: &[u8], cr: &[u8], width: usize, height: usize)
     let chroma_len = (width / 2)
         .checked_mul(height / 2)
         .ok_or("HEVC chroma size overflow")?;
-    let output_len = luma_len
+    luma_len
         .checked_mul(3)
         .ok_or("HEVC RGB picture size overflow")?;
     if y.len() != luma_len || cb.len() != chroma_len || cr.len() != chroma_len {
         return Err("HEVC decoded planes do not match the picture dimensions".into());
     }
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(output_len)
-        .map_err(|error| format!("cannot allocate HEVC RGB picture: {error}"))?;
-    rgb.resize(output_len, 0);
-    let chroma_width = width / 2;
-    for row in 0..height {
-        for column in 0..width {
-            let chroma = (row / 2) * chroma_width + column / 2;
-            let luma = (i32::from(y[row * width + column]) - 16).max(0) * 255 / 219;
-            let blue = i32::from(cb[chroma]) - 128;
-            let red = i32::from(cr[chroma]) - 128;
-            let at = (row * width + column) * 3;
-            rgb[at] = (luma + red * 180 / 128).clamp(0, 255) as u8;
-            rgb[at + 1] = (luma - blue * 43 / 128 - red * 85 / 128).clamp(0, 255) as u8;
-            rgb[at + 2] = (luma + blue * 454 / 128).clamp(0, 255) as u8;
-        }
-    }
-    Ok(rgb)
+    crate::media_pipeline::color::yuv420p_to_rgb24(y, cb, cr, width, height)
 }
 
 fn parse_length_prefixed(sample: &[u8], length_size: usize) -> R<Vec<&[u8]>> {
@@ -918,6 +1371,7 @@ fn decode_nals(
         return Err("HEVC picture parameter set references an unsupported sequence set".into());
     }
     let mut frames = Vec::new();
+    let (left, top, width, height) = sequence.display;
     for access_unit in access_units {
         let mut vcl = access_unit
             .iter()
@@ -927,14 +1381,26 @@ fn decode_nals(
             .next()
             .ok_or_else(|| "HEVC access unit carries no coded picture".to_string())?;
         if vcl.next().is_some() {
-            return Err("HEVC PCM subset supports one coded slice per picture".into());
+            return Err("HEVC picture decoder supports one coded slice per picture".into());
         }
-        frames.push(decode_pcm_idr(nal, &sequence, &picture)?);
+        let mut rgb = if sequence.pcm_enabled {
+            decode_pcm_idr(nal, &sequence, &picture)?
+        } else {
+            decode_intra_idr(nal, &sequence, &picture)?
+        };
+        if width != sequence.width || height != sequence.height {
+            for row in 0..height {
+                let start = ((row + top) * sequence.width + left) * 3;
+                rgb.copy_within(start..start + width * 3, row * width * 3);
+            }
+            rgb.truncate(width * height * 3);
+        }
+        frames.push(rgb);
     }
     if frames.is_empty() {
         return Err("HEVC stream contains no decodable pictures".into());
     }
-    Ok((sequence.width, sequence.height, frames))
+    Ok((width, height, frames))
 }
 
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
@@ -947,8 +1413,16 @@ pub fn decode_hvcc_samples(
     samples: &[Vec<u8>],
 ) -> R<(usize, usize, Vec<Vec<u8>>)> {
     let config = parse_hvcc(configuration)?;
-    if config.profile_tier_level.profile_idc != 1 || config.temporal_layers != 1 {
-        return Err("HEVC PCM decoding supports the single-layer Main profile only".into());
+    // Intra-only encoders can declare a range-extension profile while
+    // emitting ordinary eight-bit 4:2:0 syntax. The parameter-set and slice
+    // readers below check the actual coding tools before reconstruction.
+    if !matches!(config.profile_tier_level.profile_idc, 1 | 3 | 4)
+        || config.temporal_layers > 1
+        || config.chroma_format != 1
+        || config.bit_depth_luma != 8
+        || config.bit_depth_chroma != 8
+    {
+        return Err("Unsupported HEVC profile, temporal layers or sample format".into());
     }
     let mut parameter_sets = Vec::new();
     for array in &config.arrays {
@@ -1008,7 +1482,7 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
     Ok((width, height, frame_rate, pictures))
 }
 
-/// Decode Annex B HEVC PCM pictures and return the frame rate signalled by VUI.
+/// Decode supported Annex B HEVC Main pictures and return VUI timing.
 ///
 /// The decoder rejects streams without explicit VUI timing instead of choosing
 /// a guessed display rate.

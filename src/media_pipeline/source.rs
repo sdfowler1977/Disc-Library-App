@@ -67,6 +67,7 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
 
@@ -93,6 +94,7 @@ pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
 pub fn codec_name(code: u32) -> &'static str {
     match code {
         VIDEO_H264 => "h264",
+        VIDEO_HEVC => "hevc",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -108,7 +110,14 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_INDEO => "iv32",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
-        _ => "",
+        _ => match &code.to_le_bytes().map(|b| b.to_ascii_uppercase()) {
+            b"DIVX" | b"DX50" | b"XVID" | b"FMP4" | b"MP4V" => "mpeg4",
+            b"WMV1" => "wmv1",
+            b"WMV2" => "wmv2",
+            b"WMV3" => "wmv3",
+            b"WVC1" | b"WMVA" => "vc1",
+            _ => "",
+        },
     }
 }
 
@@ -176,17 +185,27 @@ pub fn detect(path: &Path) -> R<SourceKind> {
 pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
     use super::transport::{demux, Codec};
     let tracks = demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    let video = tracks.iter().find(|track| track.codec == Codec::Video)
-        .ok_or("Transport stream has no MPEG-2 picture track")?;
-    let sequence = super::mpeg2::find_sequence_header(&video.bytes)
-        .ok_or("Transport stream has no MPEG-2 sequence header")?;
-    let count = tracks.iter().filter(|track| track.codec != Codec::Video).count();
-    let audio = tracks.iter().filter(|track| track.codec != Codec::Video)
+    let video = tracks.iter().find(|track| matches!(track.codec, Codec::Video | Codec::Avc))
+        .ok_or("Transport stream has no supported picture track")?;
+    let (size, fps, video_code) = if video.codec == Codec::Avc {
+        (super::transport::avc_dimensions(&video.bytes)?, super::transport::picture_rate(video)?, VIDEO_H264)
+    } else {
+        let sequence = super::mpeg2::find_sequence_header(&video.bytes)
+            .ok_or("Transport stream has no MPEG-2 sequence header")?;
+        ((sequence.width as u32, sequence.height as u32),
+         (sequence.frame_rate_num, sequence.frame_rate_den), VIDEO_MPEG2)
+    };
+    let count = tracks.iter().filter(|track| !matches!(track.codec, Codec::Video | Codec::Avc)).count();
+    let audio = tracks.iter().filter(|track| !matches!(track.codec, Codec::Video | Codec::Avc))
         .min_by_key(|track| !track.language.eq_ignore_ascii_case(b"eng"));
     let info = Info {
-        size: (sequence.width as u32, sequence.height as u32),
-        fps: (sequence.frame_rate_num, sequence.frame_rate_den),
-        video: VIDEO_MPEG2,
+        size,
+        fps,
+        ticks: if video.codec == Codec::Avc {
+            u64::try_from(video.samples.len() as u128 * 10_000_000 * u128::from(fps.1) / u128::from(fps.0))
+                .map_err(|_| "Transport picture duration overflow")?
+        } else { 0 },
+        video: video_code,
         audio: match audio.map(|track| track.codec) {
             Some(Codec::Ac3) => AUDIO_AC3,
             Some(Codec::Aac) => AUDIO_AAC,
@@ -232,7 +251,9 @@ fn probe_mp4(path: &Path) -> R<Info> {
             if t.sample_delta == 0 {
                 (25u32, 1u32)
             } else {
-                (t.timescale / t.sample_delta.max(1), 1)
+                let (mut a, mut b) = (t.timescale, t.sample_delta);
+                while b != 0 { (a,b) = (b,a%b); }
+                (t.timescale/a, t.sample_delta/a)
             }
         })
         .unwrap_or((25, 1));
@@ -248,7 +269,12 @@ fn probe_mp4(path: &Path) -> R<Info> {
         par: (1, 1),
         fps,
         ticks,
-        video: video.map(|_| VIDEO_H264).unwrap_or(0),
+        video: video.map(|track| match track.codec.as_str() {
+            "hvc1" | "hev1" => VIDEO_HEVC,
+            "avc1" | "avc3" => VIDEO_H264,
+            "mp4v" => VIDEO_MPEG4,
+            _ => 0,
+        }).unwrap_or(0),
         audio: audio
             .map(|t| {
                 if t.is_ac3 {

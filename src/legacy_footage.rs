@@ -6,8 +6,11 @@ use std::path::Path;
 mod asf;
 mod bink;
 mod dv;
-mod smacker;
 pub(crate) mod hevc;
+mod mpeg4;
+mod mpeg4_coeff;
+mod mpeg4_motion;
+mod smacker;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes(
@@ -51,10 +54,49 @@ fn chunks<'a>(
     Ok(())
 }
 
+fn avi_movie_chunks<'a>(
+    data: &'a [u8],
+    mut visit: impl FnMut(&[u8; 4], &'a [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pending = vec![(data, 0usize)];
+    while let Some((body, at)) = pending.pop() {
+        if at == body.len() {
+            continue;
+        }
+        let header = body.get(at..at + 8).ok_or("Truncated AVI movie chunk")?;
+        let tag: &[u8; 4] = header[..4]
+            .try_into()
+            .map_err(|_| "Invalid AVI movie tag")?;
+        let size = u32le(header, 4)? as usize;
+        let start = at.checked_add(8).ok_or("AVI movie offset overflow")?;
+        let end = start.checked_add(size).ok_or("AVI movie size overflow")?;
+        let payload = body
+            .get(start..end)
+            .ok_or("AVI movie chunk exceeds parent")?;
+        let next = end
+            .checked_add(size & 1)
+            .ok_or("AVI movie alignment overflow")?;
+        if next > body.len() {
+            return Err("Invalid AVI movie alignment".into());
+        }
+        pending.push((body, next));
+        if tag == b"LIST" {
+            let kind = payload.get(..4).ok_or("Truncated AVI movie list")?;
+            if kind == b"rec " || kind == b"movi" {
+                pending.push((&payload[4..], 0));
+            }
+        } else {
+            visit(tag, payload)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Stream {
     kind: [u8; 4],
     handler: [u8; 4],
+    language: u16,
     scale: u32,
     rate: u32,
     format: Vec<u8>,
@@ -70,6 +112,7 @@ fn stream(data: &[u8]) -> Result<Stream, String> {
                 }
                 result.kind.copy_from_slice(&payload[..4]);
                 result.handler.copy_from_slice(&payload[4..8]);
+                result.language = u16le(payload, 14)?;
                 result.scale = u32le(payload, 20)?;
                 result.rate = u32le(payload, 24)?;
             }
@@ -79,6 +122,16 @@ fn stream(data: &[u8]) -> Result<Stream, String> {
         Ok(())
     })?;
     Ok(result)
+}
+
+fn avi_language(code: u16) -> [u8; 3] {
+    // LANGID uses ten primary-language bits followed by six sublanguage bits.
+    match code & 0x03ff {
+        0x04 => *b"zho", 0x07 => *b"deu", 0x09 => *b"eng",
+        0x0a => *b"spa", 0x0c => *b"fra", 0x10 => *b"ita",
+        0x11 => *b"jpn", 0x12 => *b"kor", 0x13 => *b"nld",
+        0x16 => *b"por", 0x19 => *b"rus", _ => *b"und",
+    }
 }
 
 fn frame_rgb(
@@ -187,23 +240,41 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         .position(|s| s.kind == *b"vids")
         .ok_or("AVI has no video stream")?;
     let video = &streams[video_index];
-    let mpeg2 = matches!(&video.handler, b"MPG2" | b"mpg2" | b"MPEG");
-    let digital_video = matches!(&video.handler, b"dvsd" | b"DVSD" | b"dv25" | b"DV25");
-    let avc = matches!(&video.handler, b"H264" | b"h264" | b"AVC1" | b"avc1");
-    if !mpeg2 && !digital_video && !avc && video.handler != [0; 4] && video.handler != *b"DIB " {
-        return Err(format!(
-            "Unsupported AVI video codec {}",
-            String::from_utf8_lossy(&video.handler)
-        ));
-    }
     if video.format.len() < 40 {
         return Err("Truncated AVI bitmap header".into());
+    }
+    let codec = if video.handler == [0; 4] || video.handler == *b"DIB " {
+        video.format[16..20]
+            .try_into()
+            .map_err(|_| "Truncated AVI compression FourCC")?
+    } else {
+        video.handler
+    };
+    let mpeg2 = matches!(&codec, b"MPG2" | b"mpg2" | b"MPEG");
+    let digital_video = matches!(&codec, b"dvsd" | b"DVSD" | b"dv25" | b"DV25");
+    let avc = matches!(&codec, b"H264" | b"h264" | b"AVC1" | b"avc1");
+    let mpeg4_video = matches!(
+        &codec,
+        b"FMP4" | b"fmp4" | b"XVID" | b"xvid" | b"DIVX" | b"divx" | b"DX50" | b"MP4V" | b"mp4v"
+    );
+    if !mpeg2 && !digital_video && !avc && !mpeg4_video && codec != [0; 4] {
+        return Err(format!(
+            "Unsupported AVI video codec {}",
+            String::from_utf8_lossy(&codec)
+        ));
     }
     let mut width = u32le(&video.format, 4)? as usize;
     let raw_height = u32le(&video.format, 8)? as i32;
     let mut height = raw_height.unsigned_abs() as usize;
     let depth = u16le(&video.format, 14)?;
-    if width == 0 || height == 0 || (!mpeg2 && !digital_video && !avc && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0)) {
+    if width == 0
+        || height == 0
+        || (!mpeg2
+            && !digital_video
+            && !avc
+            && !mpeg4_video
+            && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0))
+    {
         return Err("Unsupported AVI bitmap format".into());
     }
     if video.scale == 0 || video.rate == 0 {
@@ -214,41 +285,92 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
     let mut frames = Vec::new();
     let mut avc_decoder = if avc {
         let header_len = u32le(&video.format, 0)? as usize;
-        let config = video.format.get(header_len..).ok_or("AVI AVC configuration offset exceeds stream format")?;
-        Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(config)?)
-    } else { None };
+        let config = video
+            .format
+            .get(header_len..)
+            .ok_or("AVI AVC configuration offset exceeds stream format")?;
+        Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+            config,
+        )?)
+    } else {
+        None
+    };
     let mut compressed_video = Vec::new();
+    let mut mpeg4_packets = Vec::new();
     let movi = movie.ok_or("AVI has no movie data")?;
-    chunks(movi, 0, movi.len(), |tag, payload| {
+    avi_movie_chunks(movi, |tag, payload| {
         let index = std::str::from_utf8(&tag[..2])
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
-        if index == Some(video_index) && (if digital_video { &tag[2..] == b"dc" } else { &tag[2..] == b"db" || &tag[2..] == b"dc" }) {
-            if mpeg2 || digital_video { compressed_video.extend_from_slice(payload); }
-            else if let Some(decoder) = avc_decoder.as_mut() {
+        if index == Some(video_index)
+            && (if digital_video {
+                &tag[2..] == b"dc"
+            } else {
+                &tag[2..] == b"db" || &tag[2..] == b"dc"
+            })
+        {
+            if mpeg2 || digital_video {
+                compressed_video.extend_from_slice(payload);
+            } else if mpeg4_video {
+                mpeg4_packets.push(payload.to_vec());
+            } else if let Some(decoder) = avc_decoder.as_mut() {
                 let picture = decoder.decode_avcc_sample(payload)?;
-                if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
-            } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
+                if (picture.width, picture.height) != (width, height) {
+                    return Err("AVI AVC picture dimensions change".into());
+                }
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &picture.y, &picture.u, &picture.v, width, height,
+                )?);
+            } else {
+                frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?);
+            }
         }
         if &tag[2..] == b"wb" {
-            if let Some(index) = index.filter(|&index| streams.get(index).is_some_and(|s| s.kind == *b"auds")) {
+            if let Some(index) =
+                index.filter(|&index| streams.get(index).is_some_and(|s| s.kind == *b"auds"))
+            {
                 audio_bytes[index].extend_from_slice(payload);
                 audio_packets[index].push(payload.to_vec());
             }
         }
         Ok(())
     })?;
+    if mpeg4_video {
+        frames = mpeg4::decode_vops(&video.format[40..], &mpeg4_packets, width, height).map_err(
+            |failure| {
+                let description =
+                    mpeg4::inspect(&video.format[40..], &mpeg4_packets, width, height)
+                        .map(|s| {
+                            format!(
+                                " ({} VOPs: {} I, {} P, {} B)",
+                                s.total, s.intra, s.predicted, s.bidirectional
+                            )
+                        })
+                        .unwrap_or_default();
+                format!("{failure}{description}")
+            },
+        )?;
+    }
     if mpeg2 {
         let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
         decoder.push(&compressed_video);
         decoder.finish();
         loop {
             let pictures = decoder.next_pictures()?;
-            if pictures.is_empty() { break; }
+            if pictures.is_empty() {
+                break;
+            }
             for picture in pictures {
-                if (picture.width, picture.height) != (width, height) { return Err("AVI MPEG-2 picture dimensions change".into()); }
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.cb, &picture.cr, width, height)?);
+                if (picture.width, picture.height) != (width, height) {
+                    return Err("AVI MPEG-2 picture dimensions change".into());
+                }
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &picture.y,
+                    &picture.cb,
+                    &picture.cr,
+                    width,
+                    height,
+                )?);
             }
         }
     }
@@ -264,8 +386,14 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         return Err("AVI contains no decodable frames".into());
     }
     let mut audio = Vec::new();
-    for (index, track) in streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds") {
-        if audio_bytes[index].is_empty() { continue; }
+    for (index, track) in streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == *b"auds")
+    {
+        if audio_bytes[index].is_empty() {
+            return Err(format!("AVI audio stream {index} has no readable samples"));
+        }
         let format = &track.format;
         if format.len() < 16 {
             return Err("Truncated AVI audio format".into());
@@ -281,10 +409,16 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             0x00ff => crate::media_pipeline::decode_audio(&audio_packets[index], channels)?,
             0x2000 => {
                 let decoded = crate::media_pipeline::ac3::decode_pcm(&audio_bytes[index])?;
-                if decoded.sample_rate != rate || decoded.channels != channels { return Err("AVI AC-3 audio format disagrees with stream header".into()); }
+                if decoded.sample_rate != rate || decoded.channels != channels {
+                    return Err("AVI AC-3 audio format disagrees with stream header".into());
+                }
                 let count = decoded.planes.first().map_or(0, Vec::len);
                 let mut pcm = Vec::with_capacity(count * channels);
-                for frame in 0..count { for plane in &decoded.planes { pcm.push(f32::from(plane[frame]) / 32768.0); } }
+                for frame in 0..count {
+                    for plane in &decoded.planes {
+                        pcm.push(f32::from(plane[frame]) / 32768.0);
+                    }
+                }
                 pcm
             }
             _ => pcm_samples(&audio_bytes[index], codec, bits)?,
@@ -294,6 +428,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         }
         let mut sound = Soundtrack::new(rate, channels, samples);
         sound.name = format!("Sound {}", index + 1);
+        sound.language = avi_language(track.language);
         audio.push(sound);
     }
     audio.extend(embedded_audio);

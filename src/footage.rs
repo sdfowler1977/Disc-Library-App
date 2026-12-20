@@ -296,7 +296,7 @@ pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedA
     Ok(Some(result))
 }
 
-fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
+fn adts_samples(data: &[u8]) -> Result<([u8; 2], Vec<Vec<u8>>), String> {
     let mut offset = 0usize;
     let mut samples = Vec::new();
     let mut format = None;
@@ -311,30 +311,14 @@ fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
         if profile != 1 {
             return Err("Only AAC-LC audio is decodable".into());
         }
-        let rate = match (header[2] >> 2) & 0x0f {
-            0 => 96_000,
-            1 => 88_200,
-            2 => 64_000,
-            3 => 48_000,
-            4 => 44_100,
-            5 => 32_000,
-            6 => 24_000,
-            7 => 22_050,
-            8 => 16_000,
-            9 => 12_000,
-            10 => 11_025,
-            11 => 8_000,
-            12 => 7_350,
-            _ => return Err("Unsupported AAC sample rate".into()),
-        };
-        let channels = usize::from(((header[2] & 1) << 2) | (header[3] >> 6));
-        if !matches!(channels, 1 | 2 | 6) {
-            return Err("Unsupported AAC channel layout".into());
-        }
-        if format.is_some_and(|old| old != (rate, channels)) {
+        let frequency = (header[2] >> 2) & 15;
+        let channels = ((header[2] & 1) << 2) | (header[3] >> 6);
+        let config = [0x10 | (frequency >> 1), ((frequency & 1) << 7) | (channels << 3)];
+        aac_format(config)?;
+        if format.is_some_and(|old| old != config) {
             return Err("AAC format changes within the file".into());
         }
-        format = Some((rate, channels));
+        format = Some(config);
         if header[6] & 0x03 != 0 {
             return Err("AAC frames with multiple raw blocks are unsupported".into());
         }
@@ -342,7 +326,7 @@ fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
             | (usize::from(header[4]) << 3)
             | usize::from(header[5] >> 5);
         let header_len = if header[1] & 1 == 0 { 9 } else { 7 };
-        if length < header_len {
+        if length <= header_len {
             return Err("Invalid AAC frame length".into());
         }
         let frame = data
@@ -353,7 +337,13 @@ fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
             .checked_add(length)
             .ok_or("AAC file offset overflow")?;
     }
-    let (rate, channels) = format.ok_or("The AAC file has no frames")?;
+    Ok((format.ok_or("The AAC file has no frames")?, samples))
+}
+
+fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
+    let (config, samples) = adts_samples(data)?;
+    let (rate, channels) = aac_format(config)?;
+    let channels = usize::from(channels);
     let pcm = crate::media_pipeline::decode_audio(&samples, channels)?;
     Ok(Soundtrack::new(rate, channels, pcm))
 }
@@ -369,16 +359,67 @@ fn read_adts(path: &Path) -> Result<Clip, String> {
     })
 }
 
+fn avc_config(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let nals = transport::annexb_nals(bytes)?;
+    let sps = nals
+        .iter()
+        .find(|nal| nal[0] & 31 == 7)
+        .ok_or("AVC stream has no SPS")?;
+    let pps = nals
+        .iter()
+        .find(|nal| nal[0] & 31 == 8)
+        .ok_or("AVC stream has no PPS")?;
+    if sps.len() < 4 || sps.len() > u16::MAX as usize || pps.len() > u16::MAX as usize {
+        return Err("Invalid AVC parameter set length".into());
+    }
+    if nals.iter().any(|nal| match nal[0] & 31 {
+        7 => nal != sps,
+        8 => nal != pps,
+        _ => false,
+    }) {
+        return Err("Changing AVC parameter sets in transport video are unsupported".into());
+    }
+    let mut config = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+    config.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    config.extend_from_slice(sps);
+    config.push(1);
+    config.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    config.extend_from_slice(pps);
+    Ok(config)
+}
+
+fn avc_sample(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let nals = transport::annexb_nals(bytes)?;
+    if !nals.iter().any(|nal| matches!(nal[0] & 31, 1 | 5)) {
+        return Ok(None);
+    }
+    let mut sample = Vec::new();
+    for nal in nals {
+        sample.extend_from_slice(
+            &u32::try_from(nal.len())
+                .map_err(|_| "AVC NAL too large")?
+                .to_be_bytes(),
+        );
+        sample.extend_from_slice(nal);
+    }
+    Ok(Some(sample))
+}
+
 fn read_transport(path: &Path) -> Result<Clip, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let tracks = transport::demux(&bytes)?;
-    let mut video = Vec::new();
+    read_transport_tracks(&tracks, true)
+}
+
+fn read_transport_tracks(tracks: &[transport::Track], decode_sound: bool) -> Result<Clip, String> {
+    let mut video = None;
     let mut audio = Vec::new();
     for track in tracks {
         match track.codec {
-            transport::Codec::Video if video.is_empty() => video = track.bytes,
-            transport::Codec::Video => continue,
+            transport::Codec::Video | transport::Codec::Avc if video.is_none() => video = Some(track),
+            transport::Codec::Video | transport::Codec::Avc => continue,
             codec => {
+                if !decode_sound { continue; }
                 let mut sound = if codec == transport::Codec::Ac3 {
                     pcm_from_ac3(&track.bytes)?
                 } else {
@@ -391,10 +432,59 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
         }
     }
     audio.sort_by_key(|track| if track.language.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
-    let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video)
-        .ok_or("Transport stream has no MPEG-2 sequence header")?;
-    decode_mpeg_video(&video, (sequence.frame_rate_num, sequence.frame_rate_den), audio)
+    let video = video.ok_or("Transport stream has no supported picture track")?;
+    if video.codec == transport::Codec::Avc {
+        let config = avc_config(&video.bytes)?;
+        let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&config)?;
+        let fps = transport::picture_rate(video)?;
+        let mut timed = Vec::new();
+        for (index, (pts, range)) in video.samples.iter().enumerate() {
+            if let Some(sample) = avc_sample(&video.bytes[range.clone()])? {
+                let frame = decoder.decode_avcc_sample(&sample)?;
+                let rgb = color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?;
+                timed.push((pts.ok_or("AVC picture has no presentation timestamp")?, index, frame.width, frame.height, rgb));
+            }
+        }
+        if timed.is_empty() { return Err("Transport stream has no decodable AVC pictures".into()); }
+        let (width, height) = (timed[0].2, timed[0].3);
+        if timed.iter().any(|frame| (frame.2, frame.3) != (width, height)) {
+            return Err("Picture dimensions change within the source".into());
+        }
+        timed.sort_by_key(|frame| (frame.0, frame.1));
+        Ok(Clip { width, height, fps, frames: timed.into_iter().map(|frame| frame.4).collect(), audio })
+    } else {
+        let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video.bytes)
+            .ok_or("Transport stream has no MPEG-2 sequence header")?;
+        decode_mpeg_video(&video.bytes, (sequence.frame_rate_num, sequence.frame_rate_den), audio)
+    }
 }
+
+pub(crate) fn transport_movie(path: &Path) -> Result<(Clip, Option<Vec<CompressedAudioTrack>>), String> {
+    let tracks = transport::demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    if tracks.iter().any(|track| track.codec == transport::Codec::Ac3) {
+        return Ok((read_transport_tracks(&tracks, true)?, None));
+    }
+    let clip = read_transport_tracks(&tracks, false)?;
+    let mut compressed = Vec::new();
+    for track in tracks.iter().filter(|track| track.codec == transport::Codec::Aac) {
+        let (asc, samples) = adts_samples(&track.bytes)?;
+        let (rate, channels) = aac_format(asc)?;
+        let audio_pts = track.samples.iter().find_map(|(pts, _)| *pts).ok_or("Transport AAC timestamp is unavailable")?;
+        let video_pts = tracks.iter().find(|track| matches!(track.codec, transport::Codec::Avc | transport::Codec::Video))
+            .and_then(|video| video.samples.iter().find_map(|(pts, _)| *pts)).ok_or("Transport picture timestamp is unavailable")?;
+        let start = audio_pts.abs_diff(video_pts);
+        if audio_pts > video_pts { return Err("Transport audio starts after video; output timing cannot be preserved".into()); }
+        let media_start = 0;
+        let video_delay_ms = start.saturating_mul(1000) / 90_000;
+        compressed.push(CompressedAudioTrack {
+            spec: AudioTrackSpec::aac(&format!("Sound {}", track.pid), track.language, rate, channels, asc),
+            durations: vec![1024; samples.len()], samples, media_start, video_delay_ms,
+        });
+    }
+    compressed.sort_by_key(|track| if track.spec.language_iso639_2.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
+    Ok((clip, if compressed.is_empty() { None } else { Some(compressed) }))
+}
+
 
 pub(crate) fn dvd_language(path: &Path, id: u8) -> Option<[u8; 3]> {
     let stem = path.file_stem()?.to_str()?.to_ascii_uppercase();
@@ -472,7 +562,7 @@ pub fn read(path: &Path) -> Result<Clip, String> {
 /// Recognize a raw HEVC parameter-set sequence from its NAL headers. A lone
 /// MPEG start code is insufficient: the stream must begin with a VPS, then
 /// carry SPS and PPS headers in that order.
-fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
+pub(crate) fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buffer = Vec::with_capacity(8198);

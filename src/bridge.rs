@@ -32,6 +32,7 @@ pub fn watch(root: String, live: Arc<AtomicBool>) -> Receiver<PathBuf> {
                             .to_lowercase()
                             .as_str(),
                         "mp4" | "m4v" | "mkv" | "mov" | "vob" | "m2ts" | "ts" | "avi" | "wmv"
+                        | "asf" | "bk2" | "bik" | "mts" | "divx" | "xvid"
                     ) {
                         continue;
                     }
@@ -1434,6 +1435,8 @@ impl App for Desktop {
     }
     fn tools(&self) -> Vec<V> {
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
+ tool("movie_probe","Inspect the picture format and container of a local file.","source"),
+ tool("movie_convert","Decode a local movie and deliver a new MP4 file. Uses the saved movie bitrate unless specified.","source output bitrate_kbps?:n"),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
  tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b"),
@@ -1560,6 +1563,14 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
+            "movie_probe" | "movie_convert" => {
+                let source = std::path::Path::new(x["source"].as_str().ok_or("Provide a source path")?);
+                if k == "movie_probe" { return crate::movie::probe(source); }
+                let output = std::path::Path::new(x["output"].as_str().ok_or("Provide an MP4 path")?);
+                let rate = x.get("bitrate_kbps").map(|n| n.as_u64()
+                    .and_then(|n| u32::try_from(n).ok()).ok_or("Expected a positive bitrate in kb/s")).transpose()?;
+                crate::movie::convert(source, output, rate)
+            }
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{

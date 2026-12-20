@@ -521,7 +521,7 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[68], u8::from(mode == predicted));
         if mode != predicted {
             let rem = if mode < predicted { mode } else { mode - 1 };
-            for shift in (0..3).rev() {
+            for shift in 0..3 {
                 self.encode_decision(&mut ctx[69], (rem >> shift) & 1);
             }
         }
@@ -918,20 +918,48 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Read the type of a macroblock in a B picture and return the reference
-    /// list it is predicted from.
-    ///
-    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
-    /// single reference list the bin strings "1 0 0" for the first list and
-    /// "1 0 1" for the second one.
+    /// Decode the B-slice macroblock type prefix and inter suffix.
+    /// Values 0..=22 have the meanings in Table 7-14; intra suffixes are
+    /// rejected until the corresponding B-slice intra path is available.
     pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
-        if self.decode_decision(&mut ctx[27 + inc]) != 1 {
-            return Err("a direct macroblock in a B picture is not supported".to_string());
+        if self.decode_decision(&mut ctx[27 + inc]) == 0 {
+            return Ok(0);
         }
-        if self.decode_decision(&mut ctx[30]) != 0 {
-            return Err("a bi-predicted macroblock in a B picture is not supported".to_string());
+        if self.decode_decision(&mut ctx[30]) == 0 {
+            return Ok(1 + self.decode_decision(&mut ctx[32]));
         }
-        Ok(self.decode_decision(&mut ctx[32]))
+        let mut bits = 0u8;
+        bits |= self.decode_decision(&mut ctx[31]) << 3;
+        for shift in (0..3).rev() {
+            bits |= self.decode_decision(&mut ctx[32]) << shift;
+        }
+        match bits {
+            0..=7 => Ok(bits + 3),
+            13 => Err("intra macroblock in a B picture is unsupported".to_string()),
+            14 => Ok(11),
+            15 => Ok(22),
+            _ => Ok((bits << 1) + self.decode_decision(&mut ctx[32]) - 4),
+        }
+    }
+
+    /// Table 9-38 B-slice sub-macroblock bin strings, using contexts 36..39.
+    pub fn decode_sub_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> u8 {
+        const CODES: [&[u8]; 13] = [
+            &[0], &[1, 0, 0], &[1, 0, 1], &[1, 1, 0, 0, 0],
+            &[1, 1, 0, 0, 1], &[1, 1, 0, 1, 0], &[1, 1, 0, 1, 1],
+            &[1, 1, 1, 0, 0, 0], &[1, 1, 1, 0, 0, 1],
+            &[1, 1, 1, 0, 1, 0], &[1, 1, 1, 0, 1, 1],
+            &[1, 1, 1, 1, 0], &[1, 1, 1, 1, 1],
+        ];
+        let mut prefix = [0u8; 6];
+        for index in 0..prefix.len() {
+            let increment = if index == 2 && prefix[1] == 0 { 3 } else { index.min(3) };
+            prefix[index] = self.decode_decision(&mut ctx[36 + increment]);
+            if let Some(kind) = CODES.iter().position(|code| *code == &prefix[..=index]) {
+                return kind as u8;
+            }
+        }
+        unreachable!("B sub-macroblock bin strings form a complete prefix code")
     }
 
     pub fn decode_intra_chroma_pred_mode(
@@ -966,8 +994,8 @@ impl<'a> CabacDecoder<'a> {
             return predicted;
         }
         let mut rem = 0u8;
-        for _ in 0..3 {
-            rem = (rem << 1) | self.decode_decision(&mut ctx[69]);
+        for shift in 0..3 {
+            rem |= self.decode_decision(&mut ctx[69]) << shift;
         }
         if rem < predicted { rem } else { rem + 1 }
     }
@@ -1208,15 +1236,16 @@ impl CabacEncoder {
 
 impl<'a> CabacDecoder<'a> {
 
-    /// ITU-T H.264 §9.3.3.1.1.6: decode ref_idx_l0 (for num_ref_idx_l0_active_minus1 == 1, single bin 0 or 1).
-    pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> u8 {
-        let inc = usize::from(left_nz) + 2 * usize::from(top_nz);
-        if self.decode_decision(&mut ctx[54 + inc]) == 0 {
-            0
-        } else {
-            let _ = self.decode_decision(&mut ctx[58]);
-            1
+    /// Decode the reference-index unary code with the contexts shared by both lists.
+    pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> Result<u8,String> {
+        let mut context=54+usize::from(left_nz)+2*usize::from(top_nz);
+        let mut reference=0u8;
+        while self.decode_decision(&mut ctx[context])!=0 {
+            reference+=1;
+            if reference>=32 {return Err("AVC reference index exceeds the syntax range".into());}
+            context=if reference==1 {58} else {59};
         }
+        Ok(reference)
     }
 
     pub fn decode_transform_size_8x8_flag(

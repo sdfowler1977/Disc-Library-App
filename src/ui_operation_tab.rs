@@ -71,6 +71,33 @@ fn operation_names() -> Vec<&'static str> {
         )
         .collect()
 }
+fn movie_summary(value: &OperationValue) -> String {
+    let field = |key: &str| value[key].as_str().unwrap_or("?").to_uppercase();
+    let mut lines = vec![format!("{} · {}", field("container"), field("codec"))];
+    if let (Some(w), Some(h)) = (value["width"].as_u64(), value["height"].as_u64()) {
+        lines.push(format!("Picture  {w} × {h}"));
+    }
+    if let Some(frames) = value["frames"].as_u64().or_else(|| value["samples"].as_u64()) {
+        lines.push(format!("Frames  {frames}"));
+    }
+    if let Some(audio) = value["output_audio"].as_array().or_else(|| value["audio"].as_array()) {
+        let codecs: Vec<_> = audio.iter().map(|track| {
+            let codec = match track["codec"].as_str() {
+                Some("mp4a") => "AAC",
+                Some(name) => name,
+                None => "Unknown",
+            };
+            let language = track["language"].as_str().unwrap_or("und");
+            let default = if track["default"] == true { " (default)" } else { "" };
+            format!("{codec} {language}{default}")
+        }).collect();
+        lines.push(if codecs.is_empty() { "Audio  none".into() } else { format!("Audio  {}", codecs.join(", ")) });
+    }
+    if let Some(output) = value["output"].as_str() {
+        lines.push(format!("Saved  {output}"));
+    }
+    lines.join("\n")
+}
 
 struct OperationPanel {
     kind: &'static str,
@@ -582,6 +609,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "movie_file" {
+                "probe"
             } else {
                 "render"
             };
@@ -686,6 +715,8 @@ impl App {
                 "live-send" => "live-send",
                 "live-receive" => "live-receive",
                 "render" => "render",
+                "probe" if self.operation.kind == "movie_file" => "probe",
+                "convert" if self.operation.kind == "movie_file" => "convert",
                 "submit" => "submit",
                 "run" => "run",
                 "status" => "status",
@@ -750,6 +781,12 @@ impl App {
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
+                if self.operation.kind == "movie_file" && field == "source" {
+                    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                        let name = format!("{stem}.converted.mp4");
+                        self.operation.output = path.with_file_name(name).to_string_lossy().into_owned();
+                    }
+                }
                 if let Some(target) = self.operation.field_mut(field) {
                     *target = path.to_string_lossy().into_owned();
                 }
@@ -762,6 +799,46 @@ impl App {
             return Ok(());
         }
         if key == "op:execute" {
+            if self.operation.kind == "movie_file" {
+                let source = self.operation.source.trim();
+                if source.is_empty() {
+                    self.operation.result = "Error: Choose a source file".into();
+                    return Ok(());
+                }
+                let source = PathBuf::from(source);
+                let action = self.operation.action;
+                let output = PathBuf::from(self.operation.output.trim());
+                let bitrate = self.operation.bitrate.trim();
+                let bitrate = if action != "convert" || bitrate.is_empty() {
+                    None
+                } else {
+                    match bitrate.parse::<u32>() {
+                        Ok(0) | Err(_) => {
+                            self.operation.result = "Error: Bitrate must be a positive number of kb/s".into();
+                            return Ok(());
+                        }
+                        Ok(value) => Some(value),
+                    }
+                };
+                if action == "convert" && self.operation.output.trim().is_empty() {
+                    self.operation.result = "Error: Enter an output MP4 path".into();
+                    return Ok(());
+                }
+                let (tx, rx) = mpsc::channel();
+                self.operation.receiver = Some(rx);
+                self.operation.running = true;
+                self.operation.preview = None;
+                self.operation.result = "Running…".into();
+                thread::spawn(move || {
+                    let result = if action == "probe" {
+                        crate::movie::probe(&source)
+                    } else {
+                        crate::movie::convert(&source, &output, bitrate)
+                    };
+                    let _ = tx.send(result);
+                });
+                return Ok(());
+            }
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -880,7 +957,11 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        if self.operation.kind == "movie_file" {
+                            movie_summary(&v)
+                        } else {
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        }
                     }
                     Err(e) => format!("Error: {e}"),
                 };
@@ -1139,7 +1220,11 @@ impl App {
             x + 24,
             140,
             width - 48,
-            "Choose an operation. Run it now or add a step for the next render or recording.",
+            if self.operation.kind == "movie_file" {
+                "MP4 (AVC or HEVC), TS or M2TS (AVC), AVI (MPEG-4). Probe only for WMV, VC-1 and BK2."
+            } else {
+                "Choose an operation. Run it now or add a step for the next render or recording."
+            },
             14,
             false,
             SOFT,
@@ -1343,7 +1428,14 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "movie_file" {
+                    match key {
+                        "source" => "Source file",
+                        "output" => "Output MP4",
+                        "bitrate_kbps" => "Video bitrate (kb/s, optional)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -1401,6 +1493,10 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "movie_file" && self.operation.action == "probe" {
+                "Probe file"
+            } else if self.operation.kind == "movie_file" {
+                "Convert to MP4"
             } else {
                 "Run operation"
             },
@@ -1566,6 +1662,7 @@ impl App {
 
 #[cfg(test)]
 mod operation_tests {
+    include!("../tests/support/movie_ui.rs");
     #[test]
     fn dvd_menu_controls_render_the_chosen_button_and_recover_from_invalid_input() {
         let _lock = crate::overrides::test_env_lock();

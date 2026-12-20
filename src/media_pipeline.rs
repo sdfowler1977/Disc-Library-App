@@ -192,16 +192,16 @@ fn padded_size(
 }
 
 /// The state the picture clean-up carries between pictures.
-struct PictureState<'a> {
+pub(crate) struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
-    grain: Option<grain_dither::Settings>,
+    pub(crate) grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub(crate) fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
@@ -254,7 +254,7 @@ impl Pictures {
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare(
+pub(crate) fn prepare(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
@@ -522,7 +522,7 @@ fn calibrate_block_in_stream(
 ///
 /// The area the measurement uses is cut out of the picture, so the block
 /// boundaries of the source stay in step with the picture that is measured.
-fn measure_block(samples: &mut Vec<u8>, luma: &[u8], width: usize, height: usize) {
+pub(crate) fn measure_block(samples: &mut Vec<u8>, luma: &[u8], width: usize, height: usize) {
     if width < 320 || height < 240 {
         return;
     }

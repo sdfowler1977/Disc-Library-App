@@ -1,0 +1,535 @@
+//! File-level tests. The host encoder only prepares test input. The child
+//! application performs all probing, decoding, encoding and publication.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+fn workspace() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bloat/tmp")
+        .join(format!(
+            "movies-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn command(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    cmd.env("DISC_LIBRARY_DATA", root)
+        .env("CUDA_VISIBLE_DEVICES", "");
+    cmd
+}
+fn success(result: Output) -> Value {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+struct Server {
+    child: Child,
+    port: u16,
+    key: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Server {
+    fn start(root: &Path) -> Self {
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(root.join("settings"), rows.join("\n")).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = command(root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let mut server = Self {
+            child,
+            port,
+            key: String::new(),
+        };
+        assert_eq!(address.trim(), format!("http://127.0.0.1:{port}/mcp"));
+        server.key = fs::read_to_string(root.join("harness-v2.key")).unwrap();
+        server
+    }
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(socket,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",self.port,self.key.trim(),body.len()).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        let value: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(value["result"].is_object(), "{value}");
+        value["result"].clone()
+    }
+}
+
+fn delivery(
+    root: &Path,
+    source: &Path,
+    server: &Server,
+    expected: (&str, &str),
+    frames: usize,
+    size: (u32, u32),
+    languages: &[&str],
+) {
+    let probe = success(command(root).arg("--probe").arg(source).output().unwrap());
+    assert_eq!(probe["container"], expected.0);
+    assert_eq!(probe["codec"], expected.1);
+    assert_eq!(
+        server.call("movie_probe", json!({"source":source}))["structuredContent"],
+        probe
+    );
+    let cli = root.join(format!("{}.mp4", expected.0));
+    let rpc = root.join(format!("{}-served.mp4", expected.0));
+    let result = success(
+        command(root)
+            .arg("--transcode")
+            .arg(source)
+            .arg(&cli)
+            .output()
+            .unwrap(),
+    );
+    let reply = server.call("movie_convert", json!({"source":source,"output":rpc}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    for receipt in [&result, &reply["structuredContent"]] {
+        assert_eq!(receipt["frames"], frames);
+        assert_eq!(receipt["bitrate_kbps"], 4500);
+        assert_eq!(receipt["width"], size.0);
+        assert_eq!(receipt["height"], size.1);
+        assert_eq!(receipt["output_container"], "mp4");
+    }
+    assert_eq!(fs::read(&cli).unwrap(), fs::read(&rpc).unwrap());
+    let movie = success(command(root).arg("--probe").arg(&cli).output().unwrap());
+    assert_eq!(movie["samples"], frames);
+    assert_eq!(movie["codec"], "h264");
+    assert_eq!(movie["audio"].as_array().unwrap().len(), languages.len());
+    for (i, &language) in languages.iter().enumerate() {
+        assert_eq!(movie["audio"][i]["language"], language);
+        assert_eq!(movie["audio"][i]["default"], i == 0);
+        assert!(movie["audio"][i]["samples"].as_u64().unwrap() > 0);
+    }
+    let reference = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+        .arg(&cli)
+        .args([
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert_eq!(
+        reference.stdout.len(),
+        size.0 as usize * size.1 as usize * 3 * frames
+    );
+    // Compare displayed pixels after the additional lossy encode. A valid
+    // sample count alone would miss damaged or out-of-order B pictures.
+    let original_rgb = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+        .arg(source)
+        .args([
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        original_rgb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&original_rgb.stderr)
+    );
+    assert_eq!(original_rgb.stdout.len(), reference.stdout.len());
+    let mut squares = 0u128;
+    let mut peak = 0;
+    for (&a, &b) in original_rgb.stdout.iter().zip(&reference.stdout) {
+        let difference = a.abs_diff(b);
+        squares += u128::from(difference).pow(2);
+        peak = peak.max(difference);
+    }
+    let psnr = 10.0 * (255.0_f64.powi(2) * reference.stdout.len() as f64 / squares as f64).log10();
+    println!(
+        "{} MP4 delivery RGB PSNR {psnr:.3} dB maximum difference {peak}",
+        source.display()
+    );
+    assert!(psnr >= 32.0 && peak <= 64, "MP4 picture mismatch");
+    for index in 0..languages.len() {
+        let decoded = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+            .arg(&cli)
+            .args(["-map", &format!("0:a:{index}"), "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert!(
+            decoded.stdout.iter().any(|&byte| byte != 0),
+            "Empty or silent audio track {index}"
+        );
+    }
+    let original = fs::read(&cli).unwrap();
+    assert!(!command(root)
+        .arg("--convert")
+        .arg(source)
+        .arg(&cli)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(cli).unwrap(), original);
+}
+
+#[test]
+fn movie_delivery_and_failure_isolation() {
+    let root = workspace();
+    let server = Server::start(&root);
+    success(
+        command(&root)
+            .args(["--settings-set", "movie.bitrate_kbps=4500"])
+            .output()
+            .unwrap(),
+    );
+    for container in ["mp4", "m2ts"] {
+        let source = root.join(format!("source.{container}"));
+        let mut prep = Command::new("ffmpeg");
+        prep.args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=420:sample_rate=48000:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-metadata:s:a:0",
+            "language=fra",
+            "-metadata:s:a:1",
+            "language=eng",
+            "-threads",
+            "2",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-c:a",
+            if container == "mp4" { "aac" } else { "ac3" },
+        ]);
+        if container == "m2ts" {
+            prep.args(["-mpegts_m2ts_mode", "1"]);
+        }
+        assert!(prep.arg(&source).status().unwrap().success());
+        for ext in ["mkv", "mov", "wmv"] {
+            let target = root.join(format!("invalid.{ext}"));
+            let failure = command(&root)
+                .arg("--convert")
+                .arg(&source)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(
+                !failure.status.success()
+                    && String::from_utf8_lossy(&failure.stderr).contains("MP4")
+            );
+            assert_eq!(
+                server.call("movie_convert", json!({"source":source,"output":target}))["isError"],
+                true
+            );
+            assert!(!target.exists());
+        }
+        delivery(
+            &root,
+            &source,
+            &server,
+            (container, "h264"),
+            5,
+            (64, 48),
+            &["eng", "fra"],
+        );
+    }
+    assert!(!fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".movie-")));
+}
+
+#[test]
+fn intra_hevc_and_predicted_avi() {
+    let root = workspace();
+    let server = Server::start(&root);
+    success(
+        command(&root)
+            .args(["--settings-set", "movie.bitrate_kbps=4500"])
+            .output()
+            .unwrap(),
+    );
+    let hevc = root.join("texture.mp4");
+    let avi = root.join("moving.avi");
+    let prepare = |args: &[&str], path: &Path| {
+        let output = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    prepare(
+        &[
+            "testsrc2=size=64x48:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=420:sample_rate=48000:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-metadata:s:a:0",
+            "language=fra",
+            "-metadata:s:a:1",
+            "language=eng",
+            "-c:a",
+            "aac",
+            "-threads",
+            "1",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "ctu=16:pools=1:frame-threads=1:log-level=error:no-sao=1:no-deblock=1:keyint=1",
+            "-tag:v",
+            "hvc1",
+        ],
+        &hevc,
+    );
+    prepare(
+        &[
+            "testsrc2=size=64x48:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=635:sample_rate=48000:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=442:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-threads",
+            "2",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &avi,
+    );
+    // The fixture encoder leaves wLanguage unset. Supply the two LANGIDs
+    // in the AVI stream headers, leaving the compressed media unchanged.
+    let mut bytes = fs::read(&avi).unwrap();
+    let headers: Vec<_> = bytes
+        .windows(12)
+        .enumerate()
+        .filter(|(_, b)| &b[..4] == b"strh" && &b[8..] == b"auds")
+        .map(|(offset, _)| offset + 8 + 14)
+        .collect();
+    assert_eq!(headers.len(), 2);
+    for (offset, lang) in headers.into_iter().zip([0x040cu16, 0x0409]) {
+        bytes[offset..offset + 2].copy_from_slice(&lang.to_le_bytes());
+    }
+    fs::write(&avi, bytes).unwrap();
+    delivery(
+        &root,
+        &hevc,
+        &server,
+        ("mp4", "hevc"),
+        5,
+        (64, 48),
+        &["eng", "fra"],
+    );
+    delivery(
+        &root,
+        &avi,
+        &server,
+        ("avi", "mpeg4"),
+        5,
+        (64, 48),
+        &["eng", "fra"],
+    );
+    let library = root.join("movies");
+    fs::create_dir(&library).unwrap();
+    for (file, title) in [(&hevc, "Texture"), (&avi, "Motion")] {
+        let import = command(&root)
+            .arg("--import")
+            .arg(file)
+            .arg(&library)
+            .args(["source", "--cpu", "--name", title])
+            .output()
+            .unwrap();
+        assert!(
+            import.status.success(),
+            "{}",
+            String::from_utf8_lossy(&import.stderr)
+        );
+        assert!(library.join(format!("{title}.mp4")).is_file());
+    }
+}
+
+#[test]
+#[ignore = "Needs the real input corpus in bloat/samples"]
+fn real_movie_corpus() {
+    let root = workspace();
+    let server = Server::start(&root);
+    success(
+        command(&root)
+            .args(["--settings-set", "movie.bitrate_kbps=4500"])
+            .output()
+            .unwrap(),
+    );
+    let mut failures = Vec::new();
+    let intake = success(
+        command(&root)
+            .args(["--intake", "bloat/samples", "--no-recursive"])
+            .output()
+            .unwrap(),
+    );
+    for (file, container, codec, frames, width, height) in [
+        ("high.mp4", "mp4", "h264", 5, 64, 48),
+        ("complex.mp4", "mp4", "hevc", 5, 64, 48),
+        ("main.mp4", "mp4", "hevc", 5, 64, 48),
+        ("transport.m2ts", "m2ts", "h264", 5, 64, 48),
+        ("video.wmv", "asf", "wmv2", 5, 64, 48),
+        ("animation.bk2", "bink", "KB2g", 490, 1024, 576),
+        ("pictures.avi", "avi", "mpeg4", 5, 64, 48),
+    ] {
+        let source = Path::new("bloat/samples").join(file);
+        let surveyed = intake["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| {
+                record["path"]
+                    .as_str()
+                    .is_some_and(|p| Path::new(p) == source)
+            })
+            .unwrap_or_else(|| panic!("File missing from intake: {file}"));
+        assert_eq!(surveyed["video"]["width"], width);
+        assert_eq!(surveyed["video"]["height"], height);
+        let cli = root.join(format!("{file}.mp4"));
+        let rpc = root.join(format!("{file}.served.mp4"));
+        let probe = success(command(&root).arg("--probe").arg(&source).output().unwrap());
+        assert_eq!(probe["codec"], codec);
+        assert_eq!(probe["container"], container);
+        assert_eq!(probe["width"], width);
+        assert_eq!(probe["height"], height);
+        assert_eq!(
+            server.call("movie_probe", json!({"source":source}))["structuredContent"],
+            probe
+        );
+        let result = command(&root)
+            .arg("--convert")
+            .arg(&source)
+            .arg(&cli)
+            .output()
+            .unwrap();
+        let reply = server.call("movie_convert", json!({"source":source,"output":rpc}));
+        println!("{file} {probe} {reply}");
+        if !result.status.success() {
+            assert_eq!(reply["isError"], true);
+            assert!(!cli.exists() && !rpc.exists());
+            failures.push(format!(
+                "{file} {}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
+            continue;
+        }
+        let receipt = success(result);
+        assert_eq!(receipt["frames"], frames);
+        assert_eq!(receipt["bitrate_kbps"], 4500);
+        assert_eq!(receipt["output_container"], "mp4");
+        assert_eq!(reply["structuredContent"]["frames"], frames);
+        assert_eq!(fs::read(cli).unwrap(), fs::read(rpc).unwrap());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

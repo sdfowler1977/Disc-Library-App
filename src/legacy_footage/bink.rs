@@ -831,7 +831,7 @@ fn split_audio<'a>(
     bytes: &'a [u8],
     header: &Header,
     range: FrameRange,
-) -> Result<&'a [u8], String> {
+) -> Result<(&'a [u8], Option<String>), String> {
     let mut at = range.start;
     let mut unsupported = None;
     for (index, track) in header.audio.iter().enumerate() {
@@ -875,10 +875,22 @@ fn split_audio<'a>(
         }
         at = packet_end;
     }
-    if let Some(message) = unsupported {
-        return Err(message);
+    Ok((&bytes[at..range.end], unsupported))
+}
+
+/// The two independently coded picture slices are located by the frame's
+/// second word. Validate their boundaries before interpreting either slice.
+fn bink2_slices(packet: &[u8]) -> Result<(&[u8], &[u8], u32), String> {
+    if packet.len() < 10 {
+        return Err("Bink 2 picture packet is shorter than its slice header".into());
     }
-    Ok(&bytes[at..range.end])
+    let flags = le32(packet, 0)?;
+    let second = usize::try_from(le32(packet, 4)?)
+        .map_err(|_| "Bink 2 second slice offset exceeds address space")?;
+    if second <= 8 || second >= packet.len() {
+        return Err("Bink 2 second slice offset is outside its picture packet".into());
+    }
+    Ok((&packet[8..second], &packet[second..], flags))
 }
 
 fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<Clip, String> {
@@ -898,7 +910,10 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
     reserve(&mut frames, ranges.len(), "decoded Bink pictures")?;
     let (mut previous_y, mut previous_u, mut previous_v) = (None, None, None);
     for (frame_index, range) in ranges.iter().copied().enumerate() {
-        let packet = split_audio(bytes, header, range)?;
+        let (packet, unsupported_audio) = split_audio(bytes, header, range)?;
+        if let Some(message) = unsupported_audio {
+            return Err(message);
+        }
         if packet.is_empty() {
             return Err(format!("Bink frame {} has no picture payload", frame_index));
         }
@@ -998,9 +1013,30 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     let header = parse_header(bytes)?;
     let ranges = frame_ranges(bytes, &header)?;
     if header.second_generation {
+        if header.revision != b'g' {
+            return Err(format!(
+                "Bink 2 revision '{}' picture decoding is not implemented",
+                char::from(header.revision)
+            ));
+        }
+        let mut first_audio = None;
+        let mut first_flags = 0;
+        for (index, range) in ranges.iter().copied().enumerate() {
+            let (packet, unsupported_audio) = split_audio(bytes, &header, range)?;
+            let (_first, _second, flags) =
+                bink2_slices(packet).map_err(|error| format!("Bink 2 frame {index}: {error}"))?;
+            if index == 0 {
+                first_flags = flags;
+            }
+            if first_audio.is_none() {
+                first_audio = unsupported_audio;
+            }
+        }
+        let sound = first_audio
+            .map(|message| format!(". {message}"))
+            .unwrap_or_default();
         return Err(format!(
-            "Bink 2 revision '{}' picture decoding is not implemented",
-            char::from(header.revision)
+            "Bink 2 revision 'g' compressed picture reconstruction is not implemented (frame 0, flags 0x{first_flags:08x}){sound}"
         ));
     }
     decode_bink1(bytes, &header, &ranges)
