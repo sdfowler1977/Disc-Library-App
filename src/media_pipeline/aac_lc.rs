@@ -472,8 +472,11 @@ pub(crate) fn encode_aac_lc_frame(
     bitrate_kbps: u32,
 ) -> Vec<u8> {
     let sr = sample_rate.max(8_000) as usize;
-    let total_frame_bits = ((bitrate_kbps.max(64) as usize) * 1000 * 1024) / sr;
-    let per_ch_bits = (total_frame_bits / channels.max(1)).max(400);
+    // The configured bitrate passes through: the old 64 kbps frame floor and
+    // the 400-bit per-channel floor were artificial and silently rewrote every
+    // lower choice. Only the division guards stay.
+    let total_frame_bits = ((bitrate_kbps as usize) * 1000 * 1024) / sr;
+    let per_ch_bits = total_frame_bits / channels.max(1);
 
     let mut qcs = Vec::with_capacity(channels);
     for c in 0..channels {
@@ -557,5 +560,31 @@ mod tests {
         assert_eq!(wrapped[1].data, raw[1]);
         assert_eq!(wrapped[0].samples_per_channel, 1536);
         assert_eq!(wrapped[1].pts_us, 32_000);
+    }
+
+    #[test]
+    fn a_low_bitrate_is_not_silently_raised_to_the_old_floor() {
+        // A loud stereo tone pushes enough spectral energy that 32 kbps and
+        // 64 kbps must quantize differently. The old frame floor raised every
+        // bitrate below 64 kbps to 64, which made the two outputs identical.
+        let sr = 48_000u32;
+        let chunk: Vec<i16> = (0..1024)
+            .flat_map(|i| {
+                let t = (i as f64) / f64::from(sr);
+                let l = (0.9 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
+                let r = (0.9 * (std::f64::consts::TAU * 880.0 * t).sin() * 32767.0) as i16;
+                [l, r]
+            })
+            .collect();
+        let frame = |kbps: u32| {
+            let mut prev = vec![[0.0f64; 1024]; 2];
+            super::encode_aac_lc_frame(&chunk, &mut prev, 2, sr, kbps)
+        };
+        let at_32 = frame(32);
+        let at_64 = frame(64);
+        assert!(!at_32.is_empty() && !at_64.is_empty());
+        assert_ne!(at_32, at_64, "32 kbps must encode differently than 64 kbps");
+        // Determinism control: identical state and settings reproduce identically.
+        assert_eq!(at_64, frame(64));
     }
 }

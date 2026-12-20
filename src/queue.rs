@@ -64,10 +64,15 @@ impl Config {
         let mut next = || l.next().unwrap_or("").to_owned();
         Self {
             dest: next(),
-            height: match next().as_str() {
-                "0" => 0,
-                "2160" => 2160,
-                _ => 1080,
+            // Any saved target size is honoured. The 1080 default is a starting
+            // point for a missing or unreadable row, not an override of a saved one.
+            height: {
+                let raw = next();
+                if raw.trim().is_empty() {
+                    1080
+                } else {
+                    raw.trim().parse().unwrap_or(1080)
+                }
             },
             auto: next() == "true",
             // 0.4.41 default: Eject after reading / saving is Off until saved On
@@ -81,12 +86,17 @@ impl Config {
             mcp: next() == "true",
             share: next() == "true",
             advertise: next() == "true",
-            device: match next().as_str() {
-                "cuda:0" => "cuda:0",
-                "cuda:1" => "cuda:1",
-                _ => "cpu",
-            }
-            .into(),
+            // auto, cpu and any discovered device id are preserved. The cpu
+            // default is a starting point for a missing row, not a fallback
+            // that rewrites a saved device.
+            device: {
+                let raw = next();
+                if raw.trim().is_empty() {
+                    "cpu".to_owned()
+                } else {
+                    raw.trim().to_owned()
+                }
+            },
             queen: next() == "true",
             quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
             extra: {
@@ -1184,11 +1194,13 @@ fn sequential_mode() -> bool {
 }
 
 fn parallel_encode_slots() -> usize {
-    if sequential_mode() {
+    let extra = Config::load().extra;
+    if crate::overrides::resolve_sequential(&extra).value {
         return 1;
     }
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    if cores >= 4 { 2 } else { 1 }
+    // compute.parallel_encodes is a runtime setting: the default of two is the
+    // starting point, any value >= 1 is honoured, and no ceiling clamps it.
+    crate::overrides::resolve_parallel_encodes(&extra).value as usize
 }
 
 struct EncodePermit;
@@ -1218,12 +1230,100 @@ impl Drop for EncodePermit {
     }
 }
 
+#[cfg(test)]
+fn write_compute_settings(dir: &Path, extra_row: &str) {
+    fs::write(
+        dir.join("settings"),
+        format!(
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\ncpu\nfalse\nnormal\noff\n{extra_row}"
+        ),
+    )
+    .unwrap();
+}
+
 #[test]
 fn parallel_encode_permit_allows_bounded_concurrency() {
+    let _lock = crate::overrides::test_env_lock();
+    crate::overrides::clear_cli_overrides();
+    std::env::remove_var("DISC_SEQUENTIAL");
+    std::env::remove_var("DISC_PARALLEL_ENCODES");
+    let data = crate::overrides::TestDataDir::new("encode-slots");
+
+    // Without a compute.parallel_encodes row the default of two encodes is
+    // the starting point.
+    assert_eq!(parallel_encode_slots(), 2);
+
+    // A saved value above the old cap of two is honoured: the cap is gone.
+    write_compute_settings(&data.path, "compute.parallel_encodes=5\n");
+    assert_eq!(parallel_encode_slots(), 5);
+
+    // Zero cannot mean no encodes: the genuine floor of one applies.
+    write_compute_settings(&data.path, "compute.parallel_encodes=0\n");
+    assert_eq!(parallel_encode_slots(), 1);
+
+    // The permit gate follows the configured count.
+    write_compute_settings(&data.path, "compute.parallel_encodes=5\n");
     let p1 = EncodePermit::acquire();
-    let slots = parallel_encode_slots();
-    assert!(slots >= 1 && slots <= 2);
+    assert_eq!(parallel_encode_slots(), 5);
     drop(p1);
+}
+
+#[cfg(test)]
+mod settings_passthrough_tests {
+    use super::*;
+
+    fn write_settings(dir: &Path, height: &str, device: &str) {
+        // The 16-row base layout: dest, height, auto, eject, hw, detail,
+        // watch, ai, remote, mcp, share, advertise, device, queen, rate, texture.
+        fs::write(
+            dir.join("settings"),
+            format!(
+                "movies\n{height}\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\n{device}\nfalse\nnormal\noff\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn saved_height_and_device_pass_through_unchanged() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-passthrough");
+
+        // A saved 1440p target is a saved choice: the old load silently
+        // overrode anything but 0 or 2160 to 1080.
+        write_settings(&data.path, "1440", "cuda:2");
+        let cfg = Config::load();
+        assert_eq!(cfg.height, 1440);
+        assert_eq!(cfg.device, "cuda:2");
+
+        // auto and any discovered device id are preserved as well.
+        write_settings(&data.path, "2160", "auto");
+        let cfg = Config::load();
+        assert_eq!(cfg.height, 2160);
+        assert_eq!(cfg.device, "auto");
+
+        // The saved values survive a save and load round trip.
+        write_settings(&data.path, "1440", "cuda:2");
+        let saved = Config::load().data();
+        let other = crate::overrides::TestDataDir::new("settings-roundtrip");
+        fs::write(other.path.join("settings"), &saved).unwrap();
+        let cfg = Config::load();
+        assert_eq!(cfg.height, 1440);
+        assert_eq!(cfg.device, "cuda:2");
+    }
+
+    #[test]
+    fn missing_rows_keep_the_0_4_41_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-defaults");
+
+        // A missing or unreadable row falls back to the default starting
+        // point; that is the only place 1080 and cpu come from now.
+        write_settings(&data.path, "not-a-size", "");
+        let cfg = Config::load();
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.device, "cpu");
+    }
 }
 
 #[cfg(test)]

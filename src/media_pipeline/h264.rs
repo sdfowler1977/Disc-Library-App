@@ -468,7 +468,9 @@ impl H264EncoderConfig {
             width,
             height,
             fps: f,
-            bitrate_kbps: bitrate_kbps.max(200),
+            // The configured bitrate passes through: the 200 kbps floor was
+            // artificial and silently rewrote every lower choice.
+            bitrate_kbps,
             max_bitrate_kbps: None,
             rate_control: RateControlMode::Vbr,
             keyframe_interval: f * 2,
@@ -1433,7 +1435,9 @@ impl RateController {
         qp_min: u8,
         qp_max: u8,
     ) -> Self {
-        let kbps = target_bitrate_kbps.max(200);
+        // The configured bitrate passes through: the 200 kbps floor was
+        // artificial and silently rewrote every lower choice.
+        let kbps = target_bitrate_kbps;
         let f = fps.max(1);
         let qmin = qp_min.min(51);
         let qmax = qp_max.clamp(qmin, 51);
@@ -1570,6 +1574,11 @@ pub struct RealH264Encoder {
     pub fps: u32,
     pub config: H264EncoderConfig,
     pub rate_ctrl: RateController,
+    /// The thread count for the multi-reference motion vector tracking.
+    /// compute.threads decides it; the default is the measured core count
+    /// and no ceiling clamps it. The picture geometry bounds it where it
+    /// is used.
+    pub mv_track_threads: usize,
     mb_w: usize,
     mb_h: usize,
     sps_nal: Vec<u8>,
@@ -1641,12 +1650,19 @@ impl RealH264Encoder {
             config.qp_max,
         );
         let keyframe_interval = config.keyframe_interval.max(1);
+        // compute.threads: the configured thread count, or the measured core
+        // count, with no ceiling. The picture geometry bounds it where it is
+        // used.
+        let mv_track_threads =
+            crate::overrides::resolve_compute_threads(&crate::overrides::load_extra_settings())
+                .value as usize;
         Self {
             width: w,
             height: h,
             fps,
             config,
             rate_ctrl,
+            mv_track_threads,
             mb_w,
             mb_h,
             sps_nal,
@@ -1916,7 +1932,9 @@ impl RealH264Encoder {
 
             // Track coded quarter-pel MVs per macroblock for H.264 MV prediction (Section 8.4.1.3)
             let ref1_mvs: Vec<(i32, i32, u32)> = if multi_ref {
-                let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(self.mb_h.max(1));
+                // compute.threads decides the MV tracking thread count; the
+                // picture geometry bounds the number of chunks.
+                let num_threads = self.mv_track_threads.min(self.mb_h.max(1));
                 let rows_per_chunk = self.mb_h.div_ceil(num_threads);
                 let mut out = vec![(0i32, 0i32, u32::MAX); self.mb_w * self.mb_h];
                 let mb_w = self.mb_w;
@@ -6581,5 +6599,59 @@ mod tests {
         assert_eq!(BitratePreset::Normal.bitrate_kbps(2160, false), 32_000);
         assert_eq!(BitratePreset::High.bitrate_kbps(2160, false), 45_000);
         assert_eq!(BitratePreset::Maximum.bitrate_kbps(2160, false), 60_000);
+    }
+
+    #[test]
+    fn encoder_config_bitrate_has_no_silent_floor() {
+        // The old config silently raised any bitrate below 200 kbps to 200.
+        let cfg = H264EncoderConfig::new(640, 480, 30, 50);
+        assert_eq!(cfg.bitrate_kbps, 50);
+        // Any positive bitrate is honoured.
+        let cfg = H264EncoderConfig::new(640, 480, 30, 1);
+        assert_eq!(cfg.bitrate_kbps, 1);
+    }
+
+    #[test]
+    fn rate_controller_has_no_silent_bitrate_floor() {
+        // The rate controller re-applied the same artificial 200 kbps floor.
+        let rc = RateController::with_mode(50, None, 30, RateControlMode::Vbr, 4, 46);
+        assert_eq!(rc.target_bitrate_kbps, 50);
+        let rc = RateController::with_mode(1, None, 30, RateControlMode::Vbr, 4, 46);
+        assert_eq!(rc.target_bitrate_kbps, 1);
+    }
+
+    fn write_compute_settings(dir: &std::path::Path, row: &str) {
+        std::fs::write(
+            dir.join("settings"),
+            format!(
+                "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\ncpu\nfalse\nnormal\noff\n{row}"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mv_track_threads_come_from_compute_threads() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        std::env::remove_var("DISC_COMPUTE_THREADS");
+        let data = crate::overrides::TestDataDir::new("h264-threads");
+
+        // The default is the measured core count; the old cap of eight is gone.
+        let enc = RealH264Encoder::new(640, 480, 30, 4000);
+        assert_eq!(
+            enc.mv_track_threads,
+            crate::overrides::measured_core_count() as usize
+        );
+
+        // A saved value is honoured - including above the old cap of eight.
+        write_compute_settings(&data.path, "compute.threads=32\n");
+        let enc = RealH264Encoder::new(640, 480, 30, 4000);
+        assert_eq!(enc.mv_track_threads, 32);
+
+        // The genuine floor: one thread.
+        write_compute_settings(&data.path, "compute.threads=0\n");
+        let enc = RealH264Encoder::new(640, 480, 30, 4000);
+        assert_eq!(enc.mv_track_threads, 1);
     }
 }

@@ -799,19 +799,23 @@ impl App {
                                     label: "Primary Display — DXGI".into(),
                                     hwnd: 0,
                                 });
-                            let handle = crate::capture::start_capture(&src, out_file, 30)?;
+                            // The capture rate is a runtime setting folded into
+                            // the unified settings file, not a lock: the
+                            // configured rate passes through with no artificial
+                            // ceiling here.
+                            let fps = capture_engine_settings().basic.fps;
+                            let handle = crate::capture::start_capture(&src, out_file, fps)?;
                             self.capture = Some(crate::capture::ActiveCapture::Window(handle));
                             self.status = format!("Capturing {} [{}]...", src.label, src.id);
                         }
                         mode => {
                             let engine_mode = mode.engine_mode().ok_or("This capture mode has no engine mode")?;
-                            let settings = crate::screen_capture::config::EngineSettings::load();
-                            let settings_path = crate::screen_capture::config::EngineSettings::settings_path();
-                            // The first capture writes the settings file so the
-                            // studio choices have a home the user can edit.
-                            if !settings_path.exists() {
-                                let _ = settings.save();
-                            }
+                            // The cap.* capture settings fold into the unified
+                            // settings file; the legacy capture-settings file
+                            // stays read-only and is only read for migration.
+                            let rows = crate::overrides::load_capture_rows();
+                            let settings = capture_engine_settings_from(&rows);
+                            let _ = crate::overrides::save_capture_rows(&rows);
                             let handle = crate::screen_capture::engine::start_capture(
                                 engine_mode,
                                 &settings,
@@ -822,7 +826,7 @@ impl App {
                             self.status = format!(
                                 "{} capture running. Studio settings: {}",
                                 mode.label(),
-                                settings_path.display()
+                                home().join("settings").display()
                             );
                         }
                     }
@@ -1008,5 +1012,166 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// The capture engine settings the product runs with.
+///
+/// The cap.* rows now persist in the unified settings file. When it carries
+/// none, the legacy capture-settings file - read-only - is read for
+/// migration, so an install that saved its choices before the fold keeps
+/// them.
+fn capture_engine_settings() -> crate::screen_capture::config::EngineSettings {
+    capture_engine_settings_from(&crate::overrides::load_capture_rows())
+}
+
+/// Build engine settings from cap.* rows. The parse mirrors the capture
+/// engine's own file format: trimmed keys and values, the same truthy
+/// words, focus names and encoder names. A configured value passes through
+/// unchanged; no artificial ceiling or floor is applied here.
+fn capture_engine_settings_from(
+    rows: &[(String, String)],
+) -> crate::screen_capture::config::EngineSettings {
+    use crate::screen_capture::config::{EncoderPreference, EngineSettings, MonitorFocus};
+    let mut out = EngineSettings::default();
+    for (k, v) in rows {
+        let v = v.trim();
+        match k.trim() {
+            "cap.ai" => out.ai_enabled = capture_row_truthy(v),
+            "cap.basic.auto_start" => out.basic.auto_start = capture_row_truthy(v),
+            "cap.basic.auto_stop" => out.basic.auto_stop = capture_row_truthy(v),
+            "cap.basic.auto_crop" => out.basic.auto_crop = capture_row_truthy(v),
+            "cap.basic.inpaint_overlays" => out.basic.inpaint_overlays = capture_row_truthy(v),
+            "cap.basic.keep_screen_awake" => out.basic.keep_screen_awake = capture_row_truthy(v),
+            "cap.basic.suppress_hotkeys" => out.basic.suppress_hotkeys = capture_row_truthy(v),
+            "cap.basic.focus" => {
+                out.basic.focus = match v.trim() {
+                    "primary" => MonitorFocus::Primary,
+                    other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
+                }
+            }
+            "cap.basic.fps" => out.basic.fps = v.parse().unwrap_or(out.basic.fps),
+            "cap.basic.motion_threshold" => {
+                out.basic.motion_threshold = v.parse().unwrap_or(out.basic.motion_threshold)
+            }
+            "cap.basic.black_luma" => out.basic.black_luma = v.parse().unwrap_or(out.basic.black_luma),
+            "cap.basic.min_area" => {
+                if let Ok(f) = v.parse::<f32>() {
+                    out.basic.min_area_fraction = f;
+                }
+            }
+            "cap.basic.silent_seconds" => {
+                out.basic.silent_seconds = v.parse().unwrap_or(out.basic.silent_seconds)
+            }
+            "cap.basic.max_minutes" => out.basic.max_minutes = v.parse().unwrap_or(out.basic.max_minutes),
+            "cap.basic.upscale" => out.basic.upscale_target = v.parse().ok(),
+            "cap.adv.fps" => out.studio.fps = v.parse().unwrap_or(out.studio.fps),
+            "cap.adv.record" => out.studio.record = capture_row_truthy(v),
+            "cap.adv.endpoint" => out.studio.stream_endpoint = v.to_owned(),
+            "cap.adv.encoder" => {
+                out.studio.encoder = match v.trim() {
+                    "software" => EncoderPreference::Software,
+                    "hardware" => EncoderPreference::Hardware,
+                    _ => EncoderPreference::Auto,
+                }
+            }
+            "cap.adv.video_kbps" => {
+                out.studio.video_bitrate_kbps = v.parse().unwrap_or(out.studio.video_bitrate_kbps)
+            }
+            "cap.adv.audio_kbps" => {
+                out.studio.audio_bitrate_kbps = v.parse().unwrap_or(out.studio.audio_bitrate_kbps)
+            }
+            "cap.adv.output_height" => {
+                out.studio.output_height = v.parse().unwrap_or(out.studio.output_height)
+            }
+            "cap.adv.upscale" => out.studio.upscale_target = v.parse().ok(),
+            "cap.adv.camera_effects" => out.studio.camera_effects = capture_row_truthy(v),
+            "cap.adv.mic_effects" => out.studio.mic_effects = capture_row_truthy(v),
+            "cap.adv.sdi_device" => out.studio.sdi_device = v.to_owned(),
+            "cap.adv.sdi_timecode" => out.studio.sdi_timecode = capture_row_truthy(v),
+            "cap.adv.sdi_key_fill" => out.studio.sdi_key_fill = capture_row_truthy(v),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The truthy words the capture engine's own file format accepts.
+fn capture_row_truthy(v: &str) -> bool {
+    v == "true" || v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
+}
+
+#[cfg(test)]
+mod capture_settings_tests {
+    use crate::screen_capture::config::{EncoderPreference, EngineSettings, MonitorFocus};
+
+    fn row(k: &str, v: &str) -> (String, String) {
+        (k.to_owned(), v.to_owned())
+    }
+
+    #[test]
+    fn default_rows_reproduce_the_default_settings() {
+        let rows = EngineSettings::default().serialize_lines();
+        let rows: Vec<(String, String)> = rows
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+            .collect();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            super::capture_engine_settings_from(&rows),
+            EngineSettings::default()
+        );
+    }
+
+    #[test]
+    fn configured_rows_reach_the_engine_unchanged() {
+        let rows = vec![
+            row("cap.ai", "true"),
+            row("cap.basic.fps", "24"),
+            row("cap.basic.focus", "primary"),
+            row("cap.basic.upscale", "1440"),
+            row("cap.adv.fps", "60"),
+            row("cap.adv.record", "true"),
+            row("cap.adv.encoder", "hardware"),
+            row("cap.adv.video_kbps", "2500"),
+            row("cap.adv.output_height", "2160"),
+        ];
+        let s = super::capture_engine_settings_from(&rows);
+        assert!(s.ai_enabled);
+        assert_eq!(s.basic.fps, 24);
+        assert_eq!(s.basic.focus, MonitorFocus::Primary);
+        assert_eq!(s.basic.upscale_target, Some(1440));
+        assert_eq!(s.studio.fps, 60);
+        assert!(s.studio.record);
+        assert_eq!(s.studio.encoder, EncoderPreference::Hardware);
+        assert_eq!(s.studio.video_bitrate_kbps, 2500);
+        assert_eq!(s.studio.output_height, 2160);
+
+        // The settings round trip back through the engine's own
+        // serialization: every configured row survives the conversion.
+        let text = s.serialize_lines();
+        for (k, v) in [
+            ("cap.ai", "true"),
+            ("cap.basic.fps", "24"),
+            ("cap.basic.focus", "primary"),
+            ("cap.basic.upscale", "1440"),
+            ("cap.adv.fps", "60"),
+            ("cap.adv.record", "true"),
+            ("cap.adv.encoder", "hardware"),
+            ("cap.adv.video_kbps", "2500"),
+            ("cap.adv.output_height", "2160"),
+        ] {
+            assert!(text.contains(&format!("{k}={v}\n")), "missing {k}={v}");
+        }
+    }
+
+    #[test]
+    fn configured_rate_has_no_artificial_ceiling() {
+        // A rate above every old ceiling passes through: the conversion
+        // applies no clamp of its own.
+        let rows = vec![row("cap.basic.fps", "144"), row("cap.adv.fps", "240")];
+        let s = super::capture_engine_settings_from(&rows);
+        assert_eq!(s.basic.fps, 144);
+        assert_eq!(s.studio.fps, 240);
     }
 }

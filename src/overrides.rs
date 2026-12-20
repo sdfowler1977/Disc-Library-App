@@ -1,9 +1,11 @@
 //! Resolvers and settings storage for the 21 environment/config/CLI settings (DL-103).
 //! Precedence is strictly: CLI > env > config file > GUI > default.
-//! Persisted as appended adv.<key>=<value> lines in the existing settings file.
+//! Persisted as appended adv.<key>=<value> lines in the existing settings file, together
+//! with the compute.* rows and the folded cap.* capture rows.
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -206,6 +208,16 @@ pub struct ExtraSettings {
     pub ai_assist: bool,
     // Row 80: Capture automation - start recording automatically when a source is detected
     pub capture_auto_record: bool,
+    // compute.parallel_encodes - how many encodes may run at once. None keeps the default
+    // of two. Any value >= 1 is honoured; no ceiling clamps it.
+    pub parallel_encodes: Option<u32>,
+    // compute.threads - software encoder thread count. None measures the core count.
+    // Any value >= 1 is honoured; no ceiling clamps it.
+    pub threads: Option<u32>,
+    // The cap.* capture rows folded into the unified settings file. Each row keeps its
+    // original line verbatim, so every capture setting round-trips through the one
+    // persistence file and an unknown cap.* row is carried, not dropped.
+    pub capture_rows: Vec<(String, String)>,
 }
 
 impl Default for ExtraSettings {
@@ -247,6 +259,9 @@ impl Default for ExtraSettings {
             capture_encoder_tune: String::new(),
             ai_assist: false,
             capture_auto_record: false,
+            parallel_encodes: None,
+            threads: None,
+            capture_rows: Vec::new(),
         }
     }
 }
@@ -295,7 +310,15 @@ impl ExtraSettings {
                 "adv.capture_encoder_tune" => self.capture_encoder_tune = v.to_owned(),
                 "adv.ai_assist" => self.ai_assist = parse_truthy(v),
                 "adv.capture_auto_record" => self.capture_auto_record = parse_truthy(v),
-                _ => {}
+                "compute.parallel_encodes" => self.parallel_encodes = v.parse::<u32>().ok(),
+                "compute.threads" => self.threads = v.parse::<u32>().ok(),
+                // The cap.* capture rows fold into the unified settings file verbatim; an
+                // unrecognised row is carried, not dropped.
+                _ => {
+                    if k.starts_with("cap.") {
+                        self.capture_rows.push((k.to_owned(), v.to_owned()));
+                    }
+                }
             }
         }
     }
@@ -366,6 +389,18 @@ impl ExtraSettings {
         }
         if self.capture_auto_record {
             out.push_str("adv.capture_auto_record=true\n");
+        }
+        if let Some(n) = self.parallel_encodes {
+            out.push_str(&format!("compute.parallel_encodes={n}\n"));
+        }
+        if let Some(n) = self.threads {
+            out.push_str(&format!("compute.threads={n}\n"));
+        }
+        for (k, v) in &self.capture_rows {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
         }
         out
     }
@@ -595,6 +630,127 @@ pub fn load_extra_settings() -> ExtraSettings {
     let mut ex = ExtraSettings::default();
     ex.load_from_lines(s.lines().skip(16));
     ex
+}
+
+/// The data directory that holds the unified settings file, resolved the way
+/// queue::home resolves it, so the folded cap.* rows sit beside the base rows.
+fn unified_data_dir() -> PathBuf {
+    let mut seed = ExtraSettings::default();
+    if env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(text) = fs::read_to_string(default_data_dir().join("settings")) {
+            seed.load_from_lines(text.lines().skip(16));
+        }
+    }
+    resolve_data_dir(&seed).value
+}
+
+/// The path of the legacy capture-settings file.
+///
+/// The cap.* rows have folded into the unified settings file. The legacy file stays
+/// read-only: its rows are read once for migration into the unified file, and the
+/// product never writes it again.
+pub fn capture_settings_file() -> PathBuf {
+    unified_data_dir().join("capture-settings")
+}
+
+/// The cap.* rows of the unified settings file.
+///
+/// When the unified file carries no cap.* rows, the legacy capture-settings file -
+/// read-only - is read instead, so an install that saved its capture choices before
+/// the fold keeps them.
+pub fn load_capture_rows() -> Vec<(String, String)> {
+    let unified = load_extra_settings().capture_rows;
+    if !unified.is_empty() {
+        return unified;
+    }
+    read_rows(capture_settings_file())
+}
+
+/// The 16 base rows of the unified settings file, in the order the queue settings
+/// load reads them positionally. They are the starting-point defaults: a missing
+/// row falls back to these values on load, so materialising them when the cap.*
+/// rows fold into a data folder that never saved a settings file keeps the
+/// positional base layout intact without rewriting any saved choice.
+fn default_base_rows() -> [&'static str; 16] {
+    [
+        "",
+        "1080",
+        "false",
+        "false",
+        "true",
+        "false",
+        "",
+        "",
+        "false",
+        "false",
+        "false",
+        "false",
+        "cpu",
+        "false",
+        "normal",
+        "off",
+    ]
+}
+
+/// Fold rows into the unified settings file: its cap.* rows are replaced with these and
+/// every other line is kept verbatim. The legacy capture-settings file is never written.
+pub fn save_capture_rows(rows: &[(String, String)]) -> Result<(), String> {
+    let path = unified_data_dir().join("settings");
+    let mut out = String::new();
+    let mut kept = 0usize;
+    if let Ok(text) = fs::read_to_string(&path) {
+        for line in text.lines() {
+            if !line.starts_with("cap.") {
+                out.push_str(line);
+                out.push('\n');
+                kept += 1;
+            }
+        }
+    }
+    if kept == 0 {
+        // Nothing but cap.* rows to keep, or no file at all: a fresh install.
+        // The base layout's default rows come first so the cap.* rows land
+        // after the 16 positional base rows instead of in their place.
+        out = default_base_rows().join("\n");
+        out.push('\n');
+    }
+    for (k, v) in rows {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut f =
+        fs::File::create_new(&tmp).map_err(|e| format!("Could not open {}: {e}", tmp.display()))?;
+    f.write_all(out.as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Could not sync {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &path).map_err(|e| format!("Could not move {}: {e}", tmp.display()))
+}
+
+fn read_rows(path: PathBuf) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                if k.starts_with("cap.") {
+                    out.push((k.to_owned(), v.trim().to_owned()));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn resolve_data_dir(extra: &ExtraSettings) -> Resolved<PathBuf> {
@@ -904,6 +1060,86 @@ pub fn resolve_serve_port(extra: &ExtraSettings) -> Resolved<Option<u16>> {
     }
 }
 
+/// The default number of encodes that may run at once. A starting point, not a ceiling.
+pub const DEFAULT_PARALLEL_ENCODES: u32 = 2;
+
+/// The measured CPU core count. It is the starting point for the software encoder thread
+/// count when compute.threads is not set.
+pub fn measured_core_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().max(1) as u32)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// compute.parallel_encodes - how many encodes may run at once.
+///
+/// Precedence: CLI > env (DISC_PARALLEL_ENCODES) > config > default two. Any value >= 1
+/// is honoured and no ceiling clamps it; an encoder needs at least one slot, so one is
+/// the genuine floor.
+pub fn resolve_parallel_encodes(extra: &ExtraSettings) -> Resolved<u32> {
+    if let Some((flag, val)) = get_cli_override("parallel_encodes") {
+        let value = val.trim().parse::<u32>().unwrap_or(DEFAULT_PARALLEL_ENCODES);
+        return Resolved {
+            value: value.max(1),
+            source: OverrideSource::Cli(flag),
+        };
+    }
+    if let Ok(val) = env::var("DISC_PARALLEL_ENCODES") {
+        if !val.trim().is_empty() {
+            let value = val.trim().parse::<u32>().unwrap_or(DEFAULT_PARALLEL_ENCODES);
+            return Resolved {
+                value: value.max(1),
+                source: OverrideSource::Env("DISC_PARALLEL_ENCODES".to_owned()),
+            };
+        }
+    }
+    if let Some(n) = extra.parallel_encodes {
+        return Resolved {
+            value: n.max(1),
+            source: OverrideSource::Gui,
+        };
+    }
+    Resolved {
+        value: DEFAULT_PARALLEL_ENCODES,
+        source: OverrideSource::Default,
+    }
+}
+
+/// compute.threads - software encoder thread count.
+///
+/// Precedence: CLI > env (DISC_COMPUTE_THREADS) > config > measured core count. Any value
+/// >= 1 is honoured and no ceiling clamps it; an encoder needs at least one thread, so
+/// one is the genuine floor.
+pub fn resolve_compute_threads(extra: &ExtraSettings) -> Resolved<u32> {
+    if let Some((flag, val)) = get_cli_override("compute_threads") {
+        let value = val.trim().parse::<u32>().unwrap_or_else(|_| measured_core_count());
+        return Resolved {
+            value: value.max(1),
+            source: OverrideSource::Cli(flag),
+        };
+    }
+    if let Ok(val) = env::var("DISC_COMPUTE_THREADS") {
+        if !val.trim().is_empty() {
+            let value = val.trim().parse::<u32>().unwrap_or_else(|_| measured_core_count());
+            return Resolved {
+                value: value.max(1),
+                source: OverrideSource::Env("DISC_COMPUTE_THREADS".to_owned()),
+            };
+        }
+    }
+    if let Some(n) = extra.threads {
+        return Resolved {
+            value: n.max(1),
+            source: OverrideSource::Gui,
+        };
+    }
+    Resolved {
+        value: measured_core_count(),
+        source: OverrideSource::Default,
+    }
+}
+
 pub fn resolve_import_source(extra: &ExtraSettings) -> Resolved<String> {
     let cli = get_cli_override("import_source");
     resolve_str(
@@ -1117,6 +1353,12 @@ mod tests {
             capture_encoder_tune: "quality".into(),
             ai_assist: true,
             capture_auto_record: true,
+            parallel_encodes: Some(4),
+            threads: Some(3),
+            capture_rows: vec![
+                ("cap.basic.fps".to_owned(), "24".to_owned()),
+                ("cap.adv.record".to_owned(), "true".to_owned()),
+            ],
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -1261,6 +1503,9 @@ mod tests {
             capture_encoder_tune: "quality".into(),
             ai_assist: true,
             capture_auto_record: true,
+            parallel_encodes: Some(4),
+            threads: Some(3),
+            capture_rows: vec![],
         };
 
         // CLI overrides win over GUI & env for every key
@@ -1632,5 +1877,187 @@ mod tests {
         gui.sequential = false;
         assert_eq!(resolve_sequential(&gui).source, OverrideSource::Default);
         clear_cli_overrides();
+    }
+
+    #[test]
+    fn compute_and_capture_rows_round_trip_through_the_unified_file() {
+        let def = ExtraSettings::default();
+        assert_eq!(def.serialize_lines(), "");
+
+        let mut ex = ExtraSettings::default();
+        ex.parallel_encodes = Some(8);
+        ex.threads = Some(64);
+        ex.capture_rows = vec![
+            ("cap.basic.fps".to_owned(), "24".to_owned()),
+            // An unknown cap.* row is carried, not dropped.
+            ("cap.future.setting".to_owned(), "7".to_owned()),
+        ];
+        let text = ex.serialize_lines();
+        assert!(text.contains("compute.parallel_encodes=8\n"));
+        assert!(text.contains("compute.threads=64\n"));
+        assert!(text.contains("cap.basic.fps=24\n"));
+        assert!(text.contains("cap.future.setting=7\n"));
+        let mut loaded = ExtraSettings::default();
+        loaded.load_from_lines(text.lines());
+        assert_eq!(loaded, ex);
+    }
+
+    #[test]
+    fn parallel_encodes_default_floor_and_no_ceiling() {
+        let _lock = super::test_env_lock();
+        let _env = EnvGuard::clear(&["DISC_PARALLEL_ENCODES"]);
+        clear_cli_overrides();
+
+        let ex = ExtraSettings::default();
+        // The default of two is the starting point.
+        let r = resolve_parallel_encodes(&ex);
+        assert_eq!(r.value, DEFAULT_PARALLEL_ENCODES);
+        assert_eq!(r.source, OverrideSource::Default);
+
+        // A saved value above the old cap of two is honoured: no ceiling clamps it.
+        let mut ex = ExtraSettings::default();
+        ex.parallel_encodes = Some(8);
+        let r = resolve_parallel_encodes(&ex);
+        assert_eq!(r.value, 8);
+        assert_eq!(r.source, OverrideSource::Gui);
+
+        // The genuine floor: an encoder needs at least one slot.
+        ex.parallel_encodes = Some(0);
+        assert_eq!(resolve_parallel_encodes(&ex).value, 1);
+
+        // Env beats config, CLI beats env.
+        env::set_var("DISC_PARALLEL_ENCODES", "6");
+        let mut ex = ExtraSettings::default();
+        ex.parallel_encodes = Some(8);
+        let r = resolve_parallel_encodes(&ex);
+        assert_eq!(r.value, 6);
+        assert_eq!(r.source, OverrideSource::Env("DISC_PARALLEL_ENCODES".to_owned()));
+        set_cli_override("parallel_encodes", "--parallel-encodes", "3");
+        let r = resolve_parallel_encodes(&ex);
+        assert_eq!(r.value, 3);
+        assert_eq!(r.source, OverrideSource::Cli("--parallel-encodes".to_owned()));
+        clear_cli_overrides();
+    }
+
+    #[test]
+    fn compute_threads_default_cores_floor_and_no_ceiling() {
+        let _lock = super::test_env_lock();
+        let _env = EnvGuard::clear(&["DISC_COMPUTE_THREADS"]);
+        clear_cli_overrides();
+
+        let cores = measured_core_count();
+        let ex = ExtraSettings::default();
+        // The default is the measured core count.
+        let r = resolve_compute_threads(&ex);
+        assert_eq!(r.value, cores);
+        assert_eq!(r.source, OverrideSource::Default);
+
+        // A saved value above the old cap of eight is honoured: no ceiling clamps it.
+        let mut ex = ExtraSettings::default();
+        ex.threads = Some(64);
+        assert_eq!(resolve_compute_threads(&ex).value, 64);
+
+        // The genuine floor: an encoder needs at least one thread.
+        ex.threads = Some(0);
+        assert_eq!(resolve_compute_threads(&ex).value, 1);
+
+        // Env beats config, CLI beats env.
+        env::set_var("DISC_COMPUTE_THREADS", "4");
+        let mut ex = ExtraSettings::default();
+        ex.threads = Some(64);
+        let r = resolve_compute_threads(&ex);
+        assert_eq!(r.value, 4);
+        assert_eq!(r.source, OverrideSource::Env("DISC_COMPUTE_THREADS".to_owned()));
+        set_cli_override("compute_threads", "--compute-threads", "2");
+        let r = resolve_compute_threads(&ex);
+        assert_eq!(r.value, 2);
+        assert_eq!(r.source, OverrideSource::Cli("--compute-threads".to_owned()));
+        clear_cli_overrides();
+    }
+
+    #[test]
+    fn legacy_capture_settings_migrate_and_stay_read_only() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("capture-fold");
+
+        // A pre-fold install: the capture choices live in the legacy file.
+        let legacy = "cap.basic.fps=24\ncap.adv.record=false\ncap.adv.video_kbps=4000\n";
+        fs::write(data.path.join("capture-settings"), legacy).unwrap();
+
+        // The unified file carries no cap.* rows yet: the legacy rows are read
+        // for migration, read-only.
+        let rows = load_capture_rows();
+        assert_eq!(
+            rows,
+            vec![
+                ("cap.basic.fps".to_owned(), "24".to_owned()),
+                ("cap.adv.record".to_owned(), "false".to_owned()),
+                ("cap.adv.video_kbps".to_owned(), "4000".to_owned()),
+            ]
+        );
+
+        // Fold the rows into the unified settings file; the base rows and the
+        // advanced rows stay verbatim.
+        fs::write(
+            data.path.join("settings"),
+            "movies\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\ncpu\nfalse\nnormal\noff\nadv.sequential=true\n",
+        )
+        .unwrap();
+        save_capture_rows(&rows).unwrap();
+        let text = fs::read_to_string(data.path.join("settings")).unwrap();
+        assert!(text.contains("movies\n"));
+        assert!(text.contains("adv.sequential=true\n"));
+        assert!(text.contains("cap.basic.fps=24\n"));
+        assert_eq!(load_capture_rows(), rows);
+
+        // The legacy file was never written: it still holds only its original rows.
+        assert_eq!(
+            fs::read_to_string(data.path.join("capture-settings")).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn a_fresh_install_keeps_the_base_layout_when_the_cap_rows_fold() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("capture-fresh");
+
+        // A pre-fold install whose capture choices exist only in the legacy file,
+        // and which never saved a unified settings file.
+        let legacy = "cap.basic.fps=24\n";
+        fs::write(data.path.join("capture-settings"), legacy).unwrap();
+        let rows = load_capture_rows();
+        assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "24".to_owned())]);
+
+        // Folding materialises the base layout's default rows first, so the
+        // cap.* row lands after the 16 positional base rows instead of in
+        // their place: a positional load still sees the base defaults.
+        save_capture_rows(&rows).unwrap();
+        let text = fs::read_to_string(data.path.join("settings")).unwrap();
+        assert_eq!(
+            text,
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\ncpu\nfalse\nnormal\noff\ncap.basic.fps=24\n"
+        );
+
+        // The migrated choice survives, and the legacy file was never written.
+        assert_eq!(load_capture_rows(), rows);
+        assert_eq!(
+            fs::read_to_string(data.path.join("capture-settings")).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn unified_capture_rows_win_over_the_legacy_file() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("capture-unified");
+        fs::write(data.path.join("capture-settings"), "cap.basic.fps=24\n").unwrap();
+        fs::write(
+            data.path.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\nfalse\nfalse\nfalse\ncpu\nfalse\nnormal\noff\ncap.basic.fps=60\n",
+        )
+        .unwrap();
+        let rows = load_capture_rows();
+        assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "60".to_owned())]);
     }
 }
