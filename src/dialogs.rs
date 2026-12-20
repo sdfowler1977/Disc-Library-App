@@ -24,7 +24,7 @@ impl App {
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
-            548
+            660
         } else if self.page == Page::Capture {
             540
         } else {
@@ -335,6 +335,118 @@ impl App {
             );
             self.btn(c, x + 390, t + 464, 108, 41, "preview", "Replay", 0);
             self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
+            // The sound the preview carries and the captions it shows. The
+            // window edits the sound with the same code the command line
+            // uses, and the curve and the loudness come from the settings.
+            // The commands it runs are the commands the widget declaration
+            // carries, and the title it shows is the title the declaration
+            // states.
+            let row = t + 548;
+            c.line(x, row, x + s, row, 1., LINE);
+            c.txt(
+                x,
+                row + 8,
+                380,
+                crate::dazzle_sound_widgets::sound_captions_title(),
+                13,
+                false,
+                MUTED,
+            );
+            match self.viewport.sound() {
+                Some(sound) => {
+                    let name = sound
+                        .path()
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let loudest = sound
+                        .peaks()
+                        .iter()
+                        .map(|peak| peak.peak_dbfs)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    c.txt(
+                        x,
+                        row + 32,
+                        380,
+                        &format!(
+                            "Sound  {}  ·  {} Hz  ·  {} ch  ·  {:.1} s  ·  peak {:.1} dBFS",
+                            name,
+                            sound.sample_rate(),
+                            sound.channels(),
+                            sound.duration_ms() as f64 / 1000.,
+                            loudest
+                        ),
+                        14,
+                        false,
+                        SOFT,
+                    );
+                    let curve = crate::feature_settings::Sources::load().text(
+                        crate::settings_registry::AUDIO_FADE_CURVE_KEY,
+                        None,
+                    );
+                    self.btn(
+                        c,
+                        x + 400,
+                        row + 8,
+                        116,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_FADE_CURVE_COMMAND,
+                        &format!("Fade: {}", curve.value),
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + 522,
+                        row + 8,
+                        118,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_FADE_COMMAND,
+                        "Fade sound",
+                        0,
+                    );
+                    self.btn(
+                        c,
+                        x + 400,
+                        row + 48,
+                        118,
+                        36,
+                        crate::dazzle_sound_widgets::SOUND_NORMALIZE_COMMAND,
+                        "Normalise sound",
+                        0,
+                    );
+                }
+                None => {
+                    c.txt(
+                        x,
+                        row + 32,
+                        380,
+                        "No sound file sits beside the media.",
+                        14,
+                        false,
+                        MUTED,
+                    );
+                }
+            }
+            if let Some(captions) = self.viewport.captions() {
+                let name = captions
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                c.txt(
+                    x,
+                    row + 56,
+                    380,
+                    &format!(
+                        "Captions  {}  ·  {} cues",
+                        name,
+                        captions.cues().len()
+                    ),
+                    13,
+                    false,
+                    MUTED,
+                );
+            }
             return;
         }
         let can = !j.active() && j.phase != "Saved" && j.phase != "Archived";
@@ -963,6 +1075,89 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
+            crate::dazzle_sound_widgets::SOUND_FADE_CURVE_COMMAND => {
+                // The curve the window holds is the one the fades follow.
+                // The choice is kept beside the settings file, so the command
+                // line reads it as well.
+                let names = ["linear", "equal-power", "exponential", "s-curve"];
+                let current = crate::feature_settings::Sources::load()
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None)
+                    .value;
+                let next = match names.iter().position(|name| *name == current) {
+                    Some(index) => names[(index + 1) % names.len()],
+                    None => names[0],
+                };
+                crate::feature_settings::save_gui_choice(
+                    crate::settings_registry::AUDIO_FADE_CURVE_KEY,
+                    next,
+                )?;
+                self.status = format!("The fades follow the {next} curve.");
+            }
+            crate::dazzle_sound_widgets::SOUND_FADE_COMMAND => {
+                let sound = self
+                    .viewport
+                    .sound()
+                    .map(|sound| sound.path().to_path_buf())
+                    .ok_or("The preview carries no sound to fade.")?;
+                let output = sound.with_extension("faded.wav");
+                // The window names the curve and the lengths of the fades
+                // come from the settings, so the window and the command line
+                // fade the sound the same way.
+                let curve = crate::feature_settings::Sources::load()
+                    .text(crate::settings_registry::AUDIO_FADE_CURVE_KEY, None);
+                let curve = crate::audio_edit_surface::CurveName::parse(&curve.value)?;
+                let request = crate::audio_edit_surface::EditRequest {
+                    input: sound,
+                    output: Some(output.clone()),
+                    fade_curve: Some(curve),
+                    ..Default::default()
+                };
+                let report = self.viewport.edit_sound(&request)?;
+                let name = report
+                    .get("fade_curve")
+                    .and_then(|curve| curve.get("value"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("linear");
+                let length = |slot: &str| {
+                    report
+                        .get("settings")
+                        .and_then(|settings| settings.get(slot))
+                        .and_then(|value| value.get("value"))
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or_default()
+                };
+                self.status = format!(
+                    "The sound was faded over {} ms and {} ms with the {name} curve and written to {}.",
+                    length("fade_in_ms"),
+                    length("fade_out_ms"),
+                    output.display()
+                );
+            }
+            crate::dazzle_sound_widgets::SOUND_NORMALIZE_COMMAND => {
+                let sound = self
+                    .viewport
+                    .sound()
+                    .map(|sound| sound.path().to_path_buf())
+                    .ok_or("The preview carries no sound to normalise.")?;
+                let output = sound.with_extension("loud.wav");
+                let request = crate::audio_edit_surface::EditRequest {
+                    input: sound,
+                    output: Some(output.clone()),
+                    normalize_loudness: true,
+                    ..Default::default()
+                };
+                let report = self.viewport.edit_sound(&request)?;
+                let target = report
+                    .get("settings")
+                    .and_then(|settings| settings.get("loudness_target_lufs"))
+                    .and_then(|value| value.get("value"))
+                    .and_then(|value| value.as_f64())
+                    .unwrap_or_default();
+                self.status = format!(
+                    "The sound was brought to {target} LUFS and written to {}.",
+                    output.display()
+                );
+            }
             "pause" => self.paused = !self.paused,
             "copy" => {
                 let j = &self.jobs[ii];

@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -74,6 +75,16 @@ pub fn number(a: &V, k: &str) -> R<u64> {
     a[k].as_u64()
         .ok_or_else(|| format!("Provide an unsigned {k}"))
 }
+/// The arguments of a served call, as a map the handlers read.
+pub fn arguments(a: &V) -> BTreeMap<String, V> {
+    a.as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 pub fn digest(p: &Path) -> R<String> {
     let mut f = File::open(p).s()?;
     let mut h = Sha256::new();
@@ -98,6 +109,11 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
         let k = k.trim_end_matches('?');
         props[k] = match kind {
             "n" => json!({"type":"integer","minimum":0}),
+            // A signed count and a measured value carry no lower bound the
+            // program invented: a shift may move earlier and a level may sit
+            // below zero decibels.
+            "i" => json!({"type":"integer"}),
+            "f" => json!({"type":"number"}),
             "b" => json!({"type":"boolean"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
@@ -253,7 +269,13 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
-            Some("integer") => v.is_u64(),
+            // A bound the tool declares is enforced; a tool that accepts a
+            // signed count declares no bound and takes either sign.
+            Some("integer") => match d.get("minimum") {
+                Some(m) => v.as_u64().is_some_and(|n| n >= m.as_u64().unwrap_or(0)),
+                None => v.is_i64() || v.is_u64(),
+            },
+            Some("number") => v.is_number(),
             Some("boolean") => v.is_boolean(),
             _ => false,
         };

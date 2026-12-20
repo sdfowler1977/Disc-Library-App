@@ -6,6 +6,8 @@ mod ai_providers;
 mod unified_pipeline;
 #[allow(dead_code)]
 mod audio_mastering;
+mod audio_edit_surface;
+mod audio_waveform_editor;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
@@ -18,6 +20,7 @@ mod capture;
 mod screen_capture;
 mod replay_buffer;
 #[allow(dead_code)] mod dazzle_drive_widgets;
+mod dazzle_sound_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
@@ -41,6 +44,8 @@ mod scene_qc;
 mod smart_crop;
 mod series;
 mod subtitles_chapters;
+mod captions_engine;
+mod captions_surface;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
@@ -72,6 +77,8 @@ mod reliability;
 #[allow(dead_code)] mod memory_budget;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
+mod feature_settings;
+pub mod settings_registry;
 #[allow(dead_code)] mod network_delivery;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
@@ -183,6 +190,26 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {
         match subtitles_chapters::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--audio-edit") {
+        match audio_edit_surface::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--captions") {
+        match captions_surface::cli(&a) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

@@ -430,6 +430,30 @@ impl App {
         // the tone map it needs before the first picture arrives.
         self.viewport
             .set_display_settings(crate::dazzle_viewport::surface_settings());
+        // The captions and the sound that sit beside the media are read with
+        // the product's own readers, so the preview shows what they carry.
+        // The media is asked for its own captions when no caption file sits
+        // beside it.
+        let sidecar = |stem: &std::path::Path, extension: &str| -> Option<PathBuf> {
+            let path = stem.with_extension(extension);
+            path.exists().then_some(path)
+        };
+        let mut captions_loaded = false;
+        for extension in ["srt", "vtt", "ass"] {
+            if let Some(path) = sidecar(&path, extension) {
+                captions_loaded = self.viewport.load_captions(&path).is_ok();
+                break;
+            }
+        }
+        if !captions_loaded {
+            let _ = self.viewport.load_media_captions(&path);
+        }
+        for extension in ["wav"] {
+            if let Some(sound) = sidecar(&path, extension) {
+                let _ = self.viewport.load_sound(&sound);
+                break;
+            }
+        }
         if let Ok(profile) = crate::media_pipeline::profile::profile(&path) {
             if let Some(source) = crate::unified_pipeline::source_picture_settings(&profile) {
                 self.viewport.set_source_settings(source);

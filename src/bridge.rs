@@ -1203,7 +1203,12 @@ impl App for Desktop {
  tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
- tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("audio_edit","Carry out an edit on a sound file and write the result: trim, split, join, fades, gain, normalisation, silence removal and a ringtone cut. The source is read with the product's own reader. A region is written as start_ms:end_ms and a selection as segment:start_ms:end_ms.","input output? input_format?:wave|pcm16|pcm24|pcmfloat input_rate?:n input_channels?:n output_format?:wave16|wave24|wave32|wavefloat|raw|raw16|raw24|rawfloat|container|containeraac trim_start_ms?:n trim_end_ms?:n split_ms?:n join?:b select? select_all?:n clear_selection?:b extract_selection?:b remove_selection?:b paste? insert_at_ms?:n fade_in_ms?:n fade_out_ms?:n fade_curve?:linear|equal-power|exponential|s-curve gain_db?:f remove_dc?:b normalize_peak_dbfs?:f normalize_true_peak_dbfs?:f normalize_loudness_lufs?:f normalize_loudness?:b normalize_rms_dbfs?:f remove_silence?:b silence_threshold_dbfs?:f silence_minimum_ms?:f silence_margin_ms?:f undo?:b redo?:b measure?:b measure_region? sound_regions? kept_regions? peaks? peak_buckets?:n ringtone_ms?:n ringtone_start_ms?:n mpeg_frames?:b audio_frames? audio_rate?:n audio_channels?:n container_bytes?:b"),
+ tool("audio_measure","Measure a sound file: the integrated loudness, the momentary and short-term loudness, the true peak, the sample peak and the average level. A region is written as start_ms:end_ms.","input input_format?:wave|pcm16|pcm24|pcmfloat input_rate?:n input_channels?:n measure_region?"),
+ tool("audio_peaks","Export the peak envelope of a sound file as a list of buckets, each carrying the loudest sample and the average level.","input peaks peak_buckets?:n input_format?:wave|pcm16|pcm24|pcmfloat input_rate?:n input_channels?:n"),
+ tool("captions_convert","Read a caption file, move or conform the timings and write the captions in another format. The layout pass measures every cue against the safe area. A shift may be negative to move the cues earlier. A conform without a rate and a layout without a frame take the rate and the layout the settings hold.","input output? format?:srt|vtt|ass shift_ms?:i from_rate? to_rate? conform?:b overlap?:trim|merge|drop layout? layout_pass?:b style?"),
+ tool("captions_extract","Read the closed captions out of a media file and write them as caption cues. The analog field and the digital service blocks are both read.","media output? format?:srt|vtt|ass extract?:eia608|dtvcc channel?:n service?:n")
  ]
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1400,6 +1405,11 @@ impl App for Desktop {
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
+            "audio_edit" => crate::audio_edit_surface::rpc(x),
+            "audio_measure" => crate::audio_edit_surface::rpc_measure(x),
+            "audio_peaks" => crate::audio_edit_surface::rpc_peaks(x),
+            "captions_convert" => crate::captions_surface::rpc(x),
+            "captions_extract" => crate::captions_surface::rpc_extract(x),
             _ => Err("Unknown action".into()),
         }
     }

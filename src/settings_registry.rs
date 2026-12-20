@@ -639,6 +639,33 @@ pub const MODE_KEY: &str = "capture.mode";
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
 
+/// The key the fade curve is stored under.
+pub const AUDIO_FADE_CURVE_KEY: &str = "audio.fade_curve";
+
+/// The key the length of the fade a sound edit opens with is stored under.
+pub const AUDIO_FADE_IN_KEY: &str = "audio.fade_in_ms";
+
+/// The key the length of the fade a sound edit closes with is stored under.
+pub const AUDIO_FADE_OUT_KEY: &str = "audio.fade_out_ms";
+
+/// The key the loudness target is stored under.
+pub const AUDIO_LOUDNESS_TARGET_KEY: &str = "audio.loudness_target_lufs";
+
+/// The key the silence threshold is stored under.
+pub const AUDIO_SILENCE_THRESHOLD_KEY: &str = "audio.silence_threshold_dbfs";
+
+/// The key the shortest silence is stored under.
+pub const AUDIO_SILENCE_MINIMUM_KEY: &str = "audio.silence_minimum_ms";
+
+/// The key the caption format is stored under.
+pub const CAPTIONS_FORMAT_KEY: &str = "captions.format";
+
+/// The key the caption frame rate is stored under.
+pub const CAPTIONS_FRAME_RATE_KEY: &str = "captions.frame_rate";
+
+/// The key the caption layout is stored under.
+pub const CAPTIONS_LAYOUT_KEY: &str = "captions.layout";
+
 /// The name the earlier builds saved for the professional mode.
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
 
@@ -1426,6 +1453,100 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Rule::Text,
             BOTH_MODES,
             2,
+        ),
+        // The sound editor. The curve a fade follows, the loudness an edit
+        // normalises to and the level below which a passage counts as silence.
+        descriptor(
+            AUDIO_FADE_CURVE_KEY,
+            "Fade curve",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("linear".to_owned()),
+            Rule::Choice(&["linear", "equal-power", "exponential", "s-curve"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            AUDIO_FADE_IN_KEY,
+            "Fade in",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(250),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            AUDIO_FADE_OUT_KEY,
+            "Fade out",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(250),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            AUDIO_LOUDNESS_TARGET_KEY,
+            "Loudness target",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-23.0),
+            Rule::SoundLevel,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            AUDIO_SILENCE_THRESHOLD_KEY,
+            "Silence threshold",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-50.0),
+            Rule::SoundLevel,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            AUDIO_SILENCE_MINIMUM_KEY,
+            "Shortest silence",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(500),
+            Rule::NonNegative,
+            BOTH_MODES,
+            3,
+        ),
+        // The caption surface. The format a conversion writes, the rate the
+        // cues are timed on and the frame the layout pass measures them in.
+        descriptor(
+            CAPTIONS_FORMAT_KEY,
+            "Caption format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("srt".to_owned()),
+            Rule::Choice(&["srt", "vtt", "ass"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            CAPTIONS_FRAME_RATE_KEY,
+            "Caption frame rate",
+            ValueType::Text,
+            Unit::FramesPerSecond,
+            SettingValue::Text("25".to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            CAPTIONS_LAYOUT_KEY,
+            "Caption layout",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("1920x1080:96:54:48:0.5:1.2:0".to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            3,
         ),
     ]
 }
