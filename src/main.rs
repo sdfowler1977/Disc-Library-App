@@ -85,6 +85,7 @@ mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 #[allow(dead_code)] mod denoise_grain;
 mod grain_dither;
+#[allow(dead_code)] mod timeline_edl;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
