@@ -245,6 +245,42 @@ fn free_port() -> u16 {
     port
 }
 
+/// Ask the surface once with this run's key. The program this run started
+/// accepts it; a foreign program that holds the port denies it.
+fn answers_with_key(port: u16, key: &str) -> bool {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {},
+    })
+    .to_string();
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {key}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {length}\r\n\
+         Connection: close\r\n\r\n",
+        length = body.len(),
+    );
+    if stream.write_all(head.as_bytes()).is_err()
+        || stream.write_all(body.as_bytes()).is_err()
+        || stream.flush().is_err()
+    {
+        return false;
+    }
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    !String::from_utf8_lossy(&raw).contains("Access denied")
+}
+
 /// The served program, stopped when the test ends.
 struct Server {
     child: Child,
@@ -261,31 +297,43 @@ impl Drop for Server {
 
 impl Server {
     /// Start the served program and wait for it to answer.
+    ///
+    /// A full test load can leave another server holding the port this run
+    /// picked, so the surface is trusted only once it answers with this run's
+    /// own key; a foreign answer sends the run back for a fresh port.
     fn start(data: &Path) -> Server {
-        let port = free_port();
-        let child = Command::new(BINARY)
-            .arg("--serve")
-            .arg(port.to_string())
-            .env("DISC_LIBRARY_DATA", data)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the served program starts");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                ready = true;
-                break;
+        for _ in 0..4 {
+            let port = free_port();
+            let mut child = Command::new(BINARY)
+                .arg("--serve")
+                .arg(port.to_string())
+                .env("DISC_LIBRARY_DATA", data)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the served program starts");
+            let key_path = data.join("harness-v2.key");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                if key_path.exists() && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(ready, "the served program answers on its port");
+            let key = fs::read_to_string(&key_path)
+                .expect("the key of the served surface is written")
+                .trim()
+                .to_owned();
+            if answers_with_key(port, &key) {
+                return Server { child, port, key };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        assert!(ready, "the served program answers on its port");
-        let key = fs::read_to_string(data.join("harness-v2.key"))
-            .expect("the key of the served surface is written")
-            .trim()
-            .to_owned();
-        Server { child, port, key }
+        panic!("the served program answers on its port with its own key");
     }
 
     /// Ask the served program something, the way a client does.
