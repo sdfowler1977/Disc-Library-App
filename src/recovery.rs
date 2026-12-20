@@ -1254,7 +1254,7 @@ mod tests {
 // Read-only, opt-in discovery. No files, paths, prompts or movie data travel
 // through the search connection. Returned links are never fetched or executed.
 fn scene_candidates(peer: &crate::net::Client, info: &Value) -> R<Value> {
-    let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":env!("CARGO_PKG_VERSION")},"capabilities":{}}))?;
+    let hello=peer.rpc("initialize",json!({"protocolVersion":"2025-03-26","clientInfo":{"name":"Disc Library","version":crate::net::VERSION},"capabilities":{}}))?;
     if hello["capabilities"]["tools"].is_null() {
         return Err("Search peer has no tools".into());
     }

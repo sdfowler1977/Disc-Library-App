@@ -23,12 +23,9 @@ use crate::disc::R;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc,
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -321,7 +318,7 @@ impl Provider {
         self.capabilities.contains(&need)
     }
 
-    /// A peer reached through a local program is local by definition.
+    /// A peer on the local endpoint is local by definition.
     pub fn local(&self) -> bool {
         match &self.endpoint {
             Endpoint::Stdio { .. } => true,
@@ -881,116 +878,44 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
     Ok(raw[offset..].to_vec())
 }
 
-/// Local program transport. The program is a user-configured peer; it is
-/// started for one session and reused for later requests.
-pub struct StdioTransport {
-    session: std::sync::Mutex<Option<Session>>,
-}
-
-struct Session {
-    child: Child,
-    stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
-    id: u64,
-}
+/// Local peer transport. The product starts no program: the local peer is
+/// answered in process by the product's own engine — the same engine that
+/// answers a network MCP client. The envelope a peer sends is the same
+/// JSON-RPC request the product's own MCP endpoint answers, so a local peer
+/// needs no program, no pipes and no child process.
+pub struct StdioTransport;
 
 impl Default for StdioTransport {
     fn default() -> Self {
-        Self {
-            session: std::sync::Mutex::new(None),
-        }
+        Self
     }
 }
 
 impl StdioTransport {
     pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl Drop for StdioTransport {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.session.lock() {
-            if let Some(mut session) = guard.take() {
-                let _ = session.child.kill();
-                let _ = session.child.wait();
-            }
-        }
+        Self
     }
 }
 
 impl Transport for StdioTransport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
-        let (program, args) = match &provider.endpoint {
-            Endpoint::Stdio { program, args } => (program.clone(), args.clone()),
+        let program = match &provider.endpoint {
+            Endpoint::Stdio { program, .. } => program.as_str(),
             Endpoint::Http { .. } => {
                 return Err("This peer is reached over the network".into())
             }
         };
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| "The peer session is poisoned")?;
-        if guard.is_none() {
-            let mut child = Command::new(&program)
-                .args(&args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Cannot start the peer: {e}"))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or("The peer has no input channel")?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or("The peer has no output channel")?;
-            *guard = Some(Session {
-                child,
-                stdin,
-                reader: BufReader::new(stdout),
-                id: 0,
-            });
-        }
-        let session = guard.as_mut().expect("The peer session was started");
-        session.id += 1;
-        let id = session.id;
-        let mut envelope = request
+        let envelope = request
             .envelope
             .clone()
             .ok_or("This peer needs a request envelope")?;
-        envelope["id"] = json!(id);
-        let line = format!("{envelope}\n");
-        session
-            .stdin
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("The peer closed its input: {e}"))?;
-        session
-            .stdin
-            .flush()
-            .map_err(|e| format!("The peer closed its input: {e}"))?;
-        let (tx, rx) = mpsc::channel();
-        let reader = &mut session.reader;
-        let outcome = thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut line = String::new();
-                let read = reader.read_line(&mut line).unwrap_or(0);
-                let _ = tx.send((read, line));
-            });
-            rx.recv_timeout(PEER_TIMEOUT)
-        });
-        match outcome {
-            Ok((read, line)) => {
-                if read == 0 {
-                    Err("The peer did not answer".to_owned())
-                } else {
-                    Ok(line.into_bytes())
-                }
-            }
-            Err(_) => Err("The peer did not answer in time".to_owned()),
-        }
+        crate::net::in_process(&envelope)
+            .map(|answer| answer.to_string().into_bytes())
+            .ok_or_else(|| {
+                format!(
+                    "The product's engine is not running to answer the local peer {program}"
+                )
+            })
     }
 }
 
@@ -1613,6 +1538,7 @@ pub fn config_path(app: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use std::net::{Shutdown, TcpListener};
 
     fn provider(id: &str, kind: ProviderKind, url: &str, caps: &[Capability]) -> Provider {
