@@ -113,7 +113,9 @@ impl AacEncoder {
         Self {
             sample_rate: if cfg.sample_rate == 0 { 48_000 } else { cfg.sample_rate },
             channels: ch,
-            bitrate_kbps: cfg.bitrate_kbps.max(64),
+            // The configured bitrate passes through: the 64 kbps floor was
+            // artificial and silently rewrote every lower choice.
+            bitrate_kbps: cfg.bitrate_kbps,
         }
     }
 
@@ -168,5 +170,29 @@ impl AacEncoder {
             frame_idx += 1;
         }
         frames
+    }
+}
+
+#[cfg(test)]
+mod bitrate_floor_tests {
+    use super::AacEncoder;
+    use super::AacEncoderConfig;
+
+    #[test]
+    fn configured_bitrate_has_no_silent_floor() {
+        // The old config silently raised any bitrate below 64 kbps to 64.
+        let enc = AacEncoder::with_config(AacEncoderConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 32,
+        });
+        assert_eq!(enc.bitrate_kbps, 32);
+        // Any positive bitrate is honoured.
+        let enc = AacEncoder::with_config(AacEncoderConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 1,
+        });
+        assert_eq!(enc.bitrate_kbps, 1);
     }
 }
