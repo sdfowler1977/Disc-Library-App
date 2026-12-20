@@ -253,6 +253,24 @@ pub struct ExtraSettings {
     pub capture_audio_channels: String,
     // Row 93: Runtime capture - default audio track bitrate in kbps
     pub capture_audio_bitrate_kbps: String,
+    // Row 94: The fade curve a sound edit uses when the command line does not name one.
+    pub audio_fade_curve: String,
+    // Row 95: The length of the fade a sound edit opens with, in milliseconds.
+    pub audio_fade_in_ms: String,
+    // Row 96: The length of the fade a sound edit closes with, in milliseconds.
+    pub audio_fade_out_ms: String,
+    // Row 97: The loudness a sound edit normalises to when the command line does not name one.
+    pub audio_loudness_target_lufs: String,
+    // Row 98: The level below which a passage counts as silence.
+    pub audio_silence_threshold_dbfs: String,
+    // Row 99: The shortest passage that counts as silence, in milliseconds.
+    pub audio_silence_minimum_ms: String,
+    // Row 100: The format a caption conversion writes when the command line does not name one.
+    pub captions_format: String,
+    // Row 101: The frame rate the captions are timed on when the command line does not name one.
+    pub captions_frame_rate: String,
+    // Row 102: The layout a caption pass measures the cues against.
+    pub captions_layout: String,
 }
 
 impl Default for ExtraSettings {
@@ -316,6 +334,15 @@ impl Default for ExtraSettings {
             capture_audio_hz: String::new(),
             capture_audio_channels: String::new(),
             capture_audio_bitrate_kbps: String::new(),
+            audio_fade_curve: String::new(),
+            audio_fade_in_ms: String::new(),
+            audio_fade_out_ms: String::new(),
+            audio_loudness_target_lufs: String::new(),
+            audio_silence_threshold_dbfs: String::new(),
+            audio_silence_minimum_ms: String::new(),
+            captions_format: String::new(),
+            captions_frame_rate: String::new(),
+            captions_layout: String::new(),
         }
     }
 }
@@ -394,6 +421,15 @@ impl ExtraSettings {
                 "adv.capture_audio_bitrate_kbps" => self.capture_audio_bitrate_kbps = v.to_owned(),
                 "compute.parallel_encodes" => self.parallel_encodes = v.parse::<u32>().ok(),
                 "compute.threads" => self.threads = v.parse::<u32>().ok(),
+                "audio.fade_curve" => self.audio_fade_curve = v.to_owned(),
+                "audio.fade_in_ms" => self.audio_fade_in_ms = v.to_owned(),
+                "audio.fade_out_ms" => self.audio_fade_out_ms = v.to_owned(),
+                "audio.loudness_target_lufs" => self.audio_loudness_target_lufs = v.to_owned(),
+                "audio.silence_threshold_dbfs" => self.audio_silence_threshold_dbfs = v.to_owned(),
+                "audio.silence_minimum_ms" => self.audio_silence_minimum_ms = v.to_owned(),
+                "captions.format" => self.captions_format = v.to_owned(),
+                "captions.frame_rate" => self.captions_frame_rate = v.to_owned(),
+                "captions.layout" => self.captions_layout = v.to_owned(),
                 // The cap.* capture rows fold into the unified settings file verbatim; an
                 // unrecognised row is carried, not dropped.
                 _ => {
@@ -503,6 +539,23 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
         push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
         push_str(&mut out, "adv.capture_audio_bitrate_kbps", &self.capture_audio_bitrate_kbps);
+        push_str(&mut out, "audio.fade_curve", &self.audio_fade_curve);
+        push_str(&mut out, "audio.fade_in_ms", &self.audio_fade_in_ms);
+        push_str(&mut out, "audio.fade_out_ms", &self.audio_fade_out_ms);
+        push_str(
+            &mut out,
+            "audio.loudness_target_lufs",
+            &self.audio_loudness_target_lufs,
+        );
+        push_str(
+            &mut out,
+            "audio.silence_threshold_dbfs",
+            &self.audio_silence_threshold_dbfs,
+        );
+        push_str(&mut out, "audio.silence_minimum_ms", &self.audio_silence_minimum_ms);
+        push_str(&mut out, "captions.format", &self.captions_format);
+        push_str(&mut out, "captions.frame_rate", &self.captions_frame_rate);
+        push_str(&mut out, "captions.layout", &self.captions_layout);
         out
     }
 }
@@ -1614,6 +1667,15 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            audio_fade_curve: "equal_power".into(),
+            audio_fade_in_ms: "250".into(),
+            audio_fade_out_ms: "250".into(),
+            audio_loudness_target_lufs: "-16".into(),
+            audio_silence_threshold_dbfs: "-50".into(),
+            audio_silence_minimum_ms: "250".into(),
+            captions_format: "vtt".into(),
+            captions_frame_rate: "30000/1001".into(),
+            captions_layout: "1920x1080 safe=10%".into(),
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -1795,6 +1857,15 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            audio_fade_curve: "equal_power".into(),
+            audio_fade_in_ms: "250".into(),
+            audio_fade_out_ms: "250".into(),
+            audio_loudness_target_lufs: "-16".into(),
+            audio_silence_threshold_dbfs: "-50".into(),
+            audio_silence_minimum_ms: "250".into(),
+            captions_format: "vtt".into(),
+            captions_frame_rate: "30000/1001".into(),
+            captions_layout: "1920x1080 safe=10%".into(),
         };
 
         // CLI overrides win over GUI & env for every key

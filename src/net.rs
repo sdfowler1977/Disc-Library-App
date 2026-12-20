@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -74,6 +75,9 @@ pub fn number(a: &V, k: &str) -> R<u64> {
     a[k].as_u64()
         .ok_or_else(|| format!("Provide an unsigned {k}"))
 }
+pub fn arguments(a: &V) -> BTreeMap<String, V> {
+    a.as_object().map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+}
 pub fn digest(p: &Path) -> R<String> {
     let mut f = File::open(p).s()?;
     let mut h = Sha256::new();
@@ -98,7 +102,9 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
         let k = k.trim_end_matches('?');
         props[k] = match kind {
             "n" => json!({"type":"integer","minimum":0}),
+            "i" => json!({"type":"integer"}),
             "f" => json!({"type":"number","exclusiveMinimum":0}),
+            "r" => json!({"type":"number"}),
             "b" => json!({"type":"boolean"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
@@ -262,8 +268,17 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
-            Some("integer") => v.is_u64(),
-            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
+            Some("integer") => match d.get("minimum") {
+                Some(m) => v.as_u64().is_some_and(|n| n >= m.as_u64().unwrap_or(0)),
+                None => v.is_i64() || v.is_u64(),
+            },
+            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && d.get("exclusiveMinimum").is_none_or(|m| n > m.as_f64().unwrap_or(0.0))),
+            None if d["type"].as_array().is_some() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
+                Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                Some("number") => v.as_f64().is_some_and(f64::is_finite),
+                Some("boolean") => v.is_boolean(),
+                _ => false,
+            })),
             Some("boolean") => v.is_boolean(),
             _ => false,
         };
@@ -348,7 +363,8 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
-        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process"
+        | "settings.describe" | "settings.get" | "settings.set" => {
             match command(a, b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),

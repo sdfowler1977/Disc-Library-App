@@ -309,7 +309,7 @@ fn stream_deck_rpc_harness() {
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // Shared, product, studio and picture tools plus registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + 5 + 3 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -357,9 +357,26 @@ fn stream_deck_rpc_harness() {
         "studio_export",
         "playbook_run",
         "studio_events",
+        "audio_edit",
+        "audio_measure",
+        "audio_peaks",
+        "captions_convert",
+        "captions_extract",
+        "settings.describe",
+        "settings.get",
+        "settings.set",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
+    let property = |tool_name: &str, field: &str| {
+        tools.iter().find(|entry| entry["name"] == tool_name).unwrap()["inputSchema"]["properties"][field].clone()
+    };
+    assert_eq!(property("captions_convert", "shift_ms")["type"], "integer");
+    assert!(property("captions_convert", "shift_ms").get("minimum").is_none());
+    assert_eq!(property("audio_edit", "gain_db")["type"], "number");
+    assert!(property("audio_edit", "gain_db").get("exclusiveMinimum").is_none());
+    assert!(property("captions_convert", "format")["enum"].as_array().unwrap().contains(&json!("ttml")));
+    assert_eq!(property("settings.set", "value")["type"], json!(["string", "number"]));
 
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}));
     assert_eq!(status, 200);
@@ -376,6 +393,48 @@ fn stream_deck_rpc_harness() {
     assert_eq!(raw, b"Access denied".to_vec());
     let (status, _value) = server.post(true, &json!({"jsonrpc":"2.0","id":5,"method":"ping"}));
     assert_eq!(status, 200, "the ping is answered");
+
+    // Feature settings share the CLI Studio document. An older UI choice
+    // remains a read fallback until a new choice is saved there.
+    fs::write(server.data.join("settings-registry.json"),
+        json!({"overrides":{"audio.fade_curve":"exponential"}}).to_string()).unwrap();
+    let legacy = server.ok("settings.get", json!({"key":"audio.fade_curve"}));
+    assert_eq!(legacy["value"], "exponential");
+    let described = server.ok("settings.describe", json!({}));
+    assert_eq!(described.as_array().unwrap().len(), 9);
+    let (direct_status, direct) = server.post(true, &json!({"jsonrpc":"2.0","id":51,"method":"settings.describe","params":{}}));
+    assert_eq!(direct_status, 200);
+    assert_eq!(direct["result"].as_array().unwrap().len(), 9);
+    let saved = server.ok("settings.set", json!({"key":"captions.format","value":"vtt"}));
+    assert_eq!(saved["value"], "vtt");
+    let document: V = serde_json::from_slice(&fs::read(server.data.join("studio.json")).unwrap()).unwrap();
+    assert_eq!(document["overrides"]["captions.format"], "vtt");
+    assert_eq!(document["overrides"]["studio.audio_tracks"], 8);
+    let cli = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--settings-get").arg("captions.format")
+        .env("DISC_LIBRARY_DATA", &server.data).output().unwrap();
+    assert!(cli.status.success(), "CLI settings read: {}", String::from_utf8_lossy(&cli.stderr));
+    let cli_value: V = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli_value["value"], "vtt");
+    fs::write(server.data.join("captions.srt"), "1\n00:00:01,000 --> 00:00:02,000\nReady\n\n").unwrap();
+    let converted = server.ok("captions_convert", json!({"input":server.data.join("captions.srt").display().to_string()}));
+    assert_eq!(converted["target_format"], "vtt");
+    assert_eq!(converted["settings"]["format"]["layer"], "settings file");
+    let cli_set = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--settings-set").arg("captions.format=ass")
+        .env("DISC_LIBRARY_DATA", &server.data).output().unwrap();
+    assert!(cli_set.status.success(), "CLI settings save: {}", String::from_utf8_lossy(&cli_set.stderr));
+    let converted = server.ok("captions_convert", json!({"input":server.data.join("captions.srt").display().to_string()}));
+    assert_eq!(converted["target_format"], "ass", "the running server sees the CLI save");
+    let (direct_status, direct) = server.post(true, &json!({"jsonrpc":"2.0","id":52,"method":"settings.set","params":{"key":"audio.fade_in_ms","value":125}}));
+    assert_eq!(direct_status, 200);
+    assert_eq!(direct["result"]["value"], 125);
+    assert!(!server.fails("settings.set", json!({"key":"captions.format","value":"unknown"})).is_empty());
+    assert!(!server.fails("settings.set", json!({"key":"audio.fade_in_ms","value":-1})).is_empty());
+    assert_eq!(server.ok("settings.get", json!({"key":"audio.fade_in_ms"}))["value"], 125);
+    assert!(server.fails("settings.set", json!({"key":"studio.audio_tracks","value":2})).contains("Invalid key"));
+    assert_eq!(server.ok("settings.get", json!({"key":"captions.format"}))["value"], "ass");
+    assert_eq!(server.ok("studio_status", json!({}))["scene"]["name"], "Untitled");
 
     // -- The studio status ---------------------------------------------------
     let status = server.ok("studio_status", json!({}));

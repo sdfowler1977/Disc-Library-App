@@ -446,7 +446,9 @@ impl FadeCurve {
             (Self::Linear, FadeDirection::In) => position,
             (Self::Linear, FadeDirection::Out) => 1.0 - position,
             (Self::EqualPower, FadeDirection::In) => (std::f64::consts::FRAC_PI_2 * position).sin(),
-            (Self::EqualPower, FadeDirection::Out) => (std::f64::consts::FRAC_PI_2 * (1.0 - position)).sin(),
+            (Self::EqualPower, FadeDirection::Out) => {
+                (std::f64::consts::FRAC_PI_2 * (1.0 - position)).sin()
+            }
             (Self::SCurve, FadeDirection::In) => smooth_step(position),
             (Self::SCurve, FadeDirection::Out) => 1.0 - smooth_step(position),
             (Self::Exponential, FadeDirection::In) => exponential(position),
@@ -518,7 +520,11 @@ pub fn measure_region(buffer: &AudioBuffer, region: Region) -> R<LoudnessReport>
     });
 
     let weights = channel_weights(channels);
-    let blocks = traces.iter().map(|trace| trace.blocks.len()).max().unwrap_or(0);
+    let blocks = traces
+        .iter()
+        .map(|trace| trace.blocks.len())
+        .max()
+        .unwrap_or(0);
     let mut combined = vec![0.0f64; blocks];
     for (trace, &weight) in traces.iter().zip(weights.iter()) {
         for (block, &mean_square) in trace.blocks.iter().enumerate() {
@@ -533,7 +539,10 @@ pub fn measure_region(buffer: &AudioBuffer, region: Region) -> R<LoudnessReport>
     let (integrated, _gated_blocks) = gated_loudness(&momentary);
 
     let sample_peak = traces.iter().map(|trace| trace.peak).fold(0.0f64, f64::max);
-    let true_peak = traces.iter().map(|trace| trace.true_peak).fold(0.0f64, f64::max);
+    let true_peak = traces
+        .iter()
+        .map(|trace| trace.true_peak)
+        .fold(0.0f64, f64::max);
     let square_sum: f64 = traces.iter().map(|trace| trace.square_sum).sum();
     let rms = (square_sum / (frames as f64 * channels as f64)).sqrt();
 
@@ -708,13 +717,7 @@ const PUBLISHED_SHELF: [f64; 5] = [
     -1.69065929318241,
     0.73248077421585,
 ];
-const PUBLISHED_RUMBLE: [f64; 5] = [
-    1.0,
-    -2.0,
-    1.0,
-    -1.99004745483398,
-    0.99007225036621,
-];
+const PUBLISHED_RUMBLE: [f64; 5] = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621];
 
 /// One two-pole section of a weighting filter, in direct form one.
 struct TwoPole {
@@ -745,7 +748,9 @@ impl TwoPole {
     }
 
     fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
         self.x2 = self.x1;
         self.x1 = x;
         self.y2 = self.y1;
@@ -860,7 +865,8 @@ fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; 4] {
                 (std::f64::consts::PI * argument).sin() / (std::f64::consts::PI * argument)
             };
             let edge = (offset / OVERSAMPLE_RADIUS).abs().min(1.0);
-            let window = bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
+            let window =
+                bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
             *tap = sinc * window;
             sum += *tap;
         }
@@ -1351,11 +1357,19 @@ impl WaveformEditor {
                 let segment = selection.segment;
                 let region = selection.region();
                 let buffer = self.segment(segment)?.clone();
-                let mut kept = buffer.slice(Region::new(0, region.start())?)?;
+                let (start, end) = buffer.region_bounds(region)?;
+                if block.channels() != buffer.channels()
+                    || block.format() != buffer.format()
+                    || block.sample_rate() != buffer.sample_rate()
+                {
+                    return Err(
+                        "the sound put in does not share the format of the part".to_string()
+                    );
+                }
+                let mut kept = buffer.clone();
+                kept.samples.truncate(start);
                 kept.samples.extend_from_slice(block.samples());
-                kept.samples.extend_from_slice(
-                    &buffer.samples[(region.end() as usize * buffer.channels())..],
-                );
+                kept.samples.extend_from_slice(&buffer.samples[end..]);
                 self.commit(|state| {
                     state.segments[segment] = kept;
                     state.selection = None;
@@ -1394,7 +1408,14 @@ impl WaveformEditor {
 
     /// The gain the sound of a region is changed by.
     pub fn apply_gain(&mut self, segment: usize, region: Region, decibels: f64) -> R<()> {
+        self.segment(segment)?.region_bounds(region)?;
+        if !decibels.is_finite() {
+            return Err("the gain must be finite".to_string());
+        }
         let gain = 10f64.powf(decibels / 20.0);
+        if !gain.is_finite() {
+            return Err("the gain exceeds the supported range".to_string());
+        }
         self.commit(|state| {
             let buffer = &mut state.segments[segment];
             apply_gain_to_region(buffer, region, gain);
@@ -1404,6 +1425,7 @@ impl WaveformEditor {
 
     /// Take the direct-current offset out of the sound of a region.
     pub fn remove_dc_offset(&mut self, segment: usize, region: Region) -> R<()> {
+        self.segment(segment)?.region_bounds(region)?;
         self.commit(|state| {
             let buffer = &mut state.segments[segment];
             remove_offset_from_region(buffer, region);
@@ -1638,8 +1660,8 @@ fn apply_fade_to_region(
         return;
     }
     let fade_start = match direction {
-        FadeDirection::In => 0,
-        FadeDirection::Out => span - frames,
+        FadeDirection::In => region.start(),
+        FadeDirection::Out => region.end() - frames,
     };
     let faded: Vec<Vec<f64>> = map_indices(channels, |channel| {
         let values = channel_of(buffer, channel);
@@ -1713,9 +1735,9 @@ where
         let mut handles = Vec::new();
         for part in indices.chunks(chunk) {
             let work = &work;
-            handles.push(scope.spawn(move || {
-                part.iter().map(|&index| work(index)).collect::<Vec<T>>()
-            }));
+            handles.push(
+                scope.spawn(move || part.iter().map(|&index| work(index)).collect::<Vec<T>>()),
+            );
         }
         for handle in handles {
             parts.push(handle.join().expect("a worker thread finishes its share"));
@@ -1785,7 +1807,10 @@ pub fn choose_ringtone_window(
     if frames == 0 {
         return Err("the soundtrack holds no frames to cut".to_string());
     }
-    let window_frames = frames_for(settings.target_duration.as_secs_f64() * 1000.0, buffer.sample_rate());
+    let window_frames = frames_for(
+        settings.target_duration.as_secs_f64() * 1000.0,
+        buffer.sample_rate(),
+    );
     if window_frames == 0 {
         return Err("the target length is shorter than one frame".to_string());
     }
@@ -1899,9 +1924,7 @@ impl Mp3Frame {
 const BITRATE_MPEG1: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-const BITRATE_MPEG2: [u32; 15] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
-];
+const BITRATE_MPEG2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// The sample rates the standard allows, in hertz.
 const SAMPLE_RATES: [[u32; 3]; 3] = [
@@ -1977,7 +2000,11 @@ pub fn parse_mp3_frame(bytes: &[u8], offset: usize) -> R<Mp3Frame> {
     let length = match layer {
         1 => (12 * bitrate_bps / sample_rate) as usize * 4 + usize::from(padding),
         2 | 3 => {
-            let samples_per_frame = if version == Mp3Version::Mpeg1 { 144 } else { 72 };
+            let samples_per_frame = if version == Mp3Version::Mpeg1 {
+                144
+            } else {
+                72
+            };
             (samples_per_frame * bitrate_bps / sample_rate) as usize + usize::from(padding)
         }
         _ => return Err("the frame names a reserved layer".to_string()),
@@ -2053,9 +2080,7 @@ pub struct Mp3Cut {
 /// without breaking the decoder that reads it.
 pub fn slice_mp3_frames(bytes: &[u8], start: Duration, end: Duration) -> R<Mp3Cut> {
     if end < start {
-        return Err(format!(
-            "the span ends at {end:?} but starts at {start:?}"
-        ));
+        return Err(format!("the span ends at {end:?} but starts at {start:?}"));
     }
     let frames = walk_mp3_frames(bytes)?;
     let mut taken: Vec<Mp3Frame> = Vec::new();
@@ -2124,19 +2149,25 @@ impl AacConfig {
     /// The configuration of a track of low-complexity AAC.
     pub fn low_complexity(sample_rate: u32, channels: usize) -> R<AacConfig> {
         const RATES: [u32; 13] = [
-            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
-            7350,
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
         ];
         let index = RATES
             .iter()
             .position(|&rate| rate == sample_rate)
-            .ok_or_else(|| format!("the sample rate {sample_rate} is not one the standard names"))?;
-        if channels == 0 || channels > 8 {
-            return Err(format!("a track of {channels} channels cannot be described"));
+            .ok_or_else(|| {
+                format!("the sample rate {sample_rate} is not one the standard names")
+            })?;
+        if channels == 0 || channels > 8 || channels == 7 {
+            return Err(format!(
+                "a track of {channels} channels cannot be described"
+            ));
         }
         // The object type of low-complexity AAC, the index of the sample
         // rate, the number of channels and the three flags that follow.
-        let head = (2u32 << 11) | ((index as u32) << 7) | ((channels as u32) << 3);
+        // Channel configuration seven means eight channels in the AAC
+        // configuration. Seven channels require an explicit PCE instead.
+        let channel_configuration = if channels == 8 { 7 } else { channels };
+        let head = (2u32 << 11) | ((index as u32) << 7) | ((channel_configuration as u32) << 3);
         Ok(AacConfig {
             sample_rate,
             channels,
@@ -2156,6 +2187,14 @@ pub enum Mp4AudioTrack {
         /// The configuration that describes the frames.
         config: AacConfig,
     },
+    /// Encoded AAC frames whose final packet contains padding beyond the
+    /// number of source samples. The presentation timeline ends at the exact
+    /// source frame count.
+    AacTimed {
+        frames: Vec<Vec<u8>>,
+        config: AacConfig,
+        source_frames: u64,
+    },
     /// Uncompressed sound, with the number of frames one stored sample holds.
     Pcm {
         /// The sound the track carries.
@@ -2165,15 +2204,147 @@ pub enum Mp4AudioTrack {
     },
 }
 
+/// One named sound track in an audio-only MP4 file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedAudioTrack {
+    pub track: Mp4AudioTrack,
+    pub language: [u8; 3],
+    pub default: bool,
+}
+
 /// Build the bytes of an MP4 file carrying an audio track.
 ///
 /// The file is laid out the way a player expects it: the type of the file,
 /// the movie that describes the track, and then the sound itself.
 pub fn build_mp4(track: &Mp4AudioTrack) -> R<Vec<u8>> {
+    build_mp4_tracks(&[NamedAudioTrack {
+        track: track.clone(),
+        language: *b"und",
+        default: true,
+    }])
+}
+
+/// Build an audio-only MP4 with each supplied sound track preserved.
+pub fn build_mp4_tracks(tracks: &[NamedAudioTrack]) -> R<Vec<u8>> {
+    if tracks.is_empty() {
+        return Err("the file holds no tracks".to_string());
+    }
+    let english = |track: &NamedAudioTrack| track.language.eq_ignore_ascii_case(b"eng");
+    let first = tracks
+        .iter()
+        .position(|track| english(track) && track.default)
+        .or_else(|| tracks.iter().position(english))
+        .or_else(|| tracks.iter().position(|track| track.default))
+        .unwrap_or(0);
+    let ordered_tracks: Vec<&NamedAudioTrack> = std::iter::once(&tracks[first])
+        .chain(
+            tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, track)| (index != first).then_some(track)),
+        )
+        .collect();
+    let mut prepared = Vec::with_capacity(tracks.len());
+    for named in &ordered_tracks {
+        let (media, sizes, sample_delta, sample_entry, media_timescale, media_duration) =
+            prepare_mp4_track(&named.track)?;
+        prepared.push((
+            media,
+            sizes,
+            sample_delta,
+            sample_entry,
+            media_timescale,
+            media_duration,
+        ));
+    }
+    let movie_timescale = 1000u32;
+    let movie_duration = prepared
+        .iter()
+        .map(|(_, _, _, _, rate, duration)| {
+            (duration * u64::from(movie_timescale) / u64::from(*rate)) as u32
+        })
+        .max()
+        .unwrap_or(0);
+    let mut media = Vec::new();
+    let mut offsets = Vec::with_capacity(tracks.len());
+    for (payload, _, _, _, _, _) in &prepared {
+        offsets.push(media.len() as u64);
+        media.extend_from_slice(payload);
+    }
+    let ftyp = file_type_box();
+    let large_media = media.len() as u64 + 8 > u64::from(u32::MAX);
+    let mdat_header = if large_media { 16 } else { 8 };
+    let make_movie = |base: u64, co64: bool| {
+        let mut body = movie_header(movie_duration, movie_timescale, (tracks.len() + 1) as u32);
+        for (index, (_, sizes, delta, entry, rate, duration)) in prepared.iter().enumerate() {
+            body.extend_from_slice(&track_box(
+                *duration,
+                *rate,
+                entry,
+                sizes,
+                *delta,
+                match &ordered_tracks[index].track {
+                    Mp4AudioTrack::Pcm {
+                        buffer,
+                        block_frames,
+                    } => Some((buffer.frames() % *block_frames) as u32).filter(|&n| n > 0),
+                    Mp4AudioTrack::Aac { .. } => None,
+                    Mp4AudioTrack::AacTimed { source_frames, .. } => {
+                        Some((source_frames % 1024) as u32).filter(|&n| n > 0)
+                    }
+                },
+                (index + 1) as u32,
+                ordered_tracks[index].language,
+                index == 0,
+                base + offsets[index],
+                co64,
+            ));
+        }
+        box_of(b"moov", &body)
+    };
+    let provisional = make_movie(0, false);
+    let use_co64 = ftyp.len() as u64 + provisional.len() as u64 + mdat_header + media.len() as u64
+        > u64::from(u32::MAX);
+    let sized = make_movie(0, use_co64);
+    let media_base = ftyp.len() as u64 + sized.len() as u64 + mdat_header;
+    let movie = make_movie(media_base, use_co64);
+    let mut file = ftyp;
+    file.extend_from_slice(&movie);
+    if large_media {
+        file.extend_from_slice(&1u32.to_be_bytes());
+        file.extend_from_slice(b"mdat");
+        file.extend_from_slice(&(media.len() as u64 + 16).to_be_bytes());
+        file.extend_from_slice(&media);
+    } else {
+        file.extend_from_slice(&media_box(&media));
+    }
+    Ok(file)
+}
+
+fn prepare_mp4_track(track: &Mp4AudioTrack) -> R<(Vec<u8>, Vec<u32>, u32, Vec<u8>, u32, u64)> {
     let (media, sizes, sample_delta, sample_entry, media_timescale) = match track {
-        Mp4AudioTrack::Aac { frames, config } => {
+        Mp4AudioTrack::Aac { frames, config } | Mp4AudioTrack::AacTimed { frames, config, .. } => {
             if frames.is_empty() {
                 return Err("the track holds no frames".to_string());
+            }
+            if config.sample_rate == 0 || config.channels == 0 || config.channels > 8 {
+                return Err(
+                    "the AAC configuration has an invalid rate or channel count".to_string()
+                );
+            }
+            if config.audio_specific_config.len() < 2 {
+                return Err("the AAC configuration has no complete AudioSpecificConfig".to_string());
+            }
+            let channel_configuration = (config.audio_specific_config[1] >> 3) & 0x0f;
+            if config.channels == 7
+                && (channel_configuration != 0 || config.audio_specific_config.len() == 2)
+            {
+                return Err(
+                    "seven AAC channels require a program configuration element".to_string()
+                );
+            }
+            if config.channels == 8 && channel_configuration != 7 && channel_configuration != 0 {
+                return Err("eight AAC channels require configuration seven or a program configuration element".to_string());
             }
             let mut media = Vec::new();
             let mut sizes = Vec::with_capacity(frames.len());
@@ -2184,14 +2355,29 @@ pub fn build_mp4(track: &Mp4AudioTrack) -> R<Vec<u8>> {
             let entry = aac_sample_entry(config)?;
             (media, sizes, 1024u32, entry, config.sample_rate)
         }
-        Mp4AudioTrack::Pcm { buffer, block_frames } => {
+        Mp4AudioTrack::Pcm {
+            buffer,
+            block_frames,
+        } => {
             if buffer.frames() == 0 {
                 return Err("the track holds no frames".to_string());
             }
             if *block_frames == 0 {
                 return Err("a stored sample holds no frames".to_string());
             }
-            let media = buffer.to_pcm_bytes();
+            let media = match buffer.format() {
+                SampleFormat::Float32 => buffer
+                    .samples
+                    .iter()
+                    .flat_map(|sample| (*sample as f32).to_be_bytes())
+                    .collect(),
+                SampleFormat::Int24 => buffer
+                    .to_i24()
+                    .iter()
+                    .flat_map(|sample| sample.to_be_bytes()[1..4].to_vec())
+                    .collect(),
+                SampleFormat::Int16 => buffer.to_pcm_bytes(),
+            };
             let frames = buffer.frames();
             let blocks = frames.div_ceil(*block_frames);
             let mut sizes = Vec::with_capacity(blocks as usize);
@@ -2212,35 +2398,58 @@ pub fn build_mp4(track: &Mp4AudioTrack) -> R<Vec<u8>> {
         }
     };
 
-    let sample_count = sizes.len() as u32;
-    let media_duration = sample_count as u64 * sample_delta as u64;
-    let movie_timescale = 1000u32;
-    let movie_duration =
-        (media_duration * movie_timescale as u64 / media_timescale as u64) as u32;
-
-    let track = track_box(
-        movie_duration,
-        media_duration,
-        media_timescale,
-        &sample_entry,
-        &sizes,
+    let media_duration = match track {
+        Mp4AudioTrack::Pcm { buffer, .. } => buffer.frames(),
+        Mp4AudioTrack::Aac { .. } => sizes.len() as u64 * u64::from(sample_delta),
+        Mp4AudioTrack::AacTimed { source_frames, .. } => {
+            let packets = sizes.len() as u64;
+            if *source_frames == 0
+                || *source_frames > packets.saturating_mul(1024)
+                || *source_frames <= (packets - 1).saturating_mul(1024)
+            {
+                return Err("AAC source frame count does not fit the encoded packets".to_string());
+            }
+            *source_frames
+        }
+    };
+    Ok((
+        media,
+        sizes,
         sample_delta,
-    );
-    let mut movie = movie_box(movie_duration, movie_timescale, &track);
-    // The sound sits after the movie, so the place it starts is known only
-    // once the movie is the right size.
-    let mut file = Vec::new();
-    file.extend_from_slice(&file_type_box());
-    let media_offset = (file.len() + movie.len() + 8) as u32;
-    patch_chunk_offset(&mut movie, media_offset);
-    file.extend_from_slice(&movie);
-    file.extend_from_slice(&media_box(&media));
-    Ok(file)
+        sample_entry,
+        media_timescale,
+        media_duration,
+    ))
 }
 
 /// Write an MP4 file carrying an audio track.
 pub fn write_mp4(path: &Path, track: &Mp4AudioTrack) -> R<()> {
-    let bytes = build_mp4(track)?;
+    write_mp4_tracks(
+        path,
+        &[NamedAudioTrack {
+            track: track.clone(),
+            language: *b"und",
+            default: true,
+        }],
+    )
+}
+
+/// Write an audio-only MP4 containing every supplied track.
+pub fn write_mp4_tracks(path: &Path, tracks: &[NamedAudioTrack]) -> R<()> {
+    let mut bytes = build_mp4_tracks(tracks)?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4r"))
+    {
+        bytes[8..12].copy_from_slice(b"M4R ");
+        bytes[16..20].copy_from_slice(b"M4R ");
+    } else if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        bytes[8..12].copy_from_slice(b"isom");
+        bytes[16..20].copy_from_slice(b"isom");
+    }
     std::fs::write(path, bytes)
         .map_err(|error| format!("the file {} could not be written: {error}", path.display()))
 }
@@ -2262,16 +2471,8 @@ fn media_box(media: &[u8]) -> Vec<u8> {
     box_of(b"mdat", &body)
 }
 
-/// The movie box: the header of the file and the track inside it.
-fn movie_box(duration: u32, timescale: u32, track: &[u8]) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&movie_header(duration, timescale));
-    body.extend_from_slice(track);
-    box_of(b"moov", &body)
-}
-
 /// The header of the movie: how long it runs and what it holds.
-fn movie_header(duration: u32, timescale: u32) -> Vec<u8> {
+fn movie_header(duration: u32, timescale: u32, next_track_id: u32) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
@@ -2284,7 +2485,7 @@ fn movie_header(duration: u32, timescale: u32) -> Vec<u8> {
     body.extend_from_slice(&[0u8; 8]);
     body.extend_from_slice(&identity_matrix());
     body.extend_from_slice(&[0u8; 24]);
-    body.extend_from_slice(&2u32.to_be_bytes());
+    body.extend_from_slice(&next_track_id.to_be_bytes());
     box_of(b"mvhd", &body)
 }
 
@@ -2310,32 +2511,50 @@ fn identity_matrix() -> [u8; 36] {
 
 /// The track of the movie: the sound inside it.
 fn track_box(
-    movie_duration: u32,
     media_duration: u64,
     media_timescale: u32,
     sample_entry: &[u8],
     sizes: &[u32],
     sample_delta: u32,
+    last_delta: Option<u32>,
+    track_id: u32,
+    language: [u8; 3],
+    default: bool,
+    chunk_offset: u64,
+    co64: bool,
 ) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&track_header(movie_duration));
+    let track_duration = (media_duration.saturating_mul(1000) / u64::from(media_timescale))
+        .min(u64::from(u32::MAX)) as u32;
+    body.extend_from_slice(&track_header(track_duration, track_id, default));
     body.extend_from_slice(&media_box_body(
         media_duration,
         media_timescale,
         sample_entry,
         sizes,
         sample_delta,
+        last_delta,
+        language,
+        chunk_offset,
+        co64,
     ));
     box_of(b"trak", &body)
 }
 
 /// The header of the track: how long it runs and what it holds.
-fn track_header(duration: u32) -> Vec<u8> {
+fn track_header(duration: u32, track_id: u32, default: bool) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&0x0000_0007u32.to_be_bytes());
+    body.extend_from_slice(
+        &(if default {
+            0x0000_0007u32
+        } else {
+            0x0000_0006u32
+        })
+        .to_be_bytes(),
+    );
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&track_id.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&duration.to_be_bytes());
     body.extend_from_slice(&[0u8; 8]);
@@ -2356,23 +2575,44 @@ fn media_box_body(
     sample_entry: &[u8],
     sizes: &[u32],
     sample_delta: u32,
+    last_delta: Option<u32>,
+    language: [u8; 3],
+    chunk_offset: u64,
+    co64: bool,
 ) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&media_header(media_duration, media_timescale));
+    body.extend_from_slice(&media_header(media_duration, media_timescale, language));
     body.extend_from_slice(&handler_box());
-    body.extend_from_slice(&media_information_box(sample_entry, sizes, sample_delta));
+    body.extend_from_slice(&media_information_box(
+        sample_entry,
+        sizes,
+        sample_delta,
+        last_delta,
+        chunk_offset,
+        co64,
+    ));
     box_of(b"mdia", &body)
 }
 
 /// The header of the media: how long it runs and what it holds.
-fn media_header(duration: u64, timescale: u32) -> Vec<u8> {
+fn media_header(duration: u64, timescale: u32, language: [u8; 3]) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(&timescale.to_be_bytes());
-    body.extend_from_slice(&(duration as u32).to_be_bytes());
-    body.extend_from_slice(&0x55C4u16.to_be_bytes());
+    let large = duration > u64::from(u32::MAX);
+    body.extend_from_slice(&(if large { 0x0100_0000u32 } else { 0u32 }).to_be_bytes());
+    if large {
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&timescale.to_be_bytes());
+        body.extend_from_slice(&duration.to_be_bytes());
+    } else {
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&timescale.to_be_bytes());
+        body.extend_from_slice(&(duration as u32).to_be_bytes());
+    }
+    let pack = |letter: u8| u16::from(letter.to_ascii_lowercase().saturating_sub(b'`') & 31);
+    let code = (pack(language[0]) << 10) | (pack(language[1]) << 5) | pack(language[2]);
+    body.extend_from_slice(&code.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
     box_of(b"mdhd", &body)
 }
@@ -2393,11 +2633,21 @@ fn media_information_box(
     sample_entry: &[u8],
     sizes: &[u32],
     sample_delta: u32,
+    last_delta: Option<u32>,
+    chunk_offset: u64,
+    co64: bool,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&sound_header());
     body.extend_from_slice(&data_information_box());
-    body.extend_from_slice(&sample_table(sample_entry, sizes, sample_delta));
+    body.extend_from_slice(&sample_table(
+        sample_entry,
+        sizes,
+        sample_delta,
+        last_delta,
+        chunk_offset,
+        co64,
+    ));
     box_of(b"minf", &body)
 }
 
@@ -2412,24 +2662,32 @@ fn sound_header() -> Vec<u8> {
 
 /// The box that says where the sound comes from.
 fn data_information_box() -> Vec<u8> {
-    let mut reference = Vec::new();
-    reference.extend_from_slice(&0x0000_0001u32.to_be_bytes());
-    reference.extend_from_slice(&box_of(b"url ", &0x0000_0001u32.to_be_bytes()));
     let mut body = Vec::new();
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&reference);
-    box_of(b"dref", &body)
+    body.extend_from_slice(&box_of(b"url ", &0x0000_0001u32.to_be_bytes()));
+    box_of(b"dinf", &box_of(b"dref", &body))
 }
 
 /// The table of the samples of the sound.
-fn sample_table(sample_entry: &[u8], sizes: &[u32], sample_delta: u32) -> Vec<u8> {
+fn sample_table(
+    sample_entry: &[u8],
+    sizes: &[u32],
+    sample_delta: u32,
+    last_delta: Option<u32>,
+    chunk_offset: u64,
+    co64: bool,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&sample_description(sample_entry));
-    body.extend_from_slice(&time_to_sample(sizes.len() as u32, sample_delta));
+    body.extend_from_slice(&time_to_sample(
+        sizes.len() as u32,
+        sample_delta,
+        last_delta,
+    ));
     body.extend_from_slice(&sample_to_chunk(sizes.len() as u32));
     body.extend_from_slice(&sample_sizes(sizes));
-    body.extend_from_slice(&chunk_offsets(0));
+    body.extend_from_slice(&chunk_offsets(chunk_offset, co64));
     box_of(b"stbl", &body)
 }
 
@@ -2443,12 +2701,19 @@ fn sample_description(sample_entry: &[u8]) -> Vec<u8> {
 }
 
 /// The box that says how long every sample runs.
-fn time_to_sample(count: u32, delta: u32) -> Vec<u8> {
+fn time_to_sample(count: u32, delta: u32, last_delta: Option<u32>) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&0u32.to_be_bytes());
-    body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&count.to_be_bytes());
-    body.extend_from_slice(&delta.to_be_bytes());
+    let has_full = count > u32::from(last_delta.is_some());
+    body.extend_from_slice(&(u32::from(has_full) + u32::from(last_delta.is_some())).to_be_bytes());
+    if has_full {
+        body.extend_from_slice(&(count - u32::from(last_delta.is_some())).to_be_bytes());
+        body.extend_from_slice(&delta.to_be_bytes());
+    }
+    if let Some(final_delta) = last_delta {
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&final_delta.to_be_bytes());
+    }
     box_of(b"stts", &body)
 }
 
@@ -2476,26 +2741,16 @@ fn sample_sizes(sizes: &[u32]) -> Vec<u8> {
 }
 
 /// The box that says where the chunks of sound start.
-fn chunk_offsets(offset: u32) -> Vec<u8> {
+fn chunk_offsets(offset: u64, co64: bool) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&offset.to_be_bytes());
-    box_of(b"stco", &body)
-}
-
-/// Put the place the sound starts into the table of the chunks.
-///
-/// The chunk offset sits after the name of the box, the version and the
-/// number of entries.
-fn patch_chunk_offset(movie: &mut [u8], offset: u32) {
-    let position = movie
-        .windows(4)
-        .position(|window| window == b"stco")
-        .map(|index| index + 12)
-        .unwrap_or(0);
-    if position + 4 <= movie.len() {
-        movie[position..position + 4].copy_from_slice(&offset.to_be_bytes());
+    if co64 {
+        body.extend_from_slice(&offset.to_be_bytes());
+        box_of(b"co64", &body)
+    } else {
+        body.extend_from_slice(&(offset as u32).to_be_bytes());
+        box_of(b"stco", &body)
     }
 }
 
@@ -2512,7 +2767,14 @@ fn aac_sample_entry(config: &AacConfig) -> R<Vec<u8>> {
     body.extend_from_slice(&16u16.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&(config.sample_rate << 16).to_be_bytes());
+    // Audio sample entry v0 has only a 16.16 rate field. For higher AAC
+    // rates the AudioSpecificConfig and mdhd clock carry the exact rate.
+    let entry_rate = if config.sample_rate > u16::MAX as u32 {
+        0
+    } else {
+        config.sample_rate
+    };
+    body.extend_from_slice(&(entry_rate << 16).to_be_bytes());
     body.extend_from_slice(&decoder_config(config));
     Ok(sample_entry(b"mp4a", &body))
 }
@@ -2527,8 +2789,18 @@ fn pcm_sample_entry(buffer: &AudioBuffer) -> R<Vec<u8>> {
     body.extend_from_slice(&(buffer.format().bits_per_sample() as u16).to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&(buffer.sample_rate() << 16).to_be_bytes());
-    Ok(sample_entry(b"sowt", &body))
+    let entry_rate = if buffer.sample_rate() > u16::MAX as u32 {
+        0
+    } else {
+        buffer.sample_rate()
+    };
+    body.extend_from_slice(&(entry_rate << 16).to_be_bytes());
+    let code = match buffer.format() {
+        SampleFormat::Float32 => b"fl32",
+        SampleFormat::Int16 => b"sowt",
+        SampleFormat::Int24 => b"in24",
+    };
+    Ok(sample_entry(code, &body))
 }
 
 /// The box that describes the codec of an AAC track.

@@ -18,15 +18,20 @@ use super::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
 use super::metadata::verify_clean_metadata;
 use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
+#[path = "fragments.rs"]
+mod fragments;
+
 type R<T> = Result<T, String>;
 
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
-    /// AAC-LC with the given 2-byte ISO 14496-3 AudioSpecificConfig.
-    Aac { audio_specific_config: [u8; 2] },
+    /// AAC with the complete ISO 14496-3 AudioSpecificConfig.
+    Aac { audio_specific_config: Vec<u8> },
     /// Raw AC-3 syncframes passed through without re-encoding.
     Ac3,
+    /// A clear self-contained MP4 sample entry carried byte for byte.
+    Passthrough { sample_entry: Vec<u8> },
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -53,8 +58,24 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Aac {
-                audio_specific_config,
+                audio_specific_config: audio_specific_config.to_vec(),
             },
+        }
+    }
+
+    pub fn aac_full(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        audio_specific_config: Vec<u8>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Aac { audio_specific_config },
         }
     }
 
@@ -73,6 +94,23 @@ impl AudioTrackSpec {
         }
     }
 
+    pub fn passthrough(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        sample_entry: Vec<u8>,
+    ) -> R<Self> {
+        validate_clear_audio_entry(&sample_entry)?;
+        Ok(Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Passthrough { sample_entry },
+        })
+    }
+
     fn is_ac3(&self) -> bool {
         matches!(self.codec, AudioCodec::Ac3)
     }
@@ -82,12 +120,20 @@ struct AudioState {
     spec: AudioTrackSpec,
     sizes: Vec<u32>,
     samples_per_channel: u32,
+    durations: Vec<u32>,
     header: Vec<u8>,
     len_rel: u64,
     /// The silence the track holds before its first sample, in samples of one
     /// channel. A track that starts later than the picture holds this much
     /// silence so the two stay together.
     lead: u32,
+    edit: Option<AudioEdit>,
+}
+
+struct AudioEdit {
+    media_start_ticks: u64,
+    presented_duration_ms: u64,
+    lead_ms: u64,
 }
 
 struct VideoState {
@@ -119,6 +165,7 @@ const VIDEO_SAMPLE_DELTA: u32 = 1000;
 /// finished file can place the tracks in a fixed order no matter in which
 /// order the samples arrive.
 pub struct Mp4Writer {
+    audio_only: bool,
     target: PathBuf,
     scratches: Vec<PathBuf>,
     video_scratch: PathBuf,
@@ -136,6 +183,12 @@ pub struct Mp4Writer {
 }
 
 impl Mp4Writer {
+    /// Start an audio-only MP4 file using the same sample writer.
+    pub fn create_audio_only(target: &Path, tags: &MediaTags) -> R<Self> {
+        let mut writer = Self::create(target, 0, 0, 1, tags, &[])?;
+        writer.audio_only = true;
+        Ok(writer)
+    }
     /// Start a new MP4 file. The scratch files beside the target collect the
     /// sample payload until the header is known.
     pub fn create(
@@ -154,6 +207,7 @@ impl Mp4Writer {
             .open(&video_scratch)
             .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
         Ok(Self {
+            audio_only: false,
             target: target.to_path_buf(),
             scratches: vec![video_scratch.clone()],
             video_scratch,
@@ -210,9 +264,11 @@ impl Mp4Writer {
             spec,
             sizes: Vec::new(),
             samples_per_channel: 0,
+            durations: Vec::new(),
             header: Vec::new(),
             len_rel: 0,
             lead: 0,
+            edit: None,
         });
         index
     }
@@ -227,6 +283,28 @@ impl Mp4Writer {
             let rate = u64::from(state.spec.sample_rate.max(1));
             state.lead = ((milliseconds.saturating_mul(rate)) / 1000) as u32;
         }
+    }
+
+    /// Apply one presentation edit to a track. The media start is in the
+    /// track sample clock; presented duration and initial empty edit are in
+    /// movie milliseconds.
+    pub fn set_audio_edit(&mut self, track: usize, media_start_ticks: u64, presented_duration_ms: u64, lead_ms: u64) -> R<()> {
+        let state = self.audio.get_mut(track).ok_or_else(|| "Unknown audio track".to_string())?;
+        let media_ticks: u64 = if state.durations.is_empty() {
+            state.sizes.len() as u64 * u64::from(state.samples_per_channel.max(1))
+        } else {
+            state.durations.iter().map(|&duration| u64::from(duration)).sum()
+        };
+        if media_start_ticks > media_ticks || presented_duration_ms == 0 {
+            return Err("The audio presentation edit is outside the media".to_string());
+        }
+        let available_ms = (media_ticks - media_start_ticks).saturating_mul(1000)
+            .div_ceil(u64::from(state.spec.sample_rate.max(1)));
+        if presented_duration_ms > available_ms {
+            return Err("The audio presentation edit exceeds the media".to_string());
+        }
+        state.edit = Some(AudioEdit { media_start_ticks, presented_duration_ms, lead_ms });
+        Ok(())
     }
 
     /// Append one encoded video sample.
@@ -251,6 +329,11 @@ impl Mp4Writer {
         keyframe: bool,
         composition_offset_frames: i32,
     ) -> R<()> {
+        if composition_offset_frames < i32::MIN / VIDEO_SAMPLE_DELTA as i32
+            || composition_offset_frames > i32::MAX / VIDEO_SAMPLE_DELTA as i32
+        {
+            return Err("The composition offset exceeds the movie clock range".into());
+        }
         let sample = strip_non_playback_sei(sample);
         verify_avcc_sample_clean(&sample)?;
         self.video_file
@@ -291,6 +374,16 @@ impl Mp4Writer {
         if let Some(state) = self.audio.get_mut(track) {
             state.samples_per_channel = samples_per_channel;
         }
+    }
+
+    /// Set one duration per encoded sample in units of the audio media clock.
+    pub fn set_audio_durations(&mut self, track: usize, durations: &[u32]) -> R<()> {
+        let state = self.audio.get_mut(track).ok_or_else(|| "Unknown audio track".to_string())?;
+        if durations.len() != state.sizes.len() || durations.iter().any(|&duration| duration == 0) {
+            return Err("The audio times do not match the audio samples".to_string());
+        }
+        state.durations = durations.to_vec();
+        Ok(())
     }
 
     /// Set the time each picture lasts.
@@ -342,7 +435,11 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        if self.audio_only && self.audio.is_empty() {
+            return Err("The file has no media tracks".into());
+        }
+        let has_video = !self.audio_only;
+        let ftyp = build_ftyp(has_video, &self.target);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -351,15 +448,17 @@ impl Mp4Writer {
         let mut audio_rel = Vec::with_capacity(self.audio.len());
         for state in &self.audio {
             audio_rel.push(cursor);
-            cursor += state.len_rel;
+            cursor = cursor.checked_add(state.len_rel).ok_or_else(|| "Media payload is too large".to_string())?;
         }
         let payload_len = cursor;
 
-        let large_mdat = payload_len + 16 > u64::from(u32::MAX);
+        let large_mdat = payload_len.checked_add(8).is_none_or(|size| size > u64::from(u32::MAX));
         let mdat_header_len: u64 = if large_mdat { 16 } else { 8 };
-        let use_co64 = payload_len + 1_048_576 > u64::from(u32::MAX);
-
         let zero_audio = vec![0u64; self.audio.len()];
+        let moov32 = self.build_moov(&order, &zero_audio, 0, false);
+        let start32 = ftyp.len() as u64 + moov32.len() as u64 + mdat_header_len;
+        let max_relative_chunk = audio_rel.iter().copied().max().unwrap_or(0);
+        let use_co64 = start32.checked_add(max_relative_chunk).is_none_or(|offset| offset > u64::from(u32::MAX));
         let moov_pass1 = self.build_moov(&order, &zero_audio, 0, use_co64);
         let mdat_data_start = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
         let audio_abs: Vec<u64> = audio_rel.iter().map(|r| mdat_data_start + r).collect();
@@ -474,8 +573,20 @@ impl Mp4Writer {
     }
 
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
-        let movie_dur_ms = self.picture_duration_ms();
-        let next_track_id = (2 + order.len()) as u32;
+        let has_video = !self.audio_only;
+        let audio_dur_ms = self.audio.iter().map(|state| {
+            if let Some(edit) = &state.edit {
+                return edit.lead_ms.saturating_add(edit.presented_duration_ms);
+            }
+            let ticks = if state.durations.is_empty() {
+                state.sizes.len() as u64 * u64::from(state.samples_per_channel.max(1))
+            } else {
+                state.durations.iter().map(|&d| u64::from(d)).sum()
+            };
+            (ticks + u64::from(state.lead)) * 1000 / u64::from(state.spec.sample_rate.max(1))
+        }).max().unwrap_or(0);
+        let movie_dur_ms = self.picture_duration_ms().max(audio_dur_ms.min(u64::from(u32::MAX)) as u32);
+        let next_track_id = (1 + usize::from(has_video) + order.len()) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -492,9 +603,11 @@ impl Mp4Writer {
 
         let mut moov_body = Vec::new();
         moov_body.extend_from_slice(&mvhd);
-        moov_body.extend_from_slice(&self.build_video_trak(movie_dur_ms, video_offset, use_co64));
+        if has_video {
+            moov_body.extend_from_slice(&self.build_video_trak(movie_dur_ms, video_offset, use_co64));
+        }
         for (idx, &track) in order.iter().enumerate() {
-            let track_id = (idx + 2) as u32;
+            let track_id = (idx + 1 + usize::from(has_video)) as u32;
             let is_default = idx == 0;
             moov_body.extend_from_slice(&self.build_audio_trak(
                 track,
@@ -516,20 +629,17 @@ impl Mp4Writer {
     /// Build the composition offset box that tells a player when each sample
     /// is shown.
     ///
-    /// The offsets are stored as they are, except that the whole set is moved
-    /// forward until the earliest offset is zero. A box of the unsigned kind
-    /// cannot hold a negative offset, and moving every picture by the same
-    /// amount keeps the order they are shown in.
+    /// Negative offsets use version 1's signed representation so the movie
+    /// keeps the source presentation timestamps without an invented shift.
     fn build_ctts(&self) -> Option<Vec<u8>> {
         let offsets = &self.video.composition_offsets;
         if offsets.is_empty() || offsets.iter().all(|o| *o == 0) {
             return None;
         }
-        let earliest = offsets.iter().copied().min().unwrap_or(0);
-        let shift = if earliest < 0 { -earliest } else { 0 };
-        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let signed = offsets.iter().any(|&offset| offset < 0);
+        let mut runs: Vec<(u32, i32)> = Vec::new();
         for offset in offsets {
-            let ticks = (offset + shift) as u32 * VIDEO_SAMPLE_DELTA;
+            let ticks = *offset * VIDEO_SAMPLE_DELTA as i32;
             match runs.last_mut() {
                 Some(last) if last.1 == ticks => last.0 += 1,
                 _ => runs.push((1, ticks)),
@@ -541,7 +651,7 @@ impl Mp4Writer {
             body.extend_from_slice(&count.to_be_bytes());
             body.extend_from_slice(&offset.to_be_bytes());
         }
-        Some(full_box(b"ctts", 0, 0, &body))
+        Some(full_box(b"ctts", u8::from(signed), 0, &body))
     }
 
     fn build_video_trak(&self, movie_dur_ms: u32, chunk_offset: u64, use_co64: bool) -> Vec<u8> {
@@ -591,6 +701,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
@@ -693,7 +804,11 @@ impl Mp4Writer {
         let sr = spec.sample_rate.max(1);
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
-        let media_dur = state.lead.saturating_add(sample_count.saturating_mul(spf));
+        let media_dur = if state.durations.is_empty() {
+            u64::from(sample_count) * u64::from(spf)
+        } else {
+            state.durations.iter().map(|&duration| u64::from(duration)).sum()
+        };
 
         let tkhd_flags = if is_default { 0x000003 } else { 0x000002 };
         let mut tkhd_body = Vec::with_capacity(80);
@@ -701,7 +816,12 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&track_id.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        let track_dur_ms = if let Some(edit) = &state.edit {
+            edit.lead_ms.saturating_add(edit.presented_duration_ms)
+        } else {
+            (media_dur + u64::from(state.lead)) * 1000 / u64::from(sr)
+        }.min(u64::from(movie_dur_ms)).min(u64::from(u32::MAX)) as u32;
+        tkhd_body.extend_from_slice(&track_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&1u16.to_be_bytes());
@@ -713,59 +833,62 @@ impl Mp4Writer {
         let tkhd = full_box(b"tkhd", 0, tkhd_flags, &tkhd_body);
 
         let mut mdhd_body = Vec::with_capacity(20);
-        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
-        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
-        mdhd_body.extend_from_slice(&sr.to_be_bytes());
-        mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        if media_dur > u64::from(u32::MAX) {
+            mdhd_body.extend_from_slice(&0u64.to_be_bytes());
+            mdhd_body.extend_from_slice(&0u64.to_be_bytes());
+            mdhd_body.extend_from_slice(&sr.to_be_bytes());
+            mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        } else {
+            mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+            mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+            mdhd_body.extend_from_slice(&sr.to_be_bytes());
+            mdhd_body.extend_from_slice(&(media_dur as u32).to_be_bytes());
+        }
         mdhd_body.extend_from_slice(&pack_iso639_2(&spec.language_iso639_2).to_be_bytes());
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
-        let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+        let mdhd = full_box(b"mdhd", u8::from(media_dur > u64::from(u32::MAX)), 0, &mdhd_body);
 
         let hdlr = write_hdlr(b"soun", &spec.name);
         let smhd = full_box(b"smhd", 0, 0, &[0u8; 4]);
         let dinf = write_dinf();
 
         let total_audio_bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
-        let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
-        let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
-
-        let (fourcc, codec_cfg) = match &spec.codec {
-            AudioCodec::Aac {
-                audio_specific_config,
-            } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+        let avg_bps = if media_dur == 0 { 0 } else {
+            (u128::from(total_audio_bytes) * 8 * u128::from(sr) / u128::from(media_dur))
+                .min(u128::from(u32::MAX)) as u32
         };
 
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&16u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
+        let sample_entry = match &spec.codec {
+            AudioCodec::Aac {
+                audio_specific_config,
+            } => audio_sample_entry(b"mp4a", spec.channels, sr, &write_esds_aac(audio_specific_config, avg_bps)),
+            AudioCodec::Ac3 => audio_sample_entry(b"ac-3", spec.channels, sr, &write_dac3(&state.header)),
+            AudioCodec::Passthrough { sample_entry } => sample_entry.clone(),
+        };
 
         let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
         stsd_body.extend_from_slice(&sample_entry);
         let stsd = full_box(b"stsd", 0, 0, &stsd_body);
 
-        let mut stts_body = Vec::with_capacity(20);
-        if state.lead > 0 {
-            // The track starts later than the picture, so its first sample
-            // is held back by the lead and the rest follow at their own rate.
-            stts_body.extend_from_slice(&2u32.to_be_bytes());
-            stts_body.extend_from_slice(&1u32.to_be_bytes());
-            stts_body.extend_from_slice(&state.lead.to_be_bytes());
-            stts_body.extend_from_slice(&sample_count.saturating_sub(1).to_be_bytes());
-            stts_body.extend_from_slice(&spf.to_be_bytes());
-        } else {
+        let mut stts_body = Vec::with_capacity(12);
+        if state.durations.is_empty() {
             stts_body.extend_from_slice(&1u32.to_be_bytes());
             stts_body.extend_from_slice(&sample_count.to_be_bytes());
             stts_body.extend_from_slice(&spf.to_be_bytes());
+        } else {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for &duration in &state.durations {
+                match runs.last_mut() {
+                    Some((count, prior)) if *prior == duration => *count += 1,
+                    _ => runs.push((1, duration)),
+                }
+            }
+            stts_body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+            for (count, duration) in runs {
+                stts_body.extend_from_slice(&count.to_be_bytes());
+                stts_body.extend_from_slice(&duration.to_be_bytes());
+            }
         }
         let stts = full_box(b"stts", 0, 0, &stts_body);
 
@@ -795,6 +918,40 @@ impl Mp4Writer {
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
+        if state.lead > 0 || state.edit.is_some() {
+            // A later start is an empty movie edit, never extra time assigned
+            // to the first encoded audio sample.
+            let lead_ms = state.edit.as_ref().map(|edit| edit.lead_ms)
+                .unwrap_or(u64::from(state.lead) * 1000 / u64::from(sr));
+            let played_ms = state.edit.as_ref().map(|edit| edit.presented_duration_ms)
+                .unwrap_or(media_dur * 1000 / u64::from(sr));
+            let media_start = state.edit.as_ref().map(|edit| edit.media_start_ticks).unwrap_or(0);
+            let wide = lead_ms > u64::from(u32::MAX) || played_ms > u64::from(u32::MAX)
+                || media_start > i32::MAX as u64;
+            let mut edits = Vec::with_capacity(if wide { 44 } else { 28 });
+            edits.extend_from_slice(&(1u32 + u32::from(lead_ms > 0)).to_be_bytes());
+            if lead_ms > 0 {
+                if wide {
+                    edits.extend_from_slice(&lead_ms.to_be_bytes());
+                    edits.extend_from_slice(&(-1i64).to_be_bytes());
+                } else {
+                    edits.extend_from_slice(&(lead_ms as u32).to_be_bytes());
+                    edits.extend_from_slice(&(-1i32).to_be_bytes());
+                }
+                edits.extend_from_slice(&1u16.to_be_bytes());
+                edits.extend_from_slice(&0u16.to_be_bytes());
+            }
+            if wide {
+                edits.extend_from_slice(&played_ms.to_be_bytes());
+                edits.extend_from_slice(&(media_start as i64).to_be_bytes());
+            } else {
+                edits.extend_from_slice(&(played_ms as u32).to_be_bytes());
+                edits.extend_from_slice(&(media_start as i32).to_be_bytes());
+            }
+            edits.extend_from_slice(&1u16.to_be_bytes());
+            edits.extend_from_slice(&0u16.to_be_bytes());
+            trak_body.extend_from_slice(&box_wrap(b"edts", &full_box(b"elst", u8::from(wide), 0, &edits)));
+        }
         trak_body.extend_from_slice(&mdia);
         box_wrap(b"trak", &trak_body)
     }
@@ -930,13 +1087,25 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp() -> Vec<u8> {
+fn build_ftyp(has_video: bool, target: &Path) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(b"isom");
+    let brand = if !has_video && target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4r")) {
+        b"M4R "
+    } else if !has_video && !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
+        b"M4A "
+    } else {
+        b"isom"
+    };
+    body.extend_from_slice(brand);
     body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+    if !has_video {
+        body.extend_from_slice(brand);
+    }
     body.extend_from_slice(b"isom");
     body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"avc1");
+    if has_video {
+        body.extend_from_slice(b"avc1");
+    }
     body.extend_from_slice(b"mp41");
     box_wrap(b"ftyp", &body)
 }
@@ -988,30 +1157,56 @@ fn normalize_iso639_2t(code: [u8; 3]) -> [u8; 3] {
     }
 }
 
-fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
-    let mut body = Vec::with_capacity(40);
+fn descriptor_length(length: usize) -> [u8; 4] {
+    [
+        0x80 | ((length >> 21) as u8 & 0x7f),
+        0x80 | ((length >> 14) as u8 & 0x7f),
+        0x80 | ((length >> 7) as u8 & 0x7f),
+        (length as u8) & 0x7f,
+    ]
+}
+
+fn write_esds_aac(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
+    let mut specific = Vec::with_capacity(5 + asc.len());
+    specific.push(0x05);
+    specific.extend_from_slice(&descriptor_length(asc.len()));
+    specific.extend_from_slice(asc);
+
+    let mut decoder = Vec::with_capacity(18 + specific.len());
+    decoder.push(0x04);
+    decoder.extend_from_slice(&descriptor_length(13 + specific.len()));
+    decoder.push(0x40);
+    decoder.push(0x15);
+    decoder.extend_from_slice(&[0x00, 0x06, 0x00]);
+    decoder.extend_from_slice(&bitrate_bps.to_be_bytes());
+    decoder.extend_from_slice(&bitrate_bps.to_be_bytes());
+    decoder.extend_from_slice(&specific);
+
+    let mut body = Vec::with_capacity(12 + decoder.len());
     body.push(0x03);
-    body.push(25);
+    body.extend_from_slice(&descriptor_length(3 + decoder.len() + 3));
     body.extend_from_slice(&1u16.to_be_bytes());
-    body.push(0x00);
-
-    body.push(0x04);
-    body.push(17);
-    body.push(0x40);
-    body.push(0x15);
-    body.extend_from_slice(&[0x00, 0x06, 0x00]);
-    body.extend_from_slice(&bitrate_bps.to_be_bytes());
-    body.extend_from_slice(&bitrate_bps.to_be_bytes());
-
-    body.push(0x05);
-    body.push(asc.len() as u8);
-    body.extend_from_slice(asc);
-
-    body.push(0x06);
-    body.push(0x01);
-    body.push(0x02);
-
+    body.push(0);
+    body.extend_from_slice(&decoder);
+    body.extend_from_slice(&[0x06, 0x01, 0x02]);
     full_box(b"esds", 0, 0, &body)
+}
+
+fn audio_sample_entry(code: &[u8; 4], channels: u16, rate: u32, codec_cfg: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(28 + codec_cfg.len());
+    body.extend_from_slice(&[0u8; 6]);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&[0u8; 8]);
+    body.extend_from_slice(&channels.to_be_bytes());
+    body.extend_from_slice(&16u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    // The version-zero entry has only a 16.16 rate field. mdhd and codec
+    // configuration carry higher rates without wrapping this legacy field.
+    let entry_rate = if rate > u16::MAX as u32 { 0 } else { rate };
+    body.extend_from_slice(&(entry_rate << 16).to_be_bytes());
+    body.extend_from_slice(codec_cfg);
+    box_wrap(code, &body)
 }
 
 /// Build the 3-byte ETSI TS 102 366 `dac3` box from the first AC-3 syncframe header.
@@ -1125,6 +1320,9 @@ fn identity_matrix() -> [u8; 36] {
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
     pub handler: [u8; 4],
+    pub handler_name: String,
+    pub language_iso639_2: [u8; 3],
+    pub default: bool,
     pub codec: String,
     pub width: u32,
     pub height: u32,
@@ -1132,9 +1330,17 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub audio_specific_config: [u8; 2],
+    pub audio_specific_config_full: Vec<u8>,
+    pub sample_entry: Vec<u8>,
+    pub is_aac: bool,
     pub is_ac3: bool,
     pub timescale: u32,
+    pub movie_timescale: u32,
+    pub edit_media_start_ticks: u64,
+    pub edit_lead_movie_ticks: u64,
+    pub presented_duration_movie_ticks: u64,
     pub sample_delta: u32,
+    pub sample_durations: Vec<u32>,
     /// The length of the track in the units of its clock.
     ///
     /// A track whose pictures do not all last the same time is longer than
@@ -1151,6 +1357,11 @@ pub struct Mp4Track {
 }
 
 impl Mp4Track {
+    /// Total presented track duration, including an initial empty edit.
+    pub fn presented_duration_ms(&self) -> u64 {
+        self.edit_lead_movie_ticks.saturating_add(self.presented_duration_movie_ticks)
+            .saturating_mul(1000) / u64::from(self.movie_timescale.max(1))
+    }
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
@@ -1176,9 +1387,7 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
         let mut fourcc = [0u8; 4];
         fourcc.copy_from_slice(&data[pos + 4..pos + 8]);
         let (start, end) = if size == 1 {
-            if pos + 16 > data.len() {
-                break;
-            }
+            if data.len() - pos < 16 { return Vec::new(); }
             let large = u64::from_be_bytes([
                 data[pos + 8],
                 data[pos + 9],
@@ -1188,23 +1397,66 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
                 data[pos + 13],
                 data[pos + 14],
                 data[pos + 15],
-            ]) as usize;
-            (pos + 16, (pos + large).min(data.len()))
+            ]);
+            let Ok(large) = usize::try_from(large) else { return Vec::new(); };
+            if large < 16 { return Vec::new(); }
+            let Some(end) = pos.checked_add(large) else { return Vec::new(); };
+            (pos + 16, end)
         } else if size == 0 {
             (pos + 8, data.len())
         } else {
-            (pos + 8, (pos + size).min(data.len()))
+            if size < 8 { return Vec::new(); }
+            let Some(end) = pos.checked_add(size) else { return Vec::new(); };
+            (pos + 8, end)
         };
-        if end <= start {
-            break;
-        }
+        if end < start || end > data.len() { return Vec::new(); }
         out.push((fourcc, (start, end)));
         if size == 0 {
+            pos = data.len();
             break;
         }
-        pos = pos + size.max(8);
+        pos = end;
     }
+    if pos != data.len() { return Vec::new(); }
     out
+}
+
+fn validate_clear_audio_entry(entry: &[u8]) -> R<()> {
+    if entry.len() < 36 || be_u32(entry, 0) != Some(entry.len() as u32) {
+        return Err("Malformed audio sample entry".into());
+    }
+    let code = &entry[4..8];
+    if code == b"enca" || code == b"drms" || code == b"drmi" {
+        return Err("Protected audio cannot be copied as clear media".into());
+    }
+    if entry[14..16] != [0, 1] {
+        return Err("External audio data reference is unsupported".into());
+    }
+    let children = &entry[36..];
+    let parsed = boxes(children);
+    if !children.is_empty() && parsed.is_empty() {
+        return Err("Malformed audio codec configuration".into());
+    }
+    for (tag, _) in parsed {
+        if [*b"sinf", *b"schm", *b"schi", *b"pssh", *b"uuid", *b"meta", *b"udta", *b"ilst"]
+            .contains(&tag)
+        {
+            return Err("Protected or non-playback audio configuration is unsupported".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_dref(minf: &[u8]) -> Option<()> {
+    let dinf = find_box(minf, b"dinf")?;
+    let dref = find_box(dinf, b"dref")?;
+    if be_u32(dref, 4)? != 1 { return None; }
+    let entries = boxes(dref.get(8..)?);
+    if entries.len() != 1 || entries[0].0 != *b"url " { return None; }
+    let (start, end) = entries[0].1;
+    let body = &dref[8 + start..8 + end];
+    if body.len() != 4 || body[3] & 1 == 0 { return None; }
+    Some(())
 }
 
 fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
@@ -1230,33 +1482,149 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
 
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
-    let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
-    let moov = find_box(&data, b"moov").ok_or_else(|| "Not an MP4 file".to_string())?;
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let length = file.metadata().map_err(|e| format!("Cannot read the source: {e}"))?.len();
+    let mut position = 0u64;
+    let moov = loop {
+        if length.saturating_sub(position) < 8 {
+            return Err("Not an MP4 file".to_string());
+        }
+        file.seek(SeekFrom::Start(position)).map_err(|e| format!("Cannot seek in the source: {e}"))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8]).map_err(|e| format!("Cannot read the source: {e}"))?;
+        let short_size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (box_size, header_len) = if short_size == 1 {
+            file.read_exact(&mut header[8..]).map_err(|e| format!("Cannot read the source: {e}"))?;
+            (u64::from_be_bytes(header[8..].try_into().unwrap()), 16u64)
+        } else if short_size == 0 {
+            (length - position, 8u64)
+        } else {
+            (u64::from(short_size), 8u64)
+        };
+        if box_size < header_len || box_size > length - position {
+            return Err("Malformed MP4 box size".to_string());
+        }
+        if &header[4..8] == b"moov" {
+            let payload_len = usize::try_from(box_size - header_len).map_err(|_| "Movie header exceeds address space".to_string())?;
+            let mut payload = vec![0u8; payload_len];
+            file.read_exact(&mut payload).map_err(|e| format!("Cannot read the movie header: {e}"))?;
+            break payload;
+        }
+        position += box_size;
+    };
     let mut tracks = Vec::new();
-    for (code, (start, end)) in boxes(moov) {
+    let mvhd = find_box(&moov, b"mvhd").ok_or_else(|| "The movie header is missing".to_string())?;
+    let movie_timescale = if mvhd.first() == Some(&1) { be_u32(mvhd, 20) } else { be_u32(mvhd, 12) }
+        .filter(|&scale| scale > 0).ok_or_else(|| "The movie clock is invalid".to_string())?;
+    let mut track_ids = Vec::new();
+    for (code, (start, end)) in boxes(&moov) {
         if &code != b"trak" {
             continue;
         }
         let trak = &moov[start..end];
-        if let Some(track) = read_track(trak) {
+        if let Some(track) = read_track(trak, length, movie_timescale) {
+            let tkhd = find_box(trak, b"tkhd").ok_or_else(|| "The track header is missing".to_string())?;
+            let id_at = if tkhd.first() == Some(&1) { 20 } else { 12 };
+            track_ids.push(be_u32(tkhd, id_at).ok_or_else(|| "The track ID is missing".to_string())?);
             tracks.push(track);
+        } else {
+            let handler = find_box(trak, b"mdia")
+                .and_then(|mdia| find_box(mdia, b"hdlr"))
+                .and_then(|hdlr| hdlr.get(8..12));
+            if handler.is_none() || handler == Some(b"soun".as_slice()) || handler == Some(b"vide".as_slice()) {
+                return Err("Malformed MP4 media track".to_string());
+            }
         }
     }
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
+    fragments::index_fragments(path, &moov, &track_ids, &mut tracks)?;
+    for track in &mut tracks {
+        if track.presented_duration_movie_ticks == 0 && track.duration_ticks > 0 {
+            track.presented_duration_movie_ticks = (u128::from(track.duration_ticks)
+                * u128::from(track.movie_timescale) / u128::from(track.timescale.max(1)))
+                .min(u128::from(u64::MAX)) as u64;
+        }
+    }
     Ok(tracks)
 }
 
-fn read_track(trak: &[u8]) -> Option<Mp4Track> {
-    find_box(trak, b"tkhd")?;
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn be_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(bytes.get(at..at.checked_add(8)?)?.try_into().ok()?))
+}
+
+fn table_count(bytes: &[u8], header: usize, stride: usize) -> Option<usize> {
+    let count = usize::try_from(be_u32(bytes, 4)?).ok()?;
+    if count > bytes.len().checked_sub(header)? / stride {
+        return None;
+    }
+    Some(count)
+}
+
+fn read_track_edit(trak: &[u8], movie_scale: u32, media_scale: u32, media_duration: u64) -> Option<(u64, u64, u64)> {
+    let Some(edts) = find_box(trak, b"edts") else {
+        let presented = u128::from(media_duration) * u128::from(movie_scale) / u128::from(media_scale);
+        return Some((0, 0, u64::try_from(presented).ok()?));
+    };
+    let elst = find_box(edts, b"elst")?;
+    let version = *elst.first()?;
+    let stride = match version { 0 => 12, 1 => 20, _ => return None };
+    let count = table_count(elst, 8, stride)?;
+    if count == 0 || count > 2 { return None; }
+    let mut lead = 0u64;
+    let mut active = None;
+    for index in 0..count {
+        let at = 8 + index * stride;
+        let (duration, media_time, rate_at) = if version == 1 {
+            (be_u64(elst, at)?, i64::from_be_bytes(elst.get(at + 8..at + 16)?.try_into().ok()?), at + 16)
+        } else {
+            (u64::from(be_u32(elst, at)?), i64::from(i32::from_be_bytes(elst.get(at + 4..at + 8)?.try_into().ok()?)), at + 8)
+        };
+        if be_u32(elst, rate_at)? != 0x0001_0000 { return None; }
+        if media_time == -1 && index == 0 && count == 2 {
+            lead = duration;
+        } else if media_time >= 0 && active.is_none() {
+            active = Some((media_time as u64, duration));
+        } else {
+            return None;
+        }
+    }
+    let (start, duration) = active?;
+    Some((lead, start, duration))
+}
+
+fn track_title(trak: &[u8]) -> Option<String> {
+    let udta = find_box(trak, b"udta")?;
+    let meta = find_box(udta, b"meta")?;
+    let ilst = find_box(meta.get(4..)?, b"ilst")?;
+    let name = find_box(ilst, b"\xa9nam")?;
+    let data = find_box(name, b"data")?;
+    let text = data.get(8..)?;
+    Some(String::from_utf8_lossy(text).trim_end_matches('\0').to_string())
+}
+
+fn read_track(trak: &[u8], file_len: u64, movie_timescale: u32) -> Option<Mp4Track> {
+    let tkhd = find_box(trak, b"tkhd")?;
+    let default = (*tkhd.get(3)? & 1) != 0;
     let mdia = find_box(trak, b"mdia")?;
     let mut handler = [0u8; 4];
     let hdlr = find_box(mdia, b"hdlr")?;
-    handler.copy_from_slice(&hdlr[8..12]);
+    handler.copy_from_slice(hdlr.get(8..12)?);
+    let handler_name = String::from_utf8_lossy(hdlr.get(24..).unwrap_or_default())
+        .split('\0').next().unwrap_or("").to_string();
+    let handler_name = track_title(trak).filter(|title| !title.is_empty()).unwrap_or(handler_name);
     let mdhd = find_box(mdia, b"mdhd")?;
-    let mdhd_version = mdhd[0];
-    let (timescale, _duration) = if mdhd_version == 1 {
+    let mdhd_version = *mdhd.first()?;
+    if mdhd.len() < if mdhd_version == 1 { 34 } else { 22 } {
+        return None;
+    }
+    let (timescale, media_header_duration) = if mdhd_version == 1 {
         (
             u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
             u64::from_be_bytes([
@@ -1269,160 +1637,144 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64,
         )
     };
+    if timescale == 0 { return None; }
+    let (edit_lead_movie_ticks, edit_media_start_ticks, presented_duration_movie_ticks) =
+        read_track_edit(trak, movie_timescale, timescale, media_header_duration)?;
+    let language_at = if mdhd_version == 1 { 32 } else { 20 };
+    let packed = u16::from_be_bytes([*mdhd.get(language_at)?, *mdhd.get(language_at + 1)?]);
+    let language_iso639_2 = [
+        ((packed >> 10) as u8 & 31) + 0x60,
+        ((packed >> 5) as u8 & 31) + 0x60,
+        ((packed as u8) & 31) + 0x60,
+    ];
     let minf = find_box(mdia, b"minf")?;
+    if &handler == b"soun" || &handler == b"vide" {
+        validate_local_dref(minf)?;
+    }
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
-        read_stsd(stsd)?;
+    let (codec, width, height, avcc_record, audio_specific_config_full, sample_entry, is_aac, is_ac3, channels, entry_rate) =
+        read_stsd(stsd, handler)?;
+    if &handler == b"soun" { validate_clear_audio_entry(&sample_entry).ok()?; }
+    let audio_specific_config = audio_specific_config_full.get(..2).map(|bytes| [bytes[0], bytes[1]]).unwrap_or([0, 0]);
+    let sample_rate = if &handler == b"soun" {
+        if is_aac {
+            asc_sample_rate(&audio_specific_config_full).unwrap_or_else(|| if entry_rate == 0 { timescale } else { entry_rate })
+        } else if entry_rate == 0 {
+            timescale
+        } else {
+            entry_rate
+        }
+    } else {
+        entry_rate
+    };
+    if &handler == b"soun" && sample_rate == 0 { return None; }
+
+    let stsz = find_box(stbl, b"stsz")?;
+    let uniform = be_u32(stsz, 4)?;
+    let sample_count = usize::try_from(be_u32(stsz, 8)?).ok()?;
+    if sample_count as u64 > file_len {
+        return None;
+    }
+    if uniform > 0 && (sample_count as u64).checked_mul(u64::from(uniform))? > file_len {
+        return None;
+    }
+    if uniform == 0 && sample_count > (stsz.len().checked_sub(12)? / 4) {
+        return None;
+    }
+    let sizes: Vec<u32> = if uniform > 0 {
+        vec![uniform; sample_count]
+    } else {
+        (0..sample_count).map(|index| be_u32(stsz, 12 + index * 4)).collect::<Option<Vec<_>>>()?
+    };
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
+    let mut sample_durations = Vec::new();
     if let Some(stts) = find_box(stbl, b"stts") {
-        let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]);
-        for entry in 0..count as usize {
+        let count = table_count(stts, 8, 8)?;
+        for entry in 0..count {
             let at = 8 + entry * 8;
-            if at + 8 > stts.len() {
-                break;
-            }
-            let samples = u32::from_be_bytes([stts[at], stts[at + 1], stts[at + 2], stts[at + 3]]);
-            let delta = u32::from_be_bytes([stts[at + 4], stts[at + 5], stts[at + 6], stts[at + 7]]);
+            let samples = be_u32(stts, at)?;
+            let delta = be_u32(stts, at + 4)?;
+            if samples > 0 && delta == 0 { return None; }
             if entry == 0 {
                 sample_delta = delta;
             }
-            duration_ticks += u64::from(samples) * u64::from(delta);
+            let next_count = sample_durations.len().checked_add(samples as usize)?;
+            if next_count > sizes.len() { return None; }
+            duration_ticks = duration_ticks.checked_add(u64::from(samples) * u64::from(delta))?;
+            sample_durations.extend(std::iter::repeat_n(delta, samples as usize));
         }
+    } else {
+        return None;
     }
-    let mut sizes = Vec::new();
-    if let Some(stsz) = find_box(stbl, b"stsz") {
-        let uniform = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]);
-        let count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
-        if uniform > 0 {
-            sizes = vec![uniform; count];
-        } else {
-            for i in 0..count {
-                let at = 12 + i * 4;
-                if at + 4 > stsz.len() {
-                    break;
-                }
-                sizes.push(u32::from_be_bytes([
-                    stsz[at],
-                    stsz[at + 1],
-                    stsz[at + 2],
-                    stsz[at + 3],
-                ]));
-            }
-        }
+    if sample_durations.len() != sizes.len() {
+        return None;
     }
     let mut chunk_offsets = Vec::new();
     if let Some(stco) = find_box(stbl, b"stco") {
-        let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+        let count = table_count(stco, 8, 4)?;
         for i in 0..count {
             let at = 8 + i * 4;
-            if at + 4 > stco.len() {
-                break;
-            }
-            chunk_offsets.push(u64::from(u32::from_be_bytes([
-                stco[at],
-                stco[at + 1],
-                stco[at + 2],
-                stco[at + 3],
-            ])));
+            chunk_offsets.push(u64::from(be_u32(stco, at)?));
         }
     } else if let Some(co64) = find_box(stbl, b"co64") {
-        let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+        let count = table_count(co64, 8, 8)?;
         for i in 0..count {
             let at = 8 + i * 8;
-            if at + 8 > co64.len() {
-                break;
-            }
-            chunk_offsets.push(u64::from_be_bytes([
-                co64[at],
-                co64[at + 1],
-                co64[at + 2],
-                co64[at + 3],
-                co64[at + 4],
-                co64[at + 5],
-                co64[at + 6],
-                co64[at + 7],
-            ]));
+            chunk_offsets.push(be_u64(co64, at)?);
         }
-    }
+    } else { return None; }
     // Sample-to-chunk mapping.
     let mut entries: Vec<(u32, u32)> = Vec::new();
     if let Some(stsc) = find_box(stbl, b"stsc") {
-        let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
+        let count = table_count(stsc, 8, 12)?;
         for i in 0..count {
             let at = 8 + i * 12;
-            if at + 12 > stsc.len() {
-                break;
-            }
-            // An entry is first chunk, samples per chunk and the description
-            // index, each a whole number of bytes.
-            entries.push((
-                u32::from_be_bytes([stsc[at], stsc[at + 1], stsc[at + 2], stsc[at + 3]]),
-                u32::from_be_bytes([
-                    stsc[at + 4],
-                    stsc[at + 5],
-                    stsc[at + 6],
-                    stsc[at + 7],
-                ]),
-            ));
+            let first = be_u32(stsc, at)?;
+            let per_chunk = be_u32(stsc, at + 4)?;
+            let description = be_u32(stsc, at + 8)?;
+            if first == 0 || (per_chunk == 0 && !sizes.is_empty()) || description != 1
+                || entries.last().is_some_and(|(previous, _)| *previous >= first)
+            { return None; }
+            entries.push((first, per_chunk));
         }
-    }
-    let offsets = sample_offsets(&entries, &chunk_offsets, &sizes);
+    } else { return None; }
+    let offsets = sample_offsets(&entries, &chunk_offsets, &sizes, file_len)?;
     let mut sync_samples = Vec::new();
     if let Some(stss) = find_box(stbl, b"stss") {
-        let count = u32::from_be_bytes([stss[4], stss[5], stss[6], stss[7]]) as usize;
+        let count = table_count(stss, 8, 4)?;
         for i in 0..count {
             let at = 8 + i * 4;
-            if at + 4 > stss.len() {
-                break;
-            }
-            sync_samples.push(u32::from_be_bytes([
-                stss[at],
-                stss[at + 1],
-                stss[at + 2],
-                stss[at + 3],
-            ]));
+            let sample = be_u32(stss, at)?;
+            if sample == 0 || sample as usize > sizes.len() { return None; }
+            sync_samples.push(sample);
         }
     }
     let mut composition_offsets = Vec::new();
     if let Some(ctts) = find_box(stbl, b"ctts") {
-        let version = ctts[0];
-        let count = u32::from_be_bytes([ctts[4], ctts[5], ctts[6], ctts[7]]) as usize;
+        let version = *ctts.first()?;
+        if version > 1 { return None; }
+        let count = table_count(ctts, 8, 8)?;
         for i in 0..count {
             let at = 8 + i * 8;
-            if at + 8 > ctts.len() {
-                break;
-            }
-            let samples = u32::from_be_bytes([
-                ctts[at],
-                ctts[at + 1],
-                ctts[at + 2],
-                ctts[at + 3],
-            ]);
+            let samples = be_u32(ctts, at)?;
             let offset = if version == 1 {
-                i32::from_be_bytes([
-                    ctts[at + 4],
-                    ctts[at + 5],
-                    ctts[at + 6],
-                    ctts[at + 7],
-                ])
+                i32::from_be_bytes(ctts.get(at + 4..at + 8)?.try_into().ok()?)
             } else {
-                u32::from_be_bytes([
-                    ctts[at + 4],
-                    ctts[at + 5],
-                    ctts[at + 6],
-                    ctts[at + 7],
-                ]) as i32
+                i32::try_from(be_u32(ctts, at + 4)?).ok()?
             };
-            for _ in 0..samples {
-                composition_offsets.push(offset);
-            }
+            if composition_offsets.len().checked_add(samples as usize)? > sizes.len() { return None; }
+            composition_offsets.extend(std::iter::repeat_n(offset, samples as usize));
         }
+        if composition_offsets.len() != sizes.len() { return None; }
     }
     Some(Mp4Track {
         handler,
+        handler_name,
+        language_iso639_2,
+        default,
         codec,
         width,
         height,
@@ -1430,9 +1782,17 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         audio_specific_config,
+        audio_specific_config_full,
+        sample_entry,
+        is_aac,
         is_ac3,
         timescale,
+        movie_timescale,
+        edit_media_start_ticks,
+        edit_lead_movie_ticks,
+        presented_duration_movie_ticks,
         sample_delta,
+        sample_durations,
         duration_ticks,
         sizes,
         offsets,
@@ -1446,10 +1806,11 @@ fn sample_offsets(
     entries: &[(u32, u32)],
     chunk_offsets: &[u64],
     sizes: &[u32],
-) -> Vec<u64> {
+    file_len: u64,
+) -> Option<Vec<u64>> {
     let mut offsets = Vec::with_capacity(sizes.len());
     if entries.is_empty() || chunk_offsets.is_empty() {
-        return offsets;
+        return if sizes.is_empty() { Some(offsets) } else { None };
     }
     let mut sample_index = 0usize;
     for (entry_index, (first_chunk, samples_per_chunk)) in entries.iter().enumerate() {
@@ -1464,14 +1825,16 @@ fn sample_offsets(
                 if sample_index >= sizes.len() {
                     break;
                 }
+                let end = offset.checked_add(u64::from(sizes[sample_index]))?;
+                if end > file_len { return None; }
                 offsets.push(offset);
-                offset += u64::from(sizes[sample_index]);
+                offset = end;
                 sample_index += 1;
             }
             chunk += 1;
         }
     }
-    offsets
+    if sample_index == sizes.len() { Some(offsets) } else { None }
 }
 
 /// Read the sample description of a track.
@@ -1480,41 +1843,51 @@ type StsdInfo = (
     u32,
     u32,
     Vec<u8>,
-    [u8; 2],
+    Vec<u8>,
+    Vec<u8>,
+    bool,
     bool,
     u16,
     u32,
 );
 
-fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
+fn read_stsd(stsd: &[u8], handler: [u8; 4]) -> Option<StsdInfo> {
+    if be_u32(stsd, 4)? != 1 { return None; }
     let entry = boxes(stsd.get(8..)?).into_iter().next()?;
     let (code, (start, end)) = entry;
     // The entry sits behind the version, the flags and the entry count, so
     // its own range is offset by those eight bytes.
     let body = stsd.get(8 + start..8 + end)?;
+    let sample_entry = stsd.get(start..8 + end)?.to_vec();
     let codec = String::from_utf8_lossy(&code).into_owned();
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
-    let mut audio_specific_config = [0u8; 2];
+    let mut audio_specific_config = Vec::new();
+    let mut is_aac = false;
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if &code == b"avc1" || &code == b"avc3" {
+    if &handler == b"vide" && (&code == b"avc1" || &code == b"avc3") {
+        if body.len() < 78 { return None; }
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
         if let Some(avcc) = find_child_box(body, 78, b"avcC") {
             avcc_record = avcc.to_vec();
         }
-    } else if &code == b"mp4a" || &code == b"ac-3" {
+    } else if &handler == b"soun" {
+        if body.len() < 28 { return None; }
         is_ac3 = &code == b"ac-3";
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
         if let Some(esds) = find_child_box(body, 28, b"esds") {
-            if let Some(asc) = find_audio_specific_config(esds) {
-                audio_specific_config = asc;
+            let object_type = find_esds_object_type(esds);
+            is_aac = &code == b"mp4a" && object_type == Some(0x40);
+            if is_aac {
+                audio_specific_config = find_audio_specific_config(esds)?;
             }
         }
+        if is_aac && audio_specific_config.len() < 2 { return None; }
     }
     Some((
         codec,
@@ -1522,6 +1895,8 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         audio_specific_config,
+        sample_entry,
+        is_aac,
         is_ac3,
         channels,
         sample_rate,
@@ -1529,52 +1904,70 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
 }
 
 /// Pull the two byte AudioSpecificConfig out of an `esds` box.
-fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
+fn find_audio_specific_config(esds: &[u8]) -> Option<Vec<u8>> {
     let body = esds.get(4..)?;
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let tag = body[pos];
-        pos += 1;
-        if tag == 0x03 {
-            // DecoderConfigDescriptor
-            if pos + 3 > body.len() {
-                return None;
-            }
-            let len = body[pos + 1] as usize;
-            pos += 3;
-            let end = (pos + len).min(body.len());
-            pos = end;
+    // MPEG descriptor lengths use up to four seven-bit groups. Common
+    // encoders write the full four-byte form even for a short ASC.
+    for start in 0..body.len() {
+        if body[start] != 0x05 {
             continue;
         }
-        if tag == 0x04 {
-            if pos >= body.len() {
-                return None;
+        let mut length = 0usize;
+        let mut position = start + 1;
+        let mut complete = false;
+        for _ in 0..4 {
+            let byte = *body.get(position)?;
+            position += 1;
+            length = (length << 7) | usize::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                complete = true;
+                break;
             }
-            let len = body[pos] as usize;
-            pos += 1;
-            let end = (pos + len).min(body.len());
-            pos = end;
-            continue;
         }
-        if tag == 0x05 {
-            if pos + 2 > body.len() {
-                return None;
-            }
-            let len = body[pos] as usize;
-            pos += 1;
-            if len >= 2 && pos + 2 <= body.len() {
-                return Some([body[pos], body[pos + 1]]);
-            }
-            return None;
+        if complete && length >= 2 && position.checked_add(length)? <= body.len() {
+            return Some(body[position..position + length].to_vec());
         }
-        if tag == 0x06 {
-            pos += 1;
-            continue;
-        }
-        // Unknown tag: stop rather than walk into the wrong bytes.
-        return None;
     }
     None
+}
+
+fn find_esds_object_type(esds: &[u8]) -> Option<u8> {
+    let body = esds.get(4..)?;
+    for start in 0..body.len() {
+        if body[start] != 0x04 { continue; }
+        let mut length = 0usize;
+        let mut position = start + 1;
+        for _ in 0..4 {
+            let byte = *body.get(position)?;
+            position += 1;
+            length = (length << 7) | usize::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                if length >= 13 && position.checked_add(length)? <= body.len() {
+                    return body.get(position).copied();
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn asc_sample_rate(asc: &[u8]) -> Option<u32> {
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000,
+        22_050, 16_000, 12_000, 11_025, 8_000, 7_350,
+    ];
+    let first = *asc.first()?;
+    let second = *asc.get(1)?;
+    let index = usize::from(((first & 0x07) << 1) | (second >> 7));
+    if index == 15 {
+        let third = u32::from(*asc.get(2)?);
+        let fourth = u32::from(*asc.get(3)?);
+        let fifth = u32::from(*asc.get(4)?);
+        Some((u32::from(second & 0x7f) << 17) | (third << 9) | (fourth << 1) | (fifth >> 7))
+    } else {
+        RATES.get(index).copied()
+    }
 }
 
 /// Read one sample of a track out of an open file.
@@ -1725,6 +2118,12 @@ mod tests {
             bytes.windows(4).any(|w| w == b"ctts"),
             "a reordered track must carry a composition offset box"
         );
+        assert_eq!(find_box(&bytes, b"moov").and_then(|moov| find_box(moov, b"trak"))
+            .and_then(|trak| find_box(trak, b"mdia"))
+            .and_then(|mdia| find_box(mdia, b"minf"))
+            .and_then(|minf| find_box(minf, b"stbl"))
+            .and_then(|stbl| find_box(stbl, b"ctts"))
+            .and_then(|ctts| ctts.first().copied()), Some(1));
         verify_clean_metadata(&bytes).expect("clean metadata");
 
         let tracks = read_tracks(&target).expect("tracks");
@@ -1733,19 +2132,18 @@ mod tests {
             .find(|t| t.is_video())
             .expect("a video track");
         assert_eq!(video.composition_offsets.len(), 4);
-        // The stored offsets are moved forward so the earliest one is zero.
-        assert_eq!(video.composition_offsets, vec![2000, 4000, 2000, 0]);
+        assert_eq!(video.composition_offsets, vec![0, 2000, 0, -2000]);
         assert_eq!(
             (0..4)
                 .map(|i| video.composition_offset_frames(i))
                 .collect::<Vec<i32>>(),
-            vec![2, 4, 2, 0]
+            vec![0, 2, 0, -2]
         );
         // The picture that is shown two frames after it is decoded is the
         // second one, and the picture that is shown before it is decoded is
         // the last one.
-        assert_eq!(video.composition_offset_frames(1), 4);
-        assert_eq!(video.composition_offset_frames(3), 0);
+        assert_eq!(video.composition_offset_frames(1), 2);
+        assert_eq!(video.composition_offset_frames(3), -2);
         let mut shown: Vec<usize> = (0..4).collect();
         shown.sort_by_key(|i| {
             *i as i64 * video.sample_delta as i64 + video.composition_offsets[*i] as i64

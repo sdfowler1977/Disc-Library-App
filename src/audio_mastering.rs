@@ -17,7 +17,6 @@ use crate::disc::R;
 use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
 use crate::media_pipeline::types::MemoryPolicy;
 use std::collections::VecDeque;
-use std::io::Read;
 use std::path::Path;
 
 const PI: f64 = 3.141592653589793;
@@ -1528,41 +1527,73 @@ fn channel_mask(channels: usize) -> u32 {
 /// Read a wave file.
 pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = std::io::Cursor::new(bytes.as_slice());
-    let mut header = [0u8; 12];
-    take(&mut reader, &mut header)?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
-    let mut format: Option<(u16, usize, u32, u16)> = None;
-    let mut sound: Option<Vec<u8>> = None;
-    loop {
-        let mut chunk = [0u8; 8];
-        if reader.read_exact(&mut chunk).is_err() {
-            break;
+    let declared = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let riff_end = if declared == u32::MAX {
+        bytes.len() // Streaming RIFF: data runs to the physical end of file.
+    } else {
+        let end = (declared as usize).checked_add(8).ok_or("Invalid RIFF size")?;
+        if end < 12 || end > bytes.len() {
+            return Err("The wave file is truncated: RIFF size exceeds file length".into());
         }
-        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
-        let mut body = vec![0u8; size];
-        take(&mut reader, &mut body)?;
+        end
+    };
+    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut sound: Option<(&[u8], bool)> = None;
+    let mut position = 12usize;
+    while position < riff_end {
+        let header_end = position.checked_add(8).ok_or("Invalid wave chunk offset")?;
+        if header_end > riff_end {
+            return Err("The wave file is truncated: incomplete chunk header".into());
+        }
+        let chunk = &bytes[position..header_end];
+        let declared_size = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let streaming_data = declared_size == u32::MAX && &chunk[0..4] == b"data";
+        if declared_size == u32::MAX && !streaming_data {
+            return Err("Invalid streaming wave chunk size".into());
+        }
+        let size = if streaming_data { riff_end - header_end } else { declared_size as usize };
+        let body_end = header_end.checked_add(size).ok_or("Invalid wave chunk size")?;
+        if body_end > riff_end {
+            return Err("The wave file is truncated: chunk exceeds RIFF data".into());
+        }
+        let body = &bytes[header_end..body_end];
         match &chunk[0..4] {
             b"fmt " => format = Some(parse_format(&body)?),
-            b"data" => sound = Some(body),
+            b"data" => sound = Some((body, streaming_data)),
             _ => {}
         }
-        if size % 2 == 1 {
-            let mut pad = [0u8; 1];
-            let _ = reader.read_exact(&mut pad);
+        position = body_end;
+        if !streaming_data && size % 2 == 1 {
+            position = position.checked_add(1).ok_or("Invalid wave padding")?;
+            if position > riff_end {
+                return Err("The wave file is truncated: missing chunk pad".into());
+            }
         }
     }
     let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
-    let body = sound.ok_or("The wave file carries no sound")?;
-    decode_samples(&body, channels, rate, bits, code)
-}
-
-fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
-    reader
-        .read_exact(buffer)
-        .map_err(|error| format!("The wave file is truncated: {error}"))
+    let (body, streaming_data) = sound.ok_or("The wave file carries no sound")?;
+    // A streaming data chunk has no declared end. One final zero byte can be
+    // the RIFF word-alignment pad when the final PCM frame has odd byte size.
+    let body = if streaming_data && body.last() == Some(&0) {
+        let stride = match (code, bits) {
+            (1, 16) => 2,
+            (1, 24) => 3,
+            (1, 32) | (3, 32) => 4,
+            _ => 0,
+        };
+        let frame_bytes = stride * channels;
+        if frame_bytes % 2 == 1 && body.len() % frame_bytes == 1 {
+            &body[..body.len() - 1]
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    decode_samples(body, channels, rate, bits, code)
 }
 
 /// Read the format chunk of a wave file.
@@ -1575,7 +1606,10 @@ fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
     let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
     let bits = u16::from_le_bytes([body[14], body[15]]);
     // An extended header names the real encoding inside the extension.
-    if code == 0xfffe && body.len() >= 26 {
+    if code == 0xfffe && body.len() < 40 {
+        return Err("The extended format chunk is too short".into());
+    }
+    if code == 0xfffe {
         let inner = u16::from_le_bytes([body[24], body[25]]);
         return Ok((inner, channels, rate, bits));
     }
@@ -1584,8 +1618,8 @@ fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
 
 /// Turn the bytes of a wave file into samples.
 fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16) -> R<Soundtrack> {
-    if channels == 0 {
-        return Err("The wave file carries no channels".into());
+    if !(1..=8).contains(&channels) || rate == 0 {
+        return Err("The wave file has invalid channels or sample rate".into());
     }
     let stride = match (code, bits) {
         (1, 16) => 2,
@@ -1598,7 +1632,11 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
             ))
         }
     };
-    let frames = body.len() / (stride * channels);
+    let frame_bytes = stride * channels;
+    if !body.len().is_multiple_of(frame_bytes) {
+        return Err("The wave file ends in an incomplete audio frame".into());
+    }
+    let frames = body.len() / frame_bytes;
     let mut samples = vec![0.0f32; frames * channels];
     for frame in 0..frames {
         for channel in 0..channels {

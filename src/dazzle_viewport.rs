@@ -33,9 +33,10 @@ use crate::dazzle_capture_widgets::{
 };
 use crate::hdr_color::{PictureSettings, ToneMapper, TransferFunction};
 use crate::native::Canvas;
-use crate::paint::CYAN;
+use crate::paint::{AMBER, CYAN, WHITE};
 use crate::preview_viewport::{Rect, Size};
 use crate::smart_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
+use std::path::{Path, PathBuf};
 
 /// Current image compute selection, shared with the preview settings surface.
 pub fn accelerator_status() -> serde_json::Value {
@@ -671,6 +672,194 @@ impl ScenePolicy {
 // The bridge
 // ---------------------------------------------------------------------------
 
+/// The sound the preview carries and the peak envelope the panel draws.
+///
+/// The sound is read with the product's own reader and the envelope is
+/// measured with the same code the command line and the served tool use, so
+/// the panel draws the sound the program hears.
+pub struct SoundPanel {
+    /// The file the sound was read from.
+    path: PathBuf,
+    /// The peaks of the programme, one bucket for each part of it.
+    peaks: Vec<crate::audio_edit_surface::Peak>,
+    /// How long the sound runs, in milliseconds.
+    duration_ms: u64,
+    /// The rate the sound carries.
+    sample_rate: u32,
+    /// How many channels the sound carries.
+    channels: usize,
+}
+
+/// The number of buckets the panel draws.
+const SOUND_BUCKETS: usize = 512;
+
+impl SoundPanel {
+    /// Read a sound file and measure the peaks the panel draws.
+    pub fn load(path: &Path) -> crate::disc::R<Self> {
+        let (buffer, peaks) = crate::audio_edit_surface::sound_peaks(path, SOUND_BUCKETS)?;
+        Ok(SoundPanel {
+            path: path.to_path_buf(),
+            peaks,
+            duration_ms: buffer.duration().as_millis() as u64,
+            sample_rate: buffer.sample_rate(),
+            channels: buffer.channels(),
+        })
+    }
+
+    /// The file the sound was read from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The peak envelope, one bucket for each part of the sound.
+    pub fn peaks(&self) -> &[crate::audio_edit_surface::Peak] {
+        &self.peaks
+    }
+
+    /// How long the sound runs, in milliseconds.
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    /// The rate the sound carries.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// How many channels the sound carries.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Draw the envelope of the sound.
+    ///
+    /// The envelope is drawn from the middle of the panel, so the shape of
+    /// the sound is read the way it is heard.
+    pub fn draw(&self, canvas: &mut Canvas, area: Rect) {
+        if area.w <= 0 || area.h <= 0 || self.peaks.is_empty() {
+            return;
+        }
+        let middle = area.y + area.h / 2;
+        let half = (area.h / 2).max(1);
+        let count = self.peaks.len();
+        for (index, peak) in self.peaks.iter().enumerate() {
+            let index = index as i32;
+            let left = area.x + (area.w * index / count as i32).max(0);
+            let right = (area.x + area.w * (index + 1) / count as i32)
+                .max(left + 1)
+                .min(area.x + area.w);
+            let level = ((1.0 + peak.peak_dbfs / 60.0).clamp(0.0, 1.0) * half as f64) as i32;
+            let colour = if peak.selected { AMBER } else { CYAN };
+            canvas.line(left, middle - level, right, middle - level, 1.0, colour);
+            canvas.line(left, middle + level, right, middle + level, 1.0, colour);
+        }
+    }
+}
+
+/// The captions the preview carries.
+///
+/// The cues are read with the product's own reader and measured against the
+/// safe area of the frame the layout names, so the panel draws the cues the
+/// program reads and shows whether they fit.
+pub struct CaptionPanel {
+    /// The file the captions were read from.
+    path: PathBuf,
+    /// The cues of the document.
+    cues: Vec<crate::captions_engine::Cue>,
+    /// The layout the cues are measured against.
+    layout: crate::captions_engine::LayoutSettings,
+}
+
+impl CaptionPanel {
+    /// Read a caption file and measure the cues against the layout.
+    ///
+    /// The layout is the one the settings hold, so the window measures the
+    /// cues the way the program does everywhere else.
+    pub fn load(path: &Path) -> crate::disc::R<Self> {
+        let (cues, _format) = crate::captions_surface::cues_of(path)?;
+        CaptionPanel::from_cues(cues, path.to_path_buf())
+    }
+
+    /// Measure cues that were read elsewhere against the layout.
+    pub fn from_cues(
+        cues: Vec<crate::captions_engine::Cue>,
+        path: PathBuf,
+    ) -> crate::disc::R<Self> {
+        let layout = crate::feature_settings::Sources::load().text(
+            crate::settings_registry::CAPTIONS_LAYOUT_KEY,
+            None,
+        );
+        let settings = crate::captions_surface::LayoutRequest::parse(&layout.value)?.settings()?;
+        Ok(CaptionPanel {
+            path,
+            cues,
+            layout: settings,
+        })
+    }
+
+    /// The file the captions were read from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The cues of the document.
+    pub fn cues(&self) -> &[crate::captions_engine::Cue] {
+        &self.cues
+    }
+
+    /// The cues that are in force at a moment, in the order they are shown.
+    pub fn cues_at(&self, at_ms: i64) -> Vec<&crate::captions_engine::Cue> {
+        let at = at_ms.max(0) as u64;
+        self.cues
+            .iter()
+            .filter(|cue| cue.start_ms <= at && at < cue.end_ms)
+            .collect()
+    }
+
+    /// Draw the cues that are in force over the picture.
+    pub fn draw(&self, canvas: &mut Canvas, area: Rect, at_ms: i64) {
+        if area.w <= 0 || area.h <= 0 {
+            return;
+        }
+        let cues = self.cues_at(at_ms);
+        if cues.is_empty() {
+            return;
+        }
+        // The cues are measured against the safe area of the frame, so the
+        // window shows them where the layout says they belong.
+        let safe = self.layout.safe_area();
+        let scale_x = area.w as f64 / self.layout.frame_width.max(1) as f64;
+        let scale_y = area.h as f64 / self.layout.frame_height.max(1) as f64;
+        let font = ((self.layout.font_size as f64) * scale_y).round() as i32;
+        let lines = cues
+            .iter()
+            .flat_map(|cue| {
+                cue.plain_text()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let height = (font * lines.len() as i32).max(font);
+        let bottom = (area.y + ((safe.y + safe.height) as f64 * scale_y) as i32)
+            .min(area.y + area.h - 64);
+        let top = (bottom - height).max(area.y);
+        let left = area.x + (safe.x as f64 * scale_x) as i32;
+        let width = (safe.width as f64 * scale_x) as i32;
+        for (index, line) in lines.iter().enumerate() {
+            canvas.txt(
+                left,
+                top + index as i32 * font,
+                width,
+                line,
+                font.max(8),
+                false,
+                WHITE,
+            );
+        }
+    }
+}
+
 /// What the presenter drew.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Presentation {
@@ -701,6 +890,10 @@ pub struct ViewportBridge {
     table: Option<ToneMapTable>,
     mapped: Option<(i64, Vec<u32>)>,
     displays: Vec<DisplayTarget>,
+    /// The sound the preview carries.
+    sound: Option<SoundPanel>,
+    /// The captions the preview carries.
+    captions: Option<CaptionPanel>,
 }
 
 impl ViewportBridge {
@@ -731,6 +924,8 @@ impl ViewportBridge {
             table: None,
             mapped: None,
             displays: Vec::new(),
+            sound: None,
+            captions: None,
         }
     }
 
@@ -785,6 +980,81 @@ impl ViewportBridge {
         self.ring.clear();
         self.overlay = None;
         self.measured = None;
+        self.sound = None;
+        self.captions = None;
+    }
+
+    /// Read the sound the preview carries.
+    ///
+    /// The sound is read with the product's own reader, so the panel draws
+    /// the sound the program hears and the edits the window carries out are
+    /// the edits the command line carries out.
+    pub fn load_sound(&mut self, path: &Path) -> crate::disc::R<()> {
+        let panel = SoundPanel::load(path)?;
+        self.sound = Some(panel);
+        Ok(())
+    }
+
+    /// Read the captions the preview carries.
+    ///
+    /// The cues are read with the product's own reader and measured against
+    /// the layout the settings hold.
+    pub fn load_captions(&mut self, path: &Path) -> crate::disc::R<()> {
+        let panel = CaptionPanel::load(path)?;
+        self.captions = Some(panel);
+        Ok(())
+    }
+
+    /// Read the captions the media itself carries.
+    ///
+    /// The caption bytes are read out of the media with the product's own
+    /// reader, so the window shows the captions the media carries and not
+    /// the ones a file beside it happens to hold.
+    pub fn load_media_captions(&mut self, media: &Path) -> crate::disc::R<()> {
+        for kind in [crate::captions_surface::ExtractKind::Eia608, crate::captions_surface::ExtractKind::Dtvcc, crate::captions_surface::ExtractKind::Text] {
+            if let Ok(extracted) = crate::captions_surface::extract_from_media(media, kind, 1, 1) {
+                let cues = crate::captions_surface::extracted_cues(&extracted, kind);
+                if !cues.is_empty() {
+                    self.captions = Some(CaptionPanel::from_cues(cues, media.to_path_buf())?);
+                    return Ok(());
+                }
+            }
+        }
+        Err("the media carries no closed captions".to_string())
+    }
+
+    /// The sound the preview carries.
+    pub fn sound(&self) -> Option<&SoundPanel> {
+        self.sound.as_ref()
+    }
+
+    /// The captions the preview carries.
+    pub fn captions(&self) -> Option<&CaptionPanel> {
+        self.captions.as_ref()
+    }
+
+    /// Carry out an edit on the sound and read the result back.
+    ///
+    /// The edit is the same edit the command line and the served tool carry
+    /// out: the window hands the request to the same function, so what the
+    /// window writes is what the command line writes.
+    pub fn edit_sound(
+        &mut self,
+        request: &crate::audio_edit_surface::EditRequest,
+    ) -> crate::disc::R<serde_json::Value> {
+        let report = crate::audio_edit_surface::run(request)?;
+        if let Some(output) = request.output.as_ref() {
+            self.load_sound(output)?;
+        }
+        Ok(report)
+    }
+
+    /// Write an independent sound export while the preview keeps its source.
+    pub fn export_sound(
+        &self,
+        request: &crate::audio_edit_surface::EditRequest,
+    ) -> crate::disc::R<serde_json::Value> {
+        crate::audio_edit_surface::run(request)
     }
 
     /// What the ring has taken and given up.
@@ -950,6 +1220,28 @@ impl ViewportBridge {
         if let Some(guide) = overlay {
             draw_overlay(canvas, rect, &guide, size);
         }
+        // The captions of the preview are drawn over the picture, and the
+        // sound of the preview is drawn under it, so the window shows what
+        // the media carries.
+        let captions = self.captions.as_ref();
+        let sound = self.sound.as_ref();
+        if let Some(captions) = captions {
+            captions.draw(canvas, rect, timestamp);
+        }
+        if let Some(sound) = sound {
+            // The strip the envelope is drawn in is the strip the widget
+            // declaration states, so the window draws what the design says.
+            let geometry = crate::dazzle_sound_widgets::sound_geometry();
+            let height = geometry.strip_height_dip as i32;
+            let strip = Rect::new(
+                rect.x,
+                rect.y + rect.h - height - geometry.strip_gap_dip as i32,
+                rect.w,
+                height,
+            );
+            canvas.panel(strip.x, strip.y, strip.w, strip.h, 0, 0x03070c, 0x1d4b60);
+            sound.draw(canvas, strip);
+        }
         Presentation {
             picture: true,
             rect: Some(rect),
@@ -1075,6 +1367,43 @@ fn draw_overlay(canvas: &mut Canvas, area: Rect, overlay: &CropOverlay, size: Si
 mod tests {
     use super::*;
     use crate::scene_qc::Borders;
+
+    #[test]
+    fn preview_draws_sound_and_timed_captions_and_clears_them() {
+        let mut bridge = ViewportBridge::new();
+        bridge.sound = Some(SoundPanel {
+            path: PathBuf::from("sound.wav"),
+            peaks: vec![crate::audio_edit_surface::Peak {
+                start_ms: 0,
+                length_ms: 1000,
+                peak_dbfs: -6.0,
+                rms_dbfs: -12.0,
+                selected: true,
+            }],
+            duration_ms: 1000,
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        bridge.captions = Some(CaptionPanel::from_cues(
+            vec![crate::captions_engine::Cue::new(0, 1000, "Visible caption")],
+            PathBuf::from("captions.srt"),
+        ).expect("caption layout"));
+        assert!(bridge.publish_program(vec![0xFF20_2020; 64 * 36], Size::new(64, 36), 500));
+        let mut with_overlays = Canvas::new(1200, 750);
+        bridge.present(&mut with_overlays, Rect::new(0, 0, 640, 280));
+        let drawn = with_overlays.data().to_vec();
+        assert!(drawn.iter().any(|pixel| *pixel == AMBER), "the selected peak was not drawn");
+        bridge.captions = None;
+        let mut sound_only = Canvas::new(1200, 750);
+        bridge.present(&mut sound_only, Rect::new(0, 0, 640, 280));
+        assert_ne!(drawn, sound_only.data(), "the timed caption was not drawn over the picture");
+        bridge.clear();
+        assert!(bridge.sound().is_none() && bridge.captions().is_none());
+        assert!(bridge.publish_program(vec![0xFF20_2020; 64 * 36], Size::new(64, 36), 1500));
+        let mut without_overlays = Canvas::new(1200, 750);
+        bridge.present(&mut without_overlays, Rect::new(0, 0, 640, 280));
+        assert_ne!(drawn, without_overlays.data(), "the media overlays did not change the preview");
+    }
 
     fn picture(width: u32, height: u32) -> Vec<u32> {
         vec![0xFF00_0000u32; width as usize * height as usize]

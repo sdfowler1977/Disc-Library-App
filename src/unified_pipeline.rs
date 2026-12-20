@@ -401,7 +401,7 @@ impl Delivery {
         let fps = picture_rate(plan);
         let encoder =
             RealH264Encoder::new(plan.width as usize, plan.height as usize, fps, plan.video_kbps);
-        let sound = aac::AacEncoder::with_config(plan.audio.encoder_config());
+        let sound = aac::AacEncoder::with_config(plan.audio.encoder_config())?;
         let mut tracks = vec![Track::picture(
             plan.width,
             plan.height,
@@ -418,8 +418,8 @@ impl Delivery {
             );
             tracks.push(Track::sound(
                 *b"mp4a",
-                config.sample_rate,
-                config.channels,
+                sound.sample_rate,
+                sound.channels,
                 *b"und",
                 &esds,
             ));
