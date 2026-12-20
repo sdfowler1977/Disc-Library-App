@@ -100,6 +100,14 @@ mod studio_audio_mixer;
 mod hotkey_macros;
 #[allow(dead_code)]
 mod proxy_smartrender;
+#[allow(dead_code)]
+mod time_remap;
+#[allow(dead_code)]
+mod keyframe_motion;
+#[allow(dead_code)]
+mod interchange_atoms;
+#[allow(dead_code)]
+mod media_organizer;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
