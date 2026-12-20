@@ -22,9 +22,7 @@ mod capture;
 #[allow(dead_code)]
 mod screen_capture;
 mod replay_buffer;
-#[allow(dead_code)]
 mod dazzle_drive_widgets;
-#[allow(dead_code)]
 mod dazzle_series_widgets;
 mod command;
 mod content_match;
@@ -67,7 +65,6 @@ mod series_planner;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)] mod dazzle_studio_widgets;
-#[allow(dead_code)]
 mod delivery_profiles;
 #[allow(dead_code)] mod dazzle_codec_widgets;
 mod detail;
@@ -91,10 +88,8 @@ mod reliability;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
 #[allow(dead_code)] mod memory_budget;
-#[allow(dead_code)]
 mod dazzle_catalog_widgets;
 pub mod net;
-#[allow(dead_code)]
 mod network_delivery;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
@@ -135,7 +130,6 @@ mod media_organizer;
 mod dvd_navigator;
 #[allow(dead_code)]
 mod scene_transitions;
-#[allow(dead_code)]
 mod dazzle_studio_mixer_widgets;
 #[allow(dead_code)]
 mod motion_graphics;
