@@ -342,7 +342,12 @@ fn matched_step_rows(row: &[u8], reference: &[u8], limit: usize) -> (f64, f64) {
 /// The median of a set of values, in place.
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    values[values.len() / 2]
+    let mid = values.len() / 2;
+    if values.len() % 2 == 0 {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
 }
 
 /// The standard deviation of a set of values.
