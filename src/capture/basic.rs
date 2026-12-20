@@ -49,6 +49,15 @@ use super::automation::{
 use super::config::{BasicSettings, EngineSettings, MonitorFocus};
 #[cfg(windows)]
 use super::config::EncoderPreference;
+#[cfg(windows)]
+use super::engine::EngineMode;
+#[cfg(windows)]
+use super::settings;
+#[cfg(windows)]
+use disc_os_ffi::encode_settings::{
+    cfr_frame_duration_hns, cfr_frame_timestamp_hns, AudioTrackSettings, EncodePixelFormat,
+    VideoEncodeSettings,
+};
 use super::frame::{self, channel_delta, Frame, Rect, R};
 use super::upscale;
 use crate::sr_engine::SrModel;
@@ -791,12 +800,19 @@ fn derive_policy(settings: &BasicSettings) -> AutomationPolicy {
 
 /// Plan the output file for one recording: the capture folder, a sanitised
 /// episode slug and a wall-clock stamp, with a collision suffix when the same
-/// name is already taken.
+/// name is already taken. The recording is written into the container the
+/// runtime settings chose.
 pub fn plan_output_path(
     directory: &Path,
     episode_title: Option<&str>,
     started: SystemTime,
+    container: &str,
 ) -> PathBuf {
+    let ext = if container.eq_ignore_ascii_case("wmv") {
+        "wmv"
+    } else {
+        "mp4"
+    };
     let slug = sanitize_title(episode_title.unwrap_or("capture"));
     let secs = started
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -804,10 +820,10 @@ pub fn plan_output_path(
         .unwrap_or(0);
     let (year, month, day, hour, minute, second) = civil_from_unix(secs);
     let stamp = format!("{year:04}-{month:02}-{day:02}_{hour:02}{minute:02}{second:02}");
-    let mut path = directory.join(format!("{slug}_{stamp}.mp4"));
+    let mut path = directory.join(format!("{slug}_{stamp}.{ext}"));
     let mut suffix = 2;
     while path.exists() {
-        path = directory.join(format!("{slug}_{stamp}-{suffix}.mp4"));
+        path = directory.join(format!("{slug}_{stamp}-{suffix}.{ext}"));
         suffix += 1;
     }
     path
@@ -960,6 +976,11 @@ struct BasicRecorder {
     width: usize,
     height: usize,
     frame_dur_hns: i64,
+    /// The frame rate the constant frame rate timeline is computed from.
+    fps: u32,
+    /// Whether the recording holds a constant frame rate timeline; a false
+    /// value timestamps each picture as it arrives instead.
+    cfr: bool,
     v_idx: u64,
     audio_samples_written: u64,
     last_v_ts: i64,
@@ -1082,7 +1103,10 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
             "The focused capture area is {w}x{h}, too small to record"
         ));
     }
-    let fps = settings.basic.fps.clamp(5, 60);
+    // The frame rate is a runtime value: any positive rate works and the
+    // machine and the encoder bound it, never a product ceiling. The settings
+    // are validated above, so it is never zero.
+    let fps = settings.basic.fps;
     let keep_awake = settings.basic.keep_screen_awake;
     let encoder = settings.studio.encoder;
     let stop = Arc::new(AtomicBool::new(false));
@@ -1261,12 +1285,25 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                     .as_ref()
                     .map(|f| (f.width as usize, f.height as usize))
                     .unwrap_or((w as usize, h as usize));
+                // The encoder is configured from the resolved runtime
+                // settings, at the geometry the first recorded frame carried.
+                let video = settings::video_settings(
+                    &settings,
+                    EngineMode::Basic,
+                    geometry.0 as u32,
+                    geometry.1 as u32,
+                    EncodePixelFormat::Nv12,
+                );
+                let audio = settings::audio_tracks(&settings, EngineMode::Basic);
+                let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                 recorder = Some(open_basic_recorder(
                     &out_dir,
                     session.episode_title(),
-                    geometry,
-                    fps,
+                    &video,
+                    &audio,
+                    cfr,
                     encoder,
+                    &settings.basic.container,
                 )?);
             }
 
@@ -1329,9 +1366,11 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
 fn open_basic_recorder(
     out_dir: &Path,
     episode_title: Option<&str>,
-    geometry: (usize, usize),
-    fps: u32,
+    video: &VideoEncodeSettings,
+    audio: &[AudioTrackSettings],
+    cfr: bool,
     encoder: EncoderPreference,
+    container: &str,
 ) -> R<BasicRecorder> {
     use disc_os_ffi::capture_win as win;
     fs::create_dir_all(out_dir)
@@ -1345,27 +1384,29 @@ fn open_basic_recorder(
             let _ = writer.enable_hardware_transforms();
         }
     }
-    let out = plan_output_path(out_dir, episode_title, SystemTime::now());
+    let out = plan_output_path(out_dir, episode_title, SystemTime::now(), container);
     writer.open_url(&out)?;
-    writer.configure_video(
-        geometry.0,
-        geometry.1,
-        fps,
-        disc_os_ffi::media_mf::VideoCodec::H264,
-        disc_os_ffi::media_mf::PixelFormat::Nv12,
-    )?;
-    writer.configure_audio()?;
+    // The encoder is configured from the runtime settings: the rate, the
+    // frame rate, the rate control, the codec, the keyframe interval and the
+    // audio tracks are all values the user, the environment or the command
+    // line chose, carried through uncapped.
+    writer.configure_video(video)?;
+    writer.configure_audio_tracks(audio)?;
     writer.begin_writing()?;
+    let width = video.width as usize;
+    let height = video.height as usize;
     Ok(BasicRecorder {
         writer,
         output: out,
-        width: geometry.0,
-        height: geometry.1,
-        frame_dur_hns: 10_000_000 / fps as i64,
+        width,
+        height,
+        frame_dur_hns: video.frame_duration_hns(),
+        fps: video.fps,
+        cfr,
         v_idx: 0,
         audio_samples_written: 0,
         last_v_ts: -1,
-        nv12: vec![0u8; geometry.0 * geometry.1 * 3 / 2],
+        nv12: vec![0u8; width * height * 3 / 2],
     })
 }
 
@@ -1404,8 +1445,10 @@ fn tag_captured_mp4(path: &Path) {
     );
 }
 
-/// Convert one prepared frame to NV12 and write it with a real QPC wall-clock
-/// timestamp, fitting it to the pinned encoder geometry when the crop moved.
+/// Convert one prepared frame to NV12 and write it, fitting it to the pinned
+/// encoder geometry when the crop moved. A constant frame rate recording
+/// stamps it from its index and the frame rate; a variable frame rate
+/// recording stamps it from the wall clock.
 #[cfg(windows)]
 fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, freq: i64) -> R<()> {
     use disc_os_ffi::capture_win as win;
@@ -1418,14 +1461,26 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, fre
         let fitted = fit_to_encoder(frame, rec.width as u32, rec.height as u32)?;
         crate::capture::bgra_to_nv12(&fitted.bgra, rec.width, rec.height, &mut rec.nv12);
     }
-    let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
-    let v_ts = if rec.v_idx == 0 {
-        0
+    // A constant frame rate recording stamps each picture from its index and
+    // the frame rate, so the timeline is deterministic and a reader can
+    // reconstruct the whole recording from the frame rate alone; a variable
+    // frame rate recording stamps each picture as it arrives instead.
+    let (v_ts, v_dur) = if rec.cfr {
+        (
+            cfr_frame_timestamp_hns(rec.v_idx, rec.fps),
+            cfr_frame_duration_hns(rec.v_idx, rec.fps),
+        )
     } else {
-        now_hns.max(rec.last_v_ts + 1)
+        let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
+        let ts = if rec.v_idx == 0 {
+            0
+        } else {
+            now_hns.max(rec.last_v_ts + 1)
+        };
+        rec.last_v_ts = ts;
+        (ts, rec.frame_dur_hns)
     };
-    rec.last_v_ts = v_ts;
-    rec.writer.write_video(&rec.nv12, v_ts, rec.frame_dur_hns)?;
+    rec.writer.write_video(&rec.nv12, v_ts, v_dur)?;
     rec.v_idx += 1;
     Ok(())
 }
@@ -1900,7 +1955,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_704_067_200);
 
-        let path = plan_output_path(&dir, Some("Show S01E02: The Ending!"), started);
+        let path =
+            plan_output_path(&dir, Some("Show S01E02: The Ending!"), started, "mp4");
         assert!(path.starts_with(&dir));
         assert!(path
             .file_name()
@@ -1910,14 +1966,14 @@ mod tests {
         assert_eq!(path.extension().unwrap(), "mp4");
 
         // A title of nothing usable falls back to the neutral name.
-        let plain = plan_output_path(&dir, Some("  !!!  "), started);
+        let plain = plan_output_path(&dir, Some("  !!!  "), started, "mp4");
         assert!(plain
             .file_name()
             .unwrap()
             .to_string_lossy()
             .starts_with("capture_2024-01-01_000000"));
         // A missing title too.
-        let none = plan_output_path(&dir, None, started);
+        let none = plan_output_path(&dir, None, started, "mp4");
         assert!(none
             .file_name()
             .unwrap()
@@ -1926,7 +1982,8 @@ mod tests {
 
         // The same name twice gets a collision suffix.
         fs::write(&path, b"x").unwrap();
-        let second = plan_output_path(&dir, Some("Show S01E02: The Ending!"), started);
+        let second =
+            plan_output_path(&dir, Some("Show S01E02: The Ending!"), started, "mp4");
         assert_ne!(second, path);
         assert!(second
             .file_name()
@@ -1934,12 +1991,20 @@ mod tests {
             .to_string_lossy()
             .contains("-2.mp4"));
         fs::write(&second, b"x").unwrap();
-        let third = plan_output_path(&dir, Some("Show S01E02: The Ending!"), started);
+        let third =
+            plan_output_path(&dir, Some("Show S01E02: The Ending!"), started, "mp4");
         assert!(third
             .file_name()
             .unwrap()
             .to_string_lossy()
             .contains("-3.mp4"));
+
+        // The container the runtime settings chose names the file.
+        let wmv = plan_output_path(&dir, Some("Show S01E02"), started, "wmv");
+        assert_eq!(wmv.extension().unwrap(), "wmv");
+        // An unknown container falls back to the product's own.
+        let odd = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
+        assert_eq!(odd.extension().unwrap(), "mp4");
 
         fs::remove_dir_all(&dir).unwrap();
     }

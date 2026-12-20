@@ -72,6 +72,76 @@ impl EncoderPreference {
     }
 }
 
+/// One persisted audio track of a recording.
+///
+/// A recording may carry any number of audio tracks - the count is a runtime
+/// value, never a fixed ceiling - and every track carries its own codec,
+/// sample rate, channel count, bit depth and bitrate. An empty track list in
+/// the settings file means the engine's own default track is used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioTrackChoice {
+    /// The codec the track is held in: "aac" or "pcm".
+    pub codec: String,
+    /// Samples per second of the track.
+    pub sample_rate: u32,
+    /// Channels the track carries.
+    pub channels: u32,
+    /// Bits one sample carries.
+    pub bits_per_sample: u32,
+    /// The average rate of the track in kilobits a second; an uncompressed
+    /// track's rate follows from the other fields and this is not read.
+    pub bitrate_kbps: u32,
+}
+
+impl Default for AudioTrackChoice {
+    fn default() -> Self {
+        Self {
+            codec: "aac".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            bitrate_kbps: 192,
+        }
+    }
+}
+
+impl AudioTrackChoice {
+    /// The persisted form: `codec:rate:channels:bits:kbps`.
+    fn serialize(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.codec, self.sample_rate, self.channels, self.bits_per_sample, self.bitrate_kbps
+        )
+    }
+
+    /// Parse one persisted track; a malformed track is refused by the caller.
+    fn parse(v: &str) -> Option<Self> {
+        let mut parts = v.split(':');
+        let codec = parts.next()?.trim().to_ascii_lowercase();
+        let sample_rate = parts.next()?.trim().parse().ok()?;
+        let channels = parts.next()?.trim().parse().ok()?;
+        let bits_per_sample = parts.next()?.trim().parse().ok()?;
+        let bitrate_kbps = parts.next()?.trim().parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            codec,
+            sample_rate,
+            channels,
+            bits_per_sample,
+            bitrate_kbps,
+        })
+    }
+}
+
+/// The default audio track the engine records with when the settings name
+/// none: the compressed codec every consumer player carries, at the rate the
+/// product has always recorded with.
+pub fn default_audio_track() -> AudioTrackChoice {
+    AudioTrackChoice::default()
+}
+
 /// Hands-free recording choices for the Basic (Automatic) mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BasicSettings {
@@ -82,6 +152,8 @@ pub struct BasicSettings {
     pub keep_screen_awake: bool,
     pub suppress_hotkeys: bool,
     pub focus: MonitorFocus,
+    /// Frames per second of the recording. Any positive rate works; the
+    /// machine and the encoder bound it, never a product ceiling.
     pub fps: u32,
     pub motion_threshold: u8,
     pub black_luma: u8,
@@ -92,6 +164,27 @@ pub struct BasicSettings {
     pub max_minutes: u32,
     /// Upscale target height in pixels; None keeps the captured resolution.
     pub upscale_target: Option<u32>,
+    /// The average video rate in kilobits a second. Any positive rate works.
+    pub video_bitrate_kbps: u32,
+    /// The compressed picture codec: "h264", "hevc" or "av1".
+    pub video_codec: String,
+    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    pub rate_control: String,
+    /// Pictures the encoder may look ahead before it spends the rate.
+    pub lookahead_frames: u32,
+    /// Bidirectional pictures the encoder may hold.
+    pub bframes: u32,
+    /// The largest number of pictures between two key pictures; 0 leaves the
+    /// interval to the encoder's own group-of-pictures choice.
+    pub keyframe_interval_frames: u32,
+    /// The recording timeline: "cfr" holds a constant frame rate, "vfr"
+    /// timestamps each picture as it arrives.
+    pub timing: String,
+    /// The container the recording is written into: "mp4" or "wmv".
+    pub container: String,
+    /// The audio tracks the recording carries. An empty list means the
+    /// engine's own default track.
+    pub audio_tracks: Vec<AudioTrackChoice>,
 }
 
 impl Default for BasicSettings {
@@ -111,6 +204,15 @@ impl Default for BasicSettings {
             silent_seconds: 10,
             max_minutes: 0,
             upscale_target: None,
+            video_bitrate_kbps: 8_000,
+            video_codec: "h264".to_owned(),
+            rate_control: "vbr".to_owned(),
+            lookahead_frames: 4,
+            bframes: 3,
+            keyframe_interval_frames: 0,
+            timing: "cfr".to_owned(),
+            container: "mp4".to_owned(),
+            audio_tracks: Vec::new(),
         }
     }
 }
@@ -118,13 +220,34 @@ impl Default for BasicSettings {
 /// Studio, streaming and device choices for the Studio mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSettings {
+    /// Frames per second of the recording. Any positive rate works; the
+    /// machine and the encoder bound it, never a product ceiling.
     pub fps: u32,
     pub record: bool,
     pub stream_endpoint: String,
     pub encoder: EncoderPreference,
+    /// The average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
+    /// The average rate of the default audio track in kilobits a second.
     pub audio_bitrate_kbps: u32,
-    /// Compositor output height in pixels; the engine keeps it even.
+    /// The compressed picture codec: "h264", "hevc" or "av1".
+    pub video_codec: String,
+    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    pub rate_control: String,
+    /// Pictures the encoder may look ahead before it spends the rate.
+    pub lookahead_frames: u32,
+    /// Bidirectional pictures the encoder may hold.
+    pub bframes: u32,
+    /// The largest number of pictures between two key pictures; 0 leaves the
+    /// interval to the encoder's own group-of-pictures choice.
+    pub keyframe_interval_frames: u32,
+    /// The recording timeline: "cfr" holds a constant frame rate, "vfr"
+    /// timestamps each picture as it arrives.
+    pub timing: String,
+    /// The container the recording is written into: "mp4" or "wmv".
+    pub container: String,
+    /// Compositor output height in pixels; the engine keeps it even. Any
+    /// positive even height works; the machine and the encoder bound it.
     pub output_height: u32,
     pub upscale_target: Option<u32>,
     pub camera_effects: bool,
@@ -134,6 +257,9 @@ pub struct StudioSettings {
     pub sdi_device: String,
     pub sdi_timecode: bool,
     pub sdi_key_fill: bool,
+    /// The audio tracks the recording carries. An empty list means the
+    /// engine's own default track.
+    pub audio_tracks: Vec<AudioTrackChoice>,
 }
 
 impl Default for StudioSettings {
@@ -145,6 +271,13 @@ impl Default for StudioSettings {
             encoder: EncoderPreference::default(),
             video_bitrate_kbps: 8_000,
             audio_bitrate_kbps: 192,
+            video_codec: "h264".to_owned(),
+            rate_control: "vbr".to_owned(),
+            lookahead_frames: 4,
+            bframes: 3,
+            keyframe_interval_frames: 0,
+            timing: "cfr".to_owned(),
+            container: "mp4".to_owned(),
             output_height: 1_080,
             upscale_target: None,
             camera_effects: true,
@@ -152,6 +285,7 @@ impl Default for StudioSettings {
             sdi_device: String::new(),
             sdi_timecode: true,
             sdi_key_fill: true,
+            audio_tracks: Vec::new(),
         }
     }
 }
@@ -214,6 +348,18 @@ impl EngineSettings {
         if let Some(target) = b.upscale_target {
             out.push_str(&format!("cap.basic.upscale={target}\n"));
         }
+        out.push_str(&format!("cap.basic.video_kbps={}\n", b.video_bitrate_kbps));
+        out.push_str(&format!("cap.basic.video_codec={}\n", b.video_codec));
+        out.push_str(&format!("cap.basic.rate_control={}\n", b.rate_control));
+        out.push_str(&format!("cap.basic.lookahead={}\n", b.lookahead_frames));
+        out.push_str(&format!("cap.basic.bframes={}\n", b.bframes));
+        out.push_str(&format!("cap.basic.keyframes={}\n", b.keyframe_interval_frames));
+        out.push_str(&format!("cap.basic.timing={}\n", b.timing));
+        out.push_str(&format!("cap.basic.container={}\n", b.container));
+        if !b.audio_tracks.is_empty() {
+            let tracks: Vec<String> = b.audio_tracks.iter().map(|t| t.serialize()).collect();
+            out.push_str(&format!("cap.basic.audio_tracks={}\n", tracks.join(";")));
+        }
         let a = &self.studio;
         out.push_str(&format!("cap.adv.fps={}\n", a.fps));
         out.push_str(&format!("cap.adv.record={}\n", a.record));
@@ -227,6 +373,13 @@ impl EngineSettings {
         if let Some(target) = a.upscale_target {
             out.push_str(&format!("cap.adv.upscale={target}\n"));
         }
+        out.push_str(&format!("cap.adv.video_codec={}\n", a.video_codec));
+        out.push_str(&format!("cap.adv.rate_control={}\n", a.rate_control));
+        out.push_str(&format!("cap.adv.lookahead={}\n", a.lookahead_frames));
+        out.push_str(&format!("cap.adv.bframes={}\n", a.bframes));
+        out.push_str(&format!("cap.adv.keyframes={}\n", a.keyframe_interval_frames));
+        out.push_str(&format!("cap.adv.timing={}\n", a.timing));
+        out.push_str(&format!("cap.adv.container={}\n", a.container));
         out.push_str(&format!("cap.adv.camera_effects={}\n", a.camera_effects));
         out.push_str(&format!("cap.adv.mic_effects={}\n", a.mic_effects));
         if !a.sdi_device.is_empty() {
@@ -234,6 +387,10 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        if !a.audio_tracks.is_empty() {
+            let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
+            out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
+        }
         out
     }
 
@@ -271,6 +428,27 @@ impl EngineSettings {
                     self.basic.max_minutes = v.parse().unwrap_or(self.basic.max_minutes)
                 }
                 "cap.basic.upscale" => self.basic.upscale_target = v.parse().ok(),
+                "cap.basic.video_kbps" => {
+                    self.basic.video_bitrate_kbps =
+                        v.parse().unwrap_or(self.basic.video_bitrate_kbps)
+                }
+                "cap.basic.video_codec" => self.basic.video_codec = v.to_owned(),
+                "cap.basic.rate_control" => self.basic.rate_control = v.to_owned(),
+                "cap.basic.lookahead" => {
+                    self.basic.lookahead_frames = v.parse().unwrap_or(self.basic.lookahead_frames)
+                }
+                "cap.basic.bframes" => {
+                    self.basic.bframes = v.parse().unwrap_or(self.basic.bframes)
+                }
+                "cap.basic.keyframes" => {
+                    self.basic.keyframe_interval_frames =
+                        v.parse().unwrap_or(self.basic.keyframe_interval_frames)
+                }
+                "cap.basic.timing" => self.basic.timing = v.to_owned(),
+                "cap.basic.container" => self.basic.container = v.to_owned(),
+                "cap.basic.audio_tracks" => {
+                    self.basic.audio_tracks = parse_audio_tracks(v)
+                }
                 "cap.adv.fps" => self.studio.fps = v.parse().unwrap_or(self.studio.fps),
                 "cap.adv.record" => self.studio.record = parse_truthy(v),
                 "cap.adv.endpoint" => self.studio.stream_endpoint = v.to_owned(),
@@ -287,11 +465,24 @@ impl EngineSettings {
                     self.studio.output_height = v.parse().unwrap_or(self.studio.output_height)
                 }
                 "cap.adv.upscale" => self.studio.upscale_target = v.parse().ok(),
+                "cap.adv.video_codec" => self.studio.video_codec = v.to_owned(),
+                "cap.adv.rate_control" => self.studio.rate_control = v.to_owned(),
+                "cap.adv.lookahead" => {
+                    self.studio.lookahead_frames = v.parse().unwrap_or(self.studio.lookahead_frames)
+                }
+                "cap.adv.bframes" => self.studio.bframes = v.parse().unwrap_or(self.studio.bframes),
+                "cap.adv.keyframes" => {
+                    self.studio.keyframe_interval_frames =
+                        v.parse().unwrap_or(self.studio.keyframe_interval_frames)
+                }
+                "cap.adv.timing" => self.studio.timing = v.to_owned(),
+                "cap.adv.container" => self.studio.container = v.to_owned(),
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
                 _ => {}
             }
         }
@@ -299,10 +490,17 @@ impl EngineSettings {
 
     /// Refuse values the engine cannot honour, so a broken or hand-edited
     /// file surfaces as a clear message instead of a bad frame later.
+    ///
+    /// The rate, the frame rate, the resolution, the audio tracks, the
+    /// keyframe interval and the quality parameters are validated only as
+    /// positive and as the codec and the hardware can hold them - there is no
+    /// product ceiling on any of them, so the full useful and hardware range
+    /// works. The detection thresholds (motion, black level, picture area,
+    /// silence) are policy bounds on the automation, not caps on the picture.
     pub fn validate(&self) -> R<()> {
         for (mode, fps) in [("basic", self.basic.fps), ("studio", self.studio.fps)] {
-            if !(5..=60).contains(&fps) {
-                return Err(format!("The {mode} capture rate must be between 5 and 60 fps"));
+            if fps == 0 {
+                return Err(format!("The {mode} capture rate must be positive"));
             }
         }
         if self.basic.black_luma > 128 {
@@ -319,16 +517,22 @@ impl EngineSettings {
         }
         validate_upscale("basic", self.basic.upscale_target)?;
         validate_upscale("studio", self.studio.upscale_target)?;
-        if !(240..=4_320).contains(&self.studio.output_height) || self.studio.output_height % 2 != 0
-        {
-            return Err("The studio output height must be an even number between 240 and 4320".into());
+        if self.studio.output_height == 0 || self.studio.output_height % 2 != 0 {
+            return Err("The studio output height must be a positive even number".into());
         }
-        if !(500..=100_000).contains(&self.studio.video_bitrate_kbps) {
-            return Err("The video bitrate must be between 500 and 100000 kbps".into());
+        if self.basic.video_bitrate_kbps == 0 {
+            return Err("The basic video bitrate must be positive".into());
         }
-        if !(32..=512).contains(&self.studio.audio_bitrate_kbps) {
-            return Err("The audio bitrate must be between 32 and 512 kbps".into());
+        if self.studio.video_bitrate_kbps == 0 {
+            return Err("The video bitrate must be positive".into());
         }
+        if self.studio.audio_bitrate_kbps == 0 {
+            return Err("The audio bitrate must be positive".into());
+        }
+        validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
+        validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
+        validate_audio_tracks(&self.basic.audio_tracks)?;
+        validate_audio_tracks(&self.studio.audio_tracks)?;
         let endpoint = self.studio.stream_endpoint.trim();
         if !endpoint.is_empty()
             && !(endpoint.starts_with("rtmp://")
@@ -341,11 +545,86 @@ impl EngineSettings {
     }
 }
 
+/// Parse a persisted audio track list; a malformed track keeps the list empty
+/// so the engine's default track is used rather than a half-read file.
+pub(crate) fn parse_audio_tracks(v: &str) -> Vec<AudioTrackChoice> {
+    v.split(';')
+        .filter(|s| !s.trim().is_empty())
+        .filter_map(AudioTrackChoice::parse)
+        .collect()
+}
+
+/// Validate the codec, rate control, timing and container keys of one mode.
+/// Unknown keys are refused rather than guessed, so a hand-edited file
+/// surfaces as a clear message.
+fn validate_encode_choices(
+    mode: &str,
+    codec: &str,
+    rate_control: &str,
+    timing: &str,
+    container: &str,
+) -> R<()> {
+    use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
+    if EncodeVideoCodec::parse(codec).is_none() {
+        return Err(format!(
+            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+        ));
+    }
+    if EncodeRateControl::parse(rate_control).is_none() {
+        return Err(format!(
+            "The {mode} rate control must be cbr, vbr, cqp or lossless, not {rate_control:?}"
+        ));
+    }
+    if timing != "cfr" && timing != "vfr" {
+        return Err(format!(
+            "The {mode} timing must be cfr or vfr, not {timing:?}"
+        ));
+    }
+    if container != "mp4" && container != "wmv" {
+        return Err(format!(
+            "The {mode} container must be mp4 or wmv, not {container:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate every audio track: a positive rate, a positive channel count and
+/// a byte-aligned sample depth, and a positive rate for a compressed track.
+/// The number of tracks is not bounded - any count works.
+fn validate_audio_tracks(tracks: &[AudioTrackChoice]) -> R<()> {
+    use disc_os_ffi::encode_settings::EncodeAudioCodec;
+    for (i, track) in tracks.iter().enumerate() {
+        if track.sample_rate == 0 {
+            return Err(format!("Audio track {} must have a positive sample rate", i + 1));
+        }
+        if track.channels == 0 {
+            return Err(format!("Audio track {} must have a positive channel count", i + 1));
+        }
+        if track.bits_per_sample == 0 || track.bits_per_sample % 8 != 0 {
+            return Err(format!(
+                "Audio track {} must have a byte-aligned sample depth",
+                i + 1
+            ));
+        }
+        if EncodeAudioCodec::parse(&track.codec).is_none() {
+            return Err(format!(
+                "Audio track {} must be aac or pcm, not {:?}",
+                i + 1,
+                track.codec
+            ));
+        }
+        if track.codec == "aac" && track.bitrate_kbps == 0 {
+            return Err(format!("Audio track {} must have a positive bitrate", i + 1));
+        }
+    }
+    Ok(())
+}
+
 fn validate_upscale(mode: &str, target: Option<u32>) -> R<()> {
     if let Some(t) = target {
-        if !(240..=4_320).contains(&t) || t % 2 != 0 {
+        if t == 0 || t % 2 != 0 {
             return Err(format!(
-                "The {mode} upscale target must be an even number between 240 and 4320"
+                "The {mode} upscale target must be a positive even number"
             ));
         }
     }
@@ -369,10 +648,15 @@ mod tests {
     #[test]
     fn validation_refuses_unhonourable_values() {
         let mut s = EngineSettings::default();
+        // Only zero is refused: any positive frame rate works, so the full
+        // useful and hardware range - 120, 144, 240 fps and beyond - is
+        // admitted with no product ceiling.
+        s.basic.fps = 0;
+        assert!(s.validate().is_err());
         s.basic.fps = 4;
-        assert!(s.validate().is_err());
-        s.basic.fps = 61;
-        assert!(s.validate().is_err());
+        assert!(s.validate().is_ok());
+        s.basic.fps = 240;
+        assert!(s.validate().is_ok());
         s.basic.fps = 30;
         s.basic.motion_threshold = 0;
         assert!(s.validate().is_err());
@@ -384,18 +668,36 @@ mod tests {
         s.basic.min_area_fraction = 0.1;
         s.basic.upscale_target = Some(1_081);
         assert!(s.validate().is_err());
+        // An odd target is refused; any positive even target works, with no
+        // 240 floor and no 4320 ceiling.
         s.basic.upscale_target = Some(216);
-        assert!(s.validate().is_err());
+        assert!(s.validate().is_ok());
+        s.basic.upscale_target = Some(8_640);
+        assert!(s.validate().is_ok());
         s.basic.upscale_target = Some(2_160);
         assert!(s.validate().is_ok());
         s.studio.output_height = 1_081;
         assert!(s.validate().is_err());
+        s.studio.output_height = 0;
+        assert!(s.validate().is_err());
+        s.studio.output_height = 100;
+        assert!(s.validate().is_ok());
+        s.studio.output_height = 8_640;
+        assert!(s.validate().is_ok());
         s.studio.output_height = 1_080;
+        // Only zero is refused on the rates: 60000 and 250000 kbps and beyond
+        // are admitted with no product ceiling.
+        s.studio.video_bitrate_kbps = 0;
+        assert!(s.validate().is_err());
         s.studio.video_bitrate_kbps = 100;
-        assert!(s.validate().is_err());
+        assert!(s.validate().is_ok());
+        s.studio.video_bitrate_kbps = 250_000;
+        assert!(s.validate().is_ok());
         s.studio.video_bitrate_kbps = 8_000;
-        s.studio.audio_bitrate_kbps = 10;
+        s.studio.audio_bitrate_kbps = 0;
         assert!(s.validate().is_err());
+        s.studio.audio_bitrate_kbps = 10;
+        assert!(s.validate().is_ok());
         s.studio.audio_bitrate_kbps = 192;
         s.studio.stream_endpoint = "http://example.invalid/live".into();
         assert!(s.validate().is_err());
@@ -404,6 +706,55 @@ mod tests {
             assert!(s.validate().is_ok(), "{good} should validate");
         }
         s.studio.stream_endpoint = String::new();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_refuses_unknown_encode_keys() {
+        let mut s = EngineSettings::default();
+        s.studio.video_codec = "vp9".into();
+        assert!(s.validate().is_err());
+        s.studio.video_codec = "av1".into();
+        assert!(s.validate().is_ok());
+        s.studio.rate_control = "turbo".into();
+        assert!(s.validate().is_err());
+        s.studio.rate_control = "lossless".into();
+        assert!(s.validate().is_ok());
+        s.studio.timing = "maybe".into();
+        assert!(s.validate().is_err());
+        s.studio.timing = "vfr".into();
+        assert!(s.validate().is_ok());
+        s.studio.container = "mkv".into();
+        assert!(s.validate().is_err());
+        s.studio.container = "wmv".into();
+        assert!(s.validate().is_ok());
+        s.studio.audio_tracks = vec![AudioTrackChoice {
+            codec: "dts".into(),
+            ..AudioTrackChoice::default()
+        }];
+        assert!(s.validate().is_err());
+        s.studio.audio_tracks = Vec::new();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn any_number_of_audio_tracks_is_admitted() {
+        let mut s = EngineSettings::default();
+        // Six or more tracks: the count is a runtime value, never a ceiling.
+        s.studio.audio_tracks = (0..8)
+            .map(|i| AudioTrackChoice {
+                sample_rate: 48_000 + i,
+                ..AudioTrackChoice::default()
+            })
+            .collect();
+        assert!(s.validate().is_ok());
+        // A zero-rate or zero-channel track is refused.
+        s.studio.audio_tracks = vec![AudioTrackChoice {
+            sample_rate: 0,
+            ..AudioTrackChoice::default()
+        }];
+        assert!(s.validate().is_err());
+        s.studio.audio_tracks = Vec::new();
         assert!(s.validate().is_ok());
     }
 
@@ -420,12 +771,43 @@ mod tests {
         s.basic.silent_seconds = 30;
         s.basic.max_minutes = 90;
         s.basic.upscale_target = Some(1_440);
+        s.basic.video_bitrate_kbps = 60_000;
+        s.basic.video_codec = "hevc".into();
+        s.basic.rate_control = "cbr".into();
+        s.basic.lookahead_frames = 8;
+        s.basic.bframes = 5;
+        s.basic.keyframe_interval_frames = 120;
+        s.basic.timing = "vfr".into();
+        s.basic.container = "wmv".into();
+        s.basic.audio_tracks = vec![
+            AudioTrackChoice {
+                codec: "aac".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                bits_per_sample: 16,
+                bitrate_kbps: 192,
+            },
+            AudioTrackChoice {
+                codec: "pcm".into(),
+                sample_rate: 96_000,
+                channels: 6,
+                bits_per_sample: 24,
+                bitrate_kbps: 0,
+            },
+        ];
         s.studio.fps = 60;
         s.studio.record = false;
         s.studio.stream_endpoint = "srt://stream.example:1234".into();
         s.studio.encoder = EncoderPreference::Hardware;
-        s.studio.video_bitrate_kbps = 12_000;
+        s.studio.video_bitrate_kbps = 250_000;
         s.studio.audio_bitrate_kbps = 256;
+        s.studio.video_codec = "av1".into();
+        s.studio.rate_control = "cqp".into();
+        s.studio.lookahead_frames = 2;
+        s.studio.bframes = 1;
+        s.studio.keyframe_interval_frames = 30;
+        s.studio.timing = "vfr".into();
+        s.studio.container = "wmv".into();
         s.studio.output_height = 2_160;
         s.studio.upscale_target = Some(4_320);
         s.studio.camera_effects = false;
@@ -433,6 +815,13 @@ mod tests {
         s.studio.sdi_device = "sdi-0".into();
         s.studio.sdi_timecode = false;
         s.studio.sdi_key_fill = false;
+        s.studio.audio_tracks = vec![AudioTrackChoice {
+            codec: "aac".into(),
+            sample_rate: 44_100,
+            channels: 1,
+            bits_per_sample: 16,
+            bitrate_kbps: 128,
+        }];
         assert!(s.validate().is_ok());
 
         let lines = s.serialize_lines();

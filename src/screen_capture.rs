@@ -20,6 +20,8 @@
 
 #[path = "capture/frame.rs"]
 pub mod frame;
+#[path = "settings.rs"]
+pub mod settings;
 #[path = "capture/analysis.rs"]
 pub mod analysis;
 #[path = "capture/config.rs"]

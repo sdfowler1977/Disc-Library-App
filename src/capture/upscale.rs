@@ -49,10 +49,8 @@ pub fn plan_dimensions(
     if target <= native_height {
         return Ok(None);
     }
-    if !(240..=4_320).contains(&target) || target % 2 != 0 {
-        return Err(format!(
-            "The upscale target {target} must be an even number between 240 and 4320"
-        ));
+    if target == 0 || target % 2 != 0 {
+        return Err(format!("The upscale target {target} must be a positive even number"));
     }
     if native_width == 0 || native_height == 0 {
         return Err("Cannot upscale an empty frame".into());
@@ -212,10 +210,18 @@ mod tests {
         // the target itself would be out of range.
         assert_eq!(plan_dimensions(1_920, 1_080, Some(1_080)).unwrap(), None);
         assert_eq!(plan_dimensions(1_920, 1_080, Some(100)).unwrap(), None);
-        // Invalid targets are refused when they would trigger an upscale.
-        assert!(plan_dimensions(400, 200, Some(238)).is_err());
+        // Invalid targets are refused when they would trigger an upscale: an
+        // odd target is refused at any size.
         assert!(plan_dimensions(1_920, 1_080, Some(1_081)).is_err());
         assert!(plan_dimensions(1_920, 1_080, Some(4_321)).is_err());
+        // There is no floor and no ceiling: any positive even target works,
+        // from 216 to 8640 and beyond.
+        assert_eq!(plan_dimensions(400, 200, Some(238)).unwrap(), Some((476, 238)));
+        assert_eq!(plan_dimensions(101, 50, Some(216)).unwrap(), Some((436, 216)));
+        assert_eq!(
+            plan_dimensions(1_920, 1_080, Some(8_640)).unwrap(),
+            Some((15_360, 8_640))
+        );
         assert!(plan_dimensions(0, 0, Some(1_080)).is_err());
     }
 

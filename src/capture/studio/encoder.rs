@@ -188,14 +188,17 @@ impl EncoderConfig {
                 "The encoder needs an even, non-empty canvas, got {width}x{height}"
             ));
         }
-        if !(5..=60).contains(&studio.fps) {
-            return Err("The studio capture rate must be between 5 and 60 fps".into());
+        // Any positive rate, frame rate or audio rate works: the machine and
+        // the encoder bound what a recording can really carry, never a
+        // product ceiling.
+        if studio.fps == 0 {
+            return Err("The studio capture rate must be positive".into());
         }
-        if !(500..=100_000).contains(&studio.video_bitrate_kbps) {
-            return Err("The video bitrate must be between 500 and 100000 kbps".into());
+        if studio.video_bitrate_kbps == 0 {
+            return Err("The video bitrate must be positive".into());
         }
-        if !(32..=512).contains(&studio.audio_bitrate_kbps) {
-            return Err("The audio bitrate must be between 32 and 512 kbps".into());
+        if studio.audio_bitrate_kbps == 0 {
+            return Err("The audio bitrate must be positive".into());
         }
         let (profile, changes) = negotiate_profile(
             width,
@@ -467,10 +470,11 @@ pub struct Packetizer {
 
 impl Packetizer {
     /// A packetizer for one output. `key_interval_seconds` bounds how far a
-    /// decoder can be from a resynchronisation point.
+    /// decoder can be from a resynchronisation point. Any positive bound
+    /// works; the product holds no ceiling on it.
     pub fn new(config: EncoderConfig, key_interval_seconds: u32) -> R<Self> {
-        if !(1..=10).contains(&key_interval_seconds) {
-            return Err("The key frame interval must be between 1 and 10 seconds".into());
+        if key_interval_seconds == 0 {
+            return Err("The key frame interval must be positive".into());
         }
         // The cadence of the key pictures comes from the profile the
         // negotiation worked out, and the caller's interval bounds it: a
@@ -969,14 +973,42 @@ mod tests {
         assert!(EncoderConfig::from_settings(&settings, 1_921, 1_080).is_err());
         assert!(EncoderConfig::from_settings(&settings, 0, 1_080).is_err());
         let mut bad = settings.clone();
-        bad.fps = 4;
+        bad.fps = 0;
         assert!(EncoderConfig::from_settings(&bad, 64, 64).is_err());
         let mut bad = settings.clone();
-        bad.video_bitrate_kbps = 100;
+        bad.video_bitrate_kbps = 0;
         assert!(EncoderConfig::from_settings(&bad, 64, 64).is_err());
         let mut bad = settings.clone();
-        bad.audio_bitrate_kbps = 1_000;
+        bad.audio_bitrate_kbps = 0;
         assert!(EncoderConfig::from_settings(&bad, 64, 64).is_err());
+    }
+
+    #[test]
+    fn an_uncapped_rate_and_frame_rate_reach_the_encoder_config() {
+        // 250,000 kbps and 240 fps are far beyond any former product ceiling
+        // and are carried whole; only a zero is refused.
+        let studio = StudioSettings {
+            fps: 240,
+            video_bitrate_kbps: 250_000,
+            audio_bitrate_kbps: 1_000,
+            ..StudioSettings::default()
+        };
+        let config = EncoderConfig::from_settings(&studio, 3_840, 2_160).unwrap();
+        assert_eq!(config.fps, 240);
+        assert_eq!(config.video_bitrate_kbps, 250_000);
+        assert_eq!(config.audio_bitrate_kbps, 1_000);
+        assert_eq!(config.profile.rate.target_bitrate_kbps, 250_000);
+        // The old ceilings that refused 4 fps and 100 kbps now admit them.
+        let studio = StudioSettings {
+            fps: 4,
+            video_bitrate_kbps: 100,
+            audio_bitrate_kbps: 16,
+            ..StudioSettings::default()
+        };
+        let config = EncoderConfig::from_settings(&studio, 64, 64).unwrap();
+        assert_eq!(config.fps, 4);
+        assert_eq!(config.video_bitrate_kbps, 100);
+        assert_eq!(config.audio_bitrate_kbps, 16);
     }
 
     #[test]
@@ -1028,10 +1060,13 @@ mod tests {
     }
 
     #[test]
-    fn packetizer_refuses_absurd_key_intervals() {
+    fn packetizer_refuses_an_empty_key_interval() {
         assert!(Packetizer::new(config(), 0).is_err());
-        assert!(Packetizer::new(config(), 11).is_err());
+        // Any positive bound is carried through: the product holds no
+        // ceiling on how far a decoder may sit from a key picture.
         assert!(Packetizer::new(config(), 1).is_ok());
+        assert!(Packetizer::new(config(), 11).is_ok());
+        assert!(Packetizer::new(config(), 600).is_ok());
     }
 
     #[test]

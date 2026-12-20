@@ -1,6 +1,45 @@
 use crate::{disc::*, media, queue::*};
 use std::{fs, path::Path, sync::mpsc};
+
+/// The runtime capture overrides the command line carries. Every flag names
+/// a setting the capture engine resolves at the top of the precedence chain,
+/// above the environment, the config file and the GUI; any positive value
+/// works, because the command line holds no ceiling. Both the `--flag VALUE`
+/// and the `--flag=VALUE` shapes are accepted.
+fn capture_cli_overrides(a: &[String]) {
+    use crate::overrides::set_cli_override;
+    const FLAGS: [(&str, &str); 13] = [
+        ("--capture-bitrate", "capture_video_bitrate_kbps"),
+        ("--capture-fps", "capture_fps"),
+        ("--capture-rate-control", "capture_rate_control"),
+        ("--capture-codec", "capture_codec"),
+        ("--capture-keyframes", "capture_keyframes"),
+        ("--capture-bframes", "capture_bframes"),
+        ("--capture-lookahead", "capture_lookahead"),
+        ("--capture-timing", "capture_timing"),
+        ("--capture-container", "capture_container"),
+        ("--capture-audio-tracks", "capture_audio_tracks"),
+        ("--capture-audio-hz", "capture_audio_hz"),
+        ("--capture-audio-channels", "capture_audio_channels"),
+        ("--capture-audio-bitrate", "capture_audio_bitrate_kbps"),
+    ];
+    for (flag, key) in FLAGS {
+        if let Some(i) = a.iter().position(|s| s == flag) {
+            if let Some(v) = a.get(i + 1).filter(|v| !v.starts_with("--")) {
+                set_cli_override(key, flag, v);
+            }
+        }
+        let attached = format!("{flag}=");
+        for s in a.iter() {
+            if let Some(v) = s.strip_prefix(attached.as_str()) {
+                set_cli_override(key, flag, v);
+            }
+        }
+    }
+}
+
 pub fn cli(a: &[String]) -> R<String> {
+    capture_cli_overrides(a);
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     let mut a: Vec<String> = a.to_vec();
     if guided_dvd {
@@ -83,7 +122,27 @@ pub fn cli(a: &[String]) -> R<String> {
      let out = std::path::absolute(arg(2)?).msg()?;
      let secs: u64 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(2).clamp(1, 30);
      let src = crate::capture::list_sources().into_iter().next().ok_or("No capture source")?;
-     let handle = crate::capture::start_capture(&src, out, 15)?;
+     // The proof records with the runtime settings the product really
+     // resolves with: the persisted GUI choices, then the command line and
+     // the environment over them - all uncapped.
+     let mut settings = crate::screen_capture::config::EngineSettings::load();
+     let cfg = Config::load();
+     crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+     crate::screen_capture::settings::apply_overrides(&mut settings);
+     settings.validate()?;
+     let video = crate::screen_capture::settings::video_settings(
+         &settings,
+         crate::screen_capture::engine::EngineMode::Basic,
+         0,
+         0,
+         disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
+     );
+     let audio = crate::screen_capture::settings::audio_tracks(
+         &settings,
+         crate::screen_capture::engine::EngineMode::Basic,
+     );
+     let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
+     let handle = crate::capture::start_capture_with(&src, out, video, audio, cfr)?;
      std::thread::sleep(std::time::Duration::from_secs(secs));
      let summary = handle.stop()?;
      let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
@@ -191,7 +250,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE.".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
  }
 }
 
