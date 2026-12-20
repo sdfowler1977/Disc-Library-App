@@ -326,6 +326,11 @@ fn horizontal_row(src: &[u8], sw: usize, row: usize, xt: &Axis, dw: usize) -> Ve
 /// specks while keeping edges sharp, which a blur would soften before an
 /// enlargement. Borders clamp, so no edge handling is invented.
 pub fn denoise(frame: &[u8], w: usize, h: usize) -> R<Vec<u8>> {
+    if sr_engine::filter_requested() {
+        if let Ok(filtered) = sr_engine::filter_rgb24(frame, w, h, 1) {
+            return Ok(filtered);
+        }
+    }
     let mut out = vec![0u8; frame.len()];
     // The worker count follows the cores the machine has and the resident
     // memory the policy allows, measured against the band one worker holds.
@@ -674,6 +679,7 @@ impl Engine {
     /// product's own upscaler. Every failure is recorded so describe reports
     /// what actually happened.
     fn upscale_raw(&mut self, frame: &[u8]) -> R<Vec<u8>> {
+        self.note.clear();
         if let Some(model) = &self.model {
             let scaled = match self.execution {
                 sr_engine::Execution::Float => model.upscale_rgb24(
@@ -697,27 +703,43 @@ impl Engine {
                     return Ok(out);
                 }
                 Err(e) => {
-                    self.note = format!(
-                        "The built-in model failed: {e}; the software baseline took the frame"
-                    );
+                    self.note = format!("The built-in model failed: {e}");
                 }
             }
         }
-        resample(frame, &self.plan)
+        if sr_engine::filter_requested()
+            && self.plan.ow == self.plan.sw.saturating_mul(2)
+            && self.plan.oh == self.plan.sh.saturating_mul(2)
+        {
+            if let Ok((filtered, backend)) = sr_engine::filter_rgb24_report(frame, self.plan.sw, self.plan.sh, 2) {
+                if !self.note.is_empty() {
+                    self.note.push_str("; ");
+                }
+                self.note.push_str(&format!("fixed compute filter ran on {backend}"));
+                return Ok(filtered);
+            }
+        }
+        let output = resample(frame, &self.plan)?;
+        if !self.note.is_empty() {
+            self.note.push_str("; the software baseline took the frame");
+        }
+        Ok(output)
     }
 
     /// A one-line truthful report of the plan, the route, the configured
     /// backend command, any fallback that happened, the optional filters and
     /// what the OS exposes.
     pub fn describe(&self) -> String {
-        let route = match self.route {
+        let route = if self.note.contains("fixed compute filter ran on") {
+            "fixed compute filter".to_owned()
+        } else { match self.route {
             Route::AiBackend => match &self.backend {
                 Some(backend) => format!("AI backend ({})", backend.command()),
                 None => "AI backend".to_owned(),
             },
             Route::Model => "built-in model".to_owned(),
             Route::Software => "software baseline".to_owned(),
-        };
+        }};
         let mut text = format!(
             "Upscale {}x{} -> {}x{} via {}",
             self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, route

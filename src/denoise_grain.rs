@@ -348,14 +348,25 @@ pub fn denoise(
             ));
         }
     }
-    let spatial_luma = bilateral_self(
+    // The selected fixed filter can take the spatial luma pass. Preserve the
+    // existing bilateral result if dispatch fails; temporal repair still runs.
+    let accelerated_luma = if crate::sr_engine::filter_requested() {
+        let input: Vec<f32> = frame.luma.iter().map(|v| *v as f32 / 255.0).collect();
+        match crate::accelerator::process(&input, frame.width, frame.height, 1) {
+            Ok((filtered, _)) if filtered.len() == frame.luma.len()
+                && filtered.iter().all(|v| v.is_finite()) => Some(filtered.into_iter()
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()),
+            _ => None,
+        }
+    } else { None };
+    let spatial_luma = accelerated_luma.unwrap_or_else(|| bilateral_self(
         &frame.luma,
         frame.width,
         frame.height,
         settings.spatial_radius,
         settings.spatial_sigma,
         settings.range_sigma,
-    );
+    ));
     let spatial_cb = bilateral_self(
         &frame.cb,
         frame.chroma_width(),

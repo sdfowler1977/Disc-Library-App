@@ -1239,7 +1239,10 @@ impl App for Desktop {
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
- tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
+ tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n")
  ];
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
@@ -1295,6 +1298,7 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
+            "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()

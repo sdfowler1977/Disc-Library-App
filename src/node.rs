@@ -1,21 +1,22 @@
-#[allow(dead_code)] mod disc_optical;
-#[allow(dead_code)] mod overrides;
-#[allow(dead_code)] mod disc;
-#[allow(dead_code)] mod bdmv_reader;
-#[allow(dead_code)] mod restoration;
+mod disc_optical;
+mod overrides;
+mod disc;
+mod bdmv_reader;
+mod restoration;
 use restoration::Quality;
 mod detail;
-#[allow(dead_code)] mod mp4_mux;
+mod mp4_mux;
 mod sr_engine;
+mod accelerator;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
 // modules at this root; the worker itself does not call them.
-#[allow(dead_code)] mod memory_budget;
-#[allow(dead_code)] mod npu_scheduler;
-#[allow(dead_code)] mod accel_kernels;
-#[allow(dead_code)] mod grain_dither;
-#[allow(dead_code)] mod media_pipeline;
-#[allow(dead_code)] mod upscale_rust;
-#[cfg(windows)] #[allow(dead_code)] mod hw_encoder_tuning;
+mod memory_budget;
+mod npu_scheduler;
+mod accel_kernels;
+mod grain_dither;
+mod media_pipeline;
+mod upscale_rust;
+#[cfg(windows)] mod hw_encoder_tuning;
 #[cfg(windows)] use restoration as quality;
 mod net;
 use net::{field, number, tool, uid, App, Io, R};

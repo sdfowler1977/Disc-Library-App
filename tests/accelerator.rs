@@ -1,0 +1,636 @@
+//! End-to-end frame processing through the shipped CLI and local RPC server.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn data_dir() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "disc-accelerator-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn frame(path: &Path, width: usize, height: usize) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let v = ((x * 17 + y * 31 + (x / 7) * 13) % 256) as u8;
+            samples.extend_from_slice(&[v, v, v]);
+        }
+    }
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(&samples);
+    fs::write(path, bytes).unwrap();
+    samples
+}
+
+fn color_frame(path: &Path, width: usize, height: usize) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            samples.extend_from_slice(&[
+                ((x * 17 + y * 3) % 256) as u8,
+                ((x * 5 + y * 29 + 37) % 256) as u8,
+                ((x * 11 + y * 7 + 113) % 256) as u8,
+            ]);
+        }
+    }
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(&samples);
+    fs::write(path, bytes).unwrap();
+    samples
+}
+
+fn ppm(path: &Path) -> (usize, usize, Vec<u8>) {
+    let bytes = fs::read(path).unwrap();
+    let mut lines = bytes.splitn(4, |b| *b == b'\n');
+    assert_eq!(lines.next(), Some(&b"P6"[..]));
+    let dims = std::str::from_utf8(lines.next().unwrap()).unwrap();
+    let (w, h) = dims.split_once(' ').unwrap();
+    assert_eq!(lines.next(), Some(&b"255"[..]));
+    let pixels = lines.next().unwrap().to_vec();
+    let (w, h) = (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap());
+    assert_eq!(pixels.len(), w * h * 3);
+    (w, h, pixels)
+}
+
+fn reference(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    scale: usize,
+    channel: usize,
+) -> u8 {
+    let phase_x = x % scale;
+    let phase_y = y % scale;
+    let cx = x / scale;
+    let cy = y / scale;
+    let wx = if scale == 1 {
+        [1, 6, 1]
+    } else if phase_x == 0 {
+        [1, 3, 0]
+    } else {
+        [0, 3, 1]
+    };
+    let wy = if scale == 1 {
+        [1, 6, 1]
+    } else if phase_y == 0 {
+        [1, 3, 0]
+    } else {
+        [0, 3, 1]
+    };
+    let denom = if scale == 1 { 64 } else { 16 };
+    let mut sum = 0usize;
+    for (dy, &ay) in wy.iter().enumerate() {
+        for (dx, &ax) in wx.iter().enumerate() {
+            let sx = (cx as isize + dx as isize - 1).clamp(0, width as isize - 1) as usize;
+            let sy = (cy as isize + dy as isize - 1).clamp(0, height as isize - 1) as usize;
+            sum += src[(sy * width + sx) * 3 + channel] as usize * ax * ay;
+        }
+    }
+    ((sum + denom / 2) / denom) as u8
+}
+
+fn check_frame(path: &Path, src: &[u8], width: usize, height: usize, scale: usize) {
+    let (out_w, out_h, got) = ppm(path);
+    assert_eq!((out_w, out_h), (width * scale, height * scale));
+    // These coordinates straddle both scheduler tile boundaries and frame edges.
+    for y in [
+        0,
+        1,
+        8,
+        9,
+        10,
+        128,
+        254,
+        255,
+        256,
+        257,
+        out_h.saturating_sub(2),
+        out_h.saturating_sub(1),
+    ] {
+        for x in [
+            0,
+            1,
+            8,
+            9,
+            10,
+            128,
+            254,
+            255,
+            256,
+            257,
+            out_w.saturating_sub(2),
+            out_w.saturating_sub(1),
+        ] {
+            if x >= out_w || y >= out_h {
+                continue;
+            }
+            for channel in 0..3 {
+                let expected = reference(src, width, height, x, y, scale, channel);
+                let actual = got[(y * out_w + x) * 3 + channel];
+                assert!(
+                    actual.abs_diff(expected) <= 2,
+                    "sample ({x},{y},{channel}): {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_disc-library")
+}
+
+#[test]
+fn cli_frame_cpu_fallback_and_configuration() {
+    let data = data_dir();
+    let input = data.join("input.ppm");
+    let src = frame(&input, 260, 259);
+    let probe = Command::new(binary())
+        .args([
+            "--accelerator",
+            "cpu",
+            "--accel-tile",
+            "32",
+            "--accel-halo",
+            "2",
+            "--accel-probe",
+        ])
+        .env("DISC_LIBRARY_DATA", &data)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(probe["selected"], "cpu");
+    assert_eq!(probe["tile"], 32);
+    for scale in [1, 2] {
+        let out = data.join(format!("scale-{scale}"));
+        let run = Command::new(binary())
+            .args([
+                "--accelerator",
+                "cpu",
+                "--accel-tile",
+                "32",
+                "--accel-halo",
+                "2",
+                "--accel-bench",
+            ])
+            .arg(&input)
+            .arg("--out")
+            .arg(&out)
+            .arg("--scale")
+            .arg(scale.to_string())
+            .env("DISC_LIBRARY_DATA", &data)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(report["backend"], "cpu");
+        assert_eq!(
+            (report["width"].as_u64(), report["height"].as_u64()),
+            (Some((260 * scale) as u64), Some((259 * scale) as u64))
+        );
+        assert!(report["tiles"].as_u64().unwrap() > 1);
+        check_frame(&out.join("frame.ppm"), &src, 260, 259, scale);
+    }
+    let bad = Command::new(binary())
+        .args(["--accelerator", "unknown", "--accel-probe"])
+        .env("DISC_LIBRARY_DATA", &data)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}
+
+fn port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Server {
+    child: Child,
+    port: u16,
+    key: String,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Server {
+    fn start(data: &Path) -> Self {
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let port = port();
+        let mut child = Command::new(binary())
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("http://127.0.0.1:"), "{line:?}");
+        let key = fs::read_to_string(data.join("harness-v2.key"))
+            .unwrap()
+            .trim()
+            .to_string();
+        Self { child, port, key }
+    }
+    fn call(&self, name: &str, args: Value) -> Value {
+        self.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))["result"].clone()
+    }
+    fn request(&self, message: Value) -> Value {
+        let body = message.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", self.port, self.key, body.len(), body).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let at = raw.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        assert!(
+            raw.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        serde_json::from_slice::<Value>(&raw[at..]).unwrap()
+    }
+}
+
+#[test]
+fn rpc_frame_and_failed_request_are_isolated() {
+    let data = data_dir();
+    let input = data.join("input.ppm");
+    let src = frame(&input, 260, 259);
+    let server = Server::start(&data);
+    let select = server.call(
+        "accelerator.select",
+        json!({"accelerator":"cpu","tile":32,"halo":2,"budget_ms":16.667}),
+    );
+    assert_ne!(select["isError"], true, "{select}");
+    let probe = server.call("accelerator.probe", json!({}));
+    assert_eq!(probe["structuredContent"]["selected"], "cpu");
+    assert_eq!(probe["structuredContent"]["tile"], 32);
+    let failed = server.call(
+        "accelerator.bench",
+        json!({"input":data.join("missing.ppm"),"out":data.join("bad")}),
+    );
+    assert_eq!(failed["isError"], true, "{failed}");
+    let out = data.join("rpc");
+    let bench = server.call(
+        "accelerator.bench",
+        json!({"input":input,"out":out,"scale":2}),
+    );
+    assert_ne!(bench["isError"], true, "{bench}");
+    assert_eq!(bench["structuredContent"]["backend"], "cpu");
+    assert_eq!(bench["structuredContent"]["width"], 520);
+    assert_eq!(bench["structuredContent"]["height"], 518);
+    check_frame(&out.join("frame.ppm"), &src, 260, 259, 2);
+    let after = server.call("accelerator.probe", json!({}));
+    assert_eq!(after["structuredContent"]["selected"], "cpu");
+}
+
+#[test]
+fn direct_rpc_catalog_color_planes_and_tile_determinism() {
+    let data = data_dir();
+    let input = data.join("color.ppm");
+    let source = color_frame(&input, 260, 259);
+    let server = Server::start(&data);
+    let catalog = server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    let tools = catalog["result"]["tools"].as_array().expect("tool catalog");
+    for name in [
+        "accelerator.probe",
+        "accelerator.select",
+        "accelerator.bench",
+    ] {
+        assert!(
+            tools.iter().any(|entry| entry["name"] == name),
+            "missing {name}"
+        );
+    }
+    let probe = server.request(json!({"jsonrpc":"2.0","id":2,"method":"accelerator.probe"}));
+    assert!(probe["error"].is_null(), "{probe}");
+    assert!(probe["result"]["requested"].is_string());
+    let selected = server.request(json!({"jsonrpc":"2.0","id":3,"method":"accelerator.select","params":{"accelerator":"cpu","tile":32,"halo":2,"budget_ms":16.667}}));
+    assert_eq!(selected["result"]["selected"], "cpu", "{selected}");
+    let first_dir = data.join("first");
+    let first = server.request(json!({"jsonrpc":"2.0","id":4,"method":"accelerator.bench","params":{"input":input,"out":first_dir,"scale":2}}));
+    assert!(first["error"].is_null(), "{first}");
+    let first_report = &first["result"];
+    assert_eq!(first_report["backend"], "cpu");
+    assert_eq!(
+        (
+            first_report["width"].as_u64(),
+            first_report["height"].as_u64()
+        ),
+        (Some(520), Some(518))
+    );
+    assert_eq!(first_report["planes"].as_array().unwrap().len(), 3);
+    let mut plane_tiles = 0u64;
+    for (channel, plane) in first_report["planes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(plane["channel"], channel);
+        assert_eq!(plane["backend"], "cpu");
+        let tiles = plane["tiles"].as_u64().unwrap();
+        assert!(tiles > 1);
+        assert_eq!(plane["cpu_tiles"], tiles);
+        for device in ["npu_tiles", "gpu_tiles", "dsp_tiles"] {
+            assert_eq!(plane[device], 0);
+        }
+        assert!(plane.get("p95_ms").is_some(), "missing p95: {plane}");
+        assert!(
+            plane["p95_ms"].is_null()
+                || plane["p95_ms"]
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+        );
+        plane_tiles += tiles;
+    }
+    assert_eq!(first_report["tiles"], plane_tiles);
+    assert_eq!(first_report["cpu_tiles"], plane_tiles);
+    check_frame(&first_dir.join("frame.ppm"), &source, 260, 259, 2);
+    let original = fs::read(first_dir.join("frame.ppm")).unwrap();
+    let invalid = server.request(json!({"jsonrpc":"2.0","id":5,"method":"accelerator.select","params":{"accelerator":"invalid","tile":32}}));
+    assert!(invalid["error"].is_object(), "{invalid}");
+    let after = server.request(json!({"jsonrpc":"2.0","id":6,"method":"accelerator.probe"}));
+    assert_eq!(after["result"]["selected"], "cpu");
+    assert_eq!(after["result"]["tile"], 32);
+    assert_eq!(fs::read(first_dir.join("frame.ppm")).unwrap(), original);
+    let changed = server.request(json!({"jsonrpc":"2.0","id":7,"method":"accelerator.select","params":{"accelerator":"cpu","tile":64,"halo":4}}));
+    assert_eq!(changed["result"]["selected"], "cpu");
+    let second_dir = data.join("second");
+    let second = server.request(json!({"jsonrpc":"2.0","id":8,"method":"accelerator.bench","params":{"input":input,"out":second_dir,"scale":2}}));
+    assert!(second["error"].is_null(), "{second}");
+    assert_eq!(
+        fs::read(second_dir.join("frame.ppm")).unwrap(),
+        original,
+        "tile choice changed deterministic output"
+    );
+    assert!(second["result"]["tiles"].as_u64().unwrap() < plane_tiles);
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+#[test]
+fn unavailable_accelerators_use_identical_cpu_output() {
+    let data = data_dir();
+    let input = data.join("narrow.ppm");
+    let source = color_frame(&input, 1, 4096);
+    let mut expected = Vec::new();
+    for mode in ["cpu", "npu", "gpu", "dsp", "auto"] {
+        let out = data.join(mode);
+        let run = Command::new(binary())
+            .args([
+                "--accelerator",
+                mode,
+                "--accel-tile",
+                "384",
+                "--accel-halo",
+                "2",
+                "--accel-bench",
+            ])
+            .arg(&input)
+            .arg("--out")
+            .arg(&out)
+            .arg("--scale")
+            .arg("1")
+            .env("DISC_LIBRARY_DATA", &data)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(receipt["backend"], "cpu", "{mode}: {receipt}");
+        assert_eq!(
+            (receipt["width"].as_u64(), receipt["height"].as_u64()),
+            (Some(1), Some(4096))
+        );
+        assert!(receipt["tiles"].as_u64().unwrap() > 3);
+        assert_eq!(receipt["cpu_tiles"], receipt["tiles"]);
+        let bytes = fs::read(out.join("frame.ppm")).unwrap();
+        if mode == "cpu" {
+            expected = bytes.clone();
+            check_frame(&out.join("frame.ppm"), &source, 1, 4096, 1);
+        } else {
+            assert_eq!(bytes, expected, "{mode} changed CPU fallback output");
+        }
+    }
+}
+
+#[test]
+fn oversized_tile_duplicate_flag_and_output_collision() {
+    let data = data_dir();
+    let input = data.join("small.ppm");
+    let source = color_frame(&input, 23, 17);
+    let out = data.join("out");
+    let args = [
+        "--accelerator",
+        "cpu",
+        "--accel-tile",
+        "384",
+        "--accel-bench",
+    ];
+    let first = Command::new(binary())
+        .args(args)
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .arg("--scale")
+        .arg("1")
+        .env("DISC_LIBRARY_DATA", &data)
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["backend"], "cpu");
+    assert_eq!(receipt["tiles"], 3);
+    check_frame(&out.join("frame.ppm"), &source, 23, 17, 1);
+    let original = fs::read(out.join("frame.ppm")).unwrap();
+    let collision = Command::new(binary())
+        .args(args)
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .arg("--scale")
+        .arg("1")
+        .env("DISC_LIBRARY_DATA", &data)
+        .output()
+        .unwrap();
+    assert!(!collision.status.success());
+    assert_eq!(fs::read(out.join("frame.ppm")).unwrap(), original);
+    let duplicate = Command::new(binary())
+        .args(["--accelerator", "cpu", "--accelerator", "--accel-probe"])
+        .env("DISC_LIBRARY_DATA", &data)
+        .output()
+        .unwrap();
+    assert!(
+        !duplicate.status.success(),
+        "trailing accelerator flag was accepted"
+    );
+    assert_eq!(fs::read(out.join("frame.ppm")).unwrap(), original);
+}
+
+#[test]
+fn host_probe_and_execution_receipts_are_truthful() {
+    let data = data_dir();
+    let input = data.join("channels.ppm");
+    let source = color_frame(&input, 35, 29);
+    for mode in ["npu", "gpu", "dsp"] {
+        let probe = Command::new(binary())
+            .args([
+                "--accelerator",
+                mode,
+                "--accel-tile",
+                "16",
+                "--accel-halo",
+                "2",
+                "--accel-probe",
+            ])
+            .env("DISC_LIBRARY_DATA", &data)
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "{mode} probe: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(probe["requested"], mode);
+        let selected = probe["selected"].as_str().expect("selected backend");
+        assert!(matches!(selected, "cpu" | "npu" | "gpu" | "dsp"));
+        for scale in [1, 2] {
+            let out = data.join(format!("{mode}-{scale}"));
+            let run = Command::new(binary())
+                .args([
+                    "--accelerator",
+                    mode,
+                    "--accel-tile",
+                    "16",
+                    "--accel-halo",
+                    "2",
+                    "--accel-bench",
+                ])
+                .arg(&input)
+                .arg("--out")
+                .arg(&out)
+                .arg("--scale")
+                .arg(scale.to_string())
+                .env("DISC_LIBRARY_DATA", &data)
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{mode} scale {scale}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let receipt: Value = serde_json::from_slice(&run.stdout).unwrap();
+            assert_eq!(receipt["width"], 35 * scale);
+            assert_eq!(receipt["height"], 29 * scale);
+            assert!(receipt["elapsed_us"].as_u64().is_some(), "{receipt}");
+            let tiles = receipt["tiles"].as_u64().expect("tile count");
+            assert!(tiles > 0);
+            let used = ["npu_tiles", "gpu_tiles", "cpu_tiles", "dsp_tiles"]
+                .map(|key| receipt[key].as_u64().expect("device tile count"));
+            assert_eq!(used.iter().sum::<u64>(), tiles, "{receipt}");
+            let backend = receipt["backend"].as_str().expect("actual backend");
+            if selected == mode {
+                let index = match mode {
+                    "npu" => 0,
+                    "gpu" => 1,
+                    "dsp" => 3,
+                    _ => unreachable!(),
+                };
+                assert!(used[index] > 0, "probed {mode} never executed: {receipt}");
+            }
+            assert!(
+                receipt["p95_frame_elapsed_ms"]
+                    .as_f64()
+                    .is_some_and(|value| value.is_finite() && value >= 0.0),
+                "invalid frame latency: {receipt}"
+            );
+            match backend {
+                "npu" => assert!(used[0] > 0),
+                "gpu" => assert!(used[1] > 0),
+                "cpu" => assert!(used[2] > 0),
+                "dsp" => assert!(used[3] > 0),
+                "mixed" => assert!(used.iter().filter(|count| **count > 0).count() > 1),
+                _ => panic!("unknown backend: {receipt}"),
+            }
+            if selected == "cpu" {
+                assert_eq!(
+                    backend, "cpu",
+                    "unavailable {mode} claimed device use: {receipt}"
+                );
+                assert_eq!(used, [0, 0, tiles, 0]);
+            } else if backend != selected {
+                assert!(
+                    receipt["fallback_errors"]
+                        .as_array()
+                        .is_some_and(|errors| !errors.is_empty()),
+                    "changed backend without a dispatch failure: {receipt}"
+                );
+            }
+            assert_eq!(receipt["planes"].as_array().unwrap().len(), 3);
+            for plane in receipt["planes"].as_array().unwrap() {
+                assert!(plane["elapsed_us"].as_u64().is_some());
+                assert!(plane.get("p95_ms").is_some());
+                if used[0] == 0 {
+                    assert!(
+                        plane["p95_ms"].is_null(),
+                        "NPU timing claimed without NPU execution: {plane}"
+                    );
+                }
+            }
+            assert!(receipt.get("p95_ms").is_some());
+            if used[0] == 0 {
+                assert!(receipt["p95_ms"].is_null(), "{receipt}");
+            }
+            check_frame(&out.join("frame.ppm"), &source, 35, 29, scale);
+        }
+    }
+}

@@ -49,4 +49,17 @@ fn main() {
         code,
     )
     .unwrap();
+
+    // Ship the optional product-owned DSP kernel beside Windows ARM64 builds.
+    // The host checks this location before attempting a remote session.
+    if std::env::var("TARGET").unwrap() == "aarch64-pc-windows-msvc" {
+        let source = root.join("crates/disc-os-ffi/dsp/disc_signal.so");
+        println!("cargo:rerun-if-changed={}", source.display());
+        if source.is_file() {
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let profile = out.ancestors().nth(3).expect("Cargo output profile");
+            fs::copy(&source, profile.join("disc_signal.so"))
+                .expect("copy DSP kernel beside Windows ARM64 executable");
+        }
+    }
 }

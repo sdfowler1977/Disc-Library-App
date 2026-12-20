@@ -1,6 +1,8 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
@@ -25,7 +27,7 @@ pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     extern "C" {
-        fn renameat2(d1: i32, a: *const i8, d2: i32, b: *const i8, flags: u32) -> i32;
+        fn renameat2(d1: i32, a: *const std::ffi::c_char, d2: i32, b: *const std::ffi::c_char, flags: u32) -> i32;
     }
     let a = CString::new(part.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let b = CString::new(end.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -76,7 +78,7 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
         rest: [u64; 24],
     }
     extern "C" {
-        fn statvfs(p: *const i8, b: *mut Stats) -> i32;
+        fn statvfs(p: *const std::ffi::c_char, b: *mut Stats) -> i32;
     }
     let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     // SAFETY: Stats is a plain-old-data C struct whose all-zero bit pattern is valid.

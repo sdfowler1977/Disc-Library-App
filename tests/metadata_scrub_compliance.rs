@@ -45,6 +45,8 @@ mod h264_cabac;
 mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 mod h264;
+#[path = "../src/overrides.rs"]
+mod overrides;
 #[path = "../src/media_pipeline/mp4.rs"]
 mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]

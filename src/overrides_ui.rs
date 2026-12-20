@@ -478,6 +478,17 @@ impl App {
     }
 
     fn handle_advanced_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(selection) = key.strip_prefix("accel:") {
+            if self.locked(key) {
+                return Some(Err("Settings unlock when all jobs finish or stop.".into()));
+            }
+            if !["auto", "npu", "gpu", "cpu", "dsp"].contains(&selection) {
+                return Some(Err("Unknown accelerator selection".into()));
+            }
+            self.edit.extra.accelerator = selection.into();
+            self.status = "Picture accelerator selected. Press Apply to save.".into();
+            return Some(Ok(()));
+        }
         match key {
             "adv:tip" => Some(Ok(())),
             "adv:open" => {

@@ -44,9 +44,6 @@ use ai_providers::{Capability, Registry};
 use overrides::{ExtraSettings, OverrideSource};
 
 // The settings resolvers: the real production module, pulled in by path.
-// A few of its helpers serve only the binary build, so the dead-code lint
-// is scoped off for this compilation of it.
-#[allow(dead_code)]
 #[path = "../src/overrides.rs"]
 mod overrides;
 
@@ -57,6 +54,8 @@ mod disc {
 }
 #[path = "../src/ai_providers.rs"]
 mod ai_providers;
+#[path = "../src/net.rs"]
+mod net;
 
 /// The repository root (the package manifest directory).
 fn root() -> PathBuf {

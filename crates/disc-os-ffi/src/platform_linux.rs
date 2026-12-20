@@ -23,7 +23,7 @@ pub struct Msg {
 }
 #[link(name = "dl")]
 extern "C" {
-    fn dlopen(n: *const i8, f: i32) -> P;
+    fn dlopen(n: *const std::ffi::c_char, f: i32) -> P;
     fn dlsym(lib: P, n: *const u8) -> P;
 }
 fn cs(s: &str) -> CString {
@@ -431,7 +431,7 @@ pub fn gtk_message_dialog_new_text(msg: &CString) -> P {
     unsafe {
         let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const i8, ...) -> P =
             std::mem::transmute(symbol(gtk(), b"gtk_message_dialog_new\0".as_ptr()));
-        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr(), msg.as_ptr())
+        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr().cast(), msg.as_ptr())
     }
 }
 
@@ -442,7 +442,7 @@ pub fn take_glib_string(p: *mut i8) -> Option<String> {
     }
     // SAFETY: p is a NUL-terminated string allocated by GLib/GTK and is freed exactly once with g_free.
     unsafe {
-        let t = CStr::from_ptr(p).to_string_lossy().to_string();
+        let t = CStr::from_ptr(p.cast()).to_string_lossy().to_string();
         g_free(p.cast());
         Some(t)
     }
