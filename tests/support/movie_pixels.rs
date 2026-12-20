@@ -20,7 +20,9 @@ fn recorded_pictures() {
         ("recorded.avi", 5),
         ("recorded.wmv", 5),
         ("detail.mp4", 5),
+        ("scene.mp4", 5),
         ("key.wmv", 1),
+        ("keys.wmv", 2),
     ] {
         let reference = fs::read(samples.join(format!("{name}.rgb"))).unwrap();
         assert_eq!(reference.len(), frames * 320 * 240 * 3, "{name}");
@@ -136,6 +138,12 @@ fn compressed_pictures_in_presentation_order() {
             "testsrc2=size=64x48:rate=5:duration=1",
             &["-c:v","libx265","-preset","ultrafast","-x265-params",
               "ctu=16:pools=1:frame-threads=1:log-level=error:no-sao=1:no-deblock=1:keyint=1","-tag:v","hvc1"],
+        ),
+        (
+            "filtered.mp4",
+            "testsrc2=size=64x48:rate=5:duration=1",
+            &["-c:v","libx265","-preset","ultrafast","-x265-params",
+              "ctu=16:pools=1:frame-threads=1:log-level=error:sao=1:deblock=1:keyint=1","-tag:v","hvc1"],
         ),
         (
             "ramp.mp4",

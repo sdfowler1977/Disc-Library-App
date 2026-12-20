@@ -205,7 +205,15 @@ fn delivery(
         let decoded = Command::new("ffmpeg")
             .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
             .arg(&cli)
-            .args(["-map", &format!("0:a:{index}"), "-f", "s16le", "-"])
+            .args([
+                "-map",
+                &format!("0:a:{index}"),
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "-",
+            ])
             .output()
             .unwrap();
         assert!(
@@ -213,9 +221,28 @@ fn delivery(
             "{}",
             String::from_utf8_lossy(&decoded.stderr)
         );
+        // The fixtures start with French followed by English. Check the
+        // carried sound as well as the language tag after the track reorder.
+        let tones = if expected.0 == "avi" {
+            [442., 635.]
+        } else {
+            [660., 420.]
+        };
+        let amplitude = |hz: f64| {
+            let mut sine = 0.0;
+            let mut cosine = 0.0;
+            for (i, pair) in decoded.stdout.chunks_exact(2).enumerate() {
+                let sample = f64::from(i16::from_le_bytes([pair[0], pair[1]]));
+                let (s, c) = (std::f64::consts::TAU * hz * i as f64 / 48000.).sin_cos();
+                sine += s * sample;
+                cosine += c * sample;
+            }
+            sine.hypot(cosine)
+        };
         assert!(
-            decoded.stdout.iter().any(|&byte| byte != 0),
-            "Empty or silent audio track {index}"
+            amplitude(tones[index]) > 10. * amplitude(tones[1 - index]),
+            "Missing or swapped soundtrack {index} in {}",
+            source.display()
         );
     }
     let original = fs::read(&cli).unwrap();
@@ -240,8 +267,13 @@ fn movie_delivery_and_failure_isolation() {
             .output()
             .unwrap(),
     );
-    for container in ["mp4", "m2ts", "asf"] {
-        let source = root.join(format!("source.{container}"));
+    for (extension, container) in [
+        ("mp4", "mp4"),
+        ("ts", "mpegts"),
+        ("m2ts", "m2ts"),
+        ("asf", "asf"),
+    ] {
+        let source = root.join(format!("source.{extension}"));
         let mut prep = Command::new("ffmpeg");
         prep.args([
             "-nostdin",
@@ -377,7 +409,7 @@ fn intra_hevc_and_predicted_avi() {
             "-preset",
             "ultrafast",
             "-x265-params",
-            "ctu=16:pools=1:frame-threads=1:log-level=error:no-sao=1:no-deblock=1:keyint=1",
+            "ctu=16:pools=1:frame-threads=1:log-level=error:sao=1:deblock=1:keyint=1",
             "-tag:v",
             "hvc1",
         ],
@@ -463,6 +495,28 @@ fn intra_hevc_and_predicted_avi() {
 }
 
 #[test]
+#[ignore = "Needs the recorded VC-1 intra pictures with both soundtracks in bloat/samples"]
+fn recorded_asf_delivery() {
+    let root = workspace();
+    let server = Server::start(&root);
+    success(
+        command(&root)
+            .args(["--settings-set", "movie.bitrate_kbps=4500"])
+            .output()
+            .unwrap(),
+    );
+    delivery(
+        &root,
+        Path::new("bloat/samples/keys.wmv"),
+        &server,
+        ("asf", "wmv3"),
+        2,
+        (320, 240),
+        &["eng", "fra"],
+    );
+}
+
+#[test]
 #[ignore = "Needs the real input corpus in bloat/samples"]
 fn real_movie_corpus() {
     let root = workspace();
@@ -483,6 +537,7 @@ fn real_movie_corpus() {
     for (file, container, codec, frames, width, height) in [
         ("high.mp4", "mp4", "h264", 5, 64, 48),
         ("complex.mp4", "mp4", "hevc", 5, 64, 48),
+        ("filtered.mp4", "mp4", "hevc", 5, 64, 48),
         ("main.mp4", "mp4", "hevc", 5, 64, 48),
         ("transport.m2ts", "m2ts", "h264", 5, 64, 48),
         ("tagged.wmv", "asf", "wmv2", 5, 64, 48),

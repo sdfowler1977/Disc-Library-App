@@ -14,6 +14,8 @@ use crate::hevc_av1::{
 mod cabac;
 #[path = "hevc_coeff.rs"]
 mod coeff;
+#[path = "hevc_filter.rs"]
+mod filter;
 #[path = "hevc_intra.rs"]
 mod intra;
 
@@ -57,6 +59,8 @@ struct Picture {
     deblocking_control_present: bool,
     deblocking_override_present: bool,
     deblocking_disabled: bool,
+    beta_offset: i32,
+    tc_offset: i32,
     slice_header_extension: bool,
     tiles: bool,
     entropy_coding_sync: bool,
@@ -575,12 +579,17 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     let deblocking_control_present = bits.bit()?;
     let mut deblocking_override_present = false;
     let mut deblocking_disabled = false;
+    let mut beta_offset = 0;
+    let mut tc_offset = 0;
     if deblocking_control_present {
         deblocking_override_present = bits.bit()?;
         deblocking_disabled = bits.bit()?;
         if !deblocking_disabled {
-            bits.se()?;
-            bits.se()?;
+            beta_offset = bits.se()?;
+            tc_offset = bits.se()?;
+            if !(-6..=6).contains(&beta_offset) || !(-6..=6).contains(&tc_offset) {
+                return Err("Invalid HEVC deblocking offset".into());
+            }
         }
     }
     if bits.bit()? {
@@ -611,6 +620,8 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
         deblocking_control_present,
         deblocking_override_present,
         deblocking_disabled,
+        beta_offset,
+        tc_offset,
         slice_header_extension,
         tiles,
         entropy_coding_sync,
@@ -872,7 +883,6 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
         || sequence.min_cb_log2 > 4
         || sequence.min_tb_log2 > 4
         || sequence.max_tb_log2 < 4
-        || sequence.sao_enabled
         || sequence.pcm_enabled
         || picture.dependent_slices
         || picture.output_flag_present
@@ -883,9 +893,8 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
         || picture.transquant_bypass
         || picture.slice_header_extension
         || picture.deblocking_override_present
-        || !picture.deblocking_disabled
     {
-        return Err("Unsupported HEVC slice tools. Compressed input requires aligned intra pictures with 16-sample coding trees, without sample offsets or deblocking".into());
+        return Err("Unsupported HEVC slice tools. Compressed input requires aligned intra pictures with 16-sample coding trees, with supported transform syntax".into());
     }
     let rbsp = remove_emulation_prevention(&nal[2..]);
     let mut bits = BitReader::new(&rbsp);
@@ -899,9 +908,17 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
     if bits.ue()? != 2 {
         return Err("HEVC compressed slice is not intra coded".into());
     }
+    let sao = if sequence.sao_enabled {
+        [bits.bit()?, bits.bit()?]
+    } else {
+        [false; 2]
+    };
     let delta_qp = bits.se()?;
     if picture.deblocking_control_present && picture.deblocking_override_present {
         return Err("HEVC compressed slice overrides deblocking".into());
+    }
+    if picture.loop_filter_across_slices && (sao[0] || sao[1] || !picture.deblocking_disabled) {
+        bits.bit()?;
     }
     let mut starts = if picture.entropy_coding_sync {
         row_starts(&mut bits, &nal[2..], sequence.height / 16)?
@@ -944,6 +961,9 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
     let mut luma_cbf = [141, 111].map(|n| cabac::Context::new(n, qp));
     let mut qp_delta_context = cabac::Context::new(154, qp);
     let mut coefficient_models = coeff::Models::new(qp);
+    let mut offset_models = filter::Models::new(qp);
+    let mut offsets = vec![[filter::Offset::default(); 3]; count];
+    let mut splits = vec![false; count];
     let mut saved = None;
     for (row, extent) in starts.windows(2).enumerate() {
         let stream = rbsp
@@ -962,6 +982,7 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
                 luma_cbf,
                 qp_delta_context,
                 coefficient_models,
+                offset_models,
             ) = contexts;
         }
         let end = if picture.entropy_coding_sync {
@@ -974,6 +995,23 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
             let cy = index / columns;
             let x = cx * 16;
             let y_at = cy * 16;
+            if sao[0] || sao[1] {
+                offsets[index] = filter::parse(
+                    &mut arithmetic,
+                    &mut offset_models,
+                    sao,
+                    if cx > 0 {
+                        Some(offsets[index - 1])
+                    } else {
+                        None
+                    },
+                    if cy > 0 {
+                        Some(offsets[index - columns])
+                    } else {
+                        None
+                    },
+                )?;
+            }
             if sequence.min_cb_log2 < 4 && arithmetic.bin(&mut split_context)? {
                 return Err("Unsupported HEVC coding-unit subdivision".into());
             }
@@ -1061,6 +1099,7 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
                 || (sequence.max_intra_transform_depth > 0
                     && sequence.min_tb_log2 < 4
                     && arithmetic.bin(&mut transform_context)?);
+            splits[index] = split;
             let cb_root = arithmetic.bin(&mut chroma_cbf[0])?;
             let cr_root = arithmetic.bin(&mut chroma_cbf[0])?;
             let depth = usize::from(split);
@@ -1183,6 +1222,7 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
                     luma_cbf,
                     qp_delta_context,
                     coefficient_models.clone(),
+                    offset_models,
                 ));
             }
             if arithmetic.terminate()? != (index + 1 == count) {
@@ -1192,6 +1232,42 @@ fn decode_intra_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec
         if end != count && !arithmetic.terminate()? {
             return Err("Missing HEVC end of row".into());
         }
+    }
+    if !picture.deblocking_disabled {
+        filter::deblock(
+            &mut y,
+            width,
+            qp,
+            picture.beta_offset,
+            picture.tc_offset,
+            &splits,
+            false,
+        );
+        filter::deblock(
+            &mut cb,
+            chroma_width,
+            chroma_qp(qp + picture.cb_qp_offset),
+            picture.beta_offset,
+            picture.tc_offset,
+            &splits,
+            true,
+        );
+        filter::deblock(
+            &mut cr,
+            chroma_width,
+            chroma_qp(qp + picture.cr_qp_offset),
+            picture.beta_offset,
+            picture.tc_offset,
+            &splits,
+            true,
+        );
+    }
+    if sao[0] {
+        filter::offsets(&mut y, width, 16, &offsets, 0);
+    }
+    if sao[1] {
+        filter::offsets(&mut cb, chroma_width, 8, &offsets, 1);
+        filter::offsets(&mut cr, chroma_width, 8, &offsets, 2);
     }
     yuv420p_to_rgb24(&y, &cb, &cr, width, height)
 }

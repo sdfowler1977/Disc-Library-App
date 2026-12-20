@@ -108,6 +108,7 @@ fn movie_controls_probe_and_convert_on_canvas() {
         ("video.wmv", "ASF"),
         ("tagged.wmv", "WMV2"),
         ("key.wmv", "WMV3"),
+        ("keys.wmv", "WMV3"),
         ("animation.bk2", "BINK"),
         ("pictures.avi", "AVI"),
         ("high.mp4", "MP4"),
@@ -125,7 +126,7 @@ fn movie_controls_probe_and_convert_on_canvas() {
             );
             if matches!(
                 name,
-                "transport.m2ts" | "pictures.avi" | "complex.mp4" | "high.mp4" | "tagged.wmv"
+                "transport.m2ts" | "pictures.avi" | "complex.mp4" | "high.mp4" | "tagged.wmv" | "keys.wmv"
             ) {
                 let target = output_dir.join(format!("conversion-{stamp}-{name}.mp4"));
                 app.action("op:action:convert").unwrap();
@@ -133,7 +134,7 @@ fn movie_controls_probe_and_convert_on_canvas() {
                 execute(&mut app, &mut canvas);
                 assert!(target.is_file(), "{name}: {}", app.operation.result);
                 let info = crate::movie::probe(&target).unwrap();
-                assert_eq!(info["samples"], 5);
+                assert_eq!(info["samples"], if name == "keys.wmv" { 2 } else { 5 });
                 assert_eq!(info["audio"].as_array().unwrap().len(), 2);
             }
         }
