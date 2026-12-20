@@ -45,6 +45,11 @@ pub fn encode(
         resampler: crate::media_pipeline::scale::Resampler::Bicubic,
         frame_rate: None,
         detail: detail && !q.grain(),
+        // The clean-up debands on the grid of the source and the scale
+        // quantises the picture again at the size it is delivered at, so the
+        // grainy film choice runs the delivery-size deband, grain and dither
+        // over the picture the viewer sees.
+        grain: q.grain().then(crate::grain_dither::Settings::default),
         audio_stream: None,
         audio_out: None,
         pad: None,

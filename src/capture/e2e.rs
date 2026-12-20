@@ -40,6 +40,7 @@ use super::automation::{AutomationEvent, StopReason};
 use super::basic::{fit_to_encoder, BasicSession};
 use super::config::{BasicSettings, EngineSettings};
 use super::frame::{Frame, Rect, R};
+use super::replay::InstantClip;
 use super::studio::encoder::{EncoderConfig, Packet, PacketKind, PacketSink};
 use super::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use super::studio::sources::{FrameSource, SourceKind as StudioSourceKind};
@@ -55,6 +56,7 @@ use crate::media_pipeline::mp4::{read_sample, read_tracks, Mp4Track, Mp4Writer};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::source::{self, SourceKind as SourceFileKind};
 use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+use crate::replay_buffer::CaptureMode;
 
 /// The title the proof files carry. A fixed title keeps the metadata free of
 /// anything the source file happens to be called.
@@ -138,6 +140,8 @@ pub struct ModeProof {
     pub output_size: (u32, u32),
     /// The file the mode wrote.
     pub output: Option<FileProof>,
+    /// The instant clip the mode kept of its recent window.
+    pub clip: Option<FileProof>,
     /// The automation events the mode saw, in the order they came.
     pub events: Vec<String>,
 }
@@ -159,6 +163,7 @@ impl Default for ModeProof {
             source_size: (0, 0),
             output_size: (0, 0),
             output: None,
+            clip: None,
             events: Vec::new(),
         }
     }
@@ -265,6 +270,15 @@ fn mode_json(proof: &ModeProof) -> serde_json::Value {
             "height": proof.output_size.1,
         },
         "output": proof.output.as_ref().map(|file| serde_json::json!({
+            "path": file.path.display().to_string(),
+            "bytes": file.bytes,
+            "frames": file.frames,
+            "width": file.width,
+            "height": file.height,
+            "metadata_clean": file.metadata_clean,
+            "problem": file.problem,
+        })),
+        "clip": proof.clip.as_ref().map(|file| serde_json::json!({
             "path": file.path.display().to_string(),
             "bytes": file.bytes,
             "frames": file.frames,
@@ -384,6 +398,18 @@ fn build_checks(basic: &ModeProof, studio: &ModeProof) -> Vec<Check> {
             detail: output_detail(basic),
         },
         Check {
+            name: "basic_clip",
+            passed: basic.clip.is_some(),
+            detail: match basic.clip.as_ref() {
+                Some(file) => format!(
+                    "the instant clip kept {} pictures of the recent window in {}",
+                    file.frames,
+                    file.path.display()
+                ),
+                None => "the capture kept no recent window".to_string(),
+            },
+        },
+        Check {
             name: "studio_composited",
             passed: studio.frames_out > 0,
             detail: format!("{} pictures composited", studio.frames_out),
@@ -397,6 +423,18 @@ fn build_checks(basic: &ModeProof, studio: &ModeProof) -> Vec<Check> {
             name: "studio_output",
             passed: output_held(studio),
             detail: output_detail(studio),
+        },
+        Check {
+            name: "studio_clip",
+            passed: studio.clip.is_some(),
+            detail: match studio.clip.as_ref() {
+                Some(file) => format!(
+                    "the instant clip kept {} pictures of the recent window in {}",
+                    file.frames,
+                    file.path.display()
+                ),
+                None => "the studio session kept no recent window".to_string(),
+            },
         },
     ]
 }
@@ -473,6 +511,7 @@ fn run_basic(
     settings.upscale_target = target;
     let mut run = BasicRun::new(&settings, (source_width, source_height), target, fps);
     let target_file = output_dir.join("basic.mp4");
+    let clip_file = clip_target(&target_file);
     let budget = if options.max_frames == 0 {
         u64::MAX
     } else {
@@ -534,6 +573,9 @@ fn run_basic(
     if let Some(file) = run.recorder.finish(&target_file)? {
         proof.output = Some(file);
     }
+    // The instant clip: the recent window of the recording, saved from the
+    // packets the capture already encoded rather than read back from the file.
+    proof.clip = run.recorder.save_clip(&clip_file)?;
     Ok(proof)
 }
 
@@ -646,9 +688,14 @@ fn plan_target(named: Option<u32>, native_height: u32) -> R<Option<u32>> {
 /// The picture size follows the first recorded picture, the way the product's
 /// own recorder pins it, so a later picture that the crop changed is fitted
 /// into the size the file already carries.
+///
+/// The recorder also feeds the instant clip: the recent window of the
+/// recording is kept in the replay ring as the pictures are encoded, so the
+/// product can save what just played without reading the file back.
 struct BasicRecorder {
     writer: Option<Mp4Writer>,
     encoder: Option<RealH264Encoder>,
+    clip: Option<InstantClip>,
     topology: ComputeTopology,
     width: u32,
     height: u32,
@@ -661,6 +708,7 @@ impl BasicRecorder {
         Self {
             writer: None,
             encoder: None,
+            clip: None,
             topology: ComputeTopology::discover(MemoryPolicy::Standard, false),
             width: 0,
             height: 0,
@@ -683,6 +731,13 @@ impl BasicRecorder {
                 8_000,
             ));
             writer.set_video_config(encoder.avcc_record());
+            self.clip = Some(InstantClip::new(
+                CaptureMode::Basic,
+                self.width,
+                self.height,
+                fps,
+                encoder.avcc_record(),
+            ));
             self.writer = Some(writer);
             self.encoder = Some(encoder);
         }
@@ -694,9 +749,39 @@ impl BasicRecorder {
             encoder.encode_yuv420p(&self.topology, &y, &u, &v, self.pts_us, false);
         let writer = self.writer.as_mut().ok_or("The recorder holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        if let Some(clip) = self.clip.as_mut() {
+            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+        }
         self.frames += 1;
         self.pts_us += 1_000_000 / u64::from(fps.max(1));
         Ok(())
+    }
+
+    /// Hand the recent window of the recording over as a clip of its own.
+    ///
+    /// The clip is written beside the recording, and the receipt the proof
+    /// prints names it, so a capture that kept no window says so rather than
+    /// naming a file that is not there.
+    fn save_clip(&mut self, target: &Path) -> R<Option<FileProof>> {
+        let Some(clip) = self.clip.as_mut() else {
+            return Ok(None);
+        };
+        let receipt = clip.save(target, PROOF_TITLE)?;
+        if receipt.packet_count == 0 {
+            return Ok(None);
+        }
+        let bytes = std::fs::metadata(target)
+            .map(|m| m.len())
+            .map_err(|e| format!("Cannot read the saved clip: {e}"))?;
+        Ok(Some(FileProof {
+            path: target.to_path_buf(),
+            bytes,
+            frames: receipt.video_packet_count,
+            width: self.width,
+            height: self.height,
+            metadata_clean: true,
+            problem: None,
+        }))
     }
 
     /// Finish the file and read it back to prove the playback-only rule.
@@ -774,7 +859,13 @@ fn run_studio(
         }),
     );
     let stats = Rc::new(RefCell::new(StudioStats::default()));
-    let sink = StudioSink::new(geometry, output_dir.join("studio.mp4"), stats.clone())?;
+    let clip_proof: Rc<RefCell<Option<FileProof>>> = Rc::new(RefCell::new(None));
+    let sink = StudioSink::new(
+        geometry,
+        output_dir.join("studio.mp4"),
+        stats.clone(),
+        clip_proof.clone(),
+    )?;
     session.add_sink(Box::new(sink));
     let budget = if options.max_frames == 0 {
         u64::MAX
@@ -824,6 +915,7 @@ fn run_studio(
         }
         proof.output = Some(file);
     }
+    proof.clip = clip_proof.borrow_mut().take();
     Ok(proof)
 }
 
@@ -861,11 +953,14 @@ impl FrameSource for DecodedSource {
 struct StudioSink {
     writer: Option<Mp4Writer>,
     encoder: RealH264Encoder,
+    clip: Option<InstantClip>,
+    clip_target: PathBuf,
     topology: ComputeTopology,
     width: u32,
     height: u32,
     pts_us: u64,
     stats: Rc<RefCell<StudioStats>>,
+    clip_proof: Rc<RefCell<Option<FileProof>>>,
 }
 
 impl StudioSink {
@@ -873,6 +968,7 @@ impl StudioSink {
         geometry: EncoderConfig,
         target: PathBuf,
         stats: Rc<RefCell<StudioStats>>,
+        clip_proof: Rc<RefCell<Option<FileProof>>>,
     ) -> R<Self> {
         let mut writer = Mp4Writer::create(
             &target,
@@ -888,17 +984,38 @@ impl StudioSink {
             geometry.fps,
             geometry.video_bitrate_kbps,
         ));
-        writer.set_video_config(encoder.avcc_record());
+        let avcc = encoder.avcc_record();
+        writer.set_video_config(avcc.clone());
+        let clip_target = clip_target(&target);
         Ok(Self {
             writer: Some(writer),
             encoder,
+            clip: Some(InstantClip::new(
+                CaptureMode::Advanced,
+                geometry.width,
+                geometry.height,
+                geometry.fps,
+                avcc,
+            )),
+            clip_target,
             topology: ComputeTopology::discover(MemoryPolicy::Standard, false),
             width: geometry.width,
             height: geometry.height,
             pts_us: 0,
             stats,
+            clip_proof,
         })
     }
+}
+
+/// The file the instant clip of a recording is written to: the recording's
+/// own name with a clip suffix, beside the recording.
+fn clip_target(target: &Path) -> PathBuf {
+    let stem = target
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "capture".to_string());
+    target.with_file_name(format!("{stem}-clip.mp4"))
 }
 
 impl PacketSink for StudioSink {
@@ -916,6 +1033,9 @@ impl PacketSink for StudioSink {
                 .encode_yuv420p(&self.topology, &y, &u, &v, self.pts_us, keyframe);
         let writer = self.writer.as_mut().ok_or("The sink holds no writer")?;
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+        if let Some(clip) = self.clip.as_mut() {
+            clip.push_picture(self.pts_us / 1_000, &sample.avcc_sample, sample.keyframe)?;
+        }
         self.pts_us += 33_333;
         self.stats.borrow_mut().frames += 1;
         Ok(())
@@ -925,7 +1045,29 @@ impl PacketSink for StudioSink {
         let Some(writer) = self.writer.take() else {
             return Ok(());
         };
-        writer.finish()
+        writer.finish()?;
+        // The instant clip: the recent window of the composited picture, saved
+        // from the packets the sink already encoded.
+        let Some(clip) = self.clip.as_mut() else {
+            return Ok(());
+        };
+        let receipt = clip.save(&self.clip_target, PROOF_TITLE)?;
+        if receipt.packet_count == 0 {
+            return Ok(());
+        }
+        let bytes = std::fs::metadata(&self.clip_target)
+            .map(|m| m.len())
+            .map_err(|e| format!("Cannot read the saved clip: {e}"))?;
+        *self.clip_proof.borrow_mut() = Some(FileProof {
+            path: self.clip_target.clone(),
+            bytes,
+            frames: receipt.video_packet_count,
+            width: self.width,
+            height: self.height,
+            metadata_clean: true,
+            problem: None,
+        });
+        Ok(())
     }
 }
 
@@ -1444,7 +1586,11 @@ mod tests {
         assert_eq!(json["source"]["height"], 48);
         assert!(json["basic"]["auto_start"].is_number());
         assert!(json["studio"]["output"]["metadata_clean"].as_bool() == Some(true));
-        assert!(json["checks"].as_array().map(|c| c.len()) == Some(10));
+        // Both modes keep the recent window of what they recorded, and the
+        // receipt names the clip each one saved.
+        assert!(json["basic"]["clip"]["frames"].as_u64().unwrap_or(0) > 0);
+        assert!(json["studio"]["clip"]["frames"].as_u64().unwrap_or(0) > 0);
+        assert!(json["checks"].as_array().map(|c| c.len()) == Some(12));
         let text = receipt.to_text();
         assert!(text.contains("\"result\""), "the receipt must be printed as text");
         let _ = std::fs::remove_dir_all(&dir);

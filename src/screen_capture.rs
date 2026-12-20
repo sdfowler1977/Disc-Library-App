@@ -9,6 +9,7 @@
 //! - `automation` the hands-free start/stop/credits/DRM state machine;
 //! - `ai`         provider-agnostic AI assist that never gates the engine;
 //! - `upscale`    the single upscaling path both modes feed through.
+//! - `replay`     the rolling window behind instant clip saving in both modes.
 //!
 //! The mode implementations build on these: `basic` is the hands-free
 //! recording mode and `studio` is the white-room rebuild; `engine`
@@ -29,6 +30,8 @@ pub mod automation;
 pub mod ai;
 #[path = "capture/upscale.rs"]
 pub mod upscale;
+#[path = "capture/replay.rs"]
+pub mod replay;
 #[path = "capture/basic.rs"]
 pub mod basic;
 #[path = "capture/studio.rs"]

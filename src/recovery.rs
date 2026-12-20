@@ -548,6 +548,7 @@ impl Job {
             target: None,
             pad: None,
             detail: false,
+            grain: None,
             audio_stream: audio.map(|v| (v & 255) as u8),
             audio_out: None,
             neural: None,

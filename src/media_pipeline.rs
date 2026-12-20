@@ -61,6 +61,8 @@ pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
     dir
 }
 
+use crate::grain_dither;
+
 use compute::ComputeTopology;
 use h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
 use mp4::{AudioTrackSpec, Mp4Writer};
@@ -102,6 +104,14 @@ pub struct EncodeRequest<'a> {
     pub pad: Option<(u32, u32)>,
     /// Run the self-supervised detail restoration over the pictures.
     pub detail: bool,
+    /// Break up the banding the delivery scale leaves in the pictures.
+    ///
+    /// The clean-up debands on the grid of the source, and the scale
+    /// quantises the picture a second time at the size it is delivered at.
+    /// These settings run the precision-domain deband and dither over the
+    /// delivered picture, so the banding that second quantisation leaves is
+    /// broken up before the picture is written.
+    pub grain: Option<grain_dither::Settings>,
     /// The sound track to take from the source, by its packet identifier.
     ///
     /// A DVD title carries several sound tracks, each in a stream of its
@@ -184,15 +194,17 @@ struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
+    grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
+            grain,
             neural,
         }
     }
@@ -304,6 +316,14 @@ fn prepare(
             height,
         )
     };
+    // The scale quantises the picture a second time at the size it is
+    // delivered at, and the clean-up debander ran on the grid of the source.
+    // The delivery-size pass breaks up the banding that second quantisation
+    // leaves before the picture is fitted into its frame.
+    let (luma, cb, cr) = match state.grain.take() {
+        Some(settings) => break_up_bands(width, height, &luma, &cb, &cr, &settings)?,
+        None => (luma, cb, cr),
+    };
     match pad {
         Some((padded_width, padded_height))
             if padded_width > width && padded_height > height =>
@@ -312,6 +332,42 @@ fn prepare(
         }
         _ => Ok((luma, cb, cr)),
     }
+}
+
+/// Break up the banding the delivery scale leaves in a picture.
+///
+/// The clean-up debands on the grid of the source; the scale quantises the
+/// picture again at the size it is delivered at, and that second
+/// quantisation is what a viewer sees. The deband pass works in the precision
+/// domain, so a band step below one level is smoothed instead of being
+/// rounded away, the grain pass restores the grain the delivery carries, and
+/// the dither pass writes the result back to the storage depth without
+/// rounding the smoothing away.
+///
+/// A picture whose chroma planes do not carry the half resolution the
+/// four-two-zero layout defines is handed over unchanged: the pass checks its
+/// geometry, and a picture that does not match the layout is not the picture
+/// the layout describes.
+fn break_up_bands(
+    width: usize,
+    height: usize,
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    settings: &grain_dither::Settings,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let chroma_width = (width + 1) / 2;
+    let chroma_height = (height + 1) / 2;
+    if cb.len() != chroma_width * chroma_height || cr.len() != chroma_width * chroma_height {
+        return Ok((luma.to_vec(), cb.to_vec(), cr.to_vec()));
+    }
+    let picture = grain_dither::Yuv::new(
+        grain_dither::Plane::new(width, height, luma.to_vec()),
+        grain_dither::Plane::new(chroma_width, chroma_height, cb.to_vec()),
+        grain_dither::Plane::new(chroma_width, chroma_height, cr.to_vec()),
+    );
+    let out = grain_dither::process(&picture, settings)?;
+    Ok((out.luma.samples, out.cb.samples, out.cr.samples))
 }
 
 /// Put a picture in the middle of a larger frame, with black bars.
@@ -582,7 +638,7 @@ pub struct PictureWork {
 /// is encoded. The number of pictures that were worked on is returned.
 pub fn check_pictures(source: &Path, work: &PictureWork, frames: usize) -> R<u64> {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let mut state = PictureState::new(false, None);
+    let mut state = PictureState::new(false, None, None);
     let mut checked = 0u64;
     let wanted = frames.max(1) as u64;
     let kind = source::detect(source)?;
@@ -699,7 +755,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
     };
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail, request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut audio_pending: Vec<u8> = Vec::new();
     let mut audio_file = match request.audio_out {
@@ -845,7 +901,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     writer.set_video_config(encoder.avcc_record());
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail, request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -857,16 +913,17 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         .unwrap_or(0)
         .max(1);
     let mut read_total = 0u64;
-    loop {
-        use std::io::Read;
-        let read = file
-            .read(&mut buffer)
-            .map_err(|e| format!("Cannot read the source: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        reader.push(&buffer[..read]);
-        read_total += read as u64;
+    // The clean-up and the resampler are carried as values, so the draining
+    // step below holds no borrow of the request and the progress of the read
+    // can be reported while it runs.
+    let cleanup = request.cleanup;
+    let resampler = request.resampler;
+    // The decoder holds a group of pictures back until it knows no more are
+    // coming, so the pictures of the last group are only handed over after
+    // the stream is closed. Draining is therefore a step of its own, taken
+    // after every read and once more after the stream is closed, so the tail
+    // of the source is delivered with the rest of it.
+    let mut drain = |reader: &mut Mpeg2Reader| -> R<()> {
         loop {
             let decoded = reader.next_pictures()?;
             if decoded.is_empty() {
@@ -887,8 +944,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
                     scaled_height as usize,
                     pad,
                     &topology,
-                    &request.cleanup,
-                    request.resampler,
+                    &cleanup,
+                    resampler,
                     &mut state,
                 )?;
                 let keyframe = frame_index % 48 == 0;
@@ -900,9 +957,23 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
                 pictures_written += 1;
             }
         }
+        Ok(())
+    };
+    loop {
+        use std::io::Read;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        reader.push(&buffer[..read]);
+        read_total += read as u64;
+        drain(&mut reader)?;
         request.progress(read_total as f32 / total as f32)?;
     }
     reader.finish();
+    drain(&mut reader)?;
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
@@ -978,7 +1049,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
-    let mut state = PictureState::new(request.detail, request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     for index in 0..video.sizes.len() {

@@ -104,6 +104,7 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,
         detail: false,
+        grain: None,
         audio_stream: None,
         audio_out: None,
         pad: None,
@@ -343,4 +344,74 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         listed, files,
         "the list does not hold every file of the module"
     );
+}
+
+/// A quantised ramp: the plateaus the quantisation leaves are the banding.
+///
+/// The ramp carries plateaus of four samples and steps of three levels, which
+/// is the banding the banding statistic reads: a plateau long enough to be a
+/// shape of its own, and a step above the floor a smooth gradient carries.
+fn ramp(width: usize, height: usize, base: u8, span: u8) -> Vec<u8> {
+    let row: Vec<u8> = (0..width)
+        .map(|x| base + (span as u32 * x as u32 / width as u32) as u8)
+        .collect();
+    row.repeat(height)
+}
+
+#[test]
+fn the_banding_the_delivery_scale_leaves_is_broken_up() {
+    let width = 64;
+    let height = 32;
+    let luma = ramp(width, height, 16, 48);
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let cb = ramp(chroma_width, chroma_height, 128, 24);
+    let cr = ramp(chroma_width, chroma_height, 128, 24);
+    let banded = super::quality::banding_score(&luma, width, height);
+    assert!(banded > 0.0, "the fixture reads as banded: {banded}");
+
+    let (y, u, v) = super::break_up_bands(
+        width,
+        height,
+        &luma,
+        &cb,
+        &cr,
+        &super::grain_dither::Settings::default(),
+    )
+    .expect("the banding is broken up");
+
+    assert_eq!(y.len(), luma.len(), "the picture keeps its geometry");
+    assert_eq!(u.len(), cb.len(), "the picture keeps its geometry");
+    assert_eq!(v.len(), cr.len(), "the picture keeps its geometry");
+    assert_ne!(y, luma, "the delivery-size pass ran over the picture");
+    let broken = super::quality::banding_score(&y, width, height);
+    assert!(
+        broken < banded,
+        "the banding is broken up: {} read as {} against {}",
+        broken,
+        broken,
+        banded
+    );
+}
+
+#[test]
+fn a_picture_the_layout_does_not_describe_is_handed_over_unchanged() {
+    let width = 8;
+    let height = 8;
+    let luma = vec![100u8; width * height];
+    // One chroma sample short of the half resolution the layout defines.
+    let cb = vec![128u8; (width / 2) * (height / 2) - 1];
+    let cr = vec![128u8; (width / 2) * (height / 2)];
+    let (y, u, v) = super::break_up_bands(
+        width,
+        height,
+        &luma,
+        &cb,
+        &cr,
+        &super::grain_dither::Settings::default(),
+    )
+    .expect("the picture is handed over");
+    assert_eq!(y, luma, "the luma is not touched");
+    assert_eq!(u, cb, "the chroma is not touched");
+    assert_eq!(v, cr, "the chroma is not touched");
 }

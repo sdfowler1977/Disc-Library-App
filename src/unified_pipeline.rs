@@ -22,10 +22,13 @@ use crate::crash_safe_mp4::{Recorder, Sample, Summary, Track};
 use crate::delivery_profiles::{DeliveryPlan, PlaybackProfile};
 use crate::disc::R;
 use crate::hdr_color::{self, ColourSpace, PictureSettings, ToneMapper, TransferFunction};
+use crate::hdr_dynamic_meta;
 use crate::hw_encoder_tuning::{
     self, EncoderPlatform, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
 };
 use crate::memory_budget::{self, BudgetPolicy, ResidencyLedger, ResourceMode};
+use crate::quality_guard;
+use crate::recipe_history;
 use crate::media_pipeline::aac;
 use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
@@ -36,6 +39,7 @@ use crate::media_pipeline::metadata;
 use crate::media_pipeline::mp4;
 use crate::media_pipeline::profile::{self, Profile};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
+use crate::media_pipeline::quality;
 use crate::media_pipeline::source::{self, SourceKind};
 use crate::media_pipeline::types::MemoryPolicy;
 use crate::upscale_rust::{self, Route};
@@ -224,6 +228,37 @@ pub struct Report {
     pub container: Summary,
     /// Whether the delivered file carries nothing about its author.
     pub metadata_clean: bool,
+    /// What the quality guard measured of the delivery, when the delivery
+    /// could be measured against the pictures it came from.
+    pub quality: Option<QualityGuardReport>,
+    /// What the product's learned history says about this source and this
+    /// job.
+    pub history: Option<RecipeHistoryOutcome>,
+}
+
+/// What the quality guard measured of one delivery.
+#[derive(Clone, Debug)]
+pub struct QualityGuardReport {
+    /// The measurement of the delivery against the pictures it came from.
+    pub measurement: quality_guard::Measurement,
+    /// The target the delivery was measured against.
+    pub target: quality_guard::Target,
+    /// Whether the delivery meets the target.
+    pub meets: bool,
+    /// The measurements that fell short, by name.
+    pub shortfalls: Vec<&'static str>,
+}
+
+/// What the product's learned history says about one run.
+#[derive(Clone, Debug)]
+pub struct RecipeHistoryOutcome {
+    /// The recipe the product suggested from its learned history before the
+    /// run.
+    pub warm_start: recipe_history::Recipe,
+    /// What grounded that suggestion.
+    pub basis: recipe_history::WarmBasis,
+    /// Whether the finished job was recorded and the history kept.
+    pub recorded: bool,
 }
 
 /// Run the pipeline.
@@ -242,7 +277,8 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     report(follower, Stage::Plan, 0, 0, "Choosing the delivery");
     let plan = request.profile.select(&source, channels)?;
     let encoder = plan_encoder(request, &plan);
-    let colour = colour_settings(request.profile, &source);
+    let measured_peak = measured_content_peak(&request.source, kind, &source);
+    let colour = colour_settings(request.profile, &source, measured_peak);
 
     report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
     let policy = BudgetPolicy::new(request.resources, memory_budget::measure());
@@ -290,6 +326,8 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
 
     report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
     verify_clean(&request.output)?;
+    let quality = measure_delivery(&request.source, kind, &request.output).ok();
+    let history = record_history(request, &plan, quality.as_ref());
 
     Ok(Report {
         plan: plan.clone(),
@@ -305,6 +343,8 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
         ceiling_system: ceiling,
         container,
         metadata_clean: true,
+        quality,
+        history,
     })
 }
 
@@ -658,13 +698,142 @@ pub fn source_picture_settings(source: &Profile) -> Option<PictureSettings> {
     })
 }
 
+/// The pictures a measurement reads at most.
+///
+/// Every measurement here answers a question about a whole program, so the
+/// bound keeps one answer inside a bounded amount of measured work and a long
+/// film does not have to be held in memory to be measured.
+const MEASURED_PICTURES: usize = 60;
+
+/// The window of a source's bytes the recipe history reads it by.
+const FINGERPRINT_WINDOW: usize = 1 << 16;
+
+/// The pictures of a source, up to a bound, in the planes the decoders hand
+/// out.
+///
+/// The reading is done by the product's own decoders, so no external program
+/// is started. A source that cannot be read, or that carries no pictures,
+/// answers None: the measurements that use it are optional and a run does not
+/// depend on any of them.
+fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<Picture>> {
+    let mut pictures = Vec::new();
+    match kind {
+        SourceKind::ProgramStream => {
+            let _ = analysis::program_pictures(source, 0, |frame| {
+                pictures.push(Picture {
+                    width: frame.width,
+                    height: frame.height,
+                    y: frame.y.clone(),
+                    u: frame.cb.clone(),
+                    v: frame.cr.clone(),
+                });
+                Ok(pictures.len() < limit)
+            });
+        }
+        SourceKind::Mpeg2Elementary => {
+            let _ = analysis::elementary_pictures(source, |frame| {
+                pictures.push(Picture {
+                    width: frame.width,
+                    height: frame.height,
+                    y: frame.y.clone(),
+                    u: frame.cb.clone(),
+                    v: frame.cr.clone(),
+                });
+                Ok(pictures.len() < limit)
+            });
+        }
+        SourceKind::Mp4 => {
+            let Ok(tracks) = mp4::read_tracks(source) else {
+                return None;
+            };
+            let Ok(video) = tracks
+                .iter()
+                .find(|track| track.is_video())
+                .ok_or("The source has no picture track")
+            else {
+                return None;
+            };
+            if video.codec != "avc1" {
+                return None;
+            }
+            let Ok(mut decoder) = BaselineH264Decoder::from_avcc(&video.avcc_record) else {
+                return None;
+            };
+            let Ok(mut file) = std::fs::File::open(source) else {
+                return None;
+            };
+            for index in 0..video.sizes.len() {
+                if pictures.len() >= limit {
+                    break;
+                }
+                let Ok(sample) = mp4::read_sample(&mut file, video, index) else {
+                    break;
+                };
+                let Ok(frame) = decoder.decode_avcc_sample(&sample) else {
+                    break;
+                };
+                pictures.push(Picture {
+                    width: frame.width,
+                    height: frame.height,
+                    y: frame.y,
+                    u: frame.u,
+                    v: frame.v,
+                });
+            }
+        }
+        _ => {}
+    }
+    (!pictures.is_empty()).then_some(pictures)
+}
+
+/// The highest light the pictures of a source carry, in candelas per square
+/// metre.
+///
+/// Only a source whose curve is the perceptual quantiser carries its light in
+/// the code values this measurement reads, so any other curve answers None and
+/// the picture chain keeps the peak the source states. The measurement reads
+/// the pictures themselves, so the content peak the delivery is mastered to is
+/// the light the source really holds rather than the peak of the curve.
+fn measured_content_peak(source: &Path, kind: SourceKind, profile: &Profile) -> Option<f64> {
+    if !matches!(
+        source_transfer(profile),
+        Some(TransferFunction::PerceptualQuantiser)
+    ) {
+        return None;
+    }
+    let pictures = source_pictures(source, kind, MEASURED_PICTURES)?;
+    // A standard dynamic range picture carries its light in eight bits; the
+    // code values of a high dynamic range picture carry the same light in
+    // ten, so the lift is exact.
+    let code_values: Vec<Vec<u16>> = pictures
+        .iter()
+        .map(|picture| picture.y.iter().map(|&sample| (sample as u16) * 257).collect())
+        .collect();
+    let samples: Vec<hdr_dynamic_meta::FrameSamples<'_>> = pictures
+        .iter()
+        .zip(code_values.iter())
+        .map(|(picture, pq)| hdr_dynamic_meta::FrameSamples {
+            width: picture.width as u32,
+            height: picture.height as u32,
+            pq,
+            colour: None,
+        })
+        .collect();
+    hdr_dynamic_meta::analyse_scene(&samples)
+        .ok()
+        .map(|scene| f64::from(scene.max_content))
+}
+
 /// The colour the source is read in and the colour the delivery carries.
 ///
 /// The answer is None when the two agree, so a picture that already carries
-/// the colour of the delivery is not converted at all.
+/// the colour of the delivery is not converted at all. The measured peak of
+/// the source, when there is one, is the content peak the delivery is
+/// mastered to; the display peak stays the peak of the curve.
 fn colour_settings(
     profile: PlaybackProfile,
     source: &Profile,
+    measured_peak: Option<f64>,
 ) -> Option<(PictureSettings, PictureSettings)> {
     let source_space = source_space(source)?;
     let source_transfer = source_transfer(source)?;
@@ -680,7 +849,9 @@ fn colour_settings(
     let from = PictureSettings {
         space: source_space,
         transfer: source_transfer,
-        content_peak: peak_of(source_transfer),
+        content_peak: measured_peak
+            .map(|peak| peak.min(peak_of(source_transfer)))
+            .unwrap_or_else(|| peak_of(source_transfer)),
         display_peak: peak_of(source_transfer),
         white: white_of(source_transfer),
     };
@@ -692,6 +863,175 @@ fn colour_settings(
         white: white_of(target_transfer),
     };
     Some((from, to))
+}
+
+/// The quality floor a delivery is held to.
+///
+/// A delivery that keeps this much of the picture it came from and does not
+/// band or distort beyond it is a delivery that meets its source.
+fn delivery_target() -> quality_guard::Target {
+    quality_guard::Target {
+        psnr_db: 38.0,
+        ssim: 0.90,
+        banding: 0.25,
+        distortion: 0.35,
+    }
+}
+
+/// Measure the delivered file against the pictures it came from and answer
+/// with the verdict of the quality guard.
+///
+/// The delivery is read back with the product's own decoder and measured
+/// against the source at the geometry the delivery carries, so the answer is
+/// about the file that was written and not about the run that wrote it.
+fn measure_delivery(
+    source: &Path,
+    kind: SourceKind,
+    output: &Path,
+) -> R<QualityGuardReport> {
+    let reference = source_pictures(source, kind, MEASURED_PICTURES)
+        .ok_or("The delivery cannot be measured: the source carries no pictures")?;
+    let delivered = analysis::decode_video(output)?;
+    let width = delivered.width;
+    let height = delivered.height;
+    let count = reference.len().min(delivered.frames.len());
+    if count == 0 || width == 0 || height == 0 {
+        return Err("The delivery and its source share no pictures".into());
+    }
+    // The source and the delivery do not have to share a geometry, so the
+    // pictures of the source are averaged onto the geometry of the delivery
+    // before they are compared.
+    let reference_planes: Vec<quality::SceneFrame> = reference[..count]
+        .iter()
+        .map(|picture| {
+            let source_chroma_width = (picture.width + 1) / 2;
+            let source_chroma_height = (picture.height + 1) / 2;
+            quality::SceneFrame {
+                y: analysis::gray_plane(
+                    &picture.y,
+                    picture.width,
+                    picture.height,
+                    width,
+                    height,
+                ),
+                u: analysis::gray_plane(
+                    &picture.u,
+                    source_chroma_width,
+                    source_chroma_height,
+                    (width + 1) / 2,
+                    (height + 1) / 2,
+                ),
+                v: analysis::gray_plane(
+                    &picture.v,
+                    source_chroma_width,
+                    source_chroma_height,
+                    (width + 1) / 2,
+                    (height + 1) / 2,
+                ),
+            }
+        })
+        .collect();
+    let delivered_planes: Vec<quality::SceneFrame> = delivered.frames[..count]
+        .iter()
+        .map(|frame| quality::SceneFrame {
+            y: frame.y.clone(),
+            u: frame.u.clone(),
+            v: frame.v.clone(),
+        })
+        .collect();
+    let measured = quality::measure_sequence(&reference_planes, &delivered_planes, width, height)?;
+    let measurement = quality_guard::Measurement::new(
+        measured.mean_psnr_db,
+        measured.mean_ssim,
+        measured.mean_banding,
+        (100.0 - measured.mean_perceptual) / 100.0,
+    )?;
+    let target = delivery_target();
+    let verdict = quality_guard::evaluate(&measurement, &target);
+    Ok(QualityGuardReport {
+        measurement,
+        target,
+        meets: verdict.meets,
+        shortfalls: verdict.shortfalls.iter().map(|shortfall| shortfall.name()).collect(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The learned recipe history
+// ---------------------------------------------------------------------------
+
+/// The file the product keeps the recipes of its finished jobs in.
+fn recipe_history_file() -> PathBuf {
+    crate::queue::home().join("recipe-history.json")
+}
+
+/// The fingerprint of a source: its size and a window of its leading and
+/// trailing bytes.
+///
+/// The history reads a source by that fingerprint, so a whole film does not
+/// have to be held in memory to be recognised as a source the product has
+/// worked on before.
+fn source_fingerprint(source: &Path) -> Option<u64> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(source).ok()?;
+    let length = file.metadata().ok()?.len();
+    let head = FINGERPRINT_WINDOW.min(length as usize);
+    let mut content = Vec::with_capacity(head + FINGERPRINT_WINDOW + 8);
+    content.extend_from_slice(&length.to_be_bytes());
+    file.by_ref().take(head as u64).read_to_end(&mut content).ok()?;
+    if length > head as u64 {
+        file.seek(std::io::SeekFrom::End(-(FINGERPRINT_WINDOW as i64)))
+            .ok()?;
+        file.read_to_end(&mut content).ok()?;
+    }
+    Some(recipe_history::source_fingerprint(&content))
+}
+
+/// The recipe a delivery carries: the parameters the finished file was
+/// produced with.
+fn delivered_recipe(request: &Request, plan: &DeliveryPlan) -> recipe_history::Recipe {
+    recipe_history::Recipe {
+        height: plan.height,
+        bitrate_kbps: plan.video_kbps,
+        denoise: if request.denoise { 1.0 } else { 0.0 },
+        sharpen: if request.sharpen { 1.0 } else { 0.0 },
+        deband: 0.0,
+        stabilize: 0.0,
+    }
+}
+
+/// Record the finished job in the product's learned history and answer with
+/// what the history says about the source and the job.
+///
+/// The recipe the history suggested before the run is what it planned and the
+/// recipe the delivery carries is what it confirmed: the divergence between
+/// the two is what the history learns from, and it is that learning that
+/// grounds the next job on a similar source. A history that cannot be read
+/// starts empty, and a history that cannot be written leaves the delivery
+/// intact.
+fn record_history(
+    request: &Request,
+    plan: &DeliveryPlan,
+    measured: Option<&QualityGuardReport>,
+) -> Option<RecipeHistoryOutcome> {
+    let file = recipe_history_file();
+    let fingerprint = source_fingerprint(&request.source)?;
+    let mut history = recipe_history::RecipeHistory::load(&file).unwrap_or_default();
+    let warm = history.warm_start(fingerprint);
+    let confirmed = delivered_recipe(request, plan);
+    let recorded = match measured.map(|report| quality_guard::quality(&report.measurement)) {
+        Some(delta) => history
+            .record_job(fingerprint, warm.recipe, confirmed, delta)
+            .ok()
+            .and_then(|_| history.save(&file).ok())
+            .is_some(),
+        None => false,
+    };
+    Some(RecipeHistoryOutcome {
+        warm_start: warm.recipe,
+        basis: warm.basis,
+        recorded,
+    })
 }
 
 /// The peak light a curve carries.
@@ -1227,18 +1567,81 @@ mod tests {
             interlaced: false,
         };
         assert!(
-            colour_settings(PlaybackProfile::LivingRoom1080p, &source).is_none(),
+            colour_settings(PlaybackProfile::LivingRoom1080p, &source, None).is_none(),
             "a source that already carries the colour of the delivery is not converted"
         );
         source.colour.transfer = Some("smpte2084".into());
         source.colour.space = Some("bt2020nc".into());
         assert!(
-            colour_settings(PlaybackProfile::LivingRoom1080p, &source).is_some(),
+            colour_settings(PlaybackProfile::LivingRoom1080p, &source, None).is_some(),
             "a source that carries another curve is converted"
         );
         assert!(
-            colour_settings(PlaybackProfile::HomeTheater4kHdr, &source).is_none(),
+            colour_settings(PlaybackProfile::HomeTheater4kHdr, &source, None).is_none(),
             "a source that already carries the colour of the delivery is not converted"
+        );
+    }
+
+    #[test]
+    fn the_measured_peak_of_a_source_becomes_its_content_peak() {
+        let mut source = Profile {
+            width: 320,
+            height: 240,
+            video: "avc1".into(),
+            audio: String::new(),
+            audio_tracks: 0,
+            subtitles: 0,
+            duration: None,
+            colour: crate::media_pipeline::profile::Colour {
+                transfer: Some("smpte2084".into()),
+                primaries: Some("bt2020".into()),
+                space: Some("bt2020nc".into()),
+                range: None,
+            },
+            format: "yuv420p".into(),
+            frame_rate: Some((25, 1)),
+            pixel_aspect: None,
+            interlaced: false,
+        };
+        let measured = colour_settings(
+            PlaybackProfile::LivingRoom1080p,
+            &source,
+            Some(400.0),
+        )
+        .expect("a source that carries another curve is converted");
+        assert_eq!(
+            measured.0.content_peak, 400.0,
+            "the light the source really holds is the content peak"
+        );
+        assert_eq!(
+            measured.0.display_peak, 1_000.0,
+            "the display keeps the peak of the curve"
+        );
+        let above = colour_settings(
+            PlaybackProfile::LivingRoom1080p,
+            &source,
+            Some(4_000.0),
+        )
+        .expect("a source that carries another curve is converted");
+        assert_eq!(
+            above.0.content_peak, 1_000.0,
+            "a measured peak above the curve is held at the curve"
+        );
+        source.colour.transfer = Some("bt709".into());
+        source.colour.space = Some("bt709".into());
+        let standard = colour_settings(PlaybackProfile::HomeTheater4kHdr, &source, Some(50.0))
+            .expect("a source that carries another curve is converted");
+        assert_eq!(
+            standard.0.content_peak, 50.0,
+            "the measured peak is used for a source that carries a standard curve"
+        );
+        assert_eq!(
+            standard.0.display_peak, 100.0,
+            "the source keeps the peak of the curve it was read in"
+        );
+        assert_eq!(
+            standard.1.display_peak, 1_000.0,
+            "the delivery keeps the peak of the curve it is written in"
         );
     }
 

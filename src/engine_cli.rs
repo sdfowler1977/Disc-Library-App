@@ -819,6 +819,756 @@ fn file_name(path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// the picture engines
+// ---------------------------------------------------------------------------
+
+/// The number of pictures the picture engines measure at most. Every engine
+/// here answers a question about a whole source, so the bound keeps one
+/// answer inside a bounded amount of measured work.
+const PICTURE_ENGINE_LIMIT: usize = 240;
+
+/// The peak light the product measures a standard dynamic range source
+/// against when it lifts that source onto a high dynamic range display.
+const SDR_PEAK_NIT: f64 = 100.0;
+
+/// The peak light the product lifts a standard dynamic range source onto.
+const HDR_PEAK_NIT: f64 = 1000.0;
+
+/// The pictures of a source, up to a bound, decoded in process.
+///
+/// A program stream or an elementary stream is decoded by the scene review's
+/// own path and a movie file by the product's own reader, so every engine
+/// here runs on the pictures a source really carries and no external program
+/// is started for either.
+fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Picture>> {
+    match crate::scene_qc::pictures_of(path, limit) {
+        Ok(pictures) if !pictures.is_empty() => Ok(pictures),
+        _ => crate::media_pipeline::analysis::decode_video(path)?
+            .frames
+            .into_iter()
+            .take(limit)
+            .map(|frame| {
+                crate::scene_qc::Picture::new(
+                    frame.width as u32,
+                    frame.height as u32,
+                    frame.y,
+                    frame.u,
+                    frame.v,
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The pictures of a source as the frames the delivery measurement carries,
+/// with the geometry every one of them shares.
+fn picture_engine_planes(
+    path: &Path,
+) -> R<(usize, usize, Vec<crate::media_pipeline::quality::SceneFrame>)> {
+    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(path)));
+    }
+    let width = pictures[0].width as usize;
+    let height = pictures[0].height as usize;
+    let planes = pictures
+        .iter()
+        .map(|picture| crate::media_pipeline::quality::SceneFrame {
+            y: picture.luma.clone(),
+            u: picture.cb.clone(),
+            v: picture.cr.clone(),
+        })
+        .collect();
+    Ok((width, height, planes))
+}
+
+/// The file a flag names on a command line.
+fn flagged_file(a: &[String], index: usize, flag: &str) -> R<PathBuf> {
+    Ok(PathBuf::from(
+        a.get(index + 1)
+            .ok_or_else(|| format!("{flag} needs a file"))?,
+    ))
+}
+
+/// The two files a command line entry names, with a usage error when either
+/// is missing.
+fn two_files(a: &[String], usage: &str) -> R<(PathBuf, PathBuf)> {
+    let first = a
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| usage.to_string())?;
+    let second = a
+        .get(1)
+        .map(PathBuf::from)
+        .ok_or_else(|| usage.to_string())?;
+    Ok((first, second))
+}
+
+// ---------------------------------------------------------------------------
+// content identity
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the content identity of sources.
+///
+/// `--content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]`
+/// measures the recording each source carries from its own pictures and its
+/// own sound, and answers with the recordings, the groups the copies fall
+/// into and the groups the series fall into. With `--library FILE` the
+/// recorded identities are read back, every source is measured against them,
+/// and each source answers with the record it matched and the agreement of
+/// that match.
+pub fn content_match(a: &[String]) -> R<String> {
+    let mut library = None;
+    let mut sound_path = None;
+    let mut sources = Vec::new();
+    let mut index = 0;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--library" => {
+                library = Some(flagged_file(a, index, "--library")?);
+                index += 2;
+            }
+            "--sound" => {
+                sound_path = Some(flagged_file(a, index, "--sound")?);
+                index += 2;
+            }
+            _ => {
+                sources.push(PathBuf::from(&a[index]));
+                index += 1;
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("--content-match SOURCE [SOURCE ...] [--library FILE]".into());
+    }
+    let settings = crate::content_match::MatchSettings::default();
+    let sound = match &sound_path {
+        Some(path) => read_mono_sound(path)?,
+        None => crate::content_match::Sound {
+            samples: Vec::new(),
+            sample_rate: 0,
+        },
+    };
+    let mut recordings = Vec::with_capacity(sources.len());
+    for source in &sources {
+        let pictures = picture_engine_frames(source, PICTURE_ENGINE_LIMIT)?;
+        let frames: Vec<crate::content_match::Frame> = pictures
+            .iter()
+            .map(|picture| crate::content_match::Frame {
+                luma: picture.luma.clone(),
+                width: picture.width,
+                height: picture.height,
+            })
+            .collect();
+        recordings.push(crate::content_match::build_recording(
+            &frames,
+            &sound,
+            &settings,
+        ));
+    }
+    let names: Vec<String> = sources.iter().map(|path| file_name(path)).collect();
+    let mut document = json!({
+        "sources": names,
+        "recordings": recordings
+            .iter()
+            .enumerate()
+            .map(|(index, recording)| json!({
+                "source": index,
+                "frame_count": recording.frame_count,
+                "scene_hashes": recording.scene_hashes.len(),
+                "audio_frames": recording.audio_frames.len(),
+                "chapter_hints": recording.chapter_hints.len(),
+            }))
+            .collect::<Vec<Value>>(),
+        "copies": grouping_json(
+            &crate::content_match::copy_grouping(&recordings, &settings),
+            &names,
+        ),
+        "series": grouping_json(
+            &crate::content_match::series_grouping(&recordings, &settings),
+            &names,
+        ),
+    });
+    if let Some(path) = &library {
+        document["library"] = library_match_json(path, &recordings, &settings)?;
+    }
+    Ok(document.to_string())
+}
+
+/// The agreement of every source with the recorded identities of a library.
+fn library_match_json(
+    path: &Path,
+    recordings: &[crate::content_match::Recording],
+    settings: &crate::content_match::MatchSettings,
+) -> R<Value> {
+    let stored = read_library(path)?;
+    let mut matched = Vec::with_capacity(recordings.len());
+    for (index, recording) in recordings.iter().enumerate() {
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (record_index, record) in stored.iter().enumerate() {
+            let visual = crate::content_match::visual_similarity(
+                recording,
+                &record.recording,
+                settings,
+            );
+            let audio =
+                crate::content_match::audio_similarity(recording, &record.recording, settings);
+            if best.map(|(_, left, _)| visual > left).unwrap_or(true) {
+                best = Some((record_index, visual, audio));
+            }
+        }
+        matched.push(match best {
+            Some((record_index, visual, audio)) => json!({
+                "source": index,
+                "record": stored[record_index].record_id,
+                "visual_similarity": visual,
+                "audio_similarity": audio,
+                "same_recording": crate::content_match::same_recording(
+                    recording,
+                    &stored[record_index].recording,
+                    settings,
+                ),
+            }),
+            None => json!({
+                "source": index,
+                "record": Value::Null,
+                "visual_similarity": 0.0,
+                "audio_similarity": 0.0,
+                "same_recording": false,
+            }),
+        });
+    }
+    Ok(json!({
+        "file": file_name(path),
+        "records": stored.len(),
+        "matches": matched,
+    }))
+}
+
+/// A grouping as the answer of a command line entry.
+fn grouping_json(grouping: &crate::content_match::Grouping, names: &[String]) -> Value {
+    json!({
+        "groups": grouping
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .map(|member| names[*member].clone())
+                    .collect::<Vec<String>>()
+            })
+            .collect::<Vec<Vec<String>>>(),
+        "singles": grouping
+            .singles
+            .iter()
+            .map(|member| names[*member].clone())
+            .collect::<Vec<String>>(),
+    })
+}
+
+/// The recorded identities read back from a library file: one record per
+/// line.
+fn read_library(path: &Path) -> R<Vec<crate::content_match::StoredRecord>> {
+    let text = read_whole_file(path)?;
+    let text = String::from_utf8(text).map_err(|fault| format!("{}: {fault}", path.display()))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(crate::content_match::StoredRecord::from_json)
+        .collect()
+}
+
+/// The mono sound track of a wave file, mixed down to one channel.
+fn read_mono_sound(path: &Path) -> R<crate::content_match::Sound> {
+    let track = crate::audio_mastering::read_wave(path)?;
+    let channels = track.channels.max(1);
+    let mut samples = Vec::with_capacity(track.samples.len() / channels);
+    for block in track.samples.chunks(channels) {
+        let mut mean = 0.0f32;
+        for sample in block {
+            mean += *sample;
+        }
+        samples.push(mean / channels as f32);
+    }
+    Ok(crate::content_match::Sound {
+        samples,
+        sample_rate: track.sample_rate,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// detail reconstruction
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the reconstruction of a recording from its
+/// copies.
+///
+/// `--detail-reconstruct SOURCE [SOURCE ...]` takes one picture from every
+/// source and reconstructs the recording from them: the copies are aligned to
+/// the first and added where they agree. The answer carries the fidelity of
+/// every reconstructed picture against the first copy.
+pub fn detail_reconstruct(a: &[String]) -> R<String> {
+    if a.len() < 2 {
+        return Err("--detail-reconstruct SOURCE [SOURCE ...]".into());
+    }
+    let sources: Vec<PathBuf> = a.iter().map(PathBuf::from).collect();
+    let copies: Vec<Vec<crate::scene_qc::Picture>> = sources
+        .iter()
+        .map(|path| picture_engine_frames(path, PICTURE_ENGINE_LIMIT))
+        .collect::<R<Vec<_>>>()?;
+    let count = copies.iter().map(Vec::len).min().unwrap_or(0);
+    let settings = crate::detail_reconstruct::Settings::default();
+    let mut pictures = Vec::with_capacity(count);
+    for index in 0..count {
+        let planes: Vec<crate::detail_reconstruct::Plane> = copies
+            .iter()
+            .map(|copy| {
+                let picture = &copy[index];
+                crate::detail_reconstruct::Plane::from_u8(
+                    picture.width as usize,
+                    picture.height as usize,
+                    &picture.luma,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let reconstruction = crate::detail_reconstruct::reconstruct(&planes, &settings)?;
+        pictures.push(json!({
+            "picture": index,
+            "copies": planes.len(),
+            "anchor": reconstruction.anchor,
+            "fidelity": fidelity_json(&reconstruction.fidelity),
+            "fallback_pixels": reconstruction.fallback_pixels,
+            "rejected_samples": reconstruction.rejected_samples,
+        }));
+    }
+    Ok(json!({
+        "sources": sources.iter().map(|path| file_name(path)).collect::<Vec<String>>(),
+        "pictures": pictures,
+    })
+    .to_string())
+}
+
+/// The fidelity of a reconstruction as the answer of a command line entry.
+fn fidelity_json(fidelity: &crate::detail_reconstruct::Fidelity) -> Value {
+    json!({
+        "pixels": fidelity.pixels,
+        "psnr_db": fidelity.psnr_db,
+        "max_abs_diff": fidelity.max_abs_diff,
+        "mean_abs_diff": fidelity.mean_abs_diff,
+        "changed_pixels": fidelity.changed_pixels,
+        "envelope_violations": fidelity.envelope_violations,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// grain, debanding and dither
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the grain, debanding and dither measurement of
+/// a source.
+///
+/// `--grain-analyse SOURCE` runs the deband, grain and dither passes over the
+/// pictures of a source and answers with the settings the passes ran with and
+/// the share of every picture they changed.
+pub fn grain_analyse(a: &[String]) -> R<String> {
+    let path = first_path(a, "--grain-analyse SOURCE")?;
+    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(path)));
+    }
+    let settings = crate::grain_dither::Settings::default();
+    let mut measured = Vec::with_capacity(pictures.len());
+    for (index, picture) in pictures.iter().enumerate() {
+        let width = picture.width as usize;
+        let height = picture.height as usize;
+        let treated = crate::grain_dither::process(
+            &crate::grain_dither::Yuv {
+                luma: crate::grain_dither::Plane::new(width, height, picture.luma.clone()),
+                cb: crate::grain_dither::Plane::new(
+                    (width + 1) / 2,
+                    (height + 1) / 2,
+                    picture.cb.clone(),
+                ),
+                cr: crate::grain_dither::Plane::new(
+                    (width + 1) / 2,
+                    (height + 1) / 2,
+                    picture.cr.clone(),
+                ),
+            },
+            &settings,
+        )?;
+        measured.push(json!({
+            "picture": index,
+            "samples": treated.luma.samples.len(),
+            "changed_samples": changed_samples(&picture.luma, &treated.luma.samples),
+        }));
+    }
+    Ok(json!({
+        "source": file_name(path),
+        "pictures": pictures.len(),
+        "settings": {
+            "deband_max_step": settings.deband.max_step,
+            "deband_strength": settings.deband.strength,
+            "deband_iterations": settings.deband.iterations,
+            "grain_amplitude": settings.grain.amplitude,
+            "grain_chroma_scale": settings.grain.chroma_scale,
+            "dither_matrix_side": settings.dither.matrix_side,
+        },
+        "measured": measured,
+    })
+    .to_string())
+}
+
+/// The number of samples that differ between two luma planes.
+fn changed_samples(before: &[u8], after: &[u8]) -> usize {
+    before
+        .iter()
+        .zip(after.iter())
+        .filter(|(left, right)| left != right)
+        .count()
+}
+
+// ---------------------------------------------------------------------------
+// high dynamic range
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the dynamic light metadata of a source.
+///
+/// `--hdr-dynamic-meta SOURCE` measures the light every picture of a source
+/// carries, reads the light distribution of the whole source and builds the
+/// tone curve of every picture against a display peak. The answer carries the
+/// maximum content light level, the maximum frame average light level, the
+/// light percentiles and the curve of every picture.
+pub fn hdr_dynamic_meta(a: &[String]) -> R<String> {
+    let path = first_path(a, "--hdr-dynamic-meta SOURCE")?;
+    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(path)));
+    }
+    // A standard dynamic range picture carries its light in eight bits; the
+    // code values of a high dynamic range picture carry the same light in
+    // ten, so the lift is exact.
+    let code_values: Vec<Vec<u16>> = pictures
+        .iter()
+        .map(|picture| picture.luma.iter().map(|&sample| (sample as u16) * 257).collect())
+        .collect();
+    let samples: Vec<crate::hdr_dynamic_meta::FrameSamples<'_>> = pictures
+        .iter()
+        .zip(code_values.iter())
+        .map(|(picture, pq)| crate::hdr_dynamic_meta::FrameSamples {
+            width: picture.width,
+            height: picture.height,
+            pq,
+            colour: None,
+        })
+        .collect();
+    let scene = crate::hdr_dynamic_meta::analyse_scene(&samples)?;
+    let payload = crate::hdr_dynamic_meta::build_dynamic_meta(&scene, HDR_PEAK_NIT as f32)?;
+    Ok(json!({
+        "source": file_name(path),
+        "pictures": samples.len(),
+        "display_peak": payload.display_peak,
+        "max_content_light_level": scene.max_content,
+        "max_frame_average_light_level": scene.max_frame_average,
+        "percentiles": {
+            "p1": scene.percentiles.p1,
+            "p5": scene.percentiles.p5,
+            "p10": scene.percentiles.p10,
+            "p25": scene.percentiles.p25,
+            "p50": scene.percentiles.p50,
+            "p75": scene.percentiles.p75,
+            "p90": scene.percentiles.p90,
+            "p95": scene.percentiles.p95,
+            "p99": scene.percentiles.p99,
+        },
+        "gamut_occupancy": scene.gamut_occupancy,
+        "frames": payload
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(index, curve)| json!({
+                "picture": index,
+                "peak": curve.peak,
+                "points": curve.points.len(),
+            }))
+            .collect::<Vec<Value>>(),
+    })
+    .to_string())
+}
+
+/// The command line entry for the gain map that carries a source into high
+/// dynamic range.
+///
+/// `--hdr-gainmap SOURCE OUTPUT` measures the luma of the first picture of a
+/// source, builds the gain map that says how much light the lift onto a high
+/// dynamic range display adds to every pixel, writes the encoded map to the
+/// output file and answers with the largest gain and the round trip of the
+/// lift and its inverse.
+pub fn hdr_gainmap(a: &[String]) -> R<String> {
+    let (source, output) = two_files(a, "--hdr-gainmap SOURCE OUTPUT")?;
+    let pictures = picture_engine_frames(&source, 1)?;
+    let picture = pictures
+        .first()
+        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(&source)))?;
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    let luma: Vec<f32> = picture
+        .luma
+        .iter()
+        .map(|&sample| sample as f32 / 255.0)
+        .collect();
+    let gain_map = crate::hdr_gainmap::GainMap::from_luma(
+        &luma,
+        width,
+        height,
+        SDR_PEAK_NIT,
+        HDR_PEAK_NIT,
+    )?;
+    let mut gains = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            gains.push(gain_map.gain_at(x, y)? as f32);
+        }
+    }
+    let encoded = crate::hdr_gainmap::encode_gain_map(&gains, gain_map.max_gain())?;
+    std::fs::write(&output, &encoded).map_err(|fault| format!("{}: {fault}", output.display()))?;
+    let lifted = crate::hdr_gainmap::expand_sdr_to_hdr10(
+        &repeat_colour(&luma, width, height),
+        SDR_PEAK_NIT,
+        HDR_PEAK_NIT,
+    )?;
+    let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&lifted, SDR_PEAK_NIT, HDR_PEAK_NIT)?;
+    let mut worst = 0.0f32;
+    for (left, right) in luma.iter().zip(collapsed.iter()) {
+        worst = worst.max((left - right).abs());
+    }
+    Ok(json!({
+        "source": file_name(&source),
+        "output": file_name(&output),
+        "pixels": gains.len(),
+        "encoded_bytes": encoded.len(),
+        "max_gain": gain_map.max_gain(),
+        "round_trip_worst_sample_error": worst,
+    })
+    .to_string())
+}
+
+/// A luma plane as the interleaved colour values the gain map path carries.
+fn repeat_colour(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let value = luma[y * width + x];
+            out.extend_from_slice(&[value, value, value]);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// burned-in overlays
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the burned-in overlays of a source.
+///
+/// `--overlay-detect SOURCE` reads the temporal behaviour of every pixel of a
+/// source and answers with the regions a layer laid over the picture owns:
+/// their kind, their bounds, their estimated opacity and the share of the
+/// picture they cover.
+pub fn overlay_detect(a: &[String]) -> R<String> {
+    let path = first_path(a, "--overlay-detect SOURCE")?;
+    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
+    if pictures.len() < 2 {
+        return Err(format!(
+            "{}: the overlay detection needs at least two pictures",
+            file_name(path)
+        ));
+    }
+    let frames: Vec<crate::overlay_removal::LumaFrame> = pictures
+        .iter()
+        .map(|picture| crate::overlay_removal::LumaFrame {
+            width: picture.width as usize,
+            height: picture.height as usize,
+            samples: picture.luma.clone(),
+        })
+        .collect();
+    let clip = crate::overlay_removal::detect(&frames, &crate::overlay_removal::Settings::default())?;
+    Ok(json!({
+        "source": file_name(path),
+        "pictures": frames.len(),
+        "geometry": {"width": clip.width, "height": clip.height},
+        "regions": clip
+            .regions
+            .iter()
+            .map(|region| json!({
+                "kind": region_kind_name(region.kind),
+                "bounds": {
+                    "x0": region.bounds.x0,
+                    "y0": region.bounds.y0,
+                    "x1": region.bounds.x1,
+                    "y1": region.bounds.y1,
+                },
+                "opacity": region.opacity,
+                "pixel_count": region.pixel_count,
+                "mean_change": region.mean_change,
+                "ring_change": region.ring_change,
+            }))
+            .collect::<Vec<Value>>(),
+    })
+    .to_string())
+}
+
+/// The plain name of the kind of an overlay region.
+fn region_kind_name(kind: crate::overlay_removal::RegionKind) -> &'static str {
+    match kind {
+        crate::overlay_removal::RegionKind::None => "none",
+        crate::overlay_removal::RegionKind::Bug => "bug",
+        crate::overlay_removal::RegionKind::Ticker => "ticker",
+        crate::overlay_removal::RegionKind::Hud => "hud",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the quality guard
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the quality guard of a delivery.
+///
+/// `--quality-guard SOURCE DELIVERED` measures every picture of a delivery
+/// against the picture it came from, reads the measurement the guard ranks on
+/// and answers with the verdict: whether the delivery meets the target and
+/// which measurements fell short.
+pub fn quality_guard(a: &[String]) -> R<String> {
+    let (source, delivered) = two_files(a, "--quality-guard SOURCE DELIVERED")?;
+    let (width, height, reference) = picture_engine_planes(&source)?;
+    let (_, _, result) = picture_engine_planes(&delivered)?;
+    let report =
+        crate::media_pipeline::quality::measure_sequence(&reference, &result, width, height)?;
+    let measurement = crate::quality_guard::Measurement::new(
+        report.mean_psnr_db,
+        report.mean_ssim,
+        report.mean_banding,
+        (100.0 - report.mean_perceptual) / 100.0,
+    )?;
+    let target = crate::quality_guard::Target::new(38.0, 0.9, 0.25, 0.35)?;
+    let verdict = crate::quality_guard::evaluate(&measurement, &target);
+    Ok(json!({
+        "source": file_name(&source),
+        "delivered": file_name(&delivered),
+        "pictures": report.frames.len(),
+        "measurement": {
+            "psnr_db": measurement.psnr_db,
+            "ssim": measurement.ssim,
+            "banding": measurement.banding,
+            "distortion": measurement.distortion,
+        },
+        "target": {
+            "psnr_db": target.psnr_db,
+            "ssim": target.ssim,
+            "banding": target.banding,
+            "distortion": target.distortion,
+        },
+        "quality": crate::quality_guard::quality(&measurement),
+        "meets": verdict.meets,
+        "shortfalls": verdict
+            .shortfalls
+            .iter()
+            .map(|shortfall| shortfall.name())
+            .collect::<Vec<&'static str>>(),
+    })
+    .to_string())
+}
+
+// ---------------------------------------------------------------------------
+// the learned recipe history
+// ---------------------------------------------------------------------------
+
+/// The command line entry for the learned recipe history.
+///
+/// `--recipe-history FILE` answers with what the product has learned: the
+/// recorded jobs, the classes of similar sources and the default recipe each
+/// class settled on. `--recipe-history --warm-start SOURCE FILE` answers with
+/// the recipe a new job on that source should start from, what grounded it
+/// and how far the source sits from the nearest recorded job.
+pub fn recipe_history(a: &[String]) -> R<String> {
+    // The command reads a history file, and warms a job on a source when it
+    // is asked to. The two shapes are told apart by their arguments, so a
+    // shape that is not one of them is named rather than guessed at.
+    let (source, path) = match a.len() {
+        1 => (None, PathBuf::from(&a[0])),
+        3 if a[0] == "--warm-start" => (
+            Some(PathBuf::from(&a[1])),
+            PathBuf::from(&a[2]),
+        ),
+        _ => {
+            return Err(
+                "--recipe-history FILE | --recipe-history --warm-start SOURCE FILE".into(),
+            )
+        }
+    };
+    let warm_start = source.is_some();
+    let history = crate::recipe_history::RecipeHistory::load(&path)?;
+    if !warm_start {
+        let report = history.inspect();
+        return Ok(json!({
+            "file": file_name(&path),
+            "records": report.record_count,
+            "classes": report.class_count,
+            "baseline": recipe_json(&report.baseline),
+            "class_list": report
+                .classes
+                .iter()
+                .map(|class| json!({
+                    "anchor": class.anchor,
+                    "default": recipe_json(&class.default),
+                    "observations": class.observation_count,
+                    "agreeing": class.agreeing_observations,
+                    "shifted": class.shifted,
+                }))
+                .collect::<Vec<Value>>(),
+        })
+        .to_string());
+    }
+    let source = source.ok_or("--recipe-history --warm-start SOURCE FILE".to_string())?;
+    let bytes = read_whole_file(&source)?;
+    let fingerprint = crate::recipe_history::source_fingerprint(&bytes);
+    let warm = history.warm_start(fingerprint);
+    Ok(json!({
+        "file": file_name(&path),
+        "source": file_name(&source),
+        "fingerprint": fingerprint,
+        "recipe": recipe_json(&warm.recipe),
+        "basis": warm_basis_name(warm.basis),
+        "nearest_distance": warm.nearest_distance,
+        "class_anchor": warm.class_anchor,
+        "supporting_records": warm.supporting_records,
+        "grounding": history.grounded_context(fingerprint),
+    })
+    .to_string())
+}
+
+/// A recipe as the answer of a command line entry.
+fn recipe_json(recipe: &crate::recipe_history::Recipe) -> Value {
+    json!({
+        "height": recipe.height,
+        "bitrate_kbps": recipe.bitrate_kbps,
+        "denoise": recipe.denoise,
+        "sharpen": recipe.sharpen,
+        "deband": recipe.deband,
+        "stabilize": recipe.stabilize,
+    })
+}
+
+/// The plain name of what grounded a warm start.
+fn warm_basis_name(basis: crate::recipe_history::WarmBasis) -> &'static str {
+    match basis {
+        crate::recipe_history::WarmBasis::ClassConsensus => "class consensus",
+        crate::recipe_history::WarmBasis::NearestRecord => "nearest record",
+        crate::recipe_history::WarmBasis::ProductBaseline => "product baseline",
+    }
+}
+
+// ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
 
@@ -1665,10 +2415,220 @@ mod tests {
             "--audio-master-check",
             "--batch-queue-status",
             "--scene-qc-summary",
+            "--content-match",
+            "--detail-reconstruct",
+            "--grain-analyse",
+            "--hdr-dynamic-meta",
+            "--hdr-gainmap",
+            "--overlay-detect",
+            "--quality-guard",
+            "--recipe-history",
             "--bdmv-scan",
         ] {
             assert!(fault.contains(command), "the usage names {command}");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -- the picture engines --------------------------------------------------
+
+    /// A second copy of a generated clip, under its own name.
+    fn second_copy(dir: &Path, clip: &Path) -> PathBuf {
+        let copy = dir.join("copy.m2v");
+        std::fs::write(&copy, std::fs::read(clip).expect("the clip")).expect("the copy");
+        copy
+    }
+
+    #[test]
+    fn the_grain_engine_measures_a_source_and_answers_with_its_settings() {
+        let dir = scratch("grain-analyse");
+        let clip = scene_clip(&dir);
+        let answer = ok(grain_analyse(&[text(&clip)]));
+        assert_eq!(answer["source"], json!(file_name(&clip)));
+        assert_eq!(answer["pictures"], json!(6));
+        // The settings the measurement reports are the ones a delivery is
+        // given, so a source is measured against what it would be treated with.
+        assert!(answer["settings"]["deband_max_step"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(answer["settings"]["dither_matrix_side"].as_u64().unwrap_or(0) >= 2);
+        let measured = answer["measured"].as_array().expect("every picture is measured");
+        assert_eq!(measured.len(), 6);
+        assert!(measured[0]["samples"].as_u64().unwrap_or(0) > 0);
+
+        // The arguments are named when they are missing.
+        failure(grain_analyse(&[]), "--grain-analyse SOURCE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_content_engine_groups_the_copies_of_one_source() {
+        let dir = scratch("content-match");
+        let clip = scene_clip(&dir);
+        let copy = second_copy(&dir, &clip);
+
+        let answer = ok(content_match(&[text(&clip), text(&copy)]));
+        assert_eq!(
+            answer["sources"],
+            json!([file_name(&clip), file_name(&copy)])
+        );
+        assert_eq!(answer["recordings"].as_array().expect("recordings").len(), 2);
+        let groups = answer["copies"]["groups"]
+            .as_array()
+            .expect("the copies are grouped");
+        assert!(
+            !groups.is_empty(),
+            "the two copies of one source are grouped together"
+        );
+
+        // The arguments are named when they are missing.
+        failure(content_match(&[]), "--content-match SOURCE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_detail_engine_reconstructs_a_picture_from_its_copies() {
+        let dir = scratch("detail-reconstruct");
+        let clip = scene_clip(&dir);
+        let copy = second_copy(&dir, &clip);
+
+        let answer = ok(detail_reconstruct(&[text(&clip), text(&copy)]));
+        assert_eq!(
+            answer["sources"],
+            json!([file_name(&clip), file_name(&copy)])
+        );
+        let pictures = answer["pictures"].as_array().expect("pictures");
+        assert_eq!(pictures.len(), 6);
+        assert_eq!(pictures[0]["copies"], json!(2));
+        assert!(pictures[0]["fidelity"]["pixels"].as_u64().unwrap_or(0) > 0);
+
+        // The arguments are named when they are missing.
+        failure(detail_reconstruct(&[]), "--detail-reconstruct SOURCE");
+        failure(detail_reconstruct(&[text(&clip)]), "--detail-reconstruct SOURCE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_high_dynamic_range_engine_reads_the_light_a_source_carries() {
+        let dir = scratch("hdr-light");
+        let clip = scene_clip(&dir);
+        let answer = ok(hdr_dynamic_meta(&[text(&clip)]));
+        assert_eq!(answer["source"], json!(file_name(&clip)));
+        assert_eq!(answer["pictures"], json!(6));
+        assert!(answer["max_content_light_level"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(answer["percentiles"]["p50"].as_f64().unwrap_or(-1.0) >= 0.0);
+        assert_eq!(
+            answer["frames"].as_array().expect("a curve per picture").len(),
+            6
+        );
+
+        failure(hdr_dynamic_meta(&[]), "--hdr-dynamic-meta SOURCE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_overlay_engine_reports_what_a_source_holds_still() {
+        let dir = scratch("overlay-detect");
+        let clip = scene_clip(&dir);
+        let answer = ok(overlay_detect(&[text(&clip)]));
+        assert_eq!(answer["source"], json!(file_name(&clip)));
+        assert_eq!(answer["pictures"], json!(6));
+        assert_eq!(answer["geometry"]["width"], json!(64));
+        assert!(answer["regions"].is_array());
+
+        // One picture cannot say what holds still, and the command says so.
+        let one = dir.join("one.m2v");
+        let spec = Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 1,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 128,
+        };
+        std::fs::write(&one, generate_mpeg2_clip(&spec)).expect("the clip");
+        failure(overlay_detect(&[text(&one)]), "at least two pictures");
+
+        failure(overlay_detect(&[]), "--overlay-detect SOURCE");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_quality_guard_measures_a_delivery_against_its_source() {
+        let dir = scratch("quality-guard");
+        let clip = scene_clip(&dir);
+        let delivered = dir.join("delivered.mp4");
+        let mut progress = |_fraction: f32| Ok(());
+        let mut request = crate::media_pipeline::EncodeRequest {
+            source: &clip,
+            output: &delivered,
+            height: 0,
+            bitrate_kbps: 600,
+            tags: crate::media_pipeline::MediaTags::default(),
+            chapters: Vec::new(),
+            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
+            target: None,
+            neural: None,
+            deinterlace: None,
+            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+            frame_rate: None,
+            detail: false,
+            grain: None,
+            audio_stream: None,
+            audio_out: None,
+            pad: None,
+            progress: &mut progress,
+        };
+        crate::media_pipeline::encode(&mut request).expect("the delivery is encoded");
+
+        let answer = ok(quality_guard(&[text(&clip), text(&delivered)]));
+        assert_eq!(answer["source"], json!(file_name(&clip)));
+        assert_eq!(answer["delivered"], json!(file_name(&delivered)));
+        assert!(answer["measurement"]["psnr_db"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(answer["target"]["psnr_db"], json!(38.0));
+        assert!(answer["meets"].is_boolean());
+        assert!(answer["shortfalls"].is_array());
+
+        failure(quality_guard(&[]), "--quality-guard SOURCE DELIVERED");
+        failure(quality_guard(&[text(&clip)]), "--quality-guard SOURCE DELIVERED");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_recipe_history_warms_a_job_from_what_the_product_has_learned() {
+        let dir = scratch("recipe-history");
+        let clip = scene_clip(&dir);
+        let history = dir.join("history.json");
+        crate::recipe_history::RecipeHistory::default()
+            .save(&history)
+            .expect("the history is started");
+
+        // A history that holds no record grounds its suggestion on the
+        // baseline of the product rather than on a record.
+        let answer = ok(recipe_history(&[
+            "--warm-start".to_string(),
+            text(&clip),
+            text(&history),
+        ]));
+        assert_eq!(answer["source"], json!(file_name(&clip)));
+        assert_eq!(answer["basis"], json!("product baseline"));
+        assert!(answer["recipe"]["height"].as_u64().unwrap_or(0) > 0);
+
+        // The inspection answers with what the history holds.
+        let inspected = ok(recipe_history(&[text(&history)]));
+        assert_eq!(inspected["records"], json!(0));
+        assert!(inspected["class_list"].is_array());
+
+        // The two shapes are told apart by their arguments, and a shape that
+        // is neither is named rather than guessed at.
+        failure(recipe_history(&[]), "--recipe-history");
+        failure(
+            recipe_history(&["--warm-start".to_string(), text(&clip)]),
+            "--recipe-history",
+        );
+        failure(
+            recipe_history(&[text(&clip), text(&history), text(&history)]),
+            "--recipe-history",
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
