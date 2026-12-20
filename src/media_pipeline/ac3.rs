@@ -1,14 +1,6 @@
-//! Owned AC-3 (ATSC A/52) syncframe generator and decoder for the mock disc fixture.
-//!
-//! The generator writes 48 kHz, 192 kbit/s, stereo (acmod 2/0) syncframes of 768 bytes.
-//! Every field a decoder reads is written explicitly: coupling strategy (not in use),
-//! rematrixing, D15 exponents, bit allocation parameters and mantissas, plus crc1 and
-//! crc2 solved so both CRC checks read zero. The decoder parses the same syntax, checks
-//! both CRCs, runs the standard bit allocation and reconstructs transform coefficients.
-
-// Parts of this module are building blocks of the engine. The paths that
-// do not reach them yet are still being moved over, so the unused parts
-// stay quiet rather than hiding the ones that matter.
+//! AC-3 (ATSC A/52) elementary stream framing, synthesis and decoding.
+//! FRAME_BYTES and the generator parameters describe the generated stereo
+//! track only. Input syncframes carry their own rate, size and channel layout.
 #![allow(dead_code)]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +24,11 @@ struct BitWriter {
 
 impl BitWriter {
     fn new() -> Self {
-        Self { out: Vec::new(), cur: 0, bits: 0 }
+        Self {
+            out: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
     }
     fn put(&mut self, val: u32, n: u8) {
         for i in (0..n).rev() {
@@ -86,53 +82,55 @@ pub fn crc16(data: &[u8]) -> u16 {
     for &byte in data {
         crc ^= u16::from(byte) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
         }
     }
     crc
 }
 
+// A/52 Table 7.34 truncates each term separately in 16-bit words.
+fn crc_boundary(bytes: usize) -> usize {
+    let words = bytes / 2;
+    2 * (words / 2 + words / 8)
+}
+
+pub(super) fn frame_crc(frame: &[u8]) -> (bool, bool) {
+    let split = crc_boundary(frame.len());
+    (crc16(&frame[2..split]) == 0, crc16(&frame[2..]) == 0)
+}
+
 fn solve_crc_prefix(body: &[u8]) -> [u8; 2] {
-    for cand in 0..=u16::MAX {
-        let mut buf = Vec::with_capacity(body.len() + 2);
-        buf.push((cand >> 8) as u8);
-        buf.push((cand & 0xFF) as u8);
-        buf.extend_from_slice(body);
-        if crc16(&buf) == 0 {
-            return [(cand >> 8) as u8, (cand & 0xFF) as u8];
+    // Run the register backwards from the required zero residue through
+    // the body and the two bytes occupied by the check word.
+    let mut state = 0u16;
+    for byte in body.iter().copied().rev().chain([0, 0]) {
+        for _ in 0..8 {
+            state = if state & 1 == 0 {
+                state >> 1
+            } else {
+                (state >> 1) ^ 0xc002
+            };
         }
+        state ^= u16::from(byte) << 8;
     }
-    [0, 0]
+    state.to_be_bytes()
 }
 
 #[rustfmt::skip]
 const BNDTAB: [usize; 50] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     20, 21, 22, 23, 24, 25, 26, 27, 28, 31, 34, 37, 40, 43, 46, 49, 55, 61, 67, 73,
-    79, 85, 91, 97, 103, 109, 115, 121, 127, 133,
+    79, 85, 97, 109, 121, 133, 157, 181, 205, 229,
 ];
-#[rustfmt::skip]
-const BNDSZ: [usize; 50] = [
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 6, 6, 6, 6, 6,
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-];
-#[rustfmt::skip]
-const MASKTAB: [usize; 253] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-    20, 21, 22, 23, 24, 25, 26, 27, 28, 28, 28, 29, 29, 29, 30, 30, 30, 31, 31, 31,
-    32, 32, 32, 33, 33, 33, 34, 34, 34, 35, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36,
-    36, 37, 37, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 40,
-    40, 40, 40, 40, 40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42, 42,
-    42, 42, 42, 42, 42, 42, 42, 42, 42, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43,
-    43, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 45, 45, 45, 45, 45, 45, 45,
-    45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 46, 46, 46,
-    46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46, 46,
-    46, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47,
-    47, 47, 47, 47, 47, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
-    48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49,
-    49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49, 49,
-];
+
+fn band(bin: usize) -> usize {
+    BNDTAB.partition_point(|&start| start <= bin) - 1
+}
+
 #[rustfmt::skip]
 const LATAB: [i32; 256] = [
     0x0040, 0x003f, 0x003e, 0x003d, 0x003c, 0x003b, 0x003a, 0x0039, 0x0038, 0x0037,
@@ -142,20 +140,20 @@ const LATAB: [i32; 256] = [
     0x0020, 0x0020, 0x001f, 0x001e, 0x001e, 0x001d, 0x001d, 0x001c, 0x001c, 0x001b,
     0x001b, 0x001a, 0x001a, 0x0019, 0x0019, 0x0018, 0x0018, 0x0017, 0x0017, 0x0016,
     0x0016, 0x0015, 0x0015, 0x0015, 0x0014, 0x0014, 0x0013, 0x0013, 0x0013, 0x0012,
-    0x0012, 0x0011, 0x0011, 0x0011, 0x0010, 0x0010, 0x0010, 0x000f, 0x000f, 0x000f,
-    0x000e, 0x000e, 0x000e, 0x000d, 0x000d, 0x000d, 0x000d, 0x000c, 0x000c, 0x000c,
-    0x000b, 0x000b, 0x000b, 0x000b, 0x000a, 0x000a, 0x000a, 0x000a, 0x0009, 0x0009,
-    0x0009, 0x0009, 0x0008, 0x0008, 0x0008, 0x0008, 0x0008, 0x0007, 0x0007, 0x0007,
-    0x0007, 0x0007, 0x0006, 0x0006, 0x0006, 0x0006, 0x0006, 0x0006, 0x0005, 0x0005,
+    0x0012, 0x0012, 0x0011, 0x0011, 0x0011, 0x0010, 0x0010, 0x0010, 0x000f, 0x000f,
+    0x000f, 0x000e, 0x000e, 0x000e, 0x000d, 0x000d, 0x000d, 0x000d, 0x000c, 0x000c,
+    0x000c, 0x000c, 0x000b, 0x000b, 0x000b, 0x000b, 0x000a, 0x000a, 0x000a, 0x000a,
+    0x000a, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0008, 0x0008, 0x0008, 0x0008,
+    0x0008, 0x0008, 0x0007, 0x0007, 0x0007, 0x0007, 0x0007, 0x0007, 0x0006, 0x0006,
+    0x0006, 0x0006, 0x0006, 0x0006, 0x0006, 0x0006, 0x0005, 0x0005, 0x0005, 0x0005,
     0x0005, 0x0005, 0x0005, 0x0005, 0x0004, 0x0004, 0x0004, 0x0004, 0x0004, 0x0004,
-    0x0004, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0002,
-    0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0001,
+    0x0004, 0x0004, 0x0004, 0x0004, 0x0004, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003,
+    0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0003, 0x0002,
+    0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002,
+    0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0001, 0x0001,
     0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001,
-    0x0001, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001,
+    0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001, 0x0001,
     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
@@ -171,17 +169,37 @@ const HTH_48: [i32; 50] = [
     0x0460, 0x0490, 0x04a0, 0x0460, 0x0440, 0x0440, 0x0520, 0x0800, 0x0840, 0x0840,
 ];
 #[rustfmt::skip]
+const HTH_44: [i32; 50] = [
+    0x04f0, 0x04f0, 0x0460, 0x0410, 0x03e0, 0x03d0, 0x03c0, 0x03b0, 0x03b0, 0x03a0,
+    0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380,
+    0x0370, 0x0370, 0x0360, 0x0360, 0x0350, 0x0350, 0x0340, 0x0340, 0x0320, 0x0310,
+    0x0300, 0x02f0, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0320, 0x0350, 0x0390, 0x03e0,
+    0x0420, 0x0450, 0x04a0, 0x0490, 0x0460, 0x0440, 0x0480, 0x0630, 0x0840, 0x0840,
+];
+#[rustfmt::skip]
+const HTH_32: [i32; 50] = [
+    0x0580, 0x0580, 0x04b0, 0x0450, 0x0420, 0x03f0, 0x03e0, 0x03d0, 0x03c0, 0x03b0,
+    0x03b0, 0x03b0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0, 0x03a0,
+    0x0390, 0x0390, 0x0390, 0x0390, 0x0380, 0x0380, 0x0380, 0x0370, 0x0360, 0x0350,
+    0x0340, 0x0330, 0x0320, 0x0310, 0x0300, 0x02f0, 0x02f0, 0x02f0, 0x0300, 0x0310,
+    0x0330, 0x0350, 0x03c0, 0x0410, 0x0470, 0x04a0, 0x0460, 0x0440, 0x0450, 0x04e0,
+];
+#[rustfmt::skip]
 const BAPTAB: [u8; 64] = [
     0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6,
     6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 10,
     10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14,
-    14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 17,
+    14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
 
 fn logadd(a: i32, b: i32) -> i32 {
     let c = a - b;
     let addr = ((c.abs()) >> 1).min(255) as usize;
-    if c >= 0 { a + LATAB[addr] } else { b + LATAB[addr] }
+    if c >= 0 {
+        a + LATAB[addr]
+    } else {
+        b + LATAB[addr]
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,8 +209,7 @@ struct Ba {
     sgain: i32,
     dbknee: i32,
     floor: i32,
-    fgain: i32,
-    snroffset: i32,
+    threshold: &'static [i32; 50],
 }
 
 const SDYCOD: u32 = 2;
@@ -201,15 +218,44 @@ const SGAINCOD: u32 = 1;
 const DBPBCOD: u32 = 2;
 const FLOORCOD: u32 = 7; // floor -0x800 => effectively no floor clipping
 
-fn params(csnroffst: u32, fsnroffst: u32) -> Ba {
+fn params([sd, fd, sg, db, fl]: [usize; 5], rate_code: usize) -> Ba {
     Ba {
-        sdecay: [0x0f, 0x11, 0x13, 0x15][SDYCOD as usize],
-        fdecay: [0x3f, 0x53, 0x67, 0x7b][FDYCOD as usize],
-        sgain: [0x540, 0x4d8, 0x478, 0x410][SGAINCOD as usize],
-        dbknee: [0x0000, 0x0700, 0x0900, 0x0b00][DBPBCOD as usize],
-        floor: [0x02f0, 0x02b0, 0x0270, 0x0230, 0x01f0, 0x0170, 0x00f0, -0x0800][FLOORCOD as usize],
-        fgain: [0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0x400][4],
-        snroffset: ((((csnroffst as i32) - 15) << 4) + fsnroffst as i32) << 2,
+        sdecay: [0x0f, 0x11, 0x13, 0x15][sd],
+        fdecay: [0x3f, 0x53, 0x67, 0x7b][fd],
+        sgain: [0x540, 0x4d8, 0x478, 0x410][sg],
+        dbknee: [0, 0x700, 0x900, 0xb00][db],
+        floor: [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0xf0, -0x800][fl],
+        threshold: [&HTH_48, &HTH_44, &HTH_32][rate_code],
+    }
+}
+
+#[derive(Clone)]
+struct Channel {
+    start: usize,
+    end: usize,
+    exps: [u8; 253],
+    fgain: i32,
+    snroffset: i32,
+    leak: (i32, i32),
+    delta: [i32; 50],
+}
+
+impl Channel {
+    fn new() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            exps: [0; 253],
+            fgain: 0,
+            snroffset: 0,
+            leak: (0, 0),
+            delta: [0; 50],
+        }
+    }
+
+    fn offsets(&mut self, coarse: u32, fine: u32, gain: u32) {
+        self.snroffset = ((coarse as i32 - 15) * 16 + fine as i32) * 4;
+        self.fgain = (gain as i32 + 1) * 128;
     }
 }
 
@@ -233,18 +279,21 @@ fn lowcomp_band(a: i32, b0: i32, b1: i32, band: usize) -> i32 {
     }
 }
 
-/// Bit allocation for a full-bandwidth channel, bins 0..end (A/52 7.2).
-fn bit_allocation(exps: &[u8], end: usize, p: &Ba) -> Vec<u8> {
-    let start = 0usize;
+/// A/52 7.2.2, including coupling and the seven-bin LFE channel.
+fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
+    let (start, end) = (ch.start, ch.end);
+    if ch.snroffset == -960 {
+        return vec![0; end];
+    }
     let mut psd = vec![0i32; 256];
     let mut bndpsd = [0i32; 50];
     for bin in start..end {
-        psd[bin] = 3072 - (i32::from(exps[bin]) << 7);
+        psd[bin] = 3072 - (i32::from(ch.exps[bin]) << 7);
     }
     let mut j = start;
-    let mut k = MASKTAB[start];
+    let mut k = band(start);
     loop {
-        let lastbin = (BNDTAB[k] + BNDSZ[k]).min(end);
+        let lastbin = (BNDTAB.get(k + 1).copied().unwrap_or(253)).min(end);
         bndpsd[k] = psd[j];
         j += 1;
         while j < lastbin {
@@ -256,24 +305,25 @@ fn bit_allocation(exps: &[u8], end: usize, p: &Ba) -> Vec<u8> {
             break;
         }
     }
-    let bndstrt = MASKTAB[start];
-    let bndend = MASKTAB[end - 1] + 1;
+    let bndstrt = band(start);
+    let bndend = band(end - 1) + 1;
 
     // excitation and lowcomp, matching A/52 7.2.2
     let mut excite = [0i32; 50];
     let mut lowcomp = 0i32;
-    let mut fastleak = 0i32;
-    let mut slowleak = 0i32;
+    let (mut fastleak, mut slowleak) = ch.leak;
     let mut begin = bndstrt;
     if bndstrt == 0 {
         lowcomp = lowcomp1(lowcomp, bndpsd[0], bndpsd[1], 384);
-        excite[0] = bndpsd[0] - p.fgain - lowcomp;
+        excite[0] = bndpsd[0] - ch.fgain - lowcomp;
         lowcomp = lowcomp1(lowcomp, bndpsd[1], bndpsd[2], 384);
-        excite[1] = bndpsd[1] - p.fgain - lowcomp;
+        excite[1] = bndpsd[1] - ch.fgain - lowcomp;
         begin = 7;
         for band in 2..7usize {
-            lowcomp = lowcomp1(lowcomp, bndpsd[band], bndpsd[band + 1], 384);
-            fastleak = bndpsd[band] - p.fgain;
+            if band + 1 < bndend {
+                lowcomp = lowcomp1(lowcomp, bndpsd[band], bndpsd[band + 1], 384);
+            }
+            fastleak = bndpsd[band] - ch.fgain;
             slowleak = bndpsd[band] - p.sgain;
             excite[band] = fastleak - lowcomp;
             if bndpsd[band] <= bndpsd[band + 1] {
@@ -283,15 +333,17 @@ fn bit_allocation(exps: &[u8], end: usize, p: &Ba) -> Vec<u8> {
         }
         let end1 = bndend.min(22);
         for band in begin..end1 {
-            lowcomp = lowcomp_band(lowcomp, bndpsd[band], bndpsd[band + 1], band);
-            fastleak = (fastleak - p.fdecay).max(bndpsd[band] - p.fgain);
+            if band + 1 < bndend {
+                lowcomp = lowcomp_band(lowcomp, bndpsd[band], bndpsd[band + 1], band);
+            }
+            fastleak = (fastleak - p.fdecay).max(bndpsd[band] - ch.fgain);
             slowleak = (slowleak - p.sdecay).max(bndpsd[band] - p.sgain);
             excite[band] = (fastleak - lowcomp).max(slowleak);
         }
         begin = 22;
     }
     for band in begin..bndend {
-        fastleak = (fastleak - p.fdecay).max(bndpsd[band] - p.fgain);
+        fastleak = (fastleak - p.fdecay).max(bndpsd[band] - ch.fgain);
         slowleak = (slowleak - p.sdecay).max(bndpsd[band] - p.sgain);
         excite[band] = fastleak.max(slowleak);
     }
@@ -303,15 +355,15 @@ fn bit_allocation(exps: &[u8], end: usize, p: &Ba) -> Vec<u8> {
         if tmp > 0 {
             ex += tmp >> 2;
         }
-        mask[bnd] = HTH_48[bnd].max(ex);
+        mask[bnd] = p.threshold[bnd].max(ex) + ch.delta[bnd];
     }
 
     let mut bap = vec![0u8; end];
     let mut bin = start;
     let mut kk = bndstrt;
     while bin < end {
-        let lastbin = (BNDTAB[kk] + BNDSZ[kk]).min(end);
-        let mut mk = mask[kk] - p.snroffset - p.floor;
+        let lastbin = (BNDTAB.get(kk + 1).copied().unwrap_or(253)).min(end);
+        let mut mk = mask[kk] - ch.snroffset - p.floor;
         if mk < 0 {
             mk = 0;
         }
@@ -332,7 +384,11 @@ fn d15_code(m: [i32; 3]) -> u32 {
 }
 
 fn d15_decode(code: u32) -> [i32; 3] {
-    [(code / 25) as i32 - 2, ((code % 25) / 5) as i32 - 2, (code % 5) as i32 - 2]
+    [
+        (code / 25) as i32 - 2,
+        ((code % 25) / 5) as i32 - 2,
+        (code % 5) as i32 - 2,
+    ]
 }
 
 /// The exponent the generated coefficients start from.
@@ -342,7 +398,7 @@ fn d15_decode(code: u32) -> [i32; 3] {
 /// programme level: the coefficients come out large enough for the sound to
 /// be heard and measured, and small enough that the samples the transform
 /// produces stay clear of the limit of the format.
-const EXPONENT_BASE: i32 = 3;
+const EXPONENT_BASE: i32 = 6;
 
 fn channel_exponents(role: Ac3Role, ch: usize, blk: usize, frame: usize) -> Vec<u8> {
     let end = end_mant_for(CHBWCOD);
@@ -373,7 +429,6 @@ struct Groups {
     b2: Vec<u32>,
     b4: Vec<u32>,
 }
-
 
 /// Writes one block of mantissas. Grouped mantissas (bap 1, 2, 4) are packed in
 /// groups of 3, 3 and 2 across the whole block and both channels, and A/52 7.3.1
@@ -443,6 +498,7 @@ fn mantissa_code(bap: u8, ch: usize, bin: usize, blk: usize, frame: usize) -> u3
         2 => (s + 2) as u32,
         3 => (s + 3) as u32,
         4 => (s + 5) as u32,
+        5 => (s + 7) as u32,
         _ => {
             let bits = mantissa_bits(bap);
             let v = s * (1 << (bits - 3));
@@ -468,9 +524,7 @@ fn mantissa_bits(bap: u8) -> u8 {
     }
 }
 
-
-
-const CSNR: u32 = 4;
+const CSNR: u32 = 6;
 const FSNR: u32 = 0;
 
 fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
@@ -485,7 +539,7 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
     bw.put(0, 16); // crc1 placeholder
     bw.put(0, 2); // fscod 48 kHz
     bw.put(0x14, 6); // 192 kbit/s
-    // bsi
+                     // bsi
     bw.put(8, 5); // bsid
     bw.put(bsmod, 3);
     bw.put(2, 3); // acmod 2/0
@@ -501,7 +555,13 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
     bw.put(0, 1); // timecod2e
     bw.put(0, 1); // addbsie
 
-    let p = params(CSNR, FSNR);
+    let p = params(
+        [SDYCOD, FDYCOD, SGAINCOD, DBPBCOD, FLOORCOD].map(|v| v as usize),
+        0,
+    );
+    let mut channel = Channel::new();
+    channel.end = end;
+    channel.offsets(CSNR, FSNR, 4);
     for blk in 0..6 {
         bw.put(0, 2); // blksw[2]
         bw.put(0, 2); // dithflag[2] (no dither)
@@ -544,7 +604,11 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
                 let mut m = [0i32; 3];
                 for (i, mi) in m.iter_mut().enumerate() {
                     let bin = 1 + g * 3 + i;
-                    let prev = if bin == 1 { i32::from(e[0]) } else { i32::from(e[(bin - 1).min(end - 1)]) };
+                    let prev = if bin == 1 {
+                        i32::from(e[0])
+                    } else {
+                        i32::from(e[(bin - 1).min(end - 1)])
+                    };
                     let cur = if bin < end { i32::from(e[bin]) } else { prev };
                     *mi = cur - prev;
                 }
@@ -575,7 +639,8 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
         // Collect every mantissa of the block (both channels) in bitstream order.
         let mut items: Vec<(u8, u32)> = Vec::new();
         for ch in 0..2 {
-            let bap = bit_allocation(&exps_all[ch], end, &p);
+            channel.exps[..end].copy_from_slice(&exps_all[ch]);
+            let bap = bit_allocation(&channel, &p);
             for bin in 0..end {
                 items.push((bap[bin], mantissa_code(bap[bin], ch, bin, blk, 1)));
             }
@@ -586,7 +651,7 @@ fn build_frame(role: Ac3Role, frame_idx: usize) -> Vec<u8> {
     let mut frame = bw.finish();
     frame.resize(FRAME_BYTES, 0);
     // crc1 over first 5/8 of frame: bytes 2..480 must CRC to zero
-    let five_eighths = (FRAME_BYTES >> 1) + (FRAME_BYTES >> 3);
+    let five_eighths = crc_boundary(FRAME_BYTES);
     let c1 = solve_crc_prefix(&frame[4..five_eighths]);
     frame[2] = c1[0];
     frame[3] = c1[1];
@@ -622,232 +687,536 @@ pub struct DecodedAc3Frame {
     pub crc2_ok: bool,
 }
 
-/// Fully decodes every syncframe of an AC-3 elementary stream.
+/// Decode complete frames. Once aligned, a bad CRC must stop decoding:
+/// searching inside a damaged frame could silently lose audio.
 pub fn decode_ac3(stream: &[u8]) -> Result<Vec<DecodedAc3Frame>, String> {
     let mut frames = Vec::new();
-    let mut off = 0usize;
-    while off + FRAME_BYTES <= stream.len() {
-        let frame = &stream[off..off + FRAME_BYTES];
-        if frame[0] != 0x0B || frame[1] != 0x77 {
-            return Err(format!("AC-3: missing syncword at byte {off}"));
-        }
-        let five_eighths = (FRAME_BYTES >> 1) + (FRAME_BYTES >> 3);
-        let crc1_ok = crc16(&frame[2..five_eighths]) == 0;
-        let crc2_ok = crc16(&frame[2..FRAME_BYTES]) == 0;
-        if !crc1_ok || !crc2_ok {
-            return Err(format!("AC-3: CRC failure at byte {off} (crc1_ok={crc1_ok}, crc2_ok={crc2_ok})"));
-        }
-        frames.push(decode_frame(frame, crc1_ok, crc2_ok)?);
-        off += FRAME_BYTES;
-    }
-    if off != stream.len() {
-        return Err("AC-3: trailing partial frame".into());
-    }
+    visit_frames(stream, |_, frame, _| {
+        frames.push(frame);
+        Ok(())
+    })?;
     Ok(frames)
 }
 
-fn decode_frame(frame: &[u8], crc1_ok: bool, crc2_ok: bool) -> Result<DecodedAc3Frame, String> {
-    let mut br = BitReader { data: frame, pos: 0 };
-    br.get(16)?;
-    br.get(16)?;
-    let fscod = br.get(2)?;
-    let frmsizecod = br.get(6)?;
-    if fscod != 0 || frmsizecod != 0x14 {
-        return Err("AC-3: unexpected sample rate or frame size".into());
+type Switches = [[bool; 6]; 6];
+
+fn visit_frames(
+    stream: &[u8],
+    mut visit: impl FnMut(Ac3Info, DecodedAc3Frame, Switches) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut off = 0;
+    let mut dither = 1u16;
+    while off < stream.len() {
+        let (info, frame) = frame_at(stream, off)?;
+        let (crc1_ok, crc2_ok) = frame_crc(frame);
+        if !crc1_ok || !crc2_ok {
+            return Err(format!(
+                "AC-3: CRC failure at byte {off} (crc1_ok={crc1_ok}, crc2_ok={crc2_ok})"
+            ));
+        }
+        let mut switches = [[false; 6]; 6];
+        let decoded = decode_frame(frame, info, (crc1_ok, crc2_ok), &mut switches, &mut dither)
+            .map_err(|e| format!("{e} in frame at byte {off}"))?;
+        visit(info, decoded, switches)?;
+        off += info.frame_bytes;
     }
-    let bsid = br.get(5)?;
-    let bsmod = br.get(3)? as u8;
-    if bsid != 8 {
-        return Err("AC-3: unexpected bsid".into());
-    }
-    let acmod = br.get(3)?;
-    if acmod != 2 {
-        return Err("AC-3: expected stereo".into());
-    }
-    br.get(2)?; // dsurmod
-    let lfeon = br.get(1)?;
-    if lfeon != 0 {
-        return Err("AC-3: unexpected LFE".into());
-    }
-    br.get(5)?; // dialnorm
-    if br.get(1)? == 1 { br.get(8)?; } // compre
-    if br.get(1)? == 1 { br.get(8)?; } // langcode
-    if br.get(1)? == 1 { br.get(8)?; } // audprodie
-    if br.get(1)? == 1 { br.get(8)?; } // copyrightb
-    br.get(1)?; // origbs
-    if br.get(1)? == 1 { br.get(14)?; } // timecod1e
-    if br.get(1)? == 1 { br.get(14)?; } // timecod2e
-    if br.get(1)? == 1 {
-        let n = br.get(6)?;
-        br.get(((n + 1) * 8) as u8)?;
+    Ok(())
+}
+
+impl BitReader<'_> {
+    fn flag(&mut self) -> Result<bool, String> {
+        Ok(self.get(1)? != 0)
     }
 
-    let end = end_mant_for(CHBWCOD);
-    let bits = br.pos;
-    let mut _cplinu = false;
-    let mut exps = [vec![0u8; end], vec![0u8; end]];
-    let mut ba = params(0, 0);
-    let mut coeffs = Vec::new();
-    let mut all_exps: Vec<Vec<Vec<u8>>> = Vec::new();
-    for blk in 0..6 {
-        let mut g = Groups::default();
-        br.get(2)?;
-        br.get(2)?;
-        if br.get(1)? == 1 { br.get(8)?; }
-        let cplstre = br.get(1)?;
-        if blk == 0 && br_peek_note() {}
-        if cplstre == 1 {
-            let cpl_in_use = br.get(1)? == 1;
-            if cpl_in_use {
-                return Err("AC-3: coupling not used by fixture".into());
+    fn optional(&mut self, bits: u8) -> Result<(), String> {
+        if self.flag()? {
+            self.get(bits)?;
+        }
+        Ok(())
+    }
+
+    fn skip_bytes(&mut self, count: u32) -> Result<(), String> {
+        for _ in 0..count {
+            self.get(8)?;
+        }
+        Ok(())
+    }
+
+    fn metadata(&mut self, mode: u8) -> Result<(), String> {
+        if mode & 1 != 0 && mode != 1 {
+            self.get(2)?;
+        }
+        if mode & 4 != 0 {
+            self.get(2)?;
+        }
+        if mode == 2 {
+            self.get(2)?;
+        }
+        self.get(1)?; // lfeon
+        for _ in 0..if mode == 0 { 2 } else { 1 } {
+            self.get(5)?; // dialnorm
+            self.optional(8)?;
+            self.optional(8)?;
+            self.optional(7)?; // mixlevel and roomtyp
+        }
+        self.get(2)?; // copyrightb and origbs
+        let width = 14; // timecodes or alternate BSI
+        self.optional(width)?;
+        self.optional(width)?;
+        if self.flag()? {
+            let count = self.get(6)? + 1;
+            self.skip_bytes(count)?;
+        }
+        Ok(())
+    }
+}
+
+impl Channel {
+    fn exponents(&mut self, br: &mut BitReader, strategy: u32) -> Result<(), String> {
+        if strategy == 0 {
+            if self.end == 0 {
+                return Err("AC-3: missing initial exponents".into());
             }
-        } else if blk == 0 {
-            return Err("AC-3: new coupling strategy must be present in block 0".into());
+            return Ok(());
         }
-        let rematstr = br.get(1)?;
-        if rematstr == 1 {
-            br.get(4)?;
+        let repeat = 1 << (strategy - 1);
+        let mut value = br.get(4)? as i32;
+        let mut pos = self.start;
+        if self.start == 0 {
+            self.exps[0] = value as u8;
+            pos = 1;
+        } else {
+            value *= 2;
         }
-        let mut new_exp = [false; 2];
-        for ch in 0..2 {
-            let s = br.get(2)?;
-            new_exp[ch] = s != 0;
-            if s != 0 && s != 1 {
-                return Err("AC-3: fixture uses D15 exponents only".into());
+        while pos < self.end {
+            let code = br.get(7)?;
+            if code >= 125 {
+                return Err("AC-3: invalid exponent group".into());
             }
-        }
-        for ch in 0..2 {
-            if new_exp[ch] {
-                let bw_code = br.get(6)?;
-                if end_mant_for(bw_code) != end {
-                    return Err(format!("AC-3: unexpected channel bandwidth {bw_code} blk {blk} at bit {}", br.pos));
+            for delta in d15_decode(code) {
+                value += delta;
+                if !(0..=24).contains(&value) {
+                    return Err("AC-3: exponent out of range".into());
                 }
+                let next = (pos + repeat).min(self.end);
+                self.exps[pos..next].fill(value as u8);
+                pos = next;
             }
         }
-        for ch in 0..2 {
-            if new_exp[ch] {
-                let mut prev = br.get(4)? as i32;
-                exps[ch][0] = prev as u8;
-                let groups = (end - 1).div_ceil(3);
-                for gi in 0..groups {
-                    let d = d15_decode(br.get(7)?);
-                    for (i, delta) in d.iter().enumerate() {
-                        prev += delta;
-                        let bin = 1 + gi * 3 + i;
-                        if bin < end {
-                            if !(0..=24).contains(&prev) {
-                                return Err("AC-3: exponent out of range".into());
-                            }
-                            exps[ch][bin] = prev as u8;
-                        }
+        Ok(())
+    }
+
+    fn deltas(&mut self, br: &mut BitReader, mode: u32) -> Result<(), String> {
+        match mode {
+            0 => return Ok(()),
+            1 => self.delta.fill(0),
+            2 => {
+                self.delta.fill(0);
+                return Ok(());
+            }
+            _ => return Err("AC-3: reserved delta allocation mode".into()),
+        }
+        let mut pos = band(self.start);
+        for _ in 0..=br.get(3)? {
+            pos += br.get(5)? as usize;
+            let end = pos + br.get(4)? as usize;
+            let code = br.get(3)? as i32;
+            let adjustment = if code < 4 { code - 4 } else { code - 3 };
+            self.delta
+                .get_mut(pos..end)
+                .ok_or("AC-3: delta allocation exceeds band count")?
+                .fill(adjustment * 128);
+            pos = end;
+        }
+        Ok(())
+    }
+}
+
+// Channels in coupling share one high-frequency spectrum. Coordinates
+// and phase flags persist until the bitstream replaces them.
+#[derive(Default)]
+struct Coupling {
+    active: bool,
+    member: [bool; 5],
+    phase: bool,
+    bands: Vec<std::ops::Range<usize>>,
+    gains: [[f64; 18]; 5],
+    inverted: [bool; 18],
+}
+
+impl Coupling {
+    fn read(
+        &mut self,
+        br: &mut BitReader,
+        mode: u8,
+        count: usize,
+        shared: &mut Channel,
+        first: bool,
+    ) -> Result<(), String> {
+        if br.flag()? {
+            self.active = br.flag()?;
+            self.member.fill(false);
+            if self.active {
+                if mode < 2 {
+                    return Err("AC-3: invalid coupling mode".into());
+                }
+                for member in &mut self.member[..count] {
+                    *member = br.flag()?;
+                }
+                self.phase = mode == 2 && br.flag()?;
+                let start = 37 + br.get(4)? as usize * 12;
+                let end = 73 + br.get(4)? as usize * 12;
+                if start >= end || !self.member.contains(&true) {
+                    return Err("AC-3: invalid coupling range".into());
+                }
+                shared.start = start;
+                shared.end = end;
+                self.bands.clear();
+                let mut low = start;
+                for edge in (start + 12..end).step_by(12) {
+                    if !br.flag()? {
+                        self.bands.push(low..edge);
+                        low = edge;
                     }
                 }
+                self.bands.push(low..end);
+            }
+        } else if first {
+            return Err("AC-3: missing coupling strategy".into());
+        }
+        if !self.active {
+            return Ok(());
+        }
+        let mut updated = false;
+        for ch in 0..count {
+            if !self.member[ch] {
+                continue;
+            }
+            if br.flag()? {
+                updated = true;
+                let master = br.get(2)? * 3;
+                for gain in &mut self.gains[ch][..self.bands.len()] {
+                    let exp = br.get(4)?;
+                    let mant = f64::from(br.get(4)?);
+                    let base = if exp == 15 {
+                        mant / 16.0
+                    } else {
+                        (mant + 16.0) / 32.0
+                    };
+                    *gain = 8.0 * base / 2.0f64.powi((master + exp) as i32);
+                }
+            } else if first {
+                return Err("AC-3: missing coupling coordinates".into());
+            }
+        }
+        if self.phase && updated {
+            for flag in &mut self.inverted[..self.bands.len()] {
+                *flag = br.flag()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn noise(state: &mut u16) -> f64 {
+    *state = state.wrapping_mul(47989);
+    f64::from(*state as i16) / 32768.0 * std::f64::consts::FRAC_1_SQRT_2
+}
+
+fn decode_frame(
+    frame: &[u8],
+    info: Ac3Info,
+    (crc1_ok, crc2_ok): (bool, bool),
+    switches: &mut Switches,
+    dither: &mut u16,
+) -> Result<DecodedAc3Frame, String> {
+    let mut br = BitReader {
+        data: &frame[..frame.len() - 2],
+        pos: 51,
+    };
+    let bsmod = frame[5] & 7;
+    let mode = frame[6] >> 5;
+    br.metadata(mode)?;
+    let count = AC3_CHANNELS[mode as usize] as usize;
+    let total = info.channels as usize;
+    // Slot zero holds the coupling channel. Full-bandwidth channels
+    // follow in bitstream order, then the optional LFE channel.
+    let mut channels = vec![Channel::new(); total + 1];
+    let mut coupling = Coupling::default();
+    let mut rematrix = [false; 4];
+    let mut allocation = None;
+    let mut coeffs = Vec::with_capacity(6);
+    let mut exps = Vec::with_capacity(6);
+    for (blk, switch) in switches.iter_mut().enumerate() {
+        let mut dith = [false; 6];
+        for flag in &mut switch[..count] {
+            *flag = br.flag()?;
+        }
+        for flag in &mut dith[..count] {
+            *flag = br.flag()?;
+        }
+        br.optional(8)?;
+        if mode == 0 {
+            br.optional(8)?;
+        }
+        coupling.read(&mut br, mode, count, &mut channels[0], blk == 0)?;
+        let start = if coupling.active {
+            channels[0].start
+        } else {
+            253
+        };
+        let first = usize::from(!coupling.active);
+        const EDGES: [usize; 5] = [13, 25, 37, 61, 253];
+        if mode == 2 && br.flag()? {
+            for (flag, &edge) in rematrix.iter_mut().zip(&EDGES) {
+                *flag = edge < start && br.flag()?;
+            }
+        }
+
+        let mut strategy = [0; 7];
+        for s in &mut strategy[first..=count] {
+            *s = br.get(2)?;
+        }
+        if info.has_lfe {
+            strategy[total] = br.get(1)?;
+        }
+        if blk == 0 && strategy[first..=total].contains(&0) {
+            return Err("AC-3: missing initial exponents".into());
+        }
+        for i in 1..=count {
+            if strategy[i] != 0 {
+                channels[i].end = if coupling.member[i - 1] {
+                    start
+                } else {
+                    let code = br.get(6)?;
+                    if code > 60 {
+                        return Err("AC-3: invalid bandwidth".into());
+                    }
+                    end_mant_for(code)
+                };
+            } else if coupling.member[i - 1] && channels[i].end != start {
+                return Err("AC-3: changed bandwidth with reused exponents".into());
+            }
+        }
+        if info.has_lfe {
+            channels[total].end = 7;
+        }
+        for i in first..=total {
+            channels[i].exponents(&mut br, strategy[i])?;
+            if i != 0 && i <= count && strategy[i] != 0 {
                 br.get(2)?;
             }
         }
-        if br.get(1)? == 1 {
-            let sd = br.get(2)?;
-            let fd = br.get(2)?;
-            let sg = br.get(2)?;
-            let db = br.get(2)?;
-            let fl = br.get(3)?;
-            if (sd, fd, sg, db, fl) != (SDYCOD, FDYCOD, SGAINCOD, DBPBCOD, FLOORCOD) {
-                return Err("AC-3: unexpected bit allocation parameters".into());
+        if br.flag()? {
+            let mut codes = [0; 5];
+            for (code, bits) in codes.iter_mut().zip([2, 2, 2, 2, 3]) {
+                *code = br.get(bits)? as usize;
             }
+            allocation = Some(params(codes, (frame[4] >> 6) as usize));
         }
-        if br.get(1)? == 1 {
-            let cs = br.get(6)?;
-            let mut fs = [0u32; 2];
-            for f in fs.iter_mut() {
-                *f = br.get(4)?;
-                br.get(3)?;
+        let ba = allocation
+            .as_ref()
+            .ok_or("AC-3: missing bit allocation parameters")?;
+        if br.flag()? {
+            let coarse = br.get(6)?;
+            for channel in &mut channels[first..] {
+                channel.offsets(coarse, br.get(4)?, br.get(3)?);
             }
-            ba = params(cs, fs[0]);
         } else if blk == 0 {
-            return Err("AC-3: snr offset must be present in block 0".into());
+            return Err("AC-3: missing SNR offsets".into());
         }
-        if br.get(1)? == 1 {
-            return Err("AC-3: delta bit allocation not used by fixture".into());
+        if coupling.active && br.flag()? {
+            channels[0].leak = (
+                768 + (br.get(3)? as i32 * 256),
+                768 + (br.get(3)? as i32 * 256),
+            );
         }
-        if br.get(1)? == 1 {
-            let skip = br.get(9)?;
-            for _ in 0..skip {
-                br.get(8)?;
+        if br.flag()? {
+            let mut modes = [0; 6];
+            for m in &mut modes[first..=count] {
+                *m = br.get(2)?;
+            }
+            for i in first..=count {
+                channels[i].deltas(&mut br, modes[i])?;
             }
         }
-        let mut block = Vec::new();
-        for ch in 0..2 {
-            let bap = bit_allocation(&exps[ch], end, &ba);
-            let mut c = Vec::with_capacity(end);
-            for bin in 0..end {
-                let m = read_mantissa(&mut br, bap[bin], &mut g)?;
-                let value = m / f64::from(1u32 << exps[ch][bin]);
-                c.push(value);
+        if br.flag()? {
+            let count = br.get(9)?;
+            br.skip_bytes(count)?;
+        }
+        let mut groups = Groups::default();
+        let mut shared = None;
+        let mut block = Vec::with_capacity(total);
+        let mut scales = Vec::with_capacity(total);
+        for i in 0..total {
+            let ch = &channels[i + 1];
+            let mut c = Vec::with_capacity(ch.end);
+            let mut e = ch.exps[..ch.end].to_vec();
+            for (bin, bap) in bit_allocation(ch, ba).into_iter().enumerate() {
+                let m = if bap == 0 && dith[i] {
+                    noise(dither)
+                } else {
+                    read_mantissa(&mut br, bap, &mut groups)?
+                };
+                c.push(m / f64::from(1u32 << e[bin]));
+            }
+            if i < count && coupling.member[i] {
+                // Shared mantissas occur immediately after the first member.
+                let common = &channels[0];
+                if shared.is_none() {
+                    let mut values = Vec::new();
+                    for bap in bit_allocation(common, ba).into_iter().skip(start) {
+                        values.push(if bap == 0 {
+                            None
+                        } else {
+                            Some(read_mantissa(&mut br, bap, &mut groups)?)
+                        });
+                    }
+                    shared = Some(values);
+                }
+                let values = shared.as_ref().unwrap();
+                for (b, range) in coupling.bands.iter().enumerate() {
+                    let mut gain = coupling.gains[i][b];
+                    if i == 1 && coupling.phase && coupling.inverted[b] {
+                        gain = -gain;
+                    }
+                    for bin in range.clone() {
+                        let m = values[bin - start].unwrap_or_else(|| {
+                            if dith[i] {
+                                noise(dither)
+                            } else {
+                                0.0
+                            }
+                        });
+                        let exp = common.exps[bin];
+                        e.push(exp);
+                        c.push(m * gain / f64::from(1u32 << exp));
+                    }
+                }
             }
             block.push(c);
+            scales.push(e);
         }
-        all_exps.push(exps.iter().map(|e| e.clone()).collect());
+        if mode == 2 {
+            let end = start.min(block[0].len()).min(block[1].len());
+            for (b, &enabled) in rematrix.iter().enumerate() {
+                if enabled {
+                    for bin in EDGES[b]..EDGES[b + 1].min(end) {
+                        let (sum, diff) = (block[0][bin], block[1][bin]);
+                        block[0][bin] = sum + diff;
+                        block[1][bin] = sum - diff;
+                    }
+                }
+            }
+        }
         coeffs.push(block);
+        exps.push(scales);
     }
     Ok(DecodedAc3Frame {
         bsmod,
         blocks: 6,
         coeffs,
-        exps: all_exps,
-        bits,
+        exps,
+        bits: br.pos,
         crc1_ok,
         crc2_ok,
     })
 }
-
-fn br_peek_note() -> bool { false }
 
 /// The number of spectral coefficients in one transform block.
 const BINS: usize = 256;
 /// The number of samples one transform block produces.
 const BLOCK: usize = 512;
 
-/// The cosine table of the inverse transform.
-///
-/// The transform is built from the angles of the 1024th roots of unity, so
-/// the table holds the cosine of every one of them.
-fn imdct_table() -> &'static [f64; 1024] {
-    static TABLE: std::sync::OnceLock<[f64; 1024]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0.0; 1024];
-        for (index, value) in table.iter_mut().enumerate() {
-            *value = (std::f64::consts::PI * index as f64 / 512.0).cos();
-        }
-        table
-    })
-}
-
-/// The window of the inverse transform.
-///
-/// The window rises over the first half of a block and falls over the
-/// second half, so the falling half of one block and the rising half of
-/// the next add up to the samples the two of them share.
-fn imdct_window(n: usize) -> f64 {
-    (std::f64::consts::PI * (n as f64 + 0.5) / (2.0 * BINS as f64)).sin()
-}
-
-/// The inverse modified discrete cosine transform of one block.
-///
-/// The transform turns the spectral coefficients of a block into the 512
-/// time samples of that block (A/52 5.3.2).
-fn imdct(coeffs: &[f64], out: &mut [f64; BLOCK]) {
-    let table = imdct_table();
-    for (n, slot) in out.iter_mut().enumerate() {
-        let factor = 2 * n + 1 + BINS / 2;
-        let mut sum = 0.0;
-        for (k, value) in coeffs.iter().enumerate() {
-            if *value == 0.0 {
-                continue;
-            }
-            sum += value * table[(factor * (2 * k + 1)) % 1024];
-        }
-        *slot = sum * imdct_window(n);
+// A/52 section 7.9.4. Both block lengths use the same unnormalised
+// inverse FFT, with alternating coefficients in the two short transforms.
+fn transform<const N: usize>(coeffs: &[f64], offset: usize) -> [(f64, f64); N] {
+    type Pair = (f64, f64);
+    fn product((a, b): Pair, (c, d): Pair) -> Pair {
+        (a * c - b * d, a * d + b * c)
     }
+    static ROOTS: std::sync::OnceLock<[Pair; 4096]> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / 4096.0).sin_cos();
+            (c, s)
+        })
+    });
+    let stride = 128 / N;
+    let rotation = |i| roots[(8 * i + 1) * stride];
+    let x = |i: usize| coeffs.get(stride * i + offset).copied().unwrap_or(0.0);
+    let mut y = [(0.0, 0.0); N];
+    for i in 0..N {
+        let j = i.reverse_bits() >> (usize::BITS - N.ilog2());
+        y[j] = product((x(2 * N - 1 - 2 * i), x(2 * i)), rotation(i));
+    }
+    let mut size = 2;
+    while size <= N {
+        for group in y.chunks_exact_mut(size) {
+            let (left, right) = group.split_at_mut(size / 2);
+            for i in 0..size / 2 {
+                let (a, b) = left[i];
+                let (c, d) = product(right[i], roots[i * 4096 / size]);
+                left[i] = (a + c, b + d);
+                right[i] = (a - c, b - d);
+            }
+        }
+        size *= 2;
+    }
+    for (i, v) in y.iter_mut().enumerate() {
+        *v = product(*v, rotation(i));
+    }
+    y
+}
+
+fn imdct(coeffs: &[f64], short: bool) -> [f64; BLOCK] {
+    // Kaiser-Bessel derived window, alpha 5. The two halves are mirrors.
+    static WINDOW: std::sync::OnceLock<[f64; BINS]> = std::sync::OnceLock::new();
+    let window = WINDOW.get_or_init(|| {
+        let mut sum = 0.0;
+        let mut w = std::array::from_fn(|n| {
+            let x = n as f64 / 128.0 - 1.0;
+            let z = (1.0 - x * x) * (2.5 * std::f64::consts::PI).powi(2);
+            let mut term = 1.0;
+            for k in 1..32 {
+                term *= z / f64::from(k * k);
+                sum += term;
+            }
+            sum += 1.0;
+            sum
+        });
+        for v in &mut w {
+            *v = (*v / (sum + 1.0)).sqrt();
+        }
+        w
+    });
+    let mut out = [0.0; BLOCK];
+    let mut unfold = |front: &[(f64, f64)], back: &[(f64, f64)]| {
+        for n in 0..64 {
+            let i = 2 * n;
+            let j = front.len() - 64 + n;
+            let k = front.len() - 1 - n;
+            out[i] = -front[j].1;
+            out[i + 1] = front[63 - n].0;
+            out[128 + i] = -front[n].0;
+            out[129 + i] = front[k].1;
+            out[256 + i] = -back[j].0;
+            out[257 + i] = back[63 - n].1;
+            out[384 + i] = back[n].1;
+            out[385 + i] = -back[k].0;
+        }
+    };
+    if short {
+        unfold(&transform::<64>(coeffs, 0), &transform::<64>(coeffs, 1));
+    } else {
+        let y = transform::<128>(coeffs, 0);
+        unfold(&y, &y);
+    }
+    for i in 0..BINS {
+        out[i] *= window[i];
+        out[BLOCK - 1 - i] *= window[i];
+    }
+    out
 }
 
 /// The size of a coefficient, from the exponent that carries it.
@@ -867,7 +1236,7 @@ pub struct Ac3Pcm {
     pub sample_rate: u32,
     /// The number of channels.
     pub channels: usize,
-    /// The samples of every channel, each channel holding its own run.
+    /// Planes in AC-3 bitstream order (L, C, R, Ls, Rs, LFE for 3/2 + LFE).
     pub planes: Vec<Vec<i16>>,
 }
 
@@ -885,50 +1254,59 @@ pub fn decode_pcm(stream: &[u8]) -> Result<Ac3Pcm, String> {
 /// The exponent law is the part of a power that one step of the exponent
 /// stands for. The sound only comes out right when it is right.
 pub fn decode_pcm_with(stream: &[u8], law: f64) -> Result<Ac3Pcm, String> {
-    let frames = decode_ac3(stream)?;
-    let Some(first) = frames.first() else {
-        return Err("AC-3: no frames to decode".into());
-    };
-    let channels = first.coeffs[0].len();
-    let mut planes = vec![Vec::<f64>::new(); channels];
-    let mut carry = vec![[0.0f64; BINS]; channels];
-    for frame in &frames {
-        for block in 0..frame.blocks {
+    let mut planes = Vec::<Vec<i16>>::new();
+    let mut carry = [[0.0; BINS]; 6];
+    let mut sample_rate = 0;
+    visit_frames(stream, |info, frame, switches| {
+        let channels = info.channels as usize;
+        if planes.is_empty() {
+            sample_rate = info.sample_rate;
+            planes.resize_with(channels, Vec::new);
+        } else if channels != planes.len() || sample_rate != info.sample_rate {
+            return Err("AC-3: PCM format changed within the stream".into());
+        }
+        for (block, flags) in switches.iter().enumerate() {
             for ch in 0..channels {
-                let scaled: Vec<f64> = frame.coeffs[block][ch]
-                    .iter()
-                    .zip(frame.exps[block][ch].iter())
-                    .map(|(value, exponent)| value * coefficient_scale(*exponent, law))
-                    .collect();
-                let mut out = [0.0f64; BLOCK];
-                imdct(&scaled, &mut out);
-                for index in 0..BINS {
-                    planes[ch].push(carry[ch][index] + out[index]);
+                let coeffs = &frame.coeffs[block][ch];
+                let scaled;
+                let input = if law == 1.0 {
+                    coeffs
+                } else {
+                    scaled = coeffs
+                        .iter()
+                        .zip(&frame.exps[block][ch])
+                        .map(|(value, exponent)| value * coefficient_scale(*exponent, law))
+                        .collect::<Vec<_>>();
+                    &scaled
+                };
+                let out = imdct(input, flags[ch]);
+                for i in 0..BINS {
+                    let sample = 2.0 * (carry[ch][i] + out[i]);
+                    planes[ch].push((sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
                 }
                 carry[ch].copy_from_slice(&out[BINS..]);
             }
         }
+        Ok(())
+    })?;
+    if planes.is_empty() {
+        return Err("AC-3: no frames to decode".into());
     }
-    let gain = 32768.0;
     Ok(Ac3Pcm {
-        sample_rate: 48_000,
-        channels,
-        planes: planes
-            .into_iter()
-            .map(|plane| {
-                plane
-                    .into_iter()
-                    .map(|value| (value * gain).round().clamp(-32768.0, 32767.0) as i16)
-                    .collect()
-            })
-            .collect(),
+        sample_rate,
+        channels: planes.len(),
+        planes,
     })
 }
 
 fn read_mantissa(br: &mut BitReader, bap: u8, g: &mut Groups) -> Result<f64, String> {
     let levels_sym = |code: i32, bits: u8| -> f64 {
         let half = 1i32 << (bits - 1);
-        let v = if code >= half { code - (1 << bits) } else { code };
+        let v = if code >= half {
+            code - (1 << bits)
+        } else {
+            code
+        };
         f64::from(v) / f64::from(half)
     };
     Ok(match bap {
@@ -966,6 +1344,7 @@ fn read_mantissa(br: &mut BitReader, bap: u8, g: &mut Groups) -> Result<f64, Str
             let v = g.b4.remove(0) as i32 - 5;
             f64::from(v) * 2.0 / 11.0
         }
+        5 => (f64::from(br.get(4)?) - 7.0) * 2.0 / 15.0,
         n => {
             let bits = mantissa_bits(n);
             levels_sym(br.get(bits)? as i32, bits)
@@ -989,48 +1368,38 @@ const AC3_BIT_RATES: [u32; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
 ];
 
-/// The frame size of each bit rate, in 16-bit words. An even frame size code
-/// states the size in words and an odd one states it in bytes; both describe
-/// the same frame, so the word count is the same either way.
-const AC3_FRAME_WORDS: [usize; 19] = [
-    64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1152, 1280,
-];
-
 /// The number of full-bandwidth channels each audio coding mode carries.
 const AC3_CHANNELS: [u16; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
 /// Read the parameters of an AC-3 syncframe header.
 pub fn parse_frame_header(frame: &[u8]) -> Option<Ac3Info> {
-    if frame.len() < 8 || frame[0] != 0x0B || frame[1] != 0x77 {
+    if frame.len() < 7 || !frame.starts_with(&[0x0b, 0x77]) {
         return None;
     }
-    let fscod = (frame[4] >> 6) & 0x03;
-    let frmsizecod = frame[4] & 0x3F;
-    let acmod = (frame[6] >> 5) & 0x07;
-    let lfeon = (frame[6] >> 4) & 0x01;
-    let sample_rate = match fscod {
-        0 => 48_000,
-        1 => 44_100,
-        2 => 32_000,
-        _ => return None,
+    // A/52 AC-3 uses bsid 0..=8. IDs 9 and 10 are reserved here,
+    // and 11..=16 use the distinct E-AC-3 syncframe syntax.
+    if frame[5] >> 3 > 8 {
+        return None;
+    }
+    let rate = *[48_000u32, 44_100, 32_000].get((frame[4] >> 6) as usize)?;
+    let code = frame[4] & 0x3f;
+    let kbps = *AC3_BIT_RATES.get((code / 2) as usize)?;
+    // Table 5.18: 1536 samples per frame, rounded down to whole
+    // words, with one padding word on odd codes at 44.1 kHz.
+    let words = kbps * 96_000 / rate + u32::from(rate == 44_100 && code & 1 != 0);
+    let mode = frame[6] >> 5;
+    let optional_bits = match mode {
+        0 | 1 => 0,
+        5 | 7 => 4,
+        _ => 2,
     };
-    let bit_rate_code = (frmsizecod >> 1) as usize;
-    let bit_rate_kbps = *AC3_BIT_RATES.get(bit_rate_code)?;
-    let frame_words = *AC3_FRAME_WORDS.get(bit_rate_code)?;
-    // The frame is a whole number of 16-bit words at 48 kHz and at 32 kHz,
-    // and carries one more word at 44.1 kHz for the odd frame size codes.
-    let frame_bytes = match fscod {
-        0 => frame_words * 2,
-        1 => ((bit_rate_kbps as usize * 144000 / 44100) + usize::from(frmsizecod & 1)) * 2,
-        _ => (bit_rate_kbps as usize * 96 / 32) * 2,
-    };
-    let channels = AC3_CHANNELS.get(acmod as usize).copied().unwrap_or(2) + u16::from(lfeon);
+    let has_lfe = frame[6] & (0x10 >> optional_bits) != 0;
     Some(Ac3Info {
-        sample_rate,
-        channels,
-        bit_rate_kbps,
-        frame_bytes,
-        has_lfe: lfeon != 0,
+        sample_rate: rate,
+        channels: AC3_CHANNELS[mode as usize] + u16::from(has_lfe),
+        bit_rate_kbps: kbps,
+        frame_bytes: words as usize * 2,
+        has_lfe,
     })
 }
 
@@ -1049,6 +1418,25 @@ pub struct Ac3Check {
     pub bit_rate_kbps: u32,
 }
 
+fn frame_at(stream: &[u8], off: usize) -> Result<(Ac3Info, &[u8]), String> {
+    let rest = &stream[off..];
+    if !rest.starts_with(&[0x0b, 0x77]) {
+        return Err(format!("AC-3: missing syncword at byte {off}"));
+    }
+    if rest.get(5).is_some_and(|b| b >> 3 > 8) {
+        return Err(format!(
+            "AC-3: unsupported bsid {} at byte {off}",
+            rest[5] >> 3
+        ));
+    }
+    let info = parse_frame_header(rest)
+        .ok_or_else(|| format!("AC-3: invalid or incomplete header at byte {off}"))?;
+    let frame = rest
+        .get(..info.frame_bytes)
+        .ok_or_else(|| format!("AC-3: trailing partial frame at byte {off}"))?;
+    Ok((info, frame))
+}
+
 /// Check a Dolby Digital track frame by frame.
 ///
 /// Every frame is read as a whole syncframe and its check word is read
@@ -1056,20 +1444,13 @@ pub struct Ac3Check {
 /// stream information of every frame is read as well, so a track that does
 /// not describe a Dolby Digital stream is reported too.
 pub fn validate_stream(stream: &[u8]) -> Result<Ac3Check, String> {
-    let split = split_syncframes(stream);
+    let mut off = 0;
     let mut check = Ac3Check::default();
-    for frame in &split.frames {
-        let Some(info) = parse_frame_header(frame) else {
-            continue;
-        };
-        // The check word covers the frame after the sync word.
-        if crc16(&frame[2..]) != 0 {
+    while off < stream.len() {
+        let (info, frame) = frame_at(stream, off)?;
+        off += info.frame_bytes;
+        if frame_crc(frame) != (true, true) {
             check.crc_errors += 1;
-        }
-        // The bit stream information names the kind of stream, and only
-        // Dolby Digital carries the identifier eight.
-        if (frame[5] >> 3) & 0x1F != 8 {
-            return Err("The sound track is not a Dolby Digital stream".into());
         }
         check.frames += 1;
         check.sample_rate = info.sample_rate;
@@ -1099,7 +1480,7 @@ pub struct SyncFrames {
 pub fn split_syncframes(buffer: &[u8]) -> SyncFrames {
     let mut frames = Vec::new();
     let mut pos = 0usize;
-    while pos + 8 <= buffer.len() {
+    while pos + 7 <= buffer.len() {
         if buffer[pos] != 0x0B || buffer[pos + 1] != 0x77 {
             pos += 1;
             continue;
@@ -1108,7 +1489,7 @@ pub fn split_syncframes(buffer: &[u8]) -> SyncFrames {
             pos += 1;
             continue;
         };
-        let size = info.frame_bytes.max(8);
+        let size = info.frame_bytes;
         if pos + size > buffer.len() {
             break;
         }
@@ -1153,7 +1534,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "Needs a scratch fixture, and the reader does not take a track that uses coupling yet"]
+    #[ignore = "Needs a scratch fixture for the exponent experiment"]
     fn experiment_dump_pcm_for_laws() {
         use std::io::Write;
         let path = std::path::Path::new("bloat/ac3-exp/loud.ac3");
@@ -1183,6 +1564,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A separately encoded 440 Hz centre-channel tone, 48 kHz, 3/2 + LFE.
+    // Fixed bytes keep this check independent of the stereo generator,
+    // its allocation choices, and its CRC writer.
+    #[rustfmt::skip]
+    const TONE: [u8; 384] = [
+        0x0b, 0x77, 0x9d, 0x83, 0x0c, 0x40, 0xeb, 0xf8, 0x40, 0x3e, 0xfe, 0x00, 0x7f, 0x0f, 0x0f, 0x08,
+        0x40, 0x40, 0x41, 0xfc, 0x3c, 0x3c, 0x3f, 0x87, 0x87, 0x87, 0xf0, 0xf0, 0xf0, 0xdd, 0x5b, 0x57,
+        0x86, 0xfb, 0xfe, 0x75, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf8, 0x71, 0xde, 0xab,
+        0x9f, 0xf3, 0xab, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xc7, 0xfc, 0xea, 0xf9, 0xf3,
+        0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf1, 0xff, 0x3a, 0xbe, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f,
+        0x3e, 0x7c, 0x7f, 0xce, 0xb9, 0x7f, 0x69, 0xa3, 0x46, 0x8d, 0x1a, 0x34, 0x69, 0x00, 0x01, 0xdb,
+        0x53, 0x1d, 0x6f, 0xa5, 0x8f, 0x18, 0x72, 0xe9, 0x8c, 0x14, 0xf5, 0x6c, 0xc9, 0xd2, 0x37, 0xaf,
+        0x8f, 0xbe, 0xc7, 0x8d, 0x35, 0x6e, 0xd0, 0x99, 0x2d, 0x63, 0xd9, 0xa4, 0x24, 0x57, 0xde, 0xac,
+        0x1e, 0x4f, 0xe4, 0xb4, 0x69, 0x5f, 0x9d, 0xfd, 0xec, 0x0a, 0xb1, 0x7e, 0x61, 0xf7, 0x53, 0x61,
+        0xff, 0x0d, 0xf8, 0x68, 0x83, 0xc6, 0x97, 0xb7, 0x3e, 0xea, 0x31, 0x46, 0x43, 0x71, 0x76, 0x83,
+        0x65, 0xe1, 0xab, 0xa7, 0x94, 0x42, 0x8b, 0x23, 0x76, 0x5c, 0xbb, 0x6c, 0xb3, 0x34, 0x2a, 0xd7,
+        0x1d, 0x60, 0x31, 0xa3, 0xf5, 0x58, 0x00, 0x1d, 0x80, 0xec, 0x07, 0x6c, 0x01, 0xd8, 0x3e, 0x03,
+        0x10, 0x14, 0xf9, 0xf4, 0x2a, 0x32, 0x4f, 0x1f, 0xc8, 0x8f, 0xe1, 0x3a, 0x7c, 0xf9, 0xf4, 0x30,
+        0x00, 0x3b, 0x6d, 0xec, 0x48, 0x55, 0x83, 0xbb, 0x1a, 0x8d, 0xe8, 0xba, 0x60, 0x77, 0xd4, 0x88,
+        0x82, 0x55, 0x91, 0x18, 0x60, 0x3b, 0x68, 0x0e, 0xc0, 0x76, 0x03, 0xb4, 0x83, 0xe0, 0x30, 0x01,
+        0x53, 0xa7, 0x3f, 0x00, 0x0e, 0xd8, 0xe7, 0x26, 0x6f, 0x52, 0x9e, 0x02, 0xd8, 0x68, 0x3e, 0xb6,
+        0xb9, 0xbc, 0xe0, 0x92, 0x3e, 0xbc, 0x87, 0x70, 0x6c, 0x07, 0x6d, 0x01, 0xd8, 0x0e, 0xc0, 0x76,
+        0x90, 0x7c, 0x06, 0x00, 0x26, 0xea, 0x65, 0x20, 0x01, 0xdb, 0x88, 0xba, 0xdc, 0xb2, 0x74, 0x32,
+        0x7d, 0xc7, 0x6c, 0xd2, 0xcf, 0x69, 0x32, 0x08, 0x4a, 0x2d, 0xa1, 0x23, 0x01, 0xdb, 0x40, 0x76,
+        0x03, 0xb0, 0x1d, 0xa4, 0x1f, 0x01, 0x80, 0x0b, 0x67, 0x9d, 0xf8, 0x00, 0x76, 0xea, 0xba, 0x33,
+        0x98, 0x32, 0x1f, 0x6b, 0x2b, 0x7d, 0x16, 0xbe, 0x47, 0xe6, 0x34, 0x4b, 0xff, 0x95, 0x5f, 0xd8,
+        0x60, 0x3b, 0x01, 0xdb, 0x40, 0x76, 0x03, 0xb0, 0x7c, 0x06, 0x00, 0x29, 0xdb, 0x95, 0xc0, 0x01,
+        0xda, 0xde, 0xaa, 0x01, 0xfb, 0x26, 0xc8, 0xd8, 0x4d, 0x29, 0xae, 0x32, 0x18, 0xc1, 0x9c, 0x6f,
+        0xdd, 0x1a, 0x30, 0x95, 0x80, 0xec, 0x07, 0x6d, 0x01, 0xd8, 0x0e, 0xc0, 0x00, 0x00, 0xe4, 0xad,
+    ];
+
+    #[test]
+    fn surround_frame_passes_both_checks_and_reconstructs_the_tone() {
+        assert_eq!(crc16(b"123456789"), 0xfee8);
+        assert_eq!(crc16(&TONE[2..240]), 0);
+        assert_eq!(crc16(&TONE[2..]), 0);
+        let decoded = decode_ac3(&TONE).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert!(decoded[0].crc1_ok && decoded[0].crc2_ok);
+        let pcm = decode_pcm(&TONE).unwrap();
+        assert_eq!((pcm.sample_rate, pcm.channels), (48_000, 6));
+        assert!(pcm.planes.iter().all(|plane| plane.len() == 1536));
+        let centre = &pcm.planes[1][256..]; // initial overlap delay
+        let error = centre
+            .iter()
+            .enumerate()
+            .map(|(i, &sample)| {
+                let angle = std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0;
+                (f64::from(sample) - 4095.0 * angle.sin()).abs()
+            })
+            .sum::<f64>()
+            / centre.len() as f64;
+        assert!(error < 30.0, "mean absolute PCM error {error}");
+    }
+
+    #[test]
+    fn neither_crc_can_mask_a_failure_of_the_other() {
+        let mut bad = TONE;
+        bad[240] ^= 1;
+        assert_eq!(frame_crc(&bad), (true, false));
+        assert!(decode_pcm(&bad).unwrap_err().contains("crc2_ok=false"));
+        bad[100] ^= 1;
+        let crc = crc16(&bad[2..382]);
+        bad[382..].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(frame_crc(&bad), (false, true));
+        let joined = [TONE, bad, TONE].concat();
+        assert_eq!(validate_stream(&joined).unwrap().crc_errors, 1);
+        let error = decode_pcm(&joined).unwrap_err();
+        assert!(error.contains("CRC failure at byte 384") && error.contains("crc1_ok=false"));
+        assert!(decode_pcm(&TONE).is_ok());
+    }
+
+    #[test]
+    fn dvd_frame_size_changes_at_sync_boundaries() {
+        let mut wide = build_frame(Ac3Role::Main, 0);
+        wide.truncate(FRAME_BYTES - 2);
+        wide[4] = 30; // 448 kbit/s at 48 kHz
+        wide.resize(1790, 0);
+        let crc1 = solve_crc_prefix(&wide[4..1120]);
+        wide[2..4].copy_from_slice(&crc1);
+        wide.extend_from_slice(&crc16(&wide[2..]).to_be_bytes());
+        let stream = [wide, build_frame(Ac3Role::Commentary, 1)].concat();
+        let pcm = decode_pcm(&stream).unwrap();
+        assert_eq!(pcm.planes[0].len(), 3072);
+        assert!(pcm.planes[0][..1536].iter().any(|&s| s != 0));
+        assert_eq!(validate_stream(&stream).unwrap().frames, 2);
+        assert!(decode_pcm(&stream[..1791]).is_err());
+        assert!(validate_stream(&stream[..1791]).is_err());
+    }
+
+    #[test]
+    fn frame_sizes_and_crc_boundaries_use_whole_words() {
+        // Table 5.18, even codes at 44.1 kHz.
+        let words = [
+            69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114,
+            1253, 1393,
+        ];
+        for code in 0..38u8 {
+            let index = usize::from(code / 2);
+            let kbps = AC3_BIT_RATES[index] as usize;
+            for (rate, bytes) in [
+                (0, kbps * 4),
+                (1, 2 * (words[index] + usize::from(code & 1))),
+                (2, kbps * 6),
+            ] {
+                let mut header = TONE[..7].to_vec();
+                header[4] = rate << 6 | code;
+                assert_eq!(parse_frame_header(&header).unwrap().frame_bytes, bytes);
+            }
+        }
+        assert_eq!(crc_boundary(834), 520);
+        assert_eq!(crc_boundary(836), 522);
+        assert_eq!(crc_boundary(174), 106);
+    }
+
+    #[test]
+    fn header_and_scanner_distinguish_legacy_enhanced_and_reserved_codes() {
+        let mut header = TONE[..7].to_vec();
+        for bsid in 0..=8 {
+            header[5] = bsid << 3;
+            let info = parse_frame_header(&header).unwrap();
+            assert_eq!((info.sample_rate, info.frame_bytes), (48_000, TONE.len()));
+            assert!(info.has_lfe);
+        }
+        for bsid in 9..=31 {
+            header[5] = bsid << 3;
+            assert!(parse_frame_header(&header).is_none());
+            assert!(decode_pcm(&header).unwrap_err().contains("bsid"));
+        }
+        header[5] = 8 << 3;
+        for code in [38, 63, 0xc0] {
+            header[4] = code;
+            assert!(parse_frame_header(&header).is_none());
+        }
+        let data = [header.as_slice(), &TONE, &TONE[..6]].concat();
+        let split = split_syncframes(&data);
+        assert_eq!(split.frames, vec![TONE.to_vec()]);
+        assert_eq!(split.consumed, header.len() + TONE.len());
     }
 
     #[test]

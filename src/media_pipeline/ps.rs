@@ -49,8 +49,14 @@ pub struct EsChunk {
     pub dts: Option<u64>,
 }
 
-/// Reads a program stream and hands back the video and audio elementary
-/// streams in chunks.
+enum AudioSync {
+    Searching,
+    Prefix,
+    Aligned,
+}
+
+/// Reads video and one audio elementary stream. The first audio ID wins
+/// unless the caller explicitly selects a track with only_audio.
 pub struct PsDemuxer {
     reader: BufReader<File>,
     file_offset: u64,
@@ -63,6 +69,8 @@ pub struct PsDemuxer {
     sample_rate: u32,
     channels: u16,
     audio_filter: Option<u8>,
+    ac3_sync: AudioSync,
+    probe_audio: Vec<u8>,
     sequence_tail: Vec<u8>,
     last_clock: Option<u64>,
     elapsed_clock: u64,
@@ -107,6 +115,8 @@ impl PsDemuxer {
             sample_rate: 48_000,
             channels: 0,
             audio_filter: None,
+            ac3_sync: AudioSync::Searching,
+            probe_audio: Vec::new(),
             sequence_tail: Vec::new(),
             last_clock: None,
             elapsed_clock: 0,
@@ -119,6 +129,8 @@ impl PsDemuxer {
     /// Video packets continue to be returned.
     pub fn only_audio(mut self, stream_id: u8) -> Self {
         self.audio_filter = Some(stream_id);
+        self.ac3_sync = AudioSync::Searching;
+        self.probe_audio.clear();
         self
     }
 
@@ -313,19 +325,51 @@ impl PsDemuxer {
                 }
                 _ => continue,
             };
-            if kind == EsKind::Audio
-                && self
-                    .audio_filter
-                    .is_some_and(|wanted| wanted != substream.unwrap_or(id))
-            {
+            let audio_id = substream.unwrap_or(id);
+            if kind == EsKind::Audio && self.audio_filter.is_some_and(|wanted| wanted != audio_id) {
                 continue;
             }
-            let data = payload[skip..].to_vec();
             if packet_start < self.discard_before {
                 continue;
             }
+            let mut data = payload[skip..].to_vec();
             if data.is_empty() {
                 continue;
+            }
+            if kind == EsKind::Audio {
+                self.audio_filter.get_or_insert(audio_id);
+            }
+            if matches!(substream, Some(0x80..=0x87))
+                && !matches!(self.ac3_sync, AudioSync::Aligned)
+            {
+                // Only the initial PES needs alignment. Once started, preserve
+                // every continuation byte, even before later access units.
+                if matches!(self.ac3_sync, AudioSync::Prefix) && data[0] == 0x77 {
+                    data.insert(0, 0x0b);
+                } else {
+                    self.ac3_sync = AudioSync::Searching;
+                    let pointer = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+                    // One-based from the end of the subheader. A zero pointer
+                    // normally means continuation, but some muxes use zero
+                    // for a syncword at the very start of the payload.
+                    let offset = pointer.saturating_sub(1);
+                    let Some(tail) = data.get(offset..) else {
+                        continue;
+                    };
+                    let candidate = if pointer == 0 {
+                        &tail[..tail.len().min(2)]
+                    } else {
+                        tail
+                    };
+                    let Some(index) = candidate.windows(2).position(|w| w == [0x0b, 0x77]) else {
+                        if tail.ends_with(&[0x0b]) && (pointer != 0 || tail.len() == 1) {
+                            self.ac3_sync = AudioSync::Prefix;
+                        }
+                        continue;
+                    };
+                    data.drain(..offset + index);
+                }
+                self.ac3_sync = AudioSync::Aligned;
             }
             if kind == EsKind::Video {
                 self.saw_video = true;
@@ -339,29 +383,24 @@ impl PsDemuxer {
                     }
                     self.sequence_tail = joined[joined.len().saturating_sub(256)..].to_vec();
                 }
-            } else if self.probing && matches!(substream, Some(0x80..=0x87)) {
-                self.saw_ac3 = true;
-                if self.channels == 0 {
-                    let pointer = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
-                    if let Some(info) = data
-                        .get(pointer.saturating_sub(1)..)
-                        .and_then(super::ac3::parse_frame_header)
-                    {
-                        self.sample_rate = info.sample_rate;
-                        self.channels = info.channels;
-                    }
+            } else if self.probing
+                && (matches!(substream, Some(0x80..=0x87)) || (0xC0..=0xDF).contains(&id))
+                && !self.saw_ac3
+            {
+                // Assemble across PES boundaries; report AC-3 only after a
+                // complete, CRC-valid frame from the selected audio stream.
+                if self.probe_audio.len() < 8192 {
+                    self.probe_audio.extend_from_slice(&data);
                 }
-            } else if self.probing && (0xC0..=0xDF).contains(&id) && !self.saw_ac3 {
-                // Existing dedicated-ID sources can carry AC-3. Require one
-                // complete CRC-valid frame at byte zero; never search audio.
-                if let Some(info) = super::ac3::parse_frame_header(&data) {
-                    if data.get(5).is_some_and(|_| data[5] >> 3 == 8)
-                        && data.len() >= info.frame_bytes
-                        && super::ac3::crc16(&data[2..info.frame_bytes]) == 0
-                    {
-                        self.saw_ac3 = true;
-                        self.sample_rate = info.sample_rate;
-                        self.channels = info.channels;
+                if let Some(info) = super::ac3::parse_frame_header(&self.probe_audio) {
+                    if self.probe_audio.len() >= info.frame_bytes {
+                        let frame = &self.probe_audio[..info.frame_bytes];
+                        let (crc1, crc2) = super::ac3::frame_crc(frame);
+                        if crc1 && crc2 {
+                            self.saw_ac3 = true;
+                            self.sample_rate = info.sample_rate;
+                            self.channels = info.channels;
+                        }
                     }
                 }
             }
@@ -830,10 +869,119 @@ mod tests {
         let dts = demux.next_chunk().unwrap().unwrap();
         assert_eq!(dts.substream_id, Some(0x88));
         assert_eq!(dts.data, [0x7f, 0xfe, 0x80, 1]);
-        let lpcm = demux.next_chunk().unwrap().unwrap();
+        assert!(demux.next_chunk().unwrap().is_none());
+        let mut lpcm_demux = PsDemuxer::open(&path).unwrap().only_audio(0xA0);
+        let lpcm = lpcm_demux.next_chunk().unwrap().unwrap();
         assert_eq!(lpcm.substream_id, Some(0xA0));
         assert_eq!(lpcm.data, [0x12, 0x34]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_ac3_selects_one_track_and_preserves_continuations() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "ac3-tracks");
+        let path = dir.join("tracks.mpg");
+        let first = generate_ac3_stream(2, Ac3Role::Main);
+        let other = generate_ac3_stream(2, Ac3Role::Commentary);
+        let frame_len = super::super::ac3::parse_frame_header(&first)
+            .unwrap()
+            .frame_bytes;
+        let mut ps = Vec::new();
+        // Start in the middle of an old frame. A tempting fake syncword before
+        // the pointer must not be returned as the selected stream's start.
+        let mut start = vec![0x80, 1, 1, 7, 0x0b, 0x77, 0, 0, 0, 0];
+        start.resize(4 + 262, 0);
+        start.extend_from_slice(&first[..17]);
+        ps.extend(pes(0xBD, &start));
+        let mut second = vec![0x81, 1, 0, 1];
+        second.extend_from_slice(&other[..frame_len]);
+        ps.extend(pes(0xBD, &second));
+        let mut continuation = vec![0x80, 0, 0, 0];
+        continuation.extend_from_slice(&first[17..frame_len - 3]);
+        ps.extend(pes(0xBD, &continuation));
+        let mut second_next = vec![0x81, 1, 0, 1];
+        second_next.extend_from_slice(&other[frame_len..]);
+        ps.extend(pes(0xBD, &second_next));
+        let mut next = vec![0x80, 1, 0, 4];
+        next.extend_from_slice(&first[frame_len - 3..]);
+        ps.extend(pes(0xBD, &next));
+        std::fs::write(&path, ps).unwrap();
+
+        let collect = |selected: Option<u8>| {
+            let mut demux = PsDemuxer::open(&path).unwrap();
+            if let Some(id) = selected {
+                demux = demux.only_audio(id);
+            }
+            let mut out = Vec::new();
+            while let Some(chunk) = demux.next_chunk().unwrap() {
+                assert_eq!(chunk.substream_id, Some(selected.unwrap_or(0x80)));
+                out.extend_from_slice(&chunk.data);
+            }
+            out
+        };
+        let primary = collect(None);
+        assert_eq!(primary, first);
+        let frames = super::super::ac3::split_syncframes(&primary);
+        let pcm = super::super::ac3::decode_pcm(&frames.frames.concat()).unwrap();
+        assert_eq!(pcm.planes[0].len(), 3072);
+        assert!(pcm.planes[0].iter().any(|&s| s != 0));
+        assert_eq!(collect(Some(0x81)), other);
+        let info = PsDemuxer::probe(&path).unwrap();
+        assert!(info.has_ac3);
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(info.channels, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_ac3_start_sync_can_span_packets() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "split-sync");
+        let path = dir.join("split.mpg");
+        let frame = generate_ac3_stream(1, Ac3Role::Main);
+        let mut ps = pes(0xBD, &[0x80, 0, 0, 2, 0xff, 0x0b]);
+        let mut tail = vec![0x80, 0, 0, 0];
+        tail.extend_from_slice(&frame[1..]);
+        ps.extend(pes(0xBD, &tail));
+        std::fs::write(&path, ps).unwrap();
+        assert_eq!(extract_audio_stream(&path, 0x80).unwrap(), frame);
+        assert!(PsDemuxer::probe(&path).unwrap().has_ac3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_audio_id_locks_before_its_first_complete_frame() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "first-id");
+        let path = dir.join("tracks.mpg");
+        let frame = generate_ac3_stream(1, Ac3Role::Main);
+        let mut ps = pes(0xBD, &[0x80, 0, 0, 0, 0xff, 0xee]);
+        let mut other = vec![0x81, 0, 0, 1];
+        other.extend_from_slice(&frame);
+        ps.extend(pes(0xBD, &other));
+        // Pointer claims the first byte, but the actual syncword is later.
+        let mut first = vec![0x80, 0, 0, 1, 0xaa, 0xbb];
+        first.extend_from_slice(&frame);
+        ps.extend(pes(0xBD, &first));
+        std::fs::write(&path, ps).unwrap();
+        let mut demux = PsDemuxer::open(&path).unwrap();
+        let chunk = demux.next_chunk().unwrap().unwrap();
+        assert_eq!(chunk.substream_id, Some(0x80));
+        assert_eq!(chunk.data, frame);
         assert!(demux.next_chunk().unwrap().is_none());
+        assert_eq!(extract_audio_stream(&path, 0x81).unwrap(), frame);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn probe_requires_valid_ac3_crc() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "probe-crc");
+        let path = dir.join("damaged.mpg");
+        let mut frame = generate_ac3_stream(1, Ac3Role::Main);
+        let last = frame.len() - 1;
+        frame[last] ^= 1;
+        let mut audio = vec![0x80, 0, 0, 1];
+        audio.extend_from_slice(&frame);
+        std::fs::write(&path, pes(0xBD, &audio)).unwrap();
+        assert!(!PsDemuxer::probe(&path).unwrap().has_ac3);
         let _ = std::fs::remove_dir_all(dir);
     }
 
