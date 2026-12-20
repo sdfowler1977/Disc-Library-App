@@ -7,6 +7,7 @@ pub mod drives;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod tls_http;
+pub mod tray_win;
 pub mod umask;
 #[cfg(windows)]
 pub mod platform_win;
