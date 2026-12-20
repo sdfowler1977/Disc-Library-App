@@ -186,19 +186,19 @@ fn write_picture_header(
     bw.write_bits(temporal_ref & 0x3FF, 10);
     bw.write_bits(coding_type, 3);
     bw.write_bits(0xFFFF, 16);
-    if coding_type == 2 {
-        bw.write_bits(0, 1); // full_pel_forward_vector
-        bw.write_bits(7, 3); // forward_f_code
+    for _ in 1..coding_type {
+        // The legacy forward (P/B) and backward (B) fields precede extra_bit_picture.
+        bw.write_bits(0, 1); // full_pel_vector
+        bw.write_bits(7, 3); // f_code
     }
     bw.write_bits(0, 1); // extra_bit_picture
     bw.align_byte();
 
     bw.write_start_code(0xB5);
     bw.write_bits(8, 4);
-    bw.write_bits(1, 4); // forward horizontal f_code
-    bw.write_bits(1, 4); // forward vertical f_code
-    bw.write_bits(15, 4); // backward vector unused
-    bw.write_bits(15, 4);
+    // Both axes use f_code 1 for active directions and 15 for unused ones.
+    bw.write_bits(if coding_type >= 2 { 0x11 } else { 0xff }, 8);
+    bw.write_bits(if coding_type == 3 { 0x11 } else { 0xff }, 8);
     bw.write_bits(0, 2); // intra_dc_precision 8-bit
     bw.write_bits(3, 2); // frame picture
     let (tff, rff) = if spec.telecined {
@@ -209,7 +209,7 @@ fn write_picture_header(
             _ => (0, 1),
         }
     } else {
-        (1, 0)
+        (0, 0)
     };
     bw.write_bits(tff, 1);
     bw.write_bits(1, 1); // frame_pred_frame_dct
@@ -218,8 +218,9 @@ fn write_picture_header(
     bw.write_bits(0, 1); // intra_vlc_format = 0 (Table B-14)
     bw.write_bits(0, 1);
     bw.write_bits(rff, 1);
-    bw.write_bits(0, 1);
-    bw.write_bits(u32::from(!spec.telecined), 1);
+    // Pulldown repeats fields of progressive frames in an interlaced sequence.
+    bw.write_bits(1, 1); // chroma_420_type
+    bw.write_bits(1, 1); // progressive_frame
     bw.write_bits(0, 1);
     bw.align_byte();
 }
@@ -766,7 +767,7 @@ fn read_cbp(br: &mut BitReader) -> Result<u8, String> {
             7, 11, 19, 35, 13, 49, 21, 41, 14, 50, 22, 42, 15, 51, 23, 43, 25, 37, 26, 38, 29, 45,
             53, 57, 30, 46, 54, 58,
         ],
-        &[31, 47, 55, 59, 27, 39],
+        &[31, 47, 55, 59, 27, 39, 0],
     ];
     const START: [u32; 7] = [7, 13, 19, 15, 23, 31, 7];
     let mut code = 0;
@@ -1479,7 +1480,12 @@ impl Reconstruction<'_> {
                 let pattern = if intra {
                     63
                 } else if flags & PATTERN != 0 {
-                    read_cbp(&mut b)?
+                    let cbp = read_cbp(&mut b)?;
+                    // Table B.9 permits zero only with additional chroma blocks.
+                    if cbp == 0 {
+                        return Err("zero coded block pattern in 4:2:0 picture".into());
+                    }
+                    cbp
                 } else {
                     0
                 };
@@ -1909,9 +1915,82 @@ impl Decoder {
     }
 }
 
-/// Stateful elementary stream decoder. Reference frames stay padded internally.
+#[derive(Default)]
+enum StreamInput {
+    #[default]
+    Unknown,
+    Elementary,
+    Program {
+        packets: Vec<u8>,
+        video_id: Option<u8>,
+    },
+}
+
+/// Append complete video PES payloads only. Packet boundaries can fall inside
+/// any video syntax element, including the three bytes of a start code.
+fn video_payloads(
+    packets: &mut Vec<u8>,
+    video_id: &mut Option<u8>,
+    es: &mut Vec<u8>,
+    eof: bool,
+) -> VideoResult<()> {
+    let mut pos = 0;
+    while let Some(header) = packets.get(pos..pos + 4) {
+        if header[..3] != [0, 0, 1] {
+            return Err("invalid program stream packet prefix".into());
+        }
+        let id = header[3];
+        let rest = &packets[pos..];
+        let size = match id {
+            0xb9 => 4,
+            0xba => {
+                if rest.len() < 14 {
+                    break;
+                }
+                if rest[4] >> 6 != 1 {
+                    return Err("expected MPEG-2 pack header".into());
+                }
+                14 + usize::from(rest[13] & 7)
+            }
+            0xbb..=0xff => {
+                if rest.len() < 6 {
+                    break;
+                }
+                // Includes system headers, maps, padding and both private streams.
+                // Never search their contents for a packet or picture prefix.
+                6 + usize::from(u16::from_be_bytes([rest[4], rest[5]]))
+            }
+            _ => return Err("unexpected elementary start code between packets".into()),
+        };
+        let Some(packet) = rest.get(..size) else {
+            break;
+        };
+        if (0xe0..=0xef).contains(&id) && *video_id.get_or_insert(id) == id {
+            if packet.len() < 9 || packet[6] >> 6 != 2 {
+                return Err("invalid MPEG-2 video PES header".into());
+            }
+            if packet[6] & 0x30 != 0 {
+                return Err("scrambled video PES payload".into());
+            }
+            // PES_header_data_length covers timestamps, extensions and stuffing.
+            let payload = packet
+                .get(9 + usize::from(packet[8])..)
+                .ok_or("video PES header exceeds packet length")?;
+            es.extend_from_slice(payload);
+        }
+        pos += size;
+    }
+    packets.drain(..pos);
+    if eof && !packets.is_empty() {
+        return Err("truncated MPEG-2 program stream packet".into());
+    }
+    Ok(())
+}
+
+/// Stateful elementary or DVD program stream decoder. Reference frames stay padded internally.
 #[derive(Default)]
 pub struct Mpeg2Reader {
+    input: StreamInput,
     buffer: Vec<u8>,
     decoder: Decoder,
     eof: bool,
@@ -1922,12 +2001,37 @@ impl Mpeg2Reader {
         Self::default()
     }
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buffer.extend_from_slice(bytes)
+        match &mut self.input {
+            StreamInput::Program { packets, .. } => packets.extend_from_slice(bytes),
+            _ => self.buffer.extend_from_slice(bytes),
+        }
     }
     pub fn finish(&mut self) {
         self.eof = true
     }
     pub fn next_pictures(&mut self) -> VideoResult<Vec<DecodedFrame>> {
+        // Decide once, before scanning pictures. Already demultiplexed video
+        // must never be reclassified at an arbitrary input chunk boundary.
+        if matches!(self.input, StreamInput::Unknown) {
+            if let Some(start) = prefix(&self.buffer).filter(|&i| i + 3 < self.buffer.len()) {
+                self.input = if self.buffer[start + 3] >= 0xba {
+                    self.buffer.drain(..start);
+                    StreamInput::Program {
+                        packets: std::mem::take(&mut self.buffer),
+                        video_id: None,
+                    }
+                } else {
+                    StreamInput::Elementary
+                };
+            }
+        }
+        if let StreamInput::Program { packets, video_id } = &mut self.input {
+            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof) {
+                // Do not replay a partially appended packet batch on the next call.
+                *self = Self::default();
+                return Err(error);
+            }
+        }
         let mut out = Vec::new();
         let mut consumed = 0;
         while consumed < self.buffer.len() && out.len() < 16 {
@@ -2716,6 +2820,201 @@ mod tests {
             assert_eq!(reader.pos, 4);
         }
     }
+    #[test]
+    fn coded_block_pattern_lengths_and_chroma_constraint() {
+        // Table B.9 in pattern order, independent of the decoder's length groups.
+        let patterns = "
+            000000001 01011 01001 001101 1101 0010111 0010011 00011111
+            1100 0010110 0010010 00011110 10011 00011011 00010111 00010011
+            1011 0010101 0010001 00011101 10001 00011001 00010101 00010001
+            001111 00001111 00001101 000000011 01111 00001011 00000111 000000111
+            1010 0010100 0010000 00011100 001110 00001110 00001100 000000010
+            10000 00011000 00010100 00010000 01110 00001010 00000110 000000110
+            10010 00011010 00010110 00010010 01101 00001001 00000101 000000101
+            01100 00001000 00000100 000000100 111 01010 01000 001100
+        ";
+        assert_eq!(patterns.split_whitespace().count(), 64);
+        for (value, bits) in patterns.split_whitespace().enumerate() {
+            let mut w = BitWriter::new();
+            w.write_bits(u32::from_str_radix(bits, 2).unwrap(), bits.len() as u8);
+            w.write_bits(0b101, 3);
+            let data = w.finish();
+            let mut b = BitReader::new(&data);
+            assert_eq!(read_cbp(&mut b).unwrap(), value as u8);
+            assert_eq!(b.pos, bits.len());
+            assert_eq!(b.bits(3).unwrap(), 0b101);
+        }
+        let mut w = small_sequence(false);
+        picture(&mut w, 1, 0, 3);
+        write_intra_macroblock(&mut w, 64, 128, 128, &mut [128; 3]);
+        picture(&mut w, 2, 1, 3);
+        w.write_bits(0b1_01, 3);
+        w.write_bits(1, 9);
+        assert!(decode_mpeg2(&w.finish())
+            .unwrap_err()
+            .contains("zero coded block pattern"));
+    }
+
+    #[test]
+    fn picture_motion_fields_and_progressive_chroma() {
+        for telecined in [false, true] {
+            let spec = Mpeg2ClipSpec {
+                width: 16,
+                height: 16,
+                frame_count: 1,
+                aspect: VideoAspect::Ratio4x3,
+                telecined,
+                letterboxed: false,
+                luma_level: 64,
+            };
+            for (kind, codes) in [(1, 0xffff), (2, 0x11ff), (3, 0x1111)] {
+                let mut w = BitWriter::new();
+                write_picture_header(&mut w, &spec, 1, kind);
+                let data = w.finish();
+                let mut bits = BitReader::new(&data[4..]);
+                assert_eq!(bits.bits(10).unwrap(), 1);
+                assert_eq!(bits.bits(3).unwrap(), kind);
+                bits.skip(16).unwrap();
+                for _ in 1..kind {
+                    assert_eq!(bits.bits(4).unwrap(), 7);
+                }
+                assert_eq!(bits.bit().unwrap(), 0);
+                let offset = 4 + bits.pos.div_ceil(8);
+                assert_eq!(&data[offset..offset + 4], &[0, 0, 1, 0xb5]);
+                let mut ext = BitReader::new(&data[offset + 4..]);
+                assert_eq!(ext.bits(4).unwrap(), 8);
+                assert_eq!(ext.bits(16).unwrap(), codes);
+                assert_eq!(ext.bits(4).unwrap(), 3);
+                assert_eq!(ext.bit().unwrap(), u32::from(telecined));
+                assert_eq!(ext.bits(5).unwrap(), 0b10000);
+                assert_eq!(ext.bit().unwrap(), u32::from(telecined));
+                assert_eq!(ext.bits(3).unwrap(), 0b110);
+            }
+        }
+    }
+
+    #[test]
+    fn program_stream_boundaries_and_scoped_errors() {
+        let es = clip();
+        let mut ps = vec![0, 0, 1, 0xbb, 0, 6, 0x80, 0, 1, 0, 0x20, 0x7f];
+        for byte in &es {
+            // Even the sequence and picture prefixes span several packets.
+            ps.extend_from_slice(&[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, *byte]);
+            ps.extend_from_slice(&[0, 0, 1, 0xe1, 0, 4, 0x80, 0, 0, 0xff]);
+        }
+        assert_eq!(decode_mpeg2(&ps).unwrap().len(), 3);
+        for invalid in [
+            &[0, 0, 1, 0xba, 0x44][..],
+            &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0],
+            &[0, 0, 1, 0xe0, 0, 3, 0x80, 0, 1],
+            &[0, 0, 1, 0xe0, 0, 4, 0x90, 0, 0, 0],
+        ] {
+            let mut reader = Mpeg2Reader::new();
+            reader.push(&ps);
+            reader.push(invalid);
+            reader.finish();
+            assert!(reader.next_pictures().is_err());
+            reader.push(&es);
+            reader.finish();
+            assert_eq!(reader.next_pictures().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn dvd_packet_loss_reproduces_b_slice_offsets() {
+        let spec = Mpeg2ClipSpec {
+            width: 192,
+            height: 80,
+            frame_count: 12,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 64,
+        };
+        let mut w = BitWriter::new();
+        write_sequence_header(&mut w, &spec);
+        write_i_picture(&mut w, &spec, 0, 0);
+        for time in 1..=9 {
+            write_p_picture(&mut w, &spec, time, time);
+        }
+        write_p_picture(&mut w, &spec, 11, 11);
+        write_picture_header(&mut w, &spec, 10, 3);
+        for row in 0..5 {
+            write_slice_header(&mut w, spec.height, row);
+            for _ in 0..if row == 4 { 3 } else { 12 } {
+                w.write_bits(0b1_10_1111, 7); // interpolated, zero vectors
+            }
+        }
+        let slice = w.out.len() - 3; // 6 header bits plus three 7-bit macroblocks
+        w.write_bits(0b1_0011_11_1010, 11); // column 4, first luma block
+        for _ in 0..8 {
+            w.write_bits(0b000001, 6);
+            w.write_bits(0, 6);
+            w.write_bits(41, 12);
+        }
+        w.write_bits(0b110_10, 5);
+        assert_eq!((w.out.len() - slice) * 8 + w.bits as usize, 235);
+        w.write_bits(0b00011, 5); // increment 6 to column 10
+        w.write_bits(0b0011_11_1010, 10);
+        w.write_bits(0b001010, 6); // first coefficient ends at bit 256
+        let cut = w.out.len();
+        assert_eq!(cut, slice + 32);
+        // The second PES payload looks like audio sync. Its final five bits
+        // are part of a coefficient whose remaining bits come from the next PES.
+        w.write_bits(0x0b77c1, 24);
+        w.write_bits(0b10011, 5);
+        w.write_bits(0b0000001000011011, 16);
+        w.write_bits(0, 9); // finish the escaped level
+        w.write_bits(0b10_011_10_1111, 11); // EOB, increment 2, column 12
+        w.write_start_code(0xb7);
+        let es = w.finish();
+        let damaged = [&es[..cut], &es[cut + 3..]].concat();
+        let error = decode_mpeg2(&damaged).unwrap_err();
+        assert!(
+            error.contains(concat!(
+                "picture 12 (B): slice 5: invalid macroblock type at MB column 12 row 5, ",
+                "slice bit offset 261, next bits 0000001000011011; ",
+                "prior coded MB column 10, address bit 235, type bit 240; current address bit 258"
+            )),
+            "{error}"
+        );
+
+        let expected = decode_mpeg2(&es).unwrap();
+        assert_eq!(expected.len(), 12);
+        assert_eq!(expected[10].coding_type, 3);
+        let mut ps = vec![
+            0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xfa, 0xff, 0xff,
+        ];
+        for part in [&es[..cut], &es[cut..cut + 3], &es[cut + 3..]] {
+            ps.extend_from_slice(&[0, 0, 1, 0xe0]);
+            ps.extend_from_slice(&((part.len() + 15) as u16).to_be_bytes());
+            ps.extend_from_slice(&[
+                0x80, 0xc1, 12, // timestamps, extension and stuffing
+                0x31, 0, 1, 0, 1, 0x11, 0, 1, 0, 1, 0x0e, 0xff,
+            ]);
+            ps.extend_from_slice(part);
+            ps.extend_from_slice(&[0, 0, 1, 0xbe, 0, 2, 0xff, 0xff]);
+            // A private packet can contain bytes resembling a video PES.
+            ps.extend_from_slice(&[0, 0, 1, 0xbf, 0, 10, 0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xff]);
+        }
+        ps.extend_from_slice(&[0, 0, 1, 0xb9]);
+        let mut reader = Mpeg2Reader::new();
+        let mut streamed = Vec::new();
+        for byte in &ps {
+            reader.push(std::slice::from_ref(byte));
+            streamed.extend(reader.next_pictures().unwrap());
+        }
+        reader.finish();
+        streamed.extend(reader.next_pictures().unwrap());
+        for actual in [streamed, decode_mpeg2(&ps).unwrap()] {
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!(a.coding_type, b.coding_type);
+                assert_eq!(planes(a), planes(b));
+            }
+        }
+    }
+
     #[test]
     fn reported_b_prefix_at_bit_261_is_valid_coefficient_or_invalid_type() {
         let seq = Sequence {
