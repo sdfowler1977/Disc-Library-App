@@ -81,6 +81,871 @@ use crate::{
 };
 use serde_json::{json, Value as V};
 use std::path::Path;
+
+// ---------------------------------------------------------------------------
+// The capture studio RPC surface. The playbooks module and the replay ring
+// live beside this file and are declared here because the entry point
+// belongs to another lane; both are std-only and start no external program.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[path = "capture_playbooks.rs"]
+mod capture_playbooks;
+
+#[allow(dead_code)]
+#[path = "replay_buffer.rs"]
+mod replay_buffer;
+
+use crate::screen_capture::{
+    config::{EngineSettings, EncoderPreference},
+    engine::{self as capture_engine, EngineMode},
+    studio::{
+        scene::{Layer, Scene, SceneSet, SourceSpec},
+        sources::SourceKind,
+    },
+};
+use capture_playbooks::{
+    Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue, MAX_PLAYBOOK_BYTES,
+};
+use replay_buffer::{CaptureMode, FlushedClip, ReplayBuffer, ReplayConfig, DEFAULT_BUDGET_BYTES};
+use sha2::{Digest, Sha256};
+
+/// The number of audio tracks the studio mixer carries.
+const AUDIO_TRACKS: usize = 8;
+
+/// The number of structured studio events kept resident.
+const EVENT_HISTORY: usize = 256;
+
+/// The number of playbooks one listing reports at most.
+const PLAYBOOK_LISTING: usize = 64;
+
+/// The shortest replay clip, in seconds.
+const REPLAY_MIN_SECONDS: u64 = 30;
+
+/// The longest replay clip, in seconds.
+const REPLAY_MAX_SECONDS: u64 = 86_400;
+
+/// The gain bounds of one audio track, in decibels.
+const GAIN_MIN_DB: f64 = -60.0;
+const GAIN_MAX_DB: f64 = 24.0;
+
+/// The codec names the encode profile accepts.
+const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
+
+/// One structured studio event: what happened, when, and the bounded detail.
+#[derive(Clone, Debug)]
+struct StudioEvent {
+    seq: u64,
+    at_ms: u64,
+    kind: String,
+    detail: String,
+}
+
+impl StudioEvent {
+    fn to_json(&self) -> V {
+        json!({"seq":self.seq,"at_ms":self.at_ms,"kind":self.kind,"detail":self.detail})
+    }
+}
+
+/// The mixer state of one audio track.
+#[derive(Clone, Debug)]
+struct AudioTrackState {
+    muted: bool,
+    gain_db: f64,
+}
+
+/// The encode profile the studio records with.
+#[derive(Clone, Debug)]
+struct EncodeProfile {
+    codec: String,
+    preference: String,
+}
+
+/// A capture the studio is running.
+struct RunningCapture {
+    handle: capture_engine::CaptureHandle,
+    name: String,
+}
+
+/// The live state of the capture studio: scenes, the running capture, the
+/// audio mixer, the encode profile, the replay ring and the event log.
+struct StudioState {
+    scenes: SceneSet,
+    settings: EngineSettings,
+    capture: Option<RunningCapture>,
+    audio: Vec<AudioTrackState>,
+    profile: EncodeProfile,
+    replay_config: ReplayConfig,
+    replay: ReplayBuffer,
+    events: std::collections::VecDeque<StudioEvent>,
+    next_seq: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn profile_path() -> PathBuf {
+    home().join("capture-profile")
+}
+
+fn playbook_dir() -> PathBuf {
+    home().join("capture-playbooks")
+}
+
+/// The encode profile selection on disk: one line, codec then preference.
+fn load_profile() -> EncodeProfile {
+    let Ok(text) = fs::read_to_string(profile_path()) else {
+        return EncodeProfile {
+            codec: "h264".into(),
+            preference: "auto".into(),
+        };
+    };
+    let mut words = text.split_whitespace();
+    let codec = words.next().unwrap_or("h264");
+    let preference = words.next().unwrap_or("auto");
+    let codec = if CODECS.contains(&codec) { codec } else { "h264" };
+    let preference =
+        if matches!(preference, "auto" | "software" | "hardware") { preference } else { "auto" };
+    EncodeProfile {
+        codec: codec.to_string(),
+        preference: preference.to_string(),
+    }
+}
+
+fn save_profile(profile: &EncodeProfile) -> R<()> {
+    fs::write(profile_path(), format!("{} {}\n", profile.codec, profile.preference)).s()?;
+    Ok(())
+}
+
+impl StudioState {
+    fn load() -> Self {
+        let config = ReplayConfig::default_for(CaptureMode::Advanced);
+        Self {
+            scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
+            settings: EngineSettings::load(),
+            capture: None,
+            audio: vec![AudioTrackState { muted: false, gain_db: 0.0 }; AUDIO_TRACKS],
+            profile: load_profile(),
+            replay_config: config,
+            replay: ReplayBuffer::new(config),
+            events: std::collections::VecDeque::new(),
+            next_seq: 1,
+        }
+    }
+}
+
+/// The capture studio behind the RPC surface: one bounded state, every
+/// command logged, no command starting an external program.
+struct Studio {
+    state: Mutex<StudioState>,
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(StudioState::load()),
+        }
+    }
+}
+
+/// A name safe to use as a file name: letters, digits, dashes and
+/// underscores, within the bounded length.
+fn sanitize_name(name: &str) -> R<String> {
+    if name.is_empty()
+        || name.len() > 96
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("The name may carry letters, digits, dashes and underscores only".into());
+    }
+    Ok(name.to_string())
+}
+
+fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
+    scenes.scenes.iter().position(|s| s.name == target)
+}
+
+fn audio_track_index(track: u64) -> R<usize> {
+    usize::try_from(track.checked_sub(1).ok_or("Audio tracks are numbered from 1")?)
+        .ok()
+        .filter(|i| *i < AUDIO_TRACKS)
+        .ok_or_else(|| format!("The studio carries {AUDIO_TRACKS} audio tracks"))
+}
+
+fn scenes_json(scenes: &SceneSet) -> Vec<V> {
+    scenes
+        .scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            json!({
+                "name": scene.name,
+                "width": scene.width,
+                "height": scene.height,
+                "active": index == scenes.active,
+                "layers": scene.layers.iter().map(|layer| json!({
+                    "name": layer.name,
+                    "source": layer.source.id,
+                    "kind": layer.source.kind.name(),
+                    "width": layer.transform.width,
+                    "height": layer.transform.height,
+                    "visible": layer.visible,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+fn audio_json(audio: &[AudioTrackState]) -> Vec<V> {
+    audio
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            json!({"track": index + 1, "muted": track.muted, "gain_db": track.gain_db})
+        })
+        .collect()
+}
+
+fn replay_json(st: &StudioState) -> V {
+    let window = st.replay.inspect();
+    json!({
+        "mode": window.mode.label(),
+        "retention_ms": st.replay_config.retention_ms(),
+        "budget_bytes": st.replay_config.budget_bytes(),
+        "packet_count": window.packet_count,
+        "resident_bytes": window.resident_bytes,
+        "headroom": window.headroom,
+        "oldest_pts_ms": window.oldest_pts_ms,
+        "newest_pts_ms": window.newest_pts_ms,
+        "span_ms": window.span_ms,
+    })
+}
+
+fn playbooks_json() -> Vec<V> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(playbook_dir()) {
+        for entry in entries.flatten() {
+            if names.len() >= PLAYBOOK_LISTING {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".md") {
+                names.push(json!({"name": name}));
+            }
+        }
+    }
+    names
+}
+
+/// The receipt of one saved clip: what was asked for and what arrived.
+fn clip_receipt(
+    clip: &FlushedClip,
+    duration_seconds: u64,
+    canvas: Option<(u64, u64)>,
+    grown: bool,
+) -> V {
+    json!({
+        "format": "rcclip 1",
+        "mode": clip.mode.label(),
+        "requested_duration_seconds": duration_seconds,
+        "canvas_width": canvas.map(|c| c.0),
+        "canvas_height": canvas.map(|c| c.1),
+        "retention_grown": grown,
+        "start_ms": clip.start_ms,
+        "end_ms": clip.end_ms,
+        "requested_start_ms": clip.requested_start_ms,
+        "requested_end_ms": clip.requested_end_ms,
+        "duration_ms": clip.duration_ms,
+        "byte_count": clip.byte_count,
+        "packet_count": clip.packet_count,
+        "video_packet_count": clip.video_packet_count,
+        "audio_packet_count": clip.audio_packet_count,
+        "starts_at_keyframe": clip.starts_at_keyframe,
+        "front_trimmed": clip.front_trimmed,
+        "extended_by_ms": clip.extended_by_ms,
+    })
+}
+
+/// Write one saved clip: a bounded header record followed by the packets,
+/// each with its kind, timestamp and length. The ring's byte budget bounds
+/// the whole file.
+fn write_clip(
+    path: &Path,
+    clip: &FlushedClip,
+    duration_seconds: u64,
+    canvas: Option<(u64, u64)>,
+    grown: bool,
+) -> R<()> {
+    let header = clip_receipt(clip, duration_seconds, canvas, grown).to_string();
+    let mut out = Vec::with_capacity(
+        header.len() + clip.byte_count as usize + 16 * clip.packets.len() + 8,
+    );
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    for packet in &clip.packets {
+        out.push(packet.kind as u8);
+        out.extend_from_slice(&packet.pts_ms.to_le_bytes());
+        out.extend_from_slice(&(packet.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packet.bytes);
+    }
+    fs::write(path, &out).s()?;
+    Ok(())
+}
+
+impl Studio {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StudioState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn log(&self, st: &mut StudioState, kind: &str, detail: &str) {
+        st.events.push_back(StudioEvent {
+            seq: st.next_seq,
+            at_ms: now_ms(),
+            kind: kind.to_string(),
+            detail: detail.to_string(),
+        });
+        st.next_seq += 1;
+        while st.events.len() > EVENT_HISTORY {
+            st.events.pop_front();
+        }
+    }
+
+    fn status(&self) -> R<V> {
+        let st = self.lock();
+        let capture = match &st.capture {
+            Some(running) => json!({
+                "running": true,
+                "name": running.name,
+                "mode": "Studio",
+                "elapsed_ms": running.handle.elapsed().as_millis() as u64,
+                "frames": running.handle.frames(),
+            }),
+            None => json!({"running": false}),
+        };
+        Ok(json!({
+            "capture": capture,
+            "scene": {
+                "active": st.scenes.active,
+                "name": st.scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
+                "count": st.scenes.scenes.len(),
+                "scenes": scenes_json(&st.scenes),
+            },
+            "audio_tracks": audio_json(&st.audio),
+            "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
+            "replay": replay_json(&st),
+            "playbooks": playbooks_json(),
+            "events": {"count": st.events.len(), "next_seq": st.next_seq},
+        }))
+    }
+
+    fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
+        let mut st = self.lock();
+        if st.capture.is_some() {
+            return Err("A capture is already running".into());
+        }
+        if let Some(target) = scene {
+            let index = find_scene(&st.scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist"))?;
+            st.scenes.active = index;
+        }
+        let name = match name {
+            Some(name) => sanitize_name(name)?,
+            None => format!("studio-capture-{}", st.next_seq),
+        };
+        let scene_name = st
+            .scenes
+            .active_scene()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let out_dir = home().join("captures");
+        fs::create_dir_all(&out_dir).s()?;
+        let mut settings = st.settings.clone();
+        settings.studio.encoder = match st.profile.preference.as_str() {
+            "software" => EncoderPreference::Software,
+            "hardware" => EncoderPreference::Hardware,
+            _ => EncoderPreference::Auto,
+        };
+        let handle =
+            capture_engine::start_capture(EngineMode::Studio, &settings, &out_dir, &name)?;
+        st.capture = Some(RunningCapture {
+            handle,
+            name: name.clone(),
+        });
+        self.log(
+            &mut st,
+            "capture_started",
+            &format!("name={name} mode=Studio scene={scene_name}"),
+        );
+        Ok(json!({
+            "running": true,
+            "name": name,
+            "mode": "Studio",
+            "scene": scene_name,
+            "output_directory": out_dir.display().to_string(),
+        }))
+    }
+
+    fn capture_stop(&self) -> R<V> {
+        let mut st = self.lock();
+        let running = st.capture.take().ok_or("No capture is running")?;
+        match running.handle.stop() {
+            Ok(summary) => {
+                self.log(
+                    &mut st,
+                    "capture_stopped",
+                    &format!(
+                        "name={} frames={} duration_ms={} output={}",
+                        running.name,
+                        summary.frames,
+                        summary.duration_ms,
+                        summary.output.display()
+                    ),
+                );
+                Ok(json!({
+                    "stopped": true,
+                    "name": running.name,
+                    "output": summary.output.display().to_string(),
+                    "frames": summary.frames,
+                    "duration_ms": summary.duration_ms,
+                    "backend": summary.backend,
+                }))
+            }
+            Err(e) => {
+                self.log(
+                    &mut st,
+                    "capture_stopped",
+                    &format!("name={} result=failed: {e}", running.name),
+                );
+                Err(e)
+            }
+        }
+    }
+
+    fn scene_switch(&self, target: &str) -> R<V> {
+        let mut st = self.lock();
+        let index = match target.parse::<usize>() {
+            Ok(i) if i < st.scenes.scenes.len() => i,
+            Ok(_) => {
+                return Err(format!("The scene set holds {} scenes", st.scenes.scenes.len()))
+            }
+            Err(_) => find_scene(&st.scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+        };
+        st.scenes.active = index;
+        let name = st.scenes.scenes[index].name.clone();
+        st.scenes.save()?;
+        self.log(&mut st, "scene_switched", &format!("index={index} name={name}"));
+        Ok(json!({"active": index, "name": name, "count": st.scenes.scenes.len()}))
+    }
+
+    fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
+        let mut st = self.lock();
+        if st.scenes.scenes.len() >= 64 {
+            return Err("The scene set carries at most 64 scenes".into());
+        }
+        let name = sanitize_name(name)?;
+        let (width, height) = match (width, height) {
+            (Some(w), Some(h)) => (w, h),
+            (None, None) => {
+                let scene =
+                    st.scenes.active_scene().ok_or("The scene set holds no active scene")?;
+                (scene.width as u64, scene.height as u64)
+            }
+            _ => return Err("Provide both a width and a height, or neither".into()),
+        };
+        if !(16..=8192).contains(&width) || !(16..=8192).contains(&height) {
+            return Err("The canvas must sit between 16 and 8192 pixels".into());
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err("The canvas extents must be even".into());
+        }
+        if st.scenes.scenes.iter().any(|s| s.name == name) {
+            return Err(format!("The scene '{name}' already exists"));
+        }
+        let mut scene = Scene::new(&name, width as u32, height as u32);
+        scene.layers.push(Layer::full_canvas(
+            "Backdrop",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "color".into(),
+            },
+            width as u32,
+            height as u32,
+        ));
+        scene.validate()?;
+        st.scenes.scenes.push(scene);
+        st.scenes.active = st.scenes.scenes.len() - 1;
+        st.scenes.save()?;
+        self.log(
+            &mut st,
+            "scene_created",
+            &format!("name={name} {width}x{height}"),
+        );
+        Ok(json!({"active": st.scenes.active, "name": name, "width": width, "height": height}))
+    }
+
+    fn source_switch(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        layer_name: Option<&str>,
+        scene: Option<&str>,
+    ) -> R<V> {
+        let kind = SourceKind::parse(kind).ok_or_else(|| {
+            format!(
+                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, sdi or color"
+            )
+        })?;
+        let mut st = self.lock();
+        let index = match scene {
+            Some(target) => find_scene(&st.scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+            None => st.scenes.active,
+        };
+        if st.scenes.scenes[index].layers.len() >= 256 {
+            return Err("The scene carries at most 256 layers".into());
+        }
+        let id = match id {
+            Some(id) => sanitize_name(id)?,
+            None => kind.name().to_string(),
+        };
+        let layer_name = match layer_name {
+            Some(name) => sanitize_name(name)?,
+            None => kind.name().to_string(),
+        };
+        let canvas = (st.scenes.scenes[index].width, st.scenes.scenes[index].height);
+        let scene_name = st.scenes.scenes[index].name.clone();
+        st.scenes.scenes[index].layers.push(Layer::full_canvas(
+            &layer_name,
+            SourceSpec {
+                kind,
+                id: id.clone(),
+            },
+            canvas.0,
+            canvas.1,
+        ));
+        st.scenes.save()?;
+        self.log(
+            &mut st,
+            "source_switched",
+            &format!(
+                "scene={scene_name} kind={} id={id} layer={layer_name}",
+                kind.name()
+            ),
+        );
+        let layers: Vec<V> = st.scenes.scenes[index]
+            .layers
+            .iter()
+            .map(|layer| {
+                json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
+            })
+            .collect();
+        Ok(json!({"scene": scene_name, "layers": layers}))
+    }
+
+    fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
+        let mut st = self.lock();
+        let index = audio_track_index(track)?;
+        st.audio[index].muted = mute.unwrap_or(true);
+        let (muted, gain_db) = (st.audio[index].muted, st.audio[index].gain_db);
+        self.log(
+            &mut st,
+            "audio_track_changed",
+            &format!("track={track} muted={muted} gain_db={gain_db}"),
+        );
+        Ok(json!({"track": track, "muted": muted, "gain_db": gain_db}))
+    }
+
+    fn audio_gain(&self, track: u64, gain_db: f64) -> R<V> {
+        if !gain_db.is_finite() || gain_db < GAIN_MIN_DB || gain_db > GAIN_MAX_DB {
+            return Err(format!(
+                "The track gain must sit between {GAIN_MIN_DB} and {GAIN_MAX_DB} decibels"
+            ));
+        }
+        let mut st = self.lock();
+        let index = audio_track_index(track)?;
+        st.audio[index].gain_db = gain_db;
+        let (muted, gain_db) = (st.audio[index].muted, st.audio[index].gain_db);
+        self.log(
+            &mut st,
+            "audio_track_changed",
+            &format!("track={track} muted={muted} gain_db={gain_db}"),
+        );
+        Ok(json!({"track": track, "muted": muted, "gain_db": gain_db}))
+    }
+
+    fn encode_profile_select(&self, codec: &str, preference: Option<&str>) -> R<V> {
+        let codec = codec.to_ascii_lowercase();
+        if !CODECS.contains(&codec.as_str()) {
+            return Err(format!("The codec '{codec}' is not one of h264, hevc or av1"));
+        }
+        let mut st = self.lock();
+        let preference = match preference.unwrap_or(st.profile.preference.as_str()) {
+            p @ ("auto" | "software" | "hardware") => p.to_string(),
+            other => {
+                return Err(format!(
+                    "The encoder preference '{other}' is not one of auto, software or hardware"
+                ))
+            }
+        };
+        st.profile = EncodeProfile {
+            codec: codec.clone(),
+            preference: preference.clone(),
+        };
+        save_profile(&st.profile)?;
+        self.log(
+            &mut st,
+            "encode_profile_selected",
+            &format!("codec={codec} preference={preference}"),
+        );
+        Ok(json!({"codec": codec, "preference": preference}))
+    }
+
+    fn replay_save(
+        &self,
+        duration_seconds: u64,
+        width: Option<u64>,
+        height: Option<u64>,
+        name: Option<&str>,
+    ) -> R<V> {
+        if duration_seconds < REPLAY_MIN_SECONDS {
+            return Err(format!(
+                "A replay clip holds at least {REPLAY_MIN_SECONDS} seconds"
+            ));
+        }
+        if duration_seconds > REPLAY_MAX_SECONDS {
+            return Err(format!("A replay clip holds at most {REPLAY_MAX_SECONDS} seconds"));
+        }
+        let canvas = match (width, height) {
+            (Some(w), Some(h)) => {
+                if w % 2 != 0 || h % 2 != 0 {
+                    return Err("The clip canvas must have even extents".into());
+                }
+                if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+                    return Err("The clip canvas must sit between 16 and 8192 pixels".into());
+                }
+                Some((w, h))
+            }
+            (None, None) => None,
+            _ => return Err("Provide both a width and a height, or neither".into()),
+        };
+        let window_ms = duration_seconds.saturating_mul(1000);
+        let mut st = self.lock();
+        // A clip longer than the ring's window grows the window first: the
+        // retained packets move to the larger ring untouched.
+        let grown = if st.replay_config.retention_ms() < window_ms {
+            let drained = st.replay.flush_all();
+            let config = ReplayConfig::new(CaptureMode::Advanced, window_ms, DEFAULT_BUDGET_BYTES)
+                .map_err(|e| e.to_string())?;
+            let mut ring = ReplayBuffer::new(config);
+            for packet in drained.packets {
+                let _ = ring.push(packet);
+            }
+            st.replay = ring;
+            st.replay_config = config;
+            true
+        } else {
+            false
+        };
+        let end_ms = st.replay.newest_pts_ms();
+        let clip = st.replay.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        let dir = home().join("replay-clips");
+        fs::create_dir_all(&dir).s()?;
+        let file_name = match name {
+            Some(name) => format!("{}.rcclip", sanitize_name(name)?),
+            None => format!("replay-{}.rcclip", now_ms()),
+        };
+        let path = dir.join(file_name);
+        write_clip(&path, &clip, duration_seconds, canvas, grown)?;
+        let mut receipt = clip_receipt(&clip, duration_seconds, canvas, grown);
+        receipt["saved"] = json!(path.display().to_string());
+        let detail = format!(
+            "path={} packets={} bytes={} duration_ms={} grown={grown}",
+            path.display(),
+            receipt["packet_count"],
+            receipt["byte_count"],
+            clip.duration_ms
+        );
+        self.log(&mut st, "replay_saved", &detail);
+        Ok(receipt)
+    }
+
+    fn export(&self) -> R<V> {
+        let bundle = {
+            let st = self.lock();
+            json!({
+                "format": "studio-export 1",
+                "exported_at_ms": now_ms(),
+                "scenes": scenes_json(&st.scenes),
+                "audio_tracks": audio_json(&st.audio),
+                "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
+                "replay": replay_json(&st),
+                "playbooks": playbooks_json(),
+            })
+        };
+        let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+        let dir = home().join("studio-exports");
+        fs::create_dir_all(&dir).s()?;
+        let path = dir.join(format!("studio-export-{}.json", now_ms()));
+        fs::write(&path, &text).s()?;
+        let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+        {
+            let mut st = self.lock();
+            self.log(
+                &mut st,
+                "studio_exported",
+                &format!("path={} sha256={sha}", path.display()),
+            );
+        }
+        Ok(json!({"exported": path.display().to_string(), "sha256": sha, "bytes": text.len()}))
+    }
+
+    fn run_playbook(&self, name: &str) -> R<V> {
+        let stem = name.strip_suffix(".md").unwrap_or(name);
+        let stem = sanitize_name(stem)?;
+        let path = playbook_dir().join(format!("{stem}.md"));
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("The playbook '{stem}' was not found: {e}"))?;
+        if text.len() > MAX_PLAYBOOK_BYTES {
+            return Err(format!("The playbook exceeds the {MAX_PLAYBOOK_BYTES}-byte bound"));
+        }
+        let playbook = Playbook::parse(&text).map_err(|e| e.to_string())?;
+        let (scene, running, codec) = {
+            let st = self.lock();
+            (
+                st.scenes
+                    .active_scene()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default(),
+                st.capture.is_some(),
+                st.profile.codec.clone(),
+            )
+        };
+        let mut variables = VariableTable::new();
+        let _ = variables.insert("scene", PlaybookValue::Str(scene));
+        let _ = variables.insert("capture.running", PlaybookValue::Bool(running));
+        let _ = variables.insert("encoder.codec", PlaybookValue::Str(codec));
+        let report = capture_playbooks::run(&playbook, &variables, self)
+            .map_err(|e| e.to_string())?;
+        let value = json!({
+            "playbook": report.playbook,
+            "triggers_fired": report.triggers_fired,
+            "actions_run": report.actions_run,
+            "failures": report.failures.iter().map(|f| json!({"line": f.line, "command": f.command, "error": f.error})).collect::<Vec<_>>(),
+        });
+        {
+            let mut st = self.lock();
+            self.log(
+                &mut st,
+                "playbook_ran",
+                &format!(
+                    "name={stem} actions={} triggers={} failures={}",
+                    report.actions_run,
+                    report.triggers_fired.len(),
+                    report.failures.len()
+                ),
+            );
+        }
+        Ok(value)
+    }
+
+    fn events(&self) -> V {
+        let st = self.lock();
+        json!({
+            "events": st.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+            "count": st.events.len(),
+            "next_seq": st.next_seq,
+        })
+    }
+
+    fn events_after(&self, after: Option<u64>, limit: Option<u64>) -> R<V> {
+        let st = self.lock();
+        let after = after.unwrap_or(0);
+        let limit = limit.unwrap_or(50).min(EVENT_HISTORY as u64) as usize;
+        let events: Vec<V> = st
+            .events
+            .iter()
+            .filter(|e| e.seq > after)
+            .take(limit)
+            .map(|e| e.to_json())
+            .collect();
+        Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
+    }
+
+    /// Run one studio command by name. The RPC dispatch surface and the
+    /// playbook runner share this router, so a playbook drives the product
+    /// exactly as a controller does.
+    fn command(&self, name: &str, arguments: &[(String, String)]) -> R<V> {
+        let find = |key: &str| {
+            arguments
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        let required = |key: &str| {
+            find(key)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("Provide {key}"))
+        };
+        let count = |key: &str| {
+            find(key)
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| format!("Provide {key}"))
+        };
+        match name {
+            "capture_start" => self.capture_start(find("name"), find("scene")),
+            "capture_stop" => self.capture_stop(),
+            "scene_switch" => self.scene_switch(required("scene")?),
+            "scene_new" => self.scene_new(
+                required("name")?,
+                find("width").and_then(|v| v.parse().ok()),
+                find("height").and_then(|v| v.parse().ok()),
+            ),
+            "source_switch" => self.source_switch(required("kind")?, find("id"), find("layer"), find("scene")),
+            "audio_mute" => {
+                let mute = match find("mute") {
+                    None => None,
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    Some(other) => {
+                        return Err(format!("The mute flag '{other}' is not true or false"))
+                    }
+                };
+                self.audio_mute(count("track")?, mute)
+            }
+            "audio_gain" => {
+                let gain = find("gain_db")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .ok_or("Provide gain_db")?;
+                self.audio_gain(count("track")?, gain)
+            }
+            "encode_profile" => self.encode_profile_select(required("codec")?, find("preference")),
+            "replay_save" => self.replay_save(
+                count("duration_seconds")?,
+                find("width").and_then(|v| v.parse().ok()),
+                find("height").and_then(|v| v.parse().ok()),
+                find("name"),
+            ),
+            "studio_export" => self.export(),
+            "studio_status" => self.status(),
+            "studio_events" => self.events_after(
+                find("after").and_then(|v| v.parse().ok()),
+                find("limit").and_then(|v| v.parse().ok()),
+            ),
+            other => Err(format!("The studio does not know the command '{other}'")),
+        }
+    }
+}
+
+impl ActionExecutor for Studio {
+    fn execute(&self, action: &Action, _variables: &VariableTable) -> Result<(), String> {
+        self.command(&action.command, &action.arguments).map(|_| ())
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub key: String,
@@ -96,6 +961,7 @@ struct Desktop {
     cfg: Mutex<Option<Config>>,
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     changed: Mutex<Option<Config>>,
+    studio: Studio,
 }
 impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
@@ -307,6 +1173,9 @@ impl App for Desktop {
             value
         }).collect())
     }
+    fn events(&self) -> V {
+        self.studio.events()
+    }
     fn tools(&self) -> Vec<V> {
         vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
@@ -321,7 +1190,20 @@ impl App for Desktop {
  tool("set_configuration","Change encoding preferences while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device?:cpu|cuda:0|cuda:1"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
- tool("probe_worker","Negotiate capabilities with the paired worker now.","")
+ tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
+ tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count.",""),
+ tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
+ tool("capture_stop","Stop the running capture and report what it produced.",""),
+ tool("scene_switch","Make a scene live by name or by 0-based index.","scene"),
+ tool("scene_new","Create a scene and make it live. Width and height are even pixels between 16 and 8192; omit both to reuse the live canvas.","name width?:n height?:n"),
+ tool("source_switch","Add a full-canvas layer reading one source kind on top of a scene, making it the live picture.","kind:screen|window|camera|microphone|media|sdi|color id? layer? scene?"),
+ tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
+ tool("audio_gain","Set one audio track's gain in decibels, a number between -60 and 24.","track:n gain_db"),
+ tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
+ tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
+ tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
+ tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
  ]
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -480,6 +1362,44 @@ impl App for Desktop {
                 }
                 self.start(j, c, approved)
             }
+            "studio_status" => self.studio.status(),
+            "capture_start" => self.studio.capture_start(
+                x["name"].as_str().filter(|v| !v.is_empty()),
+                x["scene"].as_str().filter(|v| !v.is_empty()),
+            ),
+            "capture_stop" => self.studio.capture_stop(),
+            "scene_switch" => self.studio.scene_switch(field(x, "scene")?),
+            "scene_new" => self.studio.scene_new(
+                field(x, "name")?,
+                x["width"].as_u64(),
+                x["height"].as_u64(),
+            ),
+            "source_switch" => self.studio.source_switch(
+                field(x, "kind")?,
+                x["id"].as_str().filter(|v| !v.is_empty()),
+                x["layer"].as_str().filter(|v| !v.is_empty()),
+                x["scene"].as_str().filter(|v| !v.is_empty()),
+            ),
+            "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
+            "audio_gain" => {
+                let gain = x["gain_db"]
+                    .as_str()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .ok_or("Provide the track gain")?;
+                self.studio.audio_gain(number(x, "track")?, gain)
+            }
+            "encode_profile" => self
+                .studio
+                .encode_profile_select(field(x, "codec")?, x["preference"].as_str()),
+            "replay_save" => self.studio.replay_save(
+                number(x, "duration_seconds")?,
+                x["width"].as_u64(),
+                x["height"].as_u64(),
+                x["name"].as_str().filter(|v| !v.is_empty()),
+            ),
+            "studio_export" => self.studio.export(),
+            "playbook_run" => self.studio.run_playbook(field(x, "name")?),
+            "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
             _ => Err("Unknown action".into()),
         }
     }

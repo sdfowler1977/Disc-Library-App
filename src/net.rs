@@ -26,6 +26,7 @@ impl<T, E: std::fmt::Display> Io<T> for Result<T, E> {
 }
 pub const CHUNK: usize = 4 * 1024 * 1024;
 const QUEUE: &str = "movie://queue";
+const EVENTS: &str = "studio://events";
 const DNS: &str = "_disc-library._tcp.local.";
 pub const VERSION: &str = "2025-11-25";
 static IO: Mutex<()> = Mutex::new(());
@@ -113,6 +114,11 @@ pub trait App: Send + Sync + 'static {
     fn tools(&self) -> Vec<V>;
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
+    /// The structured event log of the app's live surfaces. An app without
+    /// one answers Null and the event resource stays quiet.
+    fn events(&self) -> V {
+        V::Null
+    }
 }
 fn catalog(a: &dyn App) -> Vec<V> {
     let mut t=vec![
@@ -261,7 +267,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     match k {
         "get_capabilities" => Ok(
-            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
@@ -328,18 +334,26 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Some(v @ ("2025-03-26" | "2025-06-18")) => v,
                 _ => VERSION,
             };
-            json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download."})
+            json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":catalog(a)}),
         "resources/list" => {
-            json!({"resources":[{"uri":QUEUE,"name":"Movie queue","mimeType":"application/json"}]})
+            json!({"resources":[
+                {"uri":QUEUE,"name":"Movie queue","mimeType":"application/json"},
+                {"uri":EVENTS,"name":"Studio events","mimeType":"application/json"}
+            ]})
         }
         "resources/templates/list" => json!({"resourceTemplates":[]}),
         "resources/read" if p["uri"] == QUEUE => {
             json!({"contents":[{"uri":QUEUE,"mimeType":"application/json","text":a.queue().to_string()}]})
         }
-        "resources/subscribe" | "resources/unsubscribe" if p["uri"] == QUEUE => json!({}),
+        "resources/read" if p["uri"] == EVENTS => {
+            json!({"contents":[{"uri":EVENTS,"mimeType":"application/json","text":a.events().to_string()}]})
+        }
+        "resources/subscribe" | "resources/unsubscribe"
+            if p["uri"] == QUEUE || p["uri"] == EVENTS =>
+            json!({}),
         "tools/call" => {
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
             match command(a, p["name"].as_str().unwrap_or(""), &args) {
@@ -462,24 +476,44 @@ fn serve(
             uid(get("mcp-session-id"))?.to_string()
         };
         if method == "DELETE" {
-            subscriptions.lock().unwrap().remove(&sid);
+            let prefix = format!("{sid}\u{1}");
+            subscriptions.lock().unwrap().retain(|k| !k.starts_with(&prefix));
             return reply(&mut s, "204 No Content", "", b"");
         }
         if method == "GET" && get("accept").contains("text/event-stream") {
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n: connected\n\n").s()?;
-            let mut prev = V::Null;
+            let qkey = format!("{sid}\u{1}{QUEUE}");
+            let ekey = format!("{sid}\u{1}{EVENTS}");
+            let mut prev_queue = V::Null;
+            let mut prev_events = V::Null;
             let mut count = 0;
             while live.load(Relaxed) {
-                let subscribed = subscriptions.lock().unwrap().contains(&sid);
-                let now = if subscribed { a.queue() } else { V::Null };
-                if !subscribed {
-                    prev = V::Null
+                let (sub_queue, sub_events) = {
+                    let subs = subscriptions.lock().unwrap();
+                    (subs.contains(&qkey), subs.contains(&ekey))
+                };
+                let now_queue = if sub_queue { a.queue() } else { V::Null };
+                let now_events = if sub_events { a.events() } else { V::Null };
+                if !sub_queue {
+                    prev_queue = V::Null
                 }
-                if subscribed && now != prev {
+                if !sub_events {
+                    prev_events = V::Null
+                }
+                let mut sent = false;
+                if sub_queue && now_queue != prev_queue {
                     let msg = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":QUEUE}});
                     write!(s, "event: message\ndata: {msg}\n\n").s()?;
-                    prev = now;
-                } else if count % 20 == 0 {
+                    prev_queue = now_queue;
+                    sent = true;
+                }
+                if sub_events && now_events != prev_events {
+                    let msg = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":EVENTS}});
+                    write!(s, "event: message\ndata: {msg}\n\n").s()?;
+                    prev_events = now_events;
+                    sent = true;
+                }
+                if !sent && count % 20 == 0 {
                     s.write_all(b": heartbeat\n\n").s()?
                 }
                 count += 1;
@@ -508,17 +542,20 @@ fn serve(
         if call["method"] == "initialize" {
             reply_headers.push_str(&format!("Mcp-Session-Id: {}\r\n", random()))
         }
-        if call["params"]["uri"] == QUEUE && call["jsonrpc"] == "2.0" {
+        if (call["params"]["uri"] == QUEUE || call["params"]["uri"] == EVENTS)
+            && call["jsonrpc"] == "2.0"
+        {
+            let uri = call["params"]["uri"].as_str().unwrap_or(QUEUE);
             match call["method"].as_str() {
                 Some("resources/subscribe") => {
                     let mut subs = subscriptions.lock().unwrap();
                     if subs.len() > 1024 {
                         return reply(&mut s, "429 Too Many Requests", "", b"Too many subscribers");
                     }
-                    subs.insert(sid);
+                    subs.insert(format!("{sid}\u{1}{uri}"));
                 }
                 Some("resources/unsubscribe") => {
-                    subscriptions.lock().unwrap().remove(&sid);
+                    subscriptions.lock().unwrap().remove(&format!("{sid}\u{1}{uri}"));
                 }
                 _ => {}
             }

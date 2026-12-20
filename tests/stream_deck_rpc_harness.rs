@@ -1,0 +1,607 @@
+//! The Stream Deck RPC harness.
+//!
+//! Drives the Studio RPC surface of the `--serve` mode against a spawned
+//! server, exactly as the external Stream Deck plugin spec under
+//! integrations/stream-deck-plugin describes: the handshake, the tool and
+//! resource catalogs, the capture start and stop paths, scene and source
+//! switching, the audio mixer, the encode profile, replay saves from 30
+//! seconds up past an hour with canvas resize, the export digest, a playbook
+//! run, the structured event stream and the auth rejection.
+//!
+//! The capture paths stay platform-honest: the studio spawns its worker
+//! either way, and a platform without a video encoder reports the reason
+//! when the capture stops instead of pretending to have recorded.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{json, Value as V};
+use sha2::{Digest, Sha256};
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh data folder inside the target directory, named by a counter so
+/// two runs never collide.
+fn scratch(label: &str) -> PathBuf {
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("stream-deck-harness-scratch")
+        .join(format!("{label}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&path).expect("the scratch folder is created");
+    path
+}
+
+/// The settings file the server reads at start: line-based, and the tenth
+/// line is the MCP switch this harness turns on.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+/// One free loopback port, taken and released for the server to bind.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener.local_addr().expect("the port is reported").port()
+}
+
+/// The spawned server, its address, its bearer key and its data folder.
+struct Harness {
+    port: u16,
+    key: String,
+    data: PathBuf,
+    child: Child,
+}
+
+impl Harness {
+    fn start(label: &str) -> Harness {
+        let data = scratch(label);
+        seed_settings(&data);
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", &data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("harness-v2.key"))
+            .expect("the bearer key exists once the server starts");
+        let key = key.trim().to_string();
+        assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        Harness { port, key, data, child }
+    }
+
+    fn post(&self, auth: bool, body: &V) -> (u16, V) {
+        self.raw(auth, "POST", "/mcp", "", body.to_string().as_bytes())
+    }
+
+    /// One request to the server, answered with a complete response body.
+    /// A reply without a body, such as the 202 to a notification, parses to
+    /// Null.
+    fn raw(&self, auth: bool, verb: &str, path: &str, headers: &str, body: &[u8]) -> (u16, V) {
+        let (status, _heads, raw) =
+            self.round_trip(auth, verb, path, headers, body, Some(Duration::from_secs(20)));
+        if raw.is_empty() {
+            return (status, V::Null);
+        }
+        let value: V = serde_json::from_slice(&raw).unwrap_or_else(|e| {
+            panic!("the response parses: {e}: {}", String::from_utf8_lossy(&raw))
+        });
+        (status, value)
+    }
+
+    fn round_trip(
+        &self,
+        auth: bool,
+        verb: &str,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> (u16, Vec<String>, Vec<u8>) {
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        if let Some(t) = timeout {
+            stream.set_read_timeout(Some(t)).expect("the read timeout is set");
+        }
+        let auth_header = if auth {
+            format!("Authorization: Bearer {}\r\n", self.key)
+        } else {
+            String::new()
+        };
+        let head = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_header}{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request is sent");
+        stream.write_all(body).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let head_text = String::from_utf8_lossy(&raw[..split]).to_string();
+        let body = raw[split + 4..].to_vec();
+        let status = head_text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let heads = head_text.lines().skip(1).map(str::to_string).collect();
+        (status, heads, body)
+    }
+
+    /// One tools/call, answered with its MCP result object.
+    fn call(&self, name: &str, args: V) -> V {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let (status, value) = self.post(true, &body);
+        assert_eq!(status, 200, "the {name} call is answered with 200");
+        assert_eq!(value["jsonrpc"], "2.0");
+        let result = value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {name} call returns a result: {value}"));
+        result.clone()
+    }
+
+    /// One tools/call that must succeed, answered with its structured content.
+    fn ok(&self, name: &str, args: V) -> V {
+        let result = self.call(name, args);
+        assert_ne!(
+            result["isError"],
+            json!(true),
+            "the {name} call succeeds: {}",
+            result["content"][0]["text"]
+        );
+        result["structuredContent"].clone()
+    }
+
+    /// One tools/call that must fail, answered with its error text.
+    fn fails(&self, name: &str, args: V) -> String {
+        let result = self.call(name, args);
+        assert_eq!(result["isError"], json!(true), "the {name} call fails");
+        result["content"][0]["text"].as_str().unwrap_or("").to_string()
+    }
+
+    /// The structured event stream: subscribe, open the stream, read one
+    /// notification.
+    fn sse(&self, subscribe: bool) -> TcpStream {
+        if subscribe {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"studio://events"}});
+            let (status, _) = self.post(true, &body);
+            assert_eq!(status, 200, "the subscription is accepted");
+        }
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream.set_read_timeout(Some(Duration::from_secs(15))).expect("the timeout is set");
+        let head = format!(
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            self.port, self.key
+        );
+        stream.write_all(head.as_bytes()).expect("the stream opens");
+        stream
+    }
+
+    /// Read one event-stream frame that carries data, skipping the connect
+    /// preamble and the heartbeats.
+    fn read_sse_data(stream: &mut TcpStream) -> V {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).expect("the event stream stays open");
+            if n == 0 {
+                panic!("the event stream closed before a notification arrived");
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\n\n") {
+                let frame = String::from_utf8_lossy(&buf).to_string();
+                buf.clear();
+                if let Some(line) = frame.lines().find(|l| l.starts_with("data: ")) {
+                    let text = line.strip_prefix("data: ").expect("the prefix is known");
+                    return serde_json::from_str(text).expect("the frame carries JSON");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.data);
+    }
+}
+
+/// The receipt header of a saved clip file, and the packet walk that proves
+/// the file matches its receipt.
+fn verify_clip_file(path: &Path, receipt: &V) {
+    let bytes = fs::read(path).expect("the clip file exists");
+    let len =
+        u32::from_le_bytes(bytes[..4].try_into().expect("the header is four bytes")) as usize;
+    assert!(4 + len <= bytes.len(), "the header fits the file");
+    let header: V =
+        serde_json::from_slice(&bytes[4..4 + len]).expect("the receipt header parses");
+    assert_eq!(header["format"], "rcclip 1");
+    assert_eq!(header["requested_duration_seconds"], receipt["requested_duration_seconds"]);
+    assert_eq!(header["canvas_width"], receipt["canvas_width"]);
+    assert_eq!(header["canvas_height"], receipt["canvas_height"]);
+    assert_eq!(header["retention_grown"], receipt["retention_grown"]);
+    assert_eq!(header["packet_count"], receipt["packet_count"]);
+    assert_eq!(header["byte_count"], receipt["byte_count"]);
+    // Walk the packet region: every record is kind, timestamp, length, bytes.
+    let mut off = 4 + len;
+    let mut packets = 0u64;
+    let mut body = 0u64;
+    while off < bytes.len() {
+        assert!(off + 13 <= bytes.len(), "a packet header fits");
+        let blen = u32::from_le_bytes(bytes[off + 9..off + 13].try_into().expect("four bytes"))
+            as usize;
+        assert!(off + 13 + blen <= bytes.len(), "the packet body fits");
+        off += 13 + blen;
+        packets += 1;
+        body += blen as u64;
+    }
+    assert_eq!(off, bytes.len(), "the file ends on a record boundary");
+    assert_eq!(packets, header["packet_count"].as_u64().expect("a count"));
+    assert_eq!(body, header["byte_count"].as_u64().expect("a count"));
+}
+
+#[test]
+fn stream_deck_rpc_harness() {
+    let server = Harness::start("stream-deck");
+
+    // -- The handshake and the catalogs -----------------------------------
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"stream-deck-harness","version":"1.0"},"capabilities":{}}});
+    let (status, value) = server.post(true, &init);
+    assert_eq!(status, 200, "the handshake is answered");
+    let result = value["result"].clone();
+    assert_eq!(result["protocolVersion"], "2025-11-25");
+    assert!(result["capabilities"]["resources"]["subscribe"] == json!(true));
+
+    let (status, _value) = server.post(true, &json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    assert_eq!(status, 202, "the notification is accepted without a reply");
+
+    let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert_eq!(status, 200);
+    let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
+    // The thirteen shared tools, the fourteen product tools and the thirteen
+    // studio tools, all served side by side.
+    assert_eq!(tools.len(), 40, "the catalog carries every tool");
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for expected in [
+        "get_capabilities",
+        "begin_upload",
+        "upload_video",
+        "finish_upload",
+        "download_video",
+        "validate_output",
+        "list_jobs",
+        "get_job_status",
+        "pause_job",
+        "resume_job",
+        "cancel_job",
+        "list_upscalers",
+        "get_movie_info",
+        "movie_queue",
+        "list_drives",
+        "scan_disc",
+        "start_conversion",
+        "request_upscale",
+        "disc_programs",
+        "review_job",
+        "dvd_recovery_info",
+        "disc_reliability",
+        "get_configuration",
+        "set_configuration",
+        "discover_services",
+        "plan_dvd_restoration",
+        "probe_worker",
+        "studio_status",
+        "capture_start",
+        "capture_stop",
+        "scene_switch",
+        "scene_new",
+        "source_switch",
+        "audio_mute",
+        "audio_gain",
+        "encode_profile",
+        "replay_save",
+        "studio_export",
+        "playbook_run",
+        "studio_events",
+    ] {
+        assert!(names.contains(&expected), "the {expected} tool is served");
+    }
+
+    let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}));
+    assert_eq!(status, 200);
+    let resources = value["result"]["resources"].as_array().expect("the resource list").clone();
+    let uris: Vec<&str> = resources.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert!(uris.contains(&"movie://queue"));
+    assert!(uris.contains(&"studio://events"));
+
+    // -- The auth boundary --------------------------------------------------
+    let body = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"studio_status","arguments":{}}});
+    let payload = body.to_string();
+    let (status, _heads, raw) = server.round_trip(false, "POST", "/mcp", "", payload.as_bytes(), None);
+    assert_eq!(status, 403, "a request without the bearer secret is refused");
+    assert_eq!(raw, b"Access denied".to_vec());
+    let (status, _value) = server.post(true, &json!({"jsonrpc":"2.0","id":5,"method":"ping"}));
+    assert_eq!(status, 200, "the ping is answered");
+
+    // -- The studio status ---------------------------------------------------
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], json!(false));
+    assert_eq!(status["scene"]["count"], json!(1));
+    assert_eq!(status["scene"]["name"], "Untitled");
+    assert_eq!(status["scene"]["scenes"][0]["width"], json!(1920));
+    assert_eq!(status["scene"]["scenes"][0]["height"], json!(1080));
+    assert_eq!(status["audio_tracks"].as_array().expect("the mixer").len(), 8);
+    assert_eq!(
+        status["audio_tracks"][0],
+        json!({"track":1,"muted":false,"gain_db":0.0})
+    );
+    assert_eq!(status["encoder"], json!({"codec":"h264","preference":"auto"}));
+    assert_eq!(status["replay"]["retention_ms"], json!(30000));
+    assert_eq!(status["replay"]["packet_count"], json!(0));
+    assert_eq!(status["events"]["count"], json!(0));
+
+    // The product tools still answer beside the studio tools.
+    let caps = server.ok("get_capabilities", json!({}));
+    assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
+    assert!(caps["tools"].as_array().expect("the tools").len() == 40);
+    let queue = server.ok("movie_queue", json!({}));
+    let _ = queue;
+    let jobs = server.ok("list_jobs", json!({"limit":5}));
+    assert_eq!(jobs["total"], json!(0));
+
+    // -- The encode profile --------------------------------------------------
+    let profile = server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
+    assert_eq!(profile, json!({"codec":"hevc","preference":"software"}));
+    let stored = fs::read_to_string(server.data.join("capture-profile")).expect("the profile is stored");
+    assert_eq!(stored.trim(), "hevc software");
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["encoder"], json!({"codec":"hevc","preference":"software"}));
+    // The preference survives a codec-only selection.
+    let profile = server.ok("encode_profile", json!({"codec":"av1"}));
+    assert_eq!(profile, json!({"codec":"av1","preference":"software"}));
+    assert!(server.fails("encode_profile", json!({"codec":"x265"})).contains("codec"));
+    assert!(server.fails("encode_profile", json!({"codec":"av1","preference":"quantum"})).contains("preference"));
+    server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
+
+    // -- The audio mixer ------------------------------------------------------
+    let muted = server.ok("audio_mute", json!({"track":1}));
+    assert_eq!(muted, json!({"track":1,"muted":true,"gain_db":0.0}));
+    let gain = server.ok("audio_gain", json!({"track":1,"gain_db":"-3"}));
+    assert_eq!(gain["gain_db"].as_f64(), Some(-3.0));
+    assert_eq!(gain["muted"], json!(true));
+    let unmuted = server.ok("audio_mute", json!({"track":1,"mute":false}));
+    assert_eq!(unmuted["muted"], json!(false));
+    assert!(server.fails("audio_gain", json!({"track":1,"gain_db":"30"})).contains("decibels"));
+    assert!(server.fails("audio_gain", json!({"track":1,"gain_db":"-61"})).contains("decibels"));
+    assert!(server.fails("audio_mute", json!({"track":9})).contains("8"));
+    assert!(server.fails("audio_mute", json!({"track":0})).contains("numbered from 1"));
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["audio_tracks"][0]["muted"], json!(false));
+    assert_eq!(status["audio_tracks"][0]["gain_db"].as_f64(), Some(-3.0));
+
+    // -- Scenes and sources ----------------------------------------------------
+    let scene = server.ok("scene_new", json!({"name":"harness","width":1280,"height":720}));
+    assert_eq!(scene, json!({"active":1,"name":"harness","width":1280,"height":720}));
+    let switched = server.ok("scene_switch", json!({"scene":"Untitled"}));
+    assert_eq!(switched, json!({"active":0,"name":"Untitled","count":2}));
+    let by_index = server.ok("scene_switch", json!({"scene":"1"}));
+    assert_eq!(by_index["name"], "harness");
+    assert!(server.fails("scene_switch", json!({"scene":"9"})).contains("2 scenes"));
+    assert!(server.fails("scene_switch", json!({"scene":"nope"})).contains("does not exist"));
+    assert!(server.fails("scene_new", json!({"name":"odd","width":1281,"height":720})).contains("even"));
+    assert!(server.fails("scene_new", json!({"name":"half","width":1280})).contains("both"));
+    assert!(server.fails("scene_new", json!({"name":"bad name"})).contains("letters"));
+    assert!(server.fails("scene_new", json!({"name":"harness"})).contains("already exists"));
+    let reused = server.ok("scene_new", json!({"name":"canvas-reuse"}));
+    assert_eq!(reused["width"], json!(1280), "a new scene reuses the live canvas");
+    server.ok("scene_switch", json!({"scene":"Untitled"}));
+
+    let before = server.ok("studio_status", json!({}));
+    let layers_before = before["scene"]["scenes"][0]["layers"].as_array().expect("the layers").len();
+    let source = server.ok("source_switch", json!({"kind":"media"}));
+    assert_eq!(source["scene"], "Untitled");
+    let layers_after = source["layers"].as_array().expect("the layers");
+    assert_eq!(layers_after.len(), layers_before + 1);
+    assert_eq!(layers_after[layers_after.len() - 1], json!({"name":"media","source":"media","kind":"media"}));
+    let named = server.ok("source_switch", json!({"kind":"color","id":"c1","layer":"backdrop"}));
+    assert_eq!(named["layers"].as_array().expect("the layers").last().unwrap(), &json!({"name":"backdrop","source":"c1","kind":"color"}));
+    assert!(server.fails("source_switch", json!({"kind":"hologram"})).contains("kind"));
+    assert!(server.fails("source_switch", json!({"kind":"media","scene":"nope"})).contains("does not exist"));
+
+    // -- The capture paths ------------------------------------------------------
+    let started = server.ok("capture_start", json!({"name":"harness-cap"}));
+    assert_eq!(started["running"], json!(true));
+    assert_eq!(started["name"], "harness-cap");
+    assert_eq!(started["mode"], "Studio");
+    assert!(server.fails("capture_start", json!({})).contains("already"));
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], json!(true));
+    assert_eq!(status["capture"]["name"], "harness-cap");
+    let stopped = server.call("capture_stop", json!({}));
+    if stopped["isError"] == json!(true) {
+        // This platform has no video encoder; the stop report carries the
+        // reason and the studio stops honestly.
+        let text = stopped["content"][0]["text"].as_str().expect("the error text");
+        assert!(!text.is_empty());
+    } else {
+        assert_eq!(stopped["structuredContent"]["stopped"], json!(true));
+        assert_eq!(stopped["structuredContent"]["name"], "harness-cap");
+    }
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], json!(false));
+    assert!(server.fails("capture_stop", json!({})).contains("No capture"));
+
+    // -- The playbook -----------------------------------------------------------
+    let playbook = "\
+# Harness playbook
+
+A playbook the Stream Deck harness runs against the studio.
+
+| Variable | Value |
+| --- | --- |
+| scene | living-room |
+
+```trigger
+name: harness-trigger
+when: true
+```
+
+```action
+scene_switch scene=\"{scene}\"
+audio_gain track=2 gain_db=\"-6\"
+```
+";
+    fs::create_dir_all(server.data.join("capture-playbooks")).expect("the playbooks folder");
+    fs::write(server.data.join("capture-playbooks").join("harness.md"), playbook)
+        .expect("the playbook is written");
+    let status = server.ok("studio_status", json!({}));
+    let playbooks: Vec<&str> = status["playbooks"]
+        .as_array()
+        .expect("the playbook list")
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(playbooks.contains(&"harness.md"), "the playbook is listed");
+    let report = server.ok("playbook_run", json!({"name":"harness"}));
+    assert_eq!(report["playbook"], "Harness playbook");
+    assert_eq!(report["triggers_fired"], json!(["harness-trigger"]));
+    assert_eq!(report["actions_run"], json!(2));
+    assert_eq!(report["failures"], json!([]));
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["audio_tracks"][1]["gain_db"].as_f64(), Some(-6.0));
+    assert!(server.fails("playbook_run", json!({"name":"missing"})).contains("not found"));
+
+    // -- The replay saves ---------------------------------------------------------
+    assert!(server.fails("replay_save", json!({"duration_seconds":29})).contains("at least 30"));
+    assert!(server.fails("replay_save", json!({"duration_seconds":86401})).contains("at most"));
+    assert!(server.fails("replay_save", json!({"duration_seconds":60,"width":1921,"height":1080})).contains("even"));
+    assert!(server.fails("replay_save", json!({"duration_seconds":60,"width":1920})).contains("both"));
+    assert!(server.fails("replay_save", json!({"duration_seconds":60,"name":"../escape"})).contains("letters"));
+
+    // The first long press grows the ring window from 30 seconds to an hour.
+    let clip = server.ok("replay_save", json!({"duration_seconds":3600,"width":1920,"height":1080,"name":"harness-clip"}));
+    assert_eq!(clip["format"], "rcclip 1");
+    assert_eq!(clip["requested_duration_seconds"], json!(3600));
+    assert_eq!(clip["canvas_width"], json!(1920));
+    assert_eq!(clip["canvas_height"], json!(1080));
+    assert_eq!(clip["retention_grown"], json!(true));
+    assert_eq!(clip["packet_count"], json!(0), "an empty ring saves an empty clip");
+    let path = Path::new(clip["saved"].as_str().expect("the clip path"));
+    assert_eq!(path.file_name().unwrap().to_str().unwrap(), "harness-clip.rcclip");
+    verify_clip_file(path, &clip);
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["replay"]["retention_ms"], json!(3600000));
+
+    // An hour and a half grows the window further; a short clip does not.
+    let long = server.ok("replay_save", json!({"duration_seconds":5400}));
+    assert_eq!(long["requested_duration_seconds"], json!(5400));
+    assert_eq!(long["retention_grown"], json!(true));
+    assert_eq!(long["canvas_width"], json!(null), "an unnamed canvas keeps the studio canvas");
+    verify_clip_file(Path::new(long["saved"].as_str().expect("the clip path")), &long);
+    let short = server.ok("replay_save", json!({"duration_seconds":60}));
+    assert_eq!(short["requested_duration_seconds"], json!(60));
+    assert_eq!(short["retention_grown"], json!(false));
+    verify_clip_file(Path::new(short["saved"].as_str().expect("the clip path")), &short);
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["replay"]["retention_ms"], json!(5400000));
+
+    // -- The export ---------------------------------------------------------------
+    let export = server.ok("studio_export", json!({}));
+    let export_path = Path::new(export["exported"].as_str().expect("the export path"));
+    let bytes = fs::read(export_path).expect("the export file exists");
+    assert_eq!(bytes.len(), export["bytes"].as_u64().expect("the byte count") as usize);
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(digest, export["sha256"].as_str().expect("the digest"));
+    let bundle: V = serde_json::from_slice(&bytes).expect("the export parses");
+    assert_eq!(bundle["format"], "studio-export 1");
+    assert_eq!(bundle["encoder"], json!({"codec":"hevc","preference":"software"}));
+    assert_eq!(bundle["replay"]["retention_ms"], json!(5400000));
+    let exported_playbooks: Vec<&str> = bundle["playbooks"]
+        .as_array()
+        .expect("the playbook list")
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(exported_playbooks.contains(&"harness.md"));
+
+    // -- The event log ---------------------------------------------------------------
+    let events = server.ok("studio_events", json!({}));
+    let list = events["events"].as_array().expect("the events").clone();
+    assert!(list.len() >= 10, "every command is logged: {}", list.len());
+    let kinds: Vec<&str> = list.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for expected in [
+        "capture_started",
+        "capture_stopped",
+        "scene_created",
+        "scene_switched",
+        "source_switched",
+        "audio_track_changed",
+        "encode_profile_selected",
+        "replay_saved",
+        "studio_exported",
+        "playbook_ran",
+    ] {
+        assert!(kinds.contains(&expected), "the {expected} event is logged");
+    }
+    let mut last = 0;
+    for event in &list {
+        let seq = event["seq"].as_u64().expect("the sequence number");
+        assert!(seq > last, "the sequence numbers never repeat or go back");
+        last = seq;
+    }
+    let after = server.ok("studio_events", json!({"after":last}));
+    assert_eq!(after["events"].as_array().expect("the events").len(), 0);
+    let limited = server.ok("studio_events", json!({"limit":3}));
+    assert!(limited["events"].as_array().expect("the events").len() <= 3);
+
+    // The resource read carries the same log.
+    let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"studio://events"}}));
+    assert_eq!(status, 200);
+    let text = value["result"]["contents"][0]["text"].as_str().expect("the resource text");
+    let resource: V = serde_json::from_str(text).expect("the resource parses");
+    assert_eq!(resource["count"], events["count"]);
+
+    // -- The event stream --------------------------------------------------------------
+    let mut stream = server.sse(true);
+    let first = Harness::read_sse_data(&mut stream);
+    assert_eq!(first["method"], "notifications/resources/updated");
+    assert_eq!(first["params"]["uri"], "studio://events");
+    // A new command changes the log, and the stream reports the change.
+    server.ok("audio_mute", json!({"track":4,"mute":true}));
+    let second = Harness::read_sse_data(&mut stream);
+    assert_eq!(second["method"], "notifications/resources/updated");
+    assert_eq!(second["params"]["uri"], "studio://events");
+    let body = json!({"jsonrpc":"2.0","id":7,"method":"resources/unsubscribe","params":{"uri":"studio://events"}});
+    let (status, _) = server.post(true, &body);
+    assert_eq!(status, 200, "the unsubscription is accepted");
+    drop(stream);
+}
