@@ -138,8 +138,12 @@ pub fn tooltip_lines(sources: &str, source: &OverrideSource) -> Vec<String> {
     lines
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExtraSettings {
+    pub accelerator: String,
+    pub accelerator_tile: usize,
+    pub accelerator_halo: usize,
+    pub accelerator_budget_ms: f64,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
     pub data_dir: String,
     // Row 51: Media encoder path (DISC_FFMPEG / DVD engines.txt)
@@ -251,6 +255,10 @@ pub struct ExtraSettings {
 impl Default for ExtraSettings {
     fn default() -> Self {
         Self {
+            accelerator: "auto".into(),
+            accelerator_tile: 256,
+            accelerator_halo: 16,
+            accelerator_budget_ms: 16.667,
             data_dir: String::new(),
             ffmpeg_path: String::new(),
             vlc_path: String::new(),
@@ -315,6 +323,10 @@ impl ExtraSettings {
             };
             let v = v.trim();
             match k.trim() {
+                "adv.accelerator" => self.accelerator = v.to_owned(),
+                "adv.accelerator_tile" => self.accelerator_tile = v.parse().unwrap_or(256),
+                "adv.accelerator_halo" => self.accelerator_halo = v.parse().unwrap_or(16),
+                "adv.accelerator_budget_ms" => self.accelerator_budget_ms = v.parse().unwrap_or(16.667),
                 "adv.data_dir" => self.data_dir = v.to_owned(),
                 "adv.ffmpeg_path" => self.ffmpeg_path = v.to_owned(),
                 "adv.vlc_path" => self.vlc_path = v.to_owned(),
@@ -385,6 +397,10 @@ impl ExtraSettings {
             }
         }
         push_str(&mut out, "adv.data_dir", &self.data_dir);
+        if self.accelerator != "auto" { out.push_str(&format!("adv.accelerator={}\n", self.accelerator)); }
+        if self.accelerator_tile != 256 { out.push_str(&format!("adv.accelerator_tile={}\n", self.accelerator_tile)); }
+        if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
+        if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
         push_str(&mut out, "adv.ffprobe_path", &self.ffprobe_path);
@@ -672,7 +688,6 @@ fn engines_value(lines: &[String], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-#[allow(dead_code)]
 fn read_engines_file(key: &str) -> Option<String> {
     let exe = env::current_exe().ok()?;
     let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
@@ -684,7 +699,6 @@ fn read_engines_file(key: &str) -> Option<String> {
 
 /// Load the persisted advanced settings the same way queue::Config::load does,
 /// for binaries (disc-node) that share overrides but do not declare the queue module.
-#[allow(dead_code)]
 pub fn load_extra_settings() -> ExtraSettings {
     let mut seed = ExtraSettings::default();
     if env::var_os("DISC_LIBRARY_DATA").is_none() {
@@ -697,6 +711,23 @@ pub fn load_extra_settings() -> ExtraSettings {
     let mut ex = ExtraSettings::default();
     ex.load_from_lines(s.lines().skip(16));
     ex
+}
+
+/// Saved accelerator policy shared by the UI and the headless engine.
+pub fn accelerator_options() -> (String, usize, usize, f64) {
+    let saved = load_extra_settings();
+    let accelerator = if matches!(saved.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+        saved.accelerator
+    } else {
+        "auto".into()
+    };
+    let tile = if saved.accelerator_tile > 0 { saved.accelerator_tile } else { 256 };
+    let budget_ms = if saved.accelerator_budget_ms.is_finite() && saved.accelerator_budget_ms > 0.0 {
+        saved.accelerator_budget_ms
+    } else {
+        16.667
+    };
+    (accelerator, tile, saved.accelerator_halo, budget_ms)
 }
 
 /// The data directory that holds the unified settings file, resolved the way
@@ -1384,6 +1415,10 @@ mod tests {
         assert_eq!(def.serialize_lines(), "");
 
         let full = ExtraSettings {
+            accelerator: "npu".into(),
+            accelerator_tile: 128,
+            accelerator_halo: 8,
+            accelerator_budget_ms: 12.5,
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
             vlc_path: "C:\\tools\\reader.exe".into(),
@@ -1562,6 +1597,10 @@ mod tests {
         clear_cli_overrides();
         let tmp = env::temp_dir().join("dl103_test_home");
         let extra = ExtraSettings {
+            accelerator: "gpu".into(),
+            accelerator_tile: 256,
+            accelerator_halo: 16,
+            accelerator_budget_ms: 16.667,
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),
             vlc_path: "C:\\gui\\reader.exe".into(),

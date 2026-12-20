@@ -1,12 +1,35 @@
 // The Settings tab: Live Config moved off the main page into its own tab.
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
+    fn start_settings_accelerator_probe(&mut self) {
+        if !cfg!(all(windows, target_arch = "aarch64")) {
+            return;
+        }
+        let requested = crate::accelerator::options().accelerator;
+        let status = crate::dazzle_viewport::accelerator_status();
+        let pending_compute = status.get("reason").and_then(|v| v.as_str())
+            .is_some_and(|reason| reason.contains("probe pending"));
+        let pending_dsp = requested == "dsp" && status.get("unsigned").is_none_or(serde_json::Value::is_null);
+        if (pending_compute || pending_dsp) && self.accel_probe_started.insert(requested.clone()) {
+            std::thread::spawn(move || {
+                if requested == "dsp" {
+                    let _ = crate::accelerator::probe();
+                } else {
+                    let _ = crate::accelerator::hardware_selected();
+                }
+            });
+        }
+    }
     fn draw_settings_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.start_settings_accelerator_probe();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
             let a = self.cfg.data();
             let b = self.edit.data();
-            a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
+            let left: Vec<_> = a.lines().collect();
+            let right: Vec<_> = b.lines().collect();
+            left.iter().zip(&right).filter(|(x, y)| x != y).count()
+                + left.len().max(right.len()) - left.len().min(right.len())
         };
         let top = 118;
         let bottom = h - 56;
@@ -119,6 +142,19 @@ impl App {
                 0
             },
         );
+        c.txt(x, top + 294, sw, "Picture accelerator", 15, true, WHITE);
+        let requested = self.edit.extra.accelerator.clone();
+        let choices = crate::dazzle_catalog_widgets::accelerator_choices();
+        for (i, value) in choices.iter().enumerate() {
+            let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
+            self.btn(c, x + i as i32 * 94, top + 324, 88, 36,
+                &format!("accel:{value}"), &label, if requested == *value { 2 } else { 0 });
+        }
+        let status = crate::dazzle_viewport::accelerator_status();
+        let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
+        c.txt(x, top + 373, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
+        c.txt(x, top + 395, sw, reason, 12, false, MUTED);
         // Automation and enhancement column.
         c.panel(rx, top, rw, ph, 14, PANEL, LINE);
         let x2 = rx + 24;

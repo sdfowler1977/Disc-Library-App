@@ -17,6 +17,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::disc::R;
+
+/// Inspect current compute selection with actual device discovery.
+pub fn accelerator_probe(args: &[String]) -> R<String> {
+    crate::frame_bench::cli(args)
+}
+
+/// Process a complete PPM frame through the selected compute route.
+pub fn accelerator_bench(args: &[String]) -> R<String> {
+    crate::frame_bench::cli(args)
+}
 use crate::drive_health::{
     BinSeverity, CareArea, DiscCondition, DriveHealth, GapSeverity, RateSample, ReadObservation,
     ReadOutcome,

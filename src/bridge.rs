@@ -88,11 +88,11 @@ use std::path::Path;
 // belongs to another lane; both are std-only and start no external program.
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
+
 #[path = "capture_playbooks.rs"]
 mod capture_playbooks;
 
-#[allow(dead_code)]
+
 #[path = "replay_buffer.rs"]
 mod replay_buffer;
 
@@ -1203,7 +1203,10 @@ impl App for Desktop {
  tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
- tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
+ tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
+ tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n")
  ]
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1240,6 +1243,7 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
+            "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()

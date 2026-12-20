@@ -561,11 +561,34 @@ impl App {
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
-        if !self.edit.dest.is_empty() || self.page != Page::Connections {
+        let accelerator_only_without_folder = if self.page == Page::Settings && self.edit.dest.is_empty() {
+            let mut permitted = self.cfg.clone();
+            permitted.extra.accelerator = self.edit.extra.accelerator.clone();
+            permitted.extra.accelerator_tile = self.edit.extra.accelerator_tile;
+            permitted.extra.accelerator_halo = self.edit.extra.accelerator_halo;
+            permitted.extra.accelerator_budget_ms = self.edit.extra.accelerator_budget_ms;
+            self.edit == permitted
+        } else {
+            false
+        };
+        if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
+        }
+        let accelerator = &self.edit.extra;
+        if !matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
+            || accelerator.accelerator_tile == 0
+            || !accelerator.accelerator_budget_ms.is_finite()
+            || accelerator.accelerator_budget_ms <= 0.0 {
+            return Err("Choose a valid accelerator and frame budget.".into());
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        crate::accelerator::configure(
+            &accelerator.accelerator,
+            accelerator.accelerator_tile,
+            accelerator.accelerator_halo,
+            accelerator.accelerator_budget_ms,
+        )?;
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;

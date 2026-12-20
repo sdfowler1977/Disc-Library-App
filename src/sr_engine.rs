@@ -44,6 +44,45 @@ use crate::npu_scheduler::{
 
 pub type R<T> = Result<T, String>;
 
+/// Run the shared planar filter on an RGB frame. The caller owns the final
+/// resampling or denoise policy; this returns the filter's measured pixels.
+pub fn filter_rgb24(frame: &[u8], width: usize, height: usize, scale: usize) -> R<Vec<u8>> {
+    filter_rgb24_report(frame, width, height, scale).map(|(pixels, _)| pixels)
+}
+
+pub fn filter_rgb24_report(frame: &[u8], width: usize, height: usize, scale: usize) -> R<(Vec<u8>, String)> {
+    let count = width.checked_mul(height).ok_or("filter dimensions overflow")?;
+    if width == 0 || height == 0 || frame.len() != count.checked_mul(3).ok_or("filter size overflow")? {
+        return Err("filter input is not an RGB24 frame".into());
+    }
+    if scale != 1 && scale != 2 {
+        return Err("filter scale must be one or two".into());
+    }
+    let output_count = count.checked_mul(scale * scale).ok_or("filter output overflows")?;
+    let output_bytes = output_count.checked_mul(3).ok_or("filter output overflows")?;
+    let mut input = vec![0.0f32; count * 3];
+    for (index, pixel) in frame.chunks_exact(3).enumerate() {
+        for channel in 0..3 {
+            input[channel * count + index] = pixel[channel] as f32 / 255.0;
+        }
+    }
+    let (filtered, receipt) = crate::accelerator::process_channels(&input, width, height, scale, 3)?;
+    if filtered.len() != output_bytes || filtered.iter().any(|value| !value.is_finite()) {
+        return Err("filter returned invalid pixels".into());
+    }
+    let mut output = vec![0u8; output_bytes];
+    for index in 0..output_count {
+        for channel in 0..3 {
+            output[index * 3 + channel] = (filtered[channel * output_count + index].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    Ok((output, receipt["backend"].as_str().unwrap_or("unknown").to_owned()))
+}
+
+/// An explicit compute selection or detected hardware activates the filter.
+pub fn filter_requested() -> bool {
+    crate::accelerator::options().accelerator != "auto" || crate::accelerator::hardware_selected()
+}
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
     pub dtype: String,
@@ -1989,7 +2028,14 @@ impl RecurrentSrEngine {
             Some(model) => {
                 model.upscale_rgb24(&last.frame, width, height, out_width, out_height)?
             }
-            None => bicubic_enlarge(&last.frame, width, height, factor)?,
+            None => {
+                if factor == 2 && filter_requested() {
+                    filter_rgb24(&last.frame, width, height, 2)
+                        .or_else(|_| bicubic_enlarge(&last.frame, width, height, factor))?
+                } else {
+                    bicubic_enlarge(&last.frame, width, height, factor)?
+                }
+            }
         };
         Ok(SrSequenceOutput {
             frame,

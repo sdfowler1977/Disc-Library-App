@@ -1,5 +1,4 @@
 //! Shared MCP, HTTP range transfer, authentication and discovery.
-#![allow(dead_code)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
@@ -98,6 +97,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
         let k = k.trim_end_matches('?');
         props[k] = match kind {
             "n" => json!({"type":"integer","minimum":0}),
+            "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
@@ -254,6 +254,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
             Some("integer") => v.is_u64(),
+            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
             Some("boolean") => v.is_boolean(),
             _ => false,
         };
@@ -327,7 +328,8 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
     if b.get("id").is_none() {
         return None;
     }
-    let p = &b["params"];
+    let empty = json!({});
+    let p = b.get("params").filter(|value| !value.is_null()).unwrap_or(&empty);
     let value = match b["method"].as_str()? {
         "initialize" => {
             let ver = match p["protocolVersion"].as_str() {
@@ -337,6 +339,12 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
+        "accelerator.probe" | "accelerator.select" | "accelerator.bench" => {
+            match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
         "tools/list" => json!({"tools":catalog(a)}),
         "resources/list" => {
             json!({"resources":[

@@ -10,8 +10,6 @@
 //! the same `#[path]` convention the other integration tests use, so the
 //! assertions run against the real code, not a re-implementation.
 
-#![allow(dead_code)]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1397,6 +1395,8 @@ mod hw_encoder_tuning;
 mod accel_kernels;
 #[path = "../src/sr_engine.rs"]
 mod sr_engine;
+#[path = "../src/accelerator.rs"]
+mod accelerator;
 #[path = "../src/net.rs"]
 mod net;
 #[path = "../src/upscale_rust.rs"]

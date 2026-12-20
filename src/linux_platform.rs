@@ -84,9 +84,9 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
             0x080e17,
         );
         s.window = win;
-        s.delete = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
+        s.delete = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr().cast(), 0);
         ffi::safe_XSetWMProtocols(d, win, &mut s.delete, 1);
-        ffi::safe_XStoreName(d, win, cs(title).as_ptr());
+        ffi::safe_XStoreName(d, win, cs(title).as_ptr().cast());
         ffi::safe_XSelectInput(d, win, 1 | 4 | 8 | 64 | 32768 | 131072);
         if menu {
             let mut hints = [0i32; 20];
@@ -321,11 +321,11 @@ pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
             return None;
         }
         let d = ffi::safe_gtk_file_chooser_native_new(
-            cs(title).as_ptr(),
+            cs(title).as_ptr().cast(),
             null_mut(),
             if folder { 2 } else { 0 },
-            c"Choose".as_ptr(),
-            c"Cancel".as_ptr(),
+            c"Choose".as_ptr().cast(),
+            c"Cancel".as_ptr().cast(),
         );
         let p = if ffi::safe_gtk_native_dialog_run(d) == -3 {
             ffi::take_glib_string(ffi::safe_gtk_file_chooser_get_filename(d)).map(PathBuf::from)
@@ -353,9 +353,9 @@ pub fn clip(_: H, text: Option<&str>) -> String {
         if !desktop() {
             return String::new();
         }
-        let c = ffi::safe_gtk_clipboard_get(ffi::safe_gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr()));
+        let c = ffi::safe_gtk_clipboard_get(ffi::safe_gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr().cast()));
         if let Some(t) = text {
-            ffi::safe_gtk_clipboard_set_text(c, cs(t).as_ptr(), -1);
+            ffi::safe_gtk_clipboard_set_text(c, cs(t).as_ptr().cast(), -1);
             ffi::safe_gtk_clipboard_store(c);
             t.into()
         } else {
@@ -494,9 +494,9 @@ impl Canvas {
             ffi::safe_cairo_surface_mark_dirty(self.surface);
             let layout = ffi::safe_pango_cairo_create_layout(self.cr);
             let font = ffi::safe_pango_font_description_from_string(if bold {
-                c"Sans Bold".as_ptr()
+                c"Sans Bold".as_ptr().cast()
             } else {
-                c"Sans".as_ptr()
+                c"Sans".as_ptr().cast()
             });
             ffi::safe_pango_font_description_set_absolute_size(font, self.px(size).max(1) as f64 * 960.);
             ffi::safe_pango_layout_set_font_description(layout, font);
@@ -505,7 +505,7 @@ impl Canvas {
             ffi::safe_pango_layout_set_ellipsize(layout, 3);
             ffi::safe_pango_layout_set_single_paragraph_mode(layout, 1);
             ffi::safe_pango_layout_set_alignment(layout, align as i32);
-            ffi::safe_pango_layout_set_text(layout, cs(s).as_ptr(), -1);
+            ffi::safe_pango_layout_set_text(layout, cs(s).as_ptr().cast(), -1);
             let mut th = 0;
             ffi::safe_pango_layout_get_pixel_size(layout, null_mut(), &mut th);
             ffi::safe_cairo_move_to(

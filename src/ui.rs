@@ -83,6 +83,7 @@ struct App {
     /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
     cap_editing: String,
     adv_open: bool,
+    accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
 }
@@ -144,6 +145,7 @@ impl App {
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
             adv_open: false,
+            accel_probe_started: HashSet::new(),
             serve: None,
         };
         if !a.cfg.dest.is_empty() {
@@ -523,7 +525,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -1289,6 +1291,11 @@ mod ui_tests {
             "size1080",
             "size2160",
             "quality",
+            "accel:auto",
+            "accel:npu",
+            "accel:gpu",
+            "accel:cpu",
+            "accel:dsp",
             "auto",
             "eject",
             "hw",
@@ -1312,6 +1319,34 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn accelerator_choice_saves_and_reloads() {
+        if std::env::var_os("DISC_ACCELERATOR_UI_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("ui::ui_tests::accelerator_choice_saves_and_reloads")
+                .arg("--nocapture")
+                .env("DISC_ACCELERATOR_UI_CHILD", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("accelerator-choice");
+        let mut app = App::new(start(true));
+        app.page = Page::Settings;
+        app.edit.dest.clear();
+        app.edit.auto = !app.cfg.auto;
+        assert!(app.action("apply").is_err());
+        app.edit.auto = app.cfg.auto;
+        app.action("accel:cpu").unwrap();
+        assert_eq!(app.edit.extra.accelerator, "cpu");
+        app.action("apply").unwrap();
+        assert_eq!(crate::queue::Config::load().extra.accelerator, "cpu");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
     }
 
     #[test]
