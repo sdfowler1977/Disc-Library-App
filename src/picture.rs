@@ -700,7 +700,15 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
 }
 fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Value> {
-    let mut clip = crate::footage::read(source)?;
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    let mut clip = if compressed_audio.is_some() {
+        crate::footage::read_picture_only(source)?
+    } else { crate::footage::read(source)? };
     if clip.width == 0 || clip.height == 0 || clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
@@ -924,9 +932,10 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         }
         _ => return Err(format!("Unknown picture operation: {name}")),
     }
-    crate::footage::write(output, &clip, integer(x, "bitrate_kbps", 8000)?)?;
+    crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
+        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref())?;
     Ok(
-        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":!clip.audio.is_empty()}),
+        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
     )
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {

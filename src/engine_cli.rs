@@ -537,7 +537,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
     let track = crate::audio_mastering::read_wave(path)?;
     let report = crate::audio_mastering::measure(&track);
-    Ok(json!({
+    let mut result = json!({
         "path": path.display().to_string(),
         "sample_rate": track.sample_rate,
         "channels": track.channels,
@@ -552,8 +552,32 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             "sample_peak": report.sample_peak,
             "relative_gate": report.relative_gate,
         },
-    })
-    .to_string())
+    });
+    // Audition the delivery settings in memory without changing the input.
+    if let Some(index) = a.iter().position(|arg| arg == "--loudness") {
+        let number = |index: usize| a.get(index + 1)
+            .and_then(|value| value.parse::<f64>().ok()).filter(|n| n.is_finite())
+            .ok_or_else(|| format!("{} requires a finite level", a[index]));
+        let settings = crate::planner::NormalizationSettings {
+            target_lufs: number(index)?,
+            ceiling_db: a.iter().position(|arg| arg == "--ceiling").map(number).transpose()?.unwrap_or(-1.0),
+            dialogue: a.iter().any(|arg| arg == "--dialogue")
+                .then(crate::planner::CompressionSettings::legacy_dialogue),
+        };
+        let samples: Vec<_> = track.samples.iter().copied().map(f64::from).collect();
+        let (adjusted, measured) = crate::planner::normalize_soundtrack(
+            &samples, track.channels, track.sample_rate, &settings)?;
+        let after = crate::planner::measure_soundtrack(&adjusted, track.channels, track.sample_rate)?;
+        result["preview"] = json!({
+            "target_lufs": measured.target_lufs, "integrated_before": measured.measured_lufs,
+            "integrated_after": after.integrated, "gain_db": measured.applied_gain_db,
+            "true_peak_before": measured.true_peak_before, "true_peak_after": measured.true_peak_after,
+            "compressed": measured.compressed, "gated_blocks": after.gated_blocks,
+        });
+    } else if a.iter().any(|arg| matches!(arg.as_str(), "--ceiling" | "--dialogue")) {
+        return Err("Specify --loudness for the audio preview".into());
+    }
+    Ok(result.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -571,12 +595,15 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
         Some(path) => PathBuf::from(path),
         None => crate::batch_queue::BatchQueue::default_path(),
     };
-    let queue = crate::batch_queue::BatchQueue::open(&path)?;
+    let surface = crate::dazzle_queue_widgets::BatchQueueSurface::bind(
+        crate::batch_queue::BatchQueue::open(&path)?);
+    let queue = surface.queue();
     let counts = queue.counts();
     let telemetry = queue.telemetry();
     let items: Vec<Value> = queue.list().iter().map(item_json).collect();
     Ok(json!({
         "path": queue.path().display().to_string(),
+        "summary": surface.status().lines(),
         "paused": queue.paused(),
         "counts": {
             "queued": counts.queued,
@@ -604,6 +631,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
 
 /// The answer of one item of the batch queue.
 fn item_json(item: &crate::batch_queue::Item) -> Value {
+    let row = crate::dazzle_queue_widgets::queue_row(item);
     let origin = match &item.origin {
         crate::batch_queue::Origin::Disc { drive, volume } => json!({
             "kind": "disc",
@@ -617,6 +645,8 @@ fn item_json(item: &crate::batch_queue::Item) -> Value {
     };
     json!({
         "id": item.id,
+        "badge": row.badge.name(),
+        "origin_label": row.origin,
         "title": item.title,
         "origin": origin,
         "priority": item.priority,
@@ -665,6 +695,10 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         "size": [facts.width, facts.height],
         "frames": facts.frames,
         "receipt": receipt,
+        "flags": crate::dazzle_queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
+            "defect": flag.defect, "receipt": flag.receipt,
+            "first": flag.run.map(|run| run.first), "frames": flag.run.map(|run| run.frames),
+        })).collect::<Vec<_>>(),
         "findings": facts
             .findings
             .iter()
@@ -2668,12 +2702,14 @@ pub fn help() -> String {
     let mut lines = String::from(
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
-         --dvd-nav ROOT | --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
+         --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
+         --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
          --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
          --pipeline SOURCE OUTPUT [PROFILE] [--steps JSON_ARRAY] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N]\n\
+         --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
@@ -2848,7 +2884,7 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true)
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -2861,7 +2897,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if gui { fields.append(&mut explicit); }
+    if gui && name != "dvd_nav" { fields.append(&mut explicit); }
     if !gui && explicit.contains_key("passphrase_file") {
         return Err("Configure the passphrase file locally in settings".into());
     }
@@ -2916,7 +2952,12 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
-    let x = Value::Object(fields);
+    Ok(Value::Object(fields))
+}
+
+fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+    use crate::*;
+    let x = operation_input(name, input, gui)?;
     match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),

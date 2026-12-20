@@ -12,6 +12,7 @@ use crate::media_pipeline::{
     types::{MediaTags, MemoryPolicy},
 };
 use std::path::Path;
+use crate::media_pipeline::transport;
 
 #[derive(Debug, Clone)]
 pub struct Clip {
@@ -59,8 +60,19 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     } else {
         (std::fs::read(path).map_err(|e| e.to_string())?, Vec::new())
     };
+    let mut soundtracks = audio.into_iter().map(|(id, bytes)| {
+        let mut track = pcm_from_ac3(&bytes)?;
+        track.name = format!("Sound {}", id - 0x80 + 1);
+        track.language = dvd_language(path, id).unwrap_or(*b"und");
+        Ok(track)
+    }).collect::<Result<Vec<_>, String>>()?;
+    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+    decode_mpeg_video(&video, info.fps, soundtracks)
+}
+
+fn decode_mpeg_video(video: &[u8], fps: (u32, u32), soundtracks: Vec<Soundtrack>) -> Result<Clip, String> {
     let mut decoder = Mpeg2Reader::new();
-    decoder.push(&video);
+    decoder.push(video);
     decoder.finish();
     let mut frames = Vec::new();
     let (mut width, mut height) = (0, 0);
@@ -87,22 +99,20 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     if frames.is_empty() {
         return Err("The source contains no decodable pictures".into());
     }
-    let mut soundtracks = Vec::new();
-    for (id, bytes) in audio {
-        let mut track = pcm_from_ac3(&bytes)?;
-        track.name = format!("Sound {}", id - 0x80 + 1);
-        soundtracks.push(track);
-    }
     Ok(Clip {
         width,
         height,
-        fps: info.fps,
+        fps,
         frames,
         audio: soundtracks,
     })
 }
 
 fn read_mp4(path: &Path) -> Result<Clip, String> {
+    read_mp4_with_sound(path, true)
+}
+
+fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -181,6 +191,7 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
         (0, 0, (0, 1), Vec::new())
     };
     let mut audio = Vec::new();
+    if decode_sound {
     let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
     sound_tracks.sort_by_key(|track| {
         let english = track.language.eq_ignore_ascii_case(b"eng");
@@ -203,10 +214,11 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
             for index in 0..track.sizes.len() {
                 samples.push(mp4::read_sample(&mut file, track, index)?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(track.channels))?;
+            let (rate, channels) = aac_format(track.audio_specific_config)?;
+            let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(channels))?;
             Soundtrack::new(
-                track.sample_rate,
-                usize::from(track.channels),
+                rate,
+                usize::from(channels),
                 pcm,
             )
         } else {
@@ -218,6 +230,7 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
         sound.language = track.language;
         sound.name = track.name.clone();
         audio.push(sound);
+    }
     }
     if frames.is_empty() && audio.is_empty() {
         return Err("The file has no decodable picture or sound track".into());
@@ -231,8 +244,59 @@ fn read_mp4(path: &Path) -> Result<Clip, String> {
     })
 }
 
-fn read_adts(path: &Path) -> Result<Clip, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
+    match source::detect(path) {
+        Ok(SourceKind::Mp4) => read_mp4_with_sound(path, false),
+        Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_picture_only(path),
+        _ => read(path),
+    }
+}
+
+fn aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
+    let object_type = config[0] >> 3;
+    if object_type != 2 { return Err("Only AAC-LC audio is decodable".into()); }
+    let rate_index = ((config[0] & 7) << 1) | (config[1] >> 7);
+    let rate = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000,
+        22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+        .get(usize::from(rate_index)).copied().ok_or("Unsupported AAC sample rate")?;
+    let channels = u16::from((config[1] >> 3) & 15);
+    if !matches!(channels, 1 | 2 | 6) { return Err("Unsupported AAC channel layout".into()); }
+    Ok((rate, channels))
+}
+
+pub(crate) struct CompressedAudioTrack {
+    pub spec: AudioTrackSpec,
+    pub samples: Vec<Vec<u8>>,
+    pub durations: Vec<u32>,
+    pub media_start: u64,
+    pub video_delay_ms: u64,
+}
+
+pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedAudioTrack>>, String> {
+    let tracks = mp4::read_tracks(path)?;
+    let mut sounds: Vec<_> = tracks.iter().filter(|track| track.handler == *b"soun").collect();
+    sounds.sort_by_key(|track| match (track.language == *b"eng", track.enabled) {
+        (true, true) => 0, (true, false) => 1, (false, true) => 2, (false, false) => 3,
+    });
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut result = Vec::new();
+    for track in sounds {
+        if track.codec != "mp4a" { return Ok(None); }
+        let (rate, channels) = aac_format(track.audio_specific_config)?;
+        if track.timescale != rate || track.sample_durations.is_empty() { return Ok(None); }
+        if track.sample_durations.iter().any(|duration| *duration == 0)
+            || track.sizes.len() != track.sample_durations.len() { return Ok(None); }
+        let mut samples = Vec::with_capacity(track.sizes.len());
+        for index in 0..track.sizes.len() { samples.push(mp4::read_sample(&mut file, track, index)?); }
+        result.push(CompressedAudioTrack { spec: AudioTrackSpec::aac(
+            &track.name, track.language, rate, channels, track.audio_specific_config),
+            samples, durations: track.sample_durations.clone(), media_start: track.media_start,
+            video_delay_ms: tracks.iter().find(|track| track.is_video()).map_or(0, |t| t.start_delay_ms) });
+    }
+    Ok(Some(result))
+}
+
+fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
     let mut offset = 0usize;
     let mut samples = Vec::new();
     let mut format = None;
@@ -291,13 +355,59 @@ fn read_adts(path: &Path) -> Result<Clip, String> {
     }
     let (rate, channels) = format.ok_or("The AAC file has no frames")?;
     let pcm = crate::media_pipeline::decode_audio(&samples, channels)?;
+    Ok(Soundtrack::new(rate, channels, pcm))
+}
+
+fn read_adts(path: &Path) -> Result<Clip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
     Ok(Clip {
         width: 0,
         height: 0,
         fps: (0, 1),
         frames: Vec::new(),
-        audio: vec![Soundtrack::new(rate, channels, pcm)],
+        audio: vec![decode_adts(&data)?],
     })
+}
+
+fn read_transport(path: &Path) -> Result<Clip, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let tracks = transport::demux(&bytes)?;
+    let mut video = Vec::new();
+    let mut audio = Vec::new();
+    for track in tracks {
+        match track.codec {
+            transport::Codec::Video if video.is_empty() => video = track.bytes,
+            transport::Codec::Video => continue,
+            codec => {
+                let mut sound = if codec == transport::Codec::Ac3 {
+                    pcm_from_ac3(&track.bytes)?
+                } else {
+                    decode_adts(&track.bytes)?
+                };
+                sound.language = track.language;
+                sound.name = format!("Sound {}", track.pid);
+                audio.push(sound);
+            }
+        }
+    }
+    audio.sort_by_key(|track| if track.language.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
+    let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video)
+        .ok_or("Transport stream has no MPEG-2 sequence header")?;
+    decode_mpeg_video(&video, (sequence.frame_rate_num, sequence.frame_rate_den), audio)
+}
+
+pub(crate) fn dvd_language(path: &Path, id: u8) -> Option<[u8; 3]> {
+    let stem = path.file_stem()?.to_str()?.to_ascii_uppercase();
+    let parts: Vec<_> = stem.split('_').collect();
+    if parts.len() != 3 || parts[0] != "VTS" || parts[2] == "0" { return None; }
+    let ifo = path.with_file_name(format!("VTS_{}_0.IFO", parts[1]));
+    let bytes = std::fs::read(&ifo).or_else(|_| {
+        std::fs::read(path.with_file_name(format!("vts_{}_0.ifo", parts[1])))
+    }).ok()?;
+    let tracks = crate::disc_optical::ifo::parse_vts_audio_map(&bytes).ok()?;
+    let language = tracks.into_iter().find(|track| track.substream_id == id)?.track.language;
+    let code = u16::from_be_bytes(language.as_bytes().try_into().ok()?);
+    crate::playback::iso639_2(u64::from(code)).as_bytes().try_into().ok()
 }
 
 pub fn read(path: &Path) -> Result<Clip, String> {
@@ -339,6 +449,7 @@ pub fn read(path: &Path) -> Result<Clip, String> {
     match detected {
         SourceKind::Mp4 => read_mp4(path),
         SourceKind::ProgramStream => read_mpeg(path, true),
+        SourceKind::TransportStream => read_transport(path),
         SourceKind::Mpeg2Elementary => read_mpeg(path, false),
         SourceKind::Ac3Elementary => Ok(Clip {
             width: 0,
@@ -419,6 +530,13 @@ pub fn write_with_tags(
     bitrate_kbps: u32,
     tags: &MediaTags,
 ) -> Result<(), String> {
+    write_with_audio(path, clip, bitrate_kbps, tags, None)
+}
+
+pub(crate) fn write_with_audio(
+    path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
     }
@@ -464,7 +582,7 @@ pub fn write_with_tags(
     {
         return Err("Video output must be MP4".into());
     }
-    for sound in &clip.audio {
+    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -484,7 +602,7 @@ pub fn write_with_tags(
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
-    for track in &clip.audio {
+    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -502,6 +620,15 @@ pub fn write_with_tags(
             enc.audio_specific_config(),
         ));
         audio_encoders.push((index, enc));
+    }
+    if let Some(tracks) = compressed {
+        if let Some(first) = tracks.first() {
+            writer.set_video_delay_ms(first.video_delay_ms)?;
+        }
+        for track in tracks {
+            let index = writer.add_audio(track.spec.clone());
+            writer.set_audio_media_start(index, track.media_start)?;
+        }
     }
     for (index, rgb) in clip.frames.iter().enumerate() {
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
@@ -531,6 +658,15 @@ pub fn write_with_tags(
         for sample in enc.encode_pcm(&pcm, 0) {
             writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
             writer.write_audio_sample(*track, &sample.data)?;
+        }
+    }
+    if let Some(tracks) = compressed {
+        for (index, track) in tracks.iter().enumerate() {
+            for (sample, duration) in track.samples.iter().zip(&track.durations) {
+                let mut sample = sample.clone();
+                mp4::clean_aac_sample(&mut sample)?;
+                writer.write_audio_sample_with_duration(index, &sample, *duration)?;
+            }
         }
     }
     writer.finish()

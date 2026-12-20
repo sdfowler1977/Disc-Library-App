@@ -1979,9 +1979,15 @@ mod tests {
 }
 use disc_library::title_set;
 pub mod subpicture;
+mod menu_picture;
+
+/// Render a disc menu and return its pixels for the UI alongside the PNG receipt.
+pub fn menu_preview(input: &serde_json::Value) -> R<(serde_json::Value, usize, usize, Vec<u8>)> {
+    menu_picture::menu_preview(input)
+}
 
 /// Decode the final displayed menu subpicture and write a transparent PNG.
-pub fn menu_picture(packet: &Path, palette: &Path, output: &Path) -> R<String> {
+pub fn subpicture_png(packet: &Path, palette: &Path, output: &Path) -> R<String> {
     let colors = title_set::Clut::from_bytes(&fs::read(palette).map_err(|e| e.to_string())?)?;
     let pictures = title_set::parse_spu(&fs::read(packet).map_err(|e| e.to_string())?)?;
     let picture = pictures.last().ok_or("subpicture has no display frame")?;
@@ -2000,9 +2006,12 @@ pub fn menu_picture(packet: &Path, palette: &Path, output: &Path) -> R<String> {
 pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     let required = |key: &str| input.get(key).and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("dvd_nav requires {key}"));
-    if input.get("packet").is_some() {
-        let path = menu_picture(Path::new(required("packet")?), Path::new(required("palette")?), Path::new(required("output")?))?;
+    if input.get("action").and_then(serde_json::Value::as_str) == Some("subpicture_png") || (input.get("action").is_none() && input.get("packet").is_some()) {
+        let path = subpicture_png(Path::new(required("packet")?), Path::new(required("palette")?), Path::new(required("output")?))?;
         return Ok(json!({"path": path}));
+    }
+    if input.get("action").and_then(serde_json::Value::as_str) == Some("menu_picture") {
+        return menu_picture::render(input);
     }
     if input.get("action").and_then(serde_json::Value::as_str) == Some("play") {
         return play_operation(input);

@@ -2,11 +2,6 @@
 //! per-SFB scalefactor selection, non-linear 3/4 quantization, Huffman scalefactor
 //! DPCM + Codebook 11 spectral coding with escape values, mono/stereo/5.1 support).
 
-// Parts of this module are building blocks of the engine. The paths that
-// do not reach them yet are still being moved over, so the unused parts
-// stay quiet rather than hiding the ones that matter.
-#![allow(dead_code)]
-
 use std::f64::consts::PI;
 
 /// ISO/IEC 14496-3 Table 4.111: long-block scalefactor band offsets for 48/44.1 kHz (49 bands).
@@ -644,9 +639,29 @@ impl AudioBits<'_> {
         }
     }
 
+    fn skip_fill(&mut self) -> Result<(), String> {
+        let mut count = self.take(4)? as usize;
+        if count == 15 {
+            let extra = self.take(8)? as usize;
+            count = count
+                .checked_add(extra)
+                .and_then(|value| value.checked_sub(1))
+                .ok_or("Invalid AAC fill length")?;
+        }
+        for _ in 0..count {
+            self.take(8)?;
+        }
+        Ok(())
+    }
+
     fn bands(&mut self) -> Result<usize, String> {
-        if self.take(4)? != 0 {
-            return Err("Unsupported AAC window sequence or shape".into());
+        let reserved = self.take(1)?;
+        let sequence = self.take(2)?;
+        let shape = self.take(1)?;
+        if reserved != 0 || sequence != 0 || shape != 0 {
+            return Err(format!(
+                "Unsupported AAC window sequence {sequence}, shape {shape}, reserved {reserved}"
+            ));
         }
         let bands = self.take(6)? as usize;
         if bands >= SWB_OFFSET_1024_48.len() || self.take(1)? != 0 {
@@ -789,6 +804,10 @@ pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f
             if element == 7 {
                 break;
             }
+            if element == 6 {
+                reader.skip_fill()?;
+                continue;
+            }
             if !matches!(element, 0 | 1 | 3) {
                 return Err(format!("Unsupported AAC element {element}"));
             }
@@ -849,4 +868,23 @@ fn audio_roundtrip_retains_signal_and_channel_order() {
         );
         assert!(decode_audio(&[vec![0]], channels).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fill_element_preserves_following_audio_bits() {
+    let mut bits = AacBitWriter::new();
+    bits.write_bits(6, 3);
+    bits.write_bits(2, 4);
+    bits.write_bits(0xab, 8);
+    bits.write_bits(0xcd, 8);
+    bits.write_bits(7, 3);
+    let bytes = bits.into_bytes();
+    let mut reader = AudioBits { bytes: &bytes, bit: 0 };
+    assert_eq!(reader.take(3).unwrap(), 6);
+    reader.skip_fill().unwrap();
+    assert_eq!(reader.take(3).unwrap(), 7);
+
+    let mut truncated = AudioBits { bytes: &[0xff], bit: 3 };
+    assert!(truncated.skip_fill().is_err());
 }

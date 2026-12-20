@@ -146,7 +146,19 @@ pub fn cli(a: &[String]) -> R<String> {
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
  "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
- "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::menu_picture(Path::new(arg(3)?),Path::new(arg(4)?),Path::new(arg(5)?)),
+ "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::operation(&serde_json::json!({
+     "action":"subpicture_png", "packet":arg(3)?, "palette":arg(4)?, "output":arg(5)?
+ })).map(|result| result["path"].as_str().unwrap_or_default().to_owned()),
+ "--dvd-nav" if arg(2)? == "--menu" => {
+     let mut input = serde_json::json!({"action":"menu_picture","source":arg(3)?,"output":arg(4)?});
+     if let Some(state) = a.get(5) { input["state"] = state.as_str().into(); }
+     for (index, key) in ["button", "millis", "menu_title", "menu_number"].iter().enumerate() {
+         if let Some(value) = a.get(index + 6) {
+             input[*key] = value.parse::<u64>().map_err(|_|format!("Invalid {key}"))?.into();
+         }
+     }
+     crate::engine_cli::operation("dvd_nav", &input.to_string()).map(|value| value.to_string())
+ },
  "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
  "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
  "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?)),
@@ -287,7 +299,7 @@ pub fn cli(a: &[String]) -> R<String> {
      request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
      request.resources=if a.iter().any(|s|s=="--performance"){crate::memory_budget::ResourceMode::Performance}else{crate::memory_budget::ResourceMode::Standard};
      request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
-     if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;}
+     if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;request.audio_adjustment_explicit=true;}
      if let Some(i)=a.iter().position(|s|s=="--soundtrack"){
          let value=arg(i+1)?;
          request.soundtrack=if value.eq_ignore_ascii_case("source"){pipeline::SoundtrackSource::FromSource}else{pipeline::SoundtrackSource::Wave(std::path::absolute(value).msg()?)};
@@ -303,6 +315,7 @@ pub fn cli(a: &[String]) -> R<String> {
          "pictures":report.pictures,
          "video_bytes":report.video_bytes,
          "audio_bytes":report.audio_bytes,
+         "encoded_audio_preserved":report.encoded_audio_preserved,
          "route":format!("{:?}",report.route),
          "picture_route":request.picture.label(),
          "container_tracks":report.container.tracks.len(),

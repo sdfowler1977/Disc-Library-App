@@ -204,6 +204,13 @@ const INTER_CODENUM_TO_CBP: [u8; 48] = [
     17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
+/// Table 9-4 intra coded block pattern mapping, indexed by Exp-Golomb codeNum.
+const INTRA_CODENUM_TO_CBP: [u8; 48] = [
+    47,31,15,0,23,27,29,30,7,11,13,14,39,43,45,46,
+    16,3,5,10,12,19,21,26,28,35,37,42,44,1,2,4,
+    8,17,18,20,24,6,9,22,25,32,33,34,36,40,38,41,
+];
+
 /// ITU-T H.264 Table 9-5: coeff_token bit lengths for nC in {0..1, 2..3, 4..7, >=8}.
 /// Each table has 17*4 entries indexed by total_coeffs*4 + trailing_ones.
 const COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
@@ -3442,6 +3449,26 @@ fn diamond_motion_search(
 }
 
 /// ITU-T H.264 Section 8.3.4.1: Chroma 8x8 Intra DC prediction (4x4 sub-block rules).
+fn predict_chroma_8x8(recon: &[u8], cw: usize, ch: usize, mbx: usize, mby: usize, mode: u32) -> [u8; 64] {
+    if mode == 0 { return predict_chroma_dc_8x8(recon, cw, ch, mbx, mby); }
+    let bx = mbx * 8; let by = mby * 8;
+    let mut pred = [128u8; 64];
+    if mode == 1 && bx > 0 {
+        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = recon[(by + y).min(ch - 1) * cw + bx - 1]; }}
+    } else if mode == 2 && by > 0 {
+        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = recon[(by - 1) * cw + (bx + x).min(cw - 1)]; }}
+    } else if mode == 3 && bx > 0 && by > 0 {
+        let p = |x: usize, y: usize| i32::from(recon[y.min(ch - 1) * cw + x.min(cw - 1)]);
+        let mut hh = 0i32; let mut vv = 0i32;
+        for i in 0..4 { hh += (i as i32 + 1) * (p(bx + 4 + i, by - 1) - p(bx + 2 - i, by - 1));
+            vv += (i as i32 + 1) * (p(bx - 1, by + 4 + i) - p(bx - 1, by + 2 - i)); }
+        let a = 16 * (p(bx - 1, by + 7) + p(bx + 7, by - 1));
+        let b = (17 * hh + 16) >> 5; let c = (17 * vv + 16) >> 5;
+        for y in 0..8 { for x in 0..8 { pred[y * 8 + x] = ((a + b * (x as i32 - 3) + c * (y as i32 - 3) + 16) >> 5).clamp(0, 255) as u8; }}
+    }
+    pred
+}
+
 fn predict_chroma_dc_8x8(recon: &[u8], cw: usize, ch: usize, mbx: usize, mby: usize) -> [u8; 64] {
     let bx = mbx * 8;
     let by = mby * 8;
@@ -5101,7 +5128,71 @@ pub struct DecodedYuvFrame {
     pub v: Vec<u8>,
 }
 
-/// Owned H.264 Baseline Profile decoder for AVCC-framed bitstreams produced by RealH264Encoder.
+/// The two-reference form uses truncated rather than unsigned Exp-Golomb.
+fn read_ref_index(br: &mut BitReader<'_>, active_minus1: u32) -> Result<u8, String> {
+    let index = if active_minus1 == 1 { 1 - br.read_bit()? } else { br.read_ue()? };
+    if index > active_minus1 {
+        return Err(format!("invalid reference index {index}"));
+    }
+    u8::try_from(index).map_err(|_| "Invalid picture reference".into())
+}
+
+#[derive(Clone, Copy)]
+struct MotionBlock {
+    reference: i16,
+    vector: (i32, i32),
+}
+
+struct MotionGrid {
+    stride: usize,
+    blocks: Vec<Option<MotionBlock>>,
+}
+
+impl MotionGrid {
+    fn store(&mut self, x: usize, y: usize, width: usize, height: usize, block: MotionBlock) {
+        for row in y..y + height {
+            let start = row * self.stride + x;
+            self.blocks[start..start + width].fill(Some(block));
+        }
+    }
+
+    fn prediction(&self, x: usize, y: usize, width: usize, height: usize, reference: u8, skip: bool) -> (i32, i32) {
+        let at = |column: usize, row: usize| {
+            if column < self.stride && row < self.blocks.len() / self.stride {
+                self.blocks[row * self.stride + column]
+            } else {
+                None
+            }
+        };
+        let left = at(x.wrapping_sub(1), y);
+        let above = at(x, y.wrapping_sub(1));
+        let diagonal = at(x + width, y.wrapping_sub(1))
+            .or_else(|| at(x.wrapping_sub(1), y.wrapping_sub(1)));
+        if skip && [left, above].iter().any(|n| n.is_none_or(|b| b.reference == 0 && b.vector == (0, 0))) {
+            return (0, 0);
+        }
+        let matching = |b: &MotionBlock| b.reference == i16::from(reference);
+        let preferred = match (width, height) {
+            (4, 2) if y % 4 == 0 => above,
+            (4, 2) => left,
+            (2, 4) if x % 4 == 0 => left,
+            (2, 4) => diagonal,
+            _ => None,
+        };
+        if let Some(block) = preferred.filter(matching) { return block.vector; }
+        let zero = MotionBlock { reference: -1, vector: (0, 0) };
+        let a = left.unwrap_or(zero);
+        if above.is_none() && diagonal.is_none() { return a.vector; }
+        let b = above.unwrap_or(zero);
+        let c = diagonal.unwrap_or(zero);
+        let mut matches = [a, b, c].into_iter().filter(matching);
+        if let Some(only) = matches.next() {
+            if matches.next().is_none() { return only.vector; }
+        }
+        (median3(a.vector.0, b.vector.0, c.vector.0), median3(a.vector.1, b.vector.1, c.vector.1))
+    }
+}
+
 pub struct BaselineH264Decoder {
     width: usize,
     height: usize,
@@ -5109,12 +5200,21 @@ pub struct BaselineH264Decoder {
     mb_h: usize,
     entropy_coding_mode_flag: bool,
     transform_8x8_mode_flag: bool,
+    frame_num_bits: u32,
+    poc_lsb_bits: u32,
+    poc_type: u32,
+    pic_init_qp_minus26: i32,
+    num_ref_l0_default_minus1: u32,
+    weighted_pred: bool,
+    chroma_qp_index_offset: i32,
     ref_y: Vec<u8>,
     ref_u: Vec<u8>,
     ref_v: Vec<u8>,
     prev_ref_y: Vec<u8>,
     prev_ref_u: Vec<u8>,
     prev_ref_v: Vec<u8>,
+    reference_limit: usize,
+    history: std::collections::VecDeque<DecodedYuvFrame>,
 }
 
 impl BaselineH264Decoder {
@@ -5143,12 +5243,11 @@ impl BaselineH264Decoder {
                 return Err("scaling lists unsupported in owned decoder".to_string());
             }
         }
-        let _log2_fn = br.read_ue()?;
+        let frame_num_bits = br.read_ue()? + 4;
         let poc_type = br.read_ue()?;
-        if poc_type == 0 {
-            let _log2_poc = br.read_ue()?;
-        }
-        let _max_ref = br.read_ue()?;
+        let poc_lsb_bits = if poc_type == 0 { br.read_ue()? + 4 } else { 0 };
+        if frame_num_bits > 16 || poc_lsb_bits > 16 { return Err("unsupported AVC picture number width".to_string()); }
+        let reference_limit = br.read_ue()? as usize;
         let _gaps = br.read_bit()?;
         let mb_w = (br.read_ue()? + 1) as usize;
         let mb_h = (br.read_ue()? + 1) as usize;
@@ -5167,6 +5266,10 @@ impl BaselineH264Decoder {
         // Parse PPS entropy_coding_mode_flag from avcC
         let mut entropy_coding_mode_flag = false;
         let mut transform_8x8_mode_flag = false;
+        let mut pic_init_qp_minus26 = 0i32;
+        let mut num_ref_l0_default_minus1 = 0u32;
+        let mut weighted_pred = false;
+        let mut chroma_qp_index_offset = 0i32;
         let pps_count_off = 8 + sps_len;
         if pps_count_off + 3 <= avcc.len() && avcc[pps_count_off] >= 1 {
             let pps_len = u16::from_be_bytes([avcc[pps_count_off + 1], avcc[pps_count_off + 2]]) as usize;
@@ -5180,13 +5283,13 @@ impl BaselineH264Decoder {
                     let _ = pbr.read_bit();
                     let sg = pbr.read_ue().unwrap_or(0);
                     if sg == 0 {
+                        num_ref_l0_default_minus1 = pbr.read_ue().unwrap_or(0);
                         let _ = pbr.read_ue();
-                        let _ = pbr.read_ue();
-                        let _ = pbr.read_bit();
+                        weighted_pred = pbr.read_bit()? != 0;
                         let _ = pbr.read_bits(2);
-                        let _ = pbr.read_se();
-                        let _ = pbr.read_se();
-                        let _ = pbr.read_se();
+                        pic_init_qp_minus26 = pbr.read_se().unwrap_or(0);
+                        let _pic_init_qs = pbr.read_se();
+                        chroma_qp_index_offset = pbr.read_se().unwrap_or(0);
                         let _ = pbr.read_bit();
                         let _ = pbr.read_bit();
                         let _ = pbr.read_bit();
@@ -5208,13 +5311,33 @@ impl BaselineH264Decoder {
             mb_h,
             entropy_coding_mode_flag,
             transform_8x8_mode_flag,
+            frame_num_bits,
+            poc_lsb_bits,
+            poc_type,
+            pic_init_qp_minus26,
+            num_ref_l0_default_minus1,
+            weighted_pred,
+            chroma_qp_index_offset,
             ref_y: vec![128u8; width * height],
             ref_u: vec![128u8; (width / 2) * (height / 2)],
             ref_v: vec![128u8; (width / 2) * (height / 2)],
             prev_ref_y: vec![128u8; width * height],
             prev_ref_u: vec![128u8; (width / 2) * (height / 2)],
             prev_ref_v: vec![128u8; (width / 2) * (height / 2)],
+            reference_limit,
+            history: std::collections::VecDeque::new(),
         })
+    }
+
+    fn reference(&self, index: u8) -> Result<(&[u8], &[u8], &[u8]), String> {
+        match index {
+            0 => Ok((&self.ref_y, &self.ref_u, &self.ref_v)),
+            1 => Ok((&self.prev_ref_y, &self.prev_ref_u, &self.prev_ref_v)),
+            _ => {
+                let frame = self.history.get(usize::from(index) - 2).ok_or("Missing reference picture")?;
+                Ok((&frame.y, &frame.u, &frame.v))
+            }
+        }
     }
 
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
@@ -5249,12 +5372,12 @@ impl BaselineH264Decoder {
         let _first_mb = br.read_ue()?;
         let slice_type = br.read_ue()? % 5;
         let _pps_id = br.read_ue()?;
-        let _frame_num = br.read_bits(4)?;
+        let _frame_num = br.read_bits(self.frame_num_bits as u8)?;
         if is_idr {
             let _idr_pic_id = br.read_ue()?;
         }
-        let _poc_lsb = br.read_bits(8)?;
-        let mut num_ref_l0_minus1 = 0u32;
+        if self.poc_type == 0 { let _poc_lsb = br.read_bits(self.poc_lsb_bits as u8)?; }
+        let mut num_ref_l0_minus1 = self.num_ref_l0_default_minus1;
         if slice_type == 0 || slice_type == 1 {
             if slice_type == 1 {
                 let _direct_spatial = br.read_bit()?;
@@ -5284,6 +5407,26 @@ impl BaselineH264Decoder {
                 }
             }
         }
+        if self.weighted_pred && slice_type == 0 {
+            let luma = br.read_ue()?;
+            let chroma = br.read_ue()?;
+            if luma > 7 || chroma > 7 {
+                return Err("Invalid prediction weight denominator".into());
+            }
+            for _ in 0..=num_ref_l0_minus1 {
+                for (components, denominator) in [(1, luma), (2, chroma)] {
+                    if br.read_bit()? != 0 {
+                        for _ in 0..components {
+                            let weight = br.read_se()?;
+                            let offset = br.read_se()?;
+                            if weight != 1 << denominator || offset != 0 {
+                                return Err("Unsupported nonuniform AVC prediction weights".into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if is_idr {
             let _no_out = br.read_bit()?;
             let _lt = br.read_bit()?;
@@ -5296,7 +5439,7 @@ impl BaselineH264Decoder {
         if self.entropy_coding_mode_flag && slice_type != 2 {
             let _cabac_init_idc = br.read_ue()?;
         }
-        let slice_qp = (26 + br.read_se()?).clamp(0, 51) as u8;
+        let slice_qp = (26 + self.pic_init_qp_minus26 + br.read_se()?).rem_euclid(52) as u8;
         let deblock_idc = br.read_ue()?;
         let (alpha_off, beta_off) = if deblock_idc != 1 {
             (br.read_se()? * 2, br.read_se()? * 2)
@@ -5336,6 +5479,7 @@ impl BaselineH264Decoder {
             let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
             let total_mbs = self.mb_w * self.mb_h;
             let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
+            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
 
             for mb_idx in 0..total_mbs {
                 let mbx = mb_idx % self.mb_w;
@@ -5391,12 +5535,143 @@ impl BaselineH264Decoder {
                 } else {
                     (1..=24).contains(&mb_type)
                 };
-                if is_i16 {
+                if (mb_type == 0 && !is_p_slice && !is_b_slice) || (mb_type == 5 && is_p_slice) {
+                    let mut use_8x8 = false;
+                    if self.transform_8x8_mode_flag {
+                        let left_8x8 = mbx > 0 && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
+                        let top_8x8 = mby > 0 && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
+                        use_8x8 = cabac.decode_transform_size_8x8_flag(&mut ctx, left_8x8, top_8x8);
+                    }
+                    st.mb_transform_8x8[mb_idx] = use_8x8;
+                    dec_mb_8x8[mb_idx] = use_8x8;
+                    let mut modes = [2u8; 16];
+                    let mode_positions: &[(usize,usize)] = if use_8x8 { &[(0,0),(2,0),(0,2),(2,2)] }
+                        else { &LUMA_4X4_ZORDER };
+                    for &(dx, dy) in mode_positions {
+                        let gx = mbx * 4 + dx;
+                        let gy = mby * 4 + dy;
+                        let left = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
+                        let top = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
+                        let predicted = if gx == 0 || gy == 0 ||
+                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
+                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { left.min(top) };
+                        let mode = cabac.decode_intra4x4_pred_mode(&mut ctx, predicted);
+                        modes[dy * 4 + dx] = mode;
+                        for yy in 0..if use_8x8 { 2 } else { 1 } {
+                            for xx in 0..if use_8x8 { 2 } else { 1 } {
+                                intra4_modes[(gy + yy) * w4 + gx + xx] = mode;
+                            }
+                        }
+                    }
+                    let chroma_mode = cabac.decode_intra_chroma_pred_mode(&mut ctx, false, false);
+                    let (cc_a, cc_b) = st.cbp_chroma_cond(mbx, mby);
+                    let (cbp_luma, cbp_chroma) = cabac.decode_cbp(&mut ctx,
+                        |i, cur| st.cbp_luma_cond(mbx, mby, i, cur), cc_a, cc_b);
+                    st.mb_skipped[mb_idx] = false;
+                    st.mb_is_i4x4[mb_idx] = true;
+                    st.mb_is_intra[mb_idx] = true;
+                    st.mb_cbp_luma[mb_idx] = cbp_luma;
+                    st.mb_cbp_chroma[mb_idx] = cbp_chroma;
+                    dec_mb_intra[mb_idx] = true;
+                    dec_mb_refs[mb_idx] = -1;
+                    st.cbf_luma_dc[mb_idx] = 0;
+                    if cbp_luma != 0 || cbp_chroma != 0 {
+                        let delta = cabac.decode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz);
+                        st.prev_qp_delta_nz = delta != 0;
+                        cur_qp = (i32::from(cur_qp) + delta).rem_euclid(52) as u8;
+                    } else { st.prev_qp_delta_nz = false; }
+                    dec_mb_qps[mb_idx] = cur_qp;
+                    if use_8x8 {
+                        for (sub, &(dx, dy)) in [(0,0),(2,0),(0,2),(2,2)].iter().enumerate() {
+                            let mut q = [0i32; 64];
+                            if cbp_luma & (1 << sub) != 0 {
+                                let mut zz = [0i32; 64];
+                                cabac.decode_residual_block_8x8(&mut ctx, &mut zz);
+                                for z in 0..64 { q[ZIGZAG_8X8[z]] = zz[z]; }
+                            }
+                            let res = inverse_dct_8x8(&dequantize_8x8(&q, cur_qp));
+                            let top_right = !(dx == 2 && dy == 2 || dx == 2 && dy == 0 && mbx + 1 == self.mb_w);
+                            let pred = intra8_prediction(&out_y, w, mbx * 16 + dx * 4, mby * 16 + dy * 4,
+                                modes[dy * 4 + dx], top_right);
+                            for y in 0..8 { for x in 0..8 {
+                                let px = (mbx * 16 + dx * 4 + x).min(w - 1);
+                                let py = (mby * 16 + dy * 4 + y).min(h - 1);
+                                out_y[py * w + px] = (i32::from(pred[y * 8 + x]) + res[y * 8 + x]).clamp(0,255) as u8;
+                            }}
+                            for yy in 0..2 { for xx in 0..2 {
+                                let gx = mbx * 4 + dx + xx; let gy = mby * 4 + dy + yy;
+                                st.cbf_luma_4x4[gy * w4 + gx] = u8::from(cbp_luma & (1 << sub) != 0);
+                                nz_luma[gy * w4 + gx] = st.cbf_luma_4x4[gy * w4 + gx];
+                            }}
+                        }
+                    } else { for &(dx, dy) in &LUMA_4X4_ZORDER {
+                        let gx = mbx * 4 + dx;
+                        let gy = mby * 4 + dy;
+                        let mut q = [0i32; 16];
+                        if cbp_luma & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
+                            let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, gx, gy, true);
+                            let mut zz = [0i32; 16];
+                            let cbf = cabac.decode_residual_block(&mut ctx, 2, &mut zz, ca, cb);
+                            st.cbf_luma_4x4[gy * w4 + gx] = u8::from(cbf);
+                            nz_luma[gy * w4 + gx] = u8::from(cbf);
+                            if cbf { for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; } }
+                        } else { st.cbf_luma_4x4[gy * w4 + gx] = 0; nz_luma[gy * w4 + gx] = 0; }
+                        let residual = inverse_dct_4x4(&dequantize_4x4(&q, cur_qp));
+                        let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
+                        let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
+                        for y in 0..4 { for x in 0..4 {
+                            let px = (gx * 4 + x).min(w - 1);
+                            let py = (gy * 4 + y).min(h - 1);
+                            out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + residual[y * 4 + x]).clamp(0, 255) as u8;
+                        }}
+                    }}
+                    // Chroma residual follows the luma blocks in the same macroblock.
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
+                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
+                    let mut dc = [[0i32; 4]; 2];
+                    let mut ac = [[[0i32; 16]; 4]; 2];
+                    if cbp_chroma > 0 {
+                        for plane in 0..2 {
+                            let (ca, cb) = if plane == 0 { st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, true) }
+                                else { st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, true) };
+                            let cbf = if plane == 0 { &mut st.cbf_chroma_dc_u } else { &mut st.cbf_chroma_dc_v };
+                            cbf[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut dc[plane], ca, cb));
+                        }
+                    }
+                    if cbp_chroma == 2 {
+                        for plane in 0..2 { for by4 in 0..2 { for bx4 in 0..2 {
+                            let gx = mbx * 2 + bx4; let gy = mby * 2 + by4;
+                            let (ca, cb) = if plane == 0 { st.cbf_cond_4x4(&st.cbf_chroma_ac_u, w2, gx, gy, true) }
+                                else { st.cbf_cond_4x4(&st.cbf_chroma_ac_v, w2, gx, gy, true) };
+                            let cbf = if plane == 0 { &mut st.cbf_chroma_ac_u } else { &mut st.cbf_chroma_ac_v };
+                            let mut zz = [0i32; 15];
+                            let present = cabac.decode_residual_block(&mut ctx, 4, &mut zz, ca, cb);
+                            cbf[gy * w2 + gx] = u8::from(present);
+                            if present { let mut q = [0i32; 16]; for z in 1..16 { q[ZIGZAG_4X4[z]] = zz[z - 1]; }
+                                ac[plane][by4 * 2 + bx4] = dequantize_4x4(&q, qpc); }
+                        }}}
+                    }
+                    for plane in 0..2 {
+                        let dc_dq = dequantize_chroma_dc_2x2(&dc[plane], qpc);
+                        let (out, pred) = if plane == 0 { (&mut out_u, &pred_u) } else { (&mut out_v, &pred_v) };
+                        for by4 in 0..2 { for bx4 in 0..2 {
+                            let b = by4 * 2 + bx4;
+                            let mut q = ac[plane][b]; q[0] = dc_dq[b];
+                            let res = inverse_dct_4x4(&q);
+                            for y in 0..4 { for x in 0..4 {
+                                let px = (mbx * 8 + bx4 * 4 + x).min(cw - 1);
+                                let py = (mby * 8 + by4 * 4 + y).min(ch - 1);
+                                out[py * cw + px] = (i32::from(pred[(by4 * 4 + y) * 8 + bx4 * 4 + x]) + res[y * 4 + x]).clamp(0,255) as u8;
+                            }}
+                        }}
+                    }
+                } else if is_i16 {
                     let t = if is_p_slice { mb_type - 6 } else { mb_type - 1 };
                     let pred_mode = t % 4;
                     let cbp_chroma = ((t / 4) % 3) as u8;
                     let has_luma_ac = t >= 12;
-                    let _chroma_mode = cabac.decode_intra_chroma_pred_mode(&mut ctx, false, false);
+                    let chroma_mode = cabac.decode_intra_chroma_pred_mode(&mut ctx, false, false);
                     let dq_qp = cabac.decode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz);
                     st.prev_qp_delta_nz = dq_qp != 0;
                     cur_qp = (i32::from(cur_qp) + dq_qp).clamp(0, 51) as u8;
@@ -5464,9 +5739,9 @@ impl BaselineH264Decoder {
                         }
                     }
 
-                    let qpc = QPC_TABLE[usize::from(cur_qp)];
-                    let pred_u = predict_chroma_dc_8x8(&out_u, cw, ch, mbx, mby);
-                    let pred_v = predict_chroma_dc_8x8(&out_v, cw, ch, mbx, mby);
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
+                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
                     let mut u_dc_zz = [0i32; 4];
                     let mut v_dc_zz = [0i32; 4];
                     if cbp_chroma >= 1 {
@@ -5696,7 +5971,7 @@ impl BaselineH264Decoder {
                         }
                     }
 
-                    let qpc = QPC_TABLE[usize::from(cur_qp)];
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
                     let mut pred_u = [128u8; 64];
                     let mut pred_v = [128u8; 64];
                     for dy in 0..8 {
@@ -5781,15 +6056,67 @@ impl BaselineH264Decoder {
                         }
                     }
                 } else {
-                    return Err(format!("unsupported CABAC mb_type {mb_type} (slice_type={slice_type})"));
+                    return Err(format!("unsupported CABAC mb_type {mb_type} (slice_type={slice_type}, macroblock={mb_idx})"));
                 }
                 let _eos = cabac.decode_terminate();
             }
         } else if slice_type == 2 {
             // I-slice
+            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
             for mby in 0..self.mb_h {
                 for mbx in 0..self.mb_w {
                     let mb_type = br.read_ue()?;
+                    if mb_type == 0 {
+                        let mut modes = [2u8; 16];
+                        for &(dx, dy) in &LUMA_4X4_ZORDER {
+                            let gx = mbx * 4 + dx;
+                            let gy = mby * 4 + dy;
+                            let a = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
+                            let b = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
+                            let predicted = if gx == 0 || gy == 0 { 2 } else { a.min(b) };
+                            let mode = if br.read_bit()? != 0 { predicted } else {
+                                let rem = br.read_bits(3)? as u8;
+                                rem + u8::from(rem >= predicted)
+                            };
+                            modes[dy * 4 + dx] = mode;
+                            intra4_modes[gy * w4 + gx] = mode;
+                        }
+                        let chroma_mode = br.read_ue()?;
+                        let cbp_code = br.read_ue()? as usize;
+                        let cbp = *INTRA_CODENUM_TO_CBP.get(cbp_code)
+                            .ok_or_else(|| format!("invalid intra CBP codeNum {cbp_code}"))?;
+                        if cbp != 0 {
+                            cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+                        }
+                        dec_mb_qps[mby * self.mb_w + mbx] = cur_qp;
+                        for &(dx, dy) in &LUMA_4X4_ZORDER {
+                            let gx = mbx * 4 + dx;
+                            let gy = mby * 4 + dy;
+                            let mut q = [0i32; 16];
+                            if cbp & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
+                                let mut zz = [0i32; 16];
+                                let nc = compute_nc(&nz_luma, w4, gx, gy);
+                                let tc = read_cavlc_block(&mut br, nc, &mut zz)?;
+                                nz_luma[gy * w4 + gx] = tc as u8;
+                                for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; }
+                            }
+                            let dq = dequantize_4x4(&q, cur_qp);
+                            let residual = inverse_dct_4x4(&dq);
+                            let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
+                            let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
+                            for y in 0..4 { for x in 0..4 {
+                                let px = (gx * 4 + x).min(w - 1);
+                                let py = (gy * 4 + y).min(h - 1);
+                                out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + residual[y * 4 + x]).clamp(0, 255) as u8;
+                            }}
+                        }
+                        let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                        let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
+                        let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
+                        decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
+                            &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
+                        continue;
+                    }
                     if !(1..=24).contains(&mb_type) {
                         return Err(format!("unsupported I mb_type {mb_type}"));
                     }
@@ -5797,8 +6124,9 @@ impl BaselineH264Decoder {
                     let pred_mode = t % 4;
                     let cbp_chroma = (t / 4) % 3;
                     let cbp_luma = if t >= 12 { 15u32 } else { 0u32 };
-                    let _chroma_mode = br.read_ue()?;
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).clamp(0, 51) as u8;
+                    let chroma_mode = br.read_ue()?;
+                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+                    dec_mb_qps[mby * self.mb_w + mbx] = cur_qp;
 
                     let dc_nc = compute_nc(&nz_luma, w4, mbx * 4, mby * 4);
                     let mut dc_zz = [0i32; 16];
@@ -5848,9 +6176,9 @@ impl BaselineH264Decoder {
                     }
 
                     // Chroma DC + AC
-                    let qpc = QPC_TABLE[usize::from(cur_qp)];
-                    let pred_u = predict_chroma_dc_8x8(&out_u, cw, ch, mbx, mby);
-                    let pred_v = predict_chroma_dc_8x8(&out_v, cw, ch, mbx, mby);
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
+                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
                     decode_chroma_residual(
                         &mut br,
                         cbp_chroma,
@@ -5871,8 +6199,9 @@ impl BaselineH264Decoder {
             }
         } else if slice_type == 0 {
             // P-slice
+            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
             let total_mbs = self.mb_w * self.mb_h;
-            let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
+            let mut grid = MotionGrid { stride: w4, blocks: vec![None; w4 * self.mb_h * 4] };
             let mut mb_idx = 0usize;
             while mb_idx < total_mbs {
                 let skip_run = br.read_ue()? as usize;
@@ -5882,7 +6211,7 @@ impl BaselineH264Decoder {
                     }
                     let mbx = mb_idx % self.mb_w;
                     let mby = mb_idx / self.mb_w;
-                    let (sx, sy) = predict_skip_mv(&mb_mvs, &dec_mb_intra, self.mb_w, mbx, mby);
+                    let (sx, sy) = grid.prediction(mbx * 4, mby * 4, 4, 4, 0, true);
                     copy_mb_from_ref(
                         &self.ref_y,
                         &self.ref_u,
@@ -5897,8 +6226,9 @@ impl BaselineH264Decoder {
                         sx,
                         sy,
                     );
-                    mb_mvs[mb_idx] = (sx, sy);
-                        dec_frame_mvs[mb_idx] = (sx, sy);
+                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: 0, vector: (sx, sy) });
+                    dec_mb_qps[mb_idx] = cur_qp;
+                    dec_frame_mvs[mb_idx] = (sx, sy);
                     mb_idx += 1;
                 }
                 if mb_idx >= total_mbs {
@@ -5907,14 +6237,61 @@ impl BaselineH264Decoder {
                 let mbx = mb_idx % self.mb_w;
                 let mby = mb_idx / self.mb_w;
                 let mb_type = br.read_ue()?;
+                if mb_type == 5 {
+                    let mut modes = [2u8; 16];
+                    for &(dx, dy) in &LUMA_4X4_ZORDER {
+                        let gx = mbx * 4 + dx; let gy = mby * 4 + dy;
+                        let a = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
+                        let b = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
+                        let predicted = if gx == 0 || gy == 0 ||
+                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
+                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { a.min(b) };
+                        let mode = if br.read_bit()? != 0 { predicted } else {
+                            let rem = br.read_bits(3)? as u8; rem + u8::from(rem >= predicted)
+                        };
+                        modes[dy * 4 + dx] = mode; intra4_modes[gy * w4 + gx] = mode;
+                    }
+                    let chroma_mode = br.read_ue()?;
+                    let cbp_code = br.read_ue()? as usize;
+                    let cbp = *INTRA_CODENUM_TO_CBP.get(cbp_code).ok_or("invalid intra CBP codeNum")?;
+                    if cbp != 0 { cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8; }
+                    dec_mb_qps[mb_idx] = cur_qp;
+                    for &(dx, dy) in &LUMA_4X4_ZORDER {
+                        let gx = mbx * 4 + dx; let gy = mby * 4 + dy;
+                        let mut q = [0i32; 16];
+                        if cbp & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
+                            let mut zz = [0i32; 16];
+                            let nc = compute_nc(&nz_luma, w4, gx, gy);
+                            let tc = read_cavlc_block(&mut br, nc, &mut zz)?;
+                            nz_luma[gy * w4 + gx] = tc as u8;
+                            for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; }
+                        }
+                        let res = inverse_dct_4x4(&dequantize_4x4(&q, cur_qp));
+                        let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
+                        let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
+                        for y in 0..4 { for x in 0..4 {
+                            let px = (gx * 4 + x).min(w - 1); let py = (gy * 4 + y).min(h - 1);
+                            out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + res[y * 4 + x]).clamp(0, 255) as u8;
+                        }}
+                    }
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
+                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
+                    decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
+                        &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
+                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: -1, vector: (0, 0) });
+                    dec_mb_intra[mb_idx] = true;
+                    mb_idx += 1; continue;
+                }
                 if (6..=29).contains(&mb_type) {
                     // Intra 16x16 inside P-slice (Table 7-13: offset by 5)
                     let t = mb_type - 6;
                     let pred_mode = t % 4;
                     let cbp_chroma = (t / 4) % 3;
                     let cbp_luma = if t >= 12 { 15u32 } else { 0u32 };
-                    let _chroma_mode = br.read_ue()?;
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).clamp(0, 51) as u8;
+                    let chroma_mode = br.read_ue()?;
+                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+                    dec_mb_qps[mb_idx] = cur_qp;
 
                     let dc_nc = compute_nc(&nz_luma, w4, mbx * 4, mby * 4);
                     let mut dc_zz = [0i32; 16];
@@ -5968,9 +6345,9 @@ impl BaselineH264Decoder {
                         }
                     }
 
-                    let qpc = QPC_TABLE[usize::from(cur_qp)];
-                    let pred_u = predict_chroma_dc_8x8(&out_u, cw, ch, mbx, mby);
-                    let pred_v = predict_chroma_dc_8x8(&out_v, cw, ch, mbx, mby);
+                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
+                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
+                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
                     decode_chroma_residual(
                         &mut br,
                         cbp_chroma,
@@ -5987,25 +6364,69 @@ impl BaselineH264Decoder {
                         mbx,
                         mby,
                     )?;
-                    mb_mvs[mb_idx] = (0, 0);
+                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: -1, vector: (0, 0) });
                     dec_mb_intra[mb_idx] = true;
                     mb_idx += 1;
                     continue;
                 }
-                if mb_type != 0 {
+                if mb_type > 4 {
                     return Err(format!("unsupported P mb_type {mb_type}"));
                 }
-                let (mvp_x, mvp_y) = predict_mv_16x16(&mb_mvs, &dec_mb_intra, self.mb_w, mbx, mby);
-                let mvx_q = mvp_x + br.read_se()?;
-                let mvy_q = mvp_y + br.read_se()?;
-                mb_mvs[mb_idx] = (mvx_q, mvy_q);
+                let mut part_mvs = [(0, 0); 16];
+                let mut part_refs = [0u8; 16];
+                if mb_type >= 3 {
+                    let mut sub_types = [0u32; 4];
+                    for stype in &mut sub_types { *stype = br.read_ue()?; if *stype > 3 { return Err("invalid P sub-macroblock type".to_string()); } }
+                    if num_ref_l0_minus1 > 0 && mb_type == 3 {
+                        for sub in 0..4 {
+                            let ref_idx = read_ref_index(&mut br, num_ref_l0_minus1)?;
+                            let sx = (sub % 2) * 2; let sy = (sub / 2) * 2;
+                            for y in 0..2 { for x in 0..2 { part_refs[(sy+y)*4+sx+x] = ref_idx; }}
+                        }
+                    }
+                    for (sub, &stype) in sub_types.iter().enumerate() {
+                        let sx = (sub % 2) * 2; let sy = (sub / 2) * 2;
+                        let regions: &[(usize,usize,usize,usize)] = match stype {
+                            0 => &[(0,0,2,2)], 1 => &[(0,0,2,1),(0,1,2,1)],
+                            2 => &[(0,0,1,2),(1,0,1,2)],
+                            _ => &[(0,0,1,1),(1,0,1,1),(0,1,1,1),(1,1,1,1)],
+                        };
+                        for &(ox,oy,pw,ph) in regions {
+                            let (x, y) = (mbx*4 + sx + ox, mby*4 + sy + oy);
+                            let reference = part_refs[sy * 4 + sx];
+                            let (mvp_x, mvp_y) = grid.prediction(x, y, pw, ph, reference, false);
+                            let mv = (mvp_x + br.read_se()?, mvp_y + br.read_se()?);
+                            grid.store(x, y, pw, ph, MotionBlock { reference: i16::from(reference), vector: mv });
+                            for y in 0..ph { for x in 0..pw { part_mvs[(sy + oy + y) * 4 + sx + ox + x] = mv; }}
+                        }
+                    }
+                } else {
+                    let regions: &[(usize,usize,usize,usize)] = match mb_type {
+                        1 => &[(0,0,4,2),(0,2,4,2)],
+                        2 => &[(0,0,2,4),(2,0,2,4)],
+                        _ => &[(0,0,4,4)],
+                    };
+                    let mut region_refs = [0u8; 2];
+                    if num_ref_l0_minus1 > 0 { for item in region_refs.iter_mut().take(regions.len()) {
+                        *item = read_ref_index(&mut br, num_ref_l0_minus1)?;
+                    }}
+                    for (region, &(sx,sy,pw,ph)) in regions.iter().enumerate() {
+                        let (x, y) = (mbx*4 + sx, mby*4 + sy);
+                        let reference = region_refs[region];
+                        let (mvp_x, mvp_y) = grid.prediction(x, y, pw, ph, reference, false);
+                        let mv = (mvp_x + br.read_se()?, mvp_y + br.read_se()?);
+                        grid.store(x, y, pw, ph, MotionBlock { reference: i16::from(reference), vector: mv });
+                        for y in 0..ph { for x in 0..pw { let at = (sy + y) * 4 + sx + x;
+                            part_mvs[at] = mv; part_refs[at] = region_refs[region]; }}
+                    }
+                }
+                let (mvx_q, mvy_q) = part_mvs[0];
                 dec_frame_mvs[mb_idx] = (mvx_q, mvy_q);
-                let mvx = mvx_q;
-                let mvy = mvy_q;
+                dec_mb_refs[mb_idx] = part_refs[0] as i8;
 
                 let cbp_code = br.read_ue()? as usize;
                 if cbp_code >= 48 {
-                    return Err(format!("h264 invalid inter CBP codeNum {cbp_code}"));
+                    return Err(format!("h264 invalid inter CBP codeNum {cbp_code} at macroblock {mb_idx}, type {mb_type}"));
                 }
                 let cbp = INTER_CODENUM_TO_CBP[cbp_code];
                 let cbp_luma = u32::from(cbp & 0x0F);
@@ -6013,7 +6434,7 @@ impl BaselineH264Decoder {
 
                 let mut luma_dq = [[0i32; 16]; 16];
                 if cbp != 0 {
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).clamp(0, 51) as u8;
+                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
                     for (z_idx, &(blk_x, blk_y)) in LUMA_4X4_ZORDER.iter().enumerate() {
                         let sub8 = z_idx / 4;
                         let bx4 = mbx * 4 + blk_x;
@@ -6033,6 +6454,7 @@ impl BaselineH264Decoder {
                 }
 
                 // Reconstruct luma
+                dec_mb_qps[mb_idx] = cur_qp;
                 let bx = (mbx * 16) as i32;
                 let by = (mby * 16) as i32;
                 for blk_y in 0..4 {
@@ -6042,8 +6464,10 @@ impl BaselineH264Decoder {
                             for dx in 0..4 {
                                 let cx = (bx + (blk_x * 4 + dx) as i32).clamp(0, (w - 1) as i32) as usize;
                                 let cy = (by + (blk_y * 4 + dy) as i32).clamp(0, (h - 1) as i32) as usize;
+                                let (mvx,mvy) = part_mvs[blk_y * 4 + blk_x];
+                                let (ref_y, _, _) = self.reference(part_refs[blk_y * 4 + blk_x])?;
                                 let ref_p = i32::from(sample_luma_qpel(
-                                    &self.ref_y,
+                                    ref_y,
                                     w,
                                     h,
                                     cx as i32,
@@ -6064,11 +6488,14 @@ impl BaselineH264Decoder {
                     for dx in 0..8 {
                         let cx = (mbx * 8 + dx) as i32;
                         let cy = (mby * 8 + dy) as i32;
-                        pred_u[dy * 8 + dx] = sample_chroma_mc(&self.ref_u, cw, ch, cx, cy, mvx, mvy);
-                        pred_v[dy * 8 + dx] = sample_chroma_mc(&self.ref_v, cw, ch, cx, cy, mvx, mvy);
+                        let (mvx,mvy) = part_mvs[(dy / 2) * 4 + dx / 2];
+                        let ref_idx = part_refs[(dy / 2) * 4 + dx / 2];
+                        let (_, ref_u, ref_v) = self.reference(ref_idx)?;
+                        pred_u[dy * 8 + dx] = sample_chroma_mc(ref_u, cw, ch, cx, cy, mvx, mvy);
+                        pred_v[dy * 8 + dx] = sample_chroma_mc(ref_v, cw, ch, cx, cy, mvx, mvy);
                     }
                 }
-                let qpc = QPC_TABLE[usize::from(cur_qp)];
+                let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
                 decode_chroma_residual(
                     &mut br,
                     cbp_chroma,
@@ -6122,7 +6549,16 @@ impl BaselineH264Decoder {
         if nal_ref_idc != 0 {
             // A picture that is not a reference is not kept, so the pictures
             // that follow it are still predicted from the picture before it.
-            if !is_idr {
+            if is_idr {
+                self.history.clear();
+            } else {
+                if self.reference_limit > 2 {
+                    self.history.push_front(DecodedYuvFrame {
+                        width: w, height: h, y: self.prev_ref_y.clone(),
+                        u: self.prev_ref_u.clone(), v: self.prev_ref_v.clone(),
+                    });
+                    self.history.truncate(self.reference_limit - 2);
+                }
                 std::mem::swap(&mut self.prev_ref_y, &mut self.ref_y);
                 std::mem::swap(&mut self.prev_ref_u, &mut self.ref_u);
                 std::mem::swap(&mut self.prev_ref_v, &mut self.ref_v);
@@ -6139,6 +6575,94 @@ impl BaselineH264Decoder {
             v: out_v,
         })
     }
+}
+
+fn intra8_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 64] {
+    let height = recon.len() / stride;
+    let top = by > 0; let left = bx > 0;
+    let mut t = [128i32; 16]; let mut l = [128i32; 8];
+    for i in 0..16 { if top { let sx = bx + if i >= 8 && !top_right { 7 } else { i };
+        t[i] = i32::from(recon[(by - 1) * stride + sx.min(stride - 1)]); } }
+    for i in 0..8 { if left { l[i] = i32::from(recon[(by + i).min(height - 1) * stride + bx - 1]); } }
+    let corner = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
+    // Clause 8.3.2.2 reference-sample filtering precedes directional prediction.
+    let mut ft = t; let mut fl = l;
+    for i in 0..16 { let before = if i == 0 { corner } else { t[i - 1] };
+        let after = t[(i + 1).min(15)]; ft[i] = (before + 2 * t[i] + after + 2) >> 2; }
+    for i in 0..8 { let before = if i == 0 { corner } else { l[i - 1] };
+        let after = l[(i + 1).min(7)]; fl[i] = (before + 2 * l[i] + after + 2) >> 2; }
+    let fc = if top && left { (l[0] + 2 * corner + t[0] + 2) >> 2 } else { corner };
+    let a2 = |a: i32,b: i32| (a + b + 1) >> 1;
+    let a3 = |a: i32,b: i32,c: i32| (a + 2*b + c + 2) >> 2;
+    let mut out = [128u8; 64];
+    for y in 0..8usize { for x in 0..8usize {
+        let v = match mode {
+            0 => ft[x], 1 => fl[y],
+            2 => match (top,left) { (true,true) => (ft[..8].iter().sum::<i32>() + fl.iter().sum::<i32>() + 8) >> 4,
+                (true,false) => (ft[..8].iter().sum::<i32>() + 4) >> 3,
+                (false,true) => (fl.iter().sum::<i32>() + 4) >> 3, _ => 128 },
+            3 => { let k = x+y; a3(ft[k],ft[k+1],ft[(k+2).min(15)]) },
+            4 => { let k=x as i32-y as i32;
+                let at=|n:i32| if n == -1 {fc} else if n < -1 {fl[(-n-2) as usize]} else {ft[n as usize]};
+                a3(at(k-2),at(k-1),at(k)) },
+            5 => { let z=2*x as i32-y as i32;
+                if z>=0 { let k=(z/2) as usize; if z&1==0 {a2(if k==0 {fc}else{ft[k-1]},ft[k])} else {a3(if k==0 {fc}else{ft[k-1]},ft[k],ft[k+1])} }
+                else if z == -1 {a3(fl[0],fc,ft[0])} else {let k=(-z-2) as usize; a3(if k==0{fc}else{fl[k-1]},fl[k],fl[(k+1).min(7)])} },
+            6 => { let z=2*y as i32-x as i32;
+                if z>=0 {let k=(z/2) as usize; if z&1==0 {a2(if k==0{fc}else{fl[k-1]},fl[k])} else {a3(if k==0{fc}else{fl[k-1]},fl[k],fl[k+1])}}
+                else if z == -1 {a3(ft[0],fc,fl[0])} else {let k=(-z-2) as usize; a3(if k==0{fc}else{ft[k-1]},ft[k],ft[k+1])} },
+            7 => {let k=x+y/2; if y&1==0 {a2(ft[k],ft[k+1])} else {a3(ft[k],ft[k+1],ft[k+2])}},
+            8 => {let k=(y+x/2).min(7); if x&1==0 {a2(fl[k],fl[(k+1).min(7)])} else {a3(fl[k],fl[(k+1).min(7)],fl[(k+2).min(7)])}},
+            _ => 128,
+        };
+        out[y*8+x] = v.clamp(0,255) as u8;
+    }}
+    out
+}
+
+fn intra4_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 16] {
+    let top = by > 0;
+    let left = bx > 0;
+    let mut t = [128i32; 8];
+    let mut l = [128i32; 8];
+    for i in 0..8 {
+        if top { t[i] = i32::from(recon[(by - 1) * stride + (bx + if i >= 4 && !top_right { 3 } else { i }).min(stride - 1)]); }
+        if left { l[i] = i32::from(recon[(by + i.min(3)).min(recon.len() / stride - 1) * stride + bx - 1]); }
+    }
+    let tl = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
+    let avg2 = |a: i32, b: i32| (a + b + 1) >> 1;
+    let avg3 = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+    let mut p = [128u8; 16];
+    for y in 0..4usize { for x in 0..4usize {
+        let v = match mode {
+            0 => t[x],
+            1 => l[y],
+            2 => match (top, left) {
+                (true, true) => (t[..4].iter().sum::<i32>() + l[..4].iter().sum::<i32>() + 4) >> 3,
+                (true, false) => (t[..4].iter().sum::<i32>() + 2) >> 2,
+                (false, true) => (l[..4].iter().sum::<i32>() + 2) >> 2,
+                _ => 128,
+            },
+            3 => { let k = x + y; avg3(t[k], t[k + 1], t[(k + 2).min(7)]) },
+            4 => { let k = x as i32 - y as i32;
+                let at = |n: i32| if n == -1 { tl } else if n < -1 { l[(-n - 2) as usize] } else { t[n as usize] };
+                avg3(at(k - 2), at(k - 1), at(k))
+            },
+            5 => { let z = 2 * x as i32 - y as i32;
+                if z >= 0 { let k = (z / 2) as usize; if z & 1 == 0 { avg2(if k == 0 { tl } else { t[k - 1] }, t[k]) } else { avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1]) } }
+                else if z == -1 { avg3(l[0], tl, t[0]) } else { let k = ((-z - 2) / 2) as usize; if z & 1 == 0 { avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1]) } else { avg3(l[k], l[k + 1], l[k + 2]) } }
+            },
+            6 => { let z = 2 * y as i32 - x as i32;
+                if z >= 0 { let k = (z / 2) as usize; if z & 1 == 0 { avg2(if k == 0 { tl } else { l[k - 1] }, l[k]) } else { avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1]) } }
+                else if z == -1 { avg3(t[0], tl, l[0]) } else { let k = ((-z - 2) / 2) as usize; if z & 1 == 0 { avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1]) } else { avg3(t[k], t[k + 1], t[k + 2]) } }
+            },
+            7 => { let k = x + y / 2; if y & 1 == 0 { avg2(t[k], t[k + 1]) } else { avg3(t[k], t[k + 1], t[k + 2]) } },
+            8 => { let k = y + x / 2; if x & 1 == 0 { avg2(l[k], l[k + 1]) } else { avg3(l[k], l[k + 1], l[k + 2]) } },
+            _ => 128,
+        };
+        p[y * 4 + x] = v.clamp(0, 255) as u8;
+    }}
+    p
 }
 
 fn build_intra16_pred(

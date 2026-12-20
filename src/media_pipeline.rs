@@ -34,6 +34,7 @@ pub mod ps;
 pub mod quality;
 pub mod scale;
 pub mod source;
+pub mod transport;
 pub mod types;
 
 #[cfg(test)]
@@ -562,6 +563,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
         SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => remux_mp4(request),
         SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
@@ -604,6 +606,7 @@ pub fn transcode(request: &mut EncodeRequest) -> R<String> {
     match kind {
         SourceKind::Mp4 => encode_movie(request),
         SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())

@@ -11,12 +11,29 @@ fn operation_widget() -> &'static OperationValue {
     })
 }
 fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
-    operation_widget()["controls"][kind][key]
+    let mut items: Vec<_> = operation_widget()["controls"][kind][key]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(OperationValue::as_str)
-        .collect()
+        .collect();
+    if kind == "dvd_nav" {
+        match key {
+            "actions" => items.push("menu_picture"),
+            "fields" => items.extend(MENU_FIELDS),
+            _ => {}
+        }
+    }
+    items
+}
+const MENU_FIELDS: [&str; 5] = [
+    "state:choice:selected|activated|plain", "button:uint", "millis:uint",
+    "menu_title:uint", "menu_number:uint",
+];
+struct MenuFrame {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
 }
 fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
     widget_list(kind, "fields")
@@ -89,6 +106,9 @@ struct OperationPanel {
     running: bool,
     refreshing: bool,
     preview: Option<PathBuf>,
+    menu_result: Option<Receiver<MenuFrame>>,
+    menu_frame: Option<MenuFrame>,
+    menu_open: bool,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
 }
@@ -128,12 +148,23 @@ impl Default for OperationPanel {
             running: false,
             refreshing: false,
             preview: None,
+            menu_result: None,
+            menu_frame: None,
+            menu_open: false,
             previewing: false,
             receiver: None,
         }
     }
 }
 impl OperationPanel {
+    fn visible_fields(&self) -> Vec<&'static str> {
+        let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "dvd_nav" {
+            fields.retain(|field| matches!(*field, "source:path" | "output:path")
+                || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        }
+        fields
+    }
     fn effective_bool(&self, key: &str) -> bool {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
@@ -190,7 +221,7 @@ impl OperationPanel {
         if self.kind == "transport_srt" {
             values.insert("role".into(), self.role.into());
         }
-        for spec in widget_list(self.kind, "fields") {
+        for spec in self.visible_fields() {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
@@ -357,6 +388,10 @@ impl App {
     fn operation_action(&mut self, key: &str) -> R<()> {
         if key == "operations_page" {
             self.page = Page::Operations;
+            return Ok(());
+        }
+        if key == "op:menu-close" || key == "op:menu-view" {
+            self.operation.menu_open = key == "op:menu-view" && self.operation.menu_frame.is_some();
             return Ok(());
         }
         if key == "op:action:watch_stop" && self.operation.refreshing {
@@ -536,6 +571,8 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:kind:") {
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
             self.operation.kind = operation_names()
                 .into_iter()
                 .find(|entry| *entry == value)
@@ -631,6 +668,10 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            self.operation.editing = "";
+            self.operation.dynamic_editing.clear();
+            self.operation.menu_frame = None;
+            self.operation.preview = None;
             self.operation.field_page = 0;
             self.operation.job_page = 0;
             match value {
@@ -655,6 +696,7 @@ impl App {
                 "watch_status" => "watch_status",
                 "watch_stop" => "watch_stop",
                 "play" => "play",
+                "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
@@ -735,7 +777,20 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if !crate::settings_registry::OPERATIONS
+            self.operation.menu_frame = None;
+            if name == "dvd_nav" && self.operation.action == "menu_picture" {
+                let (frame_tx, frame_rx) = mpsc::channel();
+                self.operation.menu_result = Some(frame_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| crate::dvd_nav::menu_preview(&input))
+                        .map(|(receipt, width, height, rgba)| {
+                            let _ = frame_tx.send(MenuFrame { width, height, rgba });
+                            receipt
+                        });
+                    let _ = tx.send(result);
+                });
+            } else if !crate::settings_registry::OPERATIONS
                 .iter()
                 .any(|entry| entry.0 == name)
                 || name == "hotkey_macros"
@@ -830,6 +885,10 @@ impl App {
                     Err(e) => format!("Error: {e}"),
                 };
                 self.operation.receiver = None;
+                if let Some(frames) = self.operation.menu_result.take() {
+                    self.operation.menu_frame = frames.try_recv().ok();
+                    self.operation.menu_open = self.operation.menu_frame.is_some();
+                }
                 self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
             }
         }
@@ -898,6 +957,31 @@ impl App {
         let x = 24;
         let width = w - 48;
         c.panel(x, 88, width, h - 148, 16, PANEL, LINE);
+        if self.operation.menu_open {
+            if let Some(frame) = &self.operation.menu_frame {
+                let scale = (c.px(width - 48) as f64 / frame.width as f64)
+                    .min(c.px(h - 248) as f64 / frame.height as f64);
+                let dw = (frame.width as f64 * scale) as usize;
+                let dh = (frame.height as f64 * scale) as usize;
+                let stride = c.w as usize;
+                let left = stride.saturating_sub(dw) / 2;
+                let top = c.px(156).max(0) as usize;
+                let pixels = c.data();
+                for y in 0..dh {
+                    let sy = y * frame.height / dh;
+                    for x in 0..dw {
+                        let src = (sy * frame.width + x * frame.width / dw) * 4;
+                        let rgb = &frame.rgba[src..src + 3];
+                        if let Some(pixel) = pixels.get_mut((top + y) * stride + left + x) {
+                            *pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+                        }
+                    }
+                }
+                c.txt(x + 24, 107, width - 200, "DVD menu", 22, true, WHITE);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
+                return;
+            }
+        }
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" {
                 c.txt(x + 24, 106, width - 48, "Media steps", 24, true, WHITE);
@@ -1114,7 +1198,7 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", _ => a },
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -1138,7 +1222,7 @@ impl App {
             274
         };
         let col = (width - 64) / 3;
-        let mut fields = widget_list(self.operation.kind, "fields");
+        let mut fields = self.operation.visible_fields();
         if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -1259,7 +1343,14 @@ impl App {
                     );
                 }
             } else {
-                self.operation_field(c, fx, fy, col, key, &key.replace('_', " "));
+                let label = if self.operation.action == "menu_picture" {
+                    match key {
+                        "output" => "PNG output", "button" => "Button (from zero)",
+                        "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
+                        "menu_number" => "Menu number", _ => key,
+                    }.to_owned()
+                } else { key.replace('_', " ") };
+                self.operation_field(c, fx, fy, col, key, &label);
             }
         }
         if fields.len() > 9 {
@@ -1315,7 +1406,9 @@ impl App {
             },
             1,
         );
-        if self.operation.preview.is_some() {
+        if self.operation.menu_frame.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
+        } else if self.operation.preview.is_some() {
             self.btn(
                 c,
                 x + 198,
@@ -1473,6 +1566,52 @@ impl App {
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn dvd_menu_controls_render_the_chosen_button_and_recover_from_invalid_input() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("disc-menu");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dvd_nav").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:action:play", "op:action:menu_picture"] {
+            assert!(app.hits.iter().any(|hit| hit.action == key));
+        }
+        app.action("op:action:menu_picture").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:state:activated"));
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:field:subtitle"));
+        let output = data.path.join("menu.png");
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:state:activated").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["state"], "activated");
+        assert!(payload.get("title").is_none());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.starts_with("Error"), "{}", app.operation.result);
+        assert!(!output.exists());
+        // Also drive the actual authoring fixture when supplied by the media-file run.
+        if let Some(root) = std::env::var_os("DISC_MENU_FIXTURE") {
+            app.action("op:field:source").unwrap();
+            app.input(root.to_str().unwrap());
+            execute(&mut app, &mut canvas);
+            assert!(app.operation.menu_open, "{}", app.operation.result);
+            let frame = app.operation.menu_frame.as_ref().unwrap();
+            assert_eq!((frame.width, frame.height), (720, 576));
+            let at = (136 * frame.width + 115) * 4;
+            assert!(frame.rgba[at] > 200 && frame.rgba[at + 1] < 40);
+            assert!(output.is_file());
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            std::fs::write("bloat/tmp/disc-menu.png", image).unwrap();
+            app.action("op:menu-close").unwrap();
+        }
+        app.action("op:action:play").unwrap();
+        let playback: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(playback["title"], 1);
+        assert!(playback.get("state").is_none());
+    }
     use super::*;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {

@@ -1,4 +1,4 @@
-//! A bounded HEVC picture decoder for the PCM subset.
+//! HEVC parameter parsing and a bounded PCM picture decoder.
 //!
 //! This subset decodes layer-zero IDR pictures with one intra slice whose
 //! whole picture is coded as an integer grid of 8 by 8, 8-bit 4:2:0 PCM
@@ -21,6 +21,7 @@ struct Sequence {
     id: u32,
     width: usize,
     height: usize,
+    conformance_window: bool,
     pcm_enabled: bool,
     pcm_bit_depth_luma: u8,
     pcm_bit_depth_chroma: u8,
@@ -262,7 +263,9 @@ fn skip_vui(bits: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> R<Option<(u3
     }
     bits.bit()?;
     if bits.bit()? {
-        return Err("HEVC PCM decoder does not support a default display window".into());
+        for _ in 0..4 {
+            bits.ue()?;
+        }
     }
     let timing_present = bits.bit()?;
     let frame_rate = if timing_present {
@@ -295,6 +298,61 @@ fn skip_vui(bits: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> R<Option<(u3
     Ok(frame_rate)
 }
 
+fn skip_scaling_list(bits: &mut BitReader<'_>) -> R<()> {
+    for size in 0..4 {
+        for matrix in (0..6).step_by(if size == 3 { 3 } else { 1 }) {
+            if !bits.bit()? {
+                bits.ue()?;
+            } else {
+                let count = usize::min(64, 1 << (4 + 2 * size));
+                if size > 1 {
+                    bits.se()?;
+                }
+                for _ in 0..count {
+                    bits.se()?;
+                }
+            }
+            let _ = matrix;
+        }
+    }
+    Ok(())
+}
+
+fn skip_short_term_sets(bits: &mut BitReader<'_>, count: usize) -> R<()> {
+    if count > 64 {
+        return Err("HEVC short-term reference set count exceeds 64".into());
+    }
+    let mut delta_counts = Vec::with_capacity(count);
+    for index in 0..count {
+        let predicted = index != 0 && bits.bit()?;
+        if predicted {
+            bits.bit()?;
+            bits.ue()?;
+            let previous = delta_counts[index - 1];
+            let mut retained = 0usize;
+            for _ in 0..=previous {
+                let used = bits.bit()?;
+                let use_delta = if used { true } else { bits.bit()? };
+                retained += usize::from(use_delta);
+            }
+            delta_counts.push(retained);
+        } else {
+            let negative = bits.ue()? as usize;
+            let positive = bits.ue()? as usize;
+            let total = negative.checked_add(positive).ok_or("HEVC reference count overflow")?;
+            if total > 64 {
+                return Err("HEVC reference set exceeds 64 entries".into());
+            }
+            for _ in 0..total {
+                bits.ue()?;
+                bits.bit()?;
+            }
+            delta_counts.push(total);
+        }
+    }
+    Ok(())
+}
+
 fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     let header = parse_nal_header(nal)?;
     if header.unit_type != SEQUENCE_PARAMETER_SET || header.layer_id != 0 {
@@ -318,12 +376,18 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     let height = usize::try_from(bits.ue()?).map_err(|_| "HEVC height exceeds this host")?;
     let conformance_window = bits.bit()?;
     if conformance_window {
-        return Err("cropped HEVC PCM pictures are not supported".into());
+        for _ in 0..4 {
+            bits.ue()?;
+        }
     }
     if bits.ue()? != 0 || bits.ue()? != 0 {
         return Err("HEVC PCM decoding supports 8-bit luma and chroma only".into());
     }
-    bits.ue()?;
+    let log2_max_pic_order_cnt_lsb = bits.ue()?.checked_add(4)
+        .ok_or("HEVC picture-order field width overflow")? as usize;
+    if log2_max_pic_order_cnt_lsb > 32 {
+        return Err("HEVC picture-order field exceeds 32 bits".into());
+    }
     bits.bit()?;
     bits.ue()?;
     bits.ue()?;
@@ -338,36 +402,36 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
         bits.ue()?;
     }
     let scaling_list_enabled = bits.bit()?;
-    if scaling_list_enabled {
-        return Err("HEVC PCM decoding does not accept scaling-list syntax".into());
+    if scaling_list_enabled && bits.bit()? {
+        skip_scaling_list(&mut bits)?;
     }
     bits.bit()?;
     let sao_enabled = bits.bit()?;
     let pcm_enabled = bits.bit()?;
-    if !pcm_enabled {
-        return Err("the HEVC sequence does not enable PCM coding units".into());
-    }
-    let pcm_bit_depth_luma = (bits.bits(4)? + 1) as u8;
-    let pcm_bit_depth_chroma = (bits.bits(4)? + 1) as u8;
-    if pcm_bit_depth_luma != 8 || pcm_bit_depth_chroma != 8 {
-        return Err("HEVC PCM decoding supports 8-bit PCM samples only".into());
-    }
-    let min_pcm_log2 = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
-    let max_pcm_log2 = min_pcm_log2
-        .checked_add(
-            u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?,
-        )
-        .ok_or("HEVC PCM block size overflow")?;
-    let pcm_loop_filter_disabled = bits.bit()?;
-    if bits.ue()? != 0 {
-        return Err("HEVC PCM decoding rejects short-term reference-set syntax".into());
-    }
+    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, min_pcm_log2, max_pcm_log2, pcm_loop_filter_disabled) =
+        if pcm_enabled {
+            let luma = (bits.bits(4)? + 1) as u8;
+            let chroma = (bits.bits(4)? + 1) as u8;
+            let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
+            let max = min.checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?)
+                .ok_or("HEVC PCM block size overflow")?;
+            (luma, chroma, min, max, bits.bit()?)
+        } else {
+            (0, 0, 0, 0, false)
+        };
+    let short_term_count = bits.ue()? as usize;
+    skip_short_term_sets(&mut bits, short_term_count)?;
     if bits.bit()? {
-        return Err("HEVC PCM decoding rejects long-term reference pictures".into());
+        let count = bits.ue()?;
+        if count > 32 {
+            return Err("HEVC long-term reference count exceeds 32".into());
+        }
+        for _ in 0..count {
+            bits.skip(log2_max_pic_order_cnt_lsb)?;
+            bits.bit()?;
+        }
     }
-    if bits.bit()? {
-        return Err("HEVC PCM decoding rejects temporal motion-vector prediction".into());
-    }
+    bits.bit()?;
     bits.bit()?;
     let vui_present = bits.bit()?;
     let frame_rate = if vui_present {
@@ -378,28 +442,15 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     if bits.bit()? {
         return Err("HEVC PCM decoding rejects sequence extensions".into());
     }
-    if width == 0
-        || height == 0
-        || width % 8 != 0
-        || height % 8 != 0
-        || min_cb_log2 != 3
-        || max_cb_log2 != 3
-    {
-        return Err(
-            "HEVC PCM decoding supports pictures built from 8 by 8 coding tree units".into(),
-        );
-    }
-    if min_pcm_log2 != 3 || max_pcm_log2 != 3 {
-        return Err("HEVC PCM decoding supports one 8 by 8 PCM coding unit".into());
-    }
-    if !pcm_loop_filter_disabled {
-        return Err("HEVC PCM samples require PCM loop filtering to be disabled".into());
+    if width == 0 || height == 0 {
+        return Err("HEVC picture dimensions must be nonzero".into());
     }
     Ok(Sequence {
         video_parameter_set_id,
         id,
         width,
         height,
+        conformance_window,
         pcm_enabled,
         pcm_bit_depth_luma,
         pcm_bit_depth_chroma,
@@ -452,10 +503,18 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     let transquant_bypass = bits.bit()?;
     let tiles = bits.bit()?;
     let entropy_coding_sync = bits.bit()?;
-    if transquant_bypass || tiles || entropy_coding_sync {
-        return Err(
-            "HEVC PCM decoding rejects transquant bypass, tiles and wavefront layouts".into(),
-        );
+    if tiles {
+        let columns = bits.ue()? as usize;
+        let rows = bits.ue()? as usize;
+        if columns > 1024 || rows > 1024 {
+            return Err("HEVC tile grid exceeds the supported syntax range".into());
+        }
+        if !bits.bit()? {
+            for _ in 0..columns + rows {
+                bits.ue()?;
+            }
+        }
+        bits.bit()?;
     }
     let loop_filter_across_slices = bits.bit()?;
     let deblocking_control_present = bits.bit()?;
@@ -470,13 +529,20 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
         }
     }
     if bits.bit()? {
-        return Err("HEVC PCM decoding rejects picture scaling lists".into());
+        skip_scaling_list(&mut bits)?;
     }
     bits.bit()?;
     bits.ue()?;
     let slice_header_extension = bits.bit()?;
     if bits.bit()? {
-        return Err("HEVC PCM decoding rejects picture extensions".into());
+        let range_extension = bits.bit()?;
+        let multilayer_extension = bits.bit()?;
+        let three_d_extension = bits.bit()?;
+        let scc_extension = bits.bit()?;
+        bits.skip(4)?;
+        if range_extension || multilayer_extension || three_d_extension || scc_extension {
+            return Err("HEVC picture extension syntax is not supported".into());
+        }
     }
     Ok(Picture {
         id,
@@ -577,6 +643,9 @@ fn decode_pcm_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec<u
         return Err("HEVC PCM decoding accepts IDR pictures from layer zero only".into());
     }
     if !sequence.pcm_enabled
+        || sequence.conformance_window
+        || sequence.width % 8 != 0
+        || sequence.height % 8 != 0
         || sequence.min_cb_log2 != 3
         || sequence.max_cb_log2 != 3
         || sequence.min_pcm_log2 != 3

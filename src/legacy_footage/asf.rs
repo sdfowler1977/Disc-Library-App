@@ -21,10 +21,10 @@ const STREAM_PROPERTIES: [u8; 16] = [
     0x91, 0x07, 0xdc, 0xb7, 0xb7, 0xa9, 0xcf, 0x11, 0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65,
 ];
 const VIDEO_MEDIA: [u8; 16] = [
-    0xc0, 0xef, 0x19, 0xbc, 0x4d, 0x5b, 0x11, 0xcf, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b,
+    0xc0, 0xef, 0x19, 0xbc, 0x4d, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b,
 ];
 const AUDIO_MEDIA: [u8; 16] = [
-    0x40, 0x9e, 0x69, 0xf8, 0x4d, 0x5b, 0x11, 0xcf, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b,
+    0x40, 0x9e, 0x69, 0xf8, 0x4d, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b,
 ];
 
 #[derive(Clone)]
@@ -402,18 +402,16 @@ fn extract_packet(
         return Err("ASF multiple-payload packet omits payload lengths".into());
     }
     for payload_index in 0..payload_count {
-        let payload_end = if multiple {
-            let payload_bytes = variable(packet, &mut at, payload_length_type)? as usize;
-            if payload_bytes == 0 {
-                return Err("ASF multiple-payload packet has an empty payload".into());
+        // Older single-object packets counted the header in a leading
+        // length. Standard packets put the data length after replicated data.
+        let mut legacy = false;
+        if multiple && payload_count == 1 {
+            let mut cursor = at;
+            let length = variable(packet, &mut cursor, payload_length_type)? as usize;
+            if cursor.checked_add(length) == Some(packet_end) {
+                legacy = true;
+                at = cursor;
             }
-            at.checked_add(payload_bytes)
-                .ok_or("ASF payload length overflow")?
-        } else {
-            packet_end
-        };
-        if payload_end > packet_end || payload_end < at {
-            return Err("ASF payload exceeds packet".into());
         }
         let stream_flags = *packet
             .get(at)
@@ -430,8 +428,15 @@ fn extract_packet(
             .get(at..replicated_end)
             .ok_or("Truncated ASF replicated data")?;
         at = replicated_end;
-        if at > payload_end {
-            return Err("ASF payload header exceeds its declared size".into());
+        let payload_end = if multiple && !legacy {
+            let length = variable(packet, &mut at, payload_length_type)? as usize;
+            if length == 0 { return Err("ASF multiple-payload packet has an empty payload".into()); }
+            at.checked_add(length).ok_or("ASF payload length overflow")?
+        } else {
+            packet_end
+        };
+        if payload_end > packet_end || payload_end < at {
+            return Err("ASF payload exceeds packet".into());
         }
         if replicated_len == 1 {
             let presentation =
@@ -442,6 +447,7 @@ fn extract_packet(
                 let size = usize::from(*packet.get(at).ok_or("Truncated ASF sub-payload size")?);
                 at += 1;
                 let finish = at.checked_add(size).ok_or("ASF sub-payload overflow")?;
+                if finish > payload_end { return Err("Truncated ASF sub-payload".into()); }
                 let bytes = packet.get(at..finish).ok_or("Truncated ASF sub-payload")?;
                 samples.push(Sample {
                     stream,
@@ -1036,6 +1042,27 @@ mod tests {
     fn rejects_truncated_asf_objects_and_packet_fragments() {
         assert!(decode(&HEADER_OBJECT).is_err());
         assert!(packet_size(&[0], None).is_err());
+    }
+
+    #[test]
+    fn separate_lengths_follow_each_stream_header_in_a_shared_packet() {
+        let mut packet = vec![0x01, 0x55];
+        packet.extend_from_slice(&[0; 6]);
+        packet.push(0x82);
+        for stream in [1, 2] {
+            packet.extend_from_slice(&[stream, 0, 0, 8]);
+            packet.extend_from_slice(&3u32.to_le_bytes());
+            packet.extend_from_slice(&42u32.to_le_bytes());
+            packet.extend_from_slice(&3u16.to_le_bytes());
+            packet.extend_from_slice(&[stream; 3]);
+        }
+        let mut samples = Vec::new();
+        extract_packet(&packet, &mut samples, &mut Vec::new()).unwrap();
+        assert_eq!(samples.len(), 2);
+        for sample in &samples {
+            assert_eq!(sample.timestamp, 42);
+            assert_eq!(sample.bytes, [sample.stream; 3]);
+        }
     }
 
     #[test]

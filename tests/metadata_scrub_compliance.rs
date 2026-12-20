@@ -53,6 +53,7 @@ mod mpeg2;
 mod ac3;
 #[path = "../src/media_pipeline/legacy.rs"]
 mod legacy;
+#[path = "../src/media_pipeline/transport.rs"] mod transport;
 #[path = "../src/media_pipeline/source.rs"]
 mod source;
 #[path = "../src/media_pipeline/profile.rs"]

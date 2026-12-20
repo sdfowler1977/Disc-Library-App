@@ -4,6 +4,22 @@ pub mod transport_srt;
 pub mod hotkey_macros;
 pub mod settings_registry;
 pub mod denoise_grain;
+pub mod streaming_outputs;
+pub mod dazzle_studio_mixer_widgets;
+pub mod scene_transitions;
+pub mod timeline_edl;
+pub mod multicam_sync;
+pub mod quality_guard;
+pub mod video_filters;
+pub mod studio_audio_mixer;
+pub mod proxy_smartrender;
+pub mod time_remap;
+pub mod keyframe_motion;
+pub mod interchange_atoms;
+pub mod media_organizer;
+pub mod motion_graphics;
+pub mod audio_restoration;
+pub mod render_queue;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 
