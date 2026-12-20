@@ -1402,11 +1402,19 @@ impl Reconstruction<'_> {
                 }
             }
             blocks.push(pixels);
+            if addr + 1 == limit {
+                break;
+            }
+            while data.len() * 8 - b.pos >= 11 && b.peek(11)? == 15 {
+                b.skip(11)?; // macroblock_stuffing may precede the slice tail
+            }
             let left = data.len() * 8 - b.pos;
-            if left == 0
-                || b.peek(left.min(11) as u8)? == 0
-                    && data[b.pos.div_ceil(8)..].iter().all(|&v| v == 0)
-            {
+            // Main Profile slices stay within a macroblock row. Once the last
+            // column is complete, any remaining stuffing belongs to the slice
+            // tail, not to another address increment. Before that column, 23
+            // zero bits are the start-code prefix guard, even if subsequent
+            // bytes in this packet contain nonzero data.
+            if b.peek(left.min(23) as u8)? == 0 {
                 break;
             }
             let inc = read_address_increment(&mut b)?;
@@ -1979,6 +1987,151 @@ mod tests {
             },
         );
         w
+    }
+    fn two_slice_picture(first_tail: &[(u32, u8)], last_tail: &[(u32, u8)]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        write_sequence_header(
+            &mut w,
+            &Mpeg2ClipSpec {
+                width: 32,
+                height: 16,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 1,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 16,
+            },
+        );
+        picture(&mut w, 1, 0, 3);
+        write_intra_macroblock(&mut w, 40, 128, 128, &mut [128; 3]);
+        for &(value, bits) in first_tail {
+            w.write_bits(value, bits);
+        }
+        w.write_start_code(1);
+        w.write_bits(8, 5);
+        w.write_bits(1, 1); // slice extension
+        w.write_bits(0x80, 8); // intra_slice_flag and extension bits
+        w.write_bits(1, 1); // extra_bit_slice
+        w.write_bits(0x5a, 8); // extra_information_slice
+        w.write_bits(0, 1);
+        w.write_bits(0b01, 2); // increment 011 prefix; writer supplies final bit
+        write_intra_macroblock(&mut w, 80, 128, 128, &mut [128; 3]);
+        for &(value, bits) in last_tail {
+            w.write_bits(value, bits);
+        }
+        w.write_start_code(0xb7);
+        w.finish()
+    }
+    #[test]
+    fn split_slice_boundary_and_row_tail_decode() {
+        // Nonzero data after the 23-bit guard must not be parsed as an
+        // address increment. A nonzero row tail is likewise not another MB.
+        let frames =
+            decode_mpeg2(&two_slice_picture(&[(0, 23), (1, 1)], &[(1, 1)])).expect("split slice");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].y[0], 40);
+        assert_eq!(frames[0].y[16], 80);
+    }
+    #[test]
+    fn dvd_frame_slice_thirty_reaches_last_column() {
+        let mut stream = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 720,
+            height: 480,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 1,
+            telecined: true,
+            letterboxed: false,
+            luma_level: 16,
+        });
+        let clean = decode_mpeg2(&stream).expect("clean 720x480 frame picture");
+        stream.splice(stream.len() - 4..stream.len() - 4, [0xff, 0xff]);
+        let noisy = decode_mpeg2(&stream).expect("720x480 frame picture with row tail");
+        assert_eq!((noisy[0].width, noisy[0].height), (720, 480));
+        assert_eq!(noisy[0].y, clean[0].y);
+        assert_ne!(
+            noisy[0].y[29 * 16 * 720],
+            noisy[0].y[29 * 16 * 720 + 44 * 16]
+        );
+    }
+    #[test]
+    fn dvd_field_pair_with_nonzero_slice_tails() {
+        let spec = Mpeg2ClipSpec {
+            width: 720,
+            height: 480,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 1,
+            telecined: true,
+            letterboxed: false,
+            luma_level: 16,
+        };
+        let mut w = BitWriter::new();
+        write_sequence_header(&mut w, &spec);
+        for structure in [1, 2] {
+            picture(&mut w, 1, 0, structure);
+            for row in 0..15 {
+                if row != 0 {
+                    w.write_start_code(row + 1);
+                    w.write_bits(8, 5);
+                    w.write_bits(0, 1);
+                }
+                let mut pred = [128; 3];
+                for _ in 0..45 {
+                    write_intra_macroblock(
+                        &mut w,
+                        if structure == 1 { 40 } else { 80 },
+                        128,
+                        128,
+                        &mut pred,
+                    );
+                }
+                w.write_bits(0xff, 8);
+            }
+        }
+        w.write_start_code(0xb7);
+        let frames = decode_mpeg2(&w.finish()).expect("720x480 field pair");
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (720, 480));
+        assert_eq!(frames[0].y[0], 40);
+        assert_eq!(frames[0].y[720], 80);
+    }
+    #[test]
+    fn stuffing_and_escape_keep_address_checks_before_row_end() {
+        let frames = decode_mpeg2(&two_slice_picture(
+            &[(0b00000001111, 11), (0, 23)],
+            &[(0b00000001111, 11)],
+        ))
+        .expect("slice stuffing");
+        assert_eq!(frames[0].y[16], 80);
+        let mut w = BitWriter::new();
+        write_sequence_header(
+            &mut w,
+            &Mpeg2ClipSpec {
+                width: 32,
+                height: 16,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 1,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 16,
+            },
+        );
+        picture(&mut w, 1, 0, 3);
+        write_intra_macroblock(&mut w, 40, 128, 128, &mut [128; 3]);
+        w.write_bits(0b00000001111, 11);
+        write_intra_macroblock(&mut w, 80, 128, 128, &mut [40, 128, 128]);
+        w.write_start_code(0xb7);
+        assert_eq!(decode_mpeg2(&w.finish()).unwrap()[0].y[16], 80);
+        // An escape requires a following increment and must not silently
+        // become a slice terminator before the row is complete.
+        assert!(
+            decode_mpeg2(&two_slice_picture(&[(0b00000001000, 11), (0b011, 3)], &[]))
+                .unwrap_err()
+                .contains("invalid macroblock address")
+        );
+        assert!(decode_mpeg2(&two_slice_picture(&[(0b011, 3)], &[]))
+            .unwrap_err()
+            .contains("invalid macroblock address"));
+        assert!(decode_mpeg2(&two_slice_picture(&[(0, 22), (1, 1)], &[])).is_err());
     }
     fn picture(w: &mut BitWriter, kind: u32, t: u32, structure: u32) {
         w.write_start_code(0);
