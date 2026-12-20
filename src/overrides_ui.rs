@@ -1,4 +1,4 @@
-// Advanced section panels and actions for all 21 hidden settings (DL-103).
+// Professional section panels and actions for all 21 hidden settings (DL-103).
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
     fn draw_adv_row(
@@ -75,8 +75,8 @@ impl App {
     }
 
     fn draw_advanced(&mut self, c: &mut Canvas, w: i32, h: i32) {
-        // The Advanced panel covers the page and any dialog under it. Drop their hit regions so
-        // a click on an Advanced control cannot land on a hidden control registered earlier.
+        // The Professional panel covers the page and any dialog under it. Drop their hit regions so
+        // a click on a Professional control cannot land on a hidden control registered earlier.
         self.hits.clear();
         c.panel(0, 0, w, h, 0, 0x09111c, 0x09111c);
         let width = 760;
@@ -97,11 +97,11 @@ impl App {
         let s = width - 48;
         c.panel(l, t, width, ht, 16, PANEL, 0x2c4259);
         let heading = match self.page {
-            Page::Main | Page::Settings => "Advanced  —  Data, Engines, Processing & Actions",
-            Page::Connections => "Advanced  —  Providers, Node & Headless Server",
-            Page::Details => "Advanced  —  Recovery",
-            Page::Library => "Advanced  —  Titles & Library Scan",
-            _ => "Advanced",
+            Page::Main | Page::Settings => "Professional  —  Data, Engines, Processing & Actions",
+            Page::Connections => "Professional  —  Providers, Node & Headless Server",
+            Page::Details => "Professional  —  Recovery",
+            Page::Library => "Professional  —  Titles & Library Scan",
+            _ => "Professional",
         };
         c.txt(x, t + 18, s - 110, heading, 19, true, WHITE);
         self.btn(c, x + s - 96, t + 14, 96, 32, "adv:close", "Done", 1);

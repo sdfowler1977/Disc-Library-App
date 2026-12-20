@@ -15,11 +15,11 @@ impl App {
         let lw = 552;
         let rx = 24 + lw + 48;
         let rw = w - rx - 24;
-        // Page header: title, the Advanced button for the 18 hidden settings, and the
+        // Page header: title, the Professional button for the 18 hidden settings, and the
         // pending-changes badge.
         c.icon(33, top - 30, "controls", CYAN);
         c.txt(57, top - 42, 240, "Settings", 21, true, WHITE);
-        self.btn(c, 230, top - 44, 92, 28, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
+        self.btn(c, 230, top - 44, 104, 28, "adv:open", "Professional", if self.adv_open { 2 } else { 0 });
         c.text(
             340,
             top - 40,
