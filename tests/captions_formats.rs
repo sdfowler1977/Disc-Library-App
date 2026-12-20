@@ -18,6 +18,24 @@ fn scc_preserves_two_rows_and_channel() {
 }
 
 #[test]
+fn scc_keeps_a_cue_at_zero_seconds() {
+    // A cue at frame zero holds no frames before it, so its loading words
+    // share frame zero itself; the cue keeps its timing through the round
+    // trip, and the cue that follows keeps the schedule after it.
+    let first = Cue::new(0, 2_000, "Opening line\nstill here");
+    let second = Cue::new(3_000, 5_000, "Closing line");
+    let encoded = try_write_scc(&[first, second.clone()]).unwrap();
+    let decoded = parse_scc(&encoded).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].text, "Opening line\nstill here");
+    assert_eq!(decoded[0].start_ms, 0);
+    assert!((decoded[0].end_ms as i64 - 2_000).abs() <= 34);
+    assert_eq!(decoded[1].text, "Closing line");
+    assert!((decoded[1].start_ms as i64 - 3_000).abs() <= 34);
+    assert!((decoded[1].end_ms as i64 - 5_000).abs() <= 34);
+}
+
+#[test]
 fn mcc_cdp_preserves_extended_service() {
     let mut cue = Cue::new(1_000, 3_000, "Digital caption");
     cue.identifier = Some("SERVICE63".into());

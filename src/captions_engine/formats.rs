@@ -231,37 +231,40 @@ fn scc_events(cues: &[Cue]) -> R<Vec<(u64, (u8, u8))>> {
         words.push((channel, 0x2f));
         plans.push((ms_frame(cue.start_ms), ms_frame(cue.end_ms), channel, words));
     }
-    let mut events = Vec::new();
     let mut occupied = std::collections::HashSet::new();
-    for (start, end, channel, words) in &plans {
+    for (start, end, _, _) in &plans {
         if !occupied.insert(*start) || !occupied.insert(*end) {
             return Err("two SCC display events require the same frame".into());
         }
-        events.push((*start, *words.last().ok_or("empty SCC word stream")?));
-        events.push((*end, (*channel, 0x2c)));
     }
+    let mut events = Vec::new();
     let mut prior = [None, None];
-    for (start, _end, channel, words) in plans {
-        let channel_index = if channel == 0x1c { 1 } else { 0 };
-        let mut candidate = start
-            .checked_sub(1)
-            .ok_or("SCC cue has no preload frames")?;
+    for (start, end, channel, words) in &plans {
+        let channel_index = if *channel == 0x1c { 1 } else { 0 };
+        // The words that load a caption live on the frames before it
+        // appears. A cue at frame zero holds no frames before it, so the
+        // words that do not fit share frame zero itself: the reader
+        // carries every word of a frame in the order the file holds it,
+        // and a cue's own words are written before the command that shows
+        // it, so a cue at zero keeps its timing.
+        let mut candidate = start.checked_sub(1);
+        let mut placed: Vec<(u64, (u8, u8))> = Vec::new();
         for word in words[..words.len() - 1].iter().rev() {
-            while occupied.contains(&candidate) {
-                candidate = candidate
-                    .checked_sub(1)
-                    .ok_or("SCC cue has no free preload frames")?;
+            let mut frame = candidate.unwrap_or(0);
+            while occupied.contains(&frame) && frame > 0 {
+                frame -= 1;
             }
-            if prior[channel_index].is_some_and(|bound| candidate <= bound) {
+            if prior[channel_index].is_some_and(|bound| frame <= bound) {
                 return Err("SCC cue has insufficient frames after the preceding caption".into());
             }
-            occupied.insert(candidate);
-            events.push((candidate, *word));
-            if candidate > 0 {
-                candidate -= 1;
-            }
+            occupied.insert(frame);
+            placed.push((frame, *word));
+            candidate = frame.checked_sub(1);
         }
-        prior[channel_index] = Some(start);
+        placed.reverse();
+        events.extend(placed);
+        events.push((*start, *words.last().ok_or("empty SCC word stream")?));
+        events.push((*end, (*channel, 0x2c)));
     }
     events.sort_by_key(|event| event.0);
     Ok(events)
