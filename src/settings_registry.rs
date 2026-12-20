@@ -1,0 +1,2324 @@
+//! The mode-aware settings registry.
+//!
+//! One typed inventory of every setting the program reads, the layer each
+//! value came from, and the rule that refuses a value the hardware or the
+//! protocol cannot carry. The registry is the one place a setting is named:
+//! no other module holds a setting's name, its default or its bound.
+//!
+//! # The layers
+//!
+//! A value can come from seven places. They are ordered, and the highest
+//! layer that holds a value for a key wins:
+//!
+//! 1. the built-in default,
+//! 2. a saved profile,
+//! 3. the preset of the running mode,
+//! 4. a deterministic recommendation,
+//! 5. a proposal from the assistant,
+//! 6. a user override,
+//! 7. a value the command line or a served session set.
+//!
+//! The proposal layer is the one exception. A proposal is staged for the user
+//! to look at and is never the value the program runs with: the assistant
+//! switch is off by default, a proposal is refused while it is off, and a
+//! proposal that is accepted becomes a user override.
+//!
+//! # Bounds
+//!
+//! A setting carries a rule, and every rule names a floor or a physical fact:
+//! a value has to be larger than zero, a picture size has to be even because
+//! the frame is carried on a 4:2:0 grid, a port has to sit in the range the
+//! transport allows. No setting carries a ceiling the program invented. A
+//! value that breaks its rule is refused with the reason; it is never quietly
+//! replaced by a smaller one.
+//!
+//! # The audit
+//!
+//! Every setting is described by a descriptor that names its key, its type,
+//! its unit, its default, its rule, the modes that show it and how many
+//! readers read it. The audit walks the descriptors and the layers and
+//! reports a setting no reader reads, a ceiling the program invented, a
+//! default that breaks its own rule and a layer that holds a key the
+//! inventory does not know.
+//!
+//! # Identity
+//!
+//! The saved document holds registered keys, their values and the running
+//! mode, and nothing else. It carries no user name, no host name and
+//! nothing else the machine knows about the person using it, so a settings
+//! file can be handed to another machine as it is.
+
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+// ---------------------------------------------------------------------------
+// The modes
+// ---------------------------------------------------------------------------
+
+/// The two modes the program runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mode {
+    /// The mode that records what plays, hands free.
+    Basic,
+    /// The mode that composites a scene and encodes it to a file.
+    Professional,
+}
+
+impl Mode {
+    /// Both modes, in the order the program offers them.
+    pub const ALL: [Mode; 2] = [Mode::Basic, Mode::Professional];
+
+    /// The name the program shows for the mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Basic => "Basic",
+            Mode::Professional => "Professional",
+        }
+    }
+
+    /// The name the mode is stored under.
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Basic => "basic",
+            Mode::Professional => "professional",
+        }
+    }
+
+    /// Read a stored mode name. The name the earlier builds saved for the
+    /// professional mode is read as the professional mode, so a saved file
+    /// keeps working.
+    pub fn parse(text: &str) -> Option<Mode> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "basic" => Some(Mode::Basic),
+            "professional" | LEGACY_PROFESSIONAL_MODE => Some(Mode::Professional),
+            _ => None,
+        }
+    }
+}
+
+/// The modes that show every setting.
+const BOTH_MODES: &[Mode] = &[Mode::Basic, Mode::Professional];
+/// The modes that show the basic capture settings.
+const BASIC_ONLY: &[Mode] = &[Mode::Basic];
+/// The modes that show the professional capture settings.
+const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Professional];
+
+// ---------------------------------------------------------------------------
+// The values
+// ---------------------------------------------------------------------------
+
+/// The kind of value a setting holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueType {
+    /// A switch.
+    Bool,
+    /// A whole number.
+    Int,
+    /// A number with a fraction.
+    Float,
+    /// A name, an address or a path.
+    Text,
+}
+
+impl ValueType {
+    /// The name the kind is described by.
+    pub fn label(self) -> &'static str {
+        match self {
+            ValueType::Bool => "switch",
+            ValueType::Int => "whole number",
+            ValueType::Float => "number",
+            ValueType::Text => "text",
+        }
+    }
+}
+
+/// One value of a setting.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingValue {
+    /// A switch, on or off.
+    Bool(bool),
+    /// A whole number.
+    Int(i64),
+    /// A number with a fraction.
+    Float(f64),
+    /// A name, an address or a path.
+    Text(String),
+}
+
+impl SettingValue {
+    /// The kind of the value.
+    pub fn kind(&self) -> ValueType {
+        match self {
+            SettingValue::Bool(_) => ValueType::Bool,
+            SettingValue::Int(_) => ValueType::Int,
+            SettingValue::Float(_) => ValueType::Float,
+            SettingValue::Text(_) => ValueType::Text,
+        }
+    }
+
+    /// The switch the value holds.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            SettingValue::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The whole number the value holds.
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            SettingValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The number the value holds.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            SettingValue::Float(v) => Some(*v),
+            SettingValue::Int(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    /// The text the value holds.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            SettingValue::Text(v) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The value as the JSON a document holds.
+    pub fn to_json(&self) -> Value {
+        match self {
+            SettingValue::Bool(v) => json!(v),
+            SettingValue::Int(v) => json!(v),
+            SettingValue::Float(v) => json!(v),
+            SettingValue::Text(v) => json!(v),
+        }
+    }
+
+    /// Read a value of the given kind from the JSON a document holds.
+    pub fn from_json(value: &Value, kind: ValueType) -> Result<SettingValue, RegistryError> {
+        match kind {
+            ValueType::Bool => value
+                .as_bool()
+                .map(SettingValue::Bool)
+                .ok_or_else(|| RegistryError::Malformed {
+                    reason: "a switch was expected".into(),
+                }),
+            ValueType::Int => value
+                .as_i64()
+                .map(SettingValue::Int)
+                .ok_or_else(|| RegistryError::Malformed {
+                    reason: "a whole number was expected".into(),
+                }),
+            ValueType::Float => value
+                .as_f64()
+                .map(SettingValue::Float)
+                .ok_or_else(|| RegistryError::Malformed {
+                    reason: "a number was expected".into(),
+                }),
+            ValueType::Text => value
+                .as_str()
+                .map(|v| SettingValue::Text(v.to_owned()))
+                .ok_or_else(|| RegistryError::Malformed {
+                    reason: "a name was expected".into(),
+                }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The layers
+// ---------------------------------------------------------------------------
+
+/// Where a value came from. The order of the variants is the order of
+/// precedence: a value from a later variant wins over one from an earlier
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// The value the program ships with.
+    BuiltInDefault,
+    /// A value from a saved profile.
+    Profile,
+    /// A value from the preset of the running mode.
+    ModePreset,
+    /// A value the program worked out for itself.
+    DeterministicRecommendation,
+    /// A value the assistant proposed. It is staged for the user and is
+    /// never the value the program runs with.
+    AiProposal,
+    /// A value the user chose.
+    UserOverride,
+    /// A value the command line or a served session set.
+    CliOrServeSession,
+}
+
+impl Origin {
+    /// The name the origin is described by.
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::BuiltInDefault => "built-in default",
+            Origin::Profile => "profile",
+            Origin::ModePreset => "mode preset",
+            Origin::DeterministicRecommendation => "recommendation",
+            Origin::AiProposal => "proposal",
+            Origin::UserOverride => "user override",
+            Origin::CliOrServeSession => "session",
+        }
+    }
+}
+
+/// What a setting's number counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// The value is a switch or a name.
+    None,
+    /// Frames per second.
+    FramesPerSecond,
+    /// Pixels.
+    Pixels,
+    /// Kilobits per second.
+    KilobitsPerSecond,
+    /// Milliseconds.
+    Milliseconds,
+    /// Seconds.
+    Seconds,
+    /// Minutes.
+    Minutes,
+    /// Bytes.
+    Bytes,
+    /// Decibels relative to full scale.
+    Decibels,
+    /// A level on a scale.
+    Level,
+    /// A fraction of the picture.
+    Fraction,
+    /// A network port.
+    Port,
+    /// A count of presses.
+    Count,
+    /// A folder or a path.
+    Folder,
+    /// One of a fixed set of names.
+    Choice,
+}
+
+impl Unit {
+    /// The name the unit is described by.
+    pub fn label(self) -> &'static str {
+        match self {
+            Unit::None => "none",
+            Unit::FramesPerSecond => "frames per second",
+            Unit::Pixels => "pixels",
+            Unit::KilobitsPerSecond => "kilobits per second",
+            Unit::Milliseconds => "milliseconds",
+            Unit::Seconds => "seconds",
+            Unit::Minutes => "minutes",
+            Unit::Bytes => "bytes",
+            Unit::Decibels => "decibels",
+            Unit::Level => "level",
+            Unit::Fraction => "fraction of the picture",
+            Unit::Port => "port",
+            Unit::Count => "count",
+            Unit::Folder => "path",
+            Unit::Choice => "choice",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rules
+// ---------------------------------------------------------------------------
+
+/// The rule a value has to satisfy. Every rule names a floor or a physical
+/// fact; none of them names a ceiling the program invented.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule {
+    /// A switch.
+    Boolean,
+    /// A number larger than zero.
+    Positive,
+    /// A number of zero or more.
+    NonNegative,
+    /// A picture size: larger than zero and even, because the frame is
+    /// carried on a 4:2:0 grid.
+    PictureSize,
+    /// A picture size that may be zero, which keeps the size that was
+    /// captured.
+    PictureSizeOrKeep,
+    /// A network port, in the range the transport allows.
+    Port,
+    /// A fraction of the picture, from nothing to all of it.
+    Fraction,
+    /// A sound level, never above full scale.
+    SoundLevel,
+    /// One of a fixed set of names.
+    Choice(&'static [&'static str]),
+    /// A free name, an address or a path.
+    Text,
+}
+
+impl Rule {
+    /// Check a value against the rule. A value that breaks the rule is
+    /// refused with the reason; it is never changed.
+    pub fn check(&self, kind: ValueType, value: &SettingValue) -> Result<(), String> {
+        if value.kind() != kind {
+            return Err(format!(
+                "the value must be a {}",
+                kind.label()
+            ));
+        }
+        match self {
+            Rule::Boolean => Ok(()),
+            Rule::Positive => match value {
+                SettingValue::Int(v) if *v <= 0 => {
+                    Err("the value must be larger than zero".to_owned())
+                }
+                SettingValue::Float(v) if *v <= 0.0 => {
+                    Err("the value must be larger than zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::NonNegative => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                SettingValue::Float(v) if *v < 0.0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PictureSize => match value {
+                SettingValue::Int(v) if *v <= 0 => {
+                    Err("the picture size must be larger than zero".to_owned())
+                }
+                SettingValue::Int(v) if *v % 2 != 0 => Err(
+                    "the picture size must be even, because the frame is carried on a 4:2:0 grid"
+                        .to_owned(),
+                ),
+                _ => Ok(()),
+            },
+            Rule::PictureSizeOrKeep => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the picture size must not be below zero".to_owned())
+                }
+                SettingValue::Int(v) if *v % 2 != 0 => Err(
+                    "the picture size must be even, because the frame is carried on a 4:2:0 grid"
+                        .to_owned(),
+                ),
+                _ => Ok(()),
+            },
+            Rule::Port => match value {
+                SettingValue::Int(v) if *v < 1 || *v > 65535 => {
+                    Err("the port must be between 1 and 65535".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::Fraction => match value {
+                SettingValue::Float(v) if *v < 0.0 || *v > 1.0 => {
+                    Err("the fraction must be between zero and one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::SoundLevel => match value {
+                SettingValue::Float(v) if *v > 0.0 => {
+                    Err("the level must not be above full scale".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::Choice(names) => match value.as_text() {
+                Some(text) if names.contains(&text) => Ok(()),
+                Some(_) => Err(format!("use one of: {}", names.join(", "))),
+                None => Err("the value must be a name".to_owned()),
+            },
+            Rule::Text => Ok(()),
+        }
+    }
+}
+
+/// The largest value a setting may hold, when the world imposes one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpperBound {
+    /// Nothing limits the value from above.
+    Unbounded,
+    /// The largest value the transport itself allows.
+    ProtocolMaximum {
+        /// The value.
+        value: SettingValue,
+        /// What imposes it.
+        protocol: &'static str,
+    },
+    /// The largest value the quantity itself allows.
+    PhysicalMaximum {
+        /// The value.
+        value: SettingValue,
+        /// What imposes it.
+        quantity: &'static str,
+    },
+    /// A ceiling the program invented. The inventory must hold none.
+    Artificial {
+        /// The value.
+        value: SettingValue,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// The descriptors
+// ---------------------------------------------------------------------------
+
+/// What the registry knows about one setting.
+#[derive(Clone, Debug)]
+pub struct SettingDescriptor {
+    /// The name the setting is stored and read under.
+    pub key: &'static str,
+    /// The name the program shows for the setting.
+    pub label: &'static str,
+    /// The kind of value the setting holds.
+    pub kind: ValueType,
+    /// What the setting's number counts.
+    pub unit: Unit,
+    /// The value the setting starts from.
+    pub default: SettingValue,
+    /// The rule a value has to satisfy.
+    pub rule: Rule,
+    /// The modes that show the setting.
+    pub visible_modes: &'static [Mode],
+    /// How many readers read the setting. A setting no reader reads is a
+    /// dead key.
+    pub reader_count: u32,
+    /// The largest value the setting may hold.
+    pub upper_bound: UpperBound,
+}
+
+/// One setting as the program shows it.
+#[derive(Clone, Debug)]
+pub struct SettingView {
+    /// The name the setting is stored and read under.
+    pub key: &'static str,
+    /// The name the program shows for the setting.
+    pub label: &'static str,
+    /// The kind of value the setting holds.
+    pub kind: ValueType,
+    /// What the setting's number counts.
+    pub unit: Unit,
+    /// The value the setting starts from.
+    pub default: SettingValue,
+    /// The value the setting holds now.
+    pub value: SettingValue,
+    /// Where the value came from.
+    pub origin: Origin,
+    /// The modes that show the setting.
+    pub visible_modes: &'static [Mode],
+    /// Whether the running mode shows the setting.
+    pub visible: bool,
+    /// How many readers read the setting.
+    pub reader_count: u32,
+}
+
+/// One thing the audit found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditFinding {
+    /// The setting the finding is about.
+    pub key: String,
+    /// What is wrong.
+    pub reason: String,
+}
+
+// ---------------------------------------------------------------------------
+// The errors
+// ---------------------------------------------------------------------------
+
+/// Why the registry refused a request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RegistryError {
+    /// The key is not in the inventory.
+    UnknownKey {
+        /// The key that was asked for.
+        key: String,
+    },
+    /// The value is not the kind the setting holds.
+    TypeMismatch {
+        /// The key that was asked for.
+        key: String,
+        /// The kind the setting holds.
+        expected: ValueType,
+        /// The kind that was offered.
+        found: ValueType,
+    },
+    /// The value breaks the rule the setting carries.
+    Refused {
+        /// The key that was asked for.
+        key: String,
+        /// Why the value was refused.
+        reason: String,
+    },
+    /// The setting belongs to the other mode.
+    WrongMode {
+        /// The key that was asked for.
+        key: String,
+        /// The mode that owns the setting.
+        mode: Mode,
+    },
+    /// The assistant is switched off, so it may propose nothing.
+    AssistantOff {
+        /// The key the proposal was for.
+        key: String,
+    },
+    /// There is no staged proposal for the key.
+    NoProposal {
+        /// The key that was asked for.
+        key: String,
+    },
+    /// The document is not a settings document.
+    Malformed {
+        /// Why the document cannot be read.
+        reason: String,
+    },
+    /// The file could not be read or written.
+    Io {
+        /// Why the file could not be used.
+        reason: String,
+    },
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::UnknownKey { key } => {
+                write!(f, "there is no setting named {key:?}")
+            }
+            RegistryError::TypeMismatch {
+                key,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the setting {key:?} holds a {}, not a {}",
+                found.label(),
+                expected.label()
+            ),
+            RegistryError::Refused { key, reason } => {
+                write!(f, "the setting {key:?} was refused: {reason}")
+            }
+            RegistryError::WrongMode { key, mode } => write!(
+                f,
+                "the setting {key:?} belongs to the {} mode",
+                mode.label()
+            ),
+            RegistryError::AssistantOff { key } => write!(
+                f,
+                "the assistant is switched off, so it may propose nothing for {key:?}"
+            ),
+            RegistryError::NoProposal { key } => {
+                write!(f, "there is no staged proposal for {key:?}")
+            }
+            RegistryError::Malformed { reason } => {
+                write!(f, "the settings document cannot be read: {reason}")
+            }
+            RegistryError::Io { reason } => {
+                write!(f, "the settings file cannot be used: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+// ---------------------------------------------------------------------------
+// The names
+// ---------------------------------------------------------------------------
+
+/// The key the running mode is stored under.
+pub const MODE_KEY: &str = "capture.mode";
+
+/// The key the assistant switch is stored under.
+pub const ASSISTANT_KEY: &str = "cap.ai";
+
+/// The name the earlier builds saved for the professional mode.
+const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
+
+/// The names the earlier builds saved, and the names they read as now.
+const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
+    ("cap.adv.fps", "cap.pro.fps"),
+    ("cap.adv.record", "cap.pro.record"),
+    ("cap.adv.endpoint", "cap.pro.endpoint"),
+    ("cap.adv.encoder", "cap.pro.encoder"),
+    ("cap.adv.video_kbps", "cap.pro.video_kbps"),
+    ("cap.adv.audio_kbps", "cap.pro.audio_kbps"),
+    ("cap.adv.output_height", "cap.pro.output_height"),
+    ("cap.adv.camera_fx", "cap.pro.camera_effects"),
+    ("cap.adv.mic_fx", "cap.pro.mic_effects"),
+    ("cap.adv.sdi_device", "cap.pro.sdi_device"),
+    ("cap.adv.sdi_timecode", "cap.pro.sdi_timecode"),
+    ("cap.adv.sdi_key_fill", "cap.pro.sdi_key_fill"),
+    ("cap.basic.suppress_hotkeys", "hotkeys.suppress_from_source"),
+    ("adv.play_up", "hotkeys.menu_up_presses"),
+    ("adv.capture_scene", "cap.pro.scene"),
+    ("adv.capture_layers", "cap.pro.layers"),
+    ("adv.capture_stream", "cap.pro.stream"),
+    ("adv.capture_card", "cap.pro.card"),
+    ("adv.capture_encoder_tune", "cap.pro.encoder_tune"),
+    ("adv.capture_auto_record", "cap.pro.auto_record"),
+];
+
+/// The name a saved key reads as now.
+fn canonical_key(key: &str) -> &str {
+    LEGACY_KEY_ALIASES
+        .iter()
+        .find(|(old, _)| *old == key)
+        .map(|(_, new)| *new)
+        .unwrap_or(key)
+}
+
+// ---------------------------------------------------------------------------
+// The inventory
+// ---------------------------------------------------------------------------
+
+/// Build one descriptor. The bound a rule implies is filled in here, so the
+/// inventory never carries a bound it did not derive from the rule.
+fn descriptor(
+    key: &'static str,
+    label: &'static str,
+    kind: ValueType,
+    unit: Unit,
+    default: SettingValue,
+    rule: Rule,
+    visible_modes: &'static [Mode],
+    reader_count: u32,
+) -> SettingDescriptor {
+    SettingDescriptor {
+        key,
+        label,
+        kind,
+        unit,
+        default,
+        rule,
+        visible_modes,
+        reader_count,
+        upper_bound: bound_for(&rule),
+    }
+}
+
+/// The bound a rule implies.
+fn bound_for(rule: &Rule) -> UpperBound {
+    match rule {
+        Rule::Port => UpperBound::ProtocolMaximum {
+            value: SettingValue::Int(65535),
+            protocol: "the transport's port range",
+        },
+        Rule::Fraction => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(1.0),
+            quantity: "the whole picture",
+        },
+        _ => UpperBound::Unbounded,
+    }
+}
+
+/// The settings the program reads, with the values they start from.
+///
+/// The defaults are the ones the product shipped with; a mode preset, a
+/// profile or an override may hold a different value, and the built-in
+/// default stays the value every layer above it falls back to.
+pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
+    vec![
+        // The registry itself.
+        descriptor(
+            MODE_KEY,
+            "Capture mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("basic".to_owned()),
+            Rule::Choice(&["basic", "professional"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            ASSISTANT_KEY,
+            "Assistant suggestions",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        // The basic capture: what plays, recorded hands free.
+        descriptor(
+            "cap.basic.auto_start",
+            "Start recording on its own",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.auto_stop",
+            "Stop when the source stops",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.auto_crop",
+            "Crop to the recorded picture",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.inpaint_overlays",
+            "Repair covered picture areas",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.keep_screen_awake",
+            "Keep the screen awake",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.focus",
+            "Source to record",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(&["auto", "primary"]),
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.fps",
+            "Recording rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::Positive,
+            BASIC_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.basic.motion_threshold",
+            "Motion sensitivity",
+            ValueType::Int,
+            Unit::Level,
+            SettingValue::Int(12),
+            Rule::Positive,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.black_level",
+            "Dark level",
+            ValueType::Int,
+            Unit::Level,
+            SettingValue::Int(25),
+            Rule::NonNegative,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.min_area_fraction",
+            "Smallest change to record",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.1),
+            Rule::Fraction,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.silence_seconds",
+            "Silence before the clip ends",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(10),
+            Rule::NonNegative,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.max_minutes",
+            "Longest recording",
+            ValueType::Int,
+            Unit::Minutes,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BASIC_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.basic.upscale",
+            "Picture size",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("none".to_owned()),
+            Rule::Choice(&["none", "1080", "1440", "2160"]),
+            BASIC_ONLY,
+            2,
+        ),
+        // The professional capture: a composed scene, encoded to a file.
+        descriptor(
+            "cap.pro.fps",
+            "Recording rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::Positive,
+            PROFESSIONAL_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.pro.record",
+            "Record the composed scene",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.endpoint",
+            "Scene output address",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.encoder",
+            "Encoder",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(&["auto", "software", "hardware"]),
+            PROFESSIONAL_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.pro.video_kbps",
+            "Video rate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(8000),
+            Rule::Positive,
+            PROFESSIONAL_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.pro.audio_kbps",
+            "Sound rate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(192),
+            Rule::Positive,
+            PROFESSIONAL_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.pro.output_height",
+            "Output height",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(1080),
+            Rule::PictureSize,
+            PROFESSIONAL_ONLY,
+            3,
+        ),
+        descriptor(
+            "cap.pro.upscale_height",
+            "Scale the picture to",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::PictureSizeOrKeep,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.camera_effects",
+            "Camera picture effects",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.mic_effects",
+            "Sound effects",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_device",
+            "Capture device",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_timecode",
+            "Write a timecode",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.sdi_key_fill",
+            "Fill the key channel",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.scene",
+            "Scene",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.layers",
+            "Layers",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.stream",
+            "Stream",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.card",
+            "Card",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.encoder_tune",
+            "Encoder tune",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        descriptor(
+            "cap.pro.auto_record",
+            "Start recording on its own",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            PROFESSIONAL_ONLY,
+            2,
+        ),
+        // The encode: how the finished file is written.
+        descriptor(
+            "enc.target_height",
+            "Output height",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(1080),
+            Rule::PictureSizeOrKeep,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "enc.hardware",
+            "Use the hardware encoder",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "enc.force_software",
+            "Use the software encoder",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "enc.device",
+            "Compute device",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("cpu".to_owned()),
+            Rule::Choice(&["cpu", "cuda:0", "cuda:1"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "enc.detail",
+            "Detail pass",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "enc.auto_start",
+            "Start when a disc is inserted",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "enc.sequential",
+            "Process discs one after another",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        // The sound: the level, the ceiling and the limiter around it.
+        descriptor(
+            "audio.bitrate_kbps",
+            "Sound rate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(192),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.target_lufs",
+            "Sound level",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-23.0),
+            Rule::SoundLevel,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.ceiling_db",
+            "Peak level",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-1.0),
+            Rule::SoundLevel,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.attack_ms",
+            "Peak attack",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(1.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.release_ms",
+            "Peak release",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(60.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.lookahead_ms",
+            "Peak look-ahead",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(5.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        // The disc: where the files go and what the drive does.
+        descriptor(
+            "disc.movie_folder",
+            "Movie folder",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "disc.watch_folder",
+            "Watch folder",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "disc.intake_folder",
+            "Intake folder",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "disc.eject_after",
+            "Eject after reading",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "disc.mount_roots",
+            "Mount points",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        // The scaler: the picture that comes back larger than it went in.
+        descriptor(
+            "upscale.backend",
+            "Picture backend",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "upscale.denoise",
+            "Clean the picture before scaling",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "upscale.sharpen",
+            "Sharpen after scaling",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "upscale.interpolation",
+            "Scaler",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("lanczos".to_owned()),
+            Rule::Choice(&["lanczos", "spline", "bicubic"]),
+            BOTH_MODES,
+            2,
+        ),
+        // The restoration: the detail level and the surface of the picture.
+        descriptor(
+            "restore.rate",
+            "Detail level",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("normal".to_owned()),
+            Rule::Choice(&["normal", "high", "maximum"]),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "restore.texture",
+            "Surface",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("off".to_owned()),
+            Rule::Choice(&["off", "balanced", "grain"]),
+            BOTH_MODES,
+            3,
+        ),
+        // The replay ring: the window of the stream that is kept in memory.
+        descriptor(
+            "replay.retention_ms",
+            "Replay window",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(30000),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "replay.budget_bytes",
+            "Replay memory budget",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(268435456),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        // The keys the user presses.
+        descriptor(
+            "hotkeys.suppress_from_source",
+            "Hide the source's hotkeys",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "hotkeys.menu_up_presses",
+            "Up presses that start playback",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        // The serve surface: the port and the endpoints it carries.
+        descriptor(
+            "daemon.serve_port",
+            "Serve port",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(18767),
+            Rule::Port,
+            BOTH_MODES,
+            4,
+        ),
+        descriptor(
+            "daemon.bind_address",
+            "Serve address",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "daemon.advertise",
+            "Advertise on the local network",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "daemon.mcp",
+            "Tool endpoint",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "daemon.share",
+            "Share the library",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "daemon.remote",
+            "Remote control",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "daemon.node_home",
+            "Library home",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+    ]
+}
+
+/// The values each mode starts from. A preset sits above a saved profile and
+/// below a recommendation.
+fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
+    let mut presets = BTreeMap::new();
+
+    let mut basic = BTreeMap::new();
+    basic.insert("cap.basic.fps".to_owned(), SettingValue::Int(30));
+    basic.insert(
+        "cap.basic.upscale".to_owned(),
+        SettingValue::Text("none".to_owned()),
+    );
+    basic.insert("enc.target_height".to_owned(), SettingValue::Int(1080));
+    basic.insert("audio.bitrate_kbps".to_owned(), SettingValue::Int(192));
+    presets.insert(Mode::Basic, basic);
+
+    let mut professional = BTreeMap::new();
+    professional.insert("cap.pro.fps".to_owned(), SettingValue::Int(30));
+    professional.insert("cap.pro.output_height".to_owned(), SettingValue::Int(1080));
+    professional.insert(
+        "cap.pro.encoder".to_owned(),
+        SettingValue::Text("auto".to_owned()),
+    );
+    professional.insert("enc.target_height".to_owned(), SettingValue::Int(1080));
+    professional.insert("audio.bitrate_kbps".to_owned(), SettingValue::Int(192));
+    presets.insert(Mode::Professional, professional);
+
+    presets
+}
+
+// ---------------------------------------------------------------------------
+// The registry
+// ---------------------------------------------------------------------------
+
+/// The registry: the inventory of the settings, the layers their values come
+/// from, and the rules that guard them.
+#[derive(Clone, Debug)]
+pub struct SettingsRegistry {
+    descriptors: Vec<SettingDescriptor>,
+    profile: BTreeMap<String, SettingValue>,
+    presets: BTreeMap<Mode, BTreeMap<String, SettingValue>>,
+    recommendations: BTreeMap<String, SettingValue>,
+    proposals: BTreeMap<String, SettingValue>,
+    overrides: BTreeMap<String, SettingValue>,
+    session: BTreeMap<String, SettingValue>,
+}
+
+impl Default for SettingsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsRegistry {
+    /// A registry holding the built-in inventory, the built-in presets and
+    /// nothing else: every setting sits at its built-in default.
+    pub fn new() -> Self {
+        SettingsRegistry {
+            descriptors: built_in_descriptors(),
+            profile: BTreeMap::new(),
+            presets: built_in_presets(),
+            recommendations: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            session: BTreeMap::new(),
+        }
+    }
+
+    /// A registry holding a given inventory. The built-in inventory is the
+    /// one the program runs with; this is how the audit is read against an
+    /// inventory that was put together by hand.
+    pub fn with_descriptors(descriptors: Vec<SettingDescriptor>) -> Self {
+        let mut presets = built_in_presets();
+        presets.retain(|_, layer| {
+            layer
+                .keys()
+                .all(|key| descriptors.iter().any(|d| d.key == key))
+        });
+        SettingsRegistry {
+            descriptors,
+            profile: BTreeMap::new(),
+            presets,
+            recommendations: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            session: BTreeMap::new(),
+        }
+    }
+
+    /// The inventory the registry holds.
+    pub fn descriptors(&self) -> &[SettingDescriptor] {
+        &self.descriptors
+    }
+
+    /// The descriptor of one setting.
+    pub fn descriptor(&self, key: &str) -> Option<&SettingDescriptor> {
+        self.descriptors.iter().find(|d| d.key == key)
+    }
+
+    /// The mode the program runs in.
+    pub fn mode(&self) -> Mode {
+        self.mode_value()
+            .and_then(|(value, _)| value.as_text().and_then(Mode::parse))
+            .unwrap_or(Mode::Basic)
+    }
+
+    /// The mode value and the layer it came from.
+    fn mode_value(&self) -> Option<(SettingValue, Origin)> {
+        if let Some(value) = self.session.get(MODE_KEY) {
+            return Some((value.clone(), Origin::CliOrServeSession));
+        }
+        if let Some(value) = self.overrides.get(MODE_KEY) {
+            return Some((value.clone(), Origin::UserOverride));
+        }
+        if let Some(value) = self.recommendations.get(MODE_KEY) {
+            return Some((value.clone(), Origin::DeterministicRecommendation));
+        }
+        if let Some(value) = self.profile.get(MODE_KEY) {
+            return Some((value.clone(), Origin::Profile));
+        }
+        self.descriptor(MODE_KEY)
+            .map(|d| (d.default.clone(), Origin::BuiltInDefault))
+    }
+
+    /// Run the program in the given mode. The mode is a user choice, so it
+    /// is held as a user override and survives a save.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.overrides
+            .insert(MODE_KEY.to_owned(), SettingValue::Text(mode.key().to_owned()));
+    }
+
+    /// The value a setting holds and the layer it came from.
+    ///
+    /// The layers are walked from the highest to the lowest and the first one
+    /// that holds the key wins. The proposal layer is not walked: a proposal
+    /// is staged for the user and is never the value the program runs with.
+    pub fn effective(&self, key: &str) -> Option<(SettingValue, Origin)> {
+        let descriptor = self.descriptor(key)?;
+        if let Some(value) = self.session.get(key) {
+            return Some((value.clone(), Origin::CliOrServeSession));
+        }
+        if let Some(value) = self.overrides.get(key) {
+            return Some((value.clone(), Origin::UserOverride));
+        }
+        if let Some(value) = self.recommendations.get(key) {
+            return Some((value.clone(), Origin::DeterministicRecommendation));
+        }
+        if let Some(value) = self.presets.get(&self.mode()).and_then(|p| p.get(key)) {
+            return Some((value.clone(), Origin::ModePreset));
+        }
+        if let Some(value) = self.profile.get(key) {
+            return Some((value.clone(), Origin::Profile));
+        }
+        Some((descriptor.default.clone(), Origin::BuiltInDefault))
+    }
+
+    /// The value a setting holds.
+    pub fn get(&self, key: &str) -> Result<SettingValue, RegistryError> {
+        self.effective(key)
+            .map(|(value, _)| value)
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })
+    }
+
+    /// The value a setting holds and the layer it came from.
+    pub fn get_with_origin(&self, key: &str) -> Result<(SettingValue, Origin), RegistryError> {
+        self.effective(key).ok_or_else(|| RegistryError::UnknownKey {
+            key: key.to_owned(),
+        })
+    }
+
+    /// The switch a setting holds.
+    pub fn get_bool(&self, key: &str) -> Result<bool, RegistryError> {
+        self.get(key)?
+            .as_bool()
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })
+    }
+
+    /// The whole number a setting holds.
+    pub fn get_int(&self, key: &str) -> Result<i64, RegistryError> {
+        self.get(key)?
+            .as_int()
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })
+    }
+
+    /// The number a setting holds.
+    pub fn get_float(&self, key: &str) -> Result<f64, RegistryError> {
+        self.get(key)?
+            .as_float()
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })
+    }
+
+    /// The text a setting holds.
+    pub fn get_text(&self, key: &str) -> Result<String, RegistryError> {
+        Ok(self.get(key)?.as_text().unwrap_or_default().to_owned())
+    }
+
+    /// The setting as the program shows it.
+    pub fn view(&self, key: &str) -> Result<SettingView, RegistryError> {
+        let descriptor = self
+            .descriptor(key)
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })?;
+        let (value, origin) = self.effective(key).unwrap_or_else(|| {
+            (
+                descriptor.default.clone(),
+                Origin::BuiltInDefault,
+            )
+        });
+        Ok(SettingView {
+            key: descriptor.key,
+            label: descriptor.label,
+            kind: descriptor.kind,
+            unit: descriptor.unit,
+            default: descriptor.default.clone(),
+            value,
+            origin,
+            visible_modes: descriptor.visible_modes,
+            visible: descriptor.visible_modes.contains(&self.mode()),
+            reader_count: descriptor.reader_count,
+        })
+    }
+
+    /// Every setting, with the value it holds and where it came from.
+    pub fn describe(&self) -> Vec<SettingView> {
+        self.descriptors
+            .iter()
+            .filter_map(|d| self.view(d.key).ok())
+            .collect()
+    }
+
+    /// Check a value against the setting it is offered for.
+    fn check_value(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+    ) -> Result<(), RegistryError> {
+        if value.kind() != descriptor.kind {
+            return Err(RegistryError::TypeMismatch {
+                key: descriptor.key.to_owned(),
+                expected: descriptor.kind,
+                found: value.kind(),
+            });
+        }
+        if descriptor.key == MODE_KEY {
+            let known = value
+                .as_text()
+                .map(|text| Mode::parse(text).is_some())
+                .unwrap_or(false);
+            if !known {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "the capture mode must be the basic mode or the professional mode".into(),
+                });
+            }
+            return Ok(());
+        }
+        descriptor
+            .rule
+            .check(descriptor.kind, value)
+            .map_err(|reason| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason,
+            })
+    }
+
+    /// Put a value into a layer.
+    ///
+    /// A value that breaks the rule is refused with the reason and the layer
+    /// is left as it was. The built-in default and the proposal layer are not
+    /// layers that can be written: the default is where a setting starts, and
+    /// a proposal is staged.
+    pub fn set(
+        &mut self,
+        key: &str,
+        value: SettingValue,
+        origin: Origin,
+    ) -> Result<(), RegistryError> {
+        let descriptor = self
+            .descriptor(key)
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })?;
+        match origin {
+            Origin::BuiltInDefault => {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "the built-in default is where a setting starts; it is not a layer that can be written"
+                        .into(),
+                })
+            }
+            Origin::AiProposal => {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "a proposal is staged for the user to look at; it is never written into a layer"
+                        .into(),
+                })
+            }
+            Origin::ModePreset if descriptor.key == MODE_KEY => {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "the running mode cannot be set by a mode preset".into(),
+                })
+            }
+            _ => {}
+        }
+        self.check_value(descriptor, &value)?;
+        // The mode is stored in the name the registry uses now, so the name
+        // the earlier builds saved never survives a round trip.
+        let value = if descriptor.key == MODE_KEY {
+            match value.as_text().and_then(Mode::parse) {
+                Some(mode) => SettingValue::Text(mode.key().to_owned()),
+                None => value,
+            }
+        } else {
+            value
+        };
+        if !descriptor.visible_modes.contains(&self.mode()) {
+            let owner = descriptor
+                .visible_modes
+                .iter()
+                .copied()
+                .find(|m| *m != self.mode())
+                .unwrap_or(Mode::Basic);
+            return Err(RegistryError::WrongMode {
+                key: descriptor.key.to_owned(),
+                mode: owner,
+            });
+        }
+        self.write_layer(key, value, origin);
+        Ok(())
+    }
+
+    /// Put a value into a layer without the check on the running mode. A
+    /// saved document holds the values of every mode, so it is read back the
+    /// way it was written.
+    fn write_layer(&mut self, key: &str, value: SettingValue, origin: Origin) {
+        match origin {
+            Origin::Profile => {
+                self.profile.insert(key.to_owned(), value);
+            }
+            Origin::ModePreset => {
+                self.presets
+                    .entry(self.mode())
+                    .or_default()
+                    .insert(key.to_owned(), value);
+            }
+            Origin::DeterministicRecommendation => {
+                self.recommendations.insert(key.to_owned(), value);
+            }
+            Origin::UserOverride => {
+                self.overrides.insert(key.to_owned(), value);
+            }
+            Origin::CliOrServeSession => {
+                self.session.insert(key.to_owned(), value);
+            }
+            Origin::BuiltInDefault | Origin::AiProposal => {}
+        }
+    }
+
+    /// The value the user chose.
+    pub fn set_user(&mut self, key: &str, value: SettingValue) -> Result<(), RegistryError> {
+        self.set(key, value, Origin::UserOverride)
+    }
+
+    /// The value the command line or a served session set.
+    pub fn set_session(&mut self, key: &str, value: SettingValue) -> Result<(), RegistryError> {
+        self.set(key, value, Origin::CliOrServeSession)
+    }
+
+    /// The value a saved profile holds.
+    pub fn set_profile(&mut self, key: &str, value: SettingValue) -> Result<(), RegistryError> {
+        self.set(key, value, Origin::Profile)
+    }
+
+    /// The value the program worked out for itself.
+    pub fn set_recommendation(
+        &mut self,
+        key: &str,
+        value: SettingValue,
+    ) -> Result<(), RegistryError> {
+        self.set(key, value, Origin::DeterministicRecommendation)
+    }
+
+    /// Read a saved profile into the registry, replacing the one it holds.
+    ///
+    /// The values of a saved profile are written into the profile layer, so
+    /// they sit below the preset of the running mode and above the built-in
+    /// default. A profile that cannot be read leaves the one the registry
+    /// holds as it was.
+    pub fn load_profile(
+        &mut self,
+        values: &BTreeMap<String, SettingValue>,
+    ) -> Result<(), RegistryError> {
+        let mut profile = BTreeMap::new();
+        for (key, value) in values {
+            let descriptor = self
+                .descriptor(key)
+                .ok_or_else(|| RegistryError::UnknownKey {
+                    key: key.clone(),
+                })?;
+            self.check_value(descriptor, value)?;
+            profile.insert(key.clone(), value.clone());
+        }
+        self.profile = profile;
+        Ok(())
+    }
+
+    /// Whether the assistant may propose anything.
+    pub fn assistant_enabled(&self) -> bool {
+        self.effective(ASSISTANT_KEY)
+            .and_then(|(value, _)| value.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Stage a proposal for the user to look at.
+    ///
+    /// A proposal never changes the value the program runs with. It is
+    /// refused while the assistant is switched off, and it becomes a value
+    /// only when the user accepts it.
+    pub fn stage_ai_proposal(
+        &mut self,
+        key: &str,
+        value: SettingValue,
+    ) -> Result<(), RegistryError> {
+        let descriptor = self
+            .descriptor(key)
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })?;
+        if !self.assistant_enabled() {
+            return Err(RegistryError::AssistantOff {
+                key: descriptor.key.to_owned(),
+            });
+        }
+        self.check_value(descriptor, &value)?;
+        self.proposals.insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    /// The proposals waiting for the user.
+    pub fn staged_proposals(&self) -> &BTreeMap<String, SettingValue> {
+        &self.proposals
+    }
+
+    /// Accept a staged proposal. It becomes a user override, so it is the
+    /// value the program runs with from then on.
+    pub fn accept_ai_proposal(&mut self, key: &str) -> Result<(), RegistryError> {
+        let value = self
+            .proposals
+            .get(key)
+            .cloned()
+            .ok_or_else(|| RegistryError::NoProposal {
+                key: key.to_owned(),
+            })?;
+        let descriptor = self
+            .descriptor(key)
+            .ok_or_else(|| RegistryError::UnknownKey {
+                key: key.to_owned(),
+            })?;
+        if !descriptor.visible_modes.contains(&self.mode()) {
+            let owner = descriptor
+                .visible_modes
+                .iter()
+                .copied()
+                .find(|m| *m != self.mode())
+                .unwrap_or(Mode::Basic);
+            return Err(RegistryError::WrongMode {
+                key: descriptor.key.to_owned(),
+                mode: owner,
+            });
+        }
+        self.proposals.remove(key);
+        self.overrides.insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    /// Drop a staged proposal.
+    pub fn discard_ai_proposal(&mut self, key: &str) -> Result<(), RegistryError> {
+        self.proposals.remove(key);
+        Ok(())
+    }
+
+    /// Check the registry against the rules it has to hold.
+    ///
+    /// The audit reports a setting no reader reads, a ceiling the program
+    /// invented, a default that breaks its own rule, a key that is
+    /// registered twice and a layer that holds a key the inventory does not
+    /// know.
+    pub fn audit(&self) -> Vec<AuditFinding> {
+        let mut findings = Vec::new();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in &self.descriptors {
+            *counts.entry(d.key).or_insert(0) += 1;
+            if d.reader_count == 0 {
+                findings.push(AuditFinding {
+                    key: d.key.to_owned(),
+                    reason: "no reader reads this setting".to_owned(),
+                });
+            }
+            if let UpperBound::Artificial { .. } = d.upper_bound {
+                findings.push(AuditFinding {
+                    key: d.key.to_owned(),
+                    reason: "this setting carries a ceiling the program invented".to_owned(),
+                });
+            }
+            if let Err(reason) = d.rule.check(d.kind, &d.default) {
+                findings.push(AuditFinding {
+                    key: d.key.to_owned(),
+                    reason: format!("the built-in default breaks the rule: {reason}"),
+                });
+            }
+        }
+        for (key, count) in counts {
+            if count > 1 {
+                findings.push(AuditFinding {
+                    key: key.to_owned(),
+                    reason: format!("the setting is registered {count} times"),
+                });
+            }
+        }
+        let mut layers: Vec<(String, &BTreeMap<String, SettingValue>)> = vec![
+            ("profile".to_owned(), &self.profile),
+            ("recommendation".to_owned(), &self.recommendations),
+            ("proposal".to_owned(), &self.proposals),
+            ("override".to_owned(), &self.overrides),
+            ("session".to_owned(), &self.session),
+        ];
+        for (mode, preset) in &self.presets {
+            layers.push((format!("the {} mode preset", mode.label()), preset));
+        }
+        for (label, layer) in layers {
+            for (key, value) in layer {
+                match self.descriptor(key) {
+                    None => findings.push(AuditFinding {
+                        key: key.clone(),
+                        reason: format!("the {label} layer holds a setting the inventory does not know"),
+                    }),
+                    Some(d) => {
+                        if value.kind() != d.kind {
+                            findings.push(AuditFinding {
+                                key: key.clone(),
+                                reason: format!(
+                                    "the {label} layer holds a {} where a {} belongs",
+                                    value.kind().label(),
+                                    d.kind.label()
+                                ),
+                            });
+                        }
+                        if let Err(reason) = d.rule.check(d.kind, value) {
+                            findings.push(AuditFinding {
+                                key: key.clone(),
+                                reason: format!("the {label} layer breaks the rule: {reason}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        findings
+    }
+
+    /// The document the registry saves.
+    ///
+    /// The document holds the running mode, the saved profile, the user
+    /// overrides and the staged proposals. The session and the
+    /// recommendations belong to the run and are not saved, and nothing about
+    /// the person or the machine is written.
+    pub fn to_json(&self) -> Value {
+        let mut document = Map::new();
+        document.insert("mode".to_owned(), json!(self.mode().key()));
+        document.insert("profile".to_owned(), layer_to_json(&self.profile));
+        document.insert("overrides".to_owned(), layer_to_json(&self.overrides));
+        document.insert("proposals".to_owned(), layer_to_json(&self.proposals));
+        Value::Object(document)
+    }
+
+    /// The document the registry saves, as text.
+    pub fn to_json_string(&self) -> String {
+        self.to_json().to_string()
+    }
+
+    /// Read a registry from a document.
+    pub fn from_json(text: &str) -> Result<Self, RegistryError> {
+        let document: Value = serde_json::from_str(text).map_err(|e| RegistryError::Malformed {
+            reason: e.to_string(),
+        })?;
+        Self::from_json_value(&document)
+    }
+
+    /// Read a registry from a document.
+    pub fn from_json_value(document: &Value) -> Result<Self, RegistryError> {
+        let object = document
+            .as_object()
+            .ok_or_else(|| RegistryError::Malformed {
+                reason: "the document is not an object".to_owned(),
+            })?;
+        let mut registry = SettingsRegistry::new();
+
+        // The running mode. The earlier builds saved it under another name
+        // and under another name for the professional mode; both are read
+        // as the mode they named.
+        let mode_text = object
+            .get("mode")
+            .or_else(|| object.get("capture_mode"))
+            .or_else(|| object.get("adv.capture_mode"));
+        if let Some(value) = mode_text {
+            let text = value.as_str().ok_or_else(|| RegistryError::Malformed {
+                reason: "the capture mode must be a name".to_owned(),
+            })?;
+            let mode = Mode::parse(text).ok_or_else(|| RegistryError::Malformed {
+                reason: format!("the saved capture mode {text:?} is not a mode this program knows"),
+            })?;
+            registry.set_mode(mode);
+        }
+
+        for (section, origin) in [
+            ("profile", Origin::Profile),
+            ("overrides", Origin::UserOverride),
+        ] {
+            let Some(values) = object.get(section) else {
+                continue;
+            };
+            let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
+                reason: format!("the {section} section must be an object"),
+            })?;
+            for (key, value) in values {
+                let key = canonical_key(key);
+                let descriptor = registry
+                    .descriptor(key)
+                    .ok_or_else(|| RegistryError::UnknownKey {
+                        key: key.to_owned(),
+                    })?;
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                registry.check_value(descriptor, &parsed)?;
+                registry.write_layer(key, parsed, origin);
+            }
+        }
+
+        if let Some(values) = object.get("proposals") {
+            let values = values.as_object().ok_or_else(|| RegistryError::Malformed {
+                reason: "the proposals section must be an object".to_owned(),
+            })?;
+            for (key, value) in values {
+                let key = canonical_key(key);
+                let descriptor = registry
+                    .descriptor(key)
+                    .ok_or_else(|| RegistryError::UnknownKey {
+                        key: key.to_owned(),
+                    })?;
+                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                registry.check_value(descriptor, &parsed)?;
+                registry.proposals.insert(key.to_owned(), parsed);
+            }
+        }
+
+        Ok(registry)
+    }
+
+    /// Read a registry from a file.
+    pub fn load_file(path: &Path) -> Result<Self, RegistryError> {
+        let text = std::fs::read_to_string(path).map_err(|e| RegistryError::Io {
+            reason: e.to_string(),
+        })?;
+        Self::from_json(&text)
+    }
+
+    /// Write the registry to a file.
+    pub fn save_file(&self, path: &Path) -> Result<(), RegistryError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| RegistryError::Io {
+                    reason: e.to_string(),
+                })?;
+            }
+        }
+        std::fs::write(path, self.to_json_string()).map_err(|e| RegistryError::Io {
+            reason: e.to_string(),
+        })
+    }
+}
+
+/// The JSON of one layer.
+fn layer_to_json(layer: &BTreeMap<String, SettingValue>) -> Value {
+    let mut object = Map::new();
+    for (key, value) in layer {
+        if key == MODE_KEY {
+            continue;
+        }
+        object.insert(key.clone(), value.to_json());
+    }
+    Value::Object(object)
+}
+
+// ---------------------------------------------------------------------------
+// The command line and the request surface
+// ---------------------------------------------------------------------------
+
+/// What the command line asked for and what the registry answered.
+#[derive(Clone, Debug)]
+pub enum CliOutcome {
+    /// Every setting, with the value it holds and where it came from.
+    Described(Vec<SettingView>),
+    /// One setting.
+    Got(SettingView),
+    /// One setting, after it was set.
+    Set(SettingView),
+    /// The request was refused.
+    Failed(String),
+}
+
+/// Read a value from the text of a command line.
+pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, String> {
+    match kind {
+        ValueType::Bool => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => Ok(SettingValue::Bool(true)),
+            "false" | "off" | "no" | "0" => Ok(SettingValue::Bool(false)),
+            _ => Err("the value must be true or false".to_owned()),
+        },
+        ValueType::Int => text
+            .trim()
+            .parse::<i64>()
+            .map(SettingValue::Int)
+            .map_err(|_| "the value must be a whole number".to_owned()),
+        ValueType::Float => text
+            .trim()
+            .parse::<f64>()
+            .map(SettingValue::Float)
+            .map_err(|_| "the value must be a number".to_owned()),
+        ValueType::Text => Ok(SettingValue::Text(text.to_owned())),
+    }
+}
+
+/// Answer a command line about the settings.
+///
+/// The command line knows three requests: `--settings-describe` lists every
+/// setting, `--settings-get` names one, and `--settings-set` writes one as
+/// `name=value`.
+pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutcome {
+    let Some(request) = args.first() else {
+        return CliOutcome::Failed(
+            "the settings command line needs --settings-describe, --settings-get or --settings-set"
+                .to_owned(),
+        );
+    };
+    match request.as_str() {
+        "--settings-describe" => CliOutcome::Described(registry.describe()),
+        "--settings-get" => {
+            let Some(key) = args.get(1) else {
+                return CliOutcome::Failed("--settings-get needs the name of a setting".to_owned());
+            };
+            match registry.view(key) {
+                Ok(view) => CliOutcome::Got(view),
+                Err(e) => CliOutcome::Failed(e.to_string()),
+            }
+        }
+        "--settings-set" => {
+            let Some(pair) = args.get(1) else {
+                return CliOutcome::Failed(
+                    "--settings-set needs a setting and a value, written name=value".to_owned(),
+                );
+            };
+            let Some((key, text)) = pair.split_once('=') else {
+                return CliOutcome::Failed(
+                    "--settings-set needs a setting and a value, written name=value".to_owned(),
+                );
+            };
+            let Some(descriptor) = registry.descriptor(key) else {
+                return CliOutcome::Failed(
+                    RegistryError::UnknownKey {
+                        key: key.to_owned(),
+                    }
+                    .to_string(),
+                );
+            };
+            let value = match parse_text_value(descriptor.kind, text) {
+                Ok(value) => value,
+                Err(reason) => return CliOutcome::Failed(reason),
+            };
+            if let Err(e) = registry.set(key, value, Origin::CliOrServeSession) {
+                return CliOutcome::Failed(e.to_string());
+            }
+            match registry.view(key) {
+                Ok(view) => CliOutcome::Set(view),
+                Err(e) => CliOutcome::Failed(e.to_string()),
+            }
+        }
+        other => CliOutcome::Failed(format!(
+            "the settings command line does not know {other:?}"
+        )),
+    }
+}
+
+/// The JSON one setting is described by.
+fn view_to_json(view: &SettingView) -> Value {
+    json!({
+        "key": view.key,
+        "label": view.label,
+        "type": view.kind.label(),
+        "unit": view.unit.label(),
+        "default": view.default.to_json(),
+        "value": view.value.to_json(),
+        "origin": view.origin.label(),
+        "modes": view.visible_modes.iter().map(|m| m.key()).collect::<Vec<_>>(),
+        "visible": view.visible,
+        "readers": view.reader_count,
+    })
+}
+
+/// Answer a request about the settings.
+///
+/// The request names a method and, where the method needs one, a key and a
+/// value. The answer holds `ok` and either a result or the reason the
+/// request was refused.
+pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
+    let parsed: Value = match serde_json::from_str(request) {
+        Ok(value) => value,
+        Err(e) => return rpc_error(&format!("the request is not a settings request: {e}")),
+    };
+    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
+
+    let result: Result<Value, String> = match method {
+        "settings.describe" => Ok(json!(registry
+            .describe()
+            .iter()
+            .map(view_to_json)
+            .collect::<Vec<_>>())),
+        "settings.get" => registry
+            .view(key)
+            .map(|view| view_to_json(&view))
+            .map_err(|e| e.to_string()),
+        "settings.set" => (|| -> Result<Value, String> {
+            let kind = registry
+                .descriptor(key)
+                .map(|d| d.kind)
+                .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
+            let value = parsed
+                .get("value")
+                .ok_or_else(|| "the request needs a value".to_owned())?;
+            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            registry
+                .set(key, value, Origin::UserOverride)
+                .map_err(|e| e.to_string())?;
+            registry
+                .view(key)
+                .map(|view| view_to_json(&view))
+                .map_err(|e| e.to_string())
+        })(),
+        "settings.propose" => (|| -> Result<Value, String> {
+            let kind = registry
+                .descriptor(key)
+                .map(|d| d.kind)
+                .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
+            let value = parsed
+                .get("value")
+                .ok_or_else(|| "the request needs a value".to_owned())?;
+            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            registry
+                .stage_ai_proposal(key, value)
+                .map_err(|e| e.to_string())?;
+            Ok(json!(key))
+        })(),
+        "settings.accept" => registry
+            .accept_ai_proposal(key)
+            .map(|_| json!(key))
+            .map_err(|e| e.to_string()),
+        "settings.audit" => Ok(json!(registry
+            .audit()
+            .iter()
+            .map(|f| json!({"key": f.key, "reason": f.reason}))
+            .collect::<Vec<_>>())),
+        other => Err(format!("the settings request does not know {other:?}")),
+    };
+
+    match result {
+        Ok(value) => json!({"ok": true, "result": value}).to_string(),
+        Err(reason) => rpc_error(&reason),
+    }
+}
+
+/// The answer to a request that was refused.
+fn rpc_error(reason: &str) -> String {
+    json!({"ok": false, "error": reason}).to_string()
+}
