@@ -166,11 +166,7 @@ fn a_silent_track_and_a_muted_track_stay_out_of_the_mix() {
     let loud_source = stereo_of(&vec![0.5; frames]);
     let muted_source = stereo_of(&vec![0.75; frames]);
     let report = mixer
-        .mix(&[
-            loud_source,
-            muted_source,
-            Block::silent(2, frames),
-        ])
+        .mix(&[loud_source, muted_source, Block::silent(2, frames)])
         .expect("a mix of three tracks");
 
     for sample in report.output.samples() {
@@ -198,9 +194,7 @@ fn the_sync_offset_places_the_source_on_the_timeline() {
         settings.routes = vec![Route::post_fader(bus, 0.0)];
         mixer.add_track(settings).expect("a track");
 
-        let report = mixer
-            .mix(&[source.clone()])
-            .expect("a mix of one track");
+        let report = mixer.mix(&[source.clone()]).expect("a mix of one track");
         let peak = loudest_frame(report.output.samples()) / report.output.channels();
         assert_eq!(
             peak, expected,
@@ -246,7 +240,8 @@ fn a_delayed_source_lands_where_the_offset_asked_for() {
     }
     for frame in 0..delay {
         assert_eq!(
-            output[frame * channels], 0.0,
+            output[frame * channels],
+            0.0,
             "the front of the delayed source is silent"
         );
     }
@@ -263,7 +258,7 @@ fn the_equalizer_boosts_and_cuts_its_band() {
         let bus = mixer.add_bus(BusSettings::default()).expect("a bus");
         let mut settings = TrackSettings::default();
         settings.eq = EqSettings {
-            bands: [
+            bands: vec![
                 EqBand::low_shelf(120.0, 0.0, 0.7071752369554193),
                 EqBand::peaking(1000.0, gain_db, 1.0),
                 EqBand::high_shelf(8000.0, 0.0, 0.7071752369554193),
@@ -380,12 +375,7 @@ fn the_limiter_holds_the_true_peak_under_the_ceiling() {
     // Twelve kilohertz at forty-eight kilohertz puts its peak between the
     // samples: the samples stay under the ceiling while the true peak does
     // not, so only a limiter that watches the true peak can hold the ceiling.
-    let source = stereo_of(&tone(
-        frames,
-        12000.0,
-        1.0,
-        std::f64::consts::FRAC_PI_4,
-    ));
+    let source = stereo_of(&tone(frames, 12000.0, 1.0, std::f64::consts::FRAC_PI_4));
     let ceiling_db = -2.0;
     let ceiling = 10f64.powf(ceiling_db / 20.0);
 
@@ -520,12 +510,7 @@ fn the_monitor_mix_carries_its_own_limiter_and_its_own_meter() {
     mixer.add_track(settings).expect("a track");
 
     let frames = RATE as usize;
-    let source = stereo_of(&tone(
-        frames,
-        12000.0,
-        1.0,
-        std::f64::consts::FRAC_PI_4,
-    ));
+    let source = stereo_of(&tone(frames, 12000.0, 1.0, std::f64::consts::FRAC_PI_4));
     let ceiling_db = -6.0;
     let ceiling = 10f64.powf(ceiling_db / 20.0);
 
@@ -619,7 +604,10 @@ fn the_desk_reports_its_own_shape_and_its_refusals() {
     settings.routes = vec![Route::post_fader(program, 0.0)];
     let track = mixer.add_track(settings.clone()).expect("a track");
     assert_eq!(mixer.track_count(), 1);
-    assert_eq!(mixer.track_settings(track).expect("the track").name, "Voice");
+    assert_eq!(
+        mixer.track_settings(track).expect("the track").name,
+        "Voice"
+    );
     assert_eq!(
         mixer.bus_settings(program).expect("the bus").destination,
         Destination::Output
@@ -631,7 +619,9 @@ fn the_desk_reports_its_own_shape_and_its_refusals() {
     mixer
         .set_track_settings(track, broken)
         .expect("the track takes the new settings");
-    let report = mixer.mix(&[Block::silent(2, 8)]).expect_err("the desk refuses the bus");
+    let report = mixer
+        .mix(&[Block::silent(2, 8)])
+        .expect_err("the desk refuses the bus");
     assert!(
         matches!(report, MixerError::UnknownBus { index: 99 }),
         "the desk refuses the bus, found {report:?}"
@@ -657,9 +647,24 @@ fn the_desk_reports_its_own_shape_and_its_refusals() {
     );
 
     // A track that does not exist is refused.
-    let report = mixer.track_settings(7).expect_err("the desk refuses the track");
+    let report = mixer
+        .track_settings(7)
+        .expect_err("the desk refuses the track");
     assert!(
         matches!(report, MixerError::UnknownTrack { index: 7 }),
         "the desk refuses the track, found {report:?}"
     );
+}
+
+#[test]
+fn equalizer_accepts_more_than_three_bands() {
+    let source = stereo_of(&tone(RATE as usize, 1000.0, 0.2, 0.0));
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.eq.bands = vec![EqBand::peaking(1000.0, 2.0, 1.0); 5];
+    settings.routes.push(Route::post_fader(bus, 0.0));
+    mixer.add_track(settings).expect("track");
+    let report = mixer.mix(&[source.clone()]).expect("mix");
+    assert!(level_db(report.output.samples()) > level_db(source.samples()) + 7.0);
 }

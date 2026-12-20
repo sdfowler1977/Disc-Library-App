@@ -51,7 +51,13 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?) {
+        let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
+        return crate::engine_cli::operation(name, &input).map(|v| v.to_string());
+    }
     match arg(1)?{
+    "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
         let cfg=Config::load();cfg.validate()?;
@@ -78,6 +84,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
  "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
+ "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::menu_picture(Path::new(arg(3)?),Path::new(arg(4)?)),
  "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
  "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
  "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?)),
@@ -128,6 +135,7 @@ pub fn cli(a: &[String]) -> R<String> {
      let mut settings = crate::screen_capture::config::EngineSettings::load();
      let cfg = Config::load();
      crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+     crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
      crate::screen_capture::settings::apply_overrides(&mut settings);
      settings.validate()?;
      let video = crate::screen_capture::settings::video_settings(
@@ -187,8 +195,9 @@ pub fn cli(a: &[String]) -> R<String> {
      let profile=crate::delivery_profiles::PlaybackProfile::from_id(wanted).ok_or("Unknown delivery profile")?;
      let mut request=pipeline::Request::new(&source,&output,profile);
      request.hardware=!a.iter().any(|s|s=="--cpu");
-     request.denoise=a.iter().any(|s|s=="--denoise");
-     request.sharpen=a.iter().any(|s|s=="--sharpen");
+     let studio = crate::engine_cli::runtime_settings()?;
+     request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
+     request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
      request.resources=if a.iter().any(|s|s=="--performance"){crate::memory_budget::ResourceMode::Performance}else{crate::memory_budget::ResourceMode::Standard};
      request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
      if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;}
@@ -208,14 +217,19 @@ pub fn cli(a: &[String]) -> R<String> {
          "video_bytes":report.video_bytes,
          "audio_bytes":report.audio_bytes,
          "route":format!("{:?}",report.route),
+         "picture_route":request.picture.label(),
+         "container_tracks":report.container.tracks.len(),
          "engine":report.engine,
          "encoder":report.encoder,
          "loudness":report.mastering.as_ref().and_then(|m|m.after.integrated),
          "gain_db":report.mastering.as_ref().map(|m|m.gain),
          "resident_system":report.resident_system,
+         "headroom_system":report.headroom_system,
          "ceiling_system":report.ceiling_system,
          "metadata_clean":report.metadata_clean,
          "quality":report.quality.as_ref().map(|guard|serde_json::json!({
+             "target":{"psnr_db":guard.target.psnr_db,"ssim":guard.target.ssim,
+                       "banding":guard.target.banding,"distortion":guard.target.distortion},
              "psnr_db":guard.measurement.psnr_db,
              "ssim":guard.measurement.ssim,
              "banding":guard.measurement.banding,
@@ -250,7 +264,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT or --dvd-nav --subpicture PACKET PALETTE. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--performance] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container mp4|wmv, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
  }
 }
 

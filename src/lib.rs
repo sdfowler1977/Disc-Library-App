@@ -1,0 +1,21 @@
+//! Shared studio engines used by the desktop, command and integration surfaces.
+pub mod timeline_edl;
+pub mod video_filters;
+pub mod capture_playbooks;
+pub mod transport_srt;
+pub mod multicam_sync;
+pub mod studio_audio_mixer;
+pub mod hotkey_macros;
+pub mod proxy_smartrender;
+pub mod time_remap;
+pub mod keyframe_motion;
+pub mod interchange_atoms;
+pub mod media_organizer;
+pub mod settings_registry;
+pub mod scene_transitions;
+pub mod dazzle_studio_mixer_widgets;
+pub mod motion_graphics;
+pub mod audio_restoration;
+pub mod render_queue;
+#[path = "dvd_nav/title_set.rs"]
+pub mod title_set;

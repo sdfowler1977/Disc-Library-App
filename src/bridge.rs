@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
+    ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
@@ -82,19 +83,7 @@ use crate::{
 use serde_json::{json, Value as V};
 use std::path::Path;
 
-// ---------------------------------------------------------------------------
-// The capture studio RPC surface. The playbooks module and the replay ring
-// live beside this file and are declared here because the entry point
-// belongs to another lane; both are std-only and start no external program.
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-#[path = "capture_playbooks.rs"]
-mod capture_playbooks;
-
-#[allow(dead_code)]
-#[path = "replay_buffer.rs"]
-mod replay_buffer;
+use crate::{capture_playbooks, replay_buffer};
 
 use crate::screen_capture::{
     config::{EngineSettings, EncoderPreference},
@@ -105,29 +94,11 @@ use crate::screen_capture::{
     },
 };
 use capture_playbooks::{
-    Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue, MAX_PLAYBOOK_BYTES,
+    Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue,
 };
-use replay_buffer::{CaptureMode, FlushedClip, ReplayBuffer, ReplayConfig, DEFAULT_BUDGET_BYTES};
+use replay_buffer::{CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, ReplayPacket, DEFAULT_BUDGET_BYTES};
 use sha2::{Digest, Sha256};
 
-/// The number of audio tracks the studio mixer carries.
-const AUDIO_TRACKS: usize = 8;
-
-/// The number of structured studio events kept resident.
-const EVENT_HISTORY: usize = 256;
-
-/// The number of playbooks one listing reports at most.
-const PLAYBOOK_LISTING: usize = 64;
-
-/// The shortest replay clip, in seconds.
-const REPLAY_MIN_SECONDS: u64 = 30;
-
-/// The longest replay clip, in seconds.
-const REPLAY_MAX_SECONDS: u64 = 86_400;
-
-/// The gain bounds of one audio track, in decibels.
-const GAIN_MIN_DB: f64 = -60.0;
-const GAIN_MAX_DB: f64 = 24.0;
 
 /// The codec names the encode profile accepts.
 const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
@@ -170,10 +141,12 @@ struct RunningCapture {
 /// The live state of the capture studio: scenes, the running capture, the
 /// audio mixer, the encode profile, the replay ring and the event log.
 struct StudioState {
+    limits: crate::settings_registry::SettingsRegistry,
     scenes: SceneSet,
     settings: EngineSettings,
     capture: Option<RunningCapture>,
-    audio: Vec<AudioTrackState>,
+    audio: std::collections::BTreeMap<u64, AudioTrackState>,
+    track_count: u64,
     profile: EncodeProfile,
     replay_config: ReplayConfig,
     replay: ReplayBuffer,
@@ -222,13 +195,16 @@ fn save_profile(profile: &EncodeProfile) -> R<()> {
 }
 
 impl StudioState {
-    fn load() -> Self {
+    fn load(limits: crate::settings_registry::SettingsRegistry) -> Self {
         let config = ReplayConfig::default_for(CaptureMode::Professional);
+        let track_count = limits.get_int("studio.audio_tracks").unwrap() as u64;
         Self {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
             settings: EngineSettings::load(),
             capture: None,
-            audio: vec![AudioTrackState { muted: false, gain_db: 0.0 }; AUDIO_TRACKS],
+            audio: Default::default(),
+            track_count,
+            limits,
             profile: load_profile(),
             replay_config: config,
             replay: ReplayBuffer::new(config),
@@ -241,22 +217,20 @@ impl StudioState {
 /// The capture studio behind the RPC surface: one bounded state, every
 /// command logged, no command starting an external program.
 struct Studio {
-    state: Mutex<StudioState>,
+    state: Mutex<Option<StudioState>>,
 }
 
 impl Default for Studio {
     fn default() -> Self {
         Self {
-            state: Mutex::new(StudioState::load()),
+            state: Mutex::new(None),
         }
     }
 }
 
-/// A name safe to use as a file name: letters, digits, dashes and
-/// underscores, within the bounded length.
+/// A name safe to use as a file name: letters, digits, dashes and underscores.
 fn sanitize_name(name: &str) -> R<String> {
     if name.is_empty()
-        || name.len() > 96
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err("The name may carry letters, digits, dashes and underscores only".into());
@@ -268,11 +242,13 @@ fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
     scenes.scenes.iter().position(|s| s.name == target)
 }
 
-fn audio_track_index(track: u64) -> R<usize> {
-    usize::try_from(track.checked_sub(1).ok_or("Audio tracks are numbered from 1")?)
-        .ok()
-        .filter(|i| *i < AUDIO_TRACKS)
-        .ok_or_else(|| format!("The studio carries {AUDIO_TRACKS} audio tracks"))
+fn audio_track(st: &mut StudioState, track: u64) -> R<&mut AudioTrackState> {
+    let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+    if track == 0 || (configured > 0 && track > configured as u64) {
+        return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
+    }
+    if configured == 0 { st.track_count = st.track_count.max(track); }
+    Ok(st.audio.entry(track).or_insert(AudioTrackState { muted: false, gain_db: 0.0 }))
 }
 
 fn scenes_json(scenes: &SceneSet) -> Vec<V> {
@@ -299,14 +275,15 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
         .collect()
 }
 
-fn audio_json(audio: &[AudioTrackState]) -> Vec<V> {
-    audio
-        .iter()
-        .enumerate()
-        .map(|(index, track)| {
-            json!({"track": index + 1, "muted": track.muted, "gain_db": track.gain_db})
-        })
-        .collect()
+fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
+    let page = st.limits.get_int("studio.track_page").unwrap() as u64;
+    let end = st.track_count.min(offset.saturating_add(page));
+    (offset..end).map(|index| {
+        let track = index + 1;
+        let state = st.audio.get(&track);
+        json!({"track":track,"muted":state.is_some_and(|s|s.muted),
+               "gain_db":state.map_or(0.0, |s|s.gain_db)})
+    }).collect()
 }
 
 fn replay_json(st: &StudioState) -> V {
@@ -324,18 +301,19 @@ fn replay_json(st: &StudioState) -> V {
     })
 }
 
-fn playbooks_json() -> Vec<V> {
+fn playbooks_json(limit: usize) -> Vec<V> {
     let mut names = Vec::new();
     if let Ok(entries) = fs::read_dir(playbook_dir()) {
         for entry in entries.flatten() {
-            if names.len() >= PLAYBOOK_LISTING {
-                break;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".md") {
                 names.push(json!({"name": name}));
             }
         }
+    }
+    names.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    if limit != 0 {
+        names.truncate(limit);
     }
     names
 }
@@ -346,6 +324,7 @@ fn clip_receipt(
     duration_seconds: u64,
     canvas: Option<(u64, u64)>,
     grown: bool,
+    audio_format: Option<(u32, usize)>,
 ) -> V {
     json!({
         "format": "rcclip 1",
@@ -363,6 +342,9 @@ fn clip_receipt(
         "packet_count": clip.packet_count,
         "video_packet_count": clip.video_packet_count,
         "audio_packet_count": clip.audio_packet_count,
+        "audio_encoding": audio_format.map(|_| "pcm_f32le"),
+        "audio_sample_rate": audio_format.map(|f| f.0),
+        "audio_channels": audio_format.map(|f| f.1),
         "starts_at_keyframe": clip.starts_at_keyframe,
         "front_trimmed": clip.front_trimmed,
         "extended_by_ms": clip.extended_by_ms,
@@ -378,8 +360,9 @@ fn write_clip(
     duration_seconds: u64,
     canvas: Option<(u64, u64)>,
     grown: bool,
+    audio_format: Option<(u32, usize)>,
 ) -> R<()> {
-    let header = clip_receipt(clip, duration_seconds, canvas, grown).to_string();
+    let header = clip_receipt(clip, duration_seconds, canvas, grown, audio_format).to_string();
     let mut out = Vec::with_capacity(
         header.len() + clip.byte_count as usize + 16 * clip.packets.len() + 8,
     );
@@ -395,9 +378,32 @@ fn write_clip(
     Ok(())
 }
 
+struct StudioGuard<'a>(std::sync::MutexGuard<'a, Option<StudioState>>);
+
+impl Deref for StudioGuard<'_> {
+    type Target = StudioState;
+    fn deref(&self) -> &Self::Target { self.0.as_ref().expect("Studio settings must be loaded before use") }
+}
+
+impl DerefMut for StudioGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.0.as_mut().expect("Studio settings must be loaded before use") }
+}
+
 impl Studio {
-    fn lock(&self) -> std::sync::MutexGuard<'_, StudioState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn refresh_settings(&self) -> R<()> {
+        let limits = crate::engine_cli::runtime_settings()?;
+        let tracks = limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
+        if tracks < 0 { return Err("Studio audio track count cannot be negative".into()); }
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() { *guard = Some(StudioState::load(limits)); return Ok(()); }
+        let st = guard.as_mut().unwrap();
+        st.track_count = if tracks == 0 { st.audio.keys().next_back().copied().unwrap_or(0) } else { tracks as u64 };
+        st.limits = limits;
+        Ok(())
+    }
+
+    fn lock(&self) -> StudioGuard<'_> {
+        StudioGuard(self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     fn log(&self, st: &mut StudioState, kind: &str, detail: &str) {
@@ -408,12 +414,13 @@ impl Studio {
             detail: detail.to_string(),
         });
         st.next_seq += 1;
-        while st.events.len() > EVENT_HISTORY {
+        let history = st.limits.get_int("studio.event_history").unwrap() as usize;
+        while history != 0 && st.events.len() > history {
             st.events.pop_front();
         }
     }
 
-    fn status(&self) -> R<V> {
+    fn status(&self, offset: u64) -> R<V> {
         let st = self.lock();
         let capture = match &st.capture {
             Some(running) => json!({
@@ -433,10 +440,12 @@ impl Studio {
                 "count": st.scenes.scenes.len(),
                 "scenes": scenes_json(&st.scenes),
             },
-            "audio_tracks": audio_json(&st.audio),
+            "audio_tracks": audio_json(&st, offset),
+            "track_count": st.track_count,
+            "track_offset": offset,
             "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
             "replay": replay_json(&st),
-            "playbooks": playbooks_json(),
+            "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             "events": {"count": st.events.len(), "next_seq": st.next_seq},
         }))
     }
@@ -468,6 +477,8 @@ impl Studio {
             "hardware" => EncoderPreference::Hardware,
             _ => EncoderPreference::Auto,
         };
+        crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
+        crate::screen_capture::settings::apply_overrides(&mut settings);
         let handle =
             capture_engine::start_capture(EngineMode::Studio, &settings, &out_dir, &name)?;
         st.capture = Some(RunningCapture {
@@ -543,9 +554,6 @@ impl Studio {
 
     fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
         let mut st = self.lock();
-        if st.scenes.scenes.len() >= 64 {
-            return Err("The scene set carries at most 64 scenes".into());
-        }
         let name = sanitize_name(name)?;
         let (width, height) = match (width, height) {
             (Some(w), Some(h)) => (w, h),
@@ -556,8 +564,8 @@ impl Studio {
             }
             _ => return Err("Provide both a width and a height, or neither".into()),
         };
-        if !(16..=8192).contains(&width) || !(16..=8192).contains(&height) {
-            return Err("The canvas must sit between 16 and 8192 pixels".into());
+        if width == 0 || height == 0 || width > u32::MAX as u64 || height > u32::MAX as u64 {
+            return Err("The canvas extents must be positive and fit the scene format".into());
         }
         if width % 2 != 0 || height % 2 != 0 {
             return Err("The canvas extents must be even".into());
@@ -605,9 +613,6 @@ impl Studio {
                 .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
             None => st.scenes.active,
         };
-        if st.scenes.scenes[index].layers.len() >= 256 {
-            return Err("The scene carries at most 256 layers".into());
-        }
         let id = match id {
             Some(id) => sanitize_name(id)?,
             None => kind.name().to_string(),
@@ -648,9 +653,9 @@ impl Studio {
 
     fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
         let mut st = self.lock();
-        let index = audio_track_index(track)?;
-        st.audio[index].muted = mute.unwrap_or(true);
-        let (muted, gain_db) = (st.audio[index].muted, st.audio[index].gain_db);
+        let state = audio_track(&mut st, track)?;
+        state.muted = mute.unwrap_or(true);
+        let (muted, gain_db) = (state.muted, state.gain_db);
         self.log(
             &mut st,
             "audio_track_changed",
@@ -660,15 +665,16 @@ impl Studio {
     }
 
     fn audio_gain(&self, track: u64, gain_db: f64) -> R<V> {
-        if !gain_db.is_finite() || gain_db < GAIN_MIN_DB || gain_db > GAIN_MAX_DB {
-            return Err(format!(
-                "The track gain must sit between {GAIN_MIN_DB} and {GAIN_MAX_DB} decibels"
-            ));
+        if !gain_db.is_finite() {
+            return Err("The track gain must be a finite number of decibels".into());
         }
         let mut st = self.lock();
-        let index = audio_track_index(track)?;
-        st.audio[index].gain_db = gain_db;
-        let (muted, gain_db) = (st.audio[index].muted, st.audio[index].gain_db);
+        let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
+        let options = serde_json::from_str(&defaults).map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
+        crate::sound::check_gain(&options, gain_db)?;
+        let state = audio_track(&mut st, track)?;
+        state.gain_db = gain_db;
+        let (muted, gain_db) = (state.muted, state.gain_db);
         self.log(
             &mut st,
             "audio_track_changed",
@@ -710,30 +716,32 @@ impl Studio {
         width: Option<u64>,
         height: Option<u64>,
         name: Option<&str>,
+        source_wav: Option<&str>,
     ) -> R<V> {
-        if duration_seconds < REPLAY_MIN_SECONDS {
-            return Err(format!(
-                "A replay clip holds at least {REPLAY_MIN_SECONDS} seconds"
-            ));
+        let mut st = self.lock();
+        let minimum = st.limits.get_int("studio.replay_min_seconds").unwrap() as u64;
+        let maximum = st.limits.get_int("studio.replay_max_seconds").unwrap() as u64;
+        if duration_seconds < minimum {
+            return Err(format!("Replay duration must be at least {minimum} seconds"));
         }
-        if duration_seconds > REPLAY_MAX_SECONDS {
-            return Err(format!("A replay clip holds at most {REPLAY_MAX_SECONDS} seconds"));
+        if maximum != 0 && duration_seconds > maximum {
+            return Err(format!("A replay clip holds at most {maximum} seconds"));
         }
         let canvas = match (width, height) {
             (Some(w), Some(h)) => {
                 if w % 2 != 0 || h % 2 != 0 {
                     return Err("The clip canvas must have even extents".into());
                 }
-                if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
-                    return Err("The clip canvas must sit between 16 and 8192 pixels".into());
+                if w == 0 || h == 0 || w > u32::MAX as u64 || h > u32::MAX as u64 {
+                    return Err("The clip canvas extents must be positive and fit the scene format".into());
                 }
                 Some((w, h))
             }
             (None, None) => None,
             _ => return Err("Provide both a width and a height, or neither".into()),
         };
-        let window_ms = duration_seconds.saturating_mul(1000);
-        let mut st = self.lock();
+        if let Some(name) = name { sanitize_name(name)?; }
+        let window_ms = duration_seconds.checked_mul(1000).ok_or("Replay duration overflows milliseconds")?;
         // A clip longer than the ring's window grows the window first: the
         // retained packets move to the larger ring untouched.
         let grown = if st.replay_config.retention_ms() < window_ms {
@@ -750,8 +758,26 @@ impl Studio {
         } else {
             false
         };
+        let mut audio_format = None;
+        if let Some(source) = source_wav {
+            let track = crate::audio_mastering::read_wave(Path::new(source))?;
+            if track.frames() == 0 { return Err("The wave source contains no audio frames".into()); }
+            audio_format = Some((track.sample_rate, track.channels));
+            let frames_per_packet = (track.sample_rate as usize / 50).max(1);
+            let samples_per_packet = frames_per_packet.checked_mul(track.channels).ok_or("Audio packet size overflow")?;
+            for (index, samples) in track.samples.chunks(samples_per_packet).enumerate() {
+                let frame = index.checked_mul(frames_per_packet).ok_or("Audio timeline overflow")?;
+                let pts_ms = (frame as u128 * 1000 / track.sample_rate as u128) as u64;
+                let mut bytes = Vec::with_capacity(samples.len() * 4);
+                for sample in samples { bytes.extend_from_slice(&sample.to_le_bytes()); }
+                st.replay.push(ReplayPacket { kind: PacketKind::Audio, pts_ms, bytes })
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if st.replay.is_empty() { return Err("The replay buffer contains no media packets".into()); }
         let end_ms = st.replay.newest_pts_ms();
         let clip = st.replay.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        if clip.packets.is_empty() { return Err("The replay window contains no media packets".into()); }
         let dir = home().join("replay-clips");
         fs::create_dir_all(&dir).s()?;
         let file_name = match name {
@@ -759,8 +785,8 @@ impl Studio {
             None => format!("replay-{}.rcclip", now_ms()),
         };
         let path = dir.join(file_name);
-        write_clip(&path, &clip, duration_seconds, canvas, grown)?;
-        let mut receipt = clip_receipt(&clip, duration_seconds, canvas, grown);
+        write_clip(&path, &clip, duration_seconds, canvas, grown, audio_format)?;
+        let mut receipt = clip_receipt(&clip, duration_seconds, canvas, grown, audio_format);
         receipt["saved"] = json!(path.display().to_string());
         let detail = format!(
             "path={} packets={} bytes={} duration_ms={} grown={grown}",
@@ -780,10 +806,13 @@ impl Studio {
                 "format": "studio-export 1",
                 "exported_at_ms": now_ms(),
                 "scenes": scenes_json(&st.scenes),
-                "audio_tracks": audio_json(&st.audio),
+                "audio_tracks": audio_json(&st, 0),
+                "track_count": st.track_count,
+                "track_defaults": {"muted":false,"gain_db":0.0},
+                "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"gain_db":s.gain_db})).collect::<Vec<_>>(),
                 "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
                 "replay": replay_json(&st),
-                "playbooks": playbooks_json(),
+                "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             })
         };
         let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
@@ -804,14 +833,18 @@ impl Studio {
     }
 
     fn run_playbook(&self, name: &str) -> R<V> {
+        let settings = self.lock().limits.get_text("capture_playbooks").map_err(|e| e.to_string())?;
+        let options = serde_json::from_str(&settings).map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
+        let limits = crate::engine_cli::playbook_limits(&options)?;
+        capture_playbooks::with_limits(&limits, || self.execute_playbook(name))
+    }
+
+    fn execute_playbook(&self, name: &str) -> R<V> {
         let stem = name.strip_suffix(".md").unwrap_or(name);
         let stem = sanitize_name(stem)?;
         let path = playbook_dir().join(format!("{stem}.md"));
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("The playbook '{stem}' was not found: {e}"))?;
-        if text.len() > MAX_PLAYBOOK_BYTES {
-            return Err(format!("The playbook exceeds the {MAX_PLAYBOOK_BYTES}-byte bound"));
-        }
         let playbook = Playbook::parse(&text).map_err(|e| e.to_string())?;
         let (scene, running, codec) = {
             let st = self.lock();
@@ -853,6 +886,7 @@ impl Studio {
     }
 
     fn events(&self) -> V {
+        if let Err(error) = self.refresh_settings() { return json!({"error": error}); }
         let st = self.lock();
         json!({
             "events": st.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
@@ -864,7 +898,7 @@ impl Studio {
     fn events_after(&self, after: Option<u64>, limit: Option<u64>) -> R<V> {
         let st = self.lock();
         let after = after.unwrap_or(0);
-        let limit = limit.unwrap_or(50).min(EVENT_HISTORY as u64) as usize;
+        let limit = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(st.events.len());
         let events: Vec<V> = st
             .events
             .iter()
@@ -879,6 +913,7 @@ impl Studio {
     /// playbook runner share this router, so a playbook drives the product
     /// exactly as a controller does.
     fn command(&self, name: &str, arguments: &[(String, String)]) -> R<V> {
+        self.refresh_settings()?;
         let find = |key: &str| {
             arguments
                 .iter()
@@ -928,9 +963,10 @@ impl Studio {
                 find("width").and_then(|v| v.parse().ok()),
                 find("height").and_then(|v| v.parse().ok()),
                 find("name"),
+                find("source_wav"),
             ),
             "studio_export" => self.export(),
-            "studio_status" => self.status(),
+            "studio_status" => self.status(0),
             "studio_events" => self.events_after(
                 find("after").and_then(|v| v.parse().ok()),
                 find("limit").and_then(|v| v.parse().ok()),
@@ -1177,7 +1213,7 @@ impl App for Desktop {
         self.studio.events()
     }
     fn tools(&self) -> Vec<V> {
-        vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
+        let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
  tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b"),
@@ -1191,20 +1227,27 @@ impl App for Desktop {
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
- tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count.",""),
+ tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index.","scene"),
- tool("scene_new","Create a scene and make it live. Width and height are even pixels between 16 and 8192; omit both to reuse the live canvas.","name width?:n height?:n"),
+ tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
  tool("source_switch","Add a full-canvas layer reading one source kind on top of a scene, making it the live picture.","kind:screen|window|camera|microphone|media|sdi|color id? layer? scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
- tool("audio_gain","Set one audio track's gain in decibels, a number between -60 and 24.","track:n gain_db"),
+ tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
- tool("replay_save","Save the replay ring as a clip. Duration runs from 30 seconds to 86400 and grows the ring window when needed; width and height resize the clip canvas.","duration_seconds:n width?:n height?:n name?"),
+ tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n")
- ]
+ ];
+        for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
+            let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            tools.push(entry);
+        }
+        tools
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let (id,index)=if let Some((parent,k))=id.rsplit_once("-p"){
@@ -1233,6 +1276,18 @@ impl App for Desktop {
         Ok(p)
     }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
+        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
+            let input = match x.get("input") {
+                Some(V::String(text)) => text.clone(),
+                Some(V::Object(_)) => x["input"].to_string(),
+                Some(V::Null) | None => x.to_string(),
+                _ => return Err("Operation input must be a JSON object or JSON text".into()),
+            };
+            return crate::engine_cli::operation(k, &input);
+        }
+        if k.starts_with("studio_") || matches!(k, "capture_start" | "capture_stop" | "scene_switch" | "scene_new" | "source_switch" | "audio_mute" | "audio_gain" | "encode_profile" | "replay_save" | "playbook_run") {
+            self.studio.refresh_settings()?;
+        }
         let mut c = self
             .cfg
             .lock()
@@ -1362,7 +1417,7 @@ impl App for Desktop {
                 }
                 self.start(j, c, approved)
             }
-            "studio_status" => self.studio.status(),
+            "studio_status" => self.studio.status(x["track_offset"].as_u64().unwrap_or(0)),
             "capture_start" => self.studio.capture_start(
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["scene"].as_str().filter(|v| !v.is_empty()),
@@ -1396,6 +1451,7 @@ impl App for Desktop {
                 x["width"].as_u64(),
                 x["height"].as_u64(),
                 x["name"].as_str().filter(|v| !v.is_empty()),
+                x["source_wav"].as_str().filter(|v| !v.is_empty()),
             ),
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),

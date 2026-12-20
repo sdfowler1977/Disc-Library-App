@@ -23,6 +23,8 @@
 //! encoder signature and the Media Foundation signature are refused and then
 //! stripped before they can reach a file.
 
+#[path = "../src/overrides.rs"]
+pub mod overrides;
 use std::fs;
 use std::path::Path;
 

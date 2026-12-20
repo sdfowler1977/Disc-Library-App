@@ -1043,7 +1043,18 @@ fn build_navigation(root: &Path) -> R<DiscNavigation> {
                 channels: track.channels,
             })
             .collect::<Vec<_>>();
-        let angles = detect_angles(&cells, entry.angles);
+        // Explicit interleaved cells can occupy different sector ranges.
+        let parsed = title_set::VtsIfo::parse(&vts_bytes).ok();
+        let angles = match parsed.as_ref().and_then(|v| v.pgcs().get(pgc_number - 1)) {
+            Some(chain) if chain.cell_count() == cells.len() && !chain.angle_blocks().is_empty() => {
+                let count = chain.angle_blocks().iter().map(|b| b.cells.len()).max().unwrap();
+                (1..=count).map(|n| Ok(NavAngle {
+                    angle: u8::try_from(n).map_err(|_| "Invalid angle count")?,
+                    cells: chain.cells_for_angle(n)?,
+                })).collect::<R<Vec<_>>>()?
+            }
+            _ => detect_angles(&cells, entry.angles),
+        };
         let commands = pgc_command_table(&vts_bytes, pgc_number)?;
         titles.push(NavTitle {
             title: entry.title_number as u8,
@@ -1965,4 +1976,23 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
     }
+}
+use disc_library::title_set;
+
+/// Decode the menu highlight stream using its sixteen YCbCr entries.
+pub fn menu_picture(packet: &Path, palette: &Path) -> R<String> {
+    let colors = title_set::Clut::from_bytes(&fs::read(palette).map_err(|e| e.to_string())?)?;
+    let pictures = title_set::parse_spu(&fs::read(packet).map_err(|e| e.to_string())?)?;
+    let frames = pictures
+        .iter()
+        .map(|p| {
+            json!({
+                "start_ms":p.start_ms,"end_ms":p.end_ms,"highlighted":p.highlighted,
+                "x":p.x,"y":p.y,"width":p.width,"height":p.height,
+                "indices":p.bitmap,"alpha":p.alpha,"colormap":p.colormap,
+                "eight_bit":p.is_8bit,"rgb":p.paint(&colors)
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"pictures":frames}).to_string())
 }

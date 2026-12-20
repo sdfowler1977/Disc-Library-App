@@ -1,12 +1,5 @@
 //! Tests for the DVD-Video VTS_IFO navigator and subpicture decoder.
-//!
-//! The module is compiled into this test crate through the `#[path]` include
-//! below; nothing else in the product tree references it.
-
-#[path = "../src/dvd_navigator.rs"]
-mod dvd_navigator;
-
-use dvd_navigator::*;
+use disc_library::title_set::*;
 
 // ---------------------------------------------------------------------------
 // Synthetic VTS IFO builder.

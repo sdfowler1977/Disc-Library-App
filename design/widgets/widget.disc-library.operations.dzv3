@@ -1,0 +1,20 @@
+{
+  "format": "dazzle.source.v3",
+  "declaration_kind": "widget",
+  "id": "widget.disc-library.operations",
+  "surface_identity": "page.disc-library.operations",
+  "title": "Operations",
+  "controls": {
+    "transport_srt": {
+      "label": "SRT transport",
+      "actions": ["send", "receive", "listen"],
+      "roles": ["caller", "listener", "rendezvous"],
+      "fields": ["source", "output", "peer", "bind", "timeout_ms", "extra"]
+    },
+    "render_queue": {
+      "label": "Render queue",
+      "actions": ["render", "submit", "run", "status", "cancel"],
+      "fields": ["source", "output", "id", "workers", "bitrate_kbps", "height", "extra"]
+    }
+  }
+}

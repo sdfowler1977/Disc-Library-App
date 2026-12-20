@@ -63,11 +63,8 @@ impl Layer {
     }
 
     pub fn validate(&self) -> R<()> {
-        if self.transform.width < 2 || self.transform.height < 2 {
-            return Err(format!("The layer '{}' is smaller than 2x2", self.name));
-        }
-        if self.transform.width > 8_192 || self.transform.height > 8_192 {
-            return Err(format!("The layer '{}' is larger than 8192 pixels", self.name));
+        if self.transform.width == 0 || self.transform.height == 0 {
+            return Err(format!("The layer '{}' has no extent", self.name));
         }
         if let Some(key) = &self.chroma_key {
             key.validate()?;
@@ -107,15 +104,6 @@ impl Scene {
                 "The scene '{}' canvas must have even extents, got {}x{}",
                 self.name, self.width, self.height
             ));
-        }
-        if !(16..=8_192).contains(&self.width) || !(16..=8_192).contains(&self.height) {
-            return Err(format!(
-                "The scene '{}' canvas must be between 16 and 8192 pixels",
-                self.name
-            ));
-        }
-        if self.layers.len() > 256 {
-            return Err(format!("The scene '{}' carries more than 256 layers", self.name));
         }
         for layer in &self.layers {
             layer.validate()?;
@@ -491,7 +479,7 @@ mod tests {
         assert!(scene.validate().is_err(), "odd width must be refused");
         scene.width = 1_920;
         scene.height = 8;
-        assert!(scene.validate().is_err(), "tiny canvas must be refused");
+        assert!(scene.validate().is_ok(), "small even canvas is valid");
         scene.height = 1_080;
         scene.layers.push(Layer::full_canvas(
             "Tiny",
@@ -499,10 +487,10 @@ mod tests {
                 kind: SourceKind::Color,
                 id: "c".into(),
             },
-            1,
+            0,
             1_080,
         ));
-        assert!(scene.validate().is_err(), "sub-2px layer must be refused");
+        assert!(scene.validate().is_err(), "zero-width layer must be refused");
         let mut set = SceneSet::default_set();
         set.active = 3;
         assert!(set.validate().is_err(), "dangling active index must be refused");

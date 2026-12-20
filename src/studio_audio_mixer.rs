@@ -10,7 +10,7 @@
 //! The chain on every track is fixed and ordered:
 //!
 //! 1. the sync offset, which places the source on the timeline;
-//! 2. the three-band parametric equalizer;
+//! 2. the parametric equalizer, with a configurable number of bands;
 //! 3. the noise gate;
 //! 4. the downward compressor;
 //! 5. the sidechain duck, when the compressor carries a key.
@@ -211,17 +211,17 @@ impl EqBand {
     }
 }
 
-/// The three-band parametric equalizer of a track.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The parametric equalizer of a track.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EqSettings {
-    /// The three bands, applied in order.
-    pub bands: [EqBand; 3],
+    /// Bands applied in order. The rack accepts any number of bands.
+    pub bands: Vec<EqBand>,
 }
 
 impl Default for EqSettings {
     fn default() -> Self {
         EqSettings {
-            bands: [
+            bands: vec![
                 EqBand::low_shelf(120.0, 0.0, 0.7071752369554193),
                 EqBand::peaking(1000.0, 0.0, 1.0),
                 EqBand::high_shelf(8000.0, 0.0, 0.7071752369554193),
@@ -622,7 +622,8 @@ pub fn true_peak(block: &Block) -> f64 {
                     if index < 0 || index as usize >= frames {
                         continue;
                     }
-                    interpolated += weight * f64::from(samples[index as usize * channels + channel]);
+                    interpolated +=
+                        weight * f64::from(samples[index as usize * channels + channel]);
                 }
                 peak = peak.max(interpolated.abs());
             }
@@ -634,7 +635,7 @@ pub fn true_peak(block: &Block) -> f64 {
 /// One track: its settings and the state its chain carries between calls.
 struct Track {
     settings: TrackSettings,
-    equalizer: [Biquad; 3],
+    equalizer: Vec<Biquad>,
     gate: Option<GateState>,
     compressor: Option<CompressorState>,
     sidechain: Option<SidechainState>,
@@ -644,11 +645,7 @@ impl Track {
     fn new(settings: &TrackSettings, sample_rate: u32) -> Self {
         let mut track = Track {
             settings: settings.clone(),
-            equalizer: [
-                Biquad::new(settings.channels),
-                Biquad::new(settings.channels),
-                Biquad::new(settings.channels),
-            ],
+            equalizer: Vec::new(),
             gate: None,
             compressor: None,
             sidechain: None,
@@ -660,8 +657,13 @@ impl Track {
     /// Takes the settings and rebuilds the chain around them.
     fn apply(&mut self, settings: &TrackSettings, sample_rate: u32) {
         let rate = sample_rate.max(1) as f64;
-        for band in 0..3 {
-            let band_settings = settings.eq.bands[band];
+        self.equalizer = settings
+            .eq
+            .bands
+            .iter()
+            .map(|_| Biquad::new(settings.channels))
+            .collect();
+        for (band, band_settings) in settings.eq.bands.iter().copied().enumerate() {
             let coefficients = match band_settings.kind {
                 EqKind::LowShelf => low_shelf_coefficients(
                     band_settings.frequency_hz,
@@ -965,7 +967,8 @@ impl Mixer {
         // Each mix carries its own limiter and its own meters.
         let monitor_gain_reduction_db = self.apply_limiter(Destination::Monitor, &mut monitor);
         let output_gain_reduction_db = self.apply_limiter(Destination::Output, &mut output);
-        self.monitor_meter.ensure(monitor_channels, self.sample_rate);
+        self.monitor_meter
+            .ensure(monitor_channels, self.sample_rate);
         self.output_meter.ensure(output_channels, self.sample_rate);
         self.monitor_meter.feed(&monitor);
         self.output_meter.feed(&output);
@@ -1091,8 +1094,8 @@ fn process_track(
         }
     }
     apply_sync_offset(&mut signal, track.settings.sync_offset_ms, sample_rate);
-    for band in 0..3 {
-        track.equalizer[band].process(&mut signal);
+    for band in &mut track.equalizer {
+        band.process(&mut signal);
     }
     if let Some(gate) = &mut track.gate {
         gate.process(&mut signal);
@@ -1372,8 +1375,7 @@ impl Biquad {
         }
         let coefficients = self.coefficients;
         let output = coefficients.b0 * input + self.z1[channel];
-        self.z1[channel] =
-            coefficients.b1 * input - coefficients.a1 * output + self.z2[channel];
+        self.z1[channel] = coefficients.b1 * input - coefficients.a1 * output + self.z2[channel];
         self.z2[channel] = coefficients.b2 * input - coefficients.a2 * output;
         output
     }
@@ -1483,12 +1485,7 @@ fn high_shelf_coefficients(
 /// The filter is the published one: a shelving filter whose centre, gain and
 /// resonance the recommendation prints, built from the tangent form the
 /// recommendation's annex uses.
-fn shelf_coefficients(
-    frequency_hz: f64,
-    gain_db: f64,
-    q: f64,
-    sample_rate: f64,
-) -> [f64; 5] {
+fn shelf_coefficients(frequency_hz: f64, gain_db: f64, q: f64, sample_rate: f64) -> [f64; 5] {
     let gain = 10f64.powf(gain_db / 20.0);
     let shelf = gain.powf(0.499_666_774_154_541_6);
     let tangent = (std::f64::consts::PI * frequency_hz / sample_rate).tan();
@@ -2118,13 +2115,7 @@ impl LoudnessMeter {
         if self.recent.len() < BLOCK_HOPS {
             return;
         }
-        let total: f64 = self
-            .recent
-            .iter()
-            .rev()
-            .take(BLOCK_HOPS)
-            .sum::<f64>()
-            / BLOCK_HOPS as f64;
+        let total: f64 = self.recent.iter().rev().take(BLOCK_HOPS).sum::<f64>() / BLOCK_HOPS as f64;
         self.momentary = Some(energy_to_loudness(total));
         self.blocks.push(total);
     }
@@ -2163,7 +2154,9 @@ impl LoudnessMeter {
         if gated.is_empty() {
             return None;
         }
-        Some(energy_to_loudness(gated.iter().sum::<f64>() / gated.len() as f64))
+        Some(energy_to_loudness(
+            gated.iter().sum::<f64>() / gated.len() as f64,
+        ))
     }
 }
 
