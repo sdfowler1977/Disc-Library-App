@@ -1,5 +1,6 @@
 //! Direct HTP graph execution for padded NHWC half precision tiles.
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_void};
+use std::io::Write;
 use std::ptr::{null, null_mut};
 
 type Raw = *mut c_void;
@@ -7,6 +8,11 @@ type GetProviders = unsafe extern "C" fn(*mut *const *const ProviderHeader, *mut
 type CreateBackend = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
 type Free = unsafe extern "C" fn(Raw) -> u64;
 type CreateDevice = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
+// SDK: QnnLog_Callback_t is (fmt, level, timestamp, va_list); Windows
+// aarch64 passes va_list as a pointer.
+type LogCallback = unsafe extern "C" fn(*const c_char, u32, u64, *mut c_void);
+type LogCreate = unsafe extern "C" fn(LogCallback, u32, *mut Raw) -> u64;
+type LogSetLevel = unsafe extern "C" fn(Raw, u32) -> u64;
 type CreateContext = unsafe extern "C" fn(Raw, Raw, *const Raw, *mut Raw) -> u64;
 type FreeContext = unsafe extern "C" fn(Raw, Raw) -> u64;
 type CreateGraph =
@@ -46,7 +52,12 @@ struct Functions {
     execute: Option<Execute>,
     graph_async_and_context_tensor: [usize; 2],
     create_tensor: Option<CreateTensor>,
-    other: [usize; 14],
+    // SDK slots 25-27 are the QnnLog trio; slot 39 onward is device
+    // infrastructure, which the layout asserts below pin.
+    log_create: Option<LogCreate>,
+    log_set_level: Option<LogSetLevel>,
+    log_free: Option<Free>,
+    other: [usize; 11],
     get_infra: Option<unsafe extern "C" fn(*mut *mut c_void) -> u64>,
     device_create: Option<CreateDevice>,
     device_other: [usize; 2],
@@ -153,6 +164,9 @@ const _: () = {
         std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, create_tensor)
             == 232
     );
+    assert!(std::mem::offset_of!(Functions, log_create) == 25 * 8);
+    assert!(std::mem::offset_of!(Functions, log_set_level) == 26 * 8);
+    assert!(std::mem::offset_of!(Functions, log_free) == 27 * 8);
     assert!(std::mem::offset_of!(Functions, get_infra) == 39 * 8);
     assert!(
         std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, device_create)
@@ -173,19 +187,58 @@ const _: () = {
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
 
+unsafe extern "C" {
+    fn vsnprintf(buffer: *mut c_char, count: usize, fmt: *const c_char, args: *mut c_void)
+        -> c_int;
+}
+
+/// Renders one QNN log message to stderr, keeping the CLI's stdout as pure
+/// JSON. The QNN runtime may call this from several threads; vsnprintf and
+/// the stderr lock are re-entrant.
+///
+/// # Safety
+/// The runtime supplies a NUL-terminated format string and the va_list that
+/// belongs to it; Windows aarch64 passes both as pointers.
+unsafe extern "C" fn log_to_stderr(
+    fmt: *const c_char,
+    level: u32,
+    _timestamp: u64,
+    args: *mut c_void,
+) {
+    const LIMIT: usize = 512;
+    let mut buffer = [0 as c_char; LIMIT];
+    // SAFETY: vsnprintf writes at most LIMIT - 1 characters and NUL-terminates
+    // the buffer even when the formatted message is longer than it.
+    unsafe { vsnprintf(buffer.as_mut_ptr(), LIMIT, fmt, args) };
+    // SDK log levels: ERROR=1, WARN=2, INFO=3, VERBOSE=4.
+    let tag = match level {
+        1 => 'E',
+        2 => 'W',
+        3 => 'I',
+        4 => 'V',
+        _ => '?',
+    };
+    // SAFETY: vsnprintf NUL-terminated the buffer, or it remains all zeros.
+    let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
+    let _ = writeln!(std::io::stderr(), " <{tag}> {text}");
+}
+
 struct Handles {
     backend: Raw,
     device: Raw,
     context: Raw,
+    logger: Raw,
     backend_free: Free,
     device_free: Free,
     context_free: FreeContext,
+    log_free: Free,
 }
 impl Handles {
     fn close(&mut self, trace: &mut String) -> Result<(), String> {
         let mut failed = false;
         // SAFETY: these handles came from this provider; context owns the graph,
-        // and teardown runs before unloading the provider library.
+        // the logger outlives the backend and device that reference it, and
+        // teardown runs before unloading the provider library.
         unsafe {
             if !self.context.is_null() {
                 let code = (self.context_free)(self.context, null_mut());
@@ -204,6 +257,12 @@ impl Handles {
                 trace.push_str(&format!("; backendFree={code:#x}"));
                 failed |= code != 0;
                 self.backend = null_mut();
+            }
+            if !self.logger.is_null() {
+                let code = (self.log_free)(self.logger);
+                trace.push_str(&format!("; logFree={code:#x}"));
+                failed |= code != 0;
+                self.logger = null_mut();
             }
         }
         if failed {
@@ -226,6 +285,9 @@ impl Drop for Handles {
             }
             if !self.backend.is_null() {
                 (self.backend_free)(self.backend);
+            }
+            if !self.logger.is_null() {
+                (self.log_free)(self.logger);
             }
         }
     }
@@ -411,19 +473,36 @@ pub(super) fn execute(
     let get_infra = f
         .get_infra
         .ok_or("QNN deviceGetInfrastructure unavailable")?;
+    let log_create = f.log_create.ok_or("QNN logCreate unavailable")?;
+    let log_free = f.log_free.ok_or("QNN logFree unavailable")?;
     let mut h = Handles {
         backend: null_mut(),
         device: null_mut(),
         context: null_mut(),
+        logger: null_mut(),
         backend_free,
         device_free,
         context_free,
+        log_free,
     };
+    // The stderr logger is created first and handed to the backend and device
+    // so every QNN diagnostic lands on stderr instead of the JSON stdout.
+    // VERBOSE captures every level the default stream would have emitted.
+    // SAFETY: logCreate belongs to the selected live provider and the output
+    // slot is writable; the handle is checked before any use.
+    check(
+        "logCreate",
+        unsafe { log_create(log_to_stderr, 4, &mut h.logger) },
+        &mut trace,
+    )?;
+    if h.logger.is_null() {
+        return Err(format!("{trace}; logCreate returned null handle"));
+    }
     // SAFETY: all function pointers belong to the selected live provider;
     // the output slots are writable and each returned handle is checked.
     check(
         "backendCreate",
-        unsafe { backend_create(null_mut(), null(), &mut h.backend) },
+        unsafe { backend_create(h.logger, null(), &mut h.backend) },
         &mut trace,
     )?;
     if h.backend.is_null() {
@@ -431,7 +510,7 @@ pub(super) fn execute(
     }
     check(
         "deviceCreate",
-        unsafe { device_create(null_mut(), null(), &mut h.device) },
+        unsafe { device_create(h.logger, null(), &mut h.device) },
         &mut trace,
     )?;
     if h.device.is_null() {
