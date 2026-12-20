@@ -238,13 +238,15 @@ fn memory(adapter: &Com, kind: u32) -> Option<u64> {
     Some(u64::from_le_bytes(value))
 }
 
-fn viable(adapter: &Com, feature_level: u32) -> bool {
+fn hardware(adapter: &Com) -> bool {
     type Valid = unsafe extern "system" fn(*mut c_void) -> bool;
     // SAFETY: slot three is IsValid on a live adapter.
     let valid: Valid = unsafe { slot(adapter.0, 3) };
-    if !unsafe { valid(adapter.0) } || property(adapter, 11).as_deref() != Some(&[1][..]) {
-        return false;
-    }
+    (unsafe { valid(adapter.0) }) && property(adapter, 11).as_deref() == Some(&[1][..])
+}
+
+fn viable(adapter: &Com, feature_level: u32) -> bool {
+    if !hardware(adapter) { return false; }
     let Ok(dll) = d3d12() else {
         return false;
     };
@@ -264,13 +266,20 @@ fn viable(adapter: &Com, feature_level: u32) -> bool {
     hr >= 0 && !device.is_null()
 }
 
+fn named_htp(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("qcom0d0a")
+        || lower.contains("ven_qcom&dev_0d0a")
+        || lower.contains("hexagon")
+}
+
 fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
-    // The hardware-type lists include devices that have no Direct3D user-mode
-    // driver. They are reported as discovered, but only selected if D3D12
-    // device creation also succeeds.
+    let mut rejected = Vec::new();
+    // GPU entries require Direct3D device creation. NPU entries use the OS
+    // execution provider and must never be passed to Direct3D.
     const GENERIC: u32 = 0x100;
     const CORE_LEVEL: u32 = 0x1000;
     const GRAPHICS_LEVEL: u32 = 0xb000;
@@ -306,25 +315,29 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             let Some(description) = name(&adapter) else {
                 continue;
             };
-            let lower = description.to_ascii_lowercase();
             let graphics = attribute(&adapter, &GRAPHICS);
             let gpu_type = attribute(&adapter, &GPU);
+            let named_htp = named_htp(&description);
+            let explicit_npu = attribute(&adapter, &NPU);
             let matches = if npu {
                 !graphics
                     && !gpu_type
-                    && (attribute(&adapter, &NPU)
+                    && (explicit_npu
                         || (attribute(&adapter, &CORE)
                             && attribute(&adapter, &ML)
                             && attribute(&adapter, &COMPUTE)
-                            && (lower.contains("hexagon") || lower.contains("qcom0d0a"))))
+                            && named_htp))
             } else {
-                !attribute(&adapter, &NPU) && (gpu_type || graphics)
+                !explicit_npu && !named_htp && (gpu_type || graphics)
             };
             let id = property(&adapter, 0)
                 .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
                 .map(|luid| format!("{luid:016x}"))
                 .unwrap_or_default();
-            let usable = matches && viable(&adapter, level);
+            let usable = matches && !id.is_empty() && if npu { hardware(&adapter) } else { viable(&adapter, level) };
+            if npu && matches && !usable {
+                rejected.push(format!("{description} ({id}): invalid, non-hardware, or missing adapter identity"));
+            }
             if usable
                 && !descriptions
                     .iter()
@@ -353,10 +366,16 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             }
         }
     }
+    if npu && descriptions.is_empty() && !rejected.is_empty() {
+        return Err(rejected.join("; "));
+    }
     Ok((descriptions, selected))
 }
 
 pub(super) fn select(npu: bool) -> Result<Device, String> {
+    if npu {
+        return Err("NPU graph selection must use the OS HTP route".into());
+    }
     let job = super::JOB_DEVICE.with_borrow(|choice| choice.clone());
     let requested_id = match job.as_deref() {
         Some(choice) => {
@@ -385,6 +404,37 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         npu,
         feature_level,
     })
+}
+
+pub(super) fn select_npu() -> Result<DeviceInfo, String> {
+    let job = super::JOB_DEVICE.with_borrow(|choice| choice.clone());
+    let requested = match job.as_deref() {
+        Some(value) => Some(
+            value
+                .strip_prefix("npu:")
+                .ok_or_else(|| format!("job device {value} does not match requested NPU"))?,
+        ),
+        None => None,
+    };
+    let (devices, _) = scan(true, requested)?;
+    let device = match devices.len() {
+        0 => return Err("NPU unavailable".into()),
+        1 => devices.into_iter().next().unwrap(),
+        count => {
+            let mut named = devices.into_iter().filter(|device| named_htp(&device.name));
+            match (named.next(), named.next()) {
+                (Some(device), None) => device,
+                _ => return Err(format!("OS HTP identity is ambiguous across {count} hardware NPUs")),
+            }
+        }
+    };
+    if requested.is_some_and(|id| id != device.id) {
+        return Err(format!(
+            "selected device {} unavailable",
+            job.unwrap_or_default()
+        ));
+    }
+    Ok(device)
 }
 
 pub(super) fn probe() -> Report {

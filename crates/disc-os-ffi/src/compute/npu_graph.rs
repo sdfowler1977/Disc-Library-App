@@ -1,0 +1,698 @@
+//! Direct HTP graph execution for padded NHWC half precision tiles.
+use std::ffi::{c_char, c_void};
+use std::ptr::{null, null_mut};
+
+type Raw = *mut c_void;
+type GetProviders = unsafe extern "C" fn(*mut *const *const ProviderHeader, *mut u32) -> u64;
+type CreateBackend = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
+type Free = unsafe extern "C" fn(Raw) -> u64;
+type CreateDevice = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
+type CreateContext = unsafe extern "C" fn(Raw, Raw, *const Raw, *mut Raw) -> u64;
+type FreeContext = unsafe extern "C" fn(Raw, Raw) -> u64;
+type CreateGraph =
+    unsafe extern "C" fn(Raw, *const c_char, *const *const GraphConfig, *mut Raw) -> u64;
+type CreateTensor = unsafe extern "C" fn(Raw, *mut Tensor) -> u64;
+type AddNode = unsafe extern "C" fn(Raw, OpConfig) -> u64;
+type Finalize = unsafe extern "C" fn(Raw, Raw, Raw) -> u64;
+type Execute = unsafe extern "C" fn(Raw, *const Tensor, u32, *mut Tensor, u32, Raw, Raw) -> u64;
+
+#[repr(C)]
+struct ProviderHeader {
+    backend_id: u32,
+    name: *const c_char,
+    versions: [u32; 6],
+}
+#[repr(C)]
+struct Provider {
+    backend_id: u32,
+    name: *const c_char,
+    versions: [u32; 6],
+    functions: Functions,
+}
+#[repr(C)]
+struct Functions {
+    property: usize,
+    backend_create: Option<CreateBackend>,
+    backend_other: [usize; 6],
+    backend_free: Option<Free>,
+    context_create: Option<CreateContext>,
+    context_other: [usize; 4],
+    context_free: Option<FreeContext>,
+    graph_create: Option<CreateGraph>,
+    graph_other: [usize; 2],
+    add_node: Option<AddNode>,
+    finalize: Option<Finalize>,
+    graph_retrieve: usize,
+    execute: Option<Execute>,
+    graph_async_and_context_tensor: [usize; 2],
+    create_tensor: Option<CreateTensor>,
+    other: [usize; 14],
+    get_infra: Option<unsafe extern "C" fn(*mut *mut c_void) -> u64>,
+    device_create: Option<CreateDevice>,
+    device_other: [usize; 2],
+    device_free: Option<Free>,
+}
+#[repr(C)]
+struct GraphConfig {
+    option: u32,
+    custom: *const c_void,
+}
+#[repr(C)]
+struct HtpConfig {
+    option: u32,
+    value: [u64; 6],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Tensor {
+    version: u32,
+    descriptor: TensorDescriptor,
+    tail: [u8; 24],
+}
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct Quant([u8; 40]);
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TensorDescriptor {
+    id: u32,
+    name: *const c_char,
+    kind: u32,
+    format: u32,
+    data_type: u32,
+    quant: Quant,
+    rank: u32,
+    dims: *mut u32,
+    mem_type: u32,
+    data: Raw,
+    bytes: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Operation {
+    name: *const c_char,
+    package: *const c_char,
+    kind: *const c_char,
+    params_count: u32,
+    params: *mut Param,
+    inputs_count: u32,
+    inputs: *mut Tensor,
+    outputs_count: u32,
+    outputs: *mut Tensor,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OpConfig {
+    version: u32,
+    operation: Operation,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Param {
+    kind: u32,
+    name: *const c_char,
+    tensor: Tensor,
+}
+const _: () = {
+    assert!(std::mem::size_of::<ProviderHeader>() == 40);
+    assert!(std::mem::size_of::<Provider>() == 392);
+    assert!(std::mem::offset_of!(Provider, functions) == 40);
+    assert!(std::mem::size_of::<Functions>() == 352);
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, backend_create)
+            == 48
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, backend_free)
+            == 104
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, context_create)
+            == 112
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, context_free)
+            == 152
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, graph_create)
+            == 160
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, add_node)
+            == 184
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, finalize)
+            == 192
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, execute) == 208
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, create_tensor)
+            == 232
+    );
+    assert!(std::mem::offset_of!(Functions, get_infra) == 39 * 8);
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, device_create)
+            == 360
+    );
+    assert!(
+        std::mem::offset_of!(Provider, functions) + std::mem::offset_of!(Functions, device_free)
+            == 384
+    );
+    assert!(std::mem::size_of::<Tensor>() == 144);
+    assert!(std::mem::size_of::<TensorDescriptor>() == 112);
+    assert!(std::mem::offset_of!(TensorDescriptor, quant) == 32);
+    assert!(std::mem::offset_of!(TensorDescriptor, rank) == 72);
+    assert!(std::mem::offset_of!(TensorDescriptor, data) == 96);
+    assert!(std::mem::size_of::<OpConfig>() == 80);
+    assert!(std::mem::size_of::<Param>() == 160);
+    assert!(std::mem::size_of::<HtpConfig>() == 56);
+    assert!(std::mem::offset_of!(HtpConfig, value) == 8);
+};
+
+struct Handles {
+    backend: Raw,
+    device: Raw,
+    context: Raw,
+    backend_free: Free,
+    device_free: Free,
+    context_free: FreeContext,
+}
+impl Handles {
+    fn close(&mut self, trace: &mut String) -> Result<(), String> {
+        let mut failed = false;
+        // SAFETY: these handles came from this provider; context owns the graph,
+        // and teardown runs before unloading the provider library.
+        unsafe {
+            if !self.context.is_null() {
+                let code = (self.context_free)(self.context, null_mut());
+                trace.push_str(&format!("; contextFree={code:#x}"));
+                failed |= code != 0;
+                self.context = null_mut();
+            }
+            if !self.device.is_null() {
+                let code = (self.device_free)(self.device);
+                trace.push_str(&format!("; deviceFree={code:#x}"));
+                failed |= code != 0;
+                self.device = null_mut();
+            }
+            if !self.backend.is_null() {
+                let code = (self.backend_free)(self.backend);
+                trace.push_str(&format!("; backendFree={code:#x}"));
+                failed |= code != 0;
+                self.backend = null_mut();
+            }
+        }
+        if failed {
+            Err(format!("{trace}; QNN teardown failed"))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Drop for Handles {
+    fn drop(&mut self) {
+        // SAFETY: error paths retain only successfully created handles. The
+        // guard releases them in reverse ownership order while the DLL lives.
+        unsafe {
+            if !self.context.is_null() {
+                (self.context_free)(self.context, null_mut());
+            }
+            if !self.device.is_null() {
+                (self.device_free)(self.device);
+            }
+            if !self.backend.is_null() {
+                (self.backend_free)(self.backend);
+            }
+        }
+    }
+}
+fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
+    trace.push_str(&format!("; {name}={code:#x}"));
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{trace}; {name} failed with {code:#x}"))
+    }
+}
+fn count(dims: &[u32]) -> Result<usize, String> {
+    dims.iter().try_fold(1usize, |n, &d| {
+        n.checked_mul(d as usize)
+            .ok_or("tensor dimension overflow".to_string())
+    })
+}
+fn tensor(
+    name: &'static [u8],
+    kind: u32,
+    ty: u32,
+    dims: &mut [u32],
+    data: Raw,
+    bytes: u32,
+) -> Tensor {
+    let mut quant = Quant([0u8; 40]);
+    quant.0[..4].copy_from_slice(&0x7fff_ffffu32.to_ne_bytes());
+    quant.0[4..8].copy_from_slice(&0x7fff_ffffu32.to_ne_bytes());
+    Tensor {
+        version: 1,
+        descriptor: TensorDescriptor {
+            id: 0,
+            name: name.as_ptr().cast(),
+            kind,
+            format: 0,
+            data_type: ty,
+            quant,
+            rank: dims.len() as u32,
+            dims: dims.as_mut_ptr(),
+            mem_type: 0,
+            data,
+            bytes,
+        },
+        tail: [0; 24],
+    }
+}
+fn op(
+    name: &'static [u8],
+    kind: &'static [u8],
+    inputs: &mut [Tensor],
+    outputs: &mut [Tensor],
+    params: &mut [Param],
+) -> OpConfig {
+    OpConfig {
+        version: 1,
+        operation: Operation {
+            name: name.as_ptr().cast(),
+            package: c"qti.aisw".as_ptr(),
+            kind: kind.as_ptr().cast(),
+            params_count: params.len() as u32,
+            params: params.as_mut_ptr(),
+            inputs_count: inputs.len() as u32,
+            inputs: inputs.as_mut_ptr(),
+            outputs_count: outputs.len() as u32,
+            outputs: outputs.as_mut_ptr(),
+        },
+    }
+}
+
+pub(super) fn execute(
+    input: &[u16],
+    shape: [u32; 4],
+    filters: &[u16],
+    filter_shape: [u32; 4],
+    scale: u32,
+) -> Result<(Vec<u16>, String), String> {
+    if shape[0] != 1
+        || shape.iter().any(|&x| x == 0)
+        || filter_shape.iter().any(|&x| x == 0)
+        || shape[3] != filter_shape[2]
+        || !matches!(scale, 1 | 2)
+        || shape[1] < filter_shape[0]
+        || shape[2] < filter_shape[1]
+    {
+        return Err("invalid NHWC convolution dimensions".into());
+    }
+    if count(&shape)? != input.len() || count(&filter_shape)? != filters.len() {
+        return Err("tensor length differs from shape".into());
+    }
+    if scale == 2 && filter_shape[3] % 4 != 0 {
+        return Err("DepthToSpace requires four output phases".into());
+    }
+    let conv_shape = [
+        1,
+        shape[1] - filter_shape[0] + 1,
+        shape[2] - filter_shape[1] + 1,
+        filter_shape[3],
+    ];
+    let out_shape = [
+        1,
+        conv_shape[1]
+            .checked_mul(scale)
+            .ok_or("output height overflow")?,
+        conv_shape[2]
+            .checked_mul(scale)
+            .ok_or("output width overflow")?,
+        conv_shape[3] / (scale * scale),
+    ];
+    let output_len = count(&out_shape)?;
+    let bytes = |n: usize| -> Result<u32, String> {
+        u32::try_from(n.checked_mul(2).ok_or("byte length overflow")?)
+            .map_err(|_| "QNN buffer exceeds u32 bytes".into())
+    };
+    let input_bytes = bytes(input.len())?;
+    let filter_bytes = bytes(filters.len())?;
+    let conv_bytes = bytes(count(&conv_shape)?)?;
+    let output_bytes = bytes(output_len)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|e| format!("output allocation failed: {e}"))?;
+    // A signaling NaN bit pattern marks output elements the provider did not write.
+    output.resize(output_len, 0x7d01u16);
+    let library = super::npu_package::load()?;
+    let mut trace = format!("package={}; load=ok", library.path);
+    // SAFETY: `load` resolved QnnInterface_getProviders from the live DLL.
+    let providers: GetProviders = unsafe { std::mem::transmute(library.providers) };
+    let mut list = null();
+    let mut len = 0;
+    check(
+        "QnnInterface_getProviders",
+        unsafe { providers(&mut list, &mut len) },
+        &mut trace,
+    )?;
+    if list.is_null() {
+        return Err(format!("{trace}; null provider list"));
+    }
+    let mut selected = None;
+    for i in 0..len {
+        // SAFETY: a successful provider query supplies an array of `len`
+        // pointers valid until the library is unloaded.
+        let ptr = unsafe { *list.add(i as usize) };
+        if ptr.is_null() {
+            continue;
+        }
+        // Read only the stable provider header before selecting the core ABI.
+        let header = unsafe { &*ptr };
+        if (header.backend_id == 6 || (header.backend_id == 0 && len == 1))
+            && header.versions[0] == 2
+        {
+            // SAFETY: the HTP DLL exposes core major 2; the SDK also permits
+            // backend ID zero for a library with exactly one provider.
+            selected = Some(unsafe { &*ptr.cast::<Provider>() });
+            break;
+        }
+    }
+    let p = selected.ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
+    trace.push_str(&format!(
+        "; backend_id={}; core={}.{}.{}; backend={}.{}.{}",
+        p.backend_id,
+        p.versions[0],
+        p.versions[1],
+        p.versions[2],
+        p.versions[3],
+        p.versions[4],
+        p.versions[5]
+    ));
+    let f = &p.functions;
+    let backend_create = f.backend_create.ok_or("QNN backendCreate unavailable")?;
+    let backend_free = f.backend_free.ok_or("QNN backendFree unavailable")?;
+    let device_create = f.device_create.ok_or("QNN deviceCreate unavailable")?;
+    let device_free = f.device_free.ok_or("QNN deviceFree unavailable")?;
+    let context_create = f.context_create.ok_or("QNN contextCreate unavailable")?;
+    let context_free = f.context_free.ok_or("QNN contextFree unavailable")?;
+    let graph_create = f.graph_create.ok_or("QNN graphCreate unavailable")?;
+    let create_tensor = f
+        .create_tensor
+        .ok_or("QNN tensorCreateGraphTensor unavailable")?;
+    let add_node = f.add_node.ok_or("QNN graphAddNode unavailable")?;
+    let finalize = f.finalize.ok_or("QNN graphFinalize unavailable")?;
+    let execute = f.execute.ok_or("QNN graphExecute unavailable")?;
+    let get_infra = f
+        .get_infra
+        .ok_or("QNN deviceGetInfrastructure unavailable")?;
+    let mut h = Handles {
+        backend: null_mut(),
+        device: null_mut(),
+        context: null_mut(),
+        backend_free,
+        device_free,
+        context_free,
+    };
+    // SAFETY: all function pointers belong to the selected live provider;
+    // the output slots are writable and each returned handle is checked.
+    check(
+        "backendCreate",
+        unsafe { backend_create(null_mut(), null(), &mut h.backend) },
+        &mut trace,
+    )?;
+    if h.backend.is_null() {
+        return Err(format!("{trace}; backendCreate returned null handle"));
+    }
+    check(
+        "deviceCreate",
+        unsafe { device_create(null_mut(), null(), &mut h.device) },
+        &mut trace,
+    )?;
+    if h.device.is_null() {
+        return Err(format!("{trace}; deviceCreate returned null handle"));
+    }
+    // The power guard is deliberately scoped to this execution. It is dropped
+    // before freeing the device on both success and error paths.
+    let power =
+        unsafe { super::npu_power::burst(get_infra) }.map_err(|e| format!("{trace}; {e}"))?;
+    trace.push_str("; deviceGetInfrastructure=0x0; createPowerConfigId=0x0; setPowerConfig=0x0");
+    check(
+        "contextCreate",
+        unsafe { context_create(h.backend, h.device, null(), &mut h.context) },
+        &mut trace,
+    )?;
+    if h.context.is_null() {
+        return Err(format!("{trace}; contextCreate returned null handle"));
+    }
+    let mut fp16 = HtpConfig {
+        option: 2,
+        value: [0; 6],
+    };
+    // SDK: option PRECISION=2, union precision FLOAT16=1 (offset 8).
+    fp16.value[0] = 1;
+    let mut vtcm = HtpConfig {
+        option: 3,
+        value: [0; 6],
+    };
+    // SDK: option VTCM_SIZE_IN_MB=3, uint32 value at the same union offset.
+    vtcm.value[0] = 8;
+    // These configuration objects and all tensor dimensions/data remain live
+    // through graph creation, finalization, and synchronous execution.
+    let configs = [
+        GraphConfig {
+            option: 0,
+            custom: (&mut fp16 as *mut HtpConfig).cast(),
+        },
+        GraphConfig {
+            option: 0,
+            custom: (&mut vtcm as *mut HtpConfig).cast(),
+        },
+    ];
+    let config_ptrs = [
+        &configs[0] as *const GraphConfig,
+        &configs[1] as *const GraphConfig,
+        null(),
+    ];
+    let mut graph = null_mut();
+    check(
+        "graphCreate",
+        unsafe {
+            graph_create(
+                h.context,
+                c"tile".as_ptr(),
+                config_ptrs.as_ptr(),
+                &mut graph,
+            )
+        },
+        &mut trace,
+    )?;
+    if graph.is_null() {
+        return Err(format!("{trace}; graphCreate returned null handle"));
+    }
+    let mut input_dims = shape;
+    let mut filter_dims = filter_shape;
+    let mut conv_dims = conv_shape;
+    let mut out_dims = out_shape;
+    let mut x = tensor(
+        b"input\0",
+        0,
+        0x216,
+        &mut input_dims,
+        null_mut(),
+        input_bytes,
+    );
+    let mut w = tensor(
+        b"filter\0",
+        4,
+        0x216,
+        &mut filter_dims,
+        filters.as_ptr() as Raw,
+        filter_bytes,
+    );
+    let mut y = tensor(
+        b"conv\0",
+        if scale == 1 { 1 } else { 3 },
+        0x216,
+        &mut conv_dims,
+        null_mut(),
+        conv_bytes,
+    );
+    let mut z = tensor(
+        b"output\0",
+        1,
+        0x216,
+        &mut out_dims,
+        null_mut(),
+        output_bytes,
+    );
+    // QnnTensor_createGraphTensor requires null data for APP_WRITE,
+    // APP_READ, and NATIVE descriptors. Only the STATIC filter and parameter
+    // tensors carry data at registration. Their buffers remain live here.
+    for (name, t) in [("input", &mut x), ("filter", &mut w), ("conv", &mut y)] {
+        check(
+            &format!("tensorCreateGraphTensor({name})"),
+            unsafe { create_tensor(graph, t) },
+            &mut trace,
+        )?;
+    }
+    if scale == 2 {
+        check(
+            "tensorCreateGraphTensor(output)",
+            unsafe { create_tensor(graph, &mut z) },
+            &mut trace,
+        )?;
+    }
+    let mut stride_dims = [2u32];
+    let mut pad_dims = [2u32, 2];
+    let mut stride_values = [1u32, 1];
+    let mut pad_values = [0u32; 4];
+    let stride = tensor(
+        b"stride\0",
+        4,
+        0x132,
+        &mut stride_dims,
+        stride_values.as_mut_ptr().cast(),
+        8,
+    );
+    let pad = tensor(
+        b"pad_amount\0",
+        4,
+        0x132,
+        &mut pad_dims,
+        pad_values.as_mut_ptr().cast(),
+        16,
+    );
+    let mut conv_params = [
+        Param {
+            kind: 1,
+            name: c"stride".as_ptr(),
+            tensor: stride,
+        },
+        Param {
+            kind: 1,
+            name: c"pad_amount".as_ptr(),
+            tensor: pad,
+        },
+    ];
+    for (name, param) in ["stride", "pad_amount"]
+        .into_iter()
+        .zip(conv_params.iter_mut())
+    {
+        check(
+            &format!("tensorCreateGraphTensor({name})"),
+            unsafe { create_tensor(graph, &mut param.tensor) },
+            &mut trace,
+        )?;
+    }
+    let mut conv_inputs = [x, w];
+    let mut conv_outputs = [y];
+    // QNN consumes the node parameter arrays synchronously; the static
+    // parameter buffers remain live until graph finalization returns.
+    check(
+        "graphAddNode(Conv2d)",
+        unsafe {
+            add_node(
+                graph,
+                op(
+                    b"convolution\0",
+                    b"Conv2d\0",
+                    &mut conv_inputs,
+                    &mut conv_outputs,
+                    &mut conv_params,
+                ),
+            )
+        },
+        &mut trace,
+    )?;
+    let mut block = [2u32, 2];
+    let mut block_dims = [2u32];
+    if scale == 2 {
+        let block_tensor = tensor(
+            b"block\0",
+            4,
+            0x132,
+            &mut block_dims,
+            block.as_mut_ptr().cast(),
+            8,
+        );
+        let mut params = [Param {
+            kind: 1,
+            name: c"block_size".as_ptr(),
+            tensor: block_tensor,
+        }];
+        check(
+            "tensorCreateGraphTensor(block_size)",
+            unsafe { create_tensor(graph, &mut params[0].tensor) },
+            &mut trace,
+        )?;
+        let mut inputs = [y];
+        let mut outputs = [z];
+        check(
+            "graphAddNode(DepthToSpace)",
+            unsafe {
+                add_node(
+                    graph,
+                    op(
+                        b"shuffle\0",
+                        b"DepthToSpace\0",
+                        &mut inputs,
+                        &mut outputs,
+                        &mut params,
+                    ),
+                )
+            },
+            &mut trace,
+        )?;
+    }
+    check(
+        "graphFinalize",
+        unsafe { finalize(graph, null_mut(), null_mut()) },
+        &mut trace,
+    )?;
+    x.descriptor.data = input.as_ptr() as Raw;
+    x.descriptor.bytes = input_bytes;
+    if scale == 1 {
+        y.descriptor.data = output.as_mut_ptr().cast();
+        y.descriptor.bytes = output_bytes;
+    } else {
+        z.descriptor.data = output.as_mut_ptr().cast();
+        z.descriptor.bytes = output_bytes;
+    }
+    // SAFETY: the graph is finalized, input and output descriptors carry the
+    // registered IDs, and the two buffers match their checked byte lengths.
+    check(
+        "graphExecute",
+        unsafe {
+            execute(
+                graph,
+                &x,
+                1,
+                if scale == 1 { &mut y } else { &mut z },
+                1,
+                null_mut(),
+                null_mut(),
+            )
+        },
+        &mut trace,
+    )?;
+    if let Some((index, &bits)) = output
+        .iter()
+        .enumerate()
+        .find(|(_, bits)| (**bits & 0x7c00) == 0x7c00)
+    {
+        return Err(format!(
+            "{trace}; graphExecute produced nonfinite FP16 at index {index}: {bits:#06x}"
+        ));
+    }
+    drop(power);
+    h.close(&mut trace)?;
+    drop(h);
+    drop(library);
+    Ok((output, trace))
+}
