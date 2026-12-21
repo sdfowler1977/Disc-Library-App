@@ -12,6 +12,7 @@ mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
+mod capture_select;
 #[allow(dead_code)] mod dazzle_audio_sub_widgets;
 #[allow(dead_code)] mod dazzle_capture_widgets;
 mod dazzle_capture_studio_widgets;
@@ -108,7 +109,7 @@ mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
-use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
 mod ui;
 #[cfg(test)]
@@ -116,6 +117,7 @@ mod ui;
 mod container_input;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
+    #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {

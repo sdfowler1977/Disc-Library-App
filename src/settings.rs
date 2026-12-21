@@ -375,10 +375,47 @@ pub fn apply_studio(
     let studio = &mut engine.studio;
     for descriptor in registry.descriptors() {
         let key = descriptor.key;
-        if !key.starts_with("cap.") { continue }
+        if !key.starts_with("cap.") && !key.starts_with("capture.") {
+            continue;
+        }
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
-        if !matches!(origin, Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession) {continue}
+        let always_sync = matches!(
+            key,
+            "capture.region" | "capture.region_mode" | "capture.dpi_framing"
+        );
+        if !always_sync
+            && !matches!(
+                origin,
+                Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+            )
+        {
+            continue;
+        }
         match (key, value) {
+            ("capture.source", SettingValue::Text(v)) => {
+                engine.basic.focus = super::config::MonitorFocus::parse(&v);
+            }
+            ("capture.region", SettingValue::Text(v)) => {
+                let trimmed = v.trim();
+                engine.basic.capture_region = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(
+                        super::config::parse_region_tuple(trimmed)
+                            .ok_or_else(|| format!("studio.json: {key}: invalid region '{trimmed}'"))?,
+                    )
+                };
+            }
+            ("capture.region_mode", SettingValue::Text(v)) => {
+                let mode = v.trim();
+                if !matches!(mode, "manual" | "ai") {
+                    return Err(format!("studio.json: {key}: expected manual or ai, not '{mode}'"));
+                }
+                engine.basic.region_mode = mode.to_owned();
+            }
+            ("capture.dpi_framing", SettingValue::Bool(v)) => {
+                engine.basic.dpi_framing = v;
+            }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
             ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
@@ -471,6 +508,35 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         if !tracks.is_empty() {
             b.audio_tracks = tracks.clone();
             s.audio_tracks = tracks;
+        }
+    }
+    if let Some(v) = top_layer("capture_source", "DISC_CAPTURE_SOURCE")
+        .or_else(|| top_layer("capture_source", "DISC_LIBRARY_CAPTURE_SOURCE"))
+    {
+        b.focus = super::config::MonitorFocus::parse(&v);
+    }
+    if let Some(v) = top_layer("capture_region", "DISC_CAPTURE_REGION")
+        .or_else(|| top_layer("capture_region", "DISC_LIBRARY_CAPTURE_REGION"))
+    {
+        if let Some(region) = super::config::parse_region_tuple(&v) {
+            b.capture_region = Some(region);
+        }
+    }
+    if let Some(v) = top_layer("capture_region_mode", "DISC_CAPTURE_REGION_MODE")
+        .or_else(|| top_layer("capture_region_mode", "DISC_LIBRARY_CAPTURE_REGION_MODE"))
+    {
+        let trimmed = v.trim();
+        if matches!(trimmed, "manual" | "ai") {
+            b.region_mode = trimmed.to_owned();
+        }
+    }
+    if let Some(v) = top_layer("capture_dpi_framing", "DISC_CAPTURE_DPI_FRAMING")
+        .or_else(|| top_layer("capture_dpi_framing", "DISC_LIBRARY_CAPTURE_DPI_FRAMING"))
+    {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => b.dpi_framing = true,
+            "false" | "off" | "no" | "0" => b.dpi_framing = false,
+            _ => {}
         }
     }
 }
