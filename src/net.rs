@@ -171,6 +171,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "accel_kernels"
                 | "layout_scaling"
                 | "recording_pause"
+                | "scene_collections"
         ) {
             continue;
         }
@@ -370,6 +371,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "legacy_intake"
                 | "restore_presets"
                 | "recording_pause"
+                | "scene_collections"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -385,6 +387,8 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             if v.as_str().is_some_and(|s| s.trim().is_empty()) {
                 return Err(format!("{key} must not be empty"));
             }
+        } else if d.is_null() {
+            return Err(format!("Unknown {k} field '{key}'"));
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
@@ -597,6 +601,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "scene_collections"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
