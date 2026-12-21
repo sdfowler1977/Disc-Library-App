@@ -1133,6 +1133,8 @@ pub struct Mp4Track {
     pub avcc_record: Vec<u8>,
     pub audio_specific_config: [u8; 2],
     pub is_ac3: bool,
+    /// The language of an audio track, in the three letter code.
+    pub language_iso639_2: [u8; 3],
     pub timescale: u32,
     pub sample_delta: u32,
     /// The length of the track in the units of its clock.
@@ -1248,6 +1250,19 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     Ok(tracks)
 }
 
+/// One character of a packed ISO 639-2/T language code.
+///
+/// Each of the three letters is held in five bits, one to twenty-six for the
+/// letters of the alphabet. A letter that was never packed reads as unknown.
+fn unpack_iso639_2(packed: u16, shift: u32) -> u8 {
+    let value = (packed >> shift) & 0x1F;
+    if (1..=26).contains(&value) {
+        (value + 0x60) as u8
+    } else {
+        b'u'
+    }
+}
+
 fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     find_box(trak, b"tkhd")?;
     let mdia = find_box(trak, b"mdia")?;
@@ -1269,6 +1284,25 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
             u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64,
         )
     };
+    // The language of the track, packed as three five-bit letters of the
+    // ISO 639-2/T code behind the times of the media header.
+    let language_packed = if mdhd_version == 1 {
+        if mdhd.len() >= 34 {
+            u16::from_be_bytes([mdhd[32], mdhd[33]])
+        } else {
+            0
+        }
+    } else if mdhd.len() >= 22 {
+        u16::from_be_bytes([mdhd[20], mdhd[21]])
+    } else {
+        0
+    };
+    let language_iso639_2 = [
+        unpack_iso639_2(language_packed, 10),
+        unpack_iso639_2(language_packed, 5),
+        unpack_iso639_2(language_packed, 0),
+    ];
+
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
@@ -1431,6 +1465,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         avcc_record,
         audio_specific_config,
         is_ac3,
+        language_iso639_2,
         timescale,
         sample_delta,
         duration_ticks,

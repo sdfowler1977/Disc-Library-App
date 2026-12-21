@@ -34,6 +34,13 @@
       ],
       "id": "acceptance.widget.vhs_restore.export_writes_the_report",
       "statement": "When the export command runs, the report is written for the user."
+    },
+    {
+      "expected": [
+        "The pass rebuilds the capture under the chosen telecine mode and the report names the cadence."
+      ],
+      "id": "acceptance.widget.vhs_restore.telecine_mode_selects_the_rebuild",
+      "statement": "When a telecine mode is chosen, the restoration pass rebuilds the capture under it."
     }
   ],
   "accessibility": {
@@ -68,7 +75,7 @@
     "vhs.restore",
     "vhs.report"
   ],
-  "content_digest": "sha256:07008a49aa20c49da177bb90b95678660d8d3924ec6a8eecee6cc5bfe11260c8",
+  "content_digest": "sha256:178ce2aa1c657e4f02b62ec246fdc7579f49a28f7e887731b28f458db60228e2",
   "data_contracts": [
     "vhs.report"
   ],
@@ -514,6 +521,200 @@
         "children": [
           {
             "children": [],
+            "id": "control.disc-library.vhs_restore.telecine.auto",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_telecine_mode",
+              "field": "auto",
+              "label": "Auto",
+              "off_state": "Auto off",
+              "on_state": "Auto",
+              "summary": "Measures the cadence and rebuilds the capture under it.",
+              "title": "Auto"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Measures the cadence and rebuilds the capture under it.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Auto",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6aee4cee-9e6c-47b4-9012-9586a549801a",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.telecine.ivtc",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_telecine_mode",
+              "field": "ivtc",
+              "label": "Inverse telecine",
+              "off_state": "Inverse telecine off",
+              "on_state": "Inverse telecine",
+              "summary": "Rebuilds the capture under the measured telecine cadence.",
+              "title": "Inverse telecine"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Rebuilds the capture under the measured telecine cadence.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Inverse telecine",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "fcd0d699-2a62-4669-b752-a063066f157a",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.telecine.deinterlace",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_telecine_mode",
+              "field": "deinterlace",
+              "label": "Deinterlace",
+              "off_state": "Deinterlace off",
+              "on_state": "Deinterlace",
+              "summary": "Rebuilds the capture with the motion-adaptive deinterlace.",
+              "title": "Deinterlace"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Rebuilds the capture with the motion-adaptive deinterlace.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Deinterlace",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "22d620f2-4da8-4c43-b6aa-ac4994b15786",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.telecine.passthrough",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_telecine_mode",
+              "field": "passthrough",
+              "label": "Passthrough",
+              "off_state": "Passthrough off",
+              "on_state": "Passthrough",
+              "summary": "Leaves the pictures as recorded.",
+              "title": "Passthrough"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Leaves the pictures as recorded.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Passthrough",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5bd8764a-7419-45ec-8938-2b253eeecb08",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          }
+        ],
+        "id": "content.disc-library.vhs_restore.telecine",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 136,
+          "minimum_width_dip": 220,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "control": "exclusive_quad",
+          "gap_dip": 8,
+          "label": "Telecine",
+          "modes": [
+            "auto",
+            "ivtc",
+            "deinterlace",
+            "passthrough"
+          ],
+          "title": "Telecine"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "How the telecine cadence is rebuilt.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Telecine",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "radiogroup",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "571dd2b6-8e69-4cf5-bfbc-7c6a2b7a4664",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
             "id": "control.disc-library.vhs_restore.correction.head_switch",
             "layout": {
               "container_queries": "required",
@@ -590,7 +791,7 @@
           "container_queries": "required",
           "minimum_height_dip": 76,
           "minimum_width_dip": 220,
-          "order": 3,
+          "order": 4,
           "overflow": "clip",
           "placement": "fill",
           "slot": "content",
@@ -623,7 +824,7 @@
           "container_queries": "required",
           "minimum_height_dip": 48,
           "minimum_width_dip": 320,
-          "order": 4,
+          "order": 5,
           "overflow": "clip",
           "placement": "fill",
           "slot": "status",
@@ -666,7 +867,7 @@
           "container_queries": "required",
           "minimum_height_dip": 30,
           "minimum_width_dip": 96,
-          "order": 5,
+          "order": 6,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",
@@ -699,7 +900,7 @@
           "container_queries": "required",
           "minimum_height_dip": 30,
           "minimum_width_dip": 110,
-          "order": 6,
+          "order": 7,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",

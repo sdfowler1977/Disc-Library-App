@@ -13,6 +13,7 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
+use crate::vhs_telecine::{self, TelecineMode, TelecineSettings};
 use serde_json::Value;
 use std::{path::Path, thread};
 
@@ -279,6 +280,12 @@ pub struct Settings {
     pub sound: SoundSettings,
     /// Worker bands for the picture stages. Zero picks the usable core count.
     pub workers: usize,
+    /// The telecine stage the pass runs before the restoration: it measures
+    /// the cadence of the capture and rebuilds it under inverse telecine or
+    /// the motion-adaptive deinterlace. Passthrough leaves the pictures for
+    /// the picture stages alone, which is the default so a pass never changes
+    /// the pictures it is not asked to rebuild.
+    pub telecine: TelecineSettings,
 }
 
 impl Default for Settings {
@@ -287,6 +294,10 @@ impl Default for Settings {
             picture: PictureSettings::default(),
             sound: SoundSettings::default(),
             workers: 0,
+            telecine: TelecineSettings {
+                mode: TelecineMode::Passthrough,
+                ..TelecineSettings::default()
+            },
         }
     }
 }
@@ -472,6 +483,9 @@ pub struct Report {
     pub advised: bool,
     /// Names and clamped values of the applied proposal.
     pub applied: Vec<(String, f64)>,
+    /// What the telecine stage did to this capture, when the pass ran one:
+    /// the action it took and the cadence it measured.
+    pub telecine: Option<String>,
 }
 
 // ---------------------------------------------------------------- parallelism
@@ -2015,16 +2029,78 @@ fn align_chroma(plane: &[u8], width: usize, height: usize, out: &mut [u8]) {
     }
 }
 
+/// Rebuild the pictures of a capture under the telecine cadence.
+///
+/// The capture is read the way the telecine engine reads a source: the
+/// cadence is measured, the pictures are rebuilt under it and the rebuilt
+/// pictures replace the capture, each carrying one field per line. The
+/// returned words name the action the stage took and the cadence it measured.
+pub fn telecine_pass(frames: &mut Vec<Clip>, settings: &TelecineSettings) -> R<String> {
+    if frames.is_empty() {
+        return Err("The capture holds no pictures".into());
+    }
+    let source: Vec<vhs_telecine::SourceFrame> = frames
+        .iter()
+        .map(|clip| vhs_telecine::SourceFrame {
+            width: clip.width,
+            height: clip.height,
+            luma: clip.luma.clone(),
+            cb: clip.cb.clone(),
+            cr: clip.cr.clone(),
+            top_field_first: match clip.field_order {
+                FieldOrder::TopFieldFirst => Some(true),
+                FieldOrder::BottomFieldFirst => Some(false),
+                _ => None,
+            },
+            repeat_first_field: false,
+        })
+        .collect();
+    let report = vhs_telecine::analyze(&source, settings.field_order)?;
+    // The restoration pipeline carries no picture rate; the nominal video
+    // rate keeps the rebuilt clock in the range a tape runs at. The frame
+    // content does not depend on the rate, only the reported clock does.
+    let reconstruction = vhs_telecine::reconstruct(source, &report, settings, (30000, 1001))?;
+    frames.clear();
+    for frame in &reconstruction.frames {
+        frames.push(Clip {
+            width: frame.width,
+            height: frame.height,
+            luma: frame.luma.clone(),
+            cb: frame.cb.clone(),
+            cr: frame.cr.clone(),
+            field_order: FieldOrder::Progressive,
+        });
+    }
+    Ok(format!(
+        "{} ({})",
+        reconstruction.action,
+        reconstruction.cadence.label()
+    ))
+}
+
 /// Restore a sequence of pictures in place. An optional advisor is consulted
 /// once, before the first picture, and every value it proposes is clamped to a
 /// documented range before the engine uses it.
+///
+/// When the settings ask for a telecine mode other than passthrough, the
+/// telecine stage runs first: it measures the cadence of the capture and
+/// rebuilds it under inverse telecine or the motion-adaptive deinterlace, so
+/// the restoration stages then work on pictures that already carry one field
+/// per line.
 pub fn restore(
-    frames: &mut [Clip],
+    frames: &mut Vec<Clip>,
     settings: &Settings,
     advisor: Option<&dyn TuningAdvisor>,
 ) -> R<Report> {
-    let Some(first) = frames.first() else {
+    if frames.is_empty() {
         return Err("The capture holds no pictures".into());
+    }
+    let mut telecine = None;
+    if settings.telecine.mode != TelecineMode::Passthrough {
+        telecine = Some(telecine_pass(frames, &settings.telecine)?);
+    }
+    let Some(first) = frames.first() else {
+        return Err("The telecine stage left the capture empty".into());
     };
     let (w, h, cw, ch, order) = (
         first.width,
@@ -2044,6 +2120,7 @@ pub fn restore(
     let mut report = Report {
         frames: frames.len(),
         workers: worker_bands(settings.workers, h),
+        telecine,
         ..Default::default()
     };
     let mut settings = settings.clone();
@@ -3083,10 +3160,10 @@ mod tests {
     fn restore_improves_the_measured_picture_quality() {
         let (w, h) = (96, 64);
         let truth = picture(w, h, 0);
-        let mut clip = capture(w, h, 0, FieldOrder::TopFieldFirst, 6, 17, 10.0);
-        let before = psnr(&truth, &clip.luma);
-        let report = restore(std::slice::from_mut(&mut clip), &single_worker(), None).unwrap();
-        let after = psnr(&truth, &clip.luma);
+        let mut frames = vec![capture(w, h, 0, FieldOrder::TopFieldFirst, 6, 17, 10.0)];
+        let before = psnr(&truth, &frames[0].luma);
+        let report = restore(&mut frames, &single_worker(), None).unwrap();
+        let after = psnr(&truth, &frames[0].luma);
         assert!(
             after > before,
             "Restoration must raise the picture quality, {before} to {after}"
@@ -3102,6 +3179,32 @@ mod tests {
             report.after.luma_noise < report.before.luma_noise,
             "The pass must reduce the measured grain"
         );
+    }
+
+    #[test]
+    fn the_telecine_stage_decimates_a_two_to_two_capture() {
+        let (w, h) = (96, 64);
+        // Every picture repeats the one before it: the signature the telecine
+        // stage reads as a two-to-two pulldown.
+        let mut frames = Vec::new();
+        for index in 0..4 {
+            let clip = capture(w, h, index * 2, FieldOrder::BottomFieldFirst, 5, 23, 10.0);
+            frames.push(clip.clone());
+            frames.push(clip);
+        }
+        let settings = TelecineSettings {
+            mode: TelecineMode::Auto,
+            ..TelecineSettings::default()
+        };
+        let note = telecine_pass(&mut frames, &settings).expect("the stage runs");
+        assert!(
+            note.contains("Two-to-two pulldown"),
+            "the stage must name the cadence it measured, got {note:?}"
+        );
+        assert_eq!(frames.len(), 4, "every repeated picture collapses to one");
+        for frame in &frames {
+            assert_eq!(frame.field_order, FieldOrder::Progressive);
+        }
     }
 
     #[test]
@@ -3165,8 +3268,8 @@ mod tests {
                 None
             }
         }
-        let mut clip = capture(64, 48, 0, FieldOrder::TopFieldFirst, 4, 3, 10.0);
-        let report = restore(std::slice::from_mut(&mut clip), &single_worker(), Some(&Silent))
+        let mut frames = vec![capture(64, 48, 0, FieldOrder::TopFieldFirst, 4, 3, 10.0)];
+        let report = restore(&mut frames, &single_worker(), Some(&Silent))
             .expect("A pass must run with an advisor that proposes nothing");
         assert!(!report.advised);
         assert!(report.applied.is_empty());

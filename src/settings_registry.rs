@@ -2409,6 +2409,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (action render, submit, run, status or cancel; id, workers, height, bitrate_kbps)",
         r#"{}"#,
     ),
+    (
+        "vhs_telecine",
+        "VHS telecine detection and inverse telecine (mode, field_order, bob, bitrate_kbps)",
+        r#"{"mode":"auto","field_order":"auto","bob":false}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

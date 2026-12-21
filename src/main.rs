@@ -84,6 +84,7 @@ mod quality_guard;
 mod recipe_history;
 mod restoration;
 mod vhs_restore;
+mod vhs_telecine;
 #[allow(dead_code)] mod vhs_tbc;
 mod grain_dither;
 use disc_library::*;

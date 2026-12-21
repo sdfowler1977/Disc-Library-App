@@ -2890,6 +2890,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "vhs_telecine" => vhs_telecine::operation(&x),
         _ => Err("Unknown operation".into()),
     }
 }
