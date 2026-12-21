@@ -277,8 +277,17 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         if channels == 0 || rate == 0 {
             return Err("Invalid AVI audio format".into());
         }
+        let (mut sound_rate, mut sound_channels) = (rate, channels);
         let samples = match codec {
-            0x00ff => crate::media_pipeline::decode_audio(&audio_packets[index], channels)?,
+            0x00ff => {
+                crate::media_pipeline::decode_audio_with_rate(&audio_packets[index], channels, rate)?
+            }
+            0x0050 => {
+                let decoded = crate::media_pipeline::mp2::decode_pcm(&audio_bytes[index])?;
+                sound_rate = decoded.sample_rate;
+                sound_channels = decoded.channels;
+                decoded.samples
+            }
             0x2000 => {
                 let decoded = crate::media_pipeline::ac3::decode_pcm(&audio_bytes[index])?;
                 if decoded.sample_rate != rate || decoded.channels != channels { return Err("AVI AC-3 audio format disagrees with stream header".into()); }
@@ -289,10 +298,10 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             }
             _ => pcm_samples(&audio_bytes[index], codec, bits)?,
         };
-        if samples.len() % channels != 0 {
+        if samples.len() % sound_channels != 0 {
             return Err("AVI audio channel alignment mismatch".into());
         }
-        let mut sound = Soundtrack::new(rate, channels, samples);
+        let mut sound = Soundtrack::new(sound_rate, sound_channels, samples);
         sound.name = format!("Sound {}", index + 1);
         audio.push(sound);
     }
@@ -446,7 +455,8 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
         if channels == 0 {
             return Err("Unsupported FLV AAC channel configuration".into());
         }
-        let samples = crate::media_pipeline::decode_audio(&aac_packets, channels)?;
+        let samples =
+            crate::media_pipeline::decode_audio_with_rate(&aac_packets, channels, rate)?;
         Some(Soundtrack::new(rate, channels, samples))
     } else if let Some((format, bits, channels, rate)) = sound_format {
         let mut samples = pcm_samples(&audio, 1, bits)?;
@@ -899,21 +909,36 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         }
         Ok(())
     })?;
-    let video = tracks
-        .iter()
-        .find(|t| t.kind == 1)
-        .ok_or("Matroska has no video track")?;
-    if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
-        return Err(format!("Unsupported Matroska video codec {}", video.codec));
-    }
-    let mut decoder = if video.codec == "V_MPEG4/ISO/AVC" { Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?) } else { None };
+    let video = tracks.iter().find(|t| t.kind == 1);
     let audio: Vec<_> = tracks.iter().filter(|t| t.kind == 2).collect();
-    for track in &audio {
-        if !matches!(
-            track.codec.as_str(),
-            "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AAC" | "A_AC3"
-        ) {
-            return Err(format!("Unsupported Matroska audio codec {}", track.codec));
+    if video.is_none() && (!decode_sound || audio.is_empty()) {
+        return Err("Matroska has no video track".into());
+    }
+    if let Some(video) = video {
+        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+            return Err(format!("Unsupported Matroska video codec {}", video.codec));
+        }
+    }
+    let mut decoder = match video {
+        Some(v) if v.codec == "V_MPEG4/ISO/AVC" => Some(
+            crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&v.private)?,
+        ),
+        _ => None,
+    };
+    if decode_sound {
+        for track in &audio {
+            let valid = matches!(
+                track.codec.as_str(),
+                "A_PCM/FLOAT/IEEE"
+                    | "A_PCM/INT/LIT"
+                    | "A_AAC"
+                    | "A_AC3"
+                    | "A_MPEG/L2"
+                    | "A_MPEG/L1"
+            ) || track.codec.starts_with("A_AAC/");
+            if !valid {
+                return Err(format!("Unsupported Matroska audio codec {}", track.codec));
+            }
         }
     }
     let mut frames = Vec::new();
@@ -922,6 +947,10 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
     let mut samples = vec![Vec::new(); audio.len()];
     let mut ticks = Vec::new();
     let mut shape = None;
+    let video_number = video.map_or(0, |v| v.number);
+    let default_frame_ticks = video
+        .and_then(|v| (v.default_duration > 0 && scale > 0).then(|| v.default_duration / scale))
+        .filter(|v| *v > 0);
     for cluster in clusters {
         let mut base = 0u64;
         elements(&cluster, 0, cluster.len(), |id, p| {
@@ -933,10 +962,8 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
                     p,
                     base,
                     None,
-                    (video.default_duration > 0 && scale > 0)
-                        .then(|| video.default_duration / scale)
-                        .filter(|v| *v > 0),
-                    video.number,
+                    default_frame_ticks,
+                    video_number,
                     &audio_numbers,
                     &mut decoder,
                     &mut frames,
@@ -965,10 +992,8 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
                     &block,
                     base,
                     duration,
-                    (video.default_duration > 0 && scale > 0)
-                        .then(|| video.default_duration / scale)
-                        .filter(|v| *v > 0),
-                    video.number,
+                    default_frame_ticks,
+                    video_number,
                     &audio_numbers,
                     &mut decoder,
                     &mut frames,
@@ -981,41 +1006,62 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
             Ok(())
         })?;
     }
-    if decoder.is_none() {
-        let (width, height, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-        shape = Some((width, height));
-        frames = decoded;
-    }
-    if frames.is_empty() {
-        return Err("Matroska contains no decodable pictures".into());
-    }
-    let (width, height) = shape.ok_or("Matroska has no picture geometry")?;
-    let fps = if ticks.len() > 1 {
-        let elapsed = ticks.last().copied().unwrap_or(0) - ticks[0];
-        if elapsed <= 0 || scale == 0 {
-            return Err("Invalid Matroska picture timestamps".into());
+    let (width, height, fps) = if let Some(video) = video {
+        if decoder.is_none() {
+            let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+            shape = Some((w, h));
+            frames = decoded;
         }
-        let numerator = u64::try_from(ticks.len() - 1)
-            .map_err(|_| "Matroska frame rate overflow")?
-            .checked_mul(1_000_000_000)
-            .ok_or("Matroska frame rate overflow")?;
-        let denominator = u64::try_from(elapsed)
-            .map_err(|_| "Matroska timestamp overflow")?
-            .checked_mul(scale)
-            .ok_or("Matroska frame rate overflow")?;
-        let mut a = numerator;
-        let mut b = denominator;
-        while b != 0 {
-            let remainder = a % b;
-            a = b;
-            b = remainder;
+        if frames.is_empty() {
+            return Err("Matroska contains no decodable pictures".into());
         }
-        (
-            u32::try_from(numerator / a).map_err(|_| "Matroska frame rate overflow")?,
-            u32::try_from(denominator / a).map_err(|_| "Matroska frame rate overflow")?,
-        )
+        if frames.len() == ticks.len() && frames.len() > 1 {
+            let mut ordered: Vec<(i64, usize, Vec<u8>)> = ticks
+                .iter()
+                .copied()
+                .enumerate()
+                .zip(frames)
+                .map(|((idx, tick), frame)| (tick, idx, frame))
+                .collect();
+            ordered.sort_by_key(|(tick, idx, _)| (*tick, *idx));
+            ticks.clear();
+            frames = Vec::with_capacity(ordered.len());
+            for (tick, _, frame) in ordered {
+                ticks.push(tick);
+                frames.push(frame);
+            }
+        }
+        let (width, height) = shape.ok_or("Matroska has no picture geometry")?;
+        let fps = if ticks.len() > 1 {
+            let elapsed = ticks.last().copied().unwrap_or(0) - ticks[0];
+            if elapsed <= 0 || scale == 0 {
+                return Err("Invalid Matroska picture timestamps".into());
+            }
+            let numerator = u64::try_from(ticks.len() - 1)
+                .map_err(|_| "Matroska frame rate overflow")?
+                .checked_mul(1_000_000_000)
+                .ok_or("Matroska frame rate overflow")?;
+            let denominator = u64::try_from(elapsed)
+                .map_err(|_| "Matroska timestamp overflow")?
+                .checked_mul(scale)
+                .ok_or("Matroska frame rate overflow")?;
+            let mut a = numerator;
+            let mut b = denominator;
+            while b != 0 {
+                let remainder = a % b;
+                a = b;
+                b = remainder;
+            }
+            (
+                u32::try_from(numerator / a).map_err(|_| "Matroska frame rate overflow")?,
+                u32::try_from(denominator / a).map_err(|_| "Matroska frame rate overflow")?,
+            )
+        } else {
+            (25, 1)
+        };
+        (width, height, fps)
     } else {
-        (25, 1)
+        (0, 0, (0, 1))
     };
     let mut soundtracks = Vec::new();
     if decode_sound {
@@ -1026,8 +1072,25 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         let mut pcm = Vec::new();
         let mut sound = match track.codec.as_str() {
             "A_AAC" => {
-                let data = crate::media_pipeline::decode_audio(&samples, track.channels)?;
+                let data = crate::media_pipeline::decode_audio_with_rate(
+                    &samples,
+                    track.channels,
+                    track.rate,
+                )?;
                 Soundtrack::new(track.rate, track.channels, data)
+            }
+            s if s.starts_with("A_AAC/") => {
+                let data = crate::media_pipeline::decode_audio_with_rate(
+                    &samples,
+                    track.channels,
+                    track.rate,
+                )?;
+                Soundtrack::new(track.rate, track.channels, data)
+            }
+            "A_MPEG/L2" | "A_MPEG/L1" => {
+                let bytes = samples.concat();
+                let decoded = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+                Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
             }
             "A_AC3" => {
                 let bytes = samples.concat();

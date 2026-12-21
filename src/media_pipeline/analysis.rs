@@ -147,22 +147,107 @@ pub struct VideoTrack {
 ///
 /// The file is read back and decoded with the owned decoder, so a file that
 /// cannot be decoded is reported rather than counted.
+/// Decode the H.264 samples of an MP4 track and deliver them in display order.
+///
+/// When the track carries B-frame composition offsets that reorder display
+/// timestamps relative to decode order, a bounded 32-frame sliding window
+/// restores exact display order without holding the entire track in memory.
+pub fn stream_ordered_avc_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
+        return Err("The file does not hold H.264 video".into());
+    }
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let has_reorder = {
+        let mut decode_tick = 0i128;
+        let mut prev_display = i128::MIN;
+        let mut reordered = false;
+        for index in 0..video.sizes.len() {
+            let display = decode_tick
+                + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            if display < prev_display {
+                reordered = true;
+                break;
+            }
+            prev_display = display;
+            let dur = video
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(video.sample_delta.max(1));
+            decode_tick += i128::from(dur.max(1));
+        }
+        reordered
+    };
+    if !has_reorder {
+        for index in 0..video.sizes.len() {
+            let sample = mp4::read_sample(file, video, index)?;
+            let frame = decoder.decode_avcc_sample(&sample)?;
+            if !on_frame(index, frame)? {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
+
+    const REORDER_WINDOW: usize = 32;
+    let mut window: Vec<(i128, usize, super::h264::DecodedYuvFrame)> =
+        Vec::with_capacity(REORDER_WINDOW + 1);
+    let mut decode_tick = 0i128;
+    let mut emitted = 0usize;
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(file, video, index)?;
+        let frame = decoder.decode_avcc_sample(&sample)?;
+        let display =
+            decode_tick + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+        let dur = video
+            .sample_durations
+            .get(index)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
+        decode_tick += i128::from(dur.max(1));
+        window.push((display, index, frame));
+        if window.len() > REORDER_WINDOW {
+            let min_pos = window
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (tick, idx, _))| (*tick, *idx))
+                .map(|(pos, _)| pos)
+                .unwrap_or(0);
+            let (_, _, next_frame) = window.swap_remove(min_pos);
+            let out_idx = emitted;
+            emitted += 1;
+            if !on_frame(out_idx, next_frame)? {
+                return Ok(());
+            }
+        }
+    }
+    window.sort_by_key(|(tick, idx, _)| (*tick, *idx));
+    for (_, _, next_frame) in window {
+        let out_idx = emitted;
+        emitted += 1;
+        if !on_frame(out_idx, next_frame)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_video(path: &Path) -> R<VideoTrack> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if video.codec != "avc1" {
-        return Err("The file does not hold H.264 video".into());
-    }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut frames = Vec::with_capacity(video.sizes.len());
-    for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
-        frames.push(decoder.decode_avcc_sample(&sample)?);
-    }
+    stream_ordered_avc_frames(&mut file, video, |_, frame| {
+        frames.push(frame);
+        Ok(true)
+    })?;
     Ok(VideoTrack {
         width: video.width as usize,
         height: video.height as usize,
@@ -180,7 +265,7 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if video.codec != "avc1" {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The file does not hold H.264 video".into());
     }
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -272,23 +357,18 @@ pub fn gray_tail(path: &Path, count: usize, width: usize, height: usize) -> R<Ve
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if video.codec != "avc1" {
-        return Err("The file does not hold H.264 video".into());
-    }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     // Only the last pictures are held, so a long film does not have to fit
     // in memory to have its ending looked at.
     let mut kept: std::collections::VecDeque<super::h264::DecodedYuvFrame> =
         std::collections::VecDeque::with_capacity(count.max(1) + 1);
-    for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    stream_ordered_avc_frames(&mut file, video, |_, frame| {
         kept.push_back(frame);
         if kept.len() > count {
             kept.pop_front();
         }
-    }
+        Ok(true)
+    })?;
     let mut out = Vec::new();
     for frame in &kept {
         out.extend_from_slice(&gray_plane(

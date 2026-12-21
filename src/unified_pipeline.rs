@@ -34,7 +34,7 @@ use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
 use crate::media_pipeline::color;
 use crate::media_pipeline::compute::ComputeTopology;
-use crate::media_pipeline::h264::{BaselineH264Decoder, RealH264Encoder};
+use crate::media_pipeline::h264::RealH264Encoder;
 use crate::media_pipeline::metadata;
 use crate::media_pipeline::mp4;
 use crate::media_pipeline::profile::{self, Profile};
@@ -632,15 +632,12 @@ impl Delivery {
                     .iter()
                     .find(|t| t.is_video())
                     .ok_or("The source has no picture track")?;
-                if video.codec != "avc1" {
+                if !matches!(video.codec.as_str(), "avc1" | "avc3") {
                     return Err("The source does not hold H.264 pictures".into());
                 }
-                let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                 let mut file = std::fs::File::open(&source)
                     .map_err(|e| format!("Cannot read the source: {e}"))?;
-                for index in 0..video.sizes.len() {
-                    let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = decoder.decode_avcc_sample(&sample)?;
+                analysis::stream_ordered_avc_frames(&mut file, video, |_, frame| {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
@@ -656,7 +653,8 @@ impl Delivery {
                         0,
                         "Delivering the pictures",
                     );
-                }
+                    Ok(true)
+                })?;
             }
             _ => return Err("The source cannot be read as a program".into()),
         }
@@ -940,25 +938,13 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
             else {
                 return None;
             };
-            if video.codec != "avc1" {
+            if !matches!(video.codec.as_str(), "avc1" | "avc3") {
                 return None;
             }
-            let Ok(mut decoder) = BaselineH264Decoder::from_avcc(&video.avcc_record) else {
-                return None;
-            };
             let Ok(mut file) = std::fs::File::open(source) else {
                 return None;
             };
-            for index in 0..video.sizes.len() {
-                if pictures.len() >= limit {
-                    break;
-                }
-                let Ok(sample) = mp4::read_sample(&mut file, video, index) else {
-                    break;
-                };
-                let Ok(frame) = decoder.decode_avcc_sample(&sample) else {
-                    break;
-                };
+            let _ = analysis::stream_ordered_avc_frames(&mut file, video, |_, frame| {
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
@@ -966,7 +952,8 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
                     u: frame.u,
                     v: frame.v,
                 });
-            }
+                Ok(pictures.len() < limit)
+            });
         }
         _ => {}
     }
@@ -1280,8 +1267,11 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 let mut streams = std::collections::BTreeMap::<u8, Vec<u8>>::new();
                 while let Some(chunk) = demuxer.next_chunk()? {
                     if chunk.kind == EsKind::Audio {
-                        streams.entry(chunk.substream_id.unwrap_or(chunk.stream_id))
-                            .or_default().extend_from_slice(&chunk.data);
+                        let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                        if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                            continue;
+                        }
+                        streams.entry(id).or_default().extend_from_slice(&chunk.data);
                     }
                 }
                 if streams.is_empty() {
@@ -1290,7 +1280,12 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 }
                 let mut tracks = Vec::new();
                 for (id, bytes) in streams {
-                    let mut track = dolby_track(&bytes)?;
+                    let mut track = if (0xC0..=0xDF).contains(&id) {
+                        let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+                    } else {
+                        dolby_track(&bytes)?
+                    };
                     track.name = format!("Sound {id:02x}");
                     if let Some(language) = crate::footage::dvd_language(&request.source, id) {
                         track.language = language;
@@ -1307,7 +1302,18 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                     let samples = (0..track.sizes.len()).map(|i| mp4::read_sample(&mut file, track, i)).collect::<R<Vec<_>>>()?;
                     let mut sound = if track.codec == "mp4a" {
                         let channels = usize::from(track.channels);
-                        Soundtrack::new(track.sample_rate, channels, crate::media_pipeline::decode_audio(&samples, channels)?)
+                        Soundtrack::new(
+                            track.sample_rate,
+                            channels,
+                            crate::media_pipeline::decode_audio_with_rate(
+                                &samples,
+                                channels,
+                                track.sample_rate,
+                            )?,
+                        )
+                    } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+                        let pcm = crate::media_pipeline::mp2::decode_pcm(&samples.concat())?;
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
                     } else if track.is_ac3 {
                         dolby_track(&samples.concat())?
                     } else {

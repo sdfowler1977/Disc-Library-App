@@ -129,7 +129,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         || x.get("media").and_then(Value::as_bool) == Some(true)
         || x.get("source").and_then(Value::as_str).is_some_and(|s| {
             let lower = s.to_ascii_lowercase();
-            ![".wav", ".aac", ".ac3"]
+            ![".wav", ".aac", ".ac3", ".mp2", ".m4a"]
                 .iter()
                 .any(|suffix| lower.ends_with(suffix))
         }))

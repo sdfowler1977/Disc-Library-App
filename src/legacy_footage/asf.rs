@@ -768,12 +768,24 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             }
             Soundtrack::new(format.rate, format.channels, pcm)
         }
+        0x0050 => {
+            let bytes = packets
+                .iter()
+                .flat_map(|packet| packet.bytes.iter().copied())
+                .collect::<Vec<_>>();
+            let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+            Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+        }
         0x00ff | 0x1601 => {
             let frames = packets
                 .iter()
                 .map(|packet| packet.bytes.clone())
                 .collect::<Vec<_>>();
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x1600 => {
@@ -781,7 +793,11 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             for packet in &packets {
                 frames.extend(split_adts(&packet.bytes)?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x2000 => {

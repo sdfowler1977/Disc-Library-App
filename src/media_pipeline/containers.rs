@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::profile::Colour;
-use super::source::{AUDIO_AAC, AUDIO_AC3, VIDEO_H264, VIDEO_MPEG2, Info};
+use super::source::{AUDIO_AAC, AUDIO_AC3, AUDIO_MP2, Info, VIDEO_H264, VIDEO_MPEG2};
 
 type R<T> = Result<T, String>;
 
@@ -579,8 +579,10 @@ fn read_matroska_track(
         2 => {
             tracks.audio = if codec == b"A_AC3" {
                 AUDIO_AC3
-            } else if codec == b"A_AAC" || codec == b"A_AAC/MPEG4/LC" {
+            } else if codec == b"A_AAC" || codec.starts_with(b"A_AAC/") {
                 AUDIO_AAC
+            } else if codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
+                AUDIO_MP2
             } else {
                 0
             };
@@ -703,6 +705,7 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                     } else if &stream.name == b"strf" && kind_of_stream == b"auds" {
                         let format = reader.read_at(stream.data, 16)?;
                         if format.len() >= 16 {
+                            let tag = u16::from_le_bytes([format[0], format[1]]);
                             channels = u16::from_le_bytes([format[2], format[3]]);
                             sample_rate = u32::from_le_bytes([
                                 format[4],
@@ -710,7 +713,11 @@ pub fn probe_avi(path: &Path) -> R<Info> {
                                 format[6],
                                 format[7],
                             ]);
-                            audio = AUDIO_AAC;
+                            audio = match tag {
+                                0x0050 => AUDIO_MP2,
+                                0x2000 => AUDIO_AC3,
+                                _ => AUDIO_AAC,
+                            };
                         }
                     }
                 }

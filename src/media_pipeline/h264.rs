@@ -8,8 +8,13 @@
 // stay quiet rather than hiding the ones that matter.
 #![allow(dead_code)]
 
-use super::h264_deblock::{deblock_frame_yuv420p, MbDeblockInfo};
-use super::h264_cabac::{init_cabac_contexts, CabacCtx, CabacDecoder, CabacEncoder, CabacSliceType};
+use super::h264_deblock::{
+    deblock_decoded_picture, deblock_frame_yuv420p, DecodedMbDeblock, MbDeblockInfo,
+};
+use super::h264_cabac::{
+    init_cabac_contexts, init_cabac_contexts_with_idc, CabacCtx, CabacDecoder, CabacEncoder,
+    CabacSliceType,
+};
 use super::compute::{parallel_map, ComputeTopology};
 use super::types::ExecReceipt;
 use std::collections::VecDeque;
@@ -161,6 +166,7 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
 
 /// ITU-T H.264 Table 8-15: mapping qPI (0..=51) to Chroma QP (qPC).
 const QPC_TABLE: [u8; 52] = [
@@ -2477,7 +2483,7 @@ impl RealH264Encoder {
         let w4 = self.mb_w * 4;
         let mut nz_luma = vec![0u8; w4 * self.mb_h * 4];
         let mut mb_qps = vec![qp; self.mb_w * self.mb_h];
-        let mut mb_is_intra = vec![false; self.mb_w * self.mb_h];
+        let mb_is_intra = vec![false; self.mb_w * self.mb_h];
         let mut mb_is_8x8 = vec![false; self.mb_w * self.mb_h];
         let mut mb_refs = vec![0i8; self.mb_w * self.mb_h];
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
@@ -5119,6 +5125,513 @@ fn read_cavlc_block(br: &mut BitReader<'_>, nc: i32, out: &mut [i32]) -> Result<
     Ok(total_coeffs)
 }
 
+/// ITU-T H.264 Table 8-13: 4x4 field scan order.
+const FIELD_SCAN_4X4: [usize; 16] = [
+    0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+];
+
+/// ITU-T H.264 Table 8-14: 8x8 field scan order.
+const FIELD_SCAN_8X8: [usize; 64] = [
+     0,  8, 16,  1,  9, 24, 32, 17,  2, 10, 25, 40, 48, 33, 18,  3,
+    11, 26, 41, 56, 49, 34, 19,  4, 12, 27, 42, 57, 50, 35, 20,  5,
+    13, 28, 43, 58, 51, 36, 21,  6, 14, 29, 44, 59, 52, 37, 22,  7,
+    15, 30, 45, 60, 53, 38, 23, 31, 46, 61, 54, 39, 47, 62, 55, 63,
+];
+
+/// ITU-T H.264 Table 7-3: Default 4x4 Intra/Inter scaling lists (in zigzag scan order).
+const DEFAULT_4X4_INTRA_ZZ: [u8; 16] = [
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+];
+const DEFAULT_4X4_INTER_ZZ: [u8; 16] = [
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+];
+
+/// ITU-T H.264 Table 7-4: Default 8x8 Intra/Inter scaling lists (in zigzag scan order).
+const DEFAULT_8X8_INTRA_ZZ: [u8; 64] = [
+     6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+];
+const DEFAULT_8X8_INTER_ZZ: [u8; 64] = [
+     9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+];
+
+fn rbsp_stop_bit(rbsp: &[u8]) -> usize {
+    for (idx, &b) in rbsp.iter().enumerate().rev() {
+        if b != 0 {
+            let tz = b.trailing_zeros() as usize;
+            return idx * 8 + (7 - tz);
+        }
+    }
+    0
+}
+
+fn zz_to_raster_4x4(zz: &[u8; 16]) -> [u8; 16] {
+    let mut out = [16u8; 16];
+    for i in 0..16 {
+        out[ZIGZAG_4X4[i]] = zz[i];
+    }
+    out
+}
+
+fn zz_to_raster_8x8(zz: &[u8; 64]) -> [u8; 64] {
+    let mut out = [16u8; 64];
+    for i in 0..64 {
+        out[ZIGZAG_8X8[i]] = zz[i];
+    }
+    out
+}
+
+fn read_scaling_list<const N: usize>(
+    br: &mut BitReader<'_>,
+    default_zz: &[u8; N],
+) -> Result<[u8; N], String> {
+    let mut list_zz = [16u8; N];
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for j in 0..N {
+        if next_scale != 0 {
+            let delta = br.read_se()?;
+            next_scale = (last_scale + delta + 256).rem_euclid(256);
+            if j == 0 && next_scale == 0 {
+                return Ok(*default_zz);
+            }
+        }
+        let cur = if next_scale == 0 { last_scale } else { next_scale };
+        list_zz[j] = cur as u8;
+        last_scale = cur;
+    }
+    Ok(list_zz)
+}
+
+#[derive(Debug, Clone)]
+struct SpsData {
+    sps_id: usize,
+    chroma_format_idc: u32,
+    frame_num_bits: u32,
+    poc_type: u32,
+    poc_lsb_bits: u32,
+    delta_pic_order_always_zero: bool,
+    offset_for_non_ref_pic: i32,
+    offset_for_top_to_bottom_field: i32,
+    poc_cycle_offsets: Vec<i32>,
+    max_num_ref_frames: usize,
+    mb_w: usize,
+    frame_mb_h: usize,
+    frame_mbs_only: bool,
+    mbaff: bool,
+    direct_8x8_inference: bool,
+    crop_x: usize,
+    crop_y: usize,
+    width: usize,
+    height: usize,
+    seq_scaling_present: bool,
+    scale4x4: [[u8; 16]; 6],
+    scale8x8: [[u8; 64]; 2],
+}
+
+#[derive(Debug, Clone)]
+struct PpsData {
+    pps_id: usize,
+    sps_id: usize,
+    entropy_coding_mode: bool,
+    bottom_field_pic_order_present: bool,
+    num_ref_l0_default_minus1: u32,
+    num_ref_l1_default_minus1: u32,
+    weighted_pred: bool,
+    weighted_bipred_idc: u8,
+    pic_init_qp_minus26: i32,
+    chroma_qp_offset_u: i32,
+    chroma_qp_offset_v: i32,
+    deblock_control_present: bool,
+    constrained_intra_pred: bool,
+    redundant_pic_cnt_present: bool,
+    transform_8x8_mode: bool,
+    scale4x4: [[u8; 16]; 6],
+    scale8x8: [[u8; 64]; 2],
+}
+
+fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
+    let mut br = BitReader::new(rbsp);
+    let profile = br.read_bits(8)?;
+    let _constraint = br.read_bits(8)?;
+    let _level = br.read_bits(8)?;
+    let sps_id = br.read_ue()? as usize;
+    if sps_id >= 32 {
+        return Err("invalid H.264 sps_id".into());
+    }
+    let mut chroma_format_idc = 1u32;
+    let mut seq_scaling_present = false;
+    let mut scale4x4_zz = [[16u8; 16]; 6];
+    let mut scale8x8_zz = [[16u8; 64]; 2];
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134
+    ) {
+        chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc == 3 {
+            let _sep = br.read_bit()?;
+        }
+        if chroma_format_idc > 1 {
+            return Err(format!(
+                "unsupported H.264 chroma_format_idc {chroma_format_idc} (only 4:2:0 / 4:0:0 supported)"
+            ));
+        }
+        let bit_depth_luma = br.read_ue()? + 8;
+        let bit_depth_chroma = br.read_ue()? + 8;
+        if bit_depth_luma != 8 || bit_depth_chroma != 8 {
+            return Err(format!(
+                "unsupported H.264 bit depth {bit_depth_luma}/{bit_depth_chroma} (only 8-bit supported)"
+            ));
+        }
+        let _qpprime_bypass = br.read_bit()?;
+        seq_scaling_present = br.read_bit()? != 0;
+        if seq_scaling_present {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                let present = br.read_bit()? != 0;
+                if i < 6 {
+                    if present {
+                        let def = if i < 3 {
+                            &DEFAULT_4X4_INTRA_ZZ
+                        } else {
+                            &DEFAULT_4X4_INTER_ZZ
+                        };
+                        scale4x4_zz[i] = read_scaling_list(&mut br, def)?;
+                    } else {
+                        scale4x4_zz[i] = match i {
+                            0 => DEFAULT_4X4_INTRA_ZZ,
+                            3 => DEFAULT_4X4_INTER_ZZ,
+                            _ => scale4x4_zz[i - 1],
+                        };
+                    }
+                } else if i < 8 {
+                    let idx8 = i - 6;
+                    if present {
+                        let def = if idx8 == 0 {
+                            &DEFAULT_8X8_INTRA_ZZ
+                        } else {
+                            &DEFAULT_8X8_INTER_ZZ
+                        };
+                        scale8x8_zz[idx8] = read_scaling_list(&mut br, def)?;
+                    } else {
+                        scale8x8_zz[idx8] = if idx8 == 0 {
+                            DEFAULT_8X8_INTRA_ZZ
+                        } else {
+                            DEFAULT_8X8_INTER_ZZ
+                        };
+                    }
+                } else if present {
+                    let _ = read_scaling_list(&mut br, &DEFAULT_8X8_INTRA_ZZ)?;
+                }
+            }
+        }
+    }
+    let frame_num_bits = br.read_ue()? + 4;
+    if frame_num_bits > 16 {
+        return Err("unsupported AVC frame_num width".into());
+    }
+    let poc_type = br.read_ue()?;
+    let mut poc_lsb_bits = 0u32;
+    let mut delta_pic_order_always_zero = false;
+    let mut offset_for_non_ref_pic = 0i32;
+    let mut offset_for_top_to_bottom_field = 0i32;
+    let mut poc_cycle_offsets = Vec::new();
+    if poc_type == 0 {
+        poc_lsb_bits = br.read_ue()? + 4;
+        if poc_lsb_bits > 16 {
+            return Err("unsupported AVC pic_order_cnt_lsb width".into());
+        }
+    } else if poc_type == 1 {
+        delta_pic_order_always_zero = br.read_bit()? != 0;
+        offset_for_non_ref_pic = br.read_se()?;
+        offset_for_top_to_bottom_field = br.read_se()?;
+        let cycle_len = br.read_ue()? as usize;
+        if cycle_len > 255 {
+            return Err("invalid H.264 poc cycle length".into());
+        }
+        for _ in 0..cycle_len {
+            poc_cycle_offsets.push(br.read_se()?);
+        }
+    } else if poc_type > 2 {
+        return Err("invalid H.264 pic_order_cnt_type".into());
+    }
+    let max_num_ref_frames = br.read_ue()? as usize;
+    let _gaps = br.read_bit()?;
+    let mb_w = (br.read_ue()? + 1) as usize;
+    let map_h = (br.read_ue()? + 1) as usize;
+    let frame_mbs_only = br.read_bit()? != 0;
+    let mbaff = if !frame_mbs_only {
+        br.read_bit()? != 0
+    } else {
+        false
+    };
+    let frame_mb_h = if frame_mbs_only { map_h } else { map_h * 2 };
+    if mb_w == 0 || frame_mb_h == 0 || mb_w > 1024 || frame_mb_h > 1024 {
+        return Err("invalid H.264 macroblock dimensions".into());
+    }
+    let direct_8x8_inference = br.read_bit()? != 0;
+    let crop_flag = br.read_bit()? != 0;
+    let (cl, cr, ct, cb) = if crop_flag {
+        (
+            br.read_ue()? as usize,
+            br.read_ue()? as usize,
+            br.read_ue()? as usize,
+            br.read_ue()? as usize,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    let cux = if chroma_format_idc == 0 { 1 } else { 2 };
+    let cuy = cux * if frame_mbs_only { 1 } else { 2 };
+    let coded_w = mb_w * 16;
+    let coded_h = frame_mb_h * 16;
+    let crop_x = cl * cux;
+    let crop_y = ct * cuy;
+    let sub_w = (cl + cr) * cux;
+    let sub_h = (ct + cb) * cuy;
+    if sub_w >= coded_w || sub_h >= coded_h {
+        return Err("invalid H.264 frame cropping offsets".into());
+    }
+    let mut scale4x4 = [[16u8; 16]; 6];
+    for i in 0..6 {
+        scale4x4[i] = zz_to_raster_4x4(&scale4x4_zz[i]);
+    }
+    let scale8x8 = [
+        zz_to_raster_8x8(&scale8x8_zz[0]),
+        zz_to_raster_8x8(&scale8x8_zz[1]),
+    ];
+    Ok(SpsData {
+        sps_id,
+        chroma_format_idc,
+        frame_num_bits,
+        poc_type,
+        poc_lsb_bits,
+        delta_pic_order_always_zero,
+        offset_for_non_ref_pic,
+        offset_for_top_to_bottom_field,
+        poc_cycle_offsets,
+        max_num_ref_frames,
+        mb_w,
+        frame_mb_h,
+        frame_mbs_only,
+        mbaff,
+        direct_8x8_inference,
+        crop_x,
+        crop_y,
+        width: coded_w - sub_w,
+        height: coded_h - sub_h,
+        seq_scaling_present,
+        scale4x4,
+        scale8x8,
+    })
+}
+
+fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Result<PpsData, String> {
+    let stop = rbsp_stop_bit(rbsp);
+    let mut br = BitReader::new(rbsp);
+    let pps_id = br.read_ue()? as usize;
+    let sps_id = br.read_ue()? as usize;
+    if pps_id >= 256 || sps_id >= 32 {
+        return Err("invalid H.264 pps_id or sps_id".into());
+    }
+    let sps_opt = sps_list.get(sps_id).and_then(|s| s.as_ref());
+    let entropy_coding_mode = br.read_bit()? != 0;
+    let bottom_field_pic_order_present = br.read_bit()? != 0;
+    let num_slice_groups_minus1 = br.read_ue()?;
+    if num_slice_groups_minus1 > 0 {
+        return Err("FMO slice groups are unsupported".into());
+    }
+    let num_ref_l0_default_minus1 = br.read_ue()?.min(31);
+    let num_ref_l1_default_minus1 = br.read_ue()?.min(31);
+    let weighted_pred = br.read_bit()? != 0;
+    let weighted_bipred_idc = br.read_bits(2)? as u8;
+    let pic_init_qp_minus26 = br.read_se()?;
+    let _pic_init_qs_minus26 = br.read_se()?;
+    let chroma_qp_offset_u = br.read_se()?.clamp(-12, 12);
+    let deblock_control_present = br.read_bit()? != 0;
+    let constrained_intra_pred = br.read_bit()? != 0;
+    let redundant_pic_cnt_present = br.read_bit()? != 0;
+
+    let mut transform_8x8_mode = false;
+    let mut chroma_qp_offset_v = chroma_qp_offset_u;
+    let mut scale4x4 = sps_opt.map(|s| s.scale4x4).unwrap_or([[16u8; 16]; 6]);
+    let mut scale8x8 = sps_opt.map(|s| s.scale8x8).unwrap_or([[16u8; 64]; 2]);
+
+    if br.bit_pos < stop {
+        transform_8x8_mode = br.read_bit()? != 0;
+        let pic_scaling_present = br.read_bit()? != 0;
+        if pic_scaling_present {
+            let mut s4_zz = [[16u8; 16]; 6];
+            let mut s8_zz = [[16u8; 64]; 2];
+            for i in 0..6 {
+                for z in 0..16 {
+                    s4_zz[i][z] = scale4x4[i][ZIGZAG_4X4[z]];
+                }
+            }
+            for i in 0..2 {
+                for z in 0..64 {
+                    s8_zz[i][z] = scale8x8[i][ZIGZAG_8X8[z]];
+                }
+            }
+            let seq_present = sps_opt.is_some_and(|s| s.seq_scaling_present);
+            let count = if transform_8x8_mode { 8 } else { 6 };
+            for i in 0..count {
+                let present = br.read_bit()? != 0;
+                if i < 6 {
+                    if present {
+                        let def = if i < 3 {
+                            &DEFAULT_4X4_INTRA_ZZ
+                        } else {
+                            &DEFAULT_4X4_INTER_ZZ
+                        };
+                        s4_zz[i] = read_scaling_list(&mut br, def)?;
+                    } else if !seq_present {
+                        s4_zz[i] = match i {
+                            0 => DEFAULT_4X4_INTRA_ZZ,
+                            3 => DEFAULT_4X4_INTER_ZZ,
+                            _ => s4_zz[i - 1],
+                        };
+                    } else if i != 0 && i != 3 {
+                        s4_zz[i] = s4_zz[i - 1];
+                    }
+                } else {
+                    let idx8 = i - 6;
+                    if present {
+                        let def = if idx8 == 0 {
+                            &DEFAULT_8X8_INTRA_ZZ
+                        } else {
+                            &DEFAULT_8X8_INTER_ZZ
+                        };
+                        s8_zz[idx8] = read_scaling_list(&mut br, def)?;
+                    } else if !seq_present {
+                        s8_zz[idx8] = if idx8 == 0 {
+                            DEFAULT_8X8_INTRA_ZZ
+                        } else {
+                            DEFAULT_8X8_INTER_ZZ
+                        };
+                    }
+                }
+            }
+            for i in 0..6 {
+                scale4x4[i] = zz_to_raster_4x4(&s4_zz[i]);
+            }
+            for i in 0..2 {
+                scale8x8[i] = zz_to_raster_8x8(&s8_zz[i]);
+            }
+        }
+        if br.bit_pos < stop {
+            chroma_qp_offset_v = br.read_se()?.clamp(-12, 12);
+        }
+    }
+
+    Ok(PpsData {
+        pps_id,
+        sps_id,
+        entropy_coding_mode,
+        bottom_field_pic_order_present,
+        num_ref_l0_default_minus1,
+        num_ref_l1_default_minus1,
+        weighted_pred,
+        weighted_bipred_idc,
+        pic_init_qp_minus26,
+        chroma_qp_offset_u,
+        chroma_qp_offset_v,
+        deblock_control_present,
+        constrained_intra_pred,
+        redundant_pic_cnt_present,
+        transform_8x8_mode,
+        scale4x4,
+        scale8x8,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ColSubBlock {
+    is_intra: bool,
+    ref_idx_l0: i8,
+    ref_id_l0: i32,
+    mv_l0: (i16, i16),
+    ref_idx_l1: i8,
+    ref_id_l1: i32,
+    mv_l1: (i16, i16),
+}
+
+#[derive(Debug, Clone)]
+struct RefPic {
+    pic_id: i32,
+    frame_num: i32,
+    long_term_idx: Option<u32>,
+    poc: i32,
+    top_poc: i32,
+    bottom_poc: i32,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    col_grid: Vec<ColSubBlock>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WeightEntry {
+    luma_weight: i32,
+    luma_offset: i32,
+    chroma_weight: [i32; 2],
+    chroma_offset: [i32; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RplmOp {
+    SubDiff(u32),
+    AddDiff(u32),
+    LongTerm(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MmcoOp {
+    UnmarkShort(u32),
+    UnmarkLong(u32),
+    AssignLong { diff_minus1: u32, lt_idx: u32 },
+    MaxLongIdxPlus1(u32),
+    ClearAll,
+    CurrentToLong(u32),
+}
+
+#[derive(Debug, Clone)]
+struct SliceHeader {
+    first_mb: usize,
+    slice_type: u32,
+    pps_id: usize,
+    frame_num: i32,
+    field_pic: bool,
+    bottom_field: bool,
+    is_idr: bool,
+    nal_ref_idc: u8,
+    poc_lsb: u32,
+    delta_poc_bottom: i32,
+    delta_poc: [i32; 2],
+    direct_spatial: bool,
+    num_ref_l0: usize,
+    num_ref_l1: usize,
+    rplm_l0: Vec<RplmOp>,
+    rplm_l1: Vec<RplmOp>,
+    luma_log2_wd: u32,
+    chroma_log2_wd: u32,
+    has_explicit_weights: bool,
+    weights_l0: Vec<WeightEntry>,
+    weights_l1: Vec<WeightEntry>,
+    long_term_idr: bool,
+    mmco: Vec<MmcoOp>,
+    cabac_init_idc: u8,
+    slice_qp: u8,
+    deblock_idc: u32,
+    alpha_off: i32,
+    beta_off: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedYuvFrame {
     pub width: usize,
@@ -5130,1585 +5643,832 @@ pub struct DecodedYuvFrame {
 
 /// The two-reference form uses truncated rather than unsigned Exp-Golomb.
 fn read_ref_index(br: &mut BitReader<'_>, active_minus1: u32) -> Result<u8, String> {
-    let index = if active_minus1 == 1 { 1 - br.read_bit()? } else { br.read_ue()? };
+    if active_minus1 == 0 {
+        return Ok(0);
+    }
+    let index = if active_minus1 == 1 {
+        1 - br.read_bit()?
+    } else {
+        br.read_ue()?
+    };
     if index > active_minus1 {
         return Err(format!("invalid reference index {index}"));
     }
     u8::try_from(index).map_err(|_| "Invalid picture reference".into())
 }
 
-#[derive(Clone, Copy)]
-struct MotionBlock {
-    reference: i16,
-    vector: (i32, i32),
-}
-
-struct MotionGrid {
-    stride: usize,
-    blocks: Vec<Option<MotionBlock>>,
-}
-
-impl MotionGrid {
-    fn store(&mut self, x: usize, y: usize, width: usize, height: usize, block: MotionBlock) {
-        for row in y..y + height {
-            let start = row * self.stride + x;
-            self.blocks[start..start + width].fill(Some(block));
+fn read_rplm_list(br: &mut BitReader<'_>) -> Result<Vec<RplmOp>, String> {
+    let mut ops = Vec::new();
+    if br.read_bit()? != 0 {
+        loop {
+            let idc = br.read_ue()?;
+            match idc {
+                0 => ops.push(RplmOp::SubDiff(br.read_ue()? + 1)),
+                1 => ops.push(RplmOp::AddDiff(br.read_ue()? + 1)),
+                2 => ops.push(RplmOp::LongTerm(br.read_ue()?)),
+                3 => break,
+                _ => return Err(format!("invalid H.264 modification_of_pic_nums_idc {idc}")),
+            }
+            if ops.len() > 64 {
+                return Err("excessive H.264 RPLM operations".into());
+            }
         }
     }
+    Ok(ops)
+}
 
-    fn prediction(&self, x: usize, y: usize, width: usize, height: usize, reference: u8, skip: bool) -> (i32, i32) {
-        let at = |column: usize, row: usize| {
-            if column < self.stride && row < self.blocks.len() / self.stride {
-                self.blocks[row * self.stride + column]
-            } else {
-                None
-            }
+fn read_weight_list(
+    br: &mut BitReader<'_>,
+    count: usize,
+    luma_log2_wd: u32,
+    chroma_log2_wd: u32,
+    has_chroma: bool,
+) -> Result<Vec<WeightEntry>, String> {
+    let def_lw = 1i32 << luma_log2_wd;
+    let def_cw = 1i32 << chroma_log2_wd;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut entry = WeightEntry {
+            luma_weight: def_lw,
+            luma_offset: 0,
+            chroma_weight: [def_cw, def_cw],
+            chroma_offset: [0, 0],
         };
-        let left = at(x.wrapping_sub(1), y);
-        let above = at(x, y.wrapping_sub(1));
-        let diagonal = at(x + width, y.wrapping_sub(1))
-            .or_else(|| at(x.wrapping_sub(1), y.wrapping_sub(1)));
-        if skip && [left, above].iter().any(|n| n.is_none_or(|b| b.reference == 0 && b.vector == (0, 0))) {
-            return (0, 0);
+        if br.read_bit()? != 0 {
+            entry.luma_weight = br.read_se()?;
+            entry.luma_offset = br.read_se()?;
         }
-        let matching = |b: &MotionBlock| b.reference == i16::from(reference);
-        let preferred = match (width, height) {
-            (4, 2) if y % 4 == 0 => above,
-            (4, 2) => left,
-            (2, 4) if x % 4 == 0 => left,
-            (2, 4) => diagonal,
-            _ => None,
-        };
-        if let Some(block) = preferred.filter(matching) { return block.vector; }
-        let zero = MotionBlock { reference: -1, vector: (0, 0) };
-        let a = left.unwrap_or(zero);
-        if above.is_none() && diagonal.is_none() { return a.vector; }
-        let b = above.unwrap_or(zero);
-        let c = diagonal.unwrap_or(zero);
-        let mut matches = [a, b, c].into_iter().filter(matching);
-        if let Some(only) = matches.next() {
-            if matches.next().is_none() { return only.vector; }
+        if has_chroma && br.read_bit()? != 0 {
+            for c in 0..2 {
+                entry.chroma_weight[c] = br.read_se()?;
+                entry.chroma_offset[c] = br.read_se()?;
+            }
         }
-        (median3(a.vector.0, b.vector.0, c.vector.0), median3(a.vector.1, b.vector.1, c.vector.1))
+        out.push(entry);
     }
+    Ok(out)
 }
 
-pub struct BaselineH264Decoder {
-    width: usize,
-    height: usize,
-    mb_w: usize,
-    mb_h: usize,
-    entropy_coding_mode_flag: bool,
-    transform_8x8_mode_flag: bool,
-    frame_num_bits: u32,
-    poc_lsb_bits: u32,
-    poc_type: u32,
-    pic_init_qp_minus26: i32,
-    num_ref_l0_default_minus1: u32,
-    weighted_pred: bool,
-    chroma_qp_index_offset: i32,
-    ref_y: Vec<u8>,
-    ref_u: Vec<u8>,
-    ref_v: Vec<u8>,
-    prev_ref_y: Vec<u8>,
-    prev_ref_u: Vec<u8>,
-    prev_ref_v: Vec<u8>,
-    reference_limit: usize,
-    history: std::collections::VecDeque<DecodedYuvFrame>,
-}
-
-impl BaselineH264Decoder {
-    pub fn from_avcc(avcc: &[u8]) -> Result<Self, String> {
-        if avcc.len() < 11 {
-            return Err("avcc too short".to_string());
-        }
-        let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
-        if 8 + sps_len > avcc.len() {
-            return Err("avcc sps truncated".to_string());
-        }
-        let sps_rbsp = ebsp_to_rbsp(&avcc[8..8 + sps_len]);
-        let mut br = BitReader::new(&sps_rbsp);
-        let profile = br.read_bits(8)?;
-        let _constraint = br.read_bits(8)?;
-        let _level = br.read_bits(8)?;
-        let _sps_id = br.read_ue()?;
-        if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
-            let chroma_fmt = br.read_ue()?;
-            if chroma_fmt == 3 { let _ = br.read_bit()?; }
-            let _ = br.read_ue()?;
-            let _ = br.read_ue()?;
-            let _ = br.read_bit()?;
-            let seq_scale = br.read_bit()?;
-            if seq_scale != 0 {
-                return Err("scaling lists unsupported in owned decoder".to_string());
-            }
-        }
-        let frame_num_bits = br.read_ue()? + 4;
-        let poc_type = br.read_ue()?;
-        let poc_lsb_bits = if poc_type == 0 { br.read_ue()? + 4 } else { 0 };
-        if frame_num_bits > 16 || poc_lsb_bits > 16 { return Err("unsupported AVC picture number width".to_string()); }
-        let reference_limit = br.read_ue()? as usize;
-        let _gaps = br.read_bit()?;
-        let mb_w = (br.read_ue()? + 1) as usize;
-        let mb_h = (br.read_ue()? + 1) as usize;
-        let _frame_mbs_only = br.read_bit()?;
-        let _direct_8x8 = br.read_bit()?;
-        let crop_flag = br.read_bit()?;
-        let (crop_r, crop_b) = if crop_flag != 0 {
-            let _cl = br.read_ue()?;
-            let cr = br.read_ue()? as usize;
-            let _ct = br.read_ue()?;
-            let cb = br.read_ue()? as usize;
-            (cr, cb)
-        } else {
-            (0, 0)
-        };
-        // Parse PPS entropy_coding_mode_flag from avcC
-        let mut entropy_coding_mode_flag = false;
-        let mut transform_8x8_mode_flag = false;
-        let mut pic_init_qp_minus26 = 0i32;
-        let mut num_ref_l0_default_minus1 = 0u32;
-        let mut weighted_pred = false;
-        let mut chroma_qp_index_offset = 0i32;
-        let pps_count_off = 8 + sps_len;
-        if pps_count_off + 3 <= avcc.len() && avcc[pps_count_off] >= 1 {
-            let pps_len = u16::from_be_bytes([avcc[pps_count_off + 1], avcc[pps_count_off + 2]]) as usize;
-            if pps_count_off + 3 + pps_len <= avcc.len() {
-                let pps_rbsp = ebsp_to_rbsp(&avcc[pps_count_off + 3..pps_count_off + 3 + pps_len]);
-                let mut pbr = BitReader::new(&pps_rbsp);
-                if pbr.read_ue().is_ok() && pbr.read_ue().is_ok() {
-                    if let Ok(ecm) = pbr.read_bit() {
-                        entropy_coding_mode_flag = ecm != 0;
-                    }
-                    let _ = pbr.read_bit();
-                    let sg = pbr.read_ue().unwrap_or(0);
-                    if sg == 0 {
-                        num_ref_l0_default_minus1 = pbr.read_ue().unwrap_or(0);
-                        let _ = pbr.read_ue();
-                        weighted_pred = pbr.read_bit()? != 0;
-                        let _ = pbr.read_bits(2);
-                        pic_init_qp_minus26 = pbr.read_se().unwrap_or(0);
-                        let _pic_init_qs = pbr.read_se();
-                        chroma_qp_index_offset = pbr.read_se().unwrap_or(0);
-                        let _ = pbr.read_bit();
-                        let _ = pbr.read_bit();
-                        let _ = pbr.read_bit();
-                        if pbr.bit_pos + 3 <= pps_rbsp.len() * 8 {
-                            if let Ok(t8) = pbr.read_bit() {
-                                transform_8x8_mode_flag = t8 != 0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let width = mb_w * 16 - crop_r * 2;
-        let height = mb_h * 16 - crop_b * 2;
-        Ok(Self {
-            width,
-            height,
-            mb_w,
-            mb_h,
-            entropy_coding_mode_flag,
-            transform_8x8_mode_flag,
-            frame_num_bits,
-            poc_lsb_bits,
-            poc_type,
-            pic_init_qp_minus26,
-            num_ref_l0_default_minus1,
-            weighted_pred,
-            chroma_qp_index_offset,
-            ref_y: vec![128u8; width * height],
-            ref_u: vec![128u8; (width / 2) * (height / 2)],
-            ref_v: vec![128u8; (width / 2) * (height / 2)],
-            prev_ref_y: vec![128u8; width * height],
-            prev_ref_u: vec![128u8; (width / 2) * (height / 2)],
-            prev_ref_v: vec![128u8; (width / 2) * (height / 2)],
-            reference_limit,
-            history: std::collections::VecDeque::new(),
-        })
+fn parse_slice_header<'a>(
+    rbsp: &'a [u8],
+    is_idr: bool,
+    nal_ref_idc: u8,
+    pps_list: &[Option<PpsData>],
+    sps_list: &[Option<SpsData>],
+) -> Result<(SliceHeader, BitReader<'a>), String> {
+    let mut br = BitReader::new(rbsp);
+    let first_mb = br.read_ue()? as usize;
+    let raw_slice_type = br.read_ue()?;
+    let slice_type = raw_slice_type % 5;
+    if slice_type > 2 {
+        return Err(format!("unsupported SP/SI slice_type {raw_slice_type}"));
     }
+    let pps_id = br.read_ue()? as usize;
+    let pps = pps_list
+        .get(pps_id)
+        .and_then(|p| p.as_ref())
+        .ok_or_else(|| format!("missing PPS {pps_id}"))?;
+    let sps = sps_list
+        .get(pps.sps_id)
+        .and_then(|s| s.as_ref())
+        .ok_or_else(|| format!("missing SPS {}", pps.sps_id))?;
 
-    fn reference(&self, index: u8) -> Result<(&[u8], &[u8], &[u8]), String> {
-        match index {
-            0 => Ok((&self.ref_y, &self.ref_u, &self.ref_v)),
-            1 => Ok((&self.prev_ref_y, &self.prev_ref_u, &self.prev_ref_v)),
-            _ => {
-                let frame = self.history.get(usize::from(index) - 2).ok_or("Missing reference picture")?;
-                Ok((&frame.y, &frame.u, &frame.v))
-            }
+    let frame_num = br.read_bits(sps.frame_num_bits as u8)? as i32;
+    let (field_pic, bottom_field) = if !sps.frame_mbs_only {
+        let fp = br.read_bit()? != 0;
+        let bf = if fp { br.read_bit()? != 0 } else { false };
+        (fp, bf)
+    } else {
+        (false, false)
+    };
+    if is_idr {
+        let _idr_pic_id = br.read_ue()?;
+    }
+    let mut poc_lsb = 0u32;
+    let mut delta_poc_bottom = 0i32;
+    let mut delta_poc = [0i32; 2];
+    if sps.poc_type == 0 {
+        poc_lsb = br.read_bits(sps.poc_lsb_bits as u8)?;
+        if pps.bottom_field_pic_order_present && !field_pic {
+            delta_poc_bottom = br.read_se()?;
+        }
+    } else if sps.poc_type == 1 && !sps.delta_pic_order_always_zero {
+        delta_poc[0] = br.read_se()?;
+        if pps.bottom_field_pic_order_present && !field_pic {
+            delta_poc[1] = br.read_se()?;
+        }
+    }
+    if pps.redundant_pic_cnt_present {
+        let rpc = br.read_ue()?;
+        if rpc > 0 {
+            return Err("redundant slice skipped".into());
         }
     }
 
-    pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
-        let mut pos = 0usize;
-        let mut slice_nal: Option<&[u8]> = None;
-        while pos + 4 <= sample.len() {
-            let nlen = u32::from_be_bytes([
-                sample[pos],
-                sample[pos + 1],
-                sample[pos + 2],
-                sample[pos + 3],
-            ]) as usize;
-            pos += 4;
-            if pos + nlen > sample.len() {
-                return Err("avcc sample truncated".to_string());
-            }
-            let nal = &sample[pos..pos + nlen];
-            pos += nlen;
-            if !nal.is_empty() {
-                let nt = nal[0] & 0x1F;
-                if nt == 5 || nt == 1 {
-                    slice_nal = Some(nal);
-                }
-            }
-        }
-        let nal = slice_nal.ok_or_else(|| "no slice NAL in avcc sample".to_string())?;
-        let is_idr = (nal[0] & 0x1F) == 5;
-        let nal_ref_idc = nal[0] >> 5;
-        let rbsp = ebsp_to_rbsp(nal);
-        let mut br = BitReader::new(&rbsp);
-
-        let _first_mb = br.read_ue()?;
-        let slice_type = br.read_ue()? % 5;
-        let _pps_id = br.read_ue()?;
-        let _frame_num = br.read_bits(self.frame_num_bits as u8)?;
-        if is_idr {
-            let _idr_pic_id = br.read_ue()?;
-        }
-        if self.poc_type == 0 { let _poc_lsb = br.read_bits(self.poc_lsb_bits as u8)?; }
-        let mut num_ref_l0_minus1 = self.num_ref_l0_default_minus1;
-        if slice_type == 0 || slice_type == 1 {
+    let mut direct_spatial = true;
+    if slice_type == 1 {
+        direct_spatial = br.read_bit()? != 0;
+    }
+    let mut num_ref_l0 = (pps.num_ref_l0_default_minus1 + 1) as usize;
+    let mut num_ref_l1 = (pps.num_ref_l1_default_minus1 + 1) as usize;
+    if slice_type == 0 || slice_type == 1 {
+        if br.read_bit()? != 0 {
+            num_ref_l0 = (br.read_ue()?.min(31) + 1) as usize;
             if slice_type == 1 {
-                let _direct_spatial = br.read_bit()?;
-            }
-            let num_ref_override = br.read_bit()?;
-            if num_ref_override != 0 {
-                num_ref_l0_minus1 = br.read_ue()?;
-                if slice_type == 1 {
-                    let _num_ref_l1_minus1 = br.read_ue()?;
-                }
+                num_ref_l1 = (br.read_ue()?.min(31) + 1) as usize;
             }
         }
-        // ITU-T H.264 clause 7.3.3: the flag for the reference list of the
-        // first list is present for every picture that is not coded as an
-        // intra picture, and the flag of the second list is present for a B
-        // picture. Neither of them depends on the picture being kept as a
-        // reference.
-        if slice_type != 2 && slice_type != 4 {
-            let rplm = br.read_bit()?;
-            if rplm != 0 {
-                return Err("unsupported rplm".to_string());
-            }
-            if slice_type == 1 {
-                let rplm_l1 = br.read_bit()?;
-                if rplm_l1 != 0 {
-                    return Err("unsupported rplm".to_string());
-                }
-            }
-        }
-        if self.weighted_pred && slice_type == 0 {
-            let luma = br.read_ue()?;
-            let chroma = br.read_ue()?;
-            if luma > 7 || chroma > 7 {
-                return Err("Invalid prediction weight denominator".into());
-            }
-            for _ in 0..=num_ref_l0_minus1 {
-                for (components, denominator) in [(1, luma), (2, chroma)] {
-                    if br.read_bit()? != 0 {
-                        for _ in 0..components {
-                            let weight = br.read_se()?;
-                            let offset = br.read_se()?;
-                            if weight != 1 << denominator || offset != 0 {
-                                return Err("Unsupported nonuniform AVC prediction weights".into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if is_idr {
-            let _no_out = br.read_bit()?;
-            let _lt = br.read_bit()?;
-        } else if nal_ref_idc != 0 {
-            let adaptive = br.read_bit()?;
-            if adaptive != 0 {
-                return Err("unsupported adaptive marking".to_string());
-            }
-        }
-        if self.entropy_coding_mode_flag && slice_type != 2 {
-            let _cabac_init_idc = br.read_ue()?;
-        }
-        let slice_qp = (26 + self.pic_init_qp_minus26 + br.read_se()?).rem_euclid(52) as u8;
-        let deblock_idc = br.read_ue()?;
-        let (alpha_off, beta_off) = if deblock_idc != 1 {
-            (br.read_se()? * 2, br.read_se()? * 2)
-        } else {
-            (0, 0)
-        };
-
-        let w = self.width;
-        let h = self.height;
-        let cw = w / 2;
-        let ch = h / 2;
-        let mut out_y = vec![128u8; w * h];
-        let mut out_u = vec![128u8; cw * ch];
-        let mut out_v = vec![128u8; cw * ch];
-        let w4 = self.mb_w * 4;
-        let w2 = self.mb_w * 2;
-        let mut nz_luma = vec![0u8; w4 * self.mb_h * 4];
-        let mut nz_u = vec![0u8; w2 * self.mb_h * 2];
-        let mut nz_v = vec![0u8; w2 * self.mb_h * 2];
-        let mut cur_qp = slice_qp;
-        let mut dec_mb_intra = vec![slice_type == 2; self.mb_w * self.mb_h];
-        let mut dec_mb_8x8 = vec![false; self.mb_w * self.mb_h];
-        let mut dec_frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
-        let mut dec_mb_qps = vec![cur_qp; self.mb_w * self.mb_h];
-        let mut dec_mb_refs = vec![if slice_type == 2 { -1i8 } else { 0i8 }; self.mb_w * self.mb_h];
-
-        if self.entropy_coding_mode_flag {
-            let byte_pos = (br.bit_pos + 7) / 8;
-            let cabac_bytes = if byte_pos <= rbsp.len() { &rbsp[byte_pos..] } else { &[] };
-            let mut cabac = CabacDecoder::new(cabac_bytes);
-            let stype = match slice_type {
-                2 => CabacSliceType::I,
-                1 => CabacSliceType::B,
-                _ => CabacSliceType::P,
-            };
-            let mut ctx = init_cabac_contexts(stype, slice_qp);
-            let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
-            let total_mbs = self.mb_w * self.mb_h;
-            let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
-            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
-
-            for mb_idx in 0..total_mbs {
-                let mbx = mb_idx % self.mb_w;
-                let mby = mb_idx / self.mb_w;
-                let is_p_slice = slice_type == 0;
-                let is_b_slice = slice_type == 1;
-
-                if is_p_slice {
-                    let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
-                    let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::P, left_not_skip, top_not_skip) {
-                        st.mark_skip(mbx, mby);
-                        let (sx, sy) = predict_skip_mv_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby);
-                        dec_mb_refs[mb_idx] = 0;
-                        copy_mb_from_ref(
-                            &self.ref_y, &self.ref_u, &self.ref_v,
-                            &mut out_y, &mut out_u, &mut out_v,
-                            w, h, mbx, mby, sx, sy,
-                        );
-                        mb_mvs[mb_idx] = (sx, sy);
-                        dec_frame_mvs[mb_idx] = (sx, sy);
-                        dec_mb_qps[mb_idx] = cur_qp;
-                        let _eos = cabac.decode_terminate();
-                        continue;
-                    }
-                } else if is_b_slice {
-                    let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
-                    let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
-                    if cabac.decode_mb_skip_flag(&mut ctx, CabacSliceType::B, left_not_skip, top_not_skip) {
-                        return Err("a skipped macroblock in a B picture is not supported".to_string());
-                    }
-                }
-
-                let mb_type = if is_p_slice {
-                    cabac.decode_mb_type_p(&mut ctx)?
-                } else if is_b_slice {
-                    // ITU-T H.264 clause 9.3.3.1.1.3 counts the neighbouring
-                    // macroblocks that are neither skipped nor direct. Every
-                    // macroblock of this picture is predicted, so only their
-                    // presence counts.
-                    let inc = usize::from(mbx > 0) + usize::from(mby > 0);
-                    u32::from(cabac.decode_mb_type_b(&mut ctx, inc)?)
-                } else {
-                    let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
-                    let top_not_i4 = mby > 0 && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
-                    cabac.decode_mb_type_i(&mut ctx, left_not_i4, top_not_i4)
-                };
-
-                let is_i16 = if is_p_slice {
-                    (6..=29).contains(&mb_type)
-                } else if is_b_slice {
-                    false
-                } else {
-                    (1..=24).contains(&mb_type)
-                };
-                if (mb_type == 0 && !is_p_slice && !is_b_slice) || (mb_type == 5 && is_p_slice) {
-                    let mut use_8x8 = false;
-                    if self.transform_8x8_mode_flag {
-                        let left_8x8 = mbx > 0 && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
-                        let top_8x8 = mby > 0 && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
-                        use_8x8 = cabac.decode_transform_size_8x8_flag(&mut ctx, left_8x8, top_8x8);
-                    }
-                    st.mb_transform_8x8[mb_idx] = use_8x8;
-                    dec_mb_8x8[mb_idx] = use_8x8;
-                    let mut modes = [2u8; 16];
-                    let mode_positions: &[(usize,usize)] = if use_8x8 { &[(0,0),(2,0),(0,2),(2,2)] }
-                        else { &LUMA_4X4_ZORDER };
-                    for &(dx, dy) in mode_positions {
-                        let gx = mbx * 4 + dx;
-                        let gy = mby * 4 + dy;
-                        let left = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
-                        let top = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
-                        let predicted = if gx == 0 || gy == 0 ||
-                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
-                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { left.min(top) };
-                        let mode = cabac.decode_intra4x4_pred_mode(&mut ctx, predicted);
-                        modes[dy * 4 + dx] = mode;
-                        for yy in 0..if use_8x8 { 2 } else { 1 } {
-                            for xx in 0..if use_8x8 { 2 } else { 1 } {
-                                intra4_modes[(gy + yy) * w4 + gx + xx] = mode;
-                            }
-                        }
-                    }
-                    let chroma_mode = cabac.decode_intra_chroma_pred_mode(&mut ctx, false, false);
-                    let (cc_a, cc_b) = st.cbp_chroma_cond(mbx, mby);
-                    let (cbp_luma, cbp_chroma) = cabac.decode_cbp(&mut ctx,
-                        |i, cur| st.cbp_luma_cond(mbx, mby, i, cur), cc_a, cc_b);
-                    st.mb_skipped[mb_idx] = false;
-                    st.mb_is_i4x4[mb_idx] = true;
-                    st.mb_is_intra[mb_idx] = true;
-                    st.mb_cbp_luma[mb_idx] = cbp_luma;
-                    st.mb_cbp_chroma[mb_idx] = cbp_chroma;
-                    dec_mb_intra[mb_idx] = true;
-                    dec_mb_refs[mb_idx] = -1;
-                    st.cbf_luma_dc[mb_idx] = 0;
-                    if cbp_luma != 0 || cbp_chroma != 0 {
-                        let delta = cabac.decode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz);
-                        st.prev_qp_delta_nz = delta != 0;
-                        cur_qp = (i32::from(cur_qp) + delta).rem_euclid(52) as u8;
-                    } else { st.prev_qp_delta_nz = false; }
-                    dec_mb_qps[mb_idx] = cur_qp;
-                    if use_8x8 {
-                        for (sub, &(dx, dy)) in [(0,0),(2,0),(0,2),(2,2)].iter().enumerate() {
-                            let mut q = [0i32; 64];
-                            if cbp_luma & (1 << sub) != 0 {
-                                let mut zz = [0i32; 64];
-                                cabac.decode_residual_block_8x8(&mut ctx, &mut zz);
-                                for z in 0..64 { q[ZIGZAG_8X8[z]] = zz[z]; }
-                            }
-                            let res = inverse_dct_8x8(&dequantize_8x8(&q, cur_qp));
-                            let top_right = !(dx == 2 && dy == 2 || dx == 2 && dy == 0 && mbx + 1 == self.mb_w);
-                            let pred = intra8_prediction(&out_y, w, mbx * 16 + dx * 4, mby * 16 + dy * 4,
-                                modes[dy * 4 + dx], top_right);
-                            for y in 0..8 { for x in 0..8 {
-                                let px = (mbx * 16 + dx * 4 + x).min(w - 1);
-                                let py = (mby * 16 + dy * 4 + y).min(h - 1);
-                                out_y[py * w + px] = (i32::from(pred[y * 8 + x]) + res[y * 8 + x]).clamp(0,255) as u8;
-                            }}
-                            for yy in 0..2 { for xx in 0..2 {
-                                let gx = mbx * 4 + dx + xx; let gy = mby * 4 + dy + yy;
-                                st.cbf_luma_4x4[gy * w4 + gx] = u8::from(cbp_luma & (1 << sub) != 0);
-                                nz_luma[gy * w4 + gx] = st.cbf_luma_4x4[gy * w4 + gx];
-                            }}
-                        }
-                    } else { for &(dx, dy) in &LUMA_4X4_ZORDER {
-                        let gx = mbx * 4 + dx;
-                        let gy = mby * 4 + dy;
-                        let mut q = [0i32; 16];
-                        if cbp_luma & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
-                            let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, gx, gy, true);
-                            let mut zz = [0i32; 16];
-                            let cbf = cabac.decode_residual_block(&mut ctx, 2, &mut zz, ca, cb);
-                            st.cbf_luma_4x4[gy * w4 + gx] = u8::from(cbf);
-                            nz_luma[gy * w4 + gx] = u8::from(cbf);
-                            if cbf { for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; } }
-                        } else { st.cbf_luma_4x4[gy * w4 + gx] = 0; nz_luma[gy * w4 + gx] = 0; }
-                        let residual = inverse_dct_4x4(&dequantize_4x4(&q, cur_qp));
-                        let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
-                        let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
-                        for y in 0..4 { for x in 0..4 {
-                            let px = (gx * 4 + x).min(w - 1);
-                            let py = (gy * 4 + y).min(h - 1);
-                            out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + residual[y * 4 + x]).clamp(0, 255) as u8;
-                        }}
-                    }}
-                    // Chroma residual follows the luma blocks in the same macroblock.
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
-                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
-                    let mut dc = [[0i32; 4]; 2];
-                    let mut ac = [[[0i32; 16]; 4]; 2];
-                    if cbp_chroma > 0 {
-                        for plane in 0..2 {
-                            let (ca, cb) = if plane == 0 { st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, true) }
-                                else { st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, true) };
-                            let cbf = if plane == 0 { &mut st.cbf_chroma_dc_u } else { &mut st.cbf_chroma_dc_v };
-                            cbf[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut dc[plane], ca, cb));
-                        }
-                    }
-                    if cbp_chroma == 2 {
-                        for plane in 0..2 { for by4 in 0..2 { for bx4 in 0..2 {
-                            let gx = mbx * 2 + bx4; let gy = mby * 2 + by4;
-                            let (ca, cb) = if plane == 0 { st.cbf_cond_4x4(&st.cbf_chroma_ac_u, w2, gx, gy, true) }
-                                else { st.cbf_cond_4x4(&st.cbf_chroma_ac_v, w2, gx, gy, true) };
-                            let cbf = if plane == 0 { &mut st.cbf_chroma_ac_u } else { &mut st.cbf_chroma_ac_v };
-                            let mut zz = [0i32; 15];
-                            let present = cabac.decode_residual_block(&mut ctx, 4, &mut zz, ca, cb);
-                            cbf[gy * w2 + gx] = u8::from(present);
-                            if present { let mut q = [0i32; 16]; for z in 1..16 { q[ZIGZAG_4X4[z]] = zz[z - 1]; }
-                                ac[plane][by4 * 2 + bx4] = dequantize_4x4(&q, qpc); }
-                        }}}
-                    }
-                    for plane in 0..2 {
-                        let dc_dq = dequantize_chroma_dc_2x2(&dc[plane], qpc);
-                        let (out, pred) = if plane == 0 { (&mut out_u, &pred_u) } else { (&mut out_v, &pred_v) };
-                        for by4 in 0..2 { for bx4 in 0..2 {
-                            let b = by4 * 2 + bx4;
-                            let mut q = ac[plane][b]; q[0] = dc_dq[b];
-                            let res = inverse_dct_4x4(&q);
-                            for y in 0..4 { for x in 0..4 {
-                                let px = (mbx * 8 + bx4 * 4 + x).min(cw - 1);
-                                let py = (mby * 8 + by4 * 4 + y).min(ch - 1);
-                                out[py * cw + px] = (i32::from(pred[(by4 * 4 + y) * 8 + bx4 * 4 + x]) + res[y * 4 + x]).clamp(0,255) as u8;
-                            }}
-                        }}
-                    }
-                } else if is_i16 {
-                    let t = if is_p_slice { mb_type - 6 } else { mb_type - 1 };
-                    let pred_mode = t % 4;
-                    let cbp_chroma = ((t / 4) % 3) as u8;
-                    let has_luma_ac = t >= 12;
-                    let chroma_mode = cabac.decode_intra_chroma_pred_mode(&mut ctx, false, false);
-                    let dq_qp = cabac.decode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz);
-                    st.prev_qp_delta_nz = dq_qp != 0;
-                    cur_qp = (i32::from(cur_qp) + dq_qp).clamp(0, 51) as u8;
-                    dec_mb_qps[mb_idx] = cur_qp;
-
-                    st.mb_skipped[mb_idx] = false;
-                    st.mb_is_i4x4[mb_idx] = false;
-                    st.mb_is_intra[mb_idx] = true;
-                    st.mb_mvd[mb_idx] = (0, 0);
-                    st.mb_cbp_luma[mb_idx] = if has_luma_ac { 0x0F } else { 0 };
-                    st.mb_cbp_chroma[mb_idx] = cbp_chroma;
-                    dec_mb_intra[mb_idx] = true;
-                    dec_mb_refs[mb_idx] = -1;
-                    mb_mvs[mb_idx] = (0, 0);
-
-                    let (ca, cb) = st.cbf_cond_mb(&st.cbf_luma_dc, mbx, mby, true);
-                    let mut dc_zz = [0i32; 16];
-                    st.cbf_luma_dc[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 0, &mut dc_zz, ca, cb));
-                    let mut dc_q = [0i32; 16];
-                    for z in 0..16 { dc_q[ZIGZAG_4X4[z]] = dc_zz[z]; }
-                    let dq_dc = dequantize_luma_dc_4x4(&dc_q, cur_qp);
-
-                    let mut ac_dq = [[0i32; 16]; 16];
-                    if has_luma_ac {
-                        for &(blk_x, blk_y) in &LUMA_4X4_ZORDER {
-                            let bx4 = mbx * 4 + blk_x;
-                            let by4 = mby * 4 + blk_y;
-                            let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, bx4, by4, true);
-                            let mut ac_zz = [0i32; 15];
-                            let cbf = cabac.decode_residual_block(&mut ctx, 1, &mut ac_zz, ca, cb);
-                            st.cbf_luma_4x4[by4 * w4 + bx4] = u8::from(cbf);
-                            nz_luma[by4 * w4 + bx4] = u8::from(cbf);
-                            if cbf {
-                                let mut q = [0i32; 16];
-                                for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                ac_dq[blk_y * 4 + blk_x] = dequantize_4x4(&q, cur_qp);
-                            }
-                        }
-                    } else {
-                        for dy in 0..4 {
-                            for dx in 0..4 {
-                                st.cbf_luma_4x4[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
-                                nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
-                            }
-                        }
-                    }
-
-                    let pred = build_intra16_pred(&out_y, w, h, mbx, mby, pred_mode);
-                    let bx = mbx * 16;
-                    let by = mby * 16;
-                    for blk_y in 0..4 {
-                        for blk_x in 0..4 {
-                            let bidx = blk_y * 4 + blk_x;
-                            let mut dq = ac_dq[bidx];
-                            dq[0] = dq_dc[bidx];
-                            let idct = inverse_dct_4x4(&dq);
-                            for dy in 0..4 {
-                                for dx in 0..4 {
-                                    let px = (bx + blk_x * 4 + dx).min(w - 1);
-                                    let py = (by + blk_y * 4 + dy).min(h - 1);
-                                    let p = i32::from(pred[(blk_y * 4 + dy) * 16 + (blk_x * 4 + dx)]);
-                                    out_y[py * w + px] = (p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    }
-
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, u32::from(chroma_mode));
-                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, u32::from(chroma_mode));
-                    let mut u_dc_zz = [0i32; 4];
-                    let mut v_dc_zz = [0i32; 4];
-                    if cbp_chroma >= 1 {
-                        let (cau, cbu) = st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, true);
-                        st.cbf_chroma_dc_u[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut u_dc_zz, cau, cbu));
-                        let (cav, cbv) = st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, true);
-                        st.cbf_chroma_dc_v[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut v_dc_zz, cav, cbv));
-                    } else {
-                        st.cbf_chroma_dc_u[mb_idx] = 0;
-                        st.cbf_chroma_dc_v[mb_idx] = 0;
-                    }
-                    let u_dc_dq = dequantize_chroma_dc_2x2(&u_dc_zz, qpc);
-                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc);
-                    let mut u_ac_dq = [[0i32; 16]; 4];
-                    let mut v_ac_dq = [[0i32; 16]; 4];
-                    if cbp_chroma == 2 {
-                        for by4 in 0..2 {
-                            for bx4 in 0..2 {
-                                let cx2 = mbx * 2 + bx4;
-                                let cy2 = mby * 2 + by4;
-                                let (ca, cb) = st.cbf_cond_4x4(&st.cbf_chroma_ac_u, w2, cx2, cy2, true);
-                                let mut ac_zz = [0i32; 15];
-                                let cbf = cabac.decode_residual_block(&mut ctx, 4, &mut ac_zz, ca, cb);
-                                st.cbf_chroma_ac_u[cy2 * w2 + cx2] = u8::from(cbf);
-                                if cbf {
-                                    let mut q = [0i32; 16];
-                                    for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    u_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
-                                }
-                            }
-                        }
-                        for by4 in 0..2 {
-                            for bx4 in 0..2 {
-                                let cx2 = mbx * 2 + bx4;
-                                let cy2 = mby * 2 + by4;
-                                let (ca, cb) = st.cbf_cond_4x4(&st.cbf_chroma_ac_v, w2, cx2, cy2, true);
-                                let mut ac_zz = [0i32; 15];
-                                let cbf = cabac.decode_residual_block(&mut ctx, 4, &mut ac_zz, ca, cb);
-                                st.cbf_chroma_ac_v[cy2 * w2 + cx2] = u8::from(cbf);
-                                if cbf {
-                                    let mut q = [0i32; 16];
-                                    for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
-                                }
-                            }
-                        }
-                    } else {
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                st.cbf_chroma_ac_u[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
-                                st.cbf_chroma_ac_v[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
-                            }
-                        }
-                    }
-                    for by4 in 0..2 {
-                        for bx4 in 0..2 {
-                            let bidx = by4 * 2 + bx4;
-                            let mut du = u_ac_dq[bidx]; du[0] = u_dc_dq[bidx];
-                            let mut dv = v_ac_dq[bidx]; dv[0] = v_dc_dq[bidx];
-                            let iu = inverse_dct_4x4(&du);
-                            let iv = inverse_dct_4x4(&dv);
-                            for dy in 0..4 {
-                                for dx in 0..4 {
-                                    let px = (mbx * 8 + bx4 * 4 + dx).min(cw - 1);
-                                    let py = (mby * 8 + by4 * 4 + dy).min(ch - 1);
-                                    let pu = i32::from(pred_u[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                                    let pv = i32::from(pred_v[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                                    out_u[py * cw + px] = (pu + iu[dy * 4 + dx]).clamp(0, 255) as u8;
-                                    out_v[py * cw + px] = (pv + iv[dy * 4 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    }
-                } else if (is_p_slice && mb_type == 0) || is_b_slice {
-                    let ref_idx = if num_ref_l0_minus1 > 0 {
-                        let left_ref_nz = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && dec_mb_refs[mby * self.mb_w + mbx - 1] > 0;
-                        let top_ref_nz = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && dec_mb_refs[(mby - 1) * self.mb_w + mbx] > 0;
-                        cabac.decode_ref_idx_l0(&mut ctx, left_ref_nz, top_ref_nz)
-                    } else {
-                        0
-                    };
-                    // A B picture takes its prediction from the picture before
-                    // it or from the picture after it, and the macroblock type
-                    // says which one it is.
-                    let list = if is_b_slice { mb_type as u8 } else { 0 };
-                    let selected = if is_b_slice { list } else { ref_idx };
-                    dec_mb_refs[mb_idx] = selected as i8;
-                    let (mvp_x, mvp_y) = predict_mv_16x16_ref(&mb_mvs, &dec_mb_refs, self.mb_w, mbx, mby, selected as i8);
-                    let amvd_x = st.amvd_neighbors(mbx, mby, 0, list as i8);
-                    let amvd_y = st.amvd_neighbors(mbx, mby, 1, list as i8);
-                    let mvd_x = cabac.decode_mvd(&mut ctx, 0, amvd_x);
-                    let mvd_y = cabac.decode_mvd(&mut ctx, 1, amvd_y);
-                    let mvx = mvp_x + mvd_x;
-                    let mvy = mvp_y + mvd_y;
-                    mb_mvs[mb_idx] = (mvx, mvy);
-                    dec_frame_mvs[mb_idx] = (mvx, mvy);
-
-                    let (cc_a, cc_b) = st.cbp_chroma_cond(mbx, mby);
-                    let (cbp_luma, cbp_chroma) = cabac.decode_cbp(
-                        &mut ctx,
-                        |i, cur| st.cbp_luma_cond(mbx, mby, i, cur),
-                        cc_a,
-                        cc_b,
-                    );
-
-                    let use_8x8 = if cbp_luma != 0 && self.transform_8x8_mode_flag {
-                        let left_8x8 = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
-                        let top_8x8 = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
-                        cabac.decode_transform_size_8x8_flag(&mut ctx, left_8x8, top_8x8)
-                    } else {
-                        false
-                    };
-                    dec_mb_8x8[mb_idx] = use_8x8;
-
-                    st.mb_skipped[mb_idx] = false;
-                    st.mb_is_i4x4[mb_idx] = false;
-                    st.mb_is_intra[mb_idx] = false;
-                    st.mb_transform_8x8[mb_idx] = use_8x8;
-                    st.mb_mvd[mb_idx] = (mvd_x, mvd_y);
-                    st.mb_pred_list[mb_idx] = list as i8;
-                    st.mb_cbp_luma[mb_idx] = cbp_luma;
-                    st.mb_cbp_chroma[mb_idx] = cbp_chroma;
-                    st.cbf_luma_dc[mb_idx] = 0;
-
-                    let mut luma_dq = [[0i32; 16]; 16];
-                    let mut luma_8x8_dq = [[0i32; 64]; 4];
-                    if cbp_luma != 0 || cbp_chroma != 0 {
-                        let dq_qp = cabac.decode_mb_qp_delta(&mut ctx, st.prev_qp_delta_nz);
-                        st.prev_qp_delta_nz = dq_qp != 0;
-                        cur_qp = (i32::from(cur_qp) + dq_qp).clamp(0, 51) as u8;
-                        dec_mb_qps[mb_idx] = cur_qp;
-                        if use_8x8 {
-                            for sub8 in 0..4 {
-                                let sub_nz = (cbp_luma & (1 << sub8)) != 0;
-                                if sub_nz {
-                                    let mut zz = [0i32; 64];
-                                    cabac.decode_residual_block_8x8(&mut ctx, &mut zz);
-                                    let mut q = [0i32; 64];
-                                    for z in 0..64 { q[ZIGZAG_8X8[z]] = zz[z]; }
-                                    luma_8x8_dq[sub8] = dequantize_8x8(&q, cur_qp);
-                                }
-                                let sy4 = (sub8 / 2) * 2;
-                                let sx4 = (sub8 % 2) * 2;
-                                for dy in 0..2 {
-                                    for dx in 0..2 {
-                                        let off4 = (mby * 4 + sy4 + dy) * w4 + (mbx * 4 + sx4 + dx);
-                                        st.cbf_luma_4x4[off4] = u8::from(sub_nz);
-                                        nz_luma[off4] = u8::from(sub_nz);
-                                    }
-                                }
-                            }
-                        } else {
-                            for (z_idx, &(blk_x, blk_y)) in LUMA_4X4_ZORDER.iter().enumerate() {
-                                let sub8 = z_idx / 4;
-                                let bx4 = mbx * 4 + blk_x;
-                                let by4 = mby * 4 + blk_y;
-                                if (cbp_luma & (1 << sub8)) != 0 {
-                                    let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, bx4, by4, false);
-                                    let mut zz = [0i32; 16];
-                                    let cbf = cabac.decode_residual_block(&mut ctx, 2, &mut zz, ca, cb);
-                                    st.cbf_luma_4x4[by4 * w4 + bx4] = u8::from(cbf);
-                                    nz_luma[by4 * w4 + bx4] = u8::from(cbf);
-                                    if cbf {
-                                        let mut q = [0i32; 16];
-                                        for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; }
-                                        luma_dq[blk_y * 4 + blk_x] = dequantize_4x4(&q, cur_qp);
-                                    }
-                                } else {
-                                    st.cbf_luma_4x4[by4 * w4 + bx4] = 0;
-                                    nz_luma[by4 * w4 + bx4] = 0;
-                                }
-                            }
-                        }
-                    } else {
-                        st.prev_qp_delta_nz = false;
-                        dec_mb_qps[mb_idx] = cur_qp;
-                        for dy in 0..4 {
-                            for dx in 0..4 {
-                                st.cbf_luma_4x4[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
-                                nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
-                            }
-                        }
-                    }
-
-                    let (ry_ref, ru_ref, rv_ref) = if is_b_slice {
-                        // The first list is the picture before this one and the
-                        // second list is the picture after it.
-                        if list == 0 {
-                            (&self.prev_ref_y[..], &self.prev_ref_u[..], &self.prev_ref_v[..])
-                        } else {
-                            (&self.ref_y[..], &self.ref_u[..], &self.ref_v[..])
-                        }
-                    } else if ref_idx == 1 {
-                        (&self.prev_ref_y[..], &self.prev_ref_u[..], &self.prev_ref_v[..])
-                    } else {
-                        (&self.ref_y[..], &self.ref_u[..], &self.ref_v[..])
-                    };
-                    let bx = mbx * 16;
-                    let by = mby * 16;
-                    if use_8x8 {
-                        for sub8 in 0..4 {
-                            let sy = (sub8 / 2) * 8;
-                            let sx = (sub8 % 2) * 8;
-                            let idct = inverse_dct_8x8(&luma_8x8_dq[sub8]);
-                            for dy in 0..8 {
-                                for dx in 0..8 {
-                                    let px = (bx + sx + dx).min(w - 1);
-                                    let py = (by + sy + dy).min(h - 1);
-                                    let p = i32::from(sample_luma_qpel(ry_ref, w, h, px as i32, py as i32, mvx, mvy));
-                                    out_y[py * w + px] = (p + idct[dy * 8 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    } else {
-                        for blk_y in 0..4 {
-                            for blk_x in 0..4 {
-                                let idct = inverse_dct_4x4(&luma_dq[blk_y * 4 + blk_x]);
-                                for dy in 0..4 {
-                                    for dx in 0..4 {
-                                        let px = (bx + blk_x * 4 + dx).min(w - 1);
-                                        let py = (by + blk_y * 4 + dy).min(h - 1);
-                                        let p = i32::from(sample_luma_qpel(ry_ref, w, h, px as i32, py as i32, mvx, mvy));
-                                        out_y[py * w + px] = (p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let mut pred_u = [128u8; 64];
-                    let mut pred_v = [128u8; 64];
-                    for dy in 0..8 {
-                        for dx in 0..8 {
-                            let cx = (mbx * 8 + dx) as i32;
-                            let cy = (mby * 8 + dy) as i32;
-                            pred_u[dy * 8 + dx] = sample_chroma_mc(ru_ref, cw, ch, cx, cy, mvx, mvy);
-                            pred_v[dy * 8 + dx] = sample_chroma_mc(rv_ref, cw, ch, cx, cy, mvx, mvy);
-                        }
-                    }
-                    let mut u_dc_zz = [0i32; 4];
-                    let mut v_dc_zz = [0i32; 4];
-                    if cbp_chroma >= 1 {
-                        let (cau, cbu) = st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, false);
-                        st.cbf_chroma_dc_u[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut u_dc_zz, cau, cbu));
-                        let (cav, cbv) = st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, false);
-                        st.cbf_chroma_dc_v[mb_idx] = u8::from(cabac.decode_residual_block(&mut ctx, 3, &mut v_dc_zz, cav, cbv));
-                    } else {
-                        st.cbf_chroma_dc_u[mb_idx] = 0;
-                        st.cbf_chroma_dc_v[mb_idx] = 0;
-                    }
-                    let u_dc_dq = dequantize_chroma_dc_2x2(&u_dc_zz, qpc);
-                    let v_dc_dq = dequantize_chroma_dc_2x2(&v_dc_zz, qpc);
-                    let mut u_ac_dq = [[0i32; 16]; 4];
-                    let mut v_ac_dq = [[0i32; 16]; 4];
-                    if cbp_chroma == 2 {
-                        for by4 in 0..2 {
-                            for bx4 in 0..2 {
-                                let cx2 = mbx * 2 + bx4;
-                                let cy2 = mby * 2 + by4;
-                                let (ca, cb) = st.cbf_cond_4x4(&st.cbf_chroma_ac_u, w2, cx2, cy2, false);
-                                let mut ac_zz = [0i32; 15];
-                                let cbf = cabac.decode_residual_block(&mut ctx, 4, &mut ac_zz, ca, cb);
-                                st.cbf_chroma_ac_u[cy2 * w2 + cx2] = u8::from(cbf);
-                                if cbf {
-                                    let mut q = [0i32; 16];
-                                    for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    u_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
-                                }
-                            }
-                        }
-                        for by4 in 0..2 {
-                            for bx4 in 0..2 {
-                                let cx2 = mbx * 2 + bx4;
-                                let cy2 = mby * 2 + by4;
-                                let (ca, cb) = st.cbf_cond_4x4(&st.cbf_chroma_ac_v, w2, cx2, cy2, false);
-                                let mut ac_zz = [0i32; 15];
-                                let cbf = cabac.decode_residual_block(&mut ctx, 4, &mut ac_zz, ca, cb);
-                                st.cbf_chroma_ac_v[cy2 * w2 + cx2] = u8::from(cbf);
-                                if cbf {
-                                    let mut q = [0i32; 16];
-                                    for z in 1..16 { q[ZIGZAG_4X4[z]] = ac_zz[z - 1]; }
-                                    v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
-                                }
-                            }
-                        }
-                    } else {
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                st.cbf_chroma_ac_u[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
-                                st.cbf_chroma_ac_v[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
-                            }
-                        }
-                    }
-                    for by4 in 0..2 {
-                        for bx4 in 0..2 {
-                            let bidx = by4 * 2 + bx4;
-                            let mut du = u_ac_dq[bidx]; du[0] = u_dc_dq[bidx];
-                            let mut dv = v_ac_dq[bidx]; dv[0] = v_dc_dq[bidx];
-                            let iu = inverse_dct_4x4(&du);
-                            let iv = inverse_dct_4x4(&dv);
-                            for dy in 0..4 {
-                                for dx in 0..4 {
-                                    let px = (mbx * 8 + bx4 * 4 + dx).min(cw - 1);
-                                    let py = (mby * 8 + by4 * 4 + dy).min(ch - 1);
-                                    let pu = i32::from(pred_u[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                                    let pv = i32::from(pred_v[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                                    out_u[py * cw + px] = (pu + iu[dy * 4 + dx]).clamp(0, 255) as u8;
-                                    out_v[py * cw + px] = (pv + iv[dy * 4 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    return Err(format!("unsupported CABAC mb_type {mb_type} (slice_type={slice_type}, macroblock={mb_idx})"));
-                }
-                let _eos = cabac.decode_terminate();
-            }
-        } else if slice_type == 2 {
-            // I-slice
-            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
-            for mby in 0..self.mb_h {
-                for mbx in 0..self.mb_w {
-                    let mb_type = br.read_ue()?;
-                    if mb_type == 0 {
-                        let mut modes = [2u8; 16];
-                        for &(dx, dy) in &LUMA_4X4_ZORDER {
-                            let gx = mbx * 4 + dx;
-                            let gy = mby * 4 + dy;
-                            let a = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
-                            let b = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
-                            let predicted = if gx == 0 || gy == 0 { 2 } else { a.min(b) };
-                            let mode = if br.read_bit()? != 0 { predicted } else {
-                                let rem = br.read_bits(3)? as u8;
-                                rem + u8::from(rem >= predicted)
-                            };
-                            modes[dy * 4 + dx] = mode;
-                            intra4_modes[gy * w4 + gx] = mode;
-                        }
-                        let chroma_mode = br.read_ue()?;
-                        let cbp_code = br.read_ue()? as usize;
-                        let cbp = *INTRA_CODENUM_TO_CBP.get(cbp_code)
-                            .ok_or_else(|| format!("invalid intra CBP codeNum {cbp_code}"))?;
-                        if cbp != 0 {
-                            cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
-                        }
-                        dec_mb_qps[mby * self.mb_w + mbx] = cur_qp;
-                        for &(dx, dy) in &LUMA_4X4_ZORDER {
-                            let gx = mbx * 4 + dx;
-                            let gy = mby * 4 + dy;
-                            let mut q = [0i32; 16];
-                            if cbp & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
-                                let mut zz = [0i32; 16];
-                                let nc = compute_nc(&nz_luma, w4, gx, gy);
-                                let tc = read_cavlc_block(&mut br, nc, &mut zz)?;
-                                nz_luma[gy * w4 + gx] = tc as u8;
-                                for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; }
-                            }
-                            let dq = dequantize_4x4(&q, cur_qp);
-                            let residual = inverse_dct_4x4(&dq);
-                            let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
-                            let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
-                            for y in 0..4 { for x in 0..4 {
-                                let px = (gx * 4 + x).min(w - 1);
-                                let py = (gy * 4 + y).min(h - 1);
-                                out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + residual[y * 4 + x]).clamp(0, 255) as u8;
-                            }}
-                        }
-                        let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                        let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
-                        let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                        decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
-                            &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
-                        continue;
-                    }
-                    if !(1..=24).contains(&mb_type) {
-                        return Err(format!("unsupported I mb_type {mb_type}"));
-                    }
-                    let t = mb_type - 1;
-                    let pred_mode = t % 4;
-                    let cbp_chroma = (t / 4) % 3;
-                    let cbp_luma = if t >= 12 { 15u32 } else { 0u32 };
-                    let chroma_mode = br.read_ue()?;
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
-                    dec_mb_qps[mby * self.mb_w + mbx] = cur_qp;
-
-                    let dc_nc = compute_nc(&nz_luma, w4, mbx * 4, mby * 4);
-                    let mut dc_zz = [0i32; 16];
-                    read_cavlc_block(&mut br, dc_nc, &mut dc_zz)?;
-                    let mut dc_q = [0i32; 16];
-                    for z in 0..16 {
-                        dc_q[ZIGZAG_4X4[z]] = dc_zz[z];
-                    }
-                    let dq_dc = dequantize_luma_dc_4x4(&dc_q, cur_qp);
-
-                    let mut ac_dq = [[0i32; 16]; 16];
-                    if cbp_luma != 0 {
-                        for &(blk_x, blk_y) in &LUMA_4X4_ZORDER {
-                            let bx4 = mbx * 4 + blk_x;
-                            let by4 = mby * 4 + blk_y;
-                            let nc = compute_nc(&nz_luma, w4, bx4, by4);
-                            let mut ac_zz = [0i32; 15];
-                            let tc = read_cavlc_block(&mut br, nc, &mut ac_zz)?;
-                            nz_luma[by4 * w4 + bx4] = tc as u8;
-                            let mut q = [0i32; 16];
-                            for z in 1..16 {
-                                q[ZIGZAG_4X4[z]] = ac_zz[z - 1];
-                            }
-                            ac_dq[blk_y * 4 + blk_x] = dequantize_4x4(&q, cur_qp);
-                        }
-                    }
-
-                    // Intra 16x16 luma prediction + reconstruction
-                    let pred = build_intra16_pred(&out_y, w, h, mbx, mby, pred_mode);
-                    let bx = mbx * 16;
-                    let by = mby * 16;
-                    for blk_y in 0..4 {
-                        for blk_x in 0..4 {
-                            let bidx = blk_y * 4 + blk_x;
-                            let mut dq = ac_dq[bidx];
-                            dq[0] = dq_dc[bidx];
-                            let idct = inverse_dct_4x4(&dq);
-                            for dy in 0..4 {
-                                for dx in 0..4 {
-                                    let px = (bx + blk_x * 4 + dx).min(w - 1);
-                                    let py = (by + blk_y * 4 + dy).min(h - 1);
-                                    let p = i32::from(pred[(blk_y * 4 + dy) * 16 + (blk_x * 4 + dx)]);
-                                    out_y[py * w + px] = (p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    }
-
-                    // Chroma DC + AC
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
-                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                    decode_chroma_residual(
-                        &mut br,
-                        cbp_chroma,
-                        qpc,
-                        &pred_u,
-                        &pred_v,
-                        &mut out_u,
-                        &mut out_v,
-                        &mut nz_u,
-                        &mut nz_v,
-                        cw,
-                        ch,
-                        self.mb_w,
-                        mbx,
-                        mby,
-                    )?;
-                }
-            }
-        } else if slice_type == 0 {
-            // P-slice
-            let mut intra4_modes = vec![2u8; w4 * self.mb_h * 4];
-            let total_mbs = self.mb_w * self.mb_h;
-            let mut grid = MotionGrid { stride: w4, blocks: vec![None; w4 * self.mb_h * 4] };
-            let mut mb_idx = 0usize;
-            while mb_idx < total_mbs {
-                let skip_run = br.read_ue()? as usize;
-                for _ in 0..skip_run {
-                    if mb_idx >= total_mbs {
-                        return Err("h264 P_Skip exceeds frame MB count".to_string());
-                    }
-                    let mbx = mb_idx % self.mb_w;
-                    let mby = mb_idx / self.mb_w;
-                    let (sx, sy) = grid.prediction(mbx * 4, mby * 4, 4, 4, 0, true);
-                    copy_mb_from_ref(
-                        &self.ref_y,
-                        &self.ref_u,
-                        &self.ref_v,
-                        &mut out_y,
-                        &mut out_u,
-                        &mut out_v,
-                        w,
-                        h,
-                        mbx,
-                        mby,
-                        sx,
-                        sy,
-                    );
-                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: 0, vector: (sx, sy) });
-                    dec_mb_qps[mb_idx] = cur_qp;
-                    dec_frame_mvs[mb_idx] = (sx, sy);
-                    mb_idx += 1;
-                }
-                if mb_idx >= total_mbs {
-                    break;
-                }
-                let mbx = mb_idx % self.mb_w;
-                let mby = mb_idx / self.mb_w;
-                let mb_type = br.read_ue()?;
-                if mb_type == 5 {
-                    let mut modes = [2u8; 16];
-                    for &(dx, dy) in &LUMA_4X4_ZORDER {
-                        let gx = mbx * 4 + dx; let gy = mby * 4 + dy;
-                        let a = if gx > 0 { intra4_modes[gy * w4 + gx - 1] } else { 2 };
-                        let b = if gy > 0 { intra4_modes[(gy - 1) * w4 + gx] } else { 2 };
-                        let predicted = if gx == 0 || gy == 0 ||
-                            (dx == 0 && mbx > 0 && !dec_mb_intra[mb_idx - 1]) ||
-                            (dy == 0 && mby > 0 && !dec_mb_intra[mb_idx - self.mb_w]) { 2 } else { a.min(b) };
-                        let mode = if br.read_bit()? != 0 { predicted } else {
-                            let rem = br.read_bits(3)? as u8; rem + u8::from(rem >= predicted)
-                        };
-                        modes[dy * 4 + dx] = mode; intra4_modes[gy * w4 + gx] = mode;
-                    }
-                    let chroma_mode = br.read_ue()?;
-                    let cbp_code = br.read_ue()? as usize;
-                    let cbp = *INTRA_CODENUM_TO_CBP.get(cbp_code).ok_or("invalid intra CBP codeNum")?;
-                    if cbp != 0 { cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8; }
-                    dec_mb_qps[mb_idx] = cur_qp;
-                    for &(dx, dy) in &LUMA_4X4_ZORDER {
-                        let gx = mbx * 4 + dx; let gy = mby * 4 + dy;
-                        let mut q = [0i32; 16];
-                        if cbp & (1 << ((dy / 2) * 2 + dx / 2)) != 0 {
-                            let mut zz = [0i32; 16];
-                            let nc = compute_nc(&nz_luma, w4, gx, gy);
-                            let tc = read_cavlc_block(&mut br, nc, &mut zz)?;
-                            nz_luma[gy * w4 + gx] = tc as u8;
-                            for z in 0..16 { q[ZIGZAG_4X4[z]] = zz[z]; }
-                        }
-                        let res = inverse_dct_4x4(&dequantize_4x4(&q, cur_qp));
-                        let top_right = !(dx == 1 && dy % 2 == 1 || dx == 3 && dy > 0);
-                        let pred = intra4_prediction(&out_y, w, gx * 4, gy * 4, modes[dy * 4 + dx], top_right);
-                        for y in 0..4 { for x in 0..4 {
-                            let px = (gx * 4 + x).min(w - 1); let py = (gy * 4 + y).min(h - 1);
-                            out_y[py * w + px] = (i32::from(pred[y * 4 + x]) + res[y * 4 + x]).clamp(0, 255) as u8;
-                        }}
-                    }
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
-                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                    decode_chroma_residual(&mut br, u32::from(cbp >> 4), qpc, &pred_u, &pred_v,
-                        &mut out_u, &mut out_v, &mut nz_u, &mut nz_v, cw, ch, self.mb_w, mbx, mby)?;
-                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: -1, vector: (0, 0) });
-                    dec_mb_intra[mb_idx] = true;
-                    mb_idx += 1; continue;
-                }
-                if (6..=29).contains(&mb_type) {
-                    // Intra 16x16 inside P-slice (Table 7-13: offset by 5)
-                    let t = mb_type - 6;
-                    let pred_mode = t % 4;
-                    let cbp_chroma = (t / 4) % 3;
-                    let cbp_luma = if t >= 12 { 15u32 } else { 0u32 };
-                    let chroma_mode = br.read_ue()?;
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
-                    dec_mb_qps[mb_idx] = cur_qp;
-
-                    let dc_nc = compute_nc(&nz_luma, w4, mbx * 4, mby * 4);
-                    let mut dc_zz = [0i32; 16];
-                    read_cavlc_block(&mut br, dc_nc, &mut dc_zz)?;
-                    let mut dc_q = [0i32; 16];
-                    for z in 0..16 {
-                        dc_q[ZIGZAG_4X4[z]] = dc_zz[z];
-                    }
-                    let dq_dc = dequantize_luma_dc_4x4(&dc_q, cur_qp);
-
-                    let mut ac_dq = [[0i32; 16]; 16];
-                    if cbp_luma != 0 {
-                        for &(blk_x, blk_y) in &LUMA_4X4_ZORDER {
-                            let bx4 = mbx * 4 + blk_x;
-                            let by4 = mby * 4 + blk_y;
-                            let nc = compute_nc(&nz_luma, w4, bx4, by4);
-                            let mut ac_zz = [0i32; 15];
-                            let tc = read_cavlc_block(&mut br, nc, &mut ac_zz)?;
-                            nz_luma[by4 * w4 + bx4] = tc as u8;
-                            let mut q = [0i32; 16];
-                            for z in 1..16 {
-                                q[ZIGZAG_4X4[z]] = ac_zz[z - 1];
-                            }
-                            ac_dq[blk_y * 4 + blk_x] = dequantize_4x4(&q, cur_qp);
-                        }
-                    } else {
-                        for dy in 0..4 {
-                            for dx in 0..4 {
-                                nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
-                            }
-                        }
-                    }
-
-                    let pred = build_intra16_pred(&out_y, w, h, mbx, mby, pred_mode);
-                    let bx = mbx * 16;
-                    let by = mby * 16;
-                    for blk_y in 0..4 {
-                        for blk_x in 0..4 {
-                            let bidx = blk_y * 4 + blk_x;
-                            let mut dq = ac_dq[bidx];
-                            dq[0] = dq_dc[bidx];
-                            let idct = inverse_dct_4x4(&dq);
-                            for dy in 0..4 {
-                                for dx in 0..4 {
-                                    let px = (bx + blk_x * 4 + dx).min(w - 1);
-                                    let py = (by + blk_y * 4 + dy).min(h - 1);
-                                    let p = i32::from(pred[(blk_y * 4 + dy) * 16 + (blk_x * 4 + dx)]);
-                                    out_y[py * w + px] = (p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
-                                }
-                            }
-                        }
-                    }
-
-                    let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                    let pred_u = predict_chroma_8x8(&out_u, cw, ch, mbx, mby, chroma_mode);
-                    let pred_v = predict_chroma_8x8(&out_v, cw, ch, mbx, mby, chroma_mode);
-                    decode_chroma_residual(
-                        &mut br,
-                        cbp_chroma,
-                        qpc,
-                        &pred_u,
-                        &pred_v,
-                        &mut out_u,
-                        &mut out_v,
-                        &mut nz_u,
-                        &mut nz_v,
-                        cw,
-                        ch,
-                        self.mb_w,
-                        mbx,
-                        mby,
-                    )?;
-                    grid.store(mbx*4, mby*4, 4, 4, MotionBlock { reference: -1, vector: (0, 0) });
-                    dec_mb_intra[mb_idx] = true;
-                    mb_idx += 1;
-                    continue;
-                }
-                if mb_type > 4 {
-                    return Err(format!("unsupported P mb_type {mb_type}"));
-                }
-                let mut part_mvs = [(0, 0); 16];
-                let mut part_refs = [0u8; 16];
-                if mb_type >= 3 {
-                    let mut sub_types = [0u32; 4];
-                    for stype in &mut sub_types { *stype = br.read_ue()?; if *stype > 3 { return Err("invalid P sub-macroblock type".to_string()); } }
-                    if num_ref_l0_minus1 > 0 && mb_type == 3 {
-                        for sub in 0..4 {
-                            let ref_idx = read_ref_index(&mut br, num_ref_l0_minus1)?;
-                            let sx = (sub % 2) * 2; let sy = (sub / 2) * 2;
-                            for y in 0..2 { for x in 0..2 { part_refs[(sy+y)*4+sx+x] = ref_idx; }}
-                        }
-                    }
-                    for (sub, &stype) in sub_types.iter().enumerate() {
-                        let sx = (sub % 2) * 2; let sy = (sub / 2) * 2;
-                        let regions: &[(usize,usize,usize,usize)] = match stype {
-                            0 => &[(0,0,2,2)], 1 => &[(0,0,2,1),(0,1,2,1)],
-                            2 => &[(0,0,1,2),(1,0,1,2)],
-                            _ => &[(0,0,1,1),(1,0,1,1),(0,1,1,1),(1,1,1,1)],
-                        };
-                        for &(ox,oy,pw,ph) in regions {
-                            let (x, y) = (mbx*4 + sx + ox, mby*4 + sy + oy);
-                            let reference = part_refs[sy * 4 + sx];
-                            let (mvp_x, mvp_y) = grid.prediction(x, y, pw, ph, reference, false);
-                            let mv = (mvp_x + br.read_se()?, mvp_y + br.read_se()?);
-                            grid.store(x, y, pw, ph, MotionBlock { reference: i16::from(reference), vector: mv });
-                            for y in 0..ph { for x in 0..pw { part_mvs[(sy + oy + y) * 4 + sx + ox + x] = mv; }}
-                        }
-                    }
-                } else {
-                    let regions: &[(usize,usize,usize,usize)] = match mb_type {
-                        1 => &[(0,0,4,2),(0,2,4,2)],
-                        2 => &[(0,0,2,4),(2,0,2,4)],
-                        _ => &[(0,0,4,4)],
-                    };
-                    let mut region_refs = [0u8; 2];
-                    if num_ref_l0_minus1 > 0 { for item in region_refs.iter_mut().take(regions.len()) {
-                        *item = read_ref_index(&mut br, num_ref_l0_minus1)?;
-                    }}
-                    for (region, &(sx,sy,pw,ph)) in regions.iter().enumerate() {
-                        let (x, y) = (mbx*4 + sx, mby*4 + sy);
-                        let reference = region_refs[region];
-                        let (mvp_x, mvp_y) = grid.prediction(x, y, pw, ph, reference, false);
-                        let mv = (mvp_x + br.read_se()?, mvp_y + br.read_se()?);
-                        grid.store(x, y, pw, ph, MotionBlock { reference: i16::from(reference), vector: mv });
-                        for y in 0..ph { for x in 0..pw { let at = (sy + y) * 4 + sx + x;
-                            part_mvs[at] = mv; part_refs[at] = region_refs[region]; }}
-                    }
-                }
-                let (mvx_q, mvy_q) = part_mvs[0];
-                dec_frame_mvs[mb_idx] = (mvx_q, mvy_q);
-                dec_mb_refs[mb_idx] = part_refs[0] as i8;
-
-                let cbp_code = br.read_ue()? as usize;
-                if cbp_code >= 48 {
-                    return Err(format!("h264 invalid inter CBP codeNum {cbp_code} at macroblock {mb_idx}, type {mb_type}"));
-                }
-                let cbp = INTER_CODENUM_TO_CBP[cbp_code];
-                let cbp_luma = u32::from(cbp & 0x0F);
-                let cbp_chroma = u32::from(cbp >> 4);
-
-                let mut luma_dq = [[0i32; 16]; 16];
-                if cbp != 0 {
-                    cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
-                    for (z_idx, &(blk_x, blk_y)) in LUMA_4X4_ZORDER.iter().enumerate() {
-                        let sub8 = z_idx / 4;
-                        let bx4 = mbx * 4 + blk_x;
-                        let by4 = mby * 4 + blk_y;
-                        if (cbp_luma & (1 << sub8)) != 0 {
-                            let nc = compute_nc(&nz_luma, w4, bx4, by4);
-                            let mut zz = [0i32; 16];
-                            let tc = read_cavlc_block(&mut br, nc, &mut zz)?;
-                            nz_luma[by4 * w4 + bx4] = tc as u8;
-                            let mut q = [0i32; 16];
-                            for z in 0..16 {
-                                q[ZIGZAG_4X4[z]] = zz[z];
-                            }
-                            luma_dq[blk_y * 4 + blk_x] = dequantize_4x4(&q, cur_qp);
-                        }
-                    }
-                }
-
-                // Reconstruct luma
-                dec_mb_qps[mb_idx] = cur_qp;
-                let bx = (mbx * 16) as i32;
-                let by = (mby * 16) as i32;
-                for blk_y in 0..4 {
-                    for blk_x in 0..4 {
-                        let idct = inverse_dct_4x4(&luma_dq[blk_y * 4 + blk_x]);
-                        for dy in 0..4 {
-                            for dx in 0..4 {
-                                let cx = (bx + (blk_x * 4 + dx) as i32).clamp(0, (w - 1) as i32) as usize;
-                                let cy = (by + (blk_y * 4 + dy) as i32).clamp(0, (h - 1) as i32) as usize;
-                                let (mvx,mvy) = part_mvs[blk_y * 4 + blk_x];
-                                let (ref_y, _, _) = self.reference(part_refs[blk_y * 4 + blk_x])?;
-                                let ref_p = i32::from(sample_luma_qpel(
-                                    ref_y,
-                                    w,
-                                    h,
-                                    cx as i32,
-                                    cy as i32,
-                                    mvx,
-                                    mvy,
-                                ));
-                                out_y[cy * w + cx] = (ref_p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
-                            }
-                        }
-                    }
-                }
-
-                // Chroma MC + residual
-                let mut pred_u = [128u8; 64];
-                let mut pred_v = [128u8; 64];
-                for dy in 0..8 {
-                    for dx in 0..8 {
-                        let cx = (mbx * 8 + dx) as i32;
-                        let cy = (mby * 8 + dy) as i32;
-                        let (mvx,mvy) = part_mvs[(dy / 2) * 4 + dx / 2];
-                        let ref_idx = part_refs[(dy / 2) * 4 + dx / 2];
-                        let (_, ref_u, ref_v) = self.reference(ref_idx)?;
-                        pred_u[dy * 8 + dx] = sample_chroma_mc(ref_u, cw, ch, cx, cy, mvx, mvy);
-                        pred_v[dy * 8 + dx] = sample_chroma_mc(ref_v, cw, ch, cx, cy, mvx, mvy);
-                    }
-                }
-                let qpc = QPC_TABLE[(i32::from(cur_qp) + self.chroma_qp_index_offset).clamp(0,51) as usize];
-                decode_chroma_residual(
-                    &mut br,
-                    cbp_chroma,
-                    qpc,
-                    &pred_u,
-                    &pred_v,
-                    &mut out_u,
-                    &mut out_v,
-                    &mut nz_u,
-                    &mut nz_v,
-                    cw,
-                    ch,
-                    self.mb_w,
-                    mbx,
-                    mby,
-                )?;
-                mb_idx += 1;
-            }
-        } else {
-            return Err(format!("unsupported slice_type {slice_type}"));
-        }
-
-        if deblock_idc == 0 {
-            let mut dinfo = Vec::with_capacity(self.mb_w * self.mb_h);
-            for mby in 0..self.mb_h {
-                for mbx in 0..self.mb_w {
-                    let mut nz_mask = 0u16;
-                    for dy in 0..4 {
-                        for dx in 0..4 {
-                            if nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] != 0 {
-                                nz_mask |= 1 << (dy * 4 + dx);
-                            }
-                        }
-                    }
-                    let mbi = mby * self.mb_w + mbx;
-                    let m_intra = dec_mb_intra[mbi];
-                    dinfo.push(MbDeblockInfo {
-                        is_intra: m_intra,
-                        qp: dec_mb_qps[mbi],
-                        nz_luma_mask: nz_mask,
-                        mv_l0: if m_intra { (0, 0) } else { (dec_frame_mvs[mbi].0 as i16, dec_frame_mvs[mbi].1 as i16) },
-                        ref_l0: if m_intra { -1 } else { dec_mb_refs[mbi] },
-                        mv_l1: (0, 0),
-                        ref_l1: -1,
-                        transform_8x8: dec_mb_8x8[mbi],
-                    });
-                }
-            }
-            deblock_frame_yuv420p(&mut out_y, &mut out_u, &mut out_v, w, h, &dinfo, alpha_off, beta_off);
-        }
-        if nal_ref_idc != 0 {
-            // A picture that is not a reference is not kept, so the pictures
-            // that follow it are still predicted from the picture before it.
-            if is_idr {
-                self.history.clear();
-            } else {
-                if self.reference_limit > 2 {
-                    self.history.push_front(DecodedYuvFrame {
-                        width: w, height: h, y: self.prev_ref_y.clone(),
-                        u: self.prev_ref_u.clone(), v: self.prev_ref_v.clone(),
-                    });
-                    self.history.truncate(self.reference_limit - 2);
-                }
-                std::mem::swap(&mut self.prev_ref_y, &mut self.ref_y);
-                std::mem::swap(&mut self.prev_ref_u, &mut self.ref_u);
-                std::mem::swap(&mut self.prev_ref_v, &mut self.ref_v);
-            }
-            self.ref_y.clone_from(&out_y);
-            self.ref_u.clone_from(&out_u);
-            self.ref_v.clone_from(&out_v);
-        }
-        Ok(DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: out_y,
-            u: out_u,
-            v: out_v,
-        })
     }
+
+    let mut rplm_l0 = Vec::new();
+    let mut rplm_l1 = Vec::new();
+    if slice_type != 2 {
+        rplm_l0 = read_rplm_list(&mut br)?;
+        if slice_type == 1 {
+            rplm_l1 = read_rplm_list(&mut br)?;
+        }
+    }
+
+    let mut luma_log2_wd = 0u32;
+    let mut chroma_log2_wd = 0u32;
+    let mut has_explicit_weights = false;
+    let mut weights_l0 = Vec::new();
+    let mut weights_l1 = Vec::new();
+    if (pps.weighted_pred && slice_type == 0)
+        || (pps.weighted_bipred_idc == 1 && slice_type == 1)
+    {
+        has_explicit_weights = true;
+        luma_log2_wd = br.read_ue()?;
+        let has_chroma = sps.chroma_format_idc != 0;
+        if has_chroma {
+            chroma_log2_wd = br.read_ue()?;
+        }
+        if luma_log2_wd > 7 || chroma_log2_wd > 7 {
+            return Err("invalid prediction weight denominator".into());
+        }
+        weights_l0 =
+            read_weight_list(&mut br, num_ref_l0, luma_log2_wd, chroma_log2_wd, has_chroma)?;
+        if slice_type == 1 {
+            weights_l1 = read_weight_list(
+                &mut br,
+                num_ref_l1,
+                luma_log2_wd,
+                chroma_log2_wd,
+                has_chroma,
+            )?;
+        }
+    }
+
+    let mut long_term_idr = false;
+    let mut mmco = Vec::new();
+    if is_idr {
+        let _no_output_prior = br.read_bit()?;
+        long_term_idr = br.read_bit()? != 0;
+    } else if nal_ref_idc != 0 && br.read_bit()? != 0 {
+        loop {
+            let op = br.read_ue()?;
+            match op {
+                0 => break,
+                1 => mmco.push(MmcoOp::UnmarkShort(br.read_ue()?)),
+                2 => mmco.push(MmcoOp::UnmarkLong(br.read_ue()?)),
+                3 => mmco.push(MmcoOp::AssignLong {
+                    diff_minus1: br.read_ue()?,
+                    lt_idx: br.read_ue()?,
+                }),
+                4 => mmco.push(MmcoOp::MaxLongIdxPlus1(br.read_ue()?)),
+                5 => mmco.push(MmcoOp::ClearAll),
+                6 => mmco.push(MmcoOp::CurrentToLong(br.read_ue()?)),
+                _ => return Err(format!("invalid H.264 MMCO op {op}")),
+            }
+            if mmco.len() > 64 {
+                return Err("excessive H.264 MMCO operations".into());
+            }
+        }
+    }
+
+    let cabac_init_idc = if pps.entropy_coding_mode && slice_type != 2 {
+        br.read_ue()?.min(2) as u8
+    } else {
+        0
+    };
+    let slice_qp = (26 + pps.pic_init_qp_minus26 + br.read_se()?).rem_euclid(52) as u8;
+    let mut deblock_idc = 0u32;
+    let mut alpha_off = 0i32;
+    let mut beta_off = 0i32;
+    if pps.deblock_control_present {
+        deblock_idc = br.read_ue()?;
+        if deblock_idc != 1 {
+            alpha_off = br.read_se()?.clamp(-6, 6) * 2;
+            beta_off = br.read_se()?.clamp(-6, 6) * 2;
+        }
+    }
+
+    Ok((
+        SliceHeader {
+            first_mb,
+            slice_type,
+            pps_id,
+            frame_num,
+            field_pic,
+            bottom_field,
+            is_idr,
+            nal_ref_idc,
+            poc_lsb,
+            delta_poc_bottom,
+            delta_poc,
+            direct_spatial,
+            num_ref_l0,
+            num_ref_l1,
+            rplm_l0,
+            rplm_l1,
+            luma_log2_wd,
+            chroma_log2_wd,
+            has_explicit_weights,
+            weights_l0,
+            weights_l1,
+            long_term_idr,
+            mmco,
+            cabac_init_idc,
+            slice_qp,
+            deblock_idc,
+            alpha_off,
+            beta_off,
+        },
+        br,
+    ))
 }
 
-fn intra8_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 64] {
-    let height = recon.len() / stride;
-    let top = by > 0; let left = bx > 0;
-    let mut t = [128i32; 16]; let mut l = [128i32; 8];
-    for i in 0..16 { if top { let sx = bx + if i >= 8 && !top_right { 7 } else { i };
-        t[i] = i32::from(recon[(by - 1) * stride + sx.min(stride - 1)]); } }
-    for i in 0..8 { if left { l[i] = i32::from(recon[(by + i).min(height - 1) * stride + bx - 1]); } }
-    let corner = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
-    // Clause 8.3.2.2 reference-sample filtering precedes directional prediction.
-    let mut ft = t; let mut fl = l;
-    for i in 0..16 { let before = if i == 0 { corner } else { t[i - 1] };
-        let after = t[(i + 1).min(15)]; ft[i] = (before + 2 * t[i] + after + 2) >> 2; }
-    for i in 0..8 { let before = if i == 0 { corner } else { l[i - 1] };
-        let after = l[(i + 1).min(7)]; fl[i] = (before + 2 * l[i] + after + 2) >> 2; }
-    let fc = if top && left { (l[0] + 2 * corner + t[0] + 2) >> 2 } else { corner };
-    let a2 = |a: i32,b: i32| (a + b + 1) >> 1;
-    let a3 = |a: i32,b: i32,c: i32| (a + 2*b + c + 2) >> 2;
-    let mut out = [128u8; 64];
-    for y in 0..8usize { for x in 0..8usize {
-        let v = match mode {
-            0 => ft[x], 1 => fl[y],
-            2 => match (top,left) { (true,true) => (ft[..8].iter().sum::<i32>() + fl.iter().sum::<i32>() + 8) >> 4,
-                (true,false) => (ft[..8].iter().sum::<i32>() + 4) >> 3,
-                (false,true) => (fl.iter().sum::<i32>() + 4) >> 3, _ => 128 },
-            3 => { let k = x+y; a3(ft[k],ft[k+1],ft[(k+2).min(15)]) },
-            4 => { let k=x as i32-y as i32;
-                let at=|n:i32| if n == -1 {fc} else if n < -1 {fl[(-n-2) as usize]} else {ft[n as usize]};
-                a3(at(k-2),at(k-1),at(k)) },
-            5 => { let z=2*x as i32-y as i32;
-                if z>=0 { let k=(z/2) as usize; if z&1==0 {a2(if k==0 {fc}else{ft[k-1]},ft[k])} else {a3(if k==0 {fc}else{ft[k-1]},ft[k],ft[k+1])} }
-                else if z == -1 {a3(fl[0],fc,ft[0])} else {let k=(-z-2) as usize; a3(if k==0{fc}else{fl[k-1]},fl[k],fl[(k+1).min(7)])} },
-            6 => { let z=2*y as i32-x as i32;
-                if z>=0 {let k=(z/2) as usize; if z&1==0 {a2(if k==0{fc}else{fl[k-1]},fl[k])} else {a3(if k==0{fc}else{fl[k-1]},fl[k],fl[k+1])}}
-                else if z == -1 {a3(ft[0],fc,fl[0])} else {let k=(-z-2) as usize; a3(if k==0{fc}else{ft[k-1]},ft[k],ft[k+1])} },
-            7 => {let k=x+y/2; if y&1==0 {a2(ft[k],ft[k+1])} else {a3(ft[k],ft[k+1],ft[k+2])}},
-            8 => {let k=(y+x/2).min(7); if x&1==0 {a2(fl[k],fl[(k+1).min(7)])} else {a3(fl[k],fl[(k+1).min(7)],fl[(k+2).min(7)])}},
-            _ => 128,
+fn dequant4x4_scaled(q: &[i32; 16], qp: u8, weights: &[u8; 16]) -> [i32; 16] {
+    let qpc = usize::from(qp.min(51));
+    let qper = qpc / 6;
+    let v_row = &V_TABLE[qpc % 6];
+    let mut out = [0i32; 16];
+    for i in 0..16 {
+        let ls = i32::from(weights[i]) * v_row[pos_class(i)];
+        out[i] = if qper >= 4 {
+            (q[i] * ls) << (qper - 4)
+        } else {
+            (q[i] * ls + (1 << (3 - qper))) >> (4 - qper)
         };
-        out[y*8+x] = v.clamp(0,255) as u8;
-    }}
+    }
     out
 }
 
-fn intra4_prediction(recon: &[u8], stride: usize, bx: usize, by: usize, mode: u8, top_right: bool) -> [u8; 16] {
-    let top = by > 0;
-    let left = bx > 0;
+fn dequant8x8_scaled(q: &[i32; 64], qp: u8, weights: &[u8; 64]) -> [i32; 64] {
+    let qpc = usize::from(qp.min(51));
+    let qper = (qpc / 6) as i32;
+    let qrem = qpc % 6;
+    let mut out = [0i32; 64];
+    for i in 0..64 {
+        let pc = pos_class_8x8(i / 8, i % 8);
+        let scaled = q[i] * V8X8[qrem][pc] * i32::from(weights[i]);
+        out[i] = if qper >= 6 {
+            scaled << (qper - 6)
+        } else {
+            (scaled + (1 << (5 - qper))) >> (6 - qper)
+        };
+    }
+    out
+}
+
+fn dequant_luma_dc_scaled(dc_q: &[i32; 16], qp: u8, weight0: u8) -> [i32; 16] {
+    let qpc = usize::from(qp.min(51));
+    let ls0 = i32::from(weight0) * V_TABLE[qpc % 6][0];
+    let qper = qpc / 6;
+    let inv = inv_hadamard_4x4(dc_q);
+    let mut out = [0i32; 16];
+    for i in 0..16 {
+        out[i] = if qper >= 6 {
+            (inv[i] * ls0) << (qper - 6)
+        } else {
+            (inv[i] * ls0 + (1 << (5 - qper))) >> (6 - qper)
+        };
+    }
+    out
+}
+
+fn dequant_chroma_dc_scaled(cdc_q: &[i32; 4], qpc: u8, weight0: u8) -> [i32; 4] {
+    let ih = [
+        cdc_q[0] + cdc_q[1] + cdc_q[2] + cdc_q[3],
+        cdc_q[0] - cdc_q[1] + cdc_q[2] - cdc_q[3],
+        cdc_q[0] + cdc_q[1] - cdc_q[2] - cdc_q[3],
+        cdc_q[0] - cdc_q[1] - cdc_q[2] + cdc_q[3],
+    ];
+    let qp_c = usize::from(qpc.min(51));
+    let ls0 = i32::from(weight0) * V_TABLE[qp_c % 6][0];
+    let qper = qp_c / 6;
+    let mut out = [0i32; 4];
+    for i in 0..4 {
+        out[i] = ((ih[i] * ls0) << qper) >> 5;
+    }
+    out
+}
+
+#[inline]
+fn sample_strided_clamped(
+    plane: &[u8],
+    base_y: usize,
+    row_stride: usize,
+    w: usize,
+    h_units: usize,
+    x: i32,
+    y: i32,
+) -> i32 {
+    let cx = x.clamp(0, w as i32 - 1) as usize;
+    let cy = y.clamp(0, h_units as i32 - 1) as usize;
+    i32::from(plane[base_y + cy * row_stride + cx])
+}
+
+fn sample_luma_qpel_strided(
+    plane: &[u8],
+    base_y: usize,
+    row_stride: usize,
+    w: usize,
+    h_units: usize,
+    px: i32,
+    py: i32,
+    mvx: i32,
+    mvy: i32,
+) -> i32 {
+    let qx = px * 4 + mvx;
+    let qy = py * 4 + mvy;
+    let ix = qx.div_euclid(4);
+    let iy = qy.div_euclid(4);
+    let fx = qx.rem_euclid(4);
+    let fy = qy.rem_euclid(4);
+    let g = |x: i32, y: i32| sample_strided_clamped(plane, base_y, row_stride, w, h_units, x, y);
+    let h6 = |x: i32, y: i32| -> i32 {
+        g(x - 2, y) - 5 * g(x - 1, y) + 20 * g(x, y) + 20 * g(x + 1, y) - 5 * g(x + 2, y)
+            + g(x + 3, y)
+    };
+    let hpel_h = |x: i32, y: i32| ((h6(x, y) + 16) >> 5).clamp(0, 255);
+    let hpel_v = |x: i32, y: i32| {
+        ((g(x, y - 2) - 5 * g(x, y - 1) + 20 * g(x, y) + 20 * g(x, y + 1) - 5 * g(x, y + 2)
+            + g(x, y + 3)
+            + 16)
+            >> 5)
+            .clamp(0, 255)
+    };
+    let hpel_c = |x: i32, y: i32| {
+        let hv = h6(x, y - 2) - 5 * h6(x, y - 1) + 20 * h6(x, y) + 20 * h6(x, y + 1)
+            - 5 * h6(x, y + 2)
+            + h6(x, y + 3);
+        ((hv + 512) >> 10).clamp(0, 255)
+    };
+    let avg = |a: i32, b: i32| (a + b + 1) >> 1;
+    match (fx, fy) {
+        (0, 0) => g(ix, iy),
+        (2, 0) => hpel_h(ix, iy),
+        (0, 2) => hpel_v(ix, iy),
+        (2, 2) => hpel_c(ix, iy),
+        (1, 0) => avg(g(ix, iy), hpel_h(ix, iy)),
+        (3, 0) => avg(hpel_h(ix, iy), g(ix + 1, iy)),
+        (0, 1) => avg(g(ix, iy), hpel_v(ix, iy)),
+        (0, 3) => avg(hpel_v(ix, iy), g(ix, iy + 1)),
+        (2, 1) => avg(hpel_h(ix, iy), hpel_c(ix, iy)),
+        (2, 3) => avg(hpel_c(ix, iy), hpel_h(ix, iy + 1)),
+        (1, 2) => avg(hpel_v(ix, iy), hpel_c(ix, iy)),
+        (3, 2) => avg(hpel_c(ix, iy), hpel_v(ix + 1, iy)),
+        (1, 1) => avg(hpel_h(ix, iy), hpel_v(ix, iy)),
+        (3, 1) => avg(hpel_h(ix, iy), hpel_v(ix + 1, iy)),
+        (1, 3) => avg(hpel_h(ix, iy + 1), hpel_v(ix, iy)),
+        _ => avg(hpel_h(ix, iy + 1), hpel_v(ix + 1, iy)),
+    }
+}
+
+/// ITU-T H.264 §8.4.2.2.2 chroma 1/8-pel bilinear MC, including Table 8-12 vertical field phase shift.
+#[allow(clippy::too_many_arguments)]
+fn sample_chroma_mc_strided(
+    plane: &[u8],
+    base_y: usize,
+    row_stride: usize,
+    cw: usize,
+    ch_units: usize,
+    cx: i32,
+    cy: i32,
+    mvx: i32,
+    mvy: i32,
+    curr_parity: Option<u8>,
+    ref_parity: Option<u8>,
+) -> i32 {
+    let phase_bias = match (curr_parity, ref_parity) {
+        (Some(0), Some(1)) => -2,
+        (Some(1), Some(0)) => 2,
+        _ => 0,
+    };
+    let ex = cx * 8 + mvx;
+    let ey = cy * 8 + mvy + phase_bias;
+    let ix = ex.div_euclid(8);
+    let iy = ey.div_euclid(8);
+    let fx = ex.rem_euclid(8);
+    let fy = ey.rem_euclid(8);
+    let a = sample_strided_clamped(plane, base_y, row_stride, cw, ch_units, ix, iy);
+    let b = sample_strided_clamped(plane, base_y, row_stride, cw, ch_units, ix + 1, iy);
+    let c = sample_strided_clamped(plane, base_y, row_stride, cw, ch_units, ix, iy + 1);
+    let d = sample_strided_clamped(plane, base_y, row_stride, cw, ch_units, ix + 1, iy + 1);
+    (((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32) >> 6)
+        .clamp(0, 255)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intra4_pred_strided(
+    recon: &[u8],
+    base_y: usize,
+    row_stride: usize,
+    w: usize,
+    bx: usize,
+    by_unit: usize,
+    mode: u8,
+    has_top: bool,
+    has_left: bool,
+    has_top_left: bool,
+    has_top_right: bool,
+) -> [u8; 16] {
     let mut t = [128i32; 8];
     let mut l = [128i32; 8];
-    for i in 0..8 {
-        if top { t[i] = i32::from(recon[(by - 1) * stride + (bx + if i >= 4 && !top_right { 3 } else { i }).min(stride - 1)]); }
-        if left { l[i] = i32::from(recon[(by + i.min(3)).min(recon.len() / stride - 1) * stride + bx - 1]); }
+    if has_top && by_unit > 0 {
+        let trow = base_y + (by_unit - 1) * row_stride;
+        for i in 0..8 {
+            let sx = if i >= 4 && !has_top_right {
+                (bx + 3).min(w - 1)
+            } else {
+                (bx + i).min(w - 1)
+            };
+            t[i] = i32::from(recon[trow + sx]);
+        }
     }
-    let tl = if top && left { i32::from(recon[(by - 1) * stride + bx - 1]) } else { 128 };
+    if has_left && bx > 0 {
+        for i in 0..4 {
+            let r = base_y + (by_unit + i) * row_stride;
+            l[i] = i32::from(recon[r + bx - 1]);
+        }
+        for i in 4..8 {
+            l[i] = l[3];
+        }
+    }
+    let tl = if has_top_left && by_unit > 0 && bx > 0 {
+        i32::from(recon[base_y + (by_unit - 1) * row_stride + bx - 1])
+    } else {
+        128
+    };
     let avg2 = |a: i32, b: i32| (a + b + 1) >> 1;
     let avg3 = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
     let mut p = [128u8; 16];
-    for y in 0..4usize { for x in 0..4usize {
-        let v = match mode {
-            0 => t[x],
-            1 => l[y],
-            2 => match (top, left) {
-                (true, true) => (t[..4].iter().sum::<i32>() + l[..4].iter().sum::<i32>() + 4) >> 3,
-                (true, false) => (t[..4].iter().sum::<i32>() + 2) >> 2,
-                (false, true) => (l[..4].iter().sum::<i32>() + 2) >> 2,
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let v = match mode {
+                0 => t[x],
+                1 => l[y],
+                2 => match (has_top, has_left) {
+                    (true, true) => {
+                        (t[..4].iter().sum::<i32>() + l[..4].iter().sum::<i32>() + 4) >> 3
+                    }
+                    (true, false) => (t[..4].iter().sum::<i32>() + 2) >> 2,
+                    (false, true) => (l[..4].iter().sum::<i32>() + 2) >> 2,
+                    (false, false) => 128,
+                },
+                3 => {
+                    if x == 3 && y == 3 {
+                        avg3(t[6], t[7], t[7])
+                    } else {
+                        let k = x + y;
+                        avg3(t[k], t[k + 1], t[(k + 2).min(7)])
+                    }
+                }
+                4 => {
+                    let k = x as i32 - y as i32;
+                    let at = |n: i32| {
+                        if n == -1 {
+                            tl
+                        } else if n < -1 {
+                            l[(-n - 2) as usize]
+                        } else {
+                            t[n as usize]
+                        }
+                    };
+                    avg3(at(k - 2), at(k - 1), at(k))
+                }
+                5 => {
+                    let z = 2 * x as i32 - y as i32;
+                    if z >= 0 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            avg2(if k == 0 { tl } else { t[k - 1] }, t[k])
+                        } else {
+                            avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1])
+                        }
+                    } else if z == -1 {
+                        avg3(l[0], tl, t[0])
+                    } else {
+                        let k = (-z - 2) as usize;
+                        avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1])
+                    }
+                }
+                6 => {
+                    let z = 2 * y as i32 - x as i32;
+                    if z >= 0 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            avg2(if k == 0 { tl } else { l[k - 1] }, l[k])
+                        } else {
+                            avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1])
+                        }
+                    } else if z == -1 {
+                        avg3(t[0], tl, l[0])
+                    } else {
+                        let k = (-z - 2) as usize;
+                        avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1])
+                    }
+                }
+                7 => {
+                    let k = x + y / 2;
+                    if y & 1 == 0 {
+                        avg2(t[k], t[k + 1])
+                    } else {
+                        avg3(t[k], t[k + 1], t[k + 2])
+                    }
+                }
+                8 => {
+                    let z = x as i32 + 2 * y as i32;
+                    if z < 5 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            avg2(l[k], l[k + 1])
+                        } else {
+                            avg3(l[k], l[k + 1], l[k + 2])
+                        }
+                    } else if z == 5 {
+                        avg3(l[2], l[3], l[3])
+                    } else {
+                        l[3]
+                    }
+                }
                 _ => 128,
-            },
-            3 => { let k = x + y; avg3(t[k], t[k + 1], t[(k + 2).min(7)]) },
-            4 => { let k = x as i32 - y as i32;
-                let at = |n: i32| if n == -1 { tl } else if n < -1 { l[(-n - 2) as usize] } else { t[n as usize] };
-                avg3(at(k - 2), at(k - 1), at(k))
-            },
-            5 => { let z = 2 * x as i32 - y as i32;
-                if z >= 0 { let k = (z / 2) as usize; if z & 1 == 0 { avg2(if k == 0 { tl } else { t[k - 1] }, t[k]) } else { avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1]) } }
-                else if z == -1 { avg3(l[0], tl, t[0]) } else { let k = ((-z - 2) / 2) as usize; if z & 1 == 0 { avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1]) } else { avg3(l[k], l[k + 1], l[k + 2]) } }
-            },
-            6 => { let z = 2 * y as i32 - x as i32;
-                if z >= 0 { let k = (z / 2) as usize; if z & 1 == 0 { avg2(if k == 0 { tl } else { l[k - 1] }, l[k]) } else { avg3(if k == 0 { tl } else { l[k - 1] }, l[k], l[k + 1]) } }
-                else if z == -1 { avg3(t[0], tl, l[0]) } else { let k = ((-z - 2) / 2) as usize; if z & 1 == 0 { avg3(if k == 0 { tl } else { t[k - 1] }, t[k], t[k + 1]) } else { avg3(t[k], t[k + 1], t[k + 2]) } }
-            },
-            7 => { let k = x + y / 2; if y & 1 == 0 { avg2(t[k], t[k + 1]) } else { avg3(t[k], t[k + 1], t[k + 2]) } },
-            8 => { let k = y + x / 2; if x & 1 == 0 { avg2(l[k], l[k + 1]) } else { avg3(l[k], l[k + 1], l[k + 2]) } },
-            _ => 128,
-        };
-        p[y * 4 + x] = v.clamp(0, 255) as u8;
-    }}
+            };
+            p[y * 4 + x] = v.clamp(0, 255) as u8;
+        }
+    }
     p
 }
 
-fn build_intra16_pred(
-    recon_y: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn intra8_pred_strided(
+    recon: &[u8],
+    base_y: usize,
+    row_stride: usize,
     w: usize,
-    h: usize,
-    mbx: usize,
-    mby: usize,
+    bx: usize,
+    by_unit: usize,
+    mode: u8,
+    has_top: bool,
+    has_left: bool,
+    has_top_left: bool,
+    has_top_right: bool,
+) -> [u8; 64] {
+    let mut t = [128i32; 16];
+    let mut l = [128i32; 8];
+    if has_top && by_unit > 0 {
+        let trow = base_y + (by_unit - 1) * row_stride;
+        for i in 0..16 {
+            let sx = if i >= 8 && !has_top_right {
+                (bx + 7).min(w - 1)
+            } else {
+                (bx + i).min(w - 1)
+            };
+            t[i] = i32::from(recon[trow + sx]);
+        }
+    }
+    if has_left && bx > 0 {
+        for i in 0..8 {
+            l[i] = i32::from(recon[base_y + (by_unit + i) * row_stride + bx - 1]);
+        }
+    }
+    let tl_avail = has_top_left && by_unit > 0 && bx > 0;
+    let corner = if tl_avail {
+        i32::from(recon[base_y + (by_unit - 1) * row_stride + bx - 1])
+    } else {
+        128
+    };
+    let mut ft = t;
+    let mut fl = l;
+    if has_top {
+        ft[0] = if tl_avail {
+            (corner + 2 * t[0] + t[1] + 2) >> 2
+        } else {
+            (3 * t[0] + t[1] + 2) >> 2
+        };
+        for i in 1..15 {
+            ft[i] = (t[i - 1] + 2 * t[i] + t[i + 1] + 2) >> 2;
+        }
+        ft[15] = (t[14] + 3 * t[15] + 2) >> 2;
+    }
+    if has_left {
+        fl[0] = if tl_avail {
+            (corner + 2 * l[0] + l[1] + 2) >> 2
+        } else {
+            (3 * l[0] + l[1] + 2) >> 2
+        };
+        for i in 1..7 {
+            fl[i] = (l[i - 1] + 2 * l[i] + l[i + 1] + 2) >> 2;
+        }
+        fl[7] = (l[6] + 3 * l[7] + 2) >> 2;
+    }
+    let fc = if tl_avail {
+        match (has_top, has_left) {
+            (true, true) => (l[0] + 2 * corner + t[0] + 2) >> 2,
+            (true, false) => (3 * corner + t[0] + 2) >> 2,
+            (false, true) => (3 * corner + l[0] + 2) >> 2,
+            (false, false) => corner,
+        }
+    } else {
+        128
+    };
+    let a2 = |a: i32, b: i32| (a + b + 1) >> 1;
+    let a3 = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+    let mut out = [128u8; 64];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let v = match mode {
+                0 => ft[x],
+                1 => fl[y],
+                2 => match (has_top, has_left) {
+                    (true, true) => (ft[..8].iter().sum::<i32>() + fl.iter().sum::<i32>() + 8) >> 4,
+                    (true, false) => (ft[..8].iter().sum::<i32>() + 4) >> 3,
+                    (false, true) => (fl.iter().sum::<i32>() + 4) >> 3,
+                    (false, false) => 128,
+                },
+                3 => {
+                    if x == 7 && y == 7 {
+                        a3(ft[14], ft[15], ft[15])
+                    } else {
+                        let k = x + y;
+                        a3(ft[k], ft[k + 1], ft[(k + 2).min(15)])
+                    }
+                }
+                4 => {
+                    let k = x as i32 - y as i32;
+                    let at = |n: i32| {
+                        if n == -1 {
+                            fc
+                        } else if n < -1 {
+                            fl[(-n - 2) as usize]
+                        } else {
+                            ft[n as usize]
+                        }
+                    };
+                    a3(at(k - 2), at(k - 1), at(k))
+                }
+                5 => {
+                    let z = 2 * x as i32 - y as i32;
+                    if z >= 0 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            a2(if k == 0 { fc } else { ft[k - 1] }, ft[k])
+                        } else {
+                            a3(if k == 0 { fc } else { ft[k - 1] }, ft[k], ft[k + 1])
+                        }
+                    } else if z == -1 {
+                        a3(fl[0], fc, ft[0])
+                    } else {
+                        let k = (-z - 2) as usize;
+                        a3(if k == 0 { fc } else { fl[k - 1] }, fl[k], fl[(k + 1).min(7)])
+                    }
+                }
+                6 => {
+                    let z = 2 * y as i32 - x as i32;
+                    if z >= 0 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            a2(if k == 0 { fc } else { fl[k - 1] }, fl[k])
+                        } else {
+                            a3(if k == 0 { fc } else { fl[k - 1] }, fl[k], fl[k + 1])
+                        }
+                    } else if z == -1 {
+                        a3(ft[0], fc, fl[0])
+                    } else {
+                        let k = (-z - 2) as usize;
+                        a3(if k == 0 { fc } else { ft[k - 1] }, ft[k], ft[k + 1])
+                    }
+                }
+                7 => {
+                    let k = x + y / 2;
+                    if y & 1 == 0 {
+                        a2(ft[k], ft[k + 1])
+                    } else {
+                        a3(ft[k], ft[k + 1], ft[k + 2])
+                    }
+                }
+                8 => {
+                    let z = x as i32 + 2 * y as i32;
+                    if z < 13 {
+                        let k = (z / 2) as usize;
+                        if z & 1 == 0 {
+                            a2(fl[k], fl[k + 1])
+                        } else {
+                            a3(fl[k], fl[k + 1], fl[k + 2])
+                        }
+                    } else if z == 13 {
+                        a3(fl[6], fl[7], fl[7])
+                    } else {
+                        fl[7]
+                    }
+                }
+                _ => 128,
+            };
+            out[y * 8 + x] = v.clamp(0, 255) as u8;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intra16_pred_strided(
+    recon_y: &[u8],
+    base_y: usize,
+    row_stride: usize,
+    w: usize,
+    bx: usize,
+    by_unit: usize,
     mode: u32,
+    has_top: bool,
+    has_left: bool,
+    has_top_left: bool,
 ) -> [u8; 256] {
-    let bx = mbx * 16;
-    let by = mby * 16;
     let mut pred = [128u8; 256];
     match mode {
         0 => {
-            for dy in 0..16 {
-                for dx in 0..16 {
-                    pred[dy * 16 + dx] = recon_y[(by - 1) * w + (bx + dx).min(w - 1)];
+            if has_top && by_unit > 0 {
+                let trow = base_y + (by_unit - 1) * row_stride;
+                for dy in 0..16 {
+                    for dx in 0..16 {
+                        pred[dy * 16 + dx] = recon_y[trow + (bx + dx).min(w - 1)];
+                    }
                 }
             }
         }
-        3 => return build_intra16_plane_pred(recon_y, w, h, mbx, mby),
         1 => {
-            for dy in 0..16 {
-                let lv = recon_y[(by + dy).min(h - 1) * w + (bx - 1)];
-                for dx in 0..16 {
-                    pred[dy * 16 + dx] = lv;
+            if has_left && bx > 0 {
+                for dy in 0..16 {
+                    let lv = recon_y[base_y + (by_unit + dy) * row_stride + bx - 1];
+                    pred[dy * 16..dy * 16 + 16].fill(lv);
+                }
+            }
+        }
+        3 => {
+            if has_top && has_left && has_top_left && by_unit > 0 && bx > 0 {
+                let pt = |dx: isize| -> i32 {
+                    let cx = (bx as isize + dx).clamp(0, w as isize - 1) as usize;
+                    i32::from(recon_y[base_y + (by_unit - 1) * row_stride + cx])
+                };
+                let pl = |dy: isize| -> i32 {
+                    if dy < 0 {
+                        i32::from(recon_y[base_y + (by_unit - 1) * row_stride + bx - 1])
+                    } else {
+                        i32::from(recon_y[base_y + (by_unit + dy as usize) * row_stride + bx - 1])
+                    }
+                };
+                let mut hh = 0i32;
+                let mut vv = 0i32;
+                for x in 0..8isize {
+                    hh += (x as i32 + 1) * (pt(8 + x) - pt(6 - x));
+                }
+                for y in 0..8isize {
+                    vv += (y as i32 + 1) * (pl(8 + y) - pl(6 - y));
+                }
+                let a = 16 * (pl(15) + pt(15));
+                let b = (5 * hh + 32) >> 6;
+                let c = (5 * vv + 32) >> 6;
+                for dy in 0..16i32 {
+                    for dx in 0..16i32 {
+                        pred[(dy * 16 + dx) as usize] =
+                            ((a + b * (dx - 7) + c * (dy - 7) + 16) >> 5).clamp(0, 255) as u8;
+                    }
                 }
             }
         }
         _ => {
             let mut sum = 0u32;
             let mut cnt = 0u32;
-            if mby > 0 {
+            if has_top && by_unit > 0 {
+                let trow = base_y + (by_unit - 1) * row_stride;
                 for dx in 0..16 {
-                    sum += u32::from(recon_y[(by - 1) * w + (bx + dx).min(w - 1)]);
-                    cnt += 1;
+                    sum += u32::from(recon_y[trow + (bx + dx).min(w - 1)]);
                 }
+                cnt += 16;
             }
-            if mbx > 0 {
+            if has_left && bx > 0 {
                 for dy in 0..16 {
-                    sum += u32::from(recon_y[(by + dy).min(h - 1) * w + (bx - 1)]);
-                    cnt += 1;
+                    sum += u32::from(recon_y[base_y + (by_unit + dy) * row_stride + bx - 1]);
                 }
+                cnt += 16;
             }
-            let dc = if cnt > 0 { ((sum + cnt / 2) / cnt) as u8 } else { 128 };
+            let dc = if cnt == 32 {
+                ((sum + 16) >> 5) as u8
+            } else if cnt == 16 {
+                ((sum + 8) >> 4) as u8
+            } else {
+                128
+            };
             pred.fill(dc);
         }
     }
@@ -6716,91 +6476,4316 @@ fn build_intra16_pred(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_chroma_residual(
-    br: &mut BitReader<'_>,
-    cbp_chroma: u32,
-    qpc: u8,
-    pred_u: &[u8; 64],
-    pred_v: &[u8; 64],
-    out_u: &mut [u8],
-    out_v: &mut [u8],
-    nz_u: &mut [u8],
-    nz_v: &mut [u8],
+fn chroma8_pred_strided(
+    recon: &[u8],
+    base_y: usize,
+    row_stride: usize,
     cw: usize,
-    ch: usize,
-    mb_w: usize,
-    mbx: usize,
-    mby: usize,
-) -> Result<(), String> {
-    let mut u_dc = [0i32; 4];
-    let mut v_dc = [0i32; 4];
-    if cbp_chroma >= 1 {
-        read_cavlc_block(br, -1, &mut u_dc)?;
-        read_cavlc_block(br, -1, &mut v_dc)?;
-    }
-    let dq_u_dc = dequantize_chroma_dc_2x2(&u_dc, qpc);
-    let dq_v_dc = dequantize_chroma_dc_2x2(&v_dc, qpc);
-
-    let w2 = mb_w * 2;
-    let mut u_ac_dq = [[0i32; 16]; 4];
-    let mut v_ac_dq = [[0i32; 16]; 4];
-    if cbp_chroma == 2 {
-        for by4 in 0..2 {
-            for bx4 in 0..2 {
-                let cx2 = mbx * 2 + bx4;
-                let cy2 = mby * 2 + by4;
-                let nc = compute_nc(nz_u, w2, cx2, cy2);
-                let mut zz = [0i32; 15];
-                let tc = read_cavlc_block(br, nc, &mut zz)?;
-                nz_u[cy2 * w2 + cx2] = tc as u8;
-                let mut q = [0i32; 16];
-                for z in 1..16 {
-                    q[ZIGZAG_4X4[z]] = zz[z - 1];
+    bx: usize,
+    by_unit: usize,
+    mode: u32,
+    has_top: bool,
+    has_left: bool,
+    has_top_left: bool,
+) -> [u8; 64] {
+    let mut pred = [128u8; 64];
+    match mode {
+        1 => {
+            if has_left && bx > 0 {
+                for y in 0..8 {
+                    let lv = recon[base_y + (by_unit + y) * row_stride + bx - 1];
+                    pred[y * 8..y * 8 + 8].fill(lv);
                 }
-                u_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
             }
         }
-        for by4 in 0..2 {
-            for bx4 in 0..2 {
-                let cx2 = mbx * 2 + bx4;
-                let cy2 = mby * 2 + by4;
-                let nc = compute_nc(nz_v, w2, cx2, cy2);
-                let mut zz = [0i32; 15];
-                let tc = read_cavlc_block(br, nc, &mut zz)?;
-                nz_v[cy2 * w2 + cx2] = tc as u8;
-                let mut q = [0i32; 16];
-                for z in 1..16 {
-                    q[ZIGZAG_4X4[z]] = zz[z - 1];
+        2 => {
+            if has_top && by_unit > 0 {
+                let trow = base_y + (by_unit - 1) * row_stride;
+                for y in 0..8 {
+                    for x in 0..8 {
+                        pred[y * 8 + x] = recon[trow + (bx + x).min(cw - 1)];
+                    }
                 }
-                v_ac_dq[by4 * 2 + bx4] = dequantize_4x4(&q, qpc);
             }
         }
-    }
-
-    let bx = mbx * 8;
-    let by = mby * 8;
-    for by4 in 0..2 {
-        for bx4 in 0..2 {
-            let bidx = by4 * 2 + bx4;
-            let mut du = u_ac_dq[bidx];
-            du[0] = dq_u_dc[bidx];
-            let iu = inverse_dct_4x4(&du);
-            let mut dv = v_ac_dq[bidx];
-            dv[0] = dq_v_dc[bidx];
-            let iv = inverse_dct_4x4(&dv);
+        3 => {
+            if has_top && has_left && has_top_left && by_unit > 0 && bx > 0 {
+                let pt = |dx: isize| -> i32 {
+                    let cx = (bx as isize + dx).clamp(0, cw as isize - 1) as usize;
+                    i32::from(recon[base_y + (by_unit - 1) * row_stride + cx])
+                };
+                let pl = |dy: isize| -> i32 {
+                    if dy < 0 {
+                        i32::from(recon[base_y + (by_unit - 1) * row_stride + bx - 1])
+                    } else {
+                        i32::from(recon[base_y + (by_unit + dy as usize) * row_stride + bx - 1])
+                    }
+                };
+                let mut hh = 0i32;
+                let mut vv = 0i32;
+                for i in 0..4isize {
+                    hh += (i as i32 + 1) * (pt(4 + i) - pt(2 - i));
+                    vv += (i as i32 + 1) * (pl(4 + i) - pl(2 - i));
+                }
+                let a = 16 * (pl(7) + pt(7));
+                let b = (17 * hh + 16) >> 5;
+                let c = (17 * vv + 16) >> 5;
+                for y in 0..8i32 {
+                    for x in 0..8i32 {
+                        pred[(y * 8 + x) as usize] =
+                            ((a + b * (x - 3) + c * (y - 3) + 16) >> 5).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut top0 = 0u32;
+            let mut top1 = 0u32;
+            let t_ok = has_top && by_unit > 0;
+            let l_ok = has_left && bx > 0;
+            if t_ok {
+                let trow = base_y + (by_unit - 1) * row_stride;
+                for dx in 0..4 {
+                    top0 += u32::from(recon[trow + (bx + dx).min(cw - 1)]);
+                    top1 += u32::from(recon[trow + (bx + 4 + dx).min(cw - 1)]);
+                }
+            }
+            let mut left0 = 0u32;
+            let mut left1 = 0u32;
+            if l_ok {
+                for dy in 0..4 {
+                    left0 += u32::from(recon[base_y + (by_unit + dy) * row_stride + bx - 1]);
+                    left1 += u32::from(recon[base_y + (by_unit + 4 + dy) * row_stride + bx - 1]);
+                }
+            }
+            let dc00 = match (t_ok, l_ok) {
+                (true, true) => ((top0 + left0 + 4) >> 3) as u8,
+                (true, false) => ((top0 + 2) >> 2) as u8,
+                (false, true) => ((left0 + 2) >> 2) as u8,
+                (false, false) => 128,
+            };
+            let dc10 = if t_ok {
+                ((top1 + 2) >> 2) as u8
+            } else if l_ok {
+                ((left0 + 2) >> 2) as u8
+            } else {
+                128
+            };
+            let dc01 = if l_ok {
+                ((left1 + 2) >> 2) as u8
+            } else if t_ok {
+                ((top0 + 2) >> 2) as u8
+            } else {
+                128
+            };
+            let dc11 = match (t_ok, l_ok) {
+                (true, true) => ((top1 + left1 + 4) >> 3) as u8,
+                (true, false) => ((top1 + 2) >> 2) as u8,
+                (false, true) => ((left1 + 2) >> 2) as u8,
+                (false, false) => 128,
+            };
             for dy in 0..4 {
                 for dx in 0..4 {
-                    let px = (bx + bx4 * 4 + dx).min(cw - 1);
-                    let py = (by + by4 * 4 + dy).min(ch - 1);
-                    let pu = i32::from(pred_u[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                    let pv = i32::from(pred_v[(by4 * 4 + dy) * 8 + (bx4 * 4 + dx)]);
-                    out_u[py * cw + px] = (pu + iu[dy * 4 + dx]).clamp(0, 255) as u8;
-                    out_v[py * cw + px] = (pv + iv[dy * 4 + dx]).clamp(0, 255) as u8;
+                    pred[dy * 8 + dx] = dc00;
+                    pred[dy * 8 + 4 + dx] = dc10;
+                    pred[(4 + dy) * 8 + dx] = dc01;
+                    pred[(4 + dy) * 8 + 4 + dx] = dc11;
                 }
             }
         }
     }
+    pred
+}
+
+#[derive(Clone, Default)]
+struct MbSlot {
+    decoded: bool,
+    slice_id: u32,
+    is_field: bool,
+    is_intra: bool,
+    is_ipcm: bool,
+    is_i4x4: bool,
+    is_skipped: bool,
+    is_direct: bool,
+    transform_8x8: bool,
+    chroma_pred_mode: u8,
+    qp: u8,
+    cbp_luma: u8,
+    cbp_chroma: u8,
+    cbf_luma_dc: u8,
+    cbf_chroma_dc: [u8; 2],
+    cbf_luma_4x4: [u8; 16],
+    nz_luma: [u8; 16],
+    intra4_mode: [u8; 16],
+    cbf_chroma_ac: [[u8; 4]; 2],
+    nz_chroma: [[u8; 4]; 2],
+    ref_l0: [i8; 16],
+    ref_id_l0: [i32; 16],
+    mv_l0: [(i32, i32); 16],
+    mvd_l0: [(i32, i32); 16],
+    ref_l1: [i8; 16],
+    ref_id_l1: [i32; 16],
+    mv_l1: [(i32, i32); 16],
+    mvd_l1: [(i32, i32); 16],
+    deblock_idc: u32,
+    alpha_off: i32,
+    beta_off: i32,
+    chroma_qp_off_u: i32,
+    chroma_qp_off_v: i32,
+}
+
+impl MbSlot {
+    fn fresh() -> Self {
+        Self {
+            intra4_mode: [2u8; 16],
+            ref_l0: [-1i8; 16],
+            ref_id_l0: [-1i32; 16],
+            ref_l1: [-1i8; 16],
+            ref_id_l1: [-1i32; 16],
+            ..Self::default()
+        }
+    }
+}
+
+struct PicWorkBuf {
+    mb_w: usize,
+    mb_h: usize,
+    coded_w: usize,
+    coded_h: usize,
+    mbaff: bool,
+    field_pic: bool,
+    bottom_field: bool,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    mbs: Vec<MbSlot>,
+}
+
+impl PicWorkBuf {
+    fn new(
+        mb_w: usize,
+        slice_mb_h: usize,
+        coded_w: usize,
+        coded_h: usize,
+        mbaff: bool,
+        field_pic: bool,
+        bottom_field: bool,
+    ) -> Self {
+        let total = mb_w * slice_mb_h;
+        Self {
+            mb_w,
+            mb_h: slice_mb_h,
+            coded_w,
+            coded_h,
+            mbaff,
+            field_pic,
+            bottom_field,
+            y: vec![128u8; coded_w * coded_h],
+            u: vec![128u8; (coded_w / 2) * (coded_h / 2)],
+            v: vec![128u8; (coded_w / 2) * (coded_h / 2)],
+            mbs: vec![MbSlot::fresh(); total],
+        }
+    }
+
+    #[inline]
+    fn mb_coords(&self, mb_addr: usize) -> (usize, usize, usize, bool) {
+        if self.mbaff {
+            let pair = mb_addr / 2;
+            let bot = mb_addr & 1;
+            let px = pair % self.mb_w;
+            let py = pair / self.mb_w;
+            (px, py, bot, self.mbs[2 * pair].is_field)
+        } else {
+            (mb_addr % self.mb_w, mb_addr / self.mb_w, 0, self.field_pic)
+        }
+    }
+
+    /// Return `(base_y_offset_luma, row_stride_luma, h_units_luma, base_y_chroma, row_stride_chroma, h_units_chroma, bx_luma, by_unit_luma, bx_chroma, by_unit_chroma)`.
+    fn mb_plane_geom(&self, mb_addr: usize) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+        let cw = self.coded_w / 2;
+        if self.field_pic {
+            let mbx = mb_addr % self.mb_w;
+            let mby = mb_addr / self.mb_w;
+            let par = usize::from(self.bottom_field);
+            (
+                par * self.coded_w,
+                2 * self.coded_w,
+                self.coded_h / 2,
+                par * cw,
+                2 * cw,
+                self.coded_h / 4,
+                mbx * 16,
+                mby * 16,
+                mbx * 8,
+                mby * 8,
+            )
+        } else if self.mbaff {
+            let (px, py, bot, is_field) = self.mb_coords(mb_addr);
+            if is_field {
+                (
+                    bot * self.coded_w,
+                    2 * self.coded_w,
+                    self.coded_h / 2,
+                    bot * cw,
+                    2 * cw,
+                    self.coded_h / 4,
+                    px * 16,
+                    py * 16,
+                    px * 8,
+                    py * 8,
+                )
+            } else {
+                (
+                    0,
+                    self.coded_w,
+                    self.coded_h,
+                    0,
+                    cw,
+                    self.coded_h / 2,
+                    px * 16,
+                    py * 32 + bot * 16,
+                    px * 8,
+                    py * 16 + bot * 8,
+                )
+            }
+        } else {
+            let mbx = mb_addr % self.mb_w;
+            let mby = mb_addr / self.mb_w;
+            (
+                0,
+                self.coded_w,
+                self.coded_h,
+                0,
+                cw,
+                self.coded_h / 2,
+                mbx * 16,
+                mby * 16,
+                mbx * 8,
+                mby * 8,
+            )
+        }
+    }
+
+    fn same_slice(&self, mb_addr: usize, cand: usize) -> bool {
+        cand < self.mbs.len()
+            && self.mbs[cand].decoded
+            && self.mbs[cand].slice_id == self.mbs[mb_addr].slice_id
+    }
+
+    /// ITU-T H.264 Table 6-3 macroblock-level left neighbor `mbAddrA`.
+    fn mb_neighbor_a(&self, mb_addr: usize, curr_field: bool) -> Option<usize> {
+        if !self.mbaff {
+            let mbx = mb_addr % self.mb_w;
+            if mbx == 0 {
+                return None;
+            }
+            let cand = mb_addr - 1;
+            return self.same_slice(mb_addr, cand).then_some(cand);
+        }
+        let pair = mb_addr / 2;
+        let bot = mb_addr & 1;
+        let px = pair % self.mb_w;
+        if px == 0 {
+            return None;
+        }
+        let left_pair = pair - 1;
+        let left_top = 2 * left_pair;
+        if !self.same_slice(mb_addr, left_top) {
+            return None;
+        }
+        let left_field = self.mbs[left_top].is_field;
+        let cand = if curr_field == left_field {
+            2 * left_pair + bot
+        } else {
+            2 * left_pair
+        };
+        self.same_slice(mb_addr, cand).then_some(cand)
+    }
+
+    /// ITU-T H.264 Table 6-3 macroblock-level top neighbor `mbAddrB`.
+    fn mb_neighbor_b(&self, mb_addr: usize, curr_field: bool) -> Option<usize> {
+        if !self.mbaff {
+            if mb_addr < self.mb_w {
+                return None;
+            }
+            let cand = mb_addr - self.mb_w;
+            return self.same_slice(mb_addr, cand).then_some(cand);
+        }
+        let pair = mb_addr / 2;
+        let bot = mb_addr & 1;
+        let py = pair / self.mb_w;
+        if !curr_field && bot == 1 {
+            let cand = 2 * pair;
+            return self.same_slice(mb_addr, cand).then_some(cand);
+        }
+        if py == 0 {
+            return None;
+        }
+        let top_pair = pair - self.mb_w;
+        let top_top = 2 * top_pair;
+        if !self.same_slice(mb_addr, top_top) {
+            return None;
+        }
+        let top_field = self.mbs[top_top].is_field;
+        let cand = if curr_field && top_field {
+            2 * top_pair + bot
+        } else {
+            2 * top_pair + 1
+        };
+        self.same_slice(mb_addr, cand).then_some(cand)
+    }
+
+    /// Locate `(mb_addr, bx4, by4)` covering frame coordinates `(fx, fy)` in coded frame pixels.
+    fn locate_luma_pixel(&self, mb_ref: usize, fx: isize, fy: isize) -> Option<(usize, usize, usize)> {
+        if fx < 0 || fy < 0 || fx >= self.coded_w as isize {
+            return None;
+        }
+        let ux = fx as usize;
+        let uy = fy as usize;
+        if !self.mbaff {
+            let max_h = self.mb_h * 16;
+            if uy >= max_h {
+                return None;
+            }
+            let cand = (uy / 16) * self.mb_w + (ux / 16);
+            if cand != mb_ref && !self.same_slice(mb_ref, cand) {
+                return None;
+            }
+            return Some((cand, (ux % 16) / 4, (uy % 16) / 4));
+        }
+        let pair_h = self.mb_h / 2;
+        if uy >= pair_h * 32 {
+            return None;
+        }
+        let px = ux / 16;
+        let py = uy / 32;
+        let y_in_pair = uy % 32;
+        let pair = py * self.mb_w + px;
+        let is_f = self.mbs[2 * pair].is_field;
+        let (cand, local_y) = if is_f {
+            (2 * pair + (y_in_pair & 1), y_in_pair / 2)
+        } else if y_in_pair < 16 {
+            (2 * pair, y_in_pair)
+        } else {
+            (2 * pair + 1, y_in_pair - 16)
+        };
+        if cand != mb_ref && !self.same_slice(mb_ref, cand) {
+            return None;
+        }
+        Some((cand, (ux % 16) / 4, local_y / 4))
+    }
+
+    /// Return `(fx, fy, row_step)` for the top-left pixel of 4x4 luma sub-block `(bx4, by4)` in `mb_addr`.
+    fn luma_subblock_origin(&self, mb_addr: usize, bx4: usize, by4: usize) -> (isize, isize, isize) {
+        if !self.mbaff {
+            let mbx = mb_addr % self.mb_w;
+            let mby = mb_addr / self.mb_w;
+            return ((mbx * 16 + bx4 * 4) as isize, (mby * 16 + by4 * 4) as isize, 1);
+        }
+        let (px, py, bot, is_f) = self.mb_coords(mb_addr);
+        let fx = (px * 16 + bx4 * 4) as isize;
+        let fy = if is_f {
+            (py * 32 + 2 * (by4 * 4) + bot) as isize
+        } else {
+            (py * 32 + bot * 16 + by4 * 4) as isize
+        };
+        (fx, fy, if is_f { 2 } else { 1 })
+    }
+
+    /// Return `(left_subblock, top_subblock, top_right_subblock, top_left_subblock)` for a partition `(bx4, by4, pw4, ph4)`.
+    fn luma_neighbors(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        pw4: usize,
+    ) -> (
+        Option<(usize, usize, usize)>,
+        Option<(usize, usize, usize)>,
+        Option<(usize, usize, usize)>,
+        Option<(usize, usize, usize)>,
+    ) {
+        let (fx, fy, step) = self.luma_subblock_origin(mb_addr, bx4, by4);
+        let a = self.locate_luma_pixel(mb_addr, fx - 1, fy);
+        let b = self.locate_luma_pixel(mb_addr, fx, fy - step);
+        let tl = self.locate_luma_pixel(mb_addr, fx - 1, fy - step);
+        let tr_raw = self.locate_luma_pixel(mb_addr, fx + (pw4 * 4) as isize, fy - step);
+        let tr = tr_raw.filter(|&(cand, cbx, cby)| {
+            if cand != mb_addr {
+                self.mbs[cand].decoded
+            } else {
+                let z_cur = LUMA_4X4_ZORDER
+                    .iter()
+                    .position(|&p| p == (bx4, by4))
+                    .unwrap_or(0);
+                let z_tr = LUMA_4X4_ZORDER
+                    .iter()
+                    .position(|&p| p == (cbx, cby))
+                    .unwrap_or(16);
+                z_tr < z_cur
+            }
+        });
+        (a, b, tr, tl)
+    }
+
+    fn chroma_neighbors(
+        &self,
+        mb_addr: usize,
+        cx2: usize,
+        cy2: usize,
+    ) -> (Option<(usize, usize, usize)>, Option<(usize, usize, usize)>) {
+        let (a, b, _, _) = self.luma_neighbors(mb_addr, cx2 * 2, cy2 * 2, 2);
+        (
+            a.map(|(m, x, y)| (m, x / 2, y / 2)),
+            b.map(|(m, x, y)| (m, x / 2, y / 2)),
+        )
+    }
+
+    fn map_ref_mv_to_curr(
+        &self,
+        curr_field: bool,
+        nb_addr: usize,
+        nb_blk: usize,
+        list: usize,
+    ) -> (i8, (i32, i32)) {
+        let nb = &self.mbs[nb_addr];
+        if nb.is_intra {
+            return (-1, (0, 0));
+        }
+        let (raw_ref, raw_mv) = if list == 0 {
+            (nb.ref_l0[nb_blk], nb.mv_l0[nb_blk])
+        } else {
+            (nb.ref_l1[nb_blk], nb.mv_l1[nb_blk])
+        };
+        if raw_ref < 0 {
+            return (-1, (0, 0));
+        }
+        if !self.mbaff || curr_field == nb.is_field {
+            (raw_ref, raw_mv)
+        } else if !curr_field && nb.is_field {
+            (raw_ref >> 1, (raw_mv.0, raw_mv.1 * 2))
+        } else {
+            (raw_ref << 1, (raw_mv.0, raw_mv.1 / 2))
+        }
+    }
+
+    /// ITU-T H.264 §8.4.1.3 motion vector prediction for partition `(bx4, by4, pw4, ph4)`.
+    fn predict_mv(
+        &self,
+        mb_addr: usize,
+        bx4: usize,
+        by4: usize,
+        pw4: usize,
+        ph4: usize,
+        list: usize,
+        target_ref: i8,
+        is_p_skip: bool,
+    ) -> (i32, i32) {
+        let curr_field = self.mb_coords(mb_addr).3;
+        let (na, nb, ntr, ntl) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
+        let nc = ntr.or(ntl);
+
+        let get = |opt: Option<(usize, usize, usize)>| -> Option<(i8, (i32, i32))> {
+            let (m, x, y) = opt?;
+            Some(self.map_ref_mv_to_curr(curr_field, m, y * 4 + x, list))
+        };
+        let va = get(na);
+        let vb = get(nb);
+        let vc = get(nc);
+
+        if is_p_skip {
+            if na.is_none()
+                || nb.is_none()
+                || va.is_some_and(|(r, mv)| r == 0 && mv == (0, 0))
+                || vb.is_some_and(|(r, mv)| r == 0 && mv == (0, 0))
+            {
+                return (0, 0);
+            }
+        }
+
+        let (ra, mva) = va.unwrap_or((-1, (0, 0)));
+        let (rb, mvb) = vb.unwrap_or((-1, (0, 0)));
+        let (rc, mvc) = vc.unwrap_or((-1, (0, 0)));
+
+        match (pw4, ph4) {
+            (4, 2) if by4 == 0 && rb == target_ref => return mvb,
+            (4, 2) if by4 == 2 && ra == target_ref => return mva,
+            (2, 4) if bx4 == 0 && ra == target_ref => return mva,
+            (2, 4) if bx4 == 2 && rc == target_ref => return mvc,
+            _ => {}
+        }
+
+        if nb.is_none() && nc.is_none() && na.is_some() {
+            return mva;
+        }
+        let match_cnt =
+            usize::from(ra == target_ref) + usize::from(rb == target_ref) + usize::from(rc == target_ref);
+        if match_cnt == 1 {
+            if ra == target_ref {
+                return mva;
+            }
+            if rb == target_ref {
+                return mvb;
+            }
+            return mvc;
+        }
+        (
+            median3(mva.0, mvb.0, mvc.0),
+            median3(mva.1, mvb.1, mvc.1),
+        )
+    }
+
+    /// ITU-T H.264 §9.3.3.1.1.7 `amvd` neighbor sum for CABAC MVD context selection.
+    fn cabac_amvd(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, comp: usize, list: usize) -> u32 {
+        let curr_field = self.mb_coords(mb_addr).3;
+        let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
+        let mut sum = 0u32;
+        for opt in [na, nb] {
+            let Some((m, x, y)) = opt else { continue };
+            let slot = &self.mbs[m];
+            if slot.is_intra || slot.is_skipped || slot.is_direct {
+                continue;
+            }
+            let blk = y * 4 + x;
+            let r = if list == 0 { slot.ref_l0[blk] } else { slot.ref_l1[blk] };
+            if r < 0 {
+                continue;
+            }
+            let mvd = if list == 0 { slot.mvd_l0[blk] } else { slot.mvd_l1[blk] };
+            let raw = if comp == 0 { mvd.0.abs() } else { mvd.1.abs() };
+            let scaled = if comp == 1 && self.mbaff && curr_field != slot.is_field {
+                if !curr_field && slot.is_field {
+                    raw * 2
+                } else {
+                    raw / 2
+                }
+            } else {
+                raw
+            };
+            sum += scaled as u32;
+        }
+        sum
+    }
+
+    /// Compute CAVLC `nC` for 4x4 luma (`is_chroma == None`) or 2x2 chroma (`Some(plane)`).
+    fn compute_nc_block(&self, mb_addr: usize, bx: usize, by: usize, chroma_plane: Option<usize>, constrained_intra: bool, curr_intra: bool) -> i32 {
+        let allow = |cand: usize| -> bool {
+            !(curr_intra && constrained_intra && !self.mbs[cand].is_intra)
+        };
+        if let Some(pl) = chroma_plane {
+            let (na, nb) = self.chroma_neighbors(mb_addr, bx, by);
+            let va = na.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
+            let vb = nb.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_chroma[pl][y * 2 + x]));
+            match (va, vb) {
+                (Some(a), Some(b)) => (a + b + 1) >> 1,
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            }
+        } else {
+            let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx, by, 1);
+            let va = na.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
+            let vb = nb.filter(|&(m, _, _)| allow(m)).map(|(m, x, y)| i32::from(self.mbs[m].nz_luma[y * 4 + x]));
+            match (va, vb) {
+                (Some(a), Some(b)) => (a + b + 1) >> 1,
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => 0,
+            }
+        }
+    }
+
+    /// ITU-T H.264 §8.4.1.2 Spatial & Temporal B-Direct derivation for one 8x8 quadrant `sub8 in 0..4`.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_b_direct_sub8(
+        &self,
+        mb_addr: usize,
+        sub8: usize,
+        direct_spatial: bool,
+        direct_8x8_inference: bool,
+        curr_poc: i32,
+        ref_l0: &[usize],
+        ref_l1: &[usize],
+        dpb: &[RefPic],
+    ) -> [(i8, (i32, i32), i8, (i32, i32)); 4] {
+        let curr_field = self.mb_coords(mb_addr).3;
+        let sx4 = (sub8 % 2) * 2;
+        let sy4 = (sub8 / 2) * 2;
+        let col_pic = ref_l1.first().and_then(|&idx| dpb.get(idx));
+        let w4 = self.mb_w * 4;
+
+        let col_sub_at = |dx: usize, dy: usize| -> Option<ColSubBlock> {
+            let cp = col_pic?;
+            let (bx4, by4) = if direct_8x8_inference {
+                ((sub8 % 2) * 3, (sub8 / 2) * 3)
+            } else {
+                (sx4 + dx, sy4 + dy)
+            };
+            let (fx, fy, _) = self.luma_subblock_origin(mb_addr, bx4, by4);
+            let gx = (fx as usize / 4).min(w4.saturating_sub(1));
+            let gy = (fy as usize / 4).min((self.coded_h / 4).saturating_sub(1));
+            cp.col_grid.get(gy * w4 + gx).copied()
+        };
+
+        if direct_spatial {
+            let (na, nb, ntr, ntl) = self.luma_neighbors(mb_addr, 0, 0, 4);
+            let nc = ntr.or(ntl);
+            let min_pos_ref = |list: usize| -> i8 {
+                let mut best: i8 = -1;
+                for opt in [na, nb, nc] {
+                    if let Some((m, x, y)) = opt {
+                        let (r, _) = self.map_ref_mv_to_curr(curr_field, m, y * 4 + x, list);
+                        if r >= 0 && (best < 0 || r < best) {
+                            best = r;
+                        }
+                    }
+                }
+                best
+            };
+            let mut r0 = min_pos_ref(0);
+            let mut r1 = min_pos_ref(1);
+            if r0 < 0 && r1 < 0 {
+                return [(0, (0, 0), 0, (0, 0)); 4];
+            }
+            let mvp0 = if r0 >= 0 {
+                self.predict_mv(mb_addr, 0, 0, 4, 4, 0, r0, false)
+            } else {
+                (0, 0)
+            };
+            let mvp1 = if r1 >= 0 {
+                self.predict_mv(mb_addr, 0, 0, 4, 4, 1, r1, false)
+            } else {
+                (0, 0)
+            };
+            let col_is_short_term = col_pic.is_some_and(|p| p.long_term_idx.is_none());
+            let mut out = [(r0, mvp0, r1, mvp1); 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let mut mv0 = mvp0;
+                    let mut mv1 = mvp1;
+                    if col_is_short_term && (r0 == 0 || r1 == 0) {
+                        if let Some(cs) = col_sub_at(dx, dy) {
+                            if !cs.is_intra {
+                                let (cr, cmv) = if cs.ref_idx_l0 >= 0 {
+                                    (cs.ref_idx_l0, cs.mv_l0)
+                                } else {
+                                    (cs.ref_idx_l1, cs.mv_l1)
+                                };
+                                let col_zero = cr == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+                                if col_zero {
+                                    if r0 == 0 {
+                                        mv0 = (0, 0);
+                                    }
+                                    if r1 == 0 {
+                                        mv1 = (0, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if r0 < 0 {
+                        r0 = -1;
+                        mv0 = (0, 0);
+                    }
+                    if r1 < 0 {
+                        r1 = -1;
+                        mv1 = (0, 0);
+                    }
+                    out[dy * 2 + dx] = (r0, mv0, r1, mv1);
+                }
+            }
+            return out;
+        }
+
+        // Temporal B-Direct (§8.4.1.2.3)
+        let mut out = [(0i8, (0, 0), 0i8, (0, 0)); 4];
+        let poc1 = col_pic.map_or(curr_poc, |p| p.poc);
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let mut r0 = 0i8;
+                let mut col_mv = (0i32, 0i32);
+                let mut poc0 = curr_poc;
+                if let Some(cs) = col_sub_at(dx, dy) {
+                    if !cs.is_intra {
+                        let (cid, cmv) = if cs.ref_idx_l0 >= 0 {
+                            (cs.ref_id_l0, cs.mv_l0)
+                        } else {
+                            (cs.ref_id_l1, cs.mv_l1)
+                        };
+                        col_mv = (i32::from(cmv.0), i32::from(cmv.1));
+                        if let Some(pos) = ref_l0
+                            .iter()
+                            .position(|&di| dpb.get(di).is_some_and(|p| p.pic_id == cid))
+                        {
+                            r0 = pos as i8;
+                        }
+                    }
+                }
+                if let Some(&di0) = ref_l0.get(r0.max(0) as usize) {
+                    if let Some(p0) = dpb.get(di0) {
+                        poc0 = p0.poc;
+                    }
+                }
+                let td = (poc1 - poc0).clamp(-128, 127);
+                let (mv0, mv1) = if td == 0
+                    || ref_l0
+                        .get(r0.max(0) as usize)
+                        .and_then(|&di| dpb.get(di))
+                        .is_some_and(|p| p.long_term_idx.is_some())
+                {
+                    (col_mv, (0, 0))
+                } else {
+                    let tb = (curr_poc - poc0).clamp(-128, 127);
+                    let tx = (16384 + (td.abs() >> 1)) / td;
+                    let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+                    let m0 = ((dsf * col_mv.0 + 128) >> 8, (dsf * col_mv.1 + 128) >> 8);
+                    (m0, (m0.0 - col_mv.0, m0.1 - col_mv.1))
+                };
+                out[dy * 2 + dx] = (r0, mv0, 0, mv1);
+            }
+        }
+        out
+    }
+
+    fn cabac_cbp_luma_cond(&self, mb_addr: usize, blk8: usize, cur_cbp_luma: u8) -> (u8, u8) {
+        let bx4 = (blk8 & 1) * 2;
+        let by4 = (blk8 >> 1) * 2;
+        let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, 2);
+        let term = |opt: Option<(usize, usize, usize)>| -> u8 {
+            let Some((m, x, y)) = opt else { return 0 };
+            if m == mb_addr {
+                let nblk8 = (y / 2) * 2 + (x / 2);
+                u8::from(((cur_cbp_luma >> nblk8) & 1) == 0)
+            } else {
+                let slot = &self.mbs[m];
+                if slot.is_ipcm {
+                    0
+                } else if slot.is_skipped {
+                    1
+                } else {
+                    let nblk8 = (y / 2) * 2 + (x / 2);
+                    u8::from(((slot.cbp_luma >> nblk8) & 1) == 0)
+                }
+            }
+        };
+        (term(na), term(nb))
+    }
+
+    fn cabac_cbp_chroma_cond(&self, mb_addr: usize, curr_field: bool) -> (u8, u8) {
+        let term = |opt: Option<usize>| -> u8 {
+            let Some(m) = opt else { return 0 };
+            let slot = &self.mbs[m];
+            if slot.is_ipcm {
+                2
+            } else if slot.is_skipped {
+                0
+            } else {
+                slot.cbp_chroma
+            }
+        };
+        (
+            term(self.mb_neighbor_a(mb_addr, curr_field)),
+            term(self.mb_neighbor_b(mb_addr, curr_field)),
+        )
+    }
+
+    fn cabac_cbf_mb_cond(&self, mb_addr: usize, curr_field: bool, curr_intra: bool, constrained: bool, cat: usize, plane: usize) -> (u8, u8) {
+        let unavail = u8::from(curr_intra);
+        let term = |opt: Option<usize>| -> u8 {
+            let Some(m) = opt else { return unavail };
+            let slot = &self.mbs[m];
+            if curr_intra && constrained && !slot.is_intra {
+                return 1;
+            }
+            if slot.is_ipcm {
+                return 1;
+            }
+            if slot.is_skipped {
+                return 0;
+            }
+            if cat == 0 {
+                slot.cbf_luma_dc
+            } else {
+                slot.cbf_chroma_dc[plane]
+            }
+        };
+        (
+            term(self.mb_neighbor_a(mb_addr, curr_field)),
+            term(self.mb_neighbor_b(mb_addr, curr_field)),
+        )
+    }
+
+    fn cabac_cbf_luma_cond(&self, mb_addr: usize, bx4: usize, by4: usize, curr_intra: bool, constrained: bool) -> (u8, u8) {
+        let unavail = u8::from(curr_intra);
+        let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, 1);
+        let term = |opt: Option<(usize, usize, usize)>| -> u8 {
+            let Some((m, x, y)) = opt else { return unavail };
+            let slot = &self.mbs[m];
+            if m != mb_addr && curr_intra && constrained && !slot.is_intra {
+                return 1;
+            }
+            if slot.is_ipcm {
+                1
+            } else if slot.is_skipped {
+                0
+            } else {
+                slot.cbf_luma_4x4[y * 4 + x]
+            }
+        };
+        (term(na), term(nb))
+    }
+
+    fn cabac_cbf_chroma_ac_cond(&self, mb_addr: usize, plane: usize, cx2: usize, cy2: usize, curr_intra: bool, constrained: bool) -> (u8, u8) {
+        let unavail = u8::from(curr_intra);
+        let (na, nb) = self.chroma_neighbors(mb_addr, cx2, cy2);
+        let term = |opt: Option<(usize, usize, usize)>| -> u8 {
+            let Some((m, x, y)) = opt else { return unavail };
+            let slot = &self.mbs[m];
+            if m != mb_addr && curr_intra && constrained && !slot.is_intra {
+                return 1;
+            }
+            if slot.is_ipcm {
+                1
+            } else if slot.is_skipped {
+                0
+            } else {
+                slot.cbf_chroma_ac[plane][y * 2 + x]
+            }
+        };
+        (term(na), term(nb))
+    }
+
+    fn cabac_ref_idx_cond(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, list: usize) -> (bool, bool) {
+        let curr_field = self.mb_coords(mb_addr).3;
+        let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
+        let term = |opt: Option<(usize, usize, usize)>| -> bool {
+            let Some((m, x, y)) = opt else { return false };
+            let slot = &self.mbs[m];
+            if m != mb_addr && (slot.is_intra || slot.is_skipped || slot.is_direct) {
+                return false;
+            }
+            let blk = y * 4 + x;
+            let raw = if list == 0 { slot.ref_l0[blk] } else { slot.ref_l1[blk] };
+            if raw < 0 {
+                return false;
+            }
+            if self.mbaff && !curr_field && slot.is_field {
+                raw > 1
+            } else {
+                raw > 0
+            }
+        };
+        (term(na), term(nb))
+    }
+
+    fn intra_avail_flags(&self, mb_addr: usize, bx4: usize, by4: usize, pw4: usize, constrained: bool) -> (bool, bool, bool, bool) {
+        let (na, nb, ntr, ntl) = self.luma_neighbors(mb_addr, bx4, by4, pw4);
+        let ok = |opt: Option<(usize, usize, usize)>| -> bool {
+            opt.is_some_and(|(m, _, _)| m == mb_addr || !constrained || self.mbs[m].is_intra)
+        };
+        (ok(nb), ok(na), ok(ntl), ok(ntr))
+    }
+
+    fn mb_intra_avail_flags(&self, mb_addr: usize, curr_field: bool, constrained: bool) -> (bool, bool, bool) {
+        let (na, nb, _, ntl) = self.luma_neighbors(mb_addr, 0, 0, 4);
+        let _ = curr_field;
+        let ok = |opt: Option<(usize, usize, usize)>| -> bool {
+            opt.is_some_and(|(m, _, _)| !constrained || self.mbs[m].is_intra)
+        };
+        (ok(nb), ok(na), ok(ntl))
+    }
+
+    fn predicted_intra4_mode(&self, mb_addr: usize, bx4: usize, by4: usize, constrained: bool) -> u8 {
+        let (na, nb, _, _) = self.luma_neighbors(mb_addr, bx4, by4, 1);
+        let allow = |m: usize| -> bool { m == mb_addr || !constrained || self.mbs[m].is_intra };
+        let Some((ma, xa, ya)) = na.filter(|&(m, _, _)| allow(m)) else {
+            return 2;
+        };
+        let Some((mb_b, xb, yb)) = nb.filter(|&(m, _, _)| allow(m)) else {
+            return 2;
+        };
+        let mode_a = if self.mbs[ma].is_intra && self.mbs[ma].is_i4x4 {
+            self.mbs[ma].intra4_mode[ya * 4 + xa]
+        } else {
+            2
+        };
+        let mode_b = if self.mbs[mb_b].is_intra && self.mbs[mb_b].is_i4x4 {
+            self.mbs[mb_b].intra4_mode[yb * 4 + xb]
+        } else {
+            2
+        };
+        mode_a.min(mode_b)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_chroma_mb(
+        &mut self,
+        mb_addr: usize,
+        pred_u: &[u8; 64],
+        pred_v: &[u8; 64],
+        u_dc_zz: &[i32; 4],
+        v_dc_zz: &[i32; 4],
+        u_ac_q: &[[i32; 16]; 4],
+        v_ac_q: &[[i32; 16]; 4],
+        pps: &PpsData,
+        is_intra: bool,
+    ) {
+        let qp = i32::from(self.mbs[mb_addr].qp);
+        let qpc_u = QPC_TABLE[(qp + pps.chroma_qp_offset_u).clamp(0, 51) as usize];
+        let qpc_v = QPC_TABLE[(qp + pps.chroma_qp_offset_v).clamp(0, 51) as usize];
+        let su = if is_intra { &pps.scale4x4[1] } else { &pps.scale4x4[4] };
+        let sv = if is_intra { &pps.scale4x4[2] } else { &pps.scale4x4[5] };
+        let u_dc = dequant_chroma_dc_scaled(u_dc_zz, qpc_u, su[0]);
+        let v_dc = dequant_chroma_dc_scaled(v_dc_zz, qpc_v, sv[0]);
+        let (_, _, _, base_c, stride_c, _, _, _, bx_c, by_c) = self.mb_plane_geom(mb_addr);
+        for by4 in 0..2 {
+            for bx4 in 0..2 {
+                let bidx = by4 * 2 + bx4;
+                let mut du = dequant4x4_scaled(&u_ac_q[bidx], qpc_u, su);
+                du[0] = u_dc[bidx];
+                let iu = inverse_dct_4x4(&du);
+                let mut dv = dequant4x4_scaled(&v_ac_q[bidx], qpc_v, sv);
+                dv[0] = v_dc[bidx];
+                let iv = inverse_dct_4x4(&dv);
+                for dy in 0..4 {
+                    let row = base_c + (by_c + by4 * 4 + dy) * stride_c;
+                    for dx in 0..4 {
+                        let col = bx_c + bx4 * 4 + dx;
+                        let p_idx = (by4 * 4 + dy) * 8 + bx4 * 4 + dx;
+                        self.u[row + col] =
+                            (i32::from(pred_u[p_idx]) + iu[dy * 4 + dx]).clamp(0, 255) as u8;
+                        self.v[row + col] =
+                            (i32::from(pred_v[p_idx]) + iv[dy * 4 + dx]).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_intra16_mb(
+        &mut self,
+        mb_addr: usize,
+        pred_mode: u32,
+        chroma_mode: u8,
+        dc_q: &[i32; 16],
+        ac_q: &[[i32; 16]; 16],
+        u_dc_zz: &[i32; 4],
+        v_dc_zz: &[i32; 4],
+        u_ac_q: &[[i32; 16]; 4],
+        v_ac_q: &[[i32; 16]; 4],
+        sps: &SpsData,
+        pps: &PpsData,
+    ) {
+        let curr_field = self.mb_coords(mb_addr).3;
+        let (has_top, has_left, has_tl) =
+            self.mb_intra_avail_flags(mb_addr, curr_field, pps.constrained_intra_pred);
+        let (base_y, stride_y, _, base_c, stride_c, _, bx_y, by_y, bx_c, by_c) =
+            self.mb_plane_geom(mb_addr);
+        let pred = intra16_pred_strided(
+            &self.y,
+            base_y,
+            stride_y,
+            self.coded_w,
+            bx_y,
+            by_y,
+            pred_mode,
+            has_top,
+            has_left,
+            has_tl,
+        );
+        let qp = self.mbs[mb_addr].qp;
+        let s4 = &pps.scale4x4[0];
+        let dq_dc = dequant_luma_dc_scaled(dc_q, qp, s4[0]);
+        for blk_y in 0..4 {
+            for blk_x in 0..4 {
+                let bidx = blk_y * 4 + blk_x;
+                let mut dq = dequant4x4_scaled(&ac_q[bidx], qp, s4);
+                dq[0] = dq_dc[bidx];
+                let idct = inverse_dct_4x4(&dq);
+                for dy in 0..4 {
+                    let row = base_y + (by_y + blk_y * 4 + dy) * stride_y;
+                    for dx in 0..4 {
+                        let col = bx_y + blk_x * 4 + dx;
+                        let p = i32::from(pred[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx]);
+                        self.y[row + col] = (p + idct[dy * 4 + dx]).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        if sps.chroma_format_idc != 0 {
+            let cw = self.coded_w / 2;
+            let pred_u = chroma8_pred_strided(
+                &self.u,
+                base_c,
+                stride_c,
+                cw,
+                bx_c,
+                by_c,
+                u32::from(chroma_mode),
+                has_top,
+                has_left,
+                has_tl,
+            );
+            let pred_v = chroma8_pred_strided(
+                &self.v,
+                base_c,
+                stride_c,
+                cw,
+                bx_c,
+                by_c,
+                u32::from(chroma_mode),
+                has_top,
+                has_left,
+                has_tl,
+            );
+            self.reconstruct_chroma_mb(
+                mb_addr, &pred_u, &pred_v, u_dc_zz, v_dc_zz, u_ac_q, v_ac_q, pps, true,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_inter_mb(
+        &mut self,
+        mb_addr: usize,
+        use_8x8: bool,
+        luma_4x4_q: &[[i32; 16]; 16],
+        luma_8x8_q: &[[i32; 64]; 4],
+        u_dc_zz: &[i32; 4],
+        v_dc_zz: &[i32; 4],
+        u_ac_q: &[[i32; 16]; 4],
+        v_ac_q: &[[i32; 16]; 4],
+        sh: &SliceHeader,
+        sps: &SpsData,
+        pps: &PpsData,
+        curr_poc: i32,
+        ref_l0: &[usize],
+        ref_l1: &[usize],
+        dpb: &[RefPic],
+    ) {
+        let (_, _, bot, is_field_mb) = self.mb_coords(mb_addr);
+        let (base_y, stride_y, h_units_y, _, _, h_units_c, bx_y, by_y, bx_c, by_c) =
+            self.mb_plane_geom(mb_addr);
+        let cw = self.coded_w / 2;
+        let curr_parity: Option<u8> = if self.field_pic {
+            Some(u8::from(self.bottom_field))
+        } else if self.mbaff && is_field_mb {
+            Some(bot as u8)
+        } else {
+            None
+        };
+
+        let resolve_ref = |list_refs: &[usize], r_idx: i8| -> Option<(&RefPic, usize, usize, usize, usize, Option<u8>, usize)> {
+            if r_idx < 0 || dpb.is_empty() {
+                return None;
+            }
+            let r_u = r_idx as usize;
+            if self.mbaff && is_field_mb {
+                let frame_idx = r_u >> 1;
+                let ref_bot = (r_u & 1) ^ bot;
+                let &dpb_i = list_refs.get(frame_idx).or_else(|| list_refs.first())?;
+                let pic = dpb.get(dpb_i)?;
+                Some((
+                    pic,
+                    ref_bot * self.coded_w,
+                    2 * self.coded_w,
+                    ref_bot * cw,
+                    2 * cw,
+                    Some(ref_bot as u8),
+                    frame_idx,
+                ))
+            } else if self.field_pic {
+                let par = usize::from(self.bottom_field);
+                let &dpb_i = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                let pic = dpb.get(dpb_i)?;
+                Some((
+                    pic,
+                    par * self.coded_w,
+                    2 * self.coded_w,
+                    par * cw,
+                    2 * cw,
+                    Some(par as u8),
+                    r_u,
+                ))
+            } else {
+                let &dpb_i = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                let pic = dpb.get(dpb_i)?;
+                Some((pic, 0, self.coded_w, 0, cw, None, r_u))
+            }
+        };
+
+        let implicit_weights = |p0: &RefPic, p1: &RefPic| -> (i32, i32) {
+            if p0.long_term_idx.is_some() || p1.long_term_idx.is_some() || p0.poc == p1.poc {
+                return (32, 32);
+            }
+            let td = (p1.poc - p0.poc).clamp(-128, 127);
+            if td == 0 {
+                return (32, 32);
+            }
+            let tb = (curr_poc - p0.poc).clamp(-128, 127);
+            let tx = (16384 + (td.abs() >> 1)) / td;
+            let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+            let w1 = dsf >> 2;
+            if !(-64..=128).contains(&w1) {
+                (32, 32)
+            } else {
+                (64 - w1, w1)
+            }
+        };
+
+        let mut pred_y = [128i32; 256];
+        let mut pred_u = [128u8; 64];
+        let mut pred_v = [128u8; 64];
+
+        for blk_y in 0..4usize {
+            for blk_x in 0..4usize {
+                let sub = blk_y * 4 + blk_x;
+                let r0 = self.mbs[mb_addr].ref_l0[sub];
+                let r1 = self.mbs[mb_addr].ref_l1[sub];
+                let mv0 = self.mbs[mb_addr].mv_l0[sub];
+                let mv1 = self.mbs[mb_addr].mv_l1[sub];
+                let info0 = resolve_ref(ref_l0, r0);
+                let info1 = resolve_ref(ref_l1, r1);
+                if let Some((p0, _, _, _, _, _, _)) = info0 {
+                    self.mbs[mb_addr].ref_id_l0[sub] = p0.pic_id;
+                }
+                if let Some((p1, _, _, _, _, _, _)) = info1 {
+                    self.mbs[mb_addr].ref_id_l1[sub] = p1.pic_id;
+                }
+
+                for dy in 0..4usize {
+                    for dx in 0..4usize {
+                        let lx = blk_x * 4 + dx;
+                        let ly = blk_y * 4 + dy;
+                        let px = (bx_y + lx) as i32;
+                        let py = (by_y + ly) as i32;
+                        let s0 = info0.map(|(pic, by_off, str_y, _, _, _, f_idx)| {
+                            (
+                                sample_luma_qpel_strided(
+                                    &pic.y, by_off, str_y, self.coded_w, h_units_y, px, py, mv0.0,
+                                    mv0.1,
+                                ),
+                                pic,
+                                f_idx,
+                            )
+                        });
+                        let s1 = info1.map(|(pic, by_off, str_y, _, _, _, f_idx)| {
+                            (
+                                sample_luma_qpel_strided(
+                                    &pic.y, by_off, str_y, self.coded_w, h_units_y, px, py, mv1.0,
+                                    mv1.1,
+                                ),
+                                pic,
+                                f_idx,
+                            )
+                        });
+                        let val = match (s0, s1) {
+                            (Some((v0, p0, idx0)), Some((v1, p1, idx1))) => {
+                                if sh.has_explicit_weights {
+                                    let w0 = sh.weights_l0.get(idx0).copied();
+                                    let w1 = sh.weights_l1.get(idx1).copied();
+                                    if let (Some(e0), Some(e1)) = (w0, w1) {
+                                        let wd = sh.luma_log2_wd;
+                                        (((v0 * e0.luma_weight
+                                            + v1 * e1.luma_weight
+                                            + (1 << wd))
+                                            >> (wd + 1))
+                                            + ((e0.luma_offset + e1.luma_offset + 1) >> 1))
+                                            .clamp(0, 255)
+                                    } else {
+                                        (v0 + v1 + 1) >> 1
+                                    }
+                                } else if sh.slice_type == 1 && pps.weighted_bipred_idc == 2 {
+                                    let (w0, w1) = implicit_weights(p0, p1);
+                                    ((v0 * w0 + v1 * w1 + 32) >> 6).clamp(0, 255)
+                                } else {
+                                    (v0 + v1 + 1) >> 1
+                                }
+                            }
+                            (Some((v0, _, idx0)), None) => {
+                                if sh.has_explicit_weights {
+                                    if let Some(e0) = sh.weights_l0.get(idx0) {
+                                        let wd = sh.luma_log2_wd;
+                                        let scaled = if wd >= 1 {
+                                            (v0 * e0.luma_weight + (1 << (wd - 1))) >> wd
+                                        } else {
+                                            v0 * e0.luma_weight
+                                        };
+                                        (scaled + e0.luma_offset).clamp(0, 255)
+                                    } else {
+                                        v0
+                                    }
+                                } else {
+                                    v0
+                                }
+                            }
+                            (None, Some((v1, _, idx1))) => {
+                                if sh.has_explicit_weights {
+                                    if let Some(e1) = sh.weights_l1.get(idx1) {
+                                        let wd = sh.luma_log2_wd;
+                                        let scaled = if wd >= 1 {
+                                            (v1 * e1.luma_weight + (1 << (wd - 1))) >> wd
+                                        } else {
+                                            v1 * e1.luma_weight
+                                        };
+                                        (scaled + e1.luma_offset).clamp(0, 255)
+                                    } else {
+                                        v1
+                                    }
+                                } else {
+                                    v1
+                                }
+                            }
+                            (None, None) => 128,
+                        };
+                        pred_y[ly * 16 + lx] = val;
+                    }
+                }
+
+                if sps.chroma_format_idc != 0 {
+                    for cdy in 0..2usize {
+                        for cdx in 0..2usize {
+                            let clx = blk_x * 2 + cdx;
+                            let cly = blk_y * 2 + cdy;
+                            let cx = (bx_c + clx) as i32;
+                            let cy = (by_c + cly) as i32;
+                            for (c_plane, dst) in [(0usize, &mut pred_u), (1usize, &mut pred_v)] {
+                                let c0 = info0.map(|(pic, _, _, bc_off, str_c, rpar, f_idx)| {
+                                    let pl = if c_plane == 0 { &pic.u } else { &pic.v };
+                                    (
+                                        sample_chroma_mc_strided(
+                                            pl, bc_off, str_c, cw, h_units_c, cx, cy, mv0.0,
+                                            mv0.1, curr_parity, rpar,
+                                        ),
+                                        pic,
+                                        f_idx,
+                                    )
+                                });
+                                let c1 = info1.map(|(pic, _, _, bc_off, str_c, rpar, f_idx)| {
+                                    let pl = if c_plane == 0 { &pic.u } else { &pic.v };
+                                    (
+                                        sample_chroma_mc_strided(
+                                            pl, bc_off, str_c, cw, h_units_c, cx, cy, mv1.0,
+                                            mv1.1, curr_parity, rpar,
+                                        ),
+                                        pic,
+                                        f_idx,
+                                    )
+                                });
+                                let cv = match (c0, c1) {
+                                    (Some((v0, p0, idx0)), Some((v1, p1, idx1))) => {
+                                        if sh.has_explicit_weights {
+                                            if let (Some(e0), Some(e1)) = (
+                                                sh.weights_l0.get(idx0),
+                                                sh.weights_l1.get(idx1),
+                                            ) {
+                                                let wd = sh.chroma_log2_wd;
+                                                (((v0 * e0.chroma_weight[c_plane]
+                                                    + v1 * e1.chroma_weight[c_plane]
+                                                    + (1 << wd))
+                                                    >> (wd + 1))
+                                                    + ((e0.chroma_offset[c_plane]
+                                                        + e1.chroma_offset[c_plane]
+                                                        + 1)
+                                                        >> 1))
+                                                    .clamp(0, 255)
+                                            } else {
+                                                (v0 + v1 + 1) >> 1
+                                            }
+                                        } else if sh.slice_type == 1 && pps.weighted_bipred_idc == 2
+                                        {
+                                            let (w0, w1) = implicit_weights(p0, p1);
+                                            ((v0 * w0 + v1 * w1 + 32) >> 6).clamp(0, 255)
+                                        } else {
+                                            (v0 + v1 + 1) >> 1
+                                        }
+                                    }
+                                    (Some((v0, _, idx0)), None) => {
+                                        if sh.has_explicit_weights {
+                                            if let Some(e0) = sh.weights_l0.get(idx0) {
+                                                let wd = sh.chroma_log2_wd;
+                                                let sc = if wd >= 1 {
+                                                    (v0 * e0.chroma_weight[c_plane]
+                                                        + (1 << (wd - 1)))
+                                                        >> wd
+                                                } else {
+                                                    v0 * e0.chroma_weight[c_plane]
+                                                };
+                                                (sc + e0.chroma_offset[c_plane]).clamp(0, 255)
+                                            } else {
+                                                v0
+                                            }
+                                        } else {
+                                            v0
+                                        }
+                                    }
+                                    (None, Some((v1, _, idx1))) => {
+                                        if sh.has_explicit_weights {
+                                            if let Some(e1) = sh.weights_l1.get(idx1) {
+                                                let wd = sh.chroma_log2_wd;
+                                                let sc = if wd >= 1 {
+                                                    (v1 * e1.chroma_weight[c_plane]
+                                                        + (1 << (wd - 1)))
+                                                        >> wd
+                                                } else {
+                                                    v1 * e1.chroma_weight[c_plane]
+                                                };
+                                                (sc + e1.chroma_offset[c_plane]).clamp(0, 255)
+                                            } else {
+                                                v1
+                                            }
+                                        } else {
+                                            v1
+                                        }
+                                    }
+                                    (None, None) => 128,
+                                };
+                                dst[cly * 8 + clx] = cv as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let qp = self.mbs[mb_addr].qp;
+        if use_8x8 {
+            let s8 = &pps.scale8x8[1];
+            for sub8 in 0..4usize {
+                let sx = (sub8 % 2) * 8;
+                let sy = (sub8 / 2) * 8;
+                let idct = inverse_dct_8x8(&dequant8x8_scaled(&luma_8x8_q[sub8], qp, s8));
+                for dy in 0..8usize {
+                    let row = base_y + (by_y + sy + dy) * stride_y;
+                    for dx in 0..8usize {
+                        let col = bx_y + sx + dx;
+                        self.y[row + col] =
+                            (pred_y[(sy + dy) * 16 + sx + dx] + idct[dy * 8 + dx]).clamp(0, 255)
+                                as u8;
+                    }
+                }
+            }
+        } else {
+            let s4 = &pps.scale4x4[3];
+            for blk_y in 0..4usize {
+                for blk_x in 0..4usize {
+                    let idct = inverse_dct_4x4(&dequant4x4_scaled(
+                        &luma_4x4_q[blk_y * 4 + blk_x],
+                        qp,
+                        s4,
+                    ));
+                    for dy in 0..4usize {
+                        let row = base_y + (by_y + blk_y * 4 + dy) * stride_y;
+                        for dx in 0..4usize {
+                            let col = bx_y + blk_x * 4 + dx;
+                            self.y[row + col] = (pred_y
+                                [(blk_y * 4 + dy) * 16 + blk_x * 4 + dx]
+                                + idct[dy * 4 + dx])
+                                .clamp(0, 255)
+                                as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        if sps.chroma_format_idc != 0 {
+            self.reconstruct_chroma_mb(
+                mb_addr, &pred_u, &pred_v, u_dc_zz, v_dc_zz, u_ac_q, v_ac_q, pps, false,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_skip_mb(
+        &mut self,
+        mb_addr: usize,
+        cur_qp: u8,
+        slice_id: u32,
+        sh: &SliceHeader,
+        sps: &SpsData,
+        pps: &PpsData,
+        curr_poc: i32,
+        ref_l0: &[usize],
+        ref_l1: &[usize],
+        dpb: &[RefPic],
+    ) {
+        let is_f = if self.mbaff {
+            self.mbs[2 * (mb_addr / 2)].is_field
+        } else {
+            self.field_pic
+        };
+        let mut slot = MbSlot::fresh();
+        slot.decoded = true;
+        slot.slice_id = slice_id;
+        slot.is_field = is_f;
+        slot.is_skipped = true;
+        slot.is_direct = sh.slice_type == 1;
+        slot.qp = cur_qp;
+        slot.deblock_idc = sh.deblock_idc;
+        slot.alpha_off = sh.alpha_off;
+        slot.beta_off = sh.beta_off;
+        slot.chroma_qp_off_u = pps.chroma_qp_offset_u;
+        slot.chroma_qp_off_v = pps.chroma_qp_offset_v;
+        self.mbs[mb_addr] = slot;
+
+        if sh.slice_type == 0 {
+            let mv = self.predict_mv(mb_addr, 0, 0, 4, 4, 0, 0, true);
+            self.mbs[mb_addr].ref_l0.fill(0);
+            self.mbs[mb_addr].mv_l0.fill(mv);
+        } else {
+            for sub8 in 0..4usize {
+                let d4 = self.derive_b_direct_sub8(
+                    mb_addr,
+                    sub8,
+                    sh.direct_spatial,
+                    sps.direct_8x8_inference,
+                    curr_poc,
+                    ref_l0,
+                    ref_l1,
+                    dpb,
+                );
+                let sx = (sub8 % 2) * 2;
+                let sy = (sub8 / 2) * 2;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let b = (sy + dy) * 4 + sx + dx;
+                        let (r0, m0, r1, m1) = d4[dy * 2 + dx];
+                        self.mbs[mb_addr].ref_l0[b] = r0;
+                        self.mbs[mb_addr].mv_l0[b] = m0;
+                        self.mbs[mb_addr].ref_l1[b] = r1;
+                        self.mbs[mb_addr].mv_l1[b] = m1;
+                    }
+                }
+            }
+        }
+        let z4 = [[0i32; 16]; 16];
+        let z8 = [[0i32; 64]; 4];
+        let zdc = [0i32; 4];
+        let zac = [[0i32; 16]; 4];
+        self.reconstruct_inter_mb(
+            mb_addr, false, &z4, &z8, &zdc, &zdc, &zac, &zac, sh, sps, pps, curr_poc, ref_l0,
+            ref_l1, dpb,
+        );
+    }
+
+    fn infer_mbaff_pair_field(&self, pair: usize, slice_id: u32) -> bool {
+        let px = pair % self.mb_w;
+        let py = pair / self.mb_w;
+        if px > 0 {
+            let ltop = 2 * (pair - 1);
+            if self.mbs[ltop].decoded && self.mbs[ltop].slice_id == slice_id {
+                return self.mbs[ltop].is_field;
+            }
+        }
+        if py > 0 {
+            let ttop = 2 * (pair - self.mb_w);
+            if self.mbs[ttop].decoded && self.mbs[ttop].slice_id == slice_id {
+                return self.mbs[ttop].is_field;
+            }
+        }
+        false
+    }
+}
+
+/// Partition entry `(bx4, by4, pw4, ph4, dir_mask)` where `dir_mask`: bit 0 = L0, bit 1 = L1.
+fn b_mb_partitions(mb_type: u32) -> &'static [(usize, usize, usize, usize, u8)] {
+    match mb_type {
+        1 => &[(0, 0, 4, 4, 1)],
+        2 => &[(0, 0, 4, 4, 2)],
+        3 => &[(0, 0, 4, 4, 3)],
+        4 => &[(0, 0, 4, 2, 1), (0, 2, 4, 2, 1)],
+        5 => &[(0, 0, 2, 4, 1), (2, 0, 2, 4, 1)],
+        6 => &[(0, 0, 4, 2, 2), (0, 2, 4, 2, 2)],
+        7 => &[(0, 0, 2, 4, 2), (2, 0, 2, 4, 2)],
+        8 => &[(0, 0, 4, 2, 1), (0, 2, 4, 2, 2)],
+        9 => &[(0, 0, 2, 4, 1), (2, 0, 2, 4, 2)],
+        10 => &[(0, 0, 4, 2, 2), (0, 2, 4, 2, 1)],
+        11 => &[(0, 0, 2, 4, 2), (2, 0, 2, 4, 1)],
+        12 => &[(0, 0, 4, 2, 1), (0, 2, 4, 2, 3)],
+        13 => &[(0, 0, 2, 4, 1), (2, 0, 2, 4, 3)],
+        14 => &[(0, 0, 4, 2, 2), (0, 2, 4, 2, 3)],
+        15 => &[(0, 0, 2, 4, 2), (2, 0, 2, 4, 3)],
+        16 => &[(0, 0, 4, 2, 3), (0, 2, 4, 2, 1)],
+        17 => &[(0, 0, 2, 4, 3), (2, 0, 2, 4, 1)],
+        18 => &[(0, 0, 4, 2, 3), (0, 2, 4, 2, 2)],
+        19 => &[(0, 0, 2, 4, 3), (2, 0, 2, 4, 2)],
+        20 => &[(0, 0, 4, 2, 3), (0, 2, 4, 2, 3)],
+        21 => &[(0, 0, 2, 4, 3), (2, 0, 2, 4, 3)],
+        _ => &[],
+    }
+}
+
+fn b_sub_mb_partitions(sub_type: u8) -> (u8, &'static [(usize, usize, usize, usize)]) {
+    match sub_type {
+        1 => (1, &[(0, 0, 2, 2)]),
+        2 => (2, &[(0, 0, 2, 2)]),
+        3 => (3, &[(0, 0, 2, 2)]),
+        4 => (1, &[(0, 0, 2, 1), (0, 1, 2, 1)]),
+        5 => (1, &[(0, 0, 1, 2), (1, 0, 1, 2)]),
+        6 => (2, &[(0, 0, 2, 1), (0, 1, 2, 1)]),
+        7 => (2, &[(0, 0, 1, 2), (1, 0, 1, 2)]),
+        8 => (3, &[(0, 0, 2, 1), (0, 1, 2, 1)]),
+        9 => (3, &[(0, 0, 1, 2), (1, 0, 1, 2)]),
+        10 => (1, &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)]),
+        11 => (2, &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)]),
+        _ => (3, &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)]),
+    }
+}
+
+fn p_mb_partitions(mb_type: u32) -> &'static [(usize, usize, usize, usize, u8)] {
+    match mb_type {
+        0 => &[(0, 0, 4, 4, 1)],
+        1 => &[(0, 0, 4, 2, 1), (0, 2, 4, 2, 1)],
+        2 => &[(0, 0, 2, 4, 1), (2, 0, 2, 4, 1)],
+        _ => &[],
+    }
+}
+
+fn p_sub_mb_partitions(sub_type: u8) -> &'static [(usize, usize, usize, usize)] {
+    match sub_type {
+        0 => &[(0, 0, 2, 2)],
+        1 => &[(0, 0, 2, 1), (0, 1, 2, 1)],
+        2 => &[(0, 0, 1, 2), (1, 0, 1, 2)],
+        _ => &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_cabac(
+    buf: &mut PicWorkBuf,
+    rbsp: &[u8],
+    bit_pos: usize,
+    slice_id: u32,
+    sh: &SliceHeader,
+    sps: &SpsData,
+    pps: &PpsData,
+    curr_poc: i32,
+    ref_l0: &[usize],
+    ref_l1: &[usize],
+    dpb: &[RefPic],
+) -> Result<(), String> {
+    let byte_pos = (bit_pos + 7) / 8;
+    let cabac_bytes = if byte_pos <= rbsp.len() {
+        &rbsp[byte_pos..]
+    } else {
+        &[]
+    };
+    let mut cabac = CabacDecoder::new(cabac_bytes);
+    let stype = match sh.slice_type {
+        2 => CabacSliceType::I,
+        1 => CabacSliceType::B,
+        _ => CabacSliceType::P,
+    };
+    let mut ctx =
+        init_cabac_contexts_with_idc(stype, u32::from(sh.cabac_init_idc), sh.slice_qp);
+    let total_mbs = buf.mbs.len();
+    let start_mb = if buf.mbaff {
+        sh.first_mb.saturating_mul(2)
+    } else {
+        sh.first_mb
+    };
+    if start_mb >= total_mbs {
+        return Err("H.264 first_mb_in_slice exceeds picture macroblocks".into());
+    }
+
+    let mut cur_qp = sh.slice_qp;
+    let mut prev_qp_delta_nz = false;
+    let mut pending_top_skip = false;
+
+    for mb_addr in start_mb..total_mbs {
+        let pair = mb_addr / 2;
+        let bot = if buf.mbaff { mb_addr & 1 } else { 0 };
+        buf.mbs[mb_addr] = MbSlot::fresh();
+        buf.mbs[mb_addr].slice_id = slice_id;
+        buf.mbs[mb_addr].qp = cur_qp;
+        buf.mbs[mb_addr].deblock_idc = sh.deblock_idc;
+        buf.mbs[mb_addr].alpha_off = sh.alpha_off;
+        buf.mbs[mb_addr].beta_off = sh.beta_off;
+        buf.mbs[mb_addr].chroma_qp_off_u = pps.chroma_qp_offset_u;
+        buf.mbs[mb_addr].chroma_qp_off_v = pps.chroma_qp_offset_v;
+
+        let is_p = sh.slice_type == 0;
+        let is_b = sh.slice_type == 1;
+
+        if buf.mbaff && bot == 0 {
+            pending_top_skip = false;
+            let inferred = buf.infer_mbaff_pair_field(pair, slice_id);
+            buf.mbs[2 * pair].is_field = inferred;
+            buf.mbs[2 * pair + 1].is_field = inferred;
+        } else if buf.mbaff {
+            buf.mbs[mb_addr].is_field = buf.mbs[2 * pair].is_field;
+        } else {
+            buf.mbs[mb_addr].is_field = buf.field_pic;
+        }
+
+        if is_p || is_b {
+            let cf = buf.mbs[mb_addr].is_field;
+            let left_not_skip = buf
+                .mb_neighbor_a(mb_addr, cf)
+                .is_some_and(|m| !buf.mbs[m].is_skipped);
+            let top_not_skip = buf
+                .mb_neighbor_b(mb_addr, cf)
+                .is_some_and(|m| !buf.mbs[m].is_skipped);
+            if cabac.decode_mb_skip_flag(&mut ctx, stype, left_not_skip, top_not_skip) {
+                prev_qp_delta_nz = false;
+                if buf.mbaff && bot == 0 {
+                    pending_top_skip = true;
+                    buf.mbs[mb_addr].decoded = true;
+                    buf.mbs[mb_addr].is_skipped = true;
+                    continue;
+                }
+                if buf.mbaff && bot == 1 && pending_top_skip {
+                    let f = buf.infer_mbaff_pair_field(pair, slice_id);
+                    buf.mbs[2 * pair].is_field = f;
+                    buf.mbs[2 * pair + 1].is_field = f;
+                    buf.apply_skip_mb(
+                        2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                    );
+                    pending_top_skip = false;
+                }
+                buf.apply_skip_mb(
+                    mb_addr, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                );
+                if cabac.decode_terminate() != 0 {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if buf.mbaff && (bot == 0 || pending_top_skip) {
+            let px = pair % buf.mb_w;
+            let py = pair / buf.mb_w;
+            let left_f = px > 0 && {
+                let lt = 2 * (pair - 1);
+                buf.mbs[lt].decoded && buf.mbs[lt].slice_id == slice_id && buf.mbs[lt].is_field
+            };
+            let top_f = py > 0 && {
+                let tt = 2 * (pair - buf.mb_w);
+                buf.mbs[tt].decoded && buf.mbs[tt].slice_id == slice_id && buf.mbs[tt].is_field
+            };
+            let pair_f = cabac.decode_mb_field_decoding_flag(&mut ctx, left_f, top_f);
+            buf.mbs[2 * pair].is_field = pair_f;
+            buf.mbs[2 * pair + 1].is_field = pair_f;
+            if pending_top_skip {
+                buf.apply_skip_mb(
+                    2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                );
+                pending_top_skip = false;
+            }
+        }
+
+        let is_field_mb = buf.mbs[mb_addr].is_field;
+        let scan4 = if is_field_mb { &FIELD_SCAN_4X4 } else { &ZIGZAG_4X4 };
+        let scan8 = if is_field_mb { &FIELD_SCAN_8X8 } else { &ZIGZAG_8X8 };
+
+        let mb_type = if is_p {
+            cabac.decode_mb_type_p(&mut ctx)?
+        } else if is_b {
+            let l_ok = buf
+                .mb_neighbor_a(mb_addr, is_field_mb)
+                .is_some_and(|m| !buf.mbs[m].is_skipped && !buf.mbs[m].is_direct);
+            let t_ok = buf
+                .mb_neighbor_b(mb_addr, is_field_mb)
+                .is_some_and(|m| !buf.mbs[m].is_skipped && !buf.mbs[m].is_direct);
+            cabac.decode_mb_type_b_full(&mut ctx, usize::from(l_ok) + usize::from(t_ok))
+        } else {
+            let l_not_i4 = buf
+                .mb_neighbor_a(mb_addr, is_field_mb)
+                .is_some_and(|m| !buf.mbs[m].is_i4x4);
+            let t_not_i4 = buf
+                .mb_neighbor_b(mb_addr, is_field_mb)
+                .is_some_and(|m| !buf.mbs[m].is_i4x4);
+            cabac.decode_mb_type_i(&mut ctx, l_not_i4, t_not_i4)
+        };
+
+        let is_ipcm = (!is_p && !is_b && mb_type == 25)
+            || (is_p && mb_type == 30)
+            || (is_b && mb_type == 48);
+        let is_inxn = (!is_p && !is_b && mb_type == 0)
+            || (is_p && mb_type == 5)
+            || (is_b && mb_type == 23);
+        let i16_base = if is_p {
+            (6..=29).contains(&mb_type).then(|| mb_type - 6)
+        } else if is_b {
+            (24..=47).contains(&mb_type).then(|| mb_type - 24)
+        } else {
+            (1..=24).contains(&mb_type).then(|| mb_type - 1)
+        };
+
+        if is_ipcm {
+            return Err("I_PCM macroblocks in CABAC stream are unsupported".into());
+        } else if is_inxn {
+            buf.mbs[mb_addr].is_intra = true;
+            buf.mbs[mb_addr].is_i4x4 = true;
+            let mut use_8x8 = false;
+            if pps.transform_8x8_mode {
+                let l8 = buf
+                    .mb_neighbor_a(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].transform_8x8);
+                let t8 = buf
+                    .mb_neighbor_b(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].transform_8x8);
+                use_8x8 = cabac.decode_transform_size_8x8_flag(&mut ctx, l8, t8);
+            }
+            buf.mbs[mb_addr].transform_8x8 = use_8x8;
+            let mode_pos: &[(usize, usize)] = if use_8x8 {
+                &[(0, 0), (2, 0), (0, 2), (2, 2)]
+            } else {
+                &LUMA_4X4_ZORDER
+            };
+            let mut modes = [2u8; 16];
+            for &(dx, dy) in mode_pos {
+                let predicted = buf.predicted_intra4_mode(mb_addr, dx, dy, pps.constrained_intra_pred);
+                let mode = cabac.decode_intra4x4_pred_mode(&mut ctx, predicted);
+                modes[dy * 4 + dx] = mode;
+                for yy in 0..if use_8x8 { 2 } else { 1 } {
+                    for xx in 0..if use_8x8 { 2 } else { 1 } {
+                        buf.mbs[mb_addr].intra4_mode[(dy + yy) * 4 + dx + xx] = mode;
+                    }
+                }
+            }
+            let chroma_mode = if sps.chroma_format_idc != 0 {
+                let l_cz = buf
+                    .mb_neighbor_a(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                let t_cz = buf
+                    .mb_neighbor_b(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                cabac.decode_intra_chroma_pred_mode(&mut ctx, l_cz, t_cz)
+            } else {
+                0
+            };
+            buf.mbs[mb_addr].chroma_pred_mode = chroma_mode;
+            let (cc_a, cc_b) = buf.cabac_cbp_chroma_cond(mb_addr, is_field_mb);
+            let (cbp_luma, cbp_chroma) = cabac.decode_cbp(
+                &mut ctx,
+                |i, cur| buf.cabac_cbp_luma_cond(mb_addr, i, cur),
+                cc_a,
+                cc_b,
+            );
+            buf.mbs[mb_addr].cbp_luma = cbp_luma;
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+            if cbp_luma != 0 || cbp_chroma != 0 {
+                let dqp = cabac.decode_mb_qp_delta(&mut ctx, prev_qp_delta_nz);
+                prev_qp_delta_nz = dqp != 0;
+                cur_qp = (i32::from(cur_qp) + dqp).rem_euclid(52) as u8;
+            } else {
+                prev_qp_delta_nz = false;
+            }
+            buf.mbs[mb_addr].qp = cur_qp;
+
+            let (base_y, stride_y, _, base_c, stride_c, _, bx_y, by_y, bx_c, by_c) =
+                buf.mb_plane_geom(mb_addr);
+            if use_8x8 {
+                let s8 = &pps.scale8x8[0];
+                for (sub8, &(dx, dy)) in [(0usize, 0usize), (2, 0), (0, 2), (2, 2)].iter().enumerate() {
+                    let mut q = [0i32; 64];
+                    let has_nz = (cbp_luma & (1 << sub8)) != 0;
+                    if has_nz {
+                        let mut zz = [0i32; 64];
+                        if is_field_mb {
+                            cabac.decode_residual_block_8x8_mode(&mut ctx, &mut zz, true);
+                        } else {
+                            cabac.decode_residual_block_8x8(&mut ctx, &mut zz);
+                        }
+                        for z in 0..64 {
+                            q[scan8[z]] = zz[z];
+                        }
+                    }
+                    let res = inverse_dct_8x8(&dequant8x8_scaled(&q, cur_qp, s8));
+                    let (ht, hl, htl, htr) =
+                        buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
+                    let pred = intra8_pred_strided(
+                        &buf.y,
+                        base_y,
+                        stride_y,
+                        buf.coded_w,
+                        bx_y + dx * 4,
+                        by_y + dy * 4,
+                        modes[dy * 4 + dx],
+                        ht,
+                        hl,
+                        htl,
+                        htr,
+                    );
+                    for y in 0..8 {
+                        let row = base_y + (by_y + dy * 4 + y) * stride_y;
+                        for x in 0..8 {
+                            let col = bx_y + dx * 4 + x;
+                            buf.y[row + col] =
+                                (i32::from(pred[y * 8 + x]) + res[y * 8 + x]).clamp(0, 255) as u8;
+                        }
+                    }
+                    for yy in 0..2 {
+                        for xx in 0..2 {
+                            let bi = (dy + yy) * 4 + dx + xx;
+                            buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(has_nz);
+                            buf.mbs[mb_addr].nz_luma[bi] = u8::from(has_nz);
+                        }
+                    }
+                }
+            } else {
+                let s4 = &pps.scale4x4[0];
+                for &(dx, dy) in &LUMA_4X4_ZORDER {
+                    let bi = dy * 4 + dx;
+                    let mut q = [0i32; 16];
+                    if (cbp_luma & (1 << ((dy / 2) * 2 + dx / 2))) != 0 {
+                        let (ca, cb) =
+                            buf.cabac_cbf_luma_cond(mb_addr, dx, dy, true, pps.constrained_intra_pred);
+                        let mut zz = [0i32; 16];
+                        let cbf = if is_field_mb {
+                            cabac.decode_residual_block_mode(
+                                &mut ctx, 2, &mut zz, ca, cb, true,
+                            )
+                        } else {
+                            cabac.decode_residual_block(&mut ctx, 2, &mut zz, ca, cb)
+                        };
+                        buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(cbf);
+                        buf.mbs[mb_addr].nz_luma[bi] = u8::from(cbf);
+                        if cbf {
+                            for z in 0..16 {
+                                q[scan4[z]] = zz[z];
+                            }
+                        }
+                    }
+                    let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
+                    let (ht, hl, htl, htr) =
+                        buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
+                    let pred = intra4_pred_strided(
+                        &buf.y,
+                        base_y,
+                        stride_y,
+                        buf.coded_w,
+                        bx_y + dx * 4,
+                        by_y + dy * 4,
+                        modes[bi],
+                        ht,
+                        hl,
+                        htl,
+                        htr,
+                    );
+                    for y in 0..4 {
+                        let row = base_y + (by_y + dy * 4 + y) * stride_y;
+                        for x in 0..4 {
+                            let col = bx_y + dx * 4 + x;
+                            buf.y[row + col] =
+                                (i32::from(pred[y * 4 + x]) + res[y * 4 + x]).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+
+            let mut u_dc = [0i32; 4];
+            let mut v_dc = [0i32; 4];
+            let mut u_ac = [[0i32; 16]; 4];
+            let mut v_ac = [[0i32; 16]; 4];
+            if sps.chroma_format_idc != 0 {
+                if cbp_chroma > 0 {
+                    for pl in 0..2 {
+                        let (ca, cb) = buf.cabac_cbf_mb_cond(
+                            mb_addr,
+                            is_field_mb,
+                            true,
+                            pps.constrained_intra_pred,
+                            3,
+                            pl,
+                        );
+                        let dst = if pl == 0 { &mut u_dc } else { &mut v_dc };
+                        let cbf =
+                            cabac.decode_residual_block_mode(&mut ctx, 3, dst, ca, cb, is_field_mb);
+                        buf.mbs[mb_addr].cbf_chroma_dc[pl] = u8::from(cbf);
+                    }
+                }
+                if cbp_chroma == 2 {
+                    for pl in 0..2 {
+                        for by4 in 0..2 {
+                            for bx4 in 0..2 {
+                                let (ca, cb) = buf.cabac_cbf_chroma_ac_cond(
+                                    mb_addr,
+                                    pl,
+                                    bx4,
+                                    by4,
+                                    true,
+                                    pps.constrained_intra_pred,
+                                );
+                                let mut zz = [0i32; 15];
+                                let cbf = cabac.decode_residual_block_mode(
+                                    &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                );
+                                buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] = u8::from(cbf);
+                                if cbf {
+                                    let dst = if pl == 0 {
+                                        &mut u_ac[by4 * 2 + bx4]
+                                    } else {
+                                        &mut v_ac[by4 * 2 + bx4]
+                                    };
+                                    for z in 1..16 {
+                                        dst[scan4[z]] = zz[z - 1];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (ht, hl, htl) =
+                    buf.mb_intra_avail_flags(mb_addr, is_field_mb, pps.constrained_intra_pred);
+                let cw = buf.coded_w / 2;
+                let pred_u = chroma8_pred_strided(
+                    &buf.u,
+                    base_c,
+                    stride_c,
+                    cw,
+                    bx_c,
+                    by_c,
+                    u32::from(chroma_mode),
+                    ht,
+                    hl,
+                    htl,
+                );
+                let pred_v = chroma8_pred_strided(
+                    &buf.v,
+                    base_c,
+                    stride_c,
+                    cw,
+                    bx_c,
+                    by_c,
+                    u32::from(chroma_mode),
+                    ht,
+                    hl,
+                    htl,
+                );
+                buf.reconstruct_chroma_mb(
+                    mb_addr, &pred_u, &pred_v, &u_dc, &v_dc, &u_ac, &v_ac, pps, true,
+                );
+            }
+        } else if let Some(t) = i16_base {
+            let pred_mode = t % 4;
+            let cbp_chroma = ((t / 4) % 3) as u8;
+            let has_luma_ac = t >= 12;
+            buf.mbs[mb_addr].is_intra = true;
+            buf.mbs[mb_addr].is_i4x4 = false;
+            buf.mbs[mb_addr].cbp_luma = if has_luma_ac { 0x0F } else { 0 };
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+            let chroma_mode = if sps.chroma_format_idc != 0 {
+                let l_cz = buf
+                    .mb_neighbor_a(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                let t_cz = buf
+                    .mb_neighbor_b(mb_addr, is_field_mb)
+                    .is_some_and(|m| buf.mbs[m].is_intra && !buf.mbs[m].is_ipcm && buf.mbs[m].chroma_pred_mode != 0);
+                cabac.decode_intra_chroma_pred_mode(&mut ctx, l_cz, t_cz)
+            } else {
+                0
+            };
+            buf.mbs[mb_addr].chroma_pred_mode = chroma_mode;
+            let dqp = cabac.decode_mb_qp_delta(&mut ctx, prev_qp_delta_nz);
+            prev_qp_delta_nz = dqp != 0;
+            cur_qp = (i32::from(cur_qp) + dqp).rem_euclid(52) as u8;
+            buf.mbs[mb_addr].qp = cur_qp;
+
+            let (ca, cb) = buf.cabac_cbf_mb_cond(
+                mb_addr,
+                is_field_mb,
+                true,
+                pps.constrained_intra_pred,
+                0,
+                0,
+            );
+            let mut dc_zz = [0i32; 16];
+            let dc_cbf =
+                cabac.decode_residual_block_mode(&mut ctx, 0, &mut dc_zz, ca, cb, is_field_mb);
+            buf.mbs[mb_addr].cbf_luma_dc = u8::from(dc_cbf);
+            let mut dc_q = [0i32; 16];
+            for z in 0..16 {
+                dc_q[scan4[z]] = dc_zz[z];
+            }
+            let mut ac_q = [[0i32; 16]; 16];
+            if has_luma_ac {
+                for &(bx4, by4) in &LUMA_4X4_ZORDER {
+                    let bi = by4 * 4 + bx4;
+                    let (ca, cb) = buf.cabac_cbf_luma_cond(
+                        mb_addr,
+                        bx4,
+                        by4,
+                        true,
+                        pps.constrained_intra_pred,
+                    );
+                    let mut zz = [0i32; 15];
+                    let cbf = cabac.decode_residual_block_mode(
+                        &mut ctx, 1, &mut zz, ca, cb, is_field_mb,
+                    );
+                    buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(cbf);
+                    buf.mbs[mb_addr].nz_luma[bi] = u8::from(cbf);
+                    if cbf {
+                        for z in 1..16 {
+                            ac_q[bi][scan4[z]] = zz[z - 1];
+                        }
+                    }
+                }
+            }
+            let mut u_dc = [0i32; 4];
+            let mut v_dc = [0i32; 4];
+            let mut u_ac = [[0i32; 16]; 4];
+            let mut v_ac = [[0i32; 16]; 4];
+            if sps.chroma_format_idc != 0 {
+                if cbp_chroma >= 1 {
+                    for pl in 0..2 {
+                        let (ca, cb) = buf.cabac_cbf_mb_cond(
+                            mb_addr,
+                            is_field_mb,
+                            true,
+                            pps.constrained_intra_pred,
+                            3,
+                            pl,
+                        );
+                        let dst = if pl == 0 { &mut u_dc } else { &mut v_dc };
+                        let cbf =
+                            cabac.decode_residual_block_mode(&mut ctx, 3, dst, ca, cb, is_field_mb);
+                        buf.mbs[mb_addr].cbf_chroma_dc[pl] = u8::from(cbf);
+                    }
+                }
+                if cbp_chroma == 2 {
+                    for pl in 0..2 {
+                        for by4 in 0..2 {
+                            for bx4 in 0..2 {
+                                let (ca, cb) = buf.cabac_cbf_chroma_ac_cond(
+                                    mb_addr,
+                                    pl,
+                                    bx4,
+                                    by4,
+                                    true,
+                                    pps.constrained_intra_pred,
+                                );
+                                let mut zz = [0i32; 15];
+                                let cbf = cabac.decode_residual_block_mode(
+                                    &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                );
+                                buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] = u8::from(cbf);
+                                if cbf {
+                                    let dst = if pl == 0 {
+                                        &mut u_ac[by4 * 2 + bx4]
+                                    } else {
+                                        &mut v_ac[by4 * 2 + bx4]
+                                    };
+                                    for z in 1..16 {
+                                        dst[scan4[z]] = zz[z - 1];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            buf.reconstruct_intra16_mb(
+                mb_addr, pred_mode, chroma_mode, &dc_q, &ac_q, &u_dc, &v_dc, &u_ac, &v_ac, sps, pps,
+            );
+        } else {
+            // Inter macroblock (P or B)
+            let eff_l0 = if buf.mbaff && is_field_mb {
+                sh.num_ref_l0 * 2
+            } else {
+                sh.num_ref_l0
+            };
+            let eff_l1 = if buf.mbaff && is_field_mb {
+                sh.num_ref_l1 * 2
+            } else {
+                sh.num_ref_l1
+            };
+            let mut no_sub_lt_8x8 = true;
+
+            if is_b && mb_type == 0 {
+                // B_Direct_16x16
+                buf.mbs[mb_addr].is_direct = true;
+                no_sub_lt_8x8 = sps.direct_8x8_inference;
+                for sub8 in 0..4usize {
+                    let d4 = buf.derive_b_direct_sub8(
+                        mb_addr,
+                        sub8,
+                        sh.direct_spatial,
+                        sps.direct_8x8_inference,
+                        curr_poc,
+                        ref_l0,
+                        ref_l1,
+                        dpb,
+                    );
+                    let sx = (sub8 % 2) * 2;
+                    let sy = (sub8 / 2) * 2;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let b = (sy + dy) * 4 + sx + dx;
+                            let (r0, m0, r1, m1) = d4[dy * 2 + dx];
+                            buf.mbs[mb_addr].ref_l0[b] = r0;
+                            buf.mbs[mb_addr].mv_l0[b] = m0;
+                            buf.mbs[mb_addr].ref_l1[b] = r1;
+                            buf.mbs[mb_addr].mv_l1[b] = m1;
+                        }
+                    }
+                }
+            } else if (is_p && (mb_type == 3 || mb_type == 4)) || (is_b && mb_type == 22) {
+                // P_8x8 or B_8x8
+                let mut sub_types = [0u8; 4];
+                for st in &mut sub_types {
+                    *st = if is_b {
+                        cabac.decode_sub_mb_type_b(&mut ctx)
+                    } else {
+                        cabac.decode_sub_mb_type_p(&mut ctx)
+                    };
+                }
+                let mut sub_dir = [0u8; 4];
+                for s in 0..4 {
+                    if is_b {
+                        if sub_types[s] == 0 {
+                            sub_dir[s] = 0;
+                            if !sps.direct_8x8_inference {
+                                no_sub_lt_8x8 = false;
+                            }
+                        } else {
+                            let (d, parts) = b_sub_mb_partitions(sub_types[s]);
+                            sub_dir[s] = d;
+                            if parts.len() > 1 {
+                                no_sub_lt_8x8 = false;
+                            }
+                        }
+                    } else {
+                        sub_dir[s] = 1;
+                        if sub_types[s] != 0 {
+                            no_sub_lt_8x8 = false;
+                        }
+                    }
+                }
+                // ref_idx_l0 for non-direct sub-MBs
+                for s in 0..4 {
+                    if (sub_dir[s] & 1) != 0 {
+                        let sx = (s % 2) * 2;
+                        let sy = (s / 2) * 2;
+                        let r = if eff_l0 > 1 && !(is_p && mb_type == 4) {
+                            let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, sx, sy, 2, 0);
+                            cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l0 - 1) as u8) as i8
+                        } else {
+                            0
+                        };
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                buf.mbs[mb_addr].ref_l0[(sy + dy) * 4 + sx + dx] = r;
+                            }
+                        }
+                    }
+                }
+                // ref_idx_l1 for non-direct sub-MBs
+                if is_b {
+                    for s in 0..4 {
+                        if (sub_dir[s] & 2) != 0 {
+                            let sx = (s % 2) * 2;
+                            let sy = (s / 2) * 2;
+                            let r = if eff_l1 > 1 {
+                                let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, sx, sy, 2, 1);
+                                cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l1 - 1) as u8)
+                                    as i8
+                            } else {
+                                0
+                            };
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    buf.mbs[mb_addr].ref_l1[(sy + dy) * 4 + sx + dx] = r;
+                                }
+                            }
+                        }
+                    }
+                    for s in 0..4 {
+                        if sub_types[s] == 0 {
+                            let d4 = buf.derive_b_direct_sub8(
+                                mb_addr,
+                                s,
+                                sh.direct_spatial,
+                                sps.direct_8x8_inference,
+                                curr_poc,
+                                ref_l0,
+                                ref_l1,
+                                dpb,
+                            );
+                            let sx = (s % 2) * 2;
+                            let sy = (s / 2) * 2;
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let b = (sy + dy) * 4 + sx + dx;
+                                    let (r0, m0, r1, m1) = d4[dy * 2 + dx];
+                                    buf.mbs[mb_addr].ref_l0[b] = r0;
+                                    buf.mbs[mb_addr].mv_l0[b] = m0;
+                                    buf.mbs[mb_addr].ref_l1[b] = r1;
+                                    buf.mbs[mb_addr].mv_l1[b] = m1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // mvd_l0 then mvd_l1
+                for list in 0..if is_b { 2usize } else { 1usize } {
+                    let bit = 1u8 << list;
+                    for s in 0..4 {
+                        if (sub_dir[s] & bit) == 0 {
+                            continue;
+                        }
+                        let sx = (s % 2) * 2;
+                        let sy = (s / 2) * 2;
+                        let parts = if is_b {
+                            b_sub_mb_partitions(sub_types[s]).1
+                        } else {
+                            p_sub_mb_partitions(sub_types[s])
+                        };
+                        let r = if list == 0 {
+                            buf.mbs[mb_addr].ref_l0[sy * 4 + sx]
+                        } else {
+                            buf.mbs[mb_addr].ref_l1[sy * 4 + sx]
+                        };
+                        for &(ox, oy, pw, ph) in parts {
+                            let bx = sx + ox;
+                            let by = sy + oy;
+                            let ax = buf.cabac_amvd(mb_addr, bx, by, pw, 0, list);
+                            let ay = buf.cabac_amvd(mb_addr, bx, by, pw, 1, list);
+                            let dx = cabac.decode_mvd(&mut ctx, 0, ax);
+                            let dy = cabac.decode_mvd(&mut ctx, 1, ay);
+                            let mvp = buf.predict_mv(mb_addr, bx, by, pw, ph, list, r, false);
+                            let mv = (mvp.0 + dx, mvp.1 + dy);
+                            for yy in 0..ph {
+                                for xx in 0..pw {
+                                    let bi = (by + yy) * 4 + bx + xx;
+                                    if list == 0 {
+                                        buf.mbs[mb_addr].mv_l0[bi] = mv;
+                                        buf.mbs[mb_addr].mvd_l0[bi] = (dx, dy);
+                                    } else {
+                                        buf.mbs[mb_addr].mv_l1[bi] = mv;
+                                        buf.mbs[mb_addr].mvd_l1[bi] = (dx, dy);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let parts = if is_b {
+                    b_mb_partitions(mb_type)
+                } else {
+                    p_mb_partitions(mb_type)
+                };
+                if parts.is_empty() {
+                    return Err(format!(
+                        "unsupported CABAC mb_type {mb_type} (slice_type={}, macroblock={mb_addr})",
+                        sh.slice_type
+                    ));
+                }
+                for &(bx, by, pw, ph, dir) in parts {
+                    if (dir & 1) != 0 {
+                        let r = if eff_l0 > 1 {
+                            let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, bx, by, pw, 0);
+                            cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l0 - 1) as u8) as i8
+                        } else {
+                            0
+                        };
+                        for yy in 0..ph {
+                            for xx in 0..pw {
+                                buf.mbs[mb_addr].ref_l0[(by + yy) * 4 + bx + xx] = r;
+                            }
+                        }
+                    }
+                }
+                if is_b {
+                    for &(bx, by, pw, ph, dir) in parts {
+                        if (dir & 2) != 0 {
+                            let r = if eff_l1 > 1 {
+                                let (la, ta) = buf.cabac_ref_idx_cond(mb_addr, bx, by, pw, 1);
+                                cabac.decode_ref_idx_l0(&mut ctx, la, ta).min((eff_l1 - 1) as u8)
+                                    as i8
+                            } else {
+                                0
+                            };
+                            for yy in 0..ph {
+                                for xx in 0..pw {
+                                    buf.mbs[mb_addr].ref_l1[(by + yy) * 4 + bx + xx] = r;
+                                }
+                            }
+                        }
+                    }
+                }
+                for list in 0..if is_b { 2usize } else { 1usize } {
+                    let bit = 1u8 << list;
+                    for &(bx, by, pw, ph, dir) in parts {
+                        if (dir & bit) == 0 {
+                            continue;
+                        }
+                        let r = if list == 0 {
+                            buf.mbs[mb_addr].ref_l0[by * 4 + bx]
+                        } else {
+                            buf.mbs[mb_addr].ref_l1[by * 4 + bx]
+                        };
+                        let ax = buf.cabac_amvd(mb_addr, bx, by, pw, 0, list);
+                        let ay = buf.cabac_amvd(mb_addr, bx, by, pw, 1, list);
+                        let dx = cabac.decode_mvd(&mut ctx, 0, ax);
+                        let dy = cabac.decode_mvd(&mut ctx, 1, ay);
+                        let mvp = buf.predict_mv(mb_addr, bx, by, pw, ph, list, r, false);
+                        let mv = (mvp.0 + dx, mvp.1 + dy);
+                        for yy in 0..ph {
+                            for xx in 0..pw {
+                                let bi = (by + yy) * 4 + bx + xx;
+                                if list == 0 {
+                                    buf.mbs[mb_addr].mv_l0[bi] = mv;
+                                    buf.mbs[mb_addr].mvd_l0[bi] = (dx, dy);
+                                } else {
+                                    buf.mbs[mb_addr].mv_l1[bi] = mv;
+                                    buf.mbs[mb_addr].mvd_l1[bi] = (dx, dy);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (cc_a, cc_b) = buf.cabac_cbp_chroma_cond(mb_addr, is_field_mb);
+            let (cbp_luma, cbp_chroma) = cabac.decode_cbp(
+                &mut ctx,
+                |i, cur| buf.cabac_cbp_luma_cond(mb_addr, i, cur),
+                cc_a,
+                cc_b,
+            );
+            buf.mbs[mb_addr].cbp_luma = cbp_luma;
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+
+            let use_8x8 = if cbp_luma != 0 && pps.transform_8x8_mode && no_sub_lt_8x8 {
+                let l8 = buf
+                    .mb_neighbor_a(mb_addr, is_field_mb)
+                    .is_some_and(|m| !buf.mbs[m].is_skipped && buf.mbs[m].transform_8x8);
+                let t8 = buf
+                    .mb_neighbor_b(mb_addr, is_field_mb)
+                    .is_some_and(|m| !buf.mbs[m].is_skipped && buf.mbs[m].transform_8x8);
+                cabac.decode_transform_size_8x8_flag(&mut ctx, l8, t8)
+            } else {
+                false
+            };
+            buf.mbs[mb_addr].transform_8x8 = use_8x8;
+
+            let mut luma_4x4_q = [[0i32; 16]; 16];
+            let mut luma_8x8_q = [[0i32; 64]; 4];
+            let mut u_dc = [0i32; 4];
+            let mut v_dc = [0i32; 4];
+            let mut u_ac = [[0i32; 16]; 4];
+            let mut v_ac = [[0i32; 16]; 4];
+
+            if cbp_luma != 0 || cbp_chroma != 0 {
+                let dqp = cabac.decode_mb_qp_delta(&mut ctx, prev_qp_delta_nz);
+                prev_qp_delta_nz = dqp != 0;
+                cur_qp = (i32::from(cur_qp) + dqp).rem_euclid(52) as u8;
+                buf.mbs[mb_addr].qp = cur_qp;
+
+                if use_8x8 {
+                    for sub8 in 0..4usize {
+                        let nz = (cbp_luma & (1 << sub8)) != 0;
+                        if nz {
+                            let mut zz = [0i32; 64];
+                            cabac.decode_residual_block_8x8_mode(&mut ctx, &mut zz, is_field_mb);
+                            for z in 0..64 {
+                                luma_8x8_q[sub8][scan8[z]] = zz[z];
+                            }
+                        }
+                        let sx = (sub8 % 2) * 2;
+                        let sy = (sub8 / 2) * 2;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let bi = (sy + dy) * 4 + sx + dx;
+                                buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(nz);
+                                buf.mbs[mb_addr].nz_luma[bi] = u8::from(nz);
+                            }
+                        }
+                    }
+                } else {
+                    for (z_idx, &(bx4, by4)) in LUMA_4X4_ZORDER.iter().enumerate() {
+                        let sub8 = z_idx / 4;
+                        let bi = by4 * 4 + bx4;
+                        if (cbp_luma & (1 << sub8)) != 0 {
+                            let (ca, cb) = buf.cabac_cbf_luma_cond(mb_addr, bx4, by4, false, false);
+                            let mut zz = [0i32; 16];
+                            let cbf = cabac.decode_residual_block_mode(
+                                &mut ctx, 2, &mut zz, ca, cb, is_field_mb,
+                            );
+                            buf.mbs[mb_addr].cbf_luma_4x4[bi] = u8::from(cbf);
+                            buf.mbs[mb_addr].nz_luma[bi] = u8::from(cbf);
+                            if cbf {
+                                for z in 0..16 {
+                                    luma_4x4_q[bi][scan4[z]] = zz[z];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if sps.chroma_format_idc != 0 {
+                    if cbp_chroma >= 1 {
+                        for pl in 0..2 {
+                            let (ca, cb) =
+                                buf.cabac_cbf_mb_cond(mb_addr, is_field_mb, false, false, 3, pl);
+                            let dst = if pl == 0 { &mut u_dc } else { &mut v_dc };
+                            let cbf = cabac.decode_residual_block_mode(
+                                &mut ctx, 3, dst, ca, cb, is_field_mb,
+                            );
+                            buf.mbs[mb_addr].cbf_chroma_dc[pl] = u8::from(cbf);
+                        }
+                    }
+                    if cbp_chroma == 2 {
+                        for pl in 0..2 {
+                            for by4 in 0..2 {
+                                for bx4 in 0..2 {
+                                    let (ca, cb) = buf.cabac_cbf_chroma_ac_cond(
+                                        mb_addr, pl, bx4, by4, false, false,
+                                    );
+                                    let mut zz = [0i32; 15];
+                                    let cbf = cabac.decode_residual_block_mode(
+                                        &mut ctx, 4, &mut zz, ca, cb, is_field_mb,
+                                    );
+                                    buf.mbs[mb_addr].cbf_chroma_ac[pl][by4 * 2 + bx4] =
+                                        u8::from(cbf);
+                                    if cbf {
+                                        let dst = if pl == 0 {
+                                            &mut u_ac[by4 * 2 + bx4]
+                                        } else {
+                                            &mut v_ac[by4 * 2 + bx4]
+                                        };
+                                        for z in 1..16 {
+                                            dst[scan4[z]] = zz[z - 1];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                prev_qp_delta_nz = false;
+                buf.mbs[mb_addr].qp = cur_qp;
+            }
+
+            buf.reconstruct_inter_mb(
+                mb_addr,
+                use_8x8,
+                &luma_4x4_q,
+                &luma_8x8_q,
+                &u_dc,
+                &v_dc,
+                &u_ac,
+                &v_ac,
+                sh,
+                sps,
+                pps,
+                curr_poc,
+                ref_l0,
+                ref_l1,
+                dpb,
+            );
+        }
+
+        buf.mbs[mb_addr].decoded = true;
+        if !buf.mbaff || bot == 1 {
+            if cabac.decode_terminate() != 0 {
+                break;
+            }
+        }
+    }
+
+    if buf.mbaff && pending_top_skip {
+        let last_pair = (total_mbs.saturating_sub(1)) / 2;
+        let f = buf.infer_mbaff_pair_field(last_pair, slice_id);
+        buf.mbs[2 * last_pair].is_field = f;
+        buf.apply_skip_mb(
+            2 * last_pair,
+            cur_qp,
+            slice_id,
+            sh,
+            sps,
+            pps,
+            curr_poc,
+            ref_l0,
+            ref_l1,
+            dpb,
+        );
+    }
     Ok(())
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_cavlc(
+    buf: &mut PicWorkBuf,
+    br: &mut BitReader<'_>,
+    rbsp: &[u8],
+    slice_id: u32,
+    sh: &SliceHeader,
+    sps: &SpsData,
+    pps: &PpsData,
+    curr_poc: i32,
+    ref_l0: &[usize],
+    ref_l1: &[usize],
+    dpb: &[RefPic],
+) -> Result<(), String> {
+    let stop_bit = rbsp_stop_bit(rbsp);
+    let total_mbs = buf.mbs.len();
+    let mut mb_addr = if buf.mbaff {
+        sh.first_mb.saturating_mul(2)
+    } else {
+        sh.first_mb
+    };
+    if mb_addr >= total_mbs {
+        return Err("H.264 first_mb_in_slice exceeds picture macroblocks".into());
+    }
+    let is_p = sh.slice_type == 0;
+    let is_b = sh.slice_type == 1;
+    let mut cur_qp = sh.slice_qp;
+    let mut pending_top_skip = false;
+
+    while mb_addr < total_mbs && br.bit_pos < stop_bit {
+        if is_p || is_b {
+            let skip_run = br.read_ue()? as usize;
+            if mb_addr.saturating_add(skip_run) > total_mbs {
+                return Err("H.264 mb_skip_run exceeds picture macroblocks".into());
+            }
+            for _ in 0..skip_run {
+                let pair = mb_addr / 2;
+                let bot = if buf.mbaff { mb_addr & 1 } else { 0 };
+                if buf.mbaff && bot == 0 {
+                    pending_top_skip = true;
+                    buf.mbs[mb_addr] = MbSlot::fresh();
+                    buf.mbs[mb_addr].decoded = true;
+                    buf.mbs[mb_addr].slice_id = slice_id;
+                    buf.mbs[mb_addr].is_skipped = true;
+                } else {
+                    if buf.mbaff && bot == 1 && pending_top_skip {
+                        let f = buf.infer_mbaff_pair_field(pair, slice_id);
+                        buf.mbs[2 * pair].is_field = f;
+                        buf.mbs[2 * pair + 1].is_field = f;
+                        buf.apply_skip_mb(
+                            2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1,
+                            dpb,
+                        );
+                        pending_top_skip = false;
+                    } else if buf.mbaff {
+                        buf.mbs[mb_addr].is_field = buf.mbs[2 * pair].is_field;
+                    }
+                    buf.apply_skip_mb(
+                        mb_addr, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                    );
+                }
+                mb_addr += 1;
+            }
+            if mb_addr >= total_mbs || br.bit_pos >= stop_bit {
+                break;
+            }
+        }
+
+        let pair = mb_addr / 2;
+        let bot = if buf.mbaff { mb_addr & 1 } else { 0 };
+        buf.mbs[mb_addr] = MbSlot::fresh();
+        buf.mbs[mb_addr].slice_id = slice_id;
+        buf.mbs[mb_addr].qp = cur_qp;
+        buf.mbs[mb_addr].deblock_idc = sh.deblock_idc;
+        buf.mbs[mb_addr].alpha_off = sh.alpha_off;
+        buf.mbs[mb_addr].beta_off = sh.beta_off;
+        buf.mbs[mb_addr].chroma_qp_off_u = pps.chroma_qp_offset_u;
+        buf.mbs[mb_addr].chroma_qp_off_v = pps.chroma_qp_offset_v;
+
+        if buf.mbaff && (bot == 0 || pending_top_skip) {
+            let pair_f = br.read_bit()? != 0;
+            buf.mbs[2 * pair].is_field = pair_f;
+            buf.mbs[2 * pair + 1].is_field = pair_f;
+            if pending_top_skip {
+                buf.apply_skip_mb(
+                    2 * pair, cur_qp, slice_id, sh, sps, pps, curr_poc, ref_l0, ref_l1, dpb,
+                );
+                pending_top_skip = false;
+            }
+        } else if buf.mbaff {
+            buf.mbs[mb_addr].is_field = buf.mbs[2 * pair].is_field;
+        } else {
+            buf.mbs[mb_addr].is_field = buf.field_pic;
+        }
+
+        let is_field_mb = buf.mbs[mb_addr].is_field;
+        let scan4 = if is_field_mb { &FIELD_SCAN_4X4 } else { &ZIGZAG_4X4 };
+        let scan8 = if is_field_mb { &FIELD_SCAN_8X8 } else { &ZIGZAG_8X8 };
+
+        let mb_type = br.read_ue()?;
+        let is_ipcm = (!is_p && !is_b && mb_type == 25)
+            || (is_p && mb_type == 30)
+            || (is_b && mb_type == 48);
+        let is_inxn = (!is_p && !is_b && mb_type == 0)
+            || (is_p && mb_type == 5)
+            || (is_b && mb_type == 23);
+        let i16_base = if is_p {
+            (6..=29).contains(&mb_type).then(|| mb_type - 6)
+        } else if is_b {
+            (24..=47).contains(&mb_type).then(|| mb_type - 24)
+        } else {
+            (1..=24).contains(&mb_type).then(|| mb_type - 1)
+        };
+
+        if is_ipcm {
+            while (br.bit_pos & 7) != 0 {
+                let _ = br.read_bit()?;
+            }
+            buf.mbs[mb_addr].is_intra = true;
+            buf.mbs[mb_addr].is_ipcm = true;
+            buf.mbs[mb_addr].qp = 0;
+            buf.mbs[mb_addr].nz_luma.fill(16);
+            let (base_y, stride_y, _, base_c, stride_c, _, bx_y, by_y, bx_c, by_c) =
+                buf.mb_plane_geom(mb_addr);
+            for dy in 0..16 {
+                let row = base_y + (by_y + dy) * stride_y;
+                for dx in 0..16 {
+                    buf.y[row + bx_y + dx] = br.read_bits(8)? as u8;
+                }
+            }
+            if sps.chroma_format_idc != 0 {
+                buf.mbs[mb_addr].nz_chroma[0].fill(16);
+                buf.mbs[mb_addr].nz_chroma[1].fill(16);
+                for dy in 0..8 {
+                    let row = base_c + (by_c + dy) * stride_c;
+                    for dx in 0..8 {
+                        buf.u[row + bx_c + dx] = br.read_bits(8)? as u8;
+                    }
+                }
+                for dy in 0..8 {
+                    let row = base_c + (by_c + dy) * stride_c;
+                    for dx in 0..8 {
+                        buf.v[row + bx_c + dx] = br.read_bits(8)? as u8;
+                    }
+                }
+            }
+            buf.mbs[mb_addr].decoded = true;
+            mb_addr += 1;
+            continue;
+        }
+
+        let read_cavlc_chroma = |buf: &mut PicWorkBuf,
+                                 br: &mut BitReader<'_>,
+                                 cbp_chroma: u8,
+                                 is_intra: bool|
+         -> Result<([i32; 4], [i32; 4], [[i32; 16]; 4], [[i32; 16]; 4]), String> {
+            let mut u_dc = [0i32; 4];
+            let mut v_dc = [0i32; 4];
+            let mut u_ac = [[0i32; 16]; 4];
+            let mut v_ac = [[0i32; 16]; 4];
+            if sps.chroma_format_idc == 0 {
+                return Ok((u_dc, v_dc, u_ac, v_ac));
+            }
+            if cbp_chroma >= 1 {
+                read_cavlc_block(br, -1, &mut u_dc)?;
+                read_cavlc_block(br, -1, &mut v_dc)?;
+            }
+            if cbp_chroma == 2 {
+                for pl in 0..2 {
+                    for by4 in 0..2 {
+                        for bx4 in 0..2 {
+                            let nc = buf.compute_nc_block(
+                                mb_addr,
+                                bx4,
+                                by4,
+                                Some(pl),
+                                pps.constrained_intra_pred,
+                                is_intra,
+                            );
+                            let mut zz = [0i32; 15];
+                            let tc = read_cavlc_block(br, nc, &mut zz)?;
+                            buf.mbs[mb_addr].nz_chroma[pl][by4 * 2 + bx4] = tc as u8;
+                            if tc > 0 {
+                                let dst = if pl == 0 {
+                                    &mut u_ac[by4 * 2 + bx4]
+                                } else {
+                                    &mut v_ac[by4 * 2 + bx4]
+                                };
+                                for z in 1..16 {
+                                    dst[scan4[z]] = zz[z - 1];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((u_dc, v_dc, u_ac, v_ac))
+        };
+
+        if is_inxn {
+            buf.mbs[mb_addr].is_intra = true;
+            buf.mbs[mb_addr].is_i4x4 = true;
+            let use_8x8 = if pps.transform_8x8_mode {
+                br.read_bit()? != 0
+            } else {
+                false
+            };
+            buf.mbs[mb_addr].transform_8x8 = use_8x8;
+            let mode_pos: &[(usize, usize)] = if use_8x8 {
+                &[(0, 0), (2, 0), (0, 2), (2, 2)]
+            } else {
+                &LUMA_4X4_ZORDER
+            };
+            let mut modes = [2u8; 16];
+            for &(dx, dy) in mode_pos {
+                let predicted =
+                    buf.predicted_intra4_mode(mb_addr, dx, dy, pps.constrained_intra_pred);
+                let mode = if br.read_bit()? != 0 {
+                    predicted
+                } else {
+                    let rem = br.read_bits(3)? as u8;
+                    rem + u8::from(rem >= predicted)
+                };
+                modes[dy * 4 + dx] = mode;
+                for yy in 0..if use_8x8 { 2 } else { 1 } {
+                    for xx in 0..if use_8x8 { 2 } else { 1 } {
+                        buf.mbs[mb_addr].intra4_mode[(dy + yy) * 4 + dx + xx] = mode;
+                    }
+                }
+            }
+            let chroma_mode = if sps.chroma_format_idc != 0 {
+                let cm = br.read_ue()?;
+                if cm > 3 {
+                    return Err(format!("invalid H.264 intra_chroma_pred_mode {cm}"));
+                }
+                cm as u8
+            } else {
+                0
+            };
+            buf.mbs[mb_addr].chroma_pred_mode = chroma_mode;
+            let cbp_code = br.read_ue()? as usize;
+            let cbp = *INTRA_CODENUM_TO_CBP
+                .get(cbp_code)
+                .ok_or_else(|| format!("invalid intra CBP codeNum {cbp_code}"))?;
+            let cbp_luma = cbp & 0x0F;
+            let cbp_chroma = cbp >> 4;
+            buf.mbs[mb_addr].cbp_luma = cbp_luma;
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+            if cbp != 0 {
+                cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+            }
+            buf.mbs[mb_addr].qp = cur_qp;
+
+            let (base_y, stride_y, _, base_c, stride_c, _, bx_y, by_y, bx_c, by_c) =
+                buf.mb_plane_geom(mb_addr);
+            if use_8x8 {
+                let s8 = &pps.scale8x8[0];
+                for (sub8, &(dx, dy)) in [(0usize, 0usize), (2, 0), (0, 2), (2, 2)]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut q64 = [0i32; 64];
+                    if (cbp_luma & (1 << sub8)) != 0 {
+                        let mut zz64 = [0i32; 64];
+                        for b4 in 0..4usize {
+                            let sbx = dx + (b4 & 1);
+                            let sby = dy + (b4 >> 1);
+                            let nc = buf.compute_nc_block(
+                                mb_addr,
+                                sbx,
+                                sby,
+                                None,
+                                pps.constrained_intra_pred,
+                                true,
+                            );
+                            let mut sub_zz = [0i32; 16];
+                            let tc = read_cavlc_block(br, nc, &mut sub_zz)?;
+                            buf.mbs[mb_addr].nz_luma[sby * 4 + sbx] = tc as u8;
+                            for k in 0..16 {
+                                zz64[4 * k + b4] = sub_zz[k];
+                            }
+                        }
+                        for z in 0..64 {
+                            q64[scan8[z]] = zz64[z];
+                        }
+                    }
+                    let res = inverse_dct_8x8(&dequant8x8_scaled(&q64, cur_qp, s8));
+                    let (ht, hl, htl, htr) =
+                        buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
+                    let pred = intra8_pred_strided(
+                        &buf.y,
+                        base_y,
+                        stride_y,
+                        buf.coded_w,
+                        bx_y + dx * 4,
+                        by_y + dy * 4,
+                        modes[dy * 4 + dx],
+                        ht,
+                        hl,
+                        htl,
+                        htr,
+                    );
+                    for y in 0..8 {
+                        let row = base_y + (by_y + dy * 4 + y) * stride_y;
+                        for x in 0..8 {
+                            buf.y[row + bx_y + dx * 4 + x] =
+                                (i32::from(pred[y * 8 + x]) + res[y * 8 + x]).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            } else {
+                let s4 = &pps.scale4x4[0];
+                for &(dx, dy) in &LUMA_4X4_ZORDER {
+                    let bi = dy * 4 + dx;
+                    let mut q = [0i32; 16];
+                    if (cbp_luma & (1 << ((dy / 2) * 2 + dx / 2))) != 0 {
+                        let nc = buf.compute_nc_block(
+                            mb_addr,
+                            dx,
+                            dy,
+                            None,
+                            pps.constrained_intra_pred,
+                            true,
+                        );
+                        let mut zz = [0i32; 16];
+                        let tc = read_cavlc_block(br, nc, &mut zz)?;
+                        buf.mbs[mb_addr].nz_luma[bi] = tc as u8;
+                        for z in 0..16 {
+                            q[scan4[z]] = zz[z];
+                        }
+                    }
+                    let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
+                    let (ht, hl, htl, htr) =
+                        buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
+                    let pred = intra4_pred_strided(
+                        &buf.y,
+                        base_y,
+                        stride_y,
+                        buf.coded_w,
+                        bx_y + dx * 4,
+                        by_y + dy * 4,
+                        modes[bi],
+                        ht,
+                        hl,
+                        htl,
+                        htr,
+                    );
+                    for y in 0..4 {
+                        let row = base_y + (by_y + dy * 4 + y) * stride_y;
+                        for x in 0..4 {
+                            buf.y[row + bx_y + dx * 4 + x] =
+                                (i32::from(pred[y * 4 + x]) + res[y * 4 + x]).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+
+            if sps.chroma_format_idc != 0 {
+                let (u_dc, v_dc, u_ac, v_ac) = read_cavlc_chroma(buf, br, cbp_chroma, true)?;
+                let (ht, hl, htl) =
+                    buf.mb_intra_avail_flags(mb_addr, is_field_mb, pps.constrained_intra_pred);
+                let cw = buf.coded_w / 2;
+                let pred_u = chroma8_pred_strided(
+                    &buf.u,
+                    base_c,
+                    stride_c,
+                    cw,
+                    bx_c,
+                    by_c,
+                    u32::from(chroma_mode),
+                    ht,
+                    hl,
+                    htl,
+                );
+                let pred_v = chroma8_pred_strided(
+                    &buf.v,
+                    base_c,
+                    stride_c,
+                    cw,
+                    bx_c,
+                    by_c,
+                    u32::from(chroma_mode),
+                    ht,
+                    hl,
+                    htl,
+                );
+                buf.reconstruct_chroma_mb(
+                    mb_addr, &pred_u, &pred_v, &u_dc, &v_dc, &u_ac, &v_ac, pps, true,
+                );
+            }
+        } else if let Some(t) = i16_base {
+            let pred_mode = t % 4;
+            let cbp_chroma = ((t / 4) % 3) as u8;
+            let has_luma_ac = t >= 12;
+            buf.mbs[mb_addr].is_intra = true;
+            buf.mbs[mb_addr].cbp_luma = if has_luma_ac { 0x0F } else { 0 };
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+            let chroma_mode = if sps.chroma_format_idc != 0 {
+                let cm = br.read_ue()?;
+                if cm > 3 {
+                    return Err(format!("invalid H.264 intra_chroma_pred_mode {cm}"));
+                }
+                cm as u8
+            } else {
+                0
+            };
+            buf.mbs[mb_addr].chroma_pred_mode = chroma_mode;
+            cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+            buf.mbs[mb_addr].qp = cur_qp;
+
+            let dc_nc = buf.compute_nc_block(
+                mb_addr,
+                0,
+                0,
+                None,
+                pps.constrained_intra_pred,
+                true,
+            );
+            let mut dc_zz = [0i32; 16];
+            read_cavlc_block(br, dc_nc, &mut dc_zz)?;
+            let mut dc_q = [0i32; 16];
+            for z in 0..16 {
+                dc_q[scan4[z]] = dc_zz[z];
+            }
+            let mut ac_q = [[0i32; 16]; 16];
+            if has_luma_ac {
+                for &(bx4, by4) in &LUMA_4X4_ZORDER {
+                    let bi = by4 * 4 + bx4;
+                    let nc = buf.compute_nc_block(
+                        mb_addr,
+                        bx4,
+                        by4,
+                        None,
+                        pps.constrained_intra_pred,
+                        true,
+                    );
+                    let mut zz = [0i32; 15];
+                    let tc = read_cavlc_block(br, nc, &mut zz)?;
+                    buf.mbs[mb_addr].nz_luma[bi] = tc as u8;
+                    if tc > 0 {
+                        for z in 1..16 {
+                            ac_q[bi][scan4[z]] = zz[z - 1];
+                        }
+                    }
+                }
+            }
+            let (u_dc, v_dc, u_ac, v_ac) = read_cavlc_chroma(buf, br, cbp_chroma, true)?;
+            buf.reconstruct_intra16_mb(
+                mb_addr, pred_mode, chroma_mode, &dc_q, &ac_q, &u_dc, &v_dc, &u_ac, &v_ac, sps, pps,
+            );
+        } else if is_p || is_b {
+            let eff_l0 = if buf.mbaff && is_field_mb {
+                sh.num_ref_l0 * 2
+            } else {
+                sh.num_ref_l0
+            };
+            let eff_l1 = if buf.mbaff && is_field_mb {
+                sh.num_ref_l1 * 2
+            } else {
+                sh.num_ref_l1
+            };
+            let mut no_sub_lt_8x8 = true;
+
+            if is_b && mb_type == 0 {
+                buf.mbs[mb_addr].is_direct = true;
+                no_sub_lt_8x8 = sps.direct_8x8_inference;
+                for sub8 in 0..4usize {
+                    let d4 = buf.derive_b_direct_sub8(
+                        mb_addr,
+                        sub8,
+                        sh.direct_spatial,
+                        sps.direct_8x8_inference,
+                        curr_poc,
+                        ref_l0,
+                        ref_l1,
+                        dpb,
+                    );
+                    let sx = (sub8 % 2) * 2;
+                    let sy = (sub8 / 2) * 2;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let b = (sy + dy) * 4 + sx + dx;
+                            let (r0, m0, r1, m1) = d4[dy * 2 + dx];
+                            buf.mbs[mb_addr].ref_l0[b] = r0;
+                            buf.mbs[mb_addr].mv_l0[b] = m0;
+                            buf.mbs[mb_addr].ref_l1[b] = r1;
+                            buf.mbs[mb_addr].mv_l1[b] = m1;
+                        }
+                    }
+                }
+            } else if (is_p && (mb_type == 3 || mb_type == 4)) || (is_b && mb_type == 22) {
+                let mut sub_types = [0u8; 4];
+                for st in &mut sub_types {
+                    let v = br.read_ue()?;
+                    if (is_p && v > 3) || (is_b && v > 12) {
+                        return Err(format!("invalid sub_mb_type {v}"));
+                    }
+                    *st = v as u8;
+                }
+                let mut sub_dir = [0u8; 4];
+                for s in 0..4 {
+                    if is_b {
+                        if sub_types[s] == 0 {
+                            sub_dir[s] = 0;
+                            if !sps.direct_8x8_inference {
+                                no_sub_lt_8x8 = false;
+                            }
+                        } else {
+                            let (d, parts) = b_sub_mb_partitions(sub_types[s]);
+                            sub_dir[s] = d;
+                            if parts.len() > 1 {
+                                no_sub_lt_8x8 = false;
+                            }
+                        }
+                    } else {
+                        sub_dir[s] = 1;
+                        if sub_types[s] != 0 {
+                            no_sub_lt_8x8 = false;
+                        }
+                    }
+                }
+                for s in 0..4 {
+                    if (sub_dir[s] & 1) != 0 {
+                        let r = if eff_l0 > 1 && !(is_p && mb_type == 4) {
+                            read_ref_index(br, (eff_l0 - 1) as u32)? as i8
+                        } else {
+                            0
+                        };
+                        let sx = (s % 2) * 2;
+                        let sy = (s / 2) * 2;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                buf.mbs[mb_addr].ref_l0[(sy + dy) * 4 + sx + dx] = r;
+                            }
+                        }
+                    }
+                }
+                if is_b {
+                    for s in 0..4 {
+                        if (sub_dir[s] & 2) != 0 {
+                            let r = if eff_l1 > 1 {
+                                read_ref_index(br, (eff_l1 - 1) as u32)? as i8
+                            } else {
+                                0
+                            };
+                            let sx = (s % 2) * 2;
+                            let sy = (s / 2) * 2;
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    buf.mbs[mb_addr].ref_l1[(sy + dy) * 4 + sx + dx] = r;
+                                }
+                            }
+                        }
+                    }
+                    for s in 0..4 {
+                        if sub_types[s] == 0 {
+                            let d4 = buf.derive_b_direct_sub8(
+                                mb_addr,
+                                s,
+                                sh.direct_spatial,
+                                sps.direct_8x8_inference,
+                                curr_poc,
+                                ref_l0,
+                                ref_l1,
+                                dpb,
+                            );
+                            let sx = (s % 2) * 2;
+                            let sy = (s / 2) * 2;
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    let b = (sy + dy) * 4 + sx + dx;
+                                    let (r0, m0, r1, m1) = d4[dy * 2 + dx];
+                                    buf.mbs[mb_addr].ref_l0[b] = r0;
+                                    buf.mbs[mb_addr].mv_l0[b] = m0;
+                                    buf.mbs[mb_addr].ref_l1[b] = r1;
+                                    buf.mbs[mb_addr].mv_l1[b] = m1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for list in 0..if is_b { 2usize } else { 1usize } {
+                    let bit = 1u8 << list;
+                    for s in 0..4 {
+                        if (sub_dir[s] & bit) == 0 {
+                            continue;
+                        }
+                        let sx = (s % 2) * 2;
+                        let sy = (s / 2) * 2;
+                        let parts = if is_b {
+                            b_sub_mb_partitions(sub_types[s]).1
+                        } else {
+                            p_sub_mb_partitions(sub_types[s])
+                        };
+                        let r = if list == 0 {
+                            buf.mbs[mb_addr].ref_l0[sy * 4 + sx]
+                        } else {
+                            buf.mbs[mb_addr].ref_l1[sy * 4 + sx]
+                        };
+                        for &(ox, oy, pw, ph) in parts {
+                            let bx = sx + ox;
+                            let by = sy + oy;
+                            let dx = br.read_se()?;
+                            let dy = br.read_se()?;
+                            let mvp = buf.predict_mv(mb_addr, bx, by, pw, ph, list, r, false);
+                            let mv = (mvp.0 + dx, mvp.1 + dy);
+                            for yy in 0..ph {
+                                for xx in 0..pw {
+                                    let bi = (by + yy) * 4 + bx + xx;
+                                    if list == 0 {
+                                        buf.mbs[mb_addr].mv_l0[bi] = mv;
+                                    } else {
+                                        buf.mbs[mb_addr].mv_l1[bi] = mv;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let parts = if is_b {
+                    b_mb_partitions(mb_type)
+                } else {
+                    p_mb_partitions(mb_type)
+                };
+                if parts.is_empty() {
+                    return Err(format!("unsupported inter mb_type {mb_type}"));
+                }
+                for &(bx, by, pw, ph, dir) in parts {
+                    if (dir & 1) != 0 {
+                        let r = if eff_l0 > 1 {
+                            read_ref_index(br, (eff_l0 - 1) as u32)? as i8
+                        } else {
+                            0
+                        };
+                        for yy in 0..ph {
+                            for xx in 0..pw {
+                                buf.mbs[mb_addr].ref_l0[(by + yy) * 4 + bx + xx] = r;
+                            }
+                        }
+                    }
+                }
+                if is_b {
+                    for &(bx, by, pw, ph, dir) in parts {
+                        if (dir & 2) != 0 {
+                            let r = if eff_l1 > 1 {
+                                read_ref_index(br, (eff_l1 - 1) as u32)? as i8
+                            } else {
+                                0
+                            };
+                            for yy in 0..ph {
+                                for xx in 0..pw {
+                                    buf.mbs[mb_addr].ref_l1[(by + yy) * 4 + bx + xx] = r;
+                                }
+                            }
+                        }
+                    }
+                }
+                for list in 0..if is_b { 2usize } else { 1usize } {
+                    let bit = 1u8 << list;
+                    for &(bx, by, pw, ph, dir) in parts {
+                        if (dir & bit) == 0 {
+                            continue;
+                        }
+                        let r = if list == 0 {
+                            buf.mbs[mb_addr].ref_l0[by * 4 + bx]
+                        } else {
+                            buf.mbs[mb_addr].ref_l1[by * 4 + bx]
+                        };
+                        let dx = br.read_se()?;
+                        let dy = br.read_se()?;
+                        let mvp = buf.predict_mv(mb_addr, bx, by, pw, ph, list, r, false);
+                        let mv = (mvp.0 + dx, mvp.1 + dy);
+                        for yy in 0..ph {
+                            for xx in 0..pw {
+                                let bi = (by + yy) * 4 + bx + xx;
+                                if list == 0 {
+                                    buf.mbs[mb_addr].mv_l0[bi] = mv;
+                                } else {
+                                    buf.mbs[mb_addr].mv_l1[bi] = mv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let cbp_code = br.read_ue()? as usize;
+            let cbp = *INTER_CODENUM_TO_CBP
+                .get(cbp_code)
+                .ok_or_else(|| format!("invalid inter CBP codeNum {cbp_code}"))?;
+            let cbp_luma = cbp & 0x0F;
+            let cbp_chroma = cbp >> 4;
+            buf.mbs[mb_addr].cbp_luma = cbp_luma;
+            buf.mbs[mb_addr].cbp_chroma = cbp_chroma;
+
+            let use_8x8 = if cbp_luma != 0 && pps.transform_8x8_mode && no_sub_lt_8x8 {
+                br.read_bit()? != 0
+            } else {
+                false
+            };
+            buf.mbs[mb_addr].transform_8x8 = use_8x8;
+
+            let mut luma_4x4_q = [[0i32; 16]; 16];
+            let mut luma_8x8_q = [[0i32; 64]; 4];
+            let mut u_dc = [0i32; 4];
+            let mut v_dc = [0i32; 4];
+            let mut u_ac = [[0i32; 16]; 4];
+            let mut v_ac = [[0i32; 16]; 4];
+
+            if cbp != 0 {
+                cur_qp = (i32::from(cur_qp) + br.read_se()?).rem_euclid(52) as u8;
+                buf.mbs[mb_addr].qp = cur_qp;
+                if use_8x8 {
+                    for sub8 in 0..4usize {
+                        if (cbp_luma & (1 << sub8)) != 0 {
+                            let sx = (sub8 % 2) * 2;
+                            let sy = (sub8 / 2) * 2;
+                            let mut zz64 = [0i32; 64];
+                            for b4 in 0..4usize {
+                                let sbx = sx + (b4 & 1);
+                                let sby = sy + (b4 >> 1);
+                                let nc =
+                                    buf.compute_nc_block(mb_addr, sbx, sby, None, false, false);
+                                let mut sub_zz = [0i32; 16];
+                                let tc = read_cavlc_block(br, nc, &mut sub_zz)?;
+                                buf.mbs[mb_addr].nz_luma[sby * 4 + sbx] = tc as u8;
+                                for k in 0..16 {
+                                    zz64[4 * k + b4] = sub_zz[k];
+                                }
+                            }
+                            for z in 0..64 {
+                                luma_8x8_q[sub8][scan8[z]] = zz64[z];
+                            }
+                        }
+                    }
+                } else {
+                    for (z_idx, &(bx4, by4)) in LUMA_4X4_ZORDER.iter().enumerate() {
+                        let sub8 = z_idx / 4;
+                        let bi = by4 * 4 + bx4;
+                        if (cbp_luma & (1 << sub8)) != 0 {
+                            let nc = buf.compute_nc_block(mb_addr, bx4, by4, None, false, false);
+                            let mut zz = [0i32; 16];
+                            let tc = read_cavlc_block(br, nc, &mut zz)?;
+                            buf.mbs[mb_addr].nz_luma[bi] = tc as u8;
+                            if tc > 0 {
+                                for z in 0..16 {
+                                    luma_4x4_q[bi][scan4[z]] = zz[z];
+                                }
+                            }
+                        }
+                    }
+                }
+                let (ud, vd, ua, va) = read_cavlc_chroma(buf, br, cbp_chroma, false)?;
+                u_dc = ud;
+                v_dc = vd;
+                u_ac = ua;
+                v_ac = va;
+            }
+
+            buf.reconstruct_inter_mb(
+                mb_addr,
+                use_8x8,
+                &luma_4x4_q,
+                &luma_8x8_q,
+                &u_dc,
+                &v_dc,
+                &u_ac,
+                &v_ac,
+                sh,
+                sps,
+                pps,
+                curr_poc,
+                ref_l0,
+                ref_l1,
+                dpb,
+            );
+        } else {
+            return Err(format!("unsupported intra mb_type {mb_type}"));
+        }
+
+        buf.mbs[mb_addr].decoded = true;
+        mb_addr += 1;
+    }
+
+    if buf.mbaff && pending_top_skip {
+        let last_pair = (total_mbs.saturating_sub(1)) / 2;
+        let f = buf.infer_mbaff_pair_field(last_pair, slice_id);
+        buf.mbs[2 * last_pair].is_field = f;
+        buf.apply_skip_mb(
+            2 * last_pair,
+            cur_qp,
+            slice_id,
+            sh,
+            sps,
+            pps,
+            curr_poc,
+            ref_l0,
+            ref_l1,
+            dpb,
+        );
+    }
+    Ok(())
+}
+
+fn build_intra16_pred(
+    recon_y: &[u8],
+    w: usize,
+    _h: usize,
+    mbx: usize,
+    mby: usize,
+    mode: u32,
+) -> [u8; 256] {
+    intra16_pred_strided(
+        recon_y,
+        0,
+        w,
+        w,
+        mbx * 16,
+        mby * 16,
+        mode,
+        mby > 0,
+        mbx > 0,
+        mbx > 0 && mby > 0,
+    )
+}
+
+fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        let sc = if data[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i + sc;
+        let mut end = data.len();
+        let mut j = start;
+        while j + 3 <= data.len() {
+            if data[j..].starts_with(&[0, 0, 0, 1]) || data[j..].starts_with(&[0, 0, 1]) {
+                end = j;
+                break;
+            }
+            j += 1;
+        }
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > start {
+            out.push(&data[start..end]);
+        }
+        i = end;
+    }
+    out
+}
+
+pub struct BaselineH264Decoder {
+    width: usize,
+    height: usize,
+    nal_length_size: usize,
+    sps_list: Vec<Option<SpsData>>,
+    pps_list: Vec<Option<PpsData>>,
+    active_sps_id: usize,
+    dpb: Vec<RefPic>,
+    next_pic_id: i32,
+    prev_poc_msb: i32,
+    prev_poc_lsb: i32,
+    prev_frame_num: i32,
+    prev_frame_num_offset: i32,
+    pending_field_frame: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, bool)>,
+}
+
+impl BaselineH264Decoder {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            nal_length_size: 4,
+            sps_list: vec![None; 32],
+            pps_list: vec![None; 256],
+            active_sps_id: 0,
+            dpb: Vec::new(),
+            next_pic_id: 1,
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
+            prev_frame_num: 0,
+            prev_frame_num_offset: 0,
+            pending_field_frame: None,
+        }
+    }
+
+    fn ingest_param_nal(&mut self, nal: &[u8]) -> Result<(), String> {
+        if nal.is_empty() {
+            return Ok(());
+        }
+        match nal[0] & 0x1F {
+            7 => {
+                let rbsp = ebsp_to_rbsp(nal);
+                let sps = parse_sps_rbsp(&rbsp)?;
+                let sps_id = sps.sps_id;
+                self.width = sps.width;
+                self.height = sps.height;
+                self.active_sps_id = sps_id;
+                self.sps_list[sps_id] = Some(sps);
+            }
+            8 => {
+                let rbsp = ebsp_to_rbsp(nal);
+                let pps = parse_pps_rbsp(&rbsp, &self.sps_list)?;
+                let pps_id = pps.pps_id;
+                self.pps_list[pps_id] = Some(pps);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn from_annexb(data: &[u8]) -> Result<Self, String> {
+        let mut dec = Self::empty();
+        for nal in split_annexb_nals(data) {
+            if matches!(nal[0] & 0x1F, 7 | 8) {
+                dec.ingest_param_nal(nal)?;
+            }
+        }
+        if dec.width == 0 || dec.height == 0 {
+            return Err("no H.264 SPS found in Annex-B stream".into());
+        }
+        Ok(dec)
+    }
+
+    pub fn from_avcc(avcc: &[u8]) -> Result<Self, String> {
+        if avcc.starts_with(&[0, 0, 0, 1]) || avcc.starts_with(&[0, 0, 1]) {
+            return Self::from_annexb(avcc);
+        }
+        if avcc.len() < 7 {
+            return Err("avcc too short".into());
+        }
+        let mut dec = Self::empty();
+        dec.nal_length_size = usize::from(avcc[4] & 0x03) + 1;
+        let num_sps = usize::from(avcc[5] & 0x1F);
+        let mut pos = 6usize;
+        for _ in 0..num_sps {
+            if pos + 2 > avcc.len() {
+                return Err("avcc sps header truncated".into());
+            }
+            let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > avcc.len() {
+                return Err("avcc sps truncated".into());
+            }
+            dec.ingest_param_nal(&avcc[pos..pos + len])?;
+            pos += len;
+        }
+        if pos < avcc.len() {
+            let num_pps = usize::from(avcc[pos]);
+            pos += 1;
+            for _ in 0..num_pps {
+                if pos + 2 > avcc.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+                pos += 2;
+                if pos + len > avcc.len() {
+                    break;
+                }
+                dec.ingest_param_nal(&avcc[pos..pos + len])?;
+                pos += len;
+            }
+        }
+        if dec.width == 0 || dec.height == 0 {
+            return Err("avcc contains no valid SPS".into());
+        }
+        Ok(dec)
+    }
+
+    fn compute_poc(&mut self, sh: &SliceHeader, sps: &SpsData) -> (i32, i32, i32) {
+        let max_fn = 1i32 << sps.frame_num_bits;
+        let has_mmco5 = sh.mmco.iter().any(|m| matches!(m, MmcoOp::ClearAll));
+        if sh.is_idr {
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
+            self.prev_frame_num = 0;
+            self.prev_frame_num_offset = 0;
+        }
+        let (top_poc, bottom_poc) = match sps.poc_type {
+            0 => {
+                let max_lsb = 1i32 << sps.poc_lsb_bits;
+                let lsb = sh.poc_lsb as i32;
+                let msb = if lsb < self.prev_poc_lsb && (self.prev_poc_lsb - lsb) >= (max_lsb / 2) {
+                    self.prev_poc_msb + max_lsb
+                } else if lsb > self.prev_poc_lsb && (lsb - self.prev_poc_lsb) > (max_lsb / 2) {
+                    self.prev_poc_msb - max_lsb
+                } else {
+                    self.prev_poc_msb
+                };
+                let tp = msb + lsb;
+                let bp = if sh.field_pic {
+                    tp
+                } else {
+                    tp + sh.delta_poc_bottom
+                };
+                if sh.nal_ref_idc != 0 {
+                    if has_mmco5 {
+                        self.prev_poc_msb = 0;
+                        self.prev_poc_lsb = if sh.field_pic && sh.bottom_field { 0 } else { tp };
+                    } else {
+                        self.prev_poc_msb = msb;
+                        self.prev_poc_lsb = lsb;
+                    }
+                }
+                (tp, bp)
+            }
+            1 => {
+                let fn_off = if sh.is_idr {
+                    0
+                } else if sh.frame_num < self.prev_frame_num {
+                    self.prev_frame_num_offset + max_fn
+                } else {
+                    self.prev_frame_num_offset
+                };
+                let cycle_len = sps.poc_cycle_offsets.len() as i32;
+                let mut abs_fn = if cycle_len != 0 {
+                    fn_off + sh.frame_num
+                } else {
+                    0
+                };
+                if sh.nal_ref_idc == 0 && abs_fn > 0 {
+                    abs_fn -= 1;
+                }
+                let expected = if abs_fn > 0 && cycle_len > 0 {
+                    let per_cycle: i32 = sps.poc_cycle_offsets.iter().sum();
+                    let cyc = (abs_fn - 1) / cycle_len;
+                    let rem = ((abs_fn - 1) % cycle_len) as usize;
+                    cyc * per_cycle + sps.poc_cycle_offsets[..=rem].iter().sum::<i32>()
+                } else {
+                    0
+                } + if sh.nal_ref_idc == 0 {
+                    sps.offset_for_non_ref_pic
+                } else {
+                    0
+                };
+                let tp = expected + sh.delta_poc[0];
+                let bp = tp + sps.offset_for_top_to_bottom_field + sh.delta_poc[1];
+                self.prev_frame_num = if has_mmco5 { 0 } else { sh.frame_num };
+                self.prev_frame_num_offset = if has_mmco5 { 0 } else { fn_off };
+                if sh.field_pic {
+                    if sh.bottom_field {
+                        (bp, bp)
+                    } else {
+                        (tp, tp)
+                    }
+                } else {
+                    (tp, bp)
+                }
+            }
+            _ => {
+                let fn_off = if sh.is_idr {
+                    0
+                } else if sh.frame_num < self.prev_frame_num {
+                    self.prev_frame_num_offset + max_fn
+                } else {
+                    self.prev_frame_num_offset
+                };
+                let temp = if sh.is_idr {
+                    0
+                } else if sh.nal_ref_idc == 0 {
+                    2 * (fn_off + sh.frame_num) - 1
+                } else {
+                    2 * (fn_off + sh.frame_num)
+                };
+                self.prev_frame_num = if has_mmco5 { 0 } else { sh.frame_num };
+                self.prev_frame_num_offset = if has_mmco5 { 0 } else { fn_off };
+                (temp, temp)
+            }
+        };
+        let poc = if sh.field_pic {
+            if sh.bottom_field { bottom_poc } else { top_poc }
+        } else {
+            top_poc.min(bottom_poc)
+        };
+        (poc, top_poc, bottom_poc)
+    }
+
+    fn build_ref_lists(&self, sh: &SliceHeader, sps: &SpsData, curr_poc: i32) -> (Vec<usize>, Vec<usize>) {
+        if sh.slice_type == 2 || self.dpb.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let max_fn = 1i32 << sps.frame_num_bits;
+        let pic_num_of = |p: &RefPic| -> i32 {
+            if p.frame_num > sh.frame_num {
+                p.frame_num - max_fn
+            } else {
+                p.frame_num
+            }
+        };
+
+        let mut short_indices: Vec<usize> = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.long_term_idx.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        let mut long_indices: Vec<usize> = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.long_term_idx.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        long_indices.sort_by_key(|&i| self.dpb[i].long_term_idx.unwrap_or(0));
+
+        let mut l0 = Vec::new();
+        let mut l1 = Vec::new();
+        if sh.slice_type == 0 {
+            short_indices.sort_by(|&a, &b| pic_num_of(&self.dpb[b]).cmp(&pic_num_of(&self.dpb[a])));
+            l0.extend_from_slice(&short_indices);
+            l0.extend_from_slice(&long_indices);
+        } else {
+            let mut before: Vec<usize> = short_indices
+                .iter()
+                .copied()
+                .filter(|&i| self.dpb[i].poc < curr_poc)
+                .collect();
+            let mut after: Vec<usize> = short_indices
+                .iter()
+                .copied()
+                .filter(|&i| self.dpb[i].poc >= curr_poc)
+                .collect();
+            before.sort_by(|&a, &b| self.dpb[b].poc.cmp(&self.dpb[a].poc));
+            after.sort_by(|&a, &b| self.dpb[a].poc.cmp(&self.dpb[b].poc));
+            l0.extend_from_slice(&before);
+            l0.extend_from_slice(&after);
+            l0.extend_from_slice(&long_indices);
+
+            let mut after1: Vec<usize> = short_indices
+                .iter()
+                .copied()
+                .filter(|&i| self.dpb[i].poc > curr_poc)
+                .collect();
+            let mut before1: Vec<usize> = short_indices
+                .iter()
+                .copied()
+                .filter(|&i| self.dpb[i].poc <= curr_poc)
+                .collect();
+            after1.sort_by(|&a, &b| self.dpb[a].poc.cmp(&self.dpb[b].poc));
+            before1.sort_by(|&a, &b| self.dpb[b].poc.cmp(&self.dpb[a].poc));
+            l1.extend_from_slice(&after1);
+            l1.extend_from_slice(&before1);
+            l1.extend_from_slice(&long_indices);
+            if l1.len() > 1 && l1 == l0 {
+                l1.swap(0, 1);
+            }
+        }
+
+        let apply_rplm = |list: &mut Vec<usize>, ops: &[RplmOp], active: usize| {
+            if list.is_empty() {
+                return;
+            }
+            while list.len() < active {
+                let fill = list[0];
+                list.push(fill);
+            }
+            let mut pred_pn = sh.frame_num;
+            let mut ref_idx = 0usize;
+            for &op in ops {
+                if ref_idx >= active {
+                    break;
+                }
+                let found = match op {
+                    RplmOp::SubDiff(d) => {
+                        let mut pn = pred_pn - (d as i32);
+                        if pn < 0 {
+                            pn += max_fn;
+                        }
+                        pred_pn = pn;
+                        let target = if pn > sh.frame_num { pn - max_fn } else { pn };
+                        self.dpb
+                            .iter()
+                            .position(|p| p.long_term_idx.is_none() && pic_num_of(p) == target)
+                    }
+                    RplmOp::AddDiff(d) => {
+                        let mut pn = pred_pn + (d as i32);
+                        if pn >= max_fn {
+                            pn -= max_fn;
+                        }
+                        pred_pn = pn;
+                        let target = if pn > sh.frame_num { pn - max_fn } else { pn };
+                        self.dpb
+                            .iter()
+                            .position(|p| p.long_term_idx.is_none() && pic_num_of(p) == target)
+                    }
+                    RplmOp::LongTerm(lt) => self
+                        .dpb
+                        .iter()
+                        .position(|p| p.long_term_idx == Some(lt)),
+                };
+                if let Some(dpb_idx) = found {
+                    list.insert(ref_idx, dpb_idx);
+                    let mut k = ref_idx + 1;
+                    while k < list.len() {
+                        if list[k] == dpb_idx {
+                            list.remove(k);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    ref_idx += 1;
+                }
+            }
+            list.truncate(active);
+        };
+
+        apply_rplm(&mut l0, &sh.rplm_l0, sh.num_ref_l0);
+        if sh.slice_type == 1 {
+            apply_rplm(&mut l1, &sh.rplm_l1, sh.num_ref_l1);
+        }
+        (l0, l1)
+    }
+
+    fn deblock_picture(&self, buf: &mut PicWorkBuf) {
+        let mut infos = Vec::with_capacity(buf.mbs.len());
+        for slot in &buf.mbs {
+            let mut nz_mask = 0u16;
+            for (i, &nz) in slot.nz_luma.iter().enumerate() {
+                if nz != 0 {
+                    nz_mask |= 1 << i;
+                }
+            }
+            let mut mv0 = [(0i16, 0i16); 16];
+            let mut mv1 = [(0i16, 0i16); 16];
+            for i in 0..16 {
+                mv0[i] = (
+                    slot.mv_l0[i].0.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    slot.mv_l0[i].1.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                mv1[i] = (
+                    slot.mv_l1[i].0.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    slot.mv_l1[i].1.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+            }
+            infos.push(DecodedMbDeblock {
+                is_intra: slot.is_intra,
+                is_field: slot.is_field,
+                qp: slot.qp,
+                chroma_qp_offset_u: slot.chroma_qp_off_u,
+                chroma_qp_offset_v: slot.chroma_qp_off_v,
+                disable_deblock: slot.deblock_idc,
+                alpha_offset: slot.alpha_off,
+                beta_offset: slot.beta_off,
+                slice_id: slot.slice_id,
+                transform_8x8: slot.transform_8x8,
+                nz_luma_mask: nz_mask,
+                mv_l0: mv0,
+                ref_id_l0: slot.ref_id_l0,
+                mv_l1: mv1,
+                ref_id_l1: slot.ref_id_l1,
+            });
+        }
+        if buf.field_pic {
+            let fh = buf.coded_h / 2;
+            let cw = buf.coded_w / 2;
+            let fch = fh / 2;
+            let par = usize::from(buf.bottom_field);
+            let mut fy = vec![128u8; buf.coded_w * fh];
+            let mut fu = vec![128u8; cw * fch];
+            let mut fv = vec![128u8; cw * fch];
+            for r in 0..fh {
+                let src = (2 * r + par) * buf.coded_w;
+                fy[r * buf.coded_w..(r + 1) * buf.coded_w]
+                    .copy_from_slice(&buf.y[src..src + buf.coded_w]);
+            }
+            for r in 0..fch {
+                let src = (2 * r + par) * cw;
+                fu[r * cw..(r + 1) * cw].copy_from_slice(&buf.u[src..src + cw]);
+                fv[r * cw..(r + 1) * cw].copy_from_slice(&buf.v[src..src + cw]);
+            }
+            deblock_decoded_picture(&mut fy, &mut fu, &mut fv, buf.coded_w, fh, &infos, false, true);
+            for r in 0..fh {
+                let dst = (2 * r + par) * buf.coded_w;
+                buf.y[dst..dst + buf.coded_w]
+                    .copy_from_slice(&fy[r * buf.coded_w..(r + 1) * buf.coded_w]);
+            }
+            for r in 0..fch {
+                let dst = (2 * r + par) * cw;
+                buf.u[dst..dst + cw].copy_from_slice(&fu[r * cw..(r + 1) * cw]);
+                buf.v[dst..dst + cw].copy_from_slice(&fv[r * cw..(r + 1) * cw]);
+            }
+        } else {
+            deblock_decoded_picture(
+                &mut buf.y,
+                &mut buf.u,
+                &mut buf.v,
+                buf.coded_w,
+                buf.coded_h,
+                &infos,
+                buf.mbaff,
+                false,
+            );
+        }
+    }
+
+    fn build_col_grid(&self, buf: &PicWorkBuf) -> Vec<ColSubBlock> {
+        let w4 = buf.mb_w * 4;
+        let h4 = buf.coded_h / 4;
+        let mut grid = vec![ColSubBlock::default(); w4 * h4];
+        for (mb_addr, slot) in buf.mbs.iter().enumerate() {
+            for by4 in 0..4usize {
+                for bx4 in 0..4usize {
+                    let b = by4 * 4 + bx4;
+                    let cs = ColSubBlock {
+                        is_intra: slot.is_intra,
+                        ref_idx_l0: if buf.mbaff && slot.is_field && slot.ref_l0[b] >= 0 {
+                            slot.ref_l0[b] >> 1
+                        } else {
+                            slot.ref_l0[b]
+                        },
+                        ref_id_l0: slot.ref_id_l0[b],
+                        mv_l0: (
+                            slot.mv_l0[b].0.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            (if buf.mbaff && slot.is_field {
+                                slot.mv_l0[b].1 * 2
+                            } else {
+                                slot.mv_l0[b].1
+                            })
+                            .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        ),
+                        ref_idx_l1: if buf.mbaff && slot.is_field && slot.ref_l1[b] >= 0 {
+                            slot.ref_l1[b] >> 1
+                        } else {
+                            slot.ref_l1[b]
+                        },
+                        ref_id_l1: slot.ref_id_l1[b],
+                        mv_l1: (
+                            slot.mv_l1[b].0.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            (if buf.mbaff && slot.is_field {
+                                slot.mv_l1[b].1 * 2
+                            } else {
+                                slot.mv_l1[b].1
+                            })
+                            .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        ),
+                    };
+                    let (fx, fy, _) = buf.luma_subblock_origin(mb_addr, bx4, by4);
+                    let gx = (fx as usize / 4).min(w4.saturating_sub(1));
+                    let gy = (fy as usize / 4).min(h4.saturating_sub(1));
+                    grid[gy * w4 + gx] = cs;
+                }
+            }
+        }
+        grid
+    }
+
+    fn store_in_dpb(
+        &mut self,
+        sh: &SliceHeader,
+        sps: &SpsData,
+        poc: i32,
+        top_poc: i32,
+        bottom_poc: i32,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+        col_grid: Vec<ColSubBlock>,
+    ) {
+        if sh.nal_ref_idc == 0 {
+            return;
+        }
+        let pic_id = self.next_pic_id;
+        self.next_pic_id = self.next_pic_id.wrapping_add(1).max(1);
+        let max_fn = 1i32 << sps.frame_num_bits;
+        let pic_num_of = |fn_v: i32| -> i32 {
+            if fn_v > sh.frame_num {
+                fn_v - max_fn
+            } else {
+                fn_v
+            }
+        };
+
+        if sh.is_idr {
+            self.dpb.clear();
+            self.dpb.push(RefPic {
+                pic_id,
+                frame_num: sh.frame_num,
+                long_term_idx: if sh.long_term_idr { Some(0) } else { None },
+                poc,
+                top_poc,
+                bottom_poc,
+                y,
+                u,
+                v,
+                col_grid,
+            });
+            return;
+        }
+
+        let mut curr_lt: Option<u32> = None;
+        if !sh.mmco.is_empty() {
+            for &op in &sh.mmco {
+                match op {
+                    MmcoOp::UnmarkShort(diff_m1) => {
+                        let target = sh.frame_num - (diff_m1 as i32 + 1);
+                        self.dpb.retain(|p| {
+                            !(p.long_term_idx.is_none() && pic_num_of(p.frame_num) == target)
+                        });
+                    }
+                    MmcoOp::UnmarkLong(lt) => {
+                        self.dpb.retain(|p| p.long_term_idx != Some(lt));
+                    }
+                    MmcoOp::AssignLong { diff_minus1, lt_idx } => {
+                        self.dpb.retain(|p| p.long_term_idx != Some(lt_idx));
+                        let target = sh.frame_num - (diff_minus1 as i32 + 1);
+                        if let Some(p) = self.dpb.iter_mut().find(|p| {
+                            p.long_term_idx.is_none() && pic_num_of(p.frame_num) == target
+                        }) {
+                            p.long_term_idx = Some(lt_idx);
+                        }
+                    }
+                    MmcoOp::MaxLongIdxPlus1(max_p1) => {
+                        self.dpb.retain(|p| match p.long_term_idx {
+                            Some(lt) => lt < max_p1,
+                            None => true,
+                        });
+                    }
+                    MmcoOp::ClearAll => {
+                        self.dpb.clear();
+                    }
+                    MmcoOp::CurrentToLong(lt) => {
+                        self.dpb.retain(|p| p.long_term_idx != Some(lt));
+                        curr_lt = Some(lt);
+                    }
+                }
+            }
+        } else {
+            let max_refs = sps.max_num_ref_frames.max(1);
+            if self.dpb.len() >= max_refs {
+                if let Some((rm_idx, _)) = self
+                    .dpb
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.long_term_idx.is_none())
+                    .min_by_key(|(_, p)| pic_num_of(p.frame_num))
+                {
+                    self.dpb.remove(rm_idx);
+                } else {
+                    self.dpb.remove(0);
+                }
+            }
+        }
+
+        self.dpb.push(RefPic {
+            pic_id,
+            frame_num: sh.frame_num,
+            long_term_idx: curr_lt,
+            poc,
+            top_poc,
+            bottom_poc,
+            y,
+            u,
+            v,
+            col_grid,
+        });
+    }
+
+    fn crop_frame(&self, sps: &SpsData, y: &[u8], u: &[u8], v: &[u8]) -> DecodedYuvFrame {
+        let coded_w = sps.mb_w * 16;
+        let coded_h = sps.frame_mb_h * 16;
+        if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
+            return DecodedYuvFrame {
+                width: sps.width,
+                height: sps.height,
+                y: y.to_vec(),
+                u: u.to_vec(),
+                v: v.to_vec(),
+            };
+        }
+        let w = sps.width;
+        let h = sps.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let coded_cw = coded_w / 2;
+        let cx0 = sps.crop_x / 2;
+        let cy0 = sps.crop_y / 2;
+        let mut out_y = vec![128u8; w * h];
+        let mut out_u = vec![128u8; cw * ch];
+        let mut out_v = vec![128u8; cw * ch];
+        for r in 0..h {
+            let src = (sps.crop_y + r) * coded_w + sps.crop_x;
+            out_y[r * w..(r + 1) * w].copy_from_slice(&y[src..src + w]);
+        }
+        for r in 0..ch {
+            let src = (cy0 + r) * coded_cw + cx0;
+            out_u[r * cw..(r + 1) * cw].copy_from_slice(&u[src..src + cw]);
+            out_v[r * cw..(r + 1) * cw].copy_from_slice(&v[src..src + cw]);
+        }
+        DecodedYuvFrame {
+            width: w,
+            height: h,
+            y: out_y,
+            u: out_u,
+            v: out_v,
+        }
+    }
+
+    fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
+        let mut slice_nals = Vec::new();
+        for &nal in nals {
+            if nal.is_empty() {
+                continue;
+            }
+            let nt = nal[0] & 0x1F;
+            match nt {
+                7 | 8 => self.ingest_param_nal(nal)?,
+                1 | 5 => slice_nals.push(nal),
+                _ => {}
+            }
+        }
+        if slice_nals.is_empty() {
+            return Err("no slice NAL in H.264 sample".into());
+        }
+
+        let mut work_buf: Option<PicWorkBuf> = None;
+        let mut last_sh: Option<SliceHeader> = None;
+        let mut last_sps_id = self.active_sps_id;
+        let mut curr_poc = 0i32;
+        let mut top_poc = 0i32;
+        let mut bottom_poc = 0i32;
+        let mut slice_id = 0u32;
+
+        for nal in slice_nals {
+            let is_idr = (nal[0] & 0x1F) == 5;
+            let nal_ref_idc = nal[0] >> 5;
+            let rbsp = ebsp_to_rbsp(nal);
+            let (sh, mut br) =
+                match parse_slice_header(&rbsp, is_idr, nal_ref_idc, &self.pps_list, &self.sps_list)
+                {
+                    Ok(v) => v,
+                    Err(e) if e == "redundant slice skipped" => continue,
+                    Err(e) => return Err(e),
+                };
+            let pps = self.pps_list[sh.pps_id]
+                .as_ref()
+                .ok_or("missing active PPS")?
+                .clone();
+            let sps = self.sps_list[pps.sps_id]
+                .as_ref()
+                .ok_or("missing active SPS")?
+                .clone();
+            last_sps_id = sps.sps_id;
+            self.width = sps.width;
+            self.height = sps.height;
+
+            // If this slice starts a second opposite-parity PAFF field in the same sample, finalize the first field.
+            let is_new_field = work_buf.as_ref().is_some_and(|b| {
+                b.field_pic && sh.field_pic && b.bottom_field != sh.bottom_field
+            });
+            if is_new_field {
+                if let (Some(mut b0), Some(sh0)) = (work_buf.take(), last_sh.take()) {
+                    self.deblock_picture(&mut b0);
+                    let cg0 = self.build_col_grid(&b0);
+                    let y_copy = b0.y.clone();
+                    let u_copy = b0.u.clone();
+                    let v_copy = b0.v.clone();
+                    self.store_in_dpb(
+                        &sh0, &sps, curr_poc, top_poc, bottom_poc, b0.y, b0.u, b0.v, cg0,
+                    );
+                    let slice_mb_h = sps.frame_mb_h / 2;
+                    let mut b1 = PicWorkBuf::new(
+                        sps.mb_w,
+                        slice_mb_h,
+                        sps.mb_w * 16,
+                        sps.frame_mb_h * 16,
+                        false,
+                        true,
+                        sh.bottom_field,
+                    );
+                    b1.y = y_copy;
+                    b1.u = u_copy;
+                    b1.v = v_copy;
+                    work_buf = Some(b1);
+                }
+            }
+
+            if work_buf.is_none() {
+                let (p, tp, bp) = self.compute_poc(&sh, &sps);
+                curr_poc = p;
+                top_poc = tp;
+                bottom_poc = bp;
+                let mbaff = sps.mbaff && !sh.field_pic;
+                let slice_mb_h = if sh.field_pic {
+                    sps.frame_mb_h / 2
+                } else {
+                    sps.frame_mb_h
+                };
+                let mut b = PicWorkBuf::new(
+                    sps.mb_w,
+                    slice_mb_h,
+                    sps.mb_w * 16,
+                    sps.frame_mb_h * 16,
+                    mbaff,
+                    sh.field_pic,
+                    sh.bottom_field,
+                );
+                if sh.field_pic {
+                    if let Some((_, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame {
+                        if prev_bot != sh.bottom_field && py.len() == b.y.len() {
+                            b.y.copy_from_slice(py);
+                            b.u.copy_from_slice(pu);
+                            b.v.copy_from_slice(pv);
+                        }
+                    }
+                }
+                work_buf = Some(b);
+            } else if is_new_field {
+                let (p, tp, bp) = self.compute_poc(&sh, &sps);
+                curr_poc = p;
+                top_poc = tp;
+                bottom_poc = bp;
+            }
+
+            let (ref_l0, ref_l1) = self.build_ref_lists(&sh, &sps, curr_poc);
+            let buf = work_buf.as_mut().ok_or("missing H.264 work buffer")?;
+            if pps.entropy_coding_mode {
+                decode_slice_cabac(
+                    buf, &rbsp, br.bit_pos, slice_id, &sh, &sps, &pps, curr_poc, &ref_l0, &ref_l1,
+                    &self.dpb,
+                )?;
+            } else {
+                decode_slice_cavlc(
+                    buf, &mut br, &rbsp, slice_id, &sh, &sps, &pps, curr_poc, &ref_l0, &ref_l1,
+                    &self.dpb,
+                )?;
+            }
+            slice_id += 1;
+            last_sh = Some(sh);
+        }
+
+        let mut buf = work_buf.ok_or("no decodable H.264 slice")?;
+        let sh = last_sh.ok_or("no decodable H.264 slice header")?;
+        let sps = self.sps_list[last_sps_id]
+            .as_ref()
+            .ok_or("missing active SPS")?
+            .clone();
+        self.deblock_picture(&mut buf);
+        if buf.field_pic {
+            self.pending_field_frame = Some((
+                curr_poc,
+                buf.y.clone(),
+                buf.u.clone(),
+                buf.v.clone(),
+                buf.bottom_field,
+            ));
+        } else {
+            self.pending_field_frame = None;
+        }
+        let cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
+        let col_grid = self.build_col_grid(&buf);
+        let is_idr = sh.is_idr;
+        self.store_in_dpb(
+            &sh,
+            &sps,
+            curr_poc,
+            top_poc,
+            bottom_poc,
+            buf.y,
+            buf.u,
+            buf.v,
+            col_grid,
+        );
+        Ok((cropped, curr_poc, is_idr))
+    }
+
+    pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
+        let mut nals = Vec::new();
+        let ls = self.nal_length_size;
+        let mut pos = 0usize;
+        let mut valid_len_framing = ls >= 1 && ls <= 4 && !sample.is_empty();
+        while valid_len_framing && pos < sample.len() {
+            if pos + ls > sample.len() {
+                valid_len_framing = false;
+                break;
+            }
+            let mut nlen = 0usize;
+            for k in 0..ls {
+                nlen = (nlen << 8) | usize::from(sample[pos + k]);
+            }
+            if nlen == 0 || pos + ls + nlen > sample.len() {
+                valid_len_framing = false;
+                break;
+            }
+            nals.push(&sample[pos + ls..pos + ls + nlen]);
+            pos += ls + nlen;
+        }
+        if !valid_len_framing || nals.is_empty() {
+            nals = split_annexb_nals(sample);
+            if nals.is_empty() {
+                return Err("avcc sample truncated".into());
+            }
+        }
+        self.decode_nal_list(&nals).map(|(f, _, _)| f)
+    }
+
+    /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
+    pub fn decode_annexb_stream(&mut self, stream: &[u8]) -> Result<Vec<DecodedYuvFrame>, String> {
+        let all_nals = split_annexb_nals(stream);
+        let mut gop: Vec<(i32, usize, DecodedYuvFrame)> = Vec::new();
+        let mut out = Vec::new();
+        let mut cur_au: Vec<&[u8]> = Vec::new();
+        let mut cur_has_vcl = false;
+
+        let flush_gop = |gop: &mut Vec<(i32, usize, DecodedYuvFrame)>, out: &mut Vec<DecodedYuvFrame>| {
+            gop.sort_by_key(|(poc, idx, _)| (*poc, *idx));
+            for (_, _, f) in gop.drain(..) {
+                out.push(f);
+            }
+        };
+
+        for nal in all_nals {
+            if nal.is_empty() {
+                continue;
+            }
+            let nt = nal[0] & 0x1F;
+            let starts_new_au = match nt {
+                6 | 7 | 8 | 9 => cur_has_vcl,
+                1 | 5 => {
+                    if !cur_has_vcl {
+                        false
+                    } else {
+                        let rbsp = ebsp_to_rbsp(&nal[..nal.len().min(16)]);
+                        let mut br = BitReader::new(&rbsp);
+                        br.read_ue().unwrap_or(1) == 0
+                    }
+                }
+                _ => false,
+            };
+            if starts_new_au {
+                let (frame, poc, is_idr) = self.decode_nal_list(&cur_au)?;
+                if is_idr && !gop.is_empty() {
+                    flush_gop(&mut gop, &mut out);
+                }
+                let seq = gop.len();
+                gop.push((poc, seq, frame));
+                cur_au.clear();
+                cur_has_vcl = false;
+            }
+            if matches!(nt, 1 | 5) {
+                cur_has_vcl = true;
+            }
+            if matches!(nt, 1 | 5 | 7 | 8) {
+                cur_au.push(nal);
+            }
+        }
+        if cur_has_vcl {
+            let (frame, poc, is_idr) = self.decode_nal_list(&cur_au)?;
+            if is_idr && !gop.is_empty() {
+                flush_gop(&mut gop, &mut out);
+            }
+            let seq = gop.len();
+            gop.push((poc, seq, frame));
+        }
+        flush_gop(&mut gop, &mut out);
+        Ok(out)
+    }
 }
 
 /// Compute Peak Signal-to-Noise Ratio (dB) between two 8-bit planes.

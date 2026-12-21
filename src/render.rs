@@ -38,11 +38,32 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
                     &mut file, track, index,
                 )?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(track.channels))?;
+            let pcm = crate::media_pipeline::decode_audio_with_rate(
+                &samples,
+                usize::from(track.channels),
+                track.sample_rate,
+            )?;
             let mut sound = crate::audio_mastering::Soundtrack::new(
                 track.sample_rate,
                 usize::from(track.channels),
                 pcm,
+            );
+            sound.language = track.language;
+            sound.name = track.name.clone();
+            return Ok(sound);
+        }
+        if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+            let mut bytes = Vec::new();
+            for index in 0..track.sizes.len() {
+                bytes.extend(crate::media_pipeline::mp4::read_sample(
+                    &mut file, track, index,
+                )?);
+            }
+            let decoded = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+            let mut sound = crate::audio_mastering::Soundtrack::new(
+                decoded.sample_rate,
+                decoded.channels,
+                decoded.samples,
             );
             sound.language = track.language;
             sound.name = track.name.clone();

@@ -18,14 +18,16 @@ pub struct PsStreamInfo {
     pub has_video: bool,
     /// True when an AC-3 elementary stream is present.
     pub has_ac3: bool,
+    /// True when an MPEG-1/2 Audio Layer I/II elementary stream is present.
+    pub has_mp2: bool,
     /// Picture size in pixels, when the video sequence header was seen.
     pub width: u32,
     pub height: u32,
     /// Frame rate numerator and denominator.
     pub fps: (u32, u32),
-    /// AC-3 sample rate in hertz.
+    /// Detected audio sample rate in hertz.
     pub sample_rate: u32,
-    /// AC-3 channel count.
+    /// Detected audio channel count.
     pub channels: u16,
 }
 
@@ -63,6 +65,7 @@ pub struct PsDemuxer {
     eof: bool,
     saw_video: bool,
     saw_ac3: bool,
+    saw_mp2: bool,
     width: u32,
     height: u32,
     fps: (u32, u32),
@@ -110,6 +113,7 @@ impl PsDemuxer {
             eof: false,
             saw_video: false,
             saw_ac3: false,
+            saw_mp2: false,
             width: 0,
             height: 0,
             fps: (25, 1),
@@ -149,6 +153,7 @@ impl PsDemuxer {
         Ok(PsStreamInfo {
             has_video: demuxer.saw_video,
             has_ac3: demuxer.saw_ac3,
+            has_mp2: demuxer.saw_mp2,
             width: demuxer.width,
             height: demuxer.height,
             fps: demuxer.fps,
@@ -394,9 +399,11 @@ impl PsDemuxer {
             } else if self.probing
                 && (matches!(substream, Some(0x80..=0x87)) || (0xC0..=0xDF).contains(&id))
                 && !self.saw_ac3
+                && !self.saw_mp2
             {
                 // Assemble across PES boundaries; report AC-3 only after a
-                // complete, CRC-valid frame from the selected audio stream.
+                // complete, CRC-valid frame from the selected audio stream,
+                // or MPEG Layer I/II after a validated syncframe.
                 if self.probe_audio.len() < 8192 {
                     self.probe_audio.extend_from_slice(&data);
                 }
@@ -406,6 +413,15 @@ impl PsDemuxer {
                         let (crc1, crc2) = super::ac3::frame_crc(frame);
                         if crc1 && crc2 {
                             self.saw_ac3 = true;
+                            self.sample_rate = info.sample_rate;
+                            self.channels = info.channels;
+                        }
+                    }
+                } else if (0xC0..=0xDF).contains(&id) {
+                    let split = super::mp2::split_syncframes(&self.probe_audio);
+                    if let Some(first) = split.frames.first() {
+                        if let Some(info) = super::mp2::parse_frame_header(first) {
+                            self.saw_mp2 = true;
                             self.sample_rate = info.sample_rate;
                             self.channels = info.channels;
                         }

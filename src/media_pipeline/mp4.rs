@@ -1700,7 +1700,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     // The entry sits behind the version, the flags and the entry count, so
     // its own range is offset by those eight bytes.
     let body = stsd.get(8 + start..8 + end)?;
-    let codec = String::from_utf8_lossy(&code).into_owned();
+    let mut codec = String::from_utf8_lossy(&code).into_owned();
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
@@ -1716,21 +1716,46 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }
-    } else if &code == b"mp4a" || &code == b"ac-3" {
+    } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
+        let sound_version = u16::from_be_bytes([body[8], body[9]]);
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_child_box(body, 28, b"esds") {
-            if let Some(asc) = find_audio_specific_config(esds) {
+        let child_offset = match sound_version {
+            1 if body.len() >= 44 => 44,
+            2 if body.len() >= 64 => {
+                let rate_f64 = f64::from_be_bytes(body[32..40].try_into().unwrap_or([0; 8]));
+                if rate_f64 > 0.0 {
+                    sample_rate = rate_f64.round() as u32;
+                }
+                let ch_u32 = u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4]));
+                if ch_u32 > 0 && ch_u32 <= u32::from(u16::MAX) {
+                    channels = ch_u32 as u16;
+                }
+                64
+            }
+            _ => 28,
+        };
+        let esds = find_child_box(body, child_offset, b"esds")
+            .or_else(|| {
+                find_child_box(body, child_offset, b"wave")
+                    .and_then(|wave| find_box(wave, b"esds"))
+            })
+            .or_else(|| find_child_box(body, 28, b"esds"));
+        if let Some(esds) = esds {
+            if let Some(oti) = find_esds_object_type(esds) {
+                if matches!(oti, 0x69 | 0x6B) {
+                    codec = ".mp2".into();
+                }
+            }
+            if let Some((asc, asc_rate, asc_channels)) = parse_esds_audio_config(esds) {
                 audio_specific_config = asc;
-                // MP4 sample entries often say stereo even for a mono AAC stream.
-                if asc[0] >> 3 == 2 {
-                    channels = match (asc[1] >> 3) & 15 {
-                        n @ 1..=6 => u16::from(n),
-                        7 => 8,
-                        _ => channels,
-                    };
+                if asc_rate > 0 {
+                    sample_rate = asc_rate;
+                }
+                if asc_channels > 0 {
+                    channels = asc_channels;
                 }
             }
         }
@@ -1763,7 +1788,7 @@ fn descriptor(data: &[u8], tag: u8) -> Option<&[u8]> {
     None
 }
 
-fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
+fn find_esds_decoder_config(esds: &[u8]) -> Option<&[u8]> {
     let body = esds.get(4..)?;
     let decoder = if body.first() == Some(&3) {
         let stream = descriptor(body, 3)?;
@@ -1782,12 +1807,103 @@ fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
     } else {
         body
     };
-    let specific = if decoder.first() == Some(&4) {
-        descriptor(decoder, 4)?.get(13..)?
+    if decoder.first() == Some(&4) {
+        descriptor(decoder, 4)
     } else {
-        decoder
+        Some(decoder)
+    }
+}
+
+fn find_esds_object_type(esds: &[u8]) -> Option<u8> {
+    let body = esds.get(4..)?;
+    let decoder = if body.first() == Some(&3) {
+        let stream = descriptor(body, 3)?;
+        let flags = *stream.get(2)?;
+        let mut pos = 3;
+        if flags & 0x80 != 0 {
+            pos += 2;
+        }
+        if flags & 0x40 != 0 {
+            pos += 1 + usize::from(*stream.get(pos)?);
+        }
+        if flags & 0x20 != 0 {
+            pos += 2;
+        }
+        stream.get(pos..)?
+    } else {
+        body
     };
-    descriptor(specific, 5)?.get(..2)?.try_into().ok()
+    if decoder.first() == Some(&4) {
+        descriptor(decoder, 4)?.first().copied()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
+    parse_esds_audio_config(esds).map(|(asc, _, _)| asc)
+}
+
+fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], u32, u16)> {
+    const AAC_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    fn read_bits(bytes: &[u8], bit: &mut usize, count: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..count {
+            let b = *bytes.get(*bit >> 3)?;
+            v = (v << 1) | u32::from((b >> (7 - (*bit & 7))) & 1);
+            *bit += 1;
+        }
+        Some(v)
+    }
+
+    let dec = find_esds_decoder_config(esds)?;
+    let specific = if dec.len() >= 13 && dec.get(13).is_some_and(|&t| t == 5) {
+        &dec[13..]
+    } else {
+        dec
+    };
+    let dsi = descriptor(specific, 5)?;
+    let raw_asc: [u8; 2] = dsi.get(..2)?.try_into().ok()?;
+
+    let mut bit = 0usize;
+    let mut aot = read_bits(dsi, &mut bit, 5)?;
+    if aot == 31 {
+        aot = 32 + read_bits(dsi, &mut bit, 6)?;
+    }
+    let freq_idx = read_bits(dsi, &mut bit, 4)?;
+    let rate = if freq_idx == 15 {
+        read_bits(dsi, &mut bit, 24)?
+    } else {
+        AAC_RATES.get(freq_idx as usize).copied().unwrap_or(0)
+    };
+    let ch_cfg = read_bits(dsi, &mut bit, 4)?;
+    let channels = match ch_cfg {
+        n @ 1..=6 => n as u16,
+        7 => 8,
+        _ => 0,
+    };
+    let asc = if aot == 2 && freq_idx < 13 {
+        raw_asc
+    } else if matches!(aot, 2 | 5 | 29) && rate > 0 {
+        let mapped_idx = AAC_RATES
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, &r)| r.abs_diff(rate))
+            .map(|(idx, _)| idx as u8)
+            .unwrap_or(3);
+        let ch_nibble = (ch_cfg as u8) & 0x0F;
+        [
+            (2u8 << 3) | ((mapped_idx >> 1) & 0x07),
+            ((mapped_idx & 1) << 7) | (ch_nibble << 3),
+        ]
+    } else {
+        raw_asc
+    };
+    Some((asc, rate, channels))
 }
 
 /// Blank ancillary padding in leading AAC fill elements without shifting any

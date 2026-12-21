@@ -375,7 +375,7 @@ fn audit_program_stream(path: &Path, bytes: &[u8], findings: &mut Vec<String>) {
     match ps::PsDemuxer::probe(path) {
         Err(e) => findings.push(format!("the program stream could not be read: {e}")),
         Ok(info) => {
-            if !info.has_video && !info.has_ac3 {
+            if !info.has_video && !info.has_ac3 && !info.has_mp2 {
                 findings.push("the program stream carries no playable stream".to_string());
             }
             if info.has_video && (info.width == 0 || info.height == 0) {

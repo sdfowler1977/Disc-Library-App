@@ -101,6 +101,8 @@ mod media_pipeline {
     pub mod legacy;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
+    #[path = "../../src/media_pipeline/mp2.rs"]
+    pub mod mp2;
     #[path = "../../src/media_pipeline/mp4.rs"]
     pub mod mp4;
     #[path = "../../src/media_pipeline/mpeg2.rs"]
