@@ -3020,6 +3020,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        // One-shot CLI runs operate on persisted widget configuration only;
+        // live studio actions require `--serve` or the GUI and are refused inside
+        // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
         _ => Err("Unknown operation".into()),
     };

@@ -1909,3 +1909,273 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_non_live_keys() {
+    let dir = scratch_dir("cli-live-refusal");
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+
+    // 1. Persistent configuration (including assigning keys to live commands and
+    // registering/selecting playbooks) succeeds cleanly on CLI without faking live state.
+    let setup = json!({
+        "commands": [
+            {"widget": CAPTURE_STUDIO_WIDGET, "command": "set_frame_rate", "parameter": "60"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 0, "label": "Start Rec", "runs": "start_capture"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 1, "label": "Stop Rec", "runs": "stop_capture"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 2, "label": "Start Stream", "runs": "start_stream"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 3, "label": "Stop Stream", "runs": "stop_stream"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 4, "label": "Clip", "runs": "save_replay_clip"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 5, "label": "Book", "runs": "run_playbook"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 6, "label": "Next Src", "runs": "select_next_source"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "register_playbook", "parameter": "studio-check"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "select_playbook", "parameter": "studio-check"}
+        ]
+    });
+    let setup_out = std::process::Command::new(bin)
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args(["--capture-studio-widgets", &setup.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        setup_out.status.success(),
+        "persistent CLI config failed: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let setup_json: Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+    assert_eq!(setup_json["live"]["recording"], false);
+    assert_eq!(setup_json["live"]["streaming"], false);
+
+    // 2. Every live-only action (studio direct, default widget, pad direct/forwarded,
+    // press_key bound to persisted or same-batch live actions) MUST fail non-zero with
+    // a clear error referencing `--serve` or the GUI and never return fake exit-0 receipts.
+    let live_cases = vec![
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_capture"}]}),
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_capture"}]}),
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "stop_stream"}]}),
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "save_replay_clip"}]}),
+        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "save_replay_clip", "parameter": "15"}]}),
+        json!({"commands": [{"command": "start_capture"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "save_replay_clip"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "run_playbook"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "run_playbook", "parameter": "studio-check"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "start_capture"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "stop_capture"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "start_stream"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "stop_stream"}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 0}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 1}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 3}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 4}]}),
+        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 5}]}),
+        json!({"commands": [
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "assign_key", "index": 7, "label": "Inline Rec", "runs": "start_capture"},
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 7}
+        ]}),
+    ];
+    for payload in live_cases {
+        let out = std::process::Command::new(bin)
+            .env("DISC_LIBRARY_DATA", &dir)
+            .args(["--capture-studio-widgets", &payload.to_string()])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "CLI unexpectedly returned exit 0 for live-only payload {payload}: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("--serve") && stderr.contains("GUI"),
+            "CLI live-action error must direct caller to --serve or GUI for {payload}: {stderr}"
+        );
+    }
+
+    // 3. A mixed batch containing a config change plus a live-only action must fail
+    // non-zero and must NOT partially persist the config change.
+    let mixed = json!({
+        "commands": [
+            {"widget": CAPTURE_STUDIO_WIDGET, "command": "set_frame_rate", "parameter": "240"},
+            {"widget": CAPTURE_STUDIO_WIDGET, "command": "start_capture"}
+        ]
+    });
+    let mixed_out = std::process::Command::new(bin)
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args(["--capture-studio-widgets", &mixed.to_string()])
+        .output()
+        .unwrap();
+    assert!(!mixed_out.status.success(), "mixed batch must fail non-zero");
+
+    // 4. Non-live press_key (key 6 -> select_next_source) works cleanly and persists,
+    // while frame_rate remains 60 (untouched by the failed mixed batch).
+    let non_live_press = json!({
+        "commands": [
+            {"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 6}
+        ]
+    });
+    let press_out = std::process::Command::new(bin)
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args(["--capture-studio-widgets", &non_live_press.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        press_out.status.success(),
+        "non-live press_key failed: {}",
+        String::from_utf8_lossy(&press_out.stderr)
+    );
+    let press_json: Value = serde_json::from_slice(&press_out.stdout).unwrap();
+    assert_eq!(press_json["state"][CAPTURE_STUDIO_WIDGET]["frame_rate"], 60);
+    assert_eq!(press_json["state"][CAPTURE_STUDIO_WIDGET]["source"], "Window");
+    assert_eq!(press_json["live"]["recording"], false);
+    assert_eq!(press_json["live"]["streaming"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
+    let root = scratch_dir("cwd-widgets-no-fallthrough");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    enable_mcp_settings(&data);
+
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
+    let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
+        let cli = std::process::Command::new(binary)
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--capture-studio-widgets", "{}"])
+            .output()
+            .unwrap();
+        assert!(
+            !cli.status.success(),
+            "CLI unexpectedly fell through and exited 0 for {label}"
+        );
+        let serve = std::process::Command::new(binary)
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(["--serve", "0"])
+            .output()
+            .unwrap();
+        assert!(
+            !serve.status.success(),
+            "--serve unexpectedly fell through and exited 0 for {label}"
+        );
+        let gui = std::process::Command::new(binary)
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args([
+                "--snapshot",
+                root.join(format!("snap-{label}.png")).to_str().unwrap(),
+                "capture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !gui.status.success(),
+            "GUI unexpectedly fell through and exited 0 for {label}"
+        );
+    };
+
+    // 1. Empty CWD design/widgets directory must claim resolution and fail (never fall through).
+    let empty_cwd = root.join("empty-widgets");
+    std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
+    assert_eq!(
+        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            &[empty_cwd.clone(), manifest.clone()],
+            CAPTURE_STUDIO_DOCUMENT_PATH,
+        ),
+        Some(empty_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
+        "empty CWD design/widgets must not fall through to manifest"
+    );
+    assert_all_entrypoints_fail(bin, &empty_cwd, "empty-cwd");
+
+    // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
+    let incomplete_pad = root.join("incomplete-pad");
+    let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
+    std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
+    std::fs::write(
+        incomplete_pad_dir.join("widget.disc-library.capture-studio.dzv3"),
+        CAPTURE_STUDIO_SOURCE,
+    )
+    .unwrap();
+    assert_eq!(
+        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            &[incomplete_pad.clone(), manifest.clone()],
+            STREAM_DECK_PAD_DOCUMENT_PATH,
+        ),
+        Some(incomplete_pad.join(STREAM_DECK_PAD_DOCUMENT_PATH)),
+        "incomplete CWD design/widgets must not fall through for missing pad declaration"
+    );
+    assert_all_entrypoints_fail(bin, &incomplete_pad, "incomplete-pad");
+
+    // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
+    let incomplete_studio = root.join("incomplete-studio");
+    let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
+    std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
+    std::fs::write(
+        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        STREAM_DECK_PAD_SOURCE,
+    )
+    .unwrap();
+    assert_all_entrypoints_fail(bin, &incomplete_studio, "incomplete-studio");
+
+    // 4. Non-directory file at CWD design/widgets must fail (never fall through to manifest).
+    let file_cwd = root.join("file-widgets");
+    std::fs::create_dir_all(file_cwd.join("design")).unwrap();
+    std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
+    assert_eq!(
+        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            &[file_cwd.clone(), manifest.clone()],
+            CAPTURE_STUDIO_DOCUMENT_PATH,
+        ),
+        Some(file_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
+        "regular file at CWD design/widgets must not fall through to manifest"
+    );
+    assert_all_entrypoints_fail(bin, &file_cwd, "file-widgets");
+
+    // 5. Dangling symlink at CWD design/widgets must fail (never fall through to manifest).
+    #[cfg(unix)]
+    {
+        let broken_link_cwd = root.join("broken-link-widgets");
+        std::fs::create_dir_all(broken_link_cwd.join("design")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("does-not-exist"),
+            broken_link_cwd.join("design").join("widgets"),
+        )
+        .unwrap();
+        assert_eq!(
+            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+                &[broken_link_cwd.clone(), manifest.clone()],
+                CAPTURE_STUDIO_DOCUMENT_PATH,
+            ),
+            Some(broken_link_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
+            "dangling symlink at CWD design/widgets must not fall through to manifest"
+        );
+        assert_all_entrypoints_fail(bin, &broken_link_cwd, "broken-link-widgets");
+    }
+
+    // 6. Standalone relocated binary (no design/widgets beside exe) still refuses empty CWD
+    // design/widgets, while returning None when no candidate root has design/widgets at all.
+    let standalone_dir = root.join("standalone");
+    let clean_cwd = root.join("clean-cwd");
+    std::fs::create_dir_all(&standalone_dir).unwrap();
+    std::fs::create_dir_all(&clean_cwd).unwrap();
+    let standalone_bin = standalone_dir.join(bin.file_name().unwrap());
+    std::fs::copy(bin, &standalone_bin).unwrap();
+    assert_all_entrypoints_fail(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
+    assert_eq!(
+        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            &[standalone_dir, clean_cwd],
+            CAPTURE_STUDIO_DOCUMENT_PATH,
+        ),
+        None,
+        "standalone roots without any design/widgets legitimately fall back to embedded"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

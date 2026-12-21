@@ -1054,20 +1054,47 @@ fn candidate_widget_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
-/// Resolve one shipped widget document path across relocated executable,
-/// current working directory, and manifest roots. Returns `None` only when no
-/// `design/widgets` directory or document exists at any candidate root (e.g. a
-/// standalone relocated single-file binary), allowing fallback to the embedded
-/// declaration.
-pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf> {
+fn path_entry_exists(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => matches!(error.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+}
+
+/// Resolve one shipped widget document path across the provided candidate
+/// roots. Any root carrying either the document or a `design/widgets` entry
+/// (including an empty or incomplete directory, broken symlink, non-directory
+/// file, or unreadable entry) claims resolution so missing or corrupted
+/// declarations fail explicitly instead of silently falling through to a later
+/// root or the embedded declaration.
+pub fn resolve_widget_document_path_in(
+    roots: &[std::path::PathBuf],
+    relative: &str,
+) -> Option<std::path::PathBuf> {
+    let relative_path = std::path::Path::new(relative);
+    let parent_dir = relative_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
     let widgets_dir = std::path::Path::new("design").join("widgets");
-    for root in candidate_widget_roots() {
-        let candidate = root.join(relative);
-        if candidate.exists() || root.join(&widgets_dir).is_dir() {
+    for root in roots {
+        let candidate = root.join(relative_path);
+        if path_entry_exists(&candidate)
+            || parent_dir.is_some_and(|dir| path_entry_exists(&root.join(dir)))
+            || path_entry_exists(&root.join(&widgets_dir))
+        {
             return Some(candidate);
         }
     }
     None
+}
+
+/// Resolve one shipped widget document path across relocated executable,
+/// current working directory, and manifest roots. Returns `None` only when no
+/// `design/widgets` entry or document exists at any candidate root (e.g. a
+/// standalone relocated single-file binary), allowing fallback to the embedded
+/// declaration.
+pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf> {
+    resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
 /// Reads one shipped declaration from disk when a widget directory is present
@@ -2596,16 +2623,42 @@ pub fn sync_tallies(studio: &CaptureStudioState, pad: &mut StreamDeckPadState) {
     }
 }
 
+/// Commands that drive live capture, live streaming, replay-clip writes, or
+/// playbook execution against a running studio process and must never report
+/// synthetic success from a one-shot CLI invocation.
+fn is_live_only_command(command: &str) -> bool {
+    matches!(
+        command,
+        "start_capture"
+            | "stop_capture"
+            | "start_stream"
+            | "stop_stream"
+            | "save_replay_clip"
+            | "run_playbook"
+    )
+}
+
+fn live_only_cli_error(command: &str) -> String {
+    format!(
+        "capture studio command {command:?} is a live studio action and requires `--serve` or the GUI"
+    )
+}
+
 /// Run one command against the two widgets. A command names the widget it
 /// drives, the command the widget answers and, for the commands that carry
 /// one, the parameter. The commands the widgets do not answer on their own -
 /// the frame rate and the bitrate the text fields carry, the grid the pad is
 /// cut to, the keys it holds and the mode both widgets share - are answered
 /// here, so every control the widgets carry is reachable from the operation.
+///
+/// When `allow_live` is `false` (one-shot CLI invocations with no live studio
+/// engine attached), live-only actions and macro keys bound to them are
+/// refused explicitly rather than returning fake live receipts.
 fn run_widget_command(
     studio: &mut CaptureStudioState,
     pad: &mut StreamDeckPadState,
     command: &Value,
+    allow_live: bool,
 ) -> Result<Value, String> {
     let object = command
         .as_object()
@@ -2621,155 +2674,174 @@ fn run_widget_command(
     let parameter = object.get("parameter").and_then(|v| v.as_str());
     let endpoint = object.get("endpoint").and_then(|v| v.as_str());
     let outcome = match widget {
-        CAPTURE_STUDIO_WIDGET => match name {
-            "set_mode" => {
-                let mode = parameter
-                    .ok_or_else(|| "the command needs the mode".to_owned())?;
-                let mode = ProductMode::parse(mode)
-                    .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
-                studio.set_mode(mode);
-                pad.set_mode(mode);
-                json!({
-                    "outcome": "mode_set",
-                    "command": name,
-                    "mode": mode.label().to_ascii_lowercase()
-                })
+        CAPTURE_STUDIO_WIDGET => {
+            if !allow_live && is_live_only_command(name) {
+                return Err(live_only_cli_error(name));
             }
-            "set_frame_rate" => {
-                let rate = parse_count(parameter, "the frame rate")?;
-                let rate = u32::try_from(rate)
-                    .map_err(|_| "the frame rate does not fit the engine".to_owned())?;
-                studio.set_frame_rate(rate).map_err(|e| e.to_string())?;
-                json!({"outcome": "frame_rate_set", "command": name, "frame_rate": rate})
+            match name {
+                "set_mode" => {
+                    let mode = parameter
+                        .ok_or_else(|| "the command needs the mode".to_owned())?;
+                    let mode = ProductMode::parse(mode)
+                        .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
+                    studio.set_mode(mode);
+                    pad.set_mode(mode);
+                    json!({
+                        "outcome": "mode_set",
+                        "command": name,
+                        "mode": mode.label().to_ascii_lowercase()
+                    })
+                }
+                "set_frame_rate" => {
+                    let rate = parse_count(parameter, "the frame rate")?;
+                    let rate = u32::try_from(rate)
+                        .map_err(|_| "the frame rate does not fit the engine".to_owned())?;
+                    studio.set_frame_rate(rate).map_err(|e| e.to_string())?;
+                    json!({"outcome": "frame_rate_set", "command": name, "frame_rate": rate})
+                }
+                "set_bitrate_kbps" => {
+                    let kbps = parse_count(parameter, "the bitrate")?;
+                    studio.set_bitrate_kbps(kbps).map_err(|e| e.to_string())?;
+                    json!({"outcome": "bitrate_set", "command": name, "bitrate_kbps": kbps})
+                }
+                _ => studio
+                    .run_command(name, parameter)
+                    .map_err(|e| e.to_string())
+                    .map(|outcome| {
+                        let mut value = studio_outcome_json(&outcome);
+                        value["command"] = json!(name);
+                        if name == "start_stream" {
+                            if let Some(ep) = endpoint.or(parameter) {
+                                value["endpoint"] = json!(ep);
+                            }
+                        }
+                        value
+                    })?,
             }
-            "set_bitrate_kbps" => {
-                let kbps = parse_count(parameter, "the bitrate")?;
-                studio.set_bitrate_kbps(kbps).map_err(|e| e.to_string())?;
-                json!({"outcome": "bitrate_set", "command": name, "bitrate_kbps": kbps})
+        }
+        STREAM_DECK_PAD_WIDGET => {
+            if !allow_live && is_live_only_command(name) {
+                return Err(live_only_cli_error(name));
             }
-            _ => studio
-                .run_command(name, parameter)
-                .map_err(|e| e.to_string())
-                .map(|outcome| {
-                    let mut value = studio_outcome_json(&outcome);
-                    value["command"] = json!(name);
-                    if name == "start_stream" {
-                        if let Some(ep) = endpoint.or(parameter) {
-                            value["endpoint"] = json!(ep);
+            match name {
+                "set_mode" => {
+                    let mode = parameter
+                        .ok_or_else(|| "the command needs the mode".to_owned())?;
+                    let mode = ProductMode::parse(mode)
+                        .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
+                    studio.set_mode(mode);
+                    pad.set_mode(mode);
+                    json!({
+                        "outcome": "mode_set",
+                        "command": name,
+                        "mode": mode.label().to_ascii_lowercase()
+                    })
+                }
+                "configure_grid" => {
+                    let rows = object
+                        .get("rows")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "the command needs the grid rows".to_owned())?
+                        as usize;
+                    let columns = object
+                        .get("columns")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "the command needs the grid columns".to_owned())?
+                        as usize;
+                    pad.configure_grid(rows, columns).map_err(|e| e.to_string())?;
+                    json!({"outcome": "grid_configured", "command": name, "rows": rows, "columns": columns})
+                }
+                "assign_key" => {
+                    let index = object
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "the command needs the key index".to_owned())?
+                        as usize;
+                    let label = object
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "the command needs the key label".to_owned())?;
+                    let runs = object
+                        .get("runs")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "the command needs the command the key runs".to_owned())?;
+                    pad.assign(index, label, runs).map_err(|e| e.to_string())?;
+                    json!({
+                        "outcome": "key_assigned",
+                        "command": name,
+                        "index": index,
+                        "label": label,
+                        "runs": runs
+                    })
+                }
+                "register_playbook" => {
+                    let pb_name = parameter
+                        .or_else(|| object.get("name").and_then(|v| v.as_str()))
+                        .ok_or_else(|| "the command needs the playbook name".to_owned())?;
+                    pad.register_playbook(pb_name).map_err(|e| e.to_string())?;
+                    json!({"outcome": "playbook_registered", "command": name, "name": pb_name})
+                }
+                "set_clip_window" => {
+                    let seconds = parse_count(parameter, "the clip window")?;
+                    let seconds = u32::try_from(seconds)
+                        .map_err(|_| "the clip window does not fit the engine".to_owned())?;
+                    pad.set_clip_window(seconds).map_err(|e| e.to_string())?;
+                    json!({"outcome": "clip_window_set", "command": name, "clip_window_seconds": seconds})
+                }
+                "press_key" => {
+                    let index = object
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "the command needs the key index".to_owned())?
+                        as usize;
+                    if !allow_live {
+                        if let Some(bound) = pad.key(index).and_then(|key| key.command.as_deref()) {
+                            if is_live_only_command(bound) {
+                                return Err(format!(
+                                    "macro pad key {index} is bound to live studio action {bound:?}, which requires `--serve` or the GUI"
+                                ));
+                            }
+                        }
+                    }
+                    let outcome = pad.press(index).map_err(|e| e.to_string())?;
+                    if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
+                        apply_forwarded_to_studio(studio, command, parameter)?;
+                    }
+                    let mut value = pad_outcome_json(&outcome);
+                    match outcome {
+                        PadCommandOutcome::CommandForwarded { .. } => {
+                            value["trigger"] = json!(name);
+                            if let Some(ep) = endpoint {
+                                value["endpoint"] = json!(ep);
+                            }
+                        }
+                        _ => {
+                            value["command"] = json!(name);
+                        }
+                    }
+                    value["index"] = json!(index);
+                    value
+                }
+                _ => {
+                    let outcome = pad.run_command(name, parameter).map_err(|e| e.to_string())?;
+                    if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
+                        apply_forwarded_to_studio(studio, command, parameter)?;
+                    }
+                    let mut value = pad_outcome_json(&outcome);
+                    match outcome {
+                        PadCommandOutcome::CommandForwarded { .. } => {
+                            if let Some(ep) = endpoint {
+                                value["endpoint"] = json!(ep);
+                            }
+                        }
+                        _ => {
+                            value["command"] = json!(name);
                         }
                     }
                     value
-                })?,
-        },
-        STREAM_DECK_PAD_WIDGET => match name {
-            "set_mode" => {
-                let mode = parameter
-                    .ok_or_else(|| "the command needs the mode".to_owned())?;
-                let mode = ProductMode::parse(mode)
-                    .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
-                studio.set_mode(mode);
-                pad.set_mode(mode);
-                json!({
-                    "outcome": "mode_set",
-                    "command": name,
-                    "mode": mode.label().to_ascii_lowercase()
-                })
-            }
-            "configure_grid" => {
-                let rows = object
-                    .get("rows")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| "the command needs the grid rows".to_owned())?
-                    as usize;
-                let columns = object
-                    .get("columns")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| "the command needs the grid columns".to_owned())?
-                    as usize;
-                pad.configure_grid(rows, columns).map_err(|e| e.to_string())?;
-                json!({"outcome": "grid_configured", "command": name, "rows": rows, "columns": columns})
-            }
-            "assign_key" => {
-                let index = object
-                    .get("index")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| "the command needs the key index".to_owned())?
-                    as usize;
-                let label = object
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "the command needs the key label".to_owned())?;
-                let runs = object
-                    .get("runs")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "the command needs the command the key runs".to_owned())?;
-                pad.assign(index, label, runs).map_err(|e| e.to_string())?;
-                json!({
-                    "outcome": "key_assigned",
-                    "command": name,
-                    "index": index,
-                    "label": label,
-                    "runs": runs
-                })
-            }
-            "register_playbook" => {
-                let pb_name = parameter
-                    .or_else(|| object.get("name").and_then(|v| v.as_str()))
-                    .ok_or_else(|| "the command needs the playbook name".to_owned())?;
-                pad.register_playbook(pb_name).map_err(|e| e.to_string())?;
-                json!({"outcome": "playbook_registered", "command": name, "name": pb_name})
-            }
-            "set_clip_window" => {
-                let seconds = parse_count(parameter, "the clip window")?;
-                let seconds = u32::try_from(seconds)
-                    .map_err(|_| "the clip window does not fit the engine".to_owned())?;
-                pad.set_clip_window(seconds).map_err(|e| e.to_string())?;
-                json!({"outcome": "clip_window_set", "command": name, "clip_window_seconds": seconds})
-            }
-            "press_key" => {
-                let index = object
-                    .get("index")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| "the command needs the key index".to_owned())?
-                    as usize;
-                let outcome = pad.press(index).map_err(|e| e.to_string())?;
-                if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
-                    apply_forwarded_to_studio(studio, command, parameter)?;
                 }
-                let mut value = pad_outcome_json(&outcome);
-                match outcome {
-                    PadCommandOutcome::CommandForwarded { .. } => {
-                        value["trigger"] = json!(name);
-                        if let Some(ep) = endpoint {
-                            value["endpoint"] = json!(ep);
-                        }
-                    }
-                    _ => {
-                        value["command"] = json!(name);
-                    }
-                }
-                value["index"] = json!(index);
-                value
             }
-            _ => {
-                let outcome = pad.run_command(name, parameter).map_err(|e| e.to_string())?;
-                if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
-                    apply_forwarded_to_studio(studio, command, parameter)?;
-                }
-                let mut value = pad_outcome_json(&outcome);
-                match outcome {
-                    PadCommandOutcome::CommandForwarded { .. } => {
-                        if let Some(ep) = endpoint {
-                            value["endpoint"] = json!(ep);
-                        }
-                    }
-                    _ => {
-                        value["command"] = json!(name);
-                    }
-                }
-                value
-            }
-        },
+        }
         other => return Err(format!("the widgets hold no widget named {other:?}")),
     };
     Ok(json!({"widget": widget, "outcome": outcome}))
@@ -3036,12 +3108,11 @@ impl StreamDeckPadState {
     }
 }
 
-/// The operation the command line and the headless server drive, seeded with
-/// live runtime state from the running studio process.
-pub fn operation_with_live(
+fn run_operation(
     input: &Value,
     live: LiveRuntimeState,
     extra_playbooks: &[String],
+    allow_live: bool,
 ) -> Result<Value, String> {
     validate_shipped_declarations().map_err(|e| e.to_string())?;
     let (mut studio, mut pad) = states_from_document(input)?;
@@ -3060,7 +3131,7 @@ pub fn operation_with_live(
         None | Some(Value::Null) => {}
         Some(Value::Array(commands)) => {
             for command in commands {
-                outcomes.push(run_widget_command(&mut studio, &mut pad, command)?);
+                outcomes.push(run_widget_command(&mut studio, &mut pad, command, allow_live)?);
             }
         }
         Some(other) => return Err(format!("commands must be a list, found {other}")),
@@ -3081,7 +3152,19 @@ pub fn operation_with_live(
     }))
 }
 
+/// The operation the headless server drives, seeded with live runtime state
+/// from the running studio process and bound to the real live studio engine.
+pub fn operation_with_live(
+    input: &Value,
+    live: LiveRuntimeState,
+    extra_playbooks: &[String],
+) -> Result<Value, String> {
+    run_operation(input, live, extra_playbooks, true)
+}
+
 /// The operation the command line drives against persisted widget state.
+/// Live studio actions require `--serve` or the GUI and are refused here rather
+/// than reporting synthetic live receipts.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    operation_with_live(input, LiveRuntimeState::default(), &[])
+    run_operation(input, LiveRuntimeState::default(), &[], false)
 }
