@@ -1129,6 +1129,13 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "streaming_outputs" => {
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The streaming_outputs action must be text")?;
+            crate::streaming_outputs::validate_request(action, fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4076,18 +4083,23 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(
+    if matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "streaming_outputs"
     ) {
-        return Err("Expected a JSON object".into());
+        let mut values: serde_json::Map<String, Value> =
+            serde_json::from_str(body).map_err(|e| e.to_string())?;
+        if values.insert("action".into(), json!(action)).is_some() {
+            return Err("Supply the action only once".into());
+        }
+        Ok(Value::Object(values).to_string())
+    } else {
+        Err("Expected a JSON object".into())
     }
-    let mut values: serde_json::Map<String, Value> =
-        serde_json::from_str(body).map_err(|e| e.to_string())?;
-    if values.insert("action".into(), json!(action)).is_some() {
-        return Err("Supply the action only once".into());
-    }
-    Ok(Value::Object(values).to_string())
 }
 
 pub fn operation_name(flag: &str) -> Option<&'static str> {
@@ -4411,7 +4423,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "streaming_outputs") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4435,8 +4447,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     // Actions and paths are request-specific. Persisted preferences must
     // never redirect a GUI run to another file or turn a query into a write.
+    // The streaming_outputs setting stores the operation's own state document
+    // rather than request fields, so the state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
-    if origin != Origin::BuiltInDefault {
+    if origin != Origin::BuiltInDefault && name != "streaming_outputs" {
         let saved = defaults.to_json();
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
@@ -4566,6 +4580,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "codec_widgets" => {
             crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
+        "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         _ => Err("Unknown operation".into()),
@@ -4580,6 +4595,60 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+/// Run one streaming_outputs action over the persisted state and store the
+/// state the action left behind, so the next call - on this machine or on the
+/// server - continues from it.
+fn streaming_outputs_operation(input: &Value) -> R<Value> {
+    let state = load_streaming_outputs_state()?;
+    let output = crate::streaming_outputs::operation(input, &state)?;
+    persist_streaming_outputs_state(&output.state)?;
+    Ok(output.response)
+}
+
+/// Load the streaming_outputs state from `studio.json`, falling back to the
+/// empty state when nothing has been saved and failing explicitly when the
+/// saved document cannot be read.
+fn load_streaming_outputs_state() -> R<crate::streaming_outputs::OperationState> {
+    use crate::settings_registry::Origin;
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("streaming_outputs")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: streaming_outputs: expected text".to_owned())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok(crate::streaming_outputs::OperationState::default());
+    }
+    crate::streaming_outputs::OperationState::from_text(raw)
+        .map_err(|e| format!("studio.json: streaming_outputs: {e}"))
+}
+
+/// Store the streaming_outputs state under `studio.lock` so the CLI, the
+/// server and the GUI share one state document.
+fn persist_streaming_outputs_state(state: &crate::streaming_outputs::OperationState) -> R<()> {
+    let text = state.to_text();
+    // The state must read back cleanly before it is stored.
+    crate::streaming_outputs::OperationState::from_text(&text)?;
+    let mut settings = runtime_settings()?;
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    settings
+        .set_user(
+            "streaming_outputs",
+            crate::settings_registry::SettingValue::Text(text),
+        )
+        .map_err(|e| e.to_string())?;
+    save_studio_settings_unlocked(&settings, &dir)
 }
 
 /// Write the state a widget operation left behind into the settings store,

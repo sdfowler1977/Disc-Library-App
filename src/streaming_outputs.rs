@@ -2659,3 +2659,2171 @@ fn percentile(sorted: &[u64], percent: f64) -> u64 {
     let index = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[index]
 }
+
+// ---------------------------------------------------------------------------
+// The operation
+// ---------------------------------------------------------------------------
+
+use serde_json::{json, Map, Value};
+
+/// The actions the operation carries, in the order the panel offers them.
+pub const ACTIONS: [&str; 10] = [
+    "add",
+    "remove",
+    "list",
+    "status",
+    "fanout",
+    "rate_step",
+    "reconnect",
+    "record_template",
+    "vcam",
+    "hotkey",
+];
+
+/// The fields one action reads. A field the action does not read is refused,
+/// so a request can never carry a key the action would silently drop.
+pub fn allowed_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "add" => &[
+            "id",
+            "name",
+            "url",
+            "protocol",
+            "stream_key",
+            "enabled",
+            "bitrate_kbps",
+            "width",
+            "height",
+            "frame_rate",
+        ],
+        "remove" => &["id", "name"],
+        "list" => &[],
+        "status" => &["id"],
+        "fanout" => &["targets", "frames"],
+        "rate_step" => &[
+            "direction",
+            "rung",
+            "rtt_ms",
+            "packet_loss_percent",
+            "send_buffer_percent",
+        ],
+        "reconnect" => &["id", "outcome", "now_ms"],
+        "record_template" => &[
+            "name",
+            "pattern",
+            "remove",
+            "render",
+            "date",
+            "time",
+            "scene_name",
+            "profile",
+            "title",
+            "ext",
+        ],
+        "vcam" => &[
+            "width",
+            "height",
+            "frame_rate",
+            "buffer_frames",
+            "preferred_format",
+            "supported_formats",
+            "publish",
+        ],
+        "hotkey" => &["chord", "binding", "focus", "remove", "trigger"],
+        _ => &[],
+    }
+}
+
+/// Refuse a request that names a field its action does not read, and a
+/// request that names no action at all. This is the one gate both the command
+/// line and the served surface run a request through before the action runs.
+pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
+    if !ACTIONS.contains(&action) {
+        return Err(format!("the streaming_outputs action '{action}' is not known"));
+    }
+    let allowed = allowed_fields(action);
+    let mut unknown: Vec<&str> = Vec::new();
+    for key in fields.keys() {
+        if key == "action" || allowed.contains(&key.as_str()) {
+            continue;
+        }
+        unknown.push(key.as_str());
+    }
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "the streaming_outputs action '{action}' does not read the field(s) {}",
+            unknown
+                .iter()
+                .map(|field| format!("'{field}'"))
+                .collect::<Vec<String>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The persisted state
+// ---------------------------------------------------------------------------
+
+/// One destination as the operation holds it. The stream key is held as it
+/// was given and never leaves the state in the clear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetRecord {
+    pub id: String,
+    pub name: String,
+    pub protocol: StreamProtocol,
+    pub url: String,
+    pub stream_key: String,
+    pub enabled: bool,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub state: ConnectionState,
+    pub frames_sent: u64,
+    pub bytes_sent: u64,
+    pub reconnect_attempts: u32,
+    pub reconnect_at_ms: u64,
+    pub last_error: String,
+}
+
+impl TargetRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a destination must be given as an object")?;
+        let get_text = |key: &str| -> R<String> {
+            match object.get(key) {
+                None => Ok(String::new()),
+                Some(Value::String(text)) => Ok(text.clone()),
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a string, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_optional_u32 = |key: &str| -> R<u32> {
+            match object.get(key) {
+                None => Ok(0),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        format!("the destination field '{key}' must be a whole number")
+                    }),
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let id = get_text("id")?;
+        let name = get_text("name")?;
+        if id.trim().is_empty() {
+            return Err("a destination must carry an id".into());
+        }
+        if name.trim().is_empty() {
+            return Err("a destination must carry a name".into());
+        }
+        let url = get_text("url")?;
+        if url.trim().is_empty() {
+            return Err(format!("the destination '{}' must carry a url", name));
+        }
+        let protocol_text = get_text("protocol")?;
+        let protocol = if protocol_text.is_empty() {
+            StreamProtocol::Rtmp
+        } else {
+            StreamProtocol::parse(&protocol_text)
+                .ok_or_else(|| format!("the destination '{name}' carries an unknown protocol"))?
+        };
+        let stream_key = get_text("stream_key")?;
+        let enabled = match object.get("enabled") {
+            None => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "the destination field 'enabled' must be true or false, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let state = match object.get("state") {
+            None => ConnectionState::Disconnected,
+            Some(Value::String(text)) => ConnectionState::ALL
+                .iter()
+                .copied()
+                .find(|candidate| candidate.id() == text)
+                .ok_or_else(|| {
+                    format!("the destination '{name}' stands in an unknown state '{text}'")
+                })?,
+            Some(other) => {
+                return Err(format!(
+                    "the destination field 'state' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let get_u64 = |key: &str| -> R<u64> {
+            match object.get(key) {
+                None => Ok(0),
+                Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                    format!("the destination field '{key}' must be a whole number")
+                }),
+                Some(other) => Err(format!(
+                    "the destination field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        Ok(Self {
+            id: id.trim().to_string(),
+            name: name.trim().to_string(),
+            protocol,
+            url: url.trim().to_string(),
+            stream_key,
+            enabled,
+            bitrate_kbps: get_optional_u32("bitrate_kbps")?,
+            width: get_optional_u32("width")?,
+            height: get_optional_u32("height")?,
+            frame_rate: get_optional_u32("frame_rate")?,
+            state,
+            frames_sent: get_u64("frames_sent")?,
+            bytes_sent: get_u64("bytes_sent")?,
+            reconnect_attempts: get_optional_u32("reconnect_attempts")?,
+            reconnect_at_ms: get_u64("reconnect_at_ms")?,
+            last_error: get_text("last_error")?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "protocol": self.protocol.id(),
+            "url": self.url,
+            "stream_key": self.stream_key,
+            "enabled": self.enabled,
+            "bitrate_kbps": self.bitrate_kbps,
+            "width": self.width,
+            "height": self.height,
+            "frame_rate": self.frame_rate,
+            "state": self.state.id(),
+            "state_label": self.state.label(),
+            "frames_sent": self.frames_sent,
+            "bytes_sent": self.bytes_sent,
+            "reconnect_attempts": self.reconnect_attempts,
+            "last_error": self.last_error,
+        })
+    }
+
+    /// The destination as the program hands it to a manager.
+    fn to_stream_target(&self, bitrate_kbps: u32) -> R<StreamTarget> {
+        let (_, host, port, application) = split_destination_url(&self.url)?;
+        let port = port.unwrap_or(self.protocol.default_port());
+        let width = if self.width == 0 { 1920 } else { self.width };
+        let height = if self.height == 0 { 1080 } else { self.height };
+        let settings = TargetSettings::new(
+            if self.bitrate_kbps == 0 { bitrate_kbps } else { self.bitrate_kbps },
+            width,
+            height,
+            2,
+            2,
+        )?;
+        StreamTarget::new(
+            &self.id,
+            self.protocol,
+            &host,
+            port,
+            &application,
+            &self.stream_key,
+            settings,
+        )
+    }
+}
+
+/// One recording filename template.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplateRecord {
+    pub name: String,
+    pub pattern: String,
+}
+
+impl TemplateRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a recording template must be given as an object")?;
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let pattern = object
+            .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            return Err("a recording template must carry a name".into());
+        }
+        if pattern.is_empty() {
+            return Err(format!("the recording template '{name}' must carry a pattern"));
+        }
+        // The pattern is parsed here so a template the state holds is always
+        // one the program can render.
+        FileNameTemplate::parse(pattern)?;
+        Ok(Self {
+            name: name.to_string(),
+            pattern: pattern.to_string(),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({"name": self.name, "pattern": self.pattern})
+    }
+}
+
+/// The virtual camera as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VcamRecord {
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+    pub buffer_frames: usize,
+    pub preferred_format: PixelFormat,
+    pub supported_formats: Vec<PixelFormat>,
+    pub published: bool,
+}
+
+impl Default for VcamRecord {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            frame_rate: 30,
+            buffer_frames: 8,
+            preferred_format: PixelFormat::I420,
+            supported_formats: vec![PixelFormat::I420, PixelFormat::Nv12],
+            published: false,
+        }
+    }
+}
+
+impl VcamRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the virtual camera must be given as an object")?;
+        let defaults = Self::default();
+        let get_u32 = |key: &str, fallback: u32| -> R<u32> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        format!("the virtual camera field '{key}' must be a whole number")
+                    }),
+                Some(other) => Err(format!(
+                    "the virtual camera field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let preferred_format = match object.get("preferred_format") {
+            None => defaults.preferred_format,
+            Some(Value::String(text)) => PixelFormat::parse(text).ok_or_else(|| {
+                format!("the virtual camera would rather use an unknown layout '{text}'")
+            })?,
+            Some(other) => {
+                return Err(format!(
+                    "the virtual camera field 'preferred_format' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let supported_formats = match object.get("supported_formats") {
+            None => defaults.supported_formats.clone(),
+            Some(Value::Array(items)) => {
+                let mut formats = Vec::new();
+                for item in items {
+                    let text = item.as_str().ok_or_else(|| {
+                        "the virtual camera layouts must be given as names".to_string()
+                    })?;
+                    let format = PixelFormat::parse(text)
+                        .ok_or_else(|| format!("the virtual camera carries an unknown layout '{text}'"))?;
+                    if !formats.contains(&format) {
+                        formats.push(format);
+                    }
+                }
+                if formats.is_empty() {
+                    return Err("the virtual camera must be able to take at least one layout".into());
+                }
+                formats
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the virtual camera field 'supported_formats' must be a list, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        Ok(Self {
+            width: get_u32("width", defaults.width)?,
+            height: get_u32("height", defaults.height)?,
+            frame_rate: get_u32("frame_rate", defaults.frame_rate)?,
+            buffer_frames: match object.get("buffer_frames") {
+                None => defaults.buffer_frames,
+                Some(Value::Number(number)) => number.as_u64().map(|value| value as usize).unwrap_or(0),
+                Some(other) => {
+                    return Err(format!(
+                        "the virtual camera field 'buffer_frames' must be a whole number, not {}",
+                        describe_value(other)
+                    ))
+                }
+            },
+            preferred_format,
+            supported_formats,
+            published: object
+                .get("published")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.published),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "width": self.width,
+            "height": self.height,
+            "frame_rate": self.frame_rate,
+            "buffer_frames": self.buffer_frames,
+            "preferred_format": self.preferred_format.id(),
+            "supported_formats": self
+                .supported_formats
+                .iter()
+                .map(|format| format.id())
+                .collect::<Vec<&str>>(),
+            "published": self.published,
+        })
+    }
+
+    fn to_camera_config(&self) -> R<CameraConfig> {
+        CameraConfig::new(
+            self.width,
+            self.height,
+            self.frame_rate,
+            self.buffer_frames,
+            self.preferred_format,
+            self.supported_formats.clone(),
+        )
+    }
+}
+
+/// One key bound to an action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HotkeyRecord {
+    pub chord: String,
+    pub binding: String,
+    pub focus: FocusPolicy,
+}
+
+impl HotkeyRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a key binding must be given as an object")?;
+        let chord = object
+            .get("chord")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let binding = object
+            .get("binding")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if chord.is_empty() {
+            return Err("a key binding must name a key".into());
+        }
+        if binding.is_empty() {
+            return Err(format!("the key binding '{chord}' must name an action"));
+        }
+        let focus = match object.get("focus") {
+            None => FocusPolicy::AlwaysActive,
+            Some(Value::String(text)) => FocusPolicy::ALL
+                .iter()
+                .copied()
+                .find(|candidate| candidate.id() == text)
+                .ok_or_else(|| {
+                    format!("the key binding '{chord}' waits in an unknown focus '{text}'")
+                })?,
+            Some(other) => {
+                return Err(format!(
+                    "the key binding field 'focus' must be a string, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        Ok(Self {
+            chord: normalize_chord(chord)?,
+            binding: binding.to_string(),
+            focus,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "chord": self.chord,
+            "binding": self.binding,
+            "focus": self.focus.id(),
+            "focus_label": self.focus.label(),
+        })
+    }
+}
+
+/// The bitrate ladder as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LadderRecord {
+    pub rungs: Vec<u32>,
+    pub rung: usize,
+    pub congested_rtt_ms: u32,
+    pub congested_loss_percent: f64,
+    pub congested_buffer_percent: f64,
+    pub clear_rtt_ms: u32,
+    pub clear_loss_percent: f64,
+    pub clear_buffer_percent: f64,
+    pub rungs_per_step: u32,
+    pub clear_samples_before_step_up: u32,
+}
+
+impl Default for LadderRecord {
+    fn default() -> Self {
+        Self {
+            rungs: vec![1000, 2000, 4000, 8000],
+            rung: 1,
+            congested_rtt_ms: 300,
+            congested_loss_percent: 5.0,
+            congested_buffer_percent: 80.0,
+            clear_rtt_ms: 150,
+            clear_loss_percent: 1.0,
+            clear_buffer_percent: 40.0,
+            rungs_per_step: 1,
+            clear_samples_before_step_up: 2,
+        }
+    }
+}
+
+impl LadderRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the bitrate ladder must be given as an object")?;
+        let defaults = Self::default();
+        let rungs = match object.get("rungs") {
+            None => defaults.rungs.clone(),
+            Some(Value::Array(items)) => {
+                let mut rungs = Vec::new();
+                for item in items {
+                    let number = item.as_u64().ok_or_else(|| {
+                        "the ladder rungs must be given as whole numbers".to_string()
+                    })?;
+                    rungs.push(u32::try_from(number).map_err(|_| {
+                        "the ladder rungs must be whole numbers".to_string()
+                    })?);
+                }
+                if rungs.is_empty() {
+                    return Err("the ladder must hold at least one rung".into());
+                }
+                rungs
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the ladder field 'rungs' must be a list, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let rung = match object.get("rung") {
+            None => defaults.rung,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .map(|value| value as usize)
+                .ok_or_else(|| "the ladder rung must be a whole number".to_string())?,
+            Some(other) => {
+                return Err(format!(
+                    "the ladder field 'rung' must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let get_f64 = |key: &str, fallback: f64| -> R<f64> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number.as_f64().ok_or_else(|| {
+                    format!("the ladder field '{key}' must be a number")
+                }),
+                Some(other) => Err(format!(
+                    "the ladder field '{key}' must be a number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        Ok(Self {
+            rungs,
+            rung,
+            congested_rtt_ms: get_f64("congested_rtt_ms", defaults.congested_rtt_ms as f64)? as u32,
+            congested_loss_percent: get_f64("congested_loss_percent", defaults.congested_loss_percent)?,
+            congested_buffer_percent: get_f64("congested_buffer_percent", defaults.congested_buffer_percent)?,
+            clear_rtt_ms: get_f64("clear_rtt_ms", defaults.clear_rtt_ms as f64)? as u32,
+            clear_loss_percent: get_f64("clear_loss_percent", defaults.clear_loss_percent)?,
+            clear_buffer_percent: get_f64("clear_buffer_percent", defaults.clear_buffer_percent)?,
+            rungs_per_step: get_f64("rungs_per_step", defaults.rungs_per_step as f64)? as u32,
+            clear_samples_before_step_up: get_f64(
+                "clear_samples_before_step_up",
+                defaults.clear_samples_before_step_up as f64,
+            )? as u32,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "rungs": self.rungs,
+            "rung": self.rung,
+            "bitrate_kbps": self.rungs.get(self.rung).copied().unwrap_or(0),
+            "congested_rtt_ms": self.congested_rtt_ms,
+            "congested_loss_percent": self.congested_loss_percent,
+            "congested_buffer_percent": self.congested_buffer_percent,
+            "clear_rtt_ms": self.clear_rtt_ms,
+            "clear_loss_percent": self.clear_loss_percent,
+            "clear_buffer_percent": self.clear_buffer_percent,
+            "rungs_per_step": self.rungs_per_step,
+            "clear_samples_before_step_up": self.clear_samples_before_step_up,
+        })
+    }
+
+    fn to_controller(&self, start_rung: usize) -> R<DynamicBitrateController> {
+        let ladder = BitrateLadder::new(self.rungs.clone())?;
+        let congested = CongestionLevels::new(
+            self.congested_rtt_ms,
+            self.congested_loss_percent,
+            self.congested_buffer_percent,
+        );
+        let clear = CongestionLevels::new(
+            self.clear_rtt_ms,
+            self.clear_loss_percent,
+            self.clear_buffer_percent,
+        );
+        let policy = CongestionPolicy::new(
+            congested,
+            clear,
+            self.rungs_per_step,
+            self.clear_samples_before_step_up,
+        )?;
+        DynamicBitrateController::new(
+            ladder,
+            policy,
+            start_rung.min(self.rungs.len().saturating_sub(1)),
+        )
+    }
+}
+
+/// The backoff as the operation holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconnectRecord {
+    pub max_attempts: Option<u32>,
+    pub initial_delay_ms: u64,
+    pub growth: f64,
+    pub max_delay_ms: Option<u64>,
+    pub jitter_ratio: f64,
+    pub seed: u64,
+}
+
+impl Default for ReconnectRecord {
+    fn default() -> Self {
+        Self {
+            max_attempts: None,
+            initial_delay_ms: 1000,
+            growth: 2.0,
+            max_delay_ms: None,
+            jitter_ratio: 0.2,
+            seed: 0,
+        }
+    }
+}
+
+impl ReconnectRecord {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the backoff must be given as an object")?;
+        let defaults = Self::default();
+        let get_u64_or_null = |key: &str, fallback: Option<u64>| -> R<Option<u64>> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Null) => Ok(None),
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("the backoff field '{key}' must be a whole number")),
+                Some(other) => Err(format!(
+                    "the backoff field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let get_f64 = |key: &str, fallback: f64| -> R<f64> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(Value::Number(number)) => number.as_f64().ok_or_else(|| {
+                    format!("the backoff field '{key}' must be a number")
+                }),
+                Some(other) => Err(format!(
+                    "the backoff field '{key}' must be a number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        Ok(Self {
+            max_attempts: get_u64_or_null("max_attempts", defaults.max_attempts.map(u64::from))
+                .map(|value| value.map(|value| value as u32))?,
+            initial_delay_ms: get_u64_or_null("initial_delay_ms", Some(defaults.initial_delay_ms))?
+                .unwrap_or(defaults.initial_delay_ms),
+            growth: get_f64("growth", defaults.growth)?,
+            max_delay_ms: get_u64_or_null("max_delay_ms", defaults.max_delay_ms)?,
+            jitter_ratio: get_f64("jitter_ratio", defaults.jitter_ratio)?,
+            seed: get_u64_or_null("seed", Some(defaults.seed))?.unwrap_or(defaults.seed),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "max_attempts": self.max_attempts,
+            "initial_delay_ms": self.initial_delay_ms,
+            "growth": self.growth,
+            "max_delay_ms": self.max_delay_ms,
+            "jitter_ratio": self.jitter_ratio,
+        })
+    }
+
+    fn to_policy(&self) -> R<ReconnectPolicy> {
+        ReconnectPolicy::new(
+            self.max_attempts,
+            self.initial_delay_ms,
+            self.growth,
+            self.max_delay_ms,
+            self.jitter_ratio,
+        )
+    }
+}
+
+/// The fan-out totals as the operation holds them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanoutCounters {
+    pub frames_published: u64,
+    pub bytes_published: u64,
+}
+
+impl FanoutCounters {
+    fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the fan-out totals must be given as an object")?;
+        let get_u64 = |key: &str| -> R<u64> {
+            match object.get(key) {
+                None => Ok(0),
+                Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                    format!("the fan-out field '{key}' must be a whole number")
+                }),
+                Some(other) => Err(format!(
+                    "the fan-out field '{key}' must be a whole number, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        Ok(Self {
+            frames_published: get_u64("frames_published")?,
+            bytes_published: get_u64("bytes_published")?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "frames_published": self.frames_published,
+            "bytes_published": self.bytes_published,
+        })
+    }
+}
+
+/// The persisted state of the operation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperationState {
+    pub version: u32,
+    pub next_id: u32,
+    pub targets: Vec<TargetRecord>,
+    pub templates: Vec<TemplateRecord>,
+    pub vcam: VcamRecord,
+    pub hotkeys: Vec<HotkeyRecord>,
+    pub ladder: LadderRecord,
+    pub reconnect: ReconnectRecord,
+    pub fanout: FanoutCounters,
+}
+
+impl Default for OperationState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            next_id: 1,
+            targets: Vec::new(),
+            templates: Vec::new(),
+            vcam: VcamRecord::default(),
+            hotkeys: Vec::new(),
+            ladder: LadderRecord::default(),
+            reconnect: ReconnectRecord::default(),
+            fanout: FanoutCounters::default(),
+        }
+    }
+}
+
+impl OperationState {
+    /// Read the persisted state. Every section is optional and a missing
+    /// section falls back to its default; a section the program does not know
+    /// is refused.
+    pub fn from_value(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("the streaming_outputs state must be an object")?;
+        let known = [
+            "version",
+            "next_id",
+            "targets",
+            "templates",
+            "vcam",
+            "hotkeys",
+            "ladder",
+            "reconnect",
+            "fanout",
+        ];
+        let mut unknown: Vec<&str> = Vec::new();
+        for key in object.keys() {
+            if !known.contains(&key.as_str()) {
+                unknown.push(key.as_str());
+            }
+        }
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            return Err(format!(
+                "the streaming_outputs state does not know the field(s) {}",
+                unknown
+                    .iter()
+                    .map(|field| format!("'{field}'"))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ));
+        }
+        let version = match object.get("version") {
+            None => 1,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("the streaming_outputs state version must be a whole number")?,
+            Some(other) => {
+                return Err(format!(
+                    "the streaming_outputs state version must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        if version != 1 {
+            return Err(format!(
+                "the streaming_outputs state was written by version {version}, which this program does not read"
+            ));
+        }
+        let next_id = match object.get("next_id") {
+            None => 1,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("the streaming_outputs state next id must be a whole number")?,
+            Some(other) => {
+                return Err(format!(
+                    "the streaming_outputs state next id must be a whole number, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        let read_list = |key: &str| -> R<Vec<Value>> {
+            match object.get(key) {
+                None => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(other) => Err(format!(
+                    "the streaming_outputs state field '{key}' must be a list, not {}",
+                    describe_value(other)
+                )),
+            }
+        };
+        let mut targets = Vec::new();
+        for item in read_list("targets")? {
+            let record = TargetRecord::from_value(&item)?;
+            if targets.iter().any(|existing: &TargetRecord| existing.id == record.id) {
+                return Err(format!(
+                    "the streaming_outputs state holds the destination '{}' twice",
+                    record.id
+                ));
+            }
+            targets.push(record);
+        }
+        let mut templates = Vec::new();
+        for item in read_list("templates")? {
+            let record = TemplateRecord::from_value(&item)?;
+            if templates.iter().any(|existing: &TemplateRecord| existing.name == record.name) {
+                return Err(format!(
+                    "the streaming_outputs state holds the recording template '{}' twice",
+                    record.name
+                ));
+            }
+            templates.push(record);
+        }
+        let mut hotkeys = Vec::new();
+        for item in read_list("hotkeys")? {
+            let record = HotkeyRecord::from_value(&item)?;
+            if hotkeys.iter().any(|existing: &HotkeyRecord| existing.chord == record.chord) {
+                return Err(format!(
+                    "the streaming_outputs state holds the key '{}' twice",
+                    record.chord
+                ));
+            }
+            hotkeys.push(record);
+        }
+        let vcam = match object.get("vcam") {
+            None => VcamRecord::default(),
+            Some(value) => VcamRecord::from_value(value)?,
+        };
+        let ladder = match object.get("ladder") {
+            None => LadderRecord::default(),
+            Some(value) => LadderRecord::from_value(value)?,
+        };
+        let reconnect = match object.get("reconnect") {
+            None => ReconnectRecord::default(),
+            Some(value) => ReconnectRecord::from_value(value)?,
+        };
+        let fanout = match object.get("fanout") {
+            None => FanoutCounters::default(),
+            Some(value) => FanoutCounters::from_value(value)?,
+        };
+        if ladder.rung >= ladder.rungs.len() {
+            return Err("the streaming_outputs state ladder points past its last rung".into());
+        }
+        Ok(Self {
+            version,
+            next_id: next_id.max(1),
+            targets,
+            templates,
+            vcam,
+            hotkeys,
+            ladder,
+            reconnect,
+            fanout,
+        })
+    }
+
+    /// Read the persisted state from its stored text. An empty or absent
+    /// state reads as the default state.
+    pub fn from_text(text: &str) -> R<Self> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            return Ok(Self::default());
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|reason| format!("the streaming_outputs state cannot be read: {reason}"))?;
+        Self::from_value(&value)
+    }
+
+    /// The state as it is stored.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "version": self.version,
+            "next_id": self.next_id,
+            "targets": self.targets.iter().map(TargetRecord::to_value).collect::<Vec<Value>>(),
+            "templates": self.templates.iter().map(TemplateRecord::to_value).collect::<Vec<Value>>(),
+            "vcam": self.vcam.to_value(),
+            "hotkeys": self.hotkeys.iter().map(HotkeyRecord::to_value).collect::<Vec<Value>>(),
+            "ladder": self.ladder.to_value(),
+            "reconnect": self.reconnect.to_value(),
+            "fanout": self.fanout.to_value(),
+        })
+    }
+
+    /// The state as it is stored, as text.
+    pub fn to_text(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    /// A redactor that holds every key the state knows.
+    fn redactor(&self) -> SecretRedactor {
+        let mut redactor = SecretRedactor::new();
+        for target in &self.targets {
+            redactor.register(&target.stream_key);
+        }
+        redactor
+    }
+
+    fn find_target(&self, id: &str) -> Option<&TargetRecord> {
+        self.targets.iter().find(|target| target.id == id)
+    }
+
+    fn find_target_mut(&mut self, id: &str) -> Option<&mut TargetRecord> {
+        self.targets.iter_mut().find(|target| target.id == id)
+    }
+}
+
+/// The result of one operation call: the response and the state to persist.
+pub struct OperationOutput {
+    pub response: Value,
+    pub state: OperationState,
+}
+
+/// Run one action of the operation over the persisted state. The response
+/// carries every key the redactor holds taken out, and the state carries the
+/// keys as they were given.
+pub fn operation(input: &Value, state: &OperationState) -> R<OperationOutput> {
+    let object = input
+        .as_object()
+        .ok_or("the streaming_outputs request must be an object")?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("the streaming_outputs action is required")?;
+    validate_request(action, object)?;
+    let mut state = state.clone();
+    let response = match action {
+        "add" => action_add(object, &mut state)?,
+        "remove" => action_remove(object, &mut state)?,
+        "list" => action_list(&state),
+        "status" => action_status(object, &state)?,
+        "fanout" => action_fanout(object, &mut state)?,
+        "rate_step" => action_rate_step(object, &mut state)?,
+        "reconnect" => action_reconnect(object, &mut state)?,
+        "record_template" => action_record_template(object, &mut state)?,
+        "vcam" => action_vcam(object, &mut state)?,
+        "hotkey" => action_hotkey(object, &mut state)?,
+        _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
+    };
+    let redactor = state.redactor();
+    let response = redact_value(&response, &redactor);
+    Ok(OperationOutput { response, state })
+}
+
+/// Take every secret the redactor holds out of a response, in every string it
+/// carries.
+fn redact_value(value: &Value, redactor: &SecretRedactor) -> Value {
+    match value {
+        Value::String(text) => Value::String(redactor.redact(text)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_value(item, redactor))
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, item)| (key.clone(), redact_value(item, redactor)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// One destination as the panel shows it: every key taken out.
+fn public_target(target: &TargetRecord, redactor: &SecretRedactor) -> Value {
+    let mut value = target.to_value();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "stream_key".to_string(),
+            Value::String(redactor.redact(&target.stream_key)),
+        );
+        object.insert(
+            "has_stream_key".to_string(),
+            Value::Bool(!target.stream_key.is_empty()),
+        );
+    }
+    value
+}
+
+fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "a boolean".to_string(),
+        Value::Number(_) => "a number".to_string(),
+        Value::String(_) => "a string".to_string(),
+        Value::Array(_) => "a list".to_string(),
+        Value::Object(_) => "an object".to_string(),
+    }
+}
+
+/// Split a destination url into the transport, the host, the port and the
+/// application it publishes under. The transport is None when the url names
+/// none and the port is None when the url names none.
+fn split_destination_url(url: &str) -> R<(Option<StreamProtocol>, String, Option<u16>, String)> {
+    let url = url.trim();
+    let (scheme, rest) = match url.find("://") {
+        Some(index) => (Some(&url[..index]), &url[index + 3..]),
+        None => (None, url),
+    };
+    let protocol = match scheme {
+        Some(text) => Some(
+            StreamProtocol::parse(text)
+                .ok_or_else(|| format!("the destination '{url}' carries an unknown transport"))?,
+        ),
+        None => None,
+    };
+    let authority = match rest.find('/') {
+        Some(index) => &rest[..index],
+        None => rest,
+    };
+    let application = match rest.find('/') {
+        Some(index) => rest[index..].trim_start_matches('/').to_string(),
+        None => String::new(),
+    };
+    let (host, port) = match authority.rfind(':') {
+        Some(index) if !authority[index + 1..].contains(':') => {
+            let host = &authority[..index];
+            let port: u16 = authority[index + 1..]
+                .parse()
+                .map_err(|_| format!("the destination '{url}' carries an unreadable port"))?;
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    };
+    if host.trim().is_empty() {
+        return Err(format!("the destination '{url}' must name a host"));
+    }
+    Ok((protocol, host.trim().to_string(), port, application))
+}
+
+fn require_text(object: &Map<String, Value>, key: &str, action: &str) -> R<String> {
+    match object.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+        Some(Value::String(_)) => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}' that is not empty"
+        )),
+        Some(other) => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}' string, not {}",
+            describe_value(other)
+        )),
+        None => Err(format!(
+            "the streaming_outputs action '{action}' needs a '{key}'"
+        )),
+    }
+}
+
+fn optional_bool(object: &Map<String, Value>, key: &str) -> R<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be true or false, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_u32(object: &Map<String, Value>, key: &str) -> R<Option<u32>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| format!("the streaming_outputs field '{key}' must be a whole number")),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a whole number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_f64(object: &Map<String, Value>, key: &str) -> R<Option<f64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| format!("the streaming_outputs field '{key}' must be a number")),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn optional_u64(object: &Map<String, Value>, key: &str) -> R<Option<u64>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("the streaming_outputs field '{key}' must be a whole number")),
+        Some(other) => Err(format!(
+            "the streaming_outputs field '{key}' must be a whole number, not {}",
+            describe_value(other)
+        )),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Add a destination.
+fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let name = require_text(object, "name", "add")?;
+    let url = require_text(object, "url", "add")?;
+    let protocol = match object.get("protocol") {
+        None => None,
+        Some(Value::String(text)) => Some(
+            StreamProtocol::parse(text)
+                .ok_or_else(|| format!("the streaming_outputs protocol '{text}' is not known"))?,
+        ),
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'protocol' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let stream_key = match object.get("stream_key") {
+        None => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'stream_key' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let enabled = optional_bool(object, "enabled")?.unwrap_or(true);
+    let id = match object.get("id") {
+        None => {
+            let id = format!("d{}", state.next_id);
+            state.next_id += 1;
+            id
+        }
+        Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_string(),
+        Some(Value::String(_)) => return Err("the streaming_outputs id must not be empty".into()),
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'id' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    if state.targets.iter().any(|target| target.id == id) {
+        return Err(format!("a destination with the id '{id}' is already held"));
+    }
+    if state
+        .targets
+        .iter()
+        .any(|target| target.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(format!("a destination named '{name}' is already held"));
+    }
+    // The url is parsed here so a destination the state holds is one the
+    // program can connect to. An explicit protocol names the transport when
+    // the url does not.
+    let (url_protocol, _, _, _) = split_destination_url(&url)?;
+    let protocol = protocol.or(url_protocol).unwrap_or(StreamProtocol::Rtmp);
+    let record = TargetRecord {
+        id,
+        name: name.clone(),
+        protocol,
+        url,
+        stream_key,
+        enabled,
+        bitrate_kbps: optional_u32(object, "bitrate_kbps")?.unwrap_or(0),
+        width: optional_u32(object, "width")?.unwrap_or(0),
+        height: optional_u32(object, "height")?.unwrap_or(0),
+        frame_rate: optional_u32(object, "frame_rate")?.unwrap_or(0),
+        state: ConnectionState::Disconnected,
+        frames_sent: 0,
+        bytes_sent: 0,
+        reconnect_attempts: 0,
+        reconnect_at_ms: 0,
+        last_error: String::new(),
+    };
+    let redactor = state.redactor();
+    let value = public_target(&record, &redactor);
+    state.targets.push(record);
+    Ok(json!({
+        "action": "add",
+        "target": value,
+        "count": state.targets.len(),
+    }))
+}
+
+/// Take a destination out.
+fn action_remove(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let index = if let Some(id) = id {
+        state.targets.iter().position(|target| target.id == id)
+    } else if let Some(name) = name {
+        state
+            .targets
+            .iter()
+            .position(|target| target.name.eq_ignore_ascii_case(name))
+    } else {
+        return Err(
+            "the streaming_outputs action 'remove' needs an id or a name".into(),
+        );
+    };
+    let Some(index) = index else {
+        let wanted = id.or(name).unwrap_or("");
+        return Err(format!("no destination named '{wanted}' is held"));
+    };
+    let removed = state.targets.remove(index);
+    let redactor = state.redactor();
+    Ok(json!({
+        "action": "remove",
+        "removed": public_target(&removed, &redactor),
+        "count": state.targets.len(),
+    }))
+}
+
+/// List every destination.
+fn action_list(state: &OperationState) -> Value {
+    let redactor = state.redactor();
+    json!({
+        "action": "list",
+        "targets": state
+            .targets
+            .iter()
+            .map(|target| public_target(target, &redactor))
+            .collect::<Vec<Value>>(),
+        "count": state.targets.len(),
+    })
+}
+
+/// Report where the destinations stand.
+fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value> {
+    let id = object.get("id").and_then(Value::as_str).map(str::trim);
+    let redactor = state.redactor();
+    if let Some(id) = id.filter(|value| !value.is_empty()) {
+        let target = state
+            .find_target(id)
+            .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+        return Ok(json!({
+            "action": "status",
+            "target": public_target(target, &redactor),
+            "count": state.targets.len(),
+        }));
+    }
+    Ok(json!({
+        "action": "status",
+        "targets": state
+            .targets
+            .iter()
+            .map(|target| public_target(target, &redactor))
+            .collect::<Vec<Value>>(),
+        "count": state.targets.len(),
+        "live_count": state.targets.iter().filter(|target| target.state.is_live()).count(),
+        "vcam": state.vcam.to_value(),
+        "ladder": state.ladder.to_value(),
+        "reconnect": state.reconnect.to_value(),
+        "fanout": state.fanout.to_value(),
+    }))
+}
+
+/// A sink that counts the pictures it takes.
+struct CountingSink;
+
+impl FrameSink for CountingSink {
+    fn submit(&mut self, _frame: &Frame) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Hand the same pictures to every destination that is taking them.
+fn action_fanout(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let wanted: Option<Vec<String>> = match object.get("targets") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::new();
+            for item in items {
+                // The panel hands destinations over as rows carrying an id;
+                // the command line and the served surface hand them over as
+                // bare names. Both are taken.
+                let id = match item {
+                    Value::String(text) => text.trim().to_string(),
+                    Value::Object(object) => object
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    other => {
+                        return Err(format!(
+                            "the streaming_outputs fan-out targets must be given as names, not {}",
+                            describe_value(other)
+                        ))
+                    }
+                };
+                if id.is_empty() {
+                    return Err(
+                        "the streaming_outputs fan-out targets must carry a destination id"
+                            .into(),
+                    );
+                }
+                ids.push(id);
+            }
+            Some(ids)
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'targets' must be a list, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let frames = optional_u32(object, "frames")?.unwrap_or(1);
+    if frames == 0 {
+        return Err("the streaming_outputs fan-out must publish at least one picture".into());
+    }
+    let selected: Vec<usize> = match &wanted {
+        None => state
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.enabled)
+            .map(|(index, _)| index)
+            .collect(),
+        Some(ids) => {
+            let mut indexes = Vec::new();
+            for id in ids {
+                let index = state
+                    .targets
+                    .iter()
+                    .position(|target| &target.id == id)
+                    .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+                indexes.push(index);
+            }
+            indexes
+        }
+    };
+    if selected.is_empty() {
+        return Err("the streaming_outputs fan-out has no destination to publish to".into());
+    }
+    let bitrate_kbps = state.ladder.rungs[state.ladder.rung];
+    let mut manager = FanOutManager::new(ReconnectController::new(
+        state.reconnect.to_policy()?,
+        state.reconnect.seed,
+    ));
+    let mut delivered_by = Vec::new();
+    for index in &selected {
+        let target = &state.targets[*index];
+        let stream_target = target.to_stream_target(bitrate_kbps)?;
+        manager.add_target(stream_target, Box::new(CountingSink))?;
+        manager.start(&target.id)?;
+        manager.connected(&target.id)?;
+        delivered_by.push(target.id.clone());
+    }
+    let mut published = 0u64;
+    let mut bytes = 0u64;
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for sequence in 0..u64::from(frames) {
+        let width = 1920;
+        let height = 1080;
+        let size = PixelFormat::I420
+            .frame_size(width, height)
+            .ok_or("the picture cannot carry the layout")?;
+        let frame = Frame::new(
+            sequence,
+            width,
+            height,
+            PixelFormat::I420,
+            vec![0u8; size],
+        );
+        let report = manager.publish(&frame);
+        published += report.delivered as u64;
+        bytes += report.delivered as u64 * size as u64;
+        refused.extend(report.refused);
+    }
+    for id in &delivered_by {
+        if let Some(slot) = manager.target(id) {
+            if let Some(target) = state.find_target_mut(id) {
+                target.frames_sent = slot.frames_sent;
+                target.bytes_sent = slot.bytes_sent;
+                target.state = slot.state;
+                target.last_error = slot.last_error.clone().unwrap_or_default();
+                target.reconnect_attempts = slot.attempt;
+            }
+        }
+    }
+    state.fanout.frames_published += published;
+    state.fanout.bytes_published += bytes;
+    let per_target = delivered_by
+        .iter()
+        .map(|id| {
+            let target = state.find_target(id).expect("the destination was just held");
+            json!({
+                "id": target.id,
+                "name": target.name,
+                "state": target.state.id(),
+                "state_label": target.state.label(),
+                "frames_sent": target.frames_sent,
+                "bytes_sent": target.bytes_sent,
+            })
+        })
+        .collect::<Vec<Value>>();
+    let coverage = if selected.is_empty() {
+        0.0
+    } else {
+        published as f64 / (selected.len() as f64 * frames as f64) * 100.0
+    };
+    Ok(json!({
+        "action": "fanout",
+        "frames": frames,
+        "published": published,
+        "bytes": bytes,
+        "coverage_percent": (coverage * 10.0).round() / 10.0,
+        "targets": per_target,
+        "refused": refused
+            .iter()
+            .map(|(id, reason)| json!({"id": id, "reason": reason}))
+            .collect::<Vec<Value>>(),
+        "frames_published": state.fanout.frames_published,
+    }))
+}
+
+/// Walk the bitrate ladder one step.
+fn action_rate_step(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let direction = match object.get("direction") {
+        None => None,
+        Some(Value::String(text)) => {
+            let text = text.trim().to_ascii_lowercase();
+            Some(match text.as_str() {
+                "up" | "down" => text,
+                other => {
+                    return Err(format!(
+                        "the streaming_outputs rate direction '{other}' is not known"
+                    ))
+                }
+            })
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'direction' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let rung = optional_u32(object, "rung")?;
+    let rtt_ms = optional_f64(object, "rtt_ms")?;
+    let packet_loss = optional_f64(object, "packet_loss_percent")?;
+    let send_buffer = optional_f64(object, "send_buffer_percent")?;
+    if direction.is_none() && rung.is_none() && rtt_ms.is_none() && packet_loss.is_none() && send_buffer.is_none() {
+        return Err(
+            "the streaming_outputs action 'rate_step' needs a direction, a rung or a sample".into(),
+        );
+    }
+    if rtt_ms.is_some() != (packet_loss.is_some() && send_buffer.is_some()) {
+        return Err(
+            "the streaming_outputs rate sample must carry the round trip time, the packet loss and the send buffer together".into(),
+        );
+    }
+    let previous_rung = state.ladder.rung;
+    let previous_bitrate = state.ladder.rungs[previous_rung];
+    // A requested rung rebuilds the controller at that rung; a direction or a
+    // sample moves the controller from the rung the state holds.
+    let start_rung = rung
+        .map(|value| {
+            if value as usize >= state.ladder.rungs.len() {
+                Err(format!(
+                    "the streaming_outputs ladder rung '{value}' is past the last rung"
+                ))
+            } else {
+                Ok(value as usize)
+            }
+        })
+        .transpose()?
+        .unwrap_or(previous_rung);
+    let mut controller = state.ladder.to_controller(start_rung)?;
+    let mut decision = RateDecision::Unchanged;
+    if let (Some(rtt), Some(loss), Some(buffer)) = (rtt_ms, packet_loss, send_buffer) {
+        let sample = NetworkSample {
+            rtt_ms: rtt.max(0.0) as u32,
+            packet_loss_percent: loss,
+            send_buffer_percent: buffer,
+            available_bitrate_kbps: state.ladder.rungs[start_rung],
+        };
+        decision = controller.on_sample(&sample);
+    } else if let Some(direction) = direction {
+        // A step down is one congested sample; a step up is the run of clear
+        // samples the policy asks for before it will climb.
+        match direction.as_str() {
+            "down" => {
+                let sample = NetworkSample {
+                    rtt_ms: state.ladder.congested_rtt_ms,
+                    packet_loss_percent: state.ladder.congested_loss_percent,
+                    send_buffer_percent: state.ladder.congested_buffer_percent,
+                    available_bitrate_kbps: previous_bitrate,
+                };
+                decision = controller.on_sample(&sample);
+            }
+            _ => {
+                // A sample only reads as clear when it sits strictly below
+                // the clear band, so the probe carries zeros: the network
+                // reads as clear on every measure the controller watches.
+                for _ in 0..state.ladder.clear_samples_before_step_up.max(1) {
+                    let sample = NetworkSample {
+                        rtt_ms: 0,
+                        packet_loss_percent: 0.0,
+                        send_buffer_percent: 0.0,
+                        available_bitrate_kbps: previous_bitrate,
+                    };
+                    decision = controller.on_sample(&sample);
+                }
+            }
+        }
+    }
+    let new_rung = controller.current_rung();
+    let new_bitrate = state.ladder.rungs[new_rung];
+    state.ladder.rung = new_rung;
+    let mut response = json!({
+        "action": "rate_step",
+        "previous_rung": previous_rung,
+        "previous_bitrate_kbps": previous_bitrate,
+        "rung": new_rung,
+        "bitrate_kbps": new_bitrate,
+    });
+    if let Some(object) = response.as_object_mut() {
+        object.insert("decision".to_string(), decision_value(decision));
+    }
+    Ok(response)
+}
+
+/// What the controller did with a sample, as it is reported.
+fn decision_value(decision: RateDecision) -> Value {
+    match decision {
+        RateDecision::Unchanged => json!({"decision": "unchanged"}),
+        RateDecision::SteppedDown {
+            from_kbps,
+            to_kbps,
+        } => json!({
+            "decision": "stepped_down",
+            "from_kbps": from_kbps,
+            "to_kbps": to_kbps,
+        }),
+        RateDecision::SteppedUp {
+            from_kbps,
+            to_kbps,
+        } => json!({
+            "decision": "stepped_up",
+            "from_kbps": from_kbps,
+            "to_kbps": to_kbps,
+        }),
+    }
+}
+
+/// The wait a dropped connection makes before it is tried again.
+fn action_reconnect(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let id = require_text(object, "id", "reconnect")?;
+    let outcome = match object.get("outcome") {
+        None => "failure".to_string(),
+        Some(Value::String(text)) => {
+            let text = text.trim().to_ascii_lowercase();
+            match text.as_str() {
+                "" | "failure" => "failure".to_string(),
+                "success" => "success".to_string(),
+                other => {
+                    return Err(format!(
+                        "the streaming_outputs reconnect outcome '{other}' is not known"
+                    ))
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'outcome' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let at_ms = optional_u64(object, "now_ms")?.unwrap_or_else(now_ms);
+    let index = state
+        .targets
+        .iter()
+        .position(|target| target.id == id)
+        .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+    let policy = state.reconnect.to_policy()?;
+    if outcome == "success" {
+        let target = &mut state.targets[index];
+        target.state = ConnectionState::Live;
+        target.reconnect_attempts = 0;
+        target.reconnect_at_ms = 0;
+        target.last_error = String::new();
+        return Ok(json!({
+            "action": "reconnect",
+            "id": id,
+            "outcome": "success",
+            "state": ConnectionState::Live.id(),
+            "state_label": ConnectionState::Live.label(),
+            "attempts": 0,
+        }));
+    }
+    let attempts = state.targets[index].reconnect_attempts + 1;
+    if let Some(max) = policy.max_attempts {
+        if attempts >= max {
+            let target = &mut state.targets[index];
+            target.state = ConnectionState::Failed;
+            target.reconnect_attempts = attempts;
+            target.reconnect_at_ms = 0;
+            target.last_error = format!("the destination was given up on after {attempts} tries");
+            return Ok(json!({
+                "action": "reconnect",
+                "id": id,
+                "outcome": "failure",
+                "state": ConnectionState::Failed.id(),
+                "state_label": ConnectionState::Failed.label(),
+                "attempts": attempts,
+                "given_up": true,
+            }));
+        }
+    }
+    // The wait before the next try, spread the way the policy spreads it. The
+    // first try waits the first wait, and every try after it waits the wait
+    // the growth has grown it to. The share is drawn from the same generator
+    // the controller draws from, so the same seed and the same try always
+    // give the same wait.
+    let unit = jitter_unit(state.reconnect.seed, attempts);
+    let delay_ms = policy.delay_for(attempts.saturating_sub(1), unit);
+    let at = at_ms.saturating_add(delay_ms);
+    let target = &mut state.targets[index];
+    target.state = ConnectionState::Reconnecting;
+    target.reconnect_attempts = attempts;
+    target.reconnect_at_ms = at;
+    target.last_error = format!("the connection was lost, the next try is in {delay_ms} ms");
+    Ok(json!({
+        "action": "reconnect",
+        "id": id,
+        "outcome": "failure",
+        "state": ConnectionState::Reconnecting.id(),
+        "state_label": ConnectionState::Reconnecting.label(),
+        "attempts": attempts,
+        "delay_ms": delay_ms,
+        "at_ms": at,
+        "given_up": false,
+    }))
+}
+
+/// The share of a wait the jitter takes out, drawn the way the recovery
+/// controller draws it, so the same seed and the same try give the same wait.
+fn jitter_unit(seed: u64, attempts: u32) -> f64 {
+    let mut value = seed ^ 0x9e37_79b9_7f4a_7c15 ^ u64::from(attempts);
+    if value == 0 {
+        value = 0x2545_f491_4f6c_dd1d;
+    }
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    (value >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Name, check or render a recording file template.
+fn action_record_template(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let remove = optional_bool(object, "remove")?.unwrap_or(false);
+    let render = optional_bool(object, "render")?.unwrap_or(false);
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    if remove {
+        let index = state
+            .templates
+            .iter()
+            .position(|template| template.name == name)
+            .ok_or_else(|| format!("no recording template named '{name}' is held"))?;
+        let removed = state.templates.remove(index);
+        return Ok(json!({
+            "action": "record_template",
+            "removed": removed.to_value(),
+            "count": state.templates.len(),
+        }));
+    }
+    if render {
+        let template = state
+            .templates
+            .iter()
+            .find(|template| template.name == name)
+            .ok_or_else(|| format!("no recording template named '{name}' is held"))?;
+        let parsed = FileNameTemplate::parse(&template.pattern)?;
+        let context = TemplateContext {
+            date: object
+                .get("date")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            time: object
+                .get("time")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            scene: object
+                .get("scene_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            profile: object
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            title: object
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            extension: object
+                .get("ext")
+                .and_then(Value::as_str)
+                .unwrap_or("mp4")
+                .to_string(),
+        };
+        let file_name = parsed.render(&context)?;
+        return Ok(json!({
+            "action": "record_template",
+            "rendered": file_name,
+            "template": template.to_value(),
+        }));
+    }
+    // With no remove and no render the action names or checks a template.
+    match object.get("pattern") {
+        Some(Value::String(pattern)) if !pattern.trim().is_empty() => {
+            FileNameTemplate::parse(pattern.trim())?;
+            let record = TemplateRecord {
+                name: name.clone(),
+                pattern: pattern.trim().to_string(),
+            };
+            match state.templates.iter().position(|held| held.name == name) {
+                Some(index) => state.templates[index] = record.clone(),
+                None => state.templates.push(record.clone()),
+            }
+            Ok(json!({
+                "action": "record_template",
+                "template": record.to_value(),
+                "tokens": ["date", "time", "scene", "profile", "title", "ext"],
+                "count": state.templates.len(),
+            }))
+        }
+        Some(other) => Err(format!(
+            "the streaming_outputs field 'pattern' must be a string, not {}",
+            describe_value(other)
+        )),
+        None => Ok(json!({
+            "action": "record_template",
+            "templates": state
+                .templates
+                .iter()
+                .map(TemplateRecord::to_value)
+                .collect::<Vec<Value>>(),
+            "count": state.templates.len(),
+        })),
+    }
+}
+
+/// Set up the camera the program hands pictures to, or hand it a picture.
+fn action_vcam(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let publish = optional_bool(object, "publish")?.unwrap_or(false);
+    let width = optional_u32(object, "width")?;
+    let height = optional_u32(object, "height")?;
+    let frame_rate = optional_u32(object, "frame_rate")?;
+    let buffer_frames = optional_u32(object, "buffer_frames")?;
+    let preferred_format = match object.get("preferred_format") {
+        None => None,
+        Some(Value::String(text)) => Some(
+            PixelFormat::parse(text)
+                .ok_or_else(|| format!("the streaming_outputs layout '{text}' is not known"))?,
+        ),
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'preferred_format' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    let supported_formats: Option<Vec<PixelFormat>> = match object.get("supported_formats") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut formats = Vec::new();
+            for item in items {
+                // The panel hands layouts over as rows carrying a format;
+                // the command line and the served surface hand them over as
+                // bare names. Both are taken.
+                let text = match item {
+                    Value::String(text) => text.trim().to_string(),
+                    Value::Object(object) => object
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    other => {
+                        return Err(format!(
+                            "the streaming_outputs layouts must be given as names, not {}",
+                            describe_value(other)
+                        ))
+                    }
+                };
+                if text.is_empty() {
+                    return Err(
+                        "the streaming_outputs camera layouts must carry a layout name".into(),
+                    );
+                }
+                let format = PixelFormat::parse(&text)
+                    .ok_or_else(|| format!("the streaming_outputs layout '{text}' is not known"))?;
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
+            if formats.is_empty() {
+                return Err("the camera must be able to take at least one layout".into());
+            }
+            Some(formats)
+        }
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'supported_formats' must be a list, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    if let Some(value) = width {
+        state.vcam.width = value;
+    }
+    if let Some(value) = height {
+        state.vcam.height = value;
+    }
+    if let Some(value) = frame_rate {
+        state.vcam.frame_rate = value;
+    }
+    if let Some(value) = buffer_frames {
+        if value == 0 {
+            return Err("the camera ring must hold at least one picture".into());
+        }
+        state.vcam.buffer_frames = value as usize;
+    }
+    if let Some(formats) = supported_formats {
+        state.vcam.supported_formats = formats;
+    }
+    if let Some(format) = preferred_format {
+        if !state.vcam.supported_formats.contains(&format) {
+            state.vcam.supported_formats.push(format);
+        }
+        state.vcam.preferred_format = format;
+    }
+    // The setup is checked here so a camera the state holds is one the
+    // program can run.
+    state.vcam.to_camera_config()?;
+    if publish {
+        let config = state.vcam.to_camera_config()?;
+        let mut camera = VirtualCamera::new(config.clone())?;
+        camera.start()?;
+        // The camera publishes in the layout it would rather use, which the
+        // setup has already been checked to hold.
+        let format = config.preferred_format;
+        let size = PixelFormat::frame_size(format, config.width, config.height)
+            .ok_or("the picture cannot carry the layout")?;
+        let frame = Frame::new(0, config.width, config.height, format, vec![0u8; size]);
+        let outcome = camera.publish(&frame, now_ms())?;
+        state.vcam.published = true;
+        Ok(json!({
+            "action": "vcam",
+            "published": true,
+            "accepted": outcome.accepted,
+            "overwrote": outcome.overwrote,
+            "dropped_frames": outcome.dropped_frames,
+            "vcam": state.vcam.to_value(),
+        }))
+    } else {
+        Ok(json!({
+            "action": "vcam",
+            "vcam": state.vcam.to_value(),
+        }))
+    }
+}
+
+/// Bind, unbind, trigger or list the keys that drive the program.
+fn action_hotkey(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let chord = object
+        .get("chord")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let remove = optional_bool(object, "remove")?.unwrap_or(false);
+    let trigger = optional_bool(object, "trigger")?.unwrap_or(false);
+    let binding = object
+        .get("binding")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let focus = match object.get("focus") {
+        None => FocusPolicy::AlwaysActive,
+        Some(Value::String(text)) => FocusPolicy::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.id() == text)
+            .ok_or_else(|| {
+                format!("the streaming_outputs focus '{text}' is not known")
+            })?,
+        Some(other) => {
+            return Err(format!(
+                "the streaming_outputs field 'focus' must be a string, not {}",
+                describe_value(other)
+            ))
+        }
+    };
+    // With no chord the action lists every binding and the conflicts between
+    // them.
+    let Some(chord) = chord else {
+        let mut engine = HotkeyEngine::new();
+        for held in &state.hotkeys {
+            if let Ok(action) = parse_hotkey_action(&held.binding) {
+                if let Ok(binding) = HotkeyBinding::new(&held.chord, action, held.focus) {
+                    let _ = engine.bind(binding);
+                }
+            }
+        }
+        let conflicts = engine.conflicts();
+        return Ok(json!({
+            "action": "hotkey",
+            "bindings": state
+                .hotkeys
+                .iter()
+                .map(HotkeyRecord::to_value)
+                .collect::<Vec<Value>>(),
+            "conflicts": conflicts
+                .iter()
+                .map(|conflict| json!({
+                    "chord": conflict.chord,
+                    "first": conflict.first.id(),
+                    "second": conflict.second.id(),
+                }))
+                .collect::<Vec<Value>>(),
+            "count": state.hotkeys.len(),
+        }));
+    };
+    let chord = normalize_chord(chord)?;
+    if remove {
+        let index = state
+            .hotkeys
+            .iter()
+            .position(|held| held.chord == chord)
+            .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
+        let removed = state.hotkeys.remove(index);
+        return Ok(json!({
+            "action": "hotkey",
+            "removed": removed.to_value(),
+            "count": state.hotkeys.len(),
+        }));
+    }
+    if trigger {
+        let held = state
+            .hotkeys
+            .iter()
+            .find(|held| held.chord == chord)
+            .ok_or_else(|| format!("no key bound to '{chord}' is held"))?;
+        let action = parse_hotkey_action(&held.binding)
+            .map_err(|reason| format!("the key '{chord}' cannot be triggered: {reason}"))?;
+        let mut engine = HotkeyEngine::new();
+        for other in &state.hotkeys {
+            if let Ok(action) = parse_hotkey_action(&other.binding) {
+                if let Ok(binding) = HotkeyBinding::new(&other.chord, action, other.focus) {
+                    let _ = engine.bind(binding);
+                }
+            }
+        }
+        let dispatch = engine.press(&chord);
+        return Ok(json!({
+            "action": "hotkey",
+            "triggered": true,
+            "chord": chord,
+            "binding": held.binding,
+            "binding_label": action.label(),
+            "acted": dispatch.is_some(),
+        }));
+    }
+    let Some(binding) = binding else {
+        return Err(
+            "the streaming_outputs action 'hotkey' needs a binding, remove or trigger".into(),
+        );
+    };
+    let action = parse_hotkey_action(binding)?;
+    if let Some(index) = state.hotkeys.iter().position(|held| held.chord == chord) {
+        state.hotkeys[index] = HotkeyRecord {
+            chord: chord.clone(),
+            binding: action.id().to_string(),
+            focus,
+        };
+    } else {
+        state.hotkeys.push(HotkeyRecord {
+            chord: chord.clone(),
+            binding: action.id().to_string(),
+            focus,
+        });
+    }
+    let mut engine = HotkeyEngine::new();
+    for held in &state.hotkeys {
+        if let Ok(parsed) = parse_hotkey_action(&held.binding) {
+            if let Ok(binding) = HotkeyBinding::new(&held.chord, parsed, held.focus) {
+                let _ = engine.bind(binding);
+            }
+        }
+    }
+    let conflicts = engine.conflicts();
+    Ok(json!({
+        "action": "hotkey",
+        "bound": {
+            "chord": chord,
+            "binding": action.id(),
+            "binding_label": action.label(),
+            "focus": focus.id(),
+            "focus_label": focus.label(),
+        },
+        "conflicts": conflicts
+            .iter()
+            .map(|conflict| json!({
+                "chord": conflict.chord,
+                "first": conflict.first.id(),
+                "second": conflict.second.id(),
+            }))
+            .collect::<Vec<Value>>(),
+        "count": state.hotkeys.len(),
+    }))
+}
+
+/// The action a binding name stands for. A binding is named by the action it
+/// carries, written the way the program stores it or the way it is shown.
+fn parse_hotkey_action(text: &str) -> R<HotkeyAction> {
+    let text = text.trim();
+    HotkeyAction::ALL
+        .iter()
+        .copied()
+        .find(|action| action.id().eq_ignore_ascii_case(text) || action.label().eq_ignore_ascii_case(text))
+        .ok_or_else(|| format!("the streaming_outputs action '{text}' is not known"))
+}
