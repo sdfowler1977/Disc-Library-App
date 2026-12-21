@@ -1144,6 +1144,24 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
+/// Run one action of the restore presets operation and answer with its JSON.
+///
+/// The operation lives in the restore presets module; this is the CLI and
+/// `--serve` surface that reaches it. The action is read from the request,
+/// the saved defaults of the operation fill in what the request leaves out,
+/// and the provider registry of this home is read for the AI availability
+/// block. A missing registry leaves the deterministic recipe in charge.
+fn restore_presets_operation(input: &Value) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim();
+    let config = crate::ai_providers::config_path(&crate::queue::home());
+    crate::restore_presets::operation(action, input, &config)
+        .map_err(|e| format!("The restore presets operation refused the request: {e}"))
+}
+
 /// Validate that every key in an explicit `network_delivery` or
 /// `memory_budget` request belongs to the chosen action.
 fn validate_strict_operation_fields(
@@ -1283,6 +1301,84 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
+        }
+        "restore_presets" => {
+            let action = match fields.get("action") {
+                None => "list",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The restore presets action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "list" => &["action"],
+                "show" => &["action", "id", "preset"],
+                "plan" => &[
+                    "action",
+                    "id",
+                    "preset",
+                    "source",
+                    "target_height",
+                    "default_preset",
+                    "ai_refine",
+                ],
+                "apply" => &[
+                    "action",
+                    "id",
+                    "preset",
+                    "source",
+                    "output",
+                    "target_height",
+                    "container",
+                    "default_preset",
+                    "ai_refine",
+                ],
+                "status" => &["action"],
+                other => {
+                    return Err(format!(
+                        "Unknown restore presets action {other}; the operation answers \
+list, show, plan, apply and status"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown restore_presets field {key:?}"));
+                }
+            }
+            let named = |name: &str| {
+                fields.get(name).is_some_and(|value| {
+                    value.is_string() && !value.as_str().unwrap_or("").trim().is_empty()
+                })
+            };
+            match action {
+                "show" => {
+                    if !named("id") && !named("preset") {
+                        return Err("The show action names the preset with id or preset".into());
+                    }
+                }
+                "plan" | "apply" => {
+                    if !named("source") {
+                        return Err(format!(
+                            "The {action} action names the source file with source"
+                        ));
+                    }
+                    if action == "apply" {
+                        if !named("output") {
+                            return Err("The apply action names the output file with output".into());
+                        }
+                        if let Some(container) = fields.get("container") {
+                            let text = container
+                                .as_str()
+                                .ok_or("The container field must be a name")?
+                                .trim();
+                            if text.is_empty() {
+                                return Err("The container field is empty".into());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
@@ -1852,34 +1948,13 @@ pub fn disc_fingerprint(a: &[String]) -> R<String> {
 /// identifier.
 pub fn preset_list(a: &[String]) -> R<String> {
     match a.first() {
-        None => {
-            let presets: Vec<Value> =
-                crate::restore_presets::CATALOG.iter().map(preset_json).collect();
-            Ok(json!({
-                "count": presets.len(),
-                "presets": presets,
-            })
-            .to_string())
-        }
+        None => Ok(crate::restore_presets::catalog_json().to_string()),
         Some(id) => {
             let preset =
                 crate::restore_presets::by_id(id).ok_or_else(|| format!("unknown preset '{id}'"))?;
-            Ok(preset_json(preset).to_string())
+            Ok(crate::restore_presets::preset_json(preset).to_string())
         }
     }
-}
-
-/// The answer of one preset of the catalog.
-fn preset_json(preset: &crate::restore_presets::Preset) -> Value {
-    json!({
-        "id": preset.id,
-        "label": preset.label,
-        "description": preset.description,
-        "class": preset.class.name(),
-        "source_height": preset.source_height,
-        "default_height": preset.default_height,
-        "max_height": preset.max_height,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4333,7 +4408,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4358,7 +4433,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "restore_presets"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4656,6 +4731,46 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "restore_presets" {
+        const ALLOWED: &[&str] = &["default_preset", "target_height", "ai_refine"];
+        for key in values.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(format!("Unknown restore_presets field {key:?}"));
+            }
+        }
+        if let Some(value) = values.get("default_preset") {
+            let preset = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("restore_presets default_preset must be a preset name")?;
+            if crate::restore_presets::by_id(preset).is_none() {
+                return Err(format!(
+                    "The default preset {preset} is not in the catalog"
+                ));
+            }
+        }
+        if let Some(value) = values.get("target_height") {
+            let height = value
+                .as_u64()
+                .ok_or("restore_presets target_height must be a non-negative integer")?;
+            if height != 0
+                && (height < u64::from(crate::restore_presets::MIN_DIM)
+                    || height > u64::from(crate::restore_presets::MAX_TARGET_HEIGHT))
+            {
+                return Err(format!(
+                    "restore_presets target_height must be 0 or between {} and {}",
+                    crate::restore_presets::MIN_DIM,
+                    crate::restore_presets::MAX_TARGET_HEIGHT
+                ));
+            }
+        }
+        if let Some(value) = values.get("ai_refine") {
+            if !value.is_boolean() {
+                return Err("restore_presets ai_refine must be true or false".into());
+            }
+        }
+    }
     Ok(values)
 }
 
@@ -4739,7 +4854,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4751,6 +4866,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             .to_owned()
     } else {
         String::new()
+    };
+    // The request keys the caller named, kept because the GUI path consumes
+    // the request map before the settings merge: for an operation whose
+    // saved settings are defaults rather than redirects, a field the panel
+    // names itself must survive the merge.
+    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+        explicit.keys().cloned().collect()
+    } else {
+        Vec::new()
     };
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
@@ -4772,12 +4896,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets"
         ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
             } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else if name == "restore_presets" {
+                &["default_preset", "target_height", "ai_refine"]
             } else {
                 &["directory"]
             };
@@ -4789,6 +4915,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if gui && name == "restore_presets" {
+            for (k, v) in saved_map {
+                if !named_request_keys.iter().any(|named| named == &k) {
+                    fields.insert(k, v);
+                }
+            }
         } else {
             fields.extend(saved_map);
         }
@@ -4798,6 +4930,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "restore_presets" => Some("restore_presets."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4805,7 +4938,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
-            if explicit.contains_key(field) || field == "passphrase_file" {
+            if explicit.contains_key(field)
+                || named_request_keys.iter().any(|named| named == field)
+                || field == "passphrase_file"
+            {
                 continue;
             }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
@@ -4813,9 +4949,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 Some((variable, raw)) => {
                     let value = settings_registry::parse_text_value(descriptor.kind, &raw)
                         .map_err(|e| format!("{variable}: {e}"))?;
-                    descriptor
-                        .rule
-                        .check(descriptor.kind, &value)
+                    settings_registry::validate_descriptor_value(descriptor, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
@@ -4886,6 +5020,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "restore_presets" => restore_presets_operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;

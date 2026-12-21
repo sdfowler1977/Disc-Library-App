@@ -4919,6 +4919,20 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "restore_presets" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "id": {"type": "string"},
+                    "preset": {"type": "string"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "target_height": {"type": "integer", "minimum": 0},
+                    "container": {"type": "string"},
+                    "default_preset": {"type": "string"},
+                    "ai_refine": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5055,7 +5069,12 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "workload_scheduler"
+                    | "accel_kernels"
+                    | "restore_presets"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

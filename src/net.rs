@@ -164,7 +164,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "restore_presets"
         ) {
             continue;
         }
@@ -324,7 +329,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "restore_presets"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -505,9 +515,11 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     || matches!(
                         method,
                         "network_delivery"
-                            | "memory_budget" | "library_catalog"
+                            | "memory_budget"
+                            | "library_catalog"
                             | "workload_scheduler"
                             | "accel_kernels"
+                            | "restore_presets"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

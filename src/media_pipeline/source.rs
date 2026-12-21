@@ -68,12 +68,18 @@ impl Default for Info {
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
 pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
+pub const VIDEO_VP8: u32 = 0x3038_5056; // 'VP80'
+pub const VIDEO_VP9: u32 = 0x3039_5056; // 'VP90'
+pub const VIDEO_AV1: u32 = 0x3130_5641; // 'AV01'
 pub const AUDIO_MP2: u32 = 0x0000_0050;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
 pub const AUDIO_EAC3: u32 = 0x3343_4145; // 'EAC3'
 pub const AUDIO_DTS: u32 = 0x2053_5444; // 'DTS '
 pub const AUDIO_TRUEHD: u32 = 0x4448_5254; // 'TRHD'
+pub const AUDIO_VORBIS: u32 = 0x4252_4F56; // 'VORB'
+pub const AUDIO_OPUS: u32 = 0x5355_504F; // 'OPUS'
+pub const AUDIO_FLAC: u32 = 0x4341_4C46; // 'FLAC'
 pub const AUDIO_PCM: u32 = 0x4D43_504C; // 'LPCM'
 
 // The codes of the older codecs the library still holds. Each one is written
@@ -100,6 +106,9 @@ pub fn codec_name(code: u32) -> &'static str {
     match code {
         VIDEO_H264 => "h264",
         VIDEO_HEVC => "hevc",
+        VIDEO_VP8 => "vp8",
+        VIDEO_VP9 => "vp9",
+        VIDEO_AV1 => "av1",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -119,6 +128,9 @@ pub fn codec_name(code: u32) -> &'static str {
         AUDIO_EAC3 => "eac3",
         AUDIO_DTS => "dts",
         AUDIO_TRUEHD => "truehd",
+        AUDIO_VORBIS => "vorbis",
+        AUDIO_OPUS => "opus",
+        AUDIO_FLAC => "flac",
         AUDIO_PCM => "pcm_bluray",
         _ => "",
     }

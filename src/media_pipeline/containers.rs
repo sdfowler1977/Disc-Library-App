@@ -12,17 +12,21 @@ use std::path::Path;
 
 use super::profile::Colour;
 use super::source::{
-    AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_EAC3, AUDIO_MP2, AUDIO_PCM, AUDIO_TRUEHD, Info,
-    VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2, VIDEO_VC1,
+    AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_EAC3, AUDIO_FLAC, AUDIO_MP2, AUDIO_OPUS, AUDIO_PCM,
+    AUDIO_TRUEHD, AUDIO_VORBIS, Info, VIDEO_AV1, VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2, VIDEO_VP8,
+    VIDEO_VP9, VIDEO_VC1,
 };
 
 type R<T> = Result<T, String>;
 
-/// The Matroska file name of the video codec of a track.
+/// The Matroska/WebM file names of the video codecs of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
 const MKV_VIDEO_HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
 const MKV_VIDEO_VC1: &[u8] = b"V_MS/VFW/FOURCC";
+const MKV_VIDEO_VP8: &[u8] = b"V_VP8";
+const MKV_VIDEO_VP9: &[u8] = b"V_VP9";
+const MKV_VIDEO_AV1: &[u8] = b"V_AV1";
 
 /// A file that is read a piece at a time.
 struct Reader {
@@ -752,6 +756,12 @@ fn read_matroska_track(
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_HEVC) {
                 VIDEO_HEVC
+            } else if codec.starts_with(MKV_VIDEO_VP8) {
+                VIDEO_VP8
+            } else if codec.starts_with(MKV_VIDEO_VP9) {
+                VIDEO_VP9
+            } else if codec.starts_with(MKV_VIDEO_AV1) {
+                VIDEO_AV1
             } else if codec.starts_with(MKV_VIDEO_MPEG2) {
                 VIDEO_MPEG2
             } else if codec.starts_with(MKV_VIDEO_VC1) {
@@ -777,6 +787,12 @@ fn read_matroska_track(
                 || codec == b"A_AAC/MPEG2/LC"
             {
                 AUDIO_AAC
+            } else if codec == b"A_VORBIS" {
+                AUDIO_VORBIS
+            } else if codec == b"A_OPUS" {
+                AUDIO_OPUS
+            } else if codec == b"A_FLAC" {
+                AUDIO_FLAC
             } else if codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
                 AUDIO_MP2
             } else {
