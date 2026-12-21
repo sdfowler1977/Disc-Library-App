@@ -664,4 +664,280 @@ fn content_match_settings_registry_and_widget_payloads_are_wired() {
         ),
     );
     assert_eq!(series["group_count"], 1, "{series}");
+
+    // Unbounded grid and FFT sizes accepted by SettingsRegistry are also
+    // accepted by MatchSettings::validate() without arbitrary software caps,
+    // while mathematical invariants (power of two, non-zero) still hold.
+    let set_grid = cli_json(
+        &dir,
+        &["--settings-set".to_owned(), "content_match.hash_width=8192".to_owned()],
+    );
+    assert_eq!(set_grid["value"], 8192);
+    let set_fft = cli_json(
+        &dir,
+        &["--settings-set".to_owned(), "content_match.fft_size=2097152".to_owned()],
+    );
+    assert_eq!(set_fft["value"], 2097152);
+    let saved_unbounded = cli_json(
+        &dir,
+        &[
+            "--settings-set".to_owned(),
+            format!(
+                "content_match={}",
+                json!({"hash_width": 8192, "hash_height": 8192, "fft_size": 2097152})
+            ),
+        ],
+    );
+    assert_eq!(saved_unbounded["key"], "content_match");
+    let non_pow2 = cli_error(
+        &dir,
+        &[
+            "--settings-set".to_owned(),
+            format!("content_match={}", json!({"fft_size": 1000})),
+        ],
+    );
+    assert!(non_pow2.contains("power of two"), "{non_pow2}");
+}
+
+fn write_melody_wav(path: &Path, rate: u32, notes: &[f64], note_secs: f64, gain: f64) {
+    let per_note = (f64::from(rate) * note_secs) as usize;
+    let mut pcm = Vec::with_capacity(per_note * notes.len());
+    for &freq in notes {
+        for i in 0..per_note {
+            let t = i as f64 / f64::from(rate);
+            let sample = ((std::f64::consts::TAU * freq * t).sin()
+                + 0.35 * (std::f64::consts::TAU * (freq * 2.0) * t).sin())
+                * 0.45
+                * gain;
+            pcm.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in pcm {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, wav).unwrap();
+}
+
+#[test]
+fn legacy_positional_cli_and_json_operation_cli_both_work() {
+    let dir = scratch("legacy-cli");
+    let a = fixture(&dir, "clip-a.mp4", 0);
+    let a_copy = fixture(&dir, "clip-a-copy.mp4", 0);
+    let b = fixture(&dir, "clip-b.mp4", 1);
+    let sound = dir.join("track.wav");
+    write_melody_wav(&sound, 48_000, &[440.0, 554.37, 659.25], 0.4, 1.0);
+
+    // Legacy positional invocation: `disc-library --content-match SOURCE SOURCE`
+    let legacy = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            a.to_string_lossy().into_owned(),
+            a_copy.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(legacy["sources"], json!(["clip-a.mp4", "clip-a-copy.mp4"]));
+    assert_eq!(legacy["recordings"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        legacy["copies"]["groups"],
+        json!([["clip-a.mp4", "clip-a-copy.mp4"]]),
+        "{legacy}"
+    );
+
+    // Legacy positional with distinct clips does not falsely group copies.
+    let legacy_diff = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ],
+    );
+    assert!(
+        legacy_diff["copies"]["groups"].as_array().unwrap().is_empty(),
+        "{legacy_diff}"
+    );
+
+    // Legacy positional with `--sound FILE` measures audio frames.
+    let legacy_sound = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            a.to_string_lossy().into_owned(),
+            a_copy.to_string_lossy().into_owned(),
+            "--sound".to_owned(),
+            sound.to_string_lossy().into_owned(),
+        ],
+    );
+    assert!(
+        legacy_sound["recordings"][0]["audio_frames"].as_u64().unwrap() > 0,
+        "{legacy_sound}"
+    );
+
+    // Legacy positional with `--library FILE` matches against a stored record.
+    let record_file = dir.join("library.json");
+    let _fp = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            json!({
+                "action": "fingerprint",
+                "source": a,
+                "record_id": "clip-a-stored",
+                "output": record_file,
+            })
+            .to_string(),
+        ],
+    );
+    let legacy_library = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            a_copy.to_string_lossy().into_owned(),
+            "--library".to_owned(),
+            record_file.to_string_lossy().into_owned(),
+        ],
+    );
+    assert_eq!(legacy_library["library"]["records"], 1, "{legacy_library}");
+    assert_eq!(
+        legacy_library["library"]["matches"][0]["record"],
+        "clip-a-stored"
+    );
+
+    // Missing arguments still fail cleanly with legacy usage message.
+    let empty_err = cli_error(&dir, &["--content-match".to_owned()]);
+    assert!(empty_err.contains("--content-match SOURCE"), "{empty_err}");
+
+    // Structured JSON operation form also works in the same binary.
+    let structured = cli_json(
+        &dir,
+        &[
+            "--content-match".to_owned(),
+            json!({"action": "compare", "source": a, "other": a_copy}).to_string(),
+        ],
+    );
+    assert_eq!(structured["action"], "compare");
+    assert_eq!(structured["same_recording"], true, "{structured}");
+}
+
+#[test]
+fn audio_only_wav_rejects_distinct_melodies_and_matches_copies_reencodes_and_trims() {
+    let dir = scratch("audio-wav");
+    let a = dir.join("melody-a.wav");
+    let a_copy = dir.join("melody-a-copy.wav");
+    let a_reenc = dir.join("melody-a-44k.wav");
+    let a_trim = dir.join("melody-a-trim.wav");
+    let b = dir.join("melody-b.wav");
+    let a_rev = dir.join("melody-a-reversed.wav");
+    let tone_440 = dir.join("tone-440.wav");
+    let tone_660 = dir.join("tone-660.wav");
+
+    let notes_a = [261.63, 329.63, 392.00, 523.25, 440.00, 392.00];
+    let notes_b = [293.66, 369.99, 440.00, 587.33, 493.88, 369.99];
+    let notes_a_rev = [392.00, 440.00, 523.25, 392.00, 329.63, 261.63];
+
+    write_melody_wav(&a, 48_000, &notes_a, 0.6, 1.0);
+    write_melody_wav(&a_copy, 48_000, &notes_a, 0.6, 1.0);
+    write_melody_wav(&a_reenc, 44_100, &notes_a, 0.6, 0.65);
+    write_melody_wav(&a_trim, 48_000, &notes_a[1..5], 0.6, 0.9);
+    write_melody_wav(&b, 48_000, &notes_b, 0.6, 1.0);
+    write_melody_wav(&a_rev, 48_000, &notes_a_rev, 0.6, 1.0);
+    write_melody_wav(&tone_440, 48_000, &[440.0], 2.0, 1.0);
+    write_melody_wav(&tone_660, 48_000, &[660.0], 2.0, 1.0);
+
+    // CLI: identical, resampled/re-encoded, and trimmed WAVs match.
+    for (label, candidate) in [
+        ("copy", &a_copy),
+        ("resampled 44.1kHz + gain shift", &a_reenc),
+        ("trimmed middle excerpt", &a_trim),
+    ] {
+        let cmp = cli_json(
+            &dir,
+            &operation_args("compare", json!({"source": a, "other": candidate})),
+        );
+        assert_eq!(cmp["same_recording"], true, "CLI {label} must match: {cmp}");
+        assert!(
+            cmp["audio_similarity"].as_f64().unwrap() >= 0.85,
+            "CLI {label} audio similarity too low: {cmp}"
+        );
+    }
+
+    // CLI: distinct melodies, reversed melody, and different tones must NOT match.
+    for (label, left, right) in [
+        ("melody A vs melody B", &a, &b),
+        ("melody A vs reversed melody A", &a, &a_rev),
+        ("440 Hz vs 660 Hz", &tone_440, &tone_660),
+    ] {
+        let cmp = cli_json(
+            &dir,
+            &operation_args("compare", json!({"source": left, "other": right})),
+        );
+        assert_eq!(cmp["same_recording"], false, "CLI {label} falsely matched: {cmp}");
+        assert!(
+            cmp["audio_similarity"].as_f64().unwrap() < 0.50,
+            "CLI {label} audio similarity unexpectedly high: {cmp}"
+        );
+    }
+
+    // CLI: group_copies groups copies/re-encodes/trims and leaves distinct melody standalone.
+    let copies = cli_json(
+        &dir,
+        &operation_args("group_copies", json!({"sources": [a, a_reenc, a_trim, b]})),
+    );
+    assert_eq!(copies["group_count"], 1, "{copies}");
+    assert_eq!(copies["groups"][0]["members"], json!([0, 1, 2]), "{copies}");
+    assert_eq!(copies["singles"], json!([3]), "{copies}");
+
+    // CLI: group_series does NOT group unrelated audio-only melodies.
+    let series = cli_json(
+        &dir,
+        &operation_args("group_series", json!({"sources": [a, b, tone_440, tone_660]})),
+    );
+    assert_eq!(series["group_count"], 0, "unrelated WAVs falsely grouped in series: {series}");
+    assert_eq!(series["singles"], json!([0, 1, 2, 3]), "{series}");
+
+    // --serve RPC: same truthful behavior for distinct melodies and matching audio.
+    let rpc_data = dir.join("rpc-wav");
+    let mut client = ServeClient::start(&rpc_data);
+
+    let rpc_same = client.tool(
+        "content_match",
+        json!({"action": "compare", "source": a, "other": a_reenc}),
+    );
+    assert_eq!(rpc_same["same_recording"], true, "{rpc_same}");
+
+    let rpc_diff = client.tool(
+        "content_match",
+        json!({"action": "compare", "source": a, "other": b}),
+    );
+    assert_eq!(rpc_diff["same_recording"], false, "{rpc_diff}");
+
+    let rpc_copies = client.tool(
+        "content_match",
+        json!({"action": "group_copies", "sources": [a, a_copy, b]}),
+    );
+    assert_eq!(rpc_copies["group_count"], 1, "{rpc_copies}");
+    assert_eq!(rpc_copies["groups"][0]["members"], json!([0, 1]), "{rpc_copies}");
+    assert_eq!(rpc_copies["singles"], json!([2]), "{rpc_copies}");
+
+    let rpc_series = client.tool(
+        "content_match",
+        json!({"action": "group_series", "sources": [a, b]}),
+    );
+    assert_eq!(rpc_series["group_count"], 0, "{rpc_series}");
+    assert_eq!(rpc_series["singles"], json!([0, 1]), "{rpc_series}");
 }

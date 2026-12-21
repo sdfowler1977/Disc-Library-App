@@ -253,6 +253,226 @@ fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_content_match_summary(entry: &OperationValue) -> String {
+    let name = entry["name"]
+        .as_str()
+        .or_else(|| entry["record_id"].as_str())
+        .unwrap_or("recording");
+    let kind = match entry["kind"].as_str() {
+        Some("stored_record") => "stored record",
+        Some("media") => "media",
+        Some(other) => other,
+        None => "source",
+    };
+    let scenes = entry["scene_hash_count"].as_u64().unwrap_or(0);
+    let audio = entry["audio_frame_count"].as_u64().unwrap_or(0);
+    format!("{name} ({kind})  ·  {scenes} scene(s), {audio} audio frame(s)")
+}
+
+fn format_content_match_lines(response: &OperationValue) -> (Vec<String>, &'static str) {
+    let mut lines = Vec::new();
+    match response["action"].as_str() {
+        Some("fingerprint") => {
+            let record_id = response["record_id"].as_str().unwrap_or("recording");
+            push_wrapped(
+                &mut lines,
+                format!("Action: Fingerprint  ·  Record: {record_id}"),
+            );
+            let frame_count = response["frame_count"].as_u64().unwrap_or(0);
+            let scene_hashes = response["scene_hash_count"].as_u64().unwrap_or(0);
+            let mut picture_line =
+                format!("Pictures: {frame_count} frame(s)  ·  Scene hashes: {scene_hashes}");
+            if let Some(hash) = response["opening_scene_hash"].as_u64() {
+                picture_line.push_str(&format!("  ·  Opening hash: {hash:016x}"));
+            }
+            push_wrapped(&mut lines, picture_line);
+            let audio_frames = response["audio_frame_count"].as_u64().unwrap_or(0);
+            let hints = response["chapter_hint_count"].as_u64().unwrap_or(0);
+            let sample_rate = response["audio_sample_rate"].as_u64().unwrap_or(0);
+            let mut audio_line = format!("Audio: {audio_frames} spectral frame(s)");
+            if sample_rate > 0 {
+                audio_line.push_str(&format!("  ·  Analysis rate: {sample_rate} Hz"));
+            }
+            audio_line.push_str(&format!("  ·  Chapter hints: {hints}"));
+            push_wrapped(&mut lines, audio_line);
+            let scene_fmt = response["scene_format"].as_str().unwrap_or("—");
+            let audio_fmt = response["audio_format"].as_str().unwrap_or("—");
+            push_wrapped(&mut lines, format!("Formats: {scene_fmt}  ·  {audio_fmt}"));
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Saved record: {output}"));
+            }
+            (lines, "Details")
+        }
+        Some("compare") => {
+            let same = response["same_recording"].as_bool().unwrap_or(false);
+            let visual = response["visual_similarity"].as_f64().unwrap_or(0.0) * 100.0;
+            let audio = response["audio_similarity"].as_f64().unwrap_or(0.0) * 100.0;
+            let opening = response["opening_audio_similarity"].as_f64().unwrap_or(0.0) * 100.0;
+            let hints = response["chapter_hint_similarity"].as_f64().unwrap_or(0.0) * 100.0;
+            let vt = response
+                .pointer("/settings/visual_threshold")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(60);
+            let at = response
+                .pointer("/settings/audio_threshold")
+                .and_then(OperationValue::as_u64)
+                .unwrap_or(85);
+            let both_audio_only = response
+                .pointer("/source/scene_hash_count")
+                .and_then(OperationValue::as_u64)
+                == Some(0)
+                && response
+                    .pointer("/other/scene_hash_count")
+                    .and_then(OperationValue::as_u64)
+                    == Some(0);
+            let both_video_only = response
+                .pointer("/source/audio_frame_count")
+                .and_then(OperationValue::as_u64)
+                == Some(0)
+                && response
+                    .pointer("/other/audio_frame_count")
+                    .and_then(OperationValue::as_u64)
+                    == Some(0);
+            let visual_text = if both_audio_only {
+                "n/a (audio-only)".to_owned()
+            } else {
+                format!("{visual:.1}%")
+            };
+            let audio_text = if both_video_only {
+                "n/a (video-only)".to_owned()
+            } else {
+                format!("{audio:.1}%")
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Result: {}  ·  Visual: {visual_text}  ·  Audio: {audio_text}",
+                    if same {
+                        "Same recording"
+                    } else {
+                        "Different recordings"
+                    }
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Thresholds: Visual {vt}%  ·  Audio {at}%  ·  Opening audio: {opening:.1}%  ·  Chapter hints: {hints:.1}%"
+                ),
+            );
+            if response["source"].is_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!("Source: {}", format_content_match_summary(&response["source"])),
+                );
+            }
+            if response["other"].is_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!("Other: {}", format_content_match_summary(&response["other"])),
+                );
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Saved report: {output}"));
+            }
+            (lines, "Details")
+        }
+        Some(action @ ("group_copies" | "group_series")) => {
+            let title = if action == "group_copies" {
+                "Group copies"
+            } else {
+                "Group series"
+            };
+            let source_count = response["source_count"].as_u64().unwrap_or(0);
+            let groups = response["groups"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let singles = response["singles"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let sources = response["sources"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Action: {title}  ·  {source_count} source(s)  ·  {} group(s)  ·  {} standalone",
+                    groups.len(),
+                    singles.len()
+                ),
+            );
+            if groups.is_empty() {
+                lines.push("Groups: none matched".to_owned());
+            } else {
+                for (idx, group) in groups.iter().enumerate() {
+                    let count = group["copies"]
+                        .as_u64()
+                        .or_else(|| group["members"].as_array().map(|m| m.len() as u64))
+                        .unwrap_or(0);
+                    let member_names: Vec<String> = if let Some(recs) =
+                        group["recordings"].as_array()
+                    {
+                        recs.iter()
+                            .map(|rec| {
+                                rec["name"]
+                                    .as_str()
+                                    .or_else(|| rec["record_id"].as_str())
+                                    .unwrap_or("recording")
+                                    .to_owned()
+                            })
+                            .collect()
+                    } else {
+                        group["members"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(OperationValue::as_u64)
+                            .map(|m| {
+                                sources
+                                    .get(m as usize)
+                                    .and_then(|s| s["name"].as_str().or_else(|| s["record_id"].as_str()))
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("#{m}"))
+                            })
+                            .collect()
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Group {} ({count} items): {}",
+                            idx + 1,
+                            member_names.join(", ")
+                        ),
+                    );
+                }
+            }
+            if !singles.is_empty() {
+                let single_names: Vec<String> = singles
+                    .iter()
+                    .filter_map(OperationValue::as_u64)
+                    .map(|idx| {
+                        sources
+                            .get(idx as usize)
+                            .and_then(|s| s["name"].as_str().or_else(|| s["record_id"].as_str()))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("#{idx}"))
+                    })
+                    .collect();
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Standalone ({}): {}",
+                        single_names.len(),
+                        single_names.join(", ")
+                    ),
+                );
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Saved report: {output}"));
+            }
+            (lines, "Groups")
+        }
+        _ => {
+            lines.push("Action: Content match".to_owned());
+            (lines, "Details")
+        }
+    }
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -272,6 +492,12 @@ fn operation_result_lines(
             let lines = format_drive_watch_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Events"));
+            }
+        }
+        if kind == "content_match" {
+            let (lines, label) = format_content_match_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, label));
             }
         }
         if resp
@@ -305,7 +531,7 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Fault: {detail}"));
             return Some((lines, "Details"));
         }
-        if matches!(kind, "disc_identify" | "drive_watch") {
+        if matches!(kind, "disc_identify" | "drive_watch" | "content_match") {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
@@ -1101,6 +1327,7 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.last_response = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -1945,7 +2172,10 @@ impl App {
                         {
                             AMBER
                         } else if row == 0
-                            && matches!(self.operation.kind, "disc_identify" | "drive_watch" | "drive_health")
+                            && matches!(
+                                self.operation.kind,
+                                "disc_identify" | "drive_watch" | "drive_health" | "content_match"
+                            )
                         {
                             CYAN
                         } else {
@@ -3040,5 +3270,220 @@ mod operation_tests {
             app.action(&format!("op:action:{action}")).unwrap();
             let _ = app.operation.payload().unwrap();
         }
+    }
+
+    #[test]
+    fn content_match_executes_every_action_and_formats_clean_lines_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("content-match-gui-results");
+
+        let write_melody_wav = |path: &std::path::Path, notes: &[f64]| {
+            let rate = 48_000u32;
+            let per_note = (rate as f64 * 0.45) as usize;
+            let mut pcm = Vec::with_capacity(per_note * notes.len());
+            for &freq in notes {
+                for i in 0..per_note {
+                    let t = i as f64 / f64::from(rate);
+                    let sample = ((std::f64::consts::TAU * freq * t).sin()
+                        + 0.3 * (std::f64::consts::TAU * freq * 2.0 * t).sin())
+                        * 0.45;
+                    pcm.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+            }
+            let data_bytes = (pcm.len() * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&(rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for s in pcm {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(path, wav).unwrap();
+        };
+
+        let melody_a = data.path.join("melody-a.wav");
+        let melody_a_copy = data.path.join("melody-a-copy.wav");
+        let melody_b = data.path.join("melody-b.wav");
+        let record_out = data.path.join("melody-a.json");
+        write_melody_wav(&melody_a, &[261.63, 329.63, 392.00, 523.25]);
+        write_melody_wav(&melody_a_copy, &[261.63, 329.63, 392.00, 523.25]);
+        write_melody_wav(&melody_b, &[293.66, 369.99, 440.00, 587.33]);
+
+        let assert_no_raw_json = |lines: &[String]| {
+            assert!(!lines.is_empty(), "expected formatted lines");
+            for line in lines {
+                let trimmed = line.trim();
+                assert!(
+                    !trimmed.starts_with('{')
+                        && !trimmed.starts_with('}')
+                        && !trimmed.contains("\"action\"")
+                        && !trimmed.contains("\"same_recording\"")
+                        && !trimmed.contains("\"scene_format\""),
+                    "raw JSON leaked into Operations canvas line: {line:?}"
+                );
+            }
+        };
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:content_match").unwrap();
+
+        // 1. Fingerprint
+        app.action("op:field:source").unwrap();
+        app.input(melody_a.to_str().unwrap());
+        app.action("op:field:record_id").unwrap();
+        app.input("melody-a");
+        app.action("op:field:output").unwrap();
+        app.input(record_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (fp_lines, fp_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match fingerprint formats labeled lines");
+        assert_eq!(fp_label, "Details");
+        assert_no_raw_json(&fp_lines);
+        assert!(
+            fp_lines.iter().any(|l| l.starts_with("Action: Fingerprint") && l.contains("melody-a")),
+            "{fp_lines:?}"
+        );
+        assert!(fp_lines.iter().any(|l| l.starts_with("Audio:")), "{fp_lines:?}");
+        assert!(fp_lines.iter().any(|l| l.starts_with("Saved record:")), "{fp_lines:?}");
+        app.draw(&mut canvas);
+
+        // 2. Compare (matching pair: stored record vs copy)
+        app.action("op:kind:content_match").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:action:compare").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(record_out.to_str().unwrap());
+        app.action("op:field:other").unwrap();
+        app.input(melody_a_copy.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (cmp_match_lines, cmp_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match compare formats labeled lines");
+        assert_eq!(cmp_label, "Details");
+        assert_no_raw_json(&cmp_match_lines);
+        assert!(
+            cmp_match_lines.iter().any(|l| l.starts_with("Result: Same recording")),
+            "{cmp_match_lines:?}"
+        );
+        assert!(cmp_match_lines.iter().any(|l| l.starts_with("Thresholds:")), "{cmp_match_lines:?}");
+        app.draw(&mut canvas);
+
+        // 3. Compare (distinct melodies A vs B must NOT match)
+        app.action("op:kind:content_match").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:action:compare").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(melody_a.to_str().unwrap());
+        app.action("op:field:other").unwrap();
+        app.input(melody_b.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (cmp_diff_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match compare mismatch formats labeled lines");
+        assert_no_raw_json(&cmp_diff_lines);
+        assert!(
+            cmp_diff_lines.iter().any(|l| l.starts_with("Result: Different recordings")),
+            "{cmp_diff_lines:?}"
+        );
+        app.draw(&mut canvas);
+
+        // 4. Group copies
+        app.action("op:kind:content_match").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:action:group_copies").unwrap();
+        app.action("op:list:sources").unwrap();
+        for path in [&melody_a, &melody_a_copy, &melody_b] {
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        let (copies_lines, copies_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match group_copies formats labeled lines");
+        assert_eq!(copies_label, "Groups");
+        assert_no_raw_json(&copies_lines);
+        assert!(
+            copies_lines.iter().any(|l| l.starts_with("Action: Group copies") && l.contains("1 group(s)")),
+            "{copies_lines:?}"
+        );
+        assert!(copies_lines.iter().any(|l| l.starts_with("Group 1 (2 items):")), "{copies_lines:?}");
+        assert!(copies_lines.iter().any(|l| l.starts_with("Standalone (1):")), "{copies_lines:?}");
+        app.draw(&mut canvas);
+
+        // 5. Group series (unrelated melodies A and B must not group)
+        app.action("op:kind:content_match").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:action:group_series").unwrap();
+        app.action("op:list:sources").unwrap();
+        for path in [&melody_a, &melody_b] {
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        let (series_lines, series_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match group_series formats labeled lines");
+        assert_eq!(series_label, "Groups");
+        assert_no_raw_json(&series_lines);
+        assert!(
+            series_lines.iter().any(|l| l.starts_with("Action: Group series") && l.contains("0 group(s)")),
+            "{series_lines:?}"
+        );
+        assert!(series_lines.iter().any(|l| l == "Groups: none matched"), "{series_lines:?}");
+        app.draw(&mut canvas);
+
+        // 6. Error path formats clean labeled error line (no raw JSON)
+        app.action("op:kind:content_match").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:action:fingerprint").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(data.path.join("missing.wav").to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (err_lines, err_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("content_match error formats labeled line");
+        assert_eq!(err_label, "Details");
+        assert_no_raw_json(&err_lines);
+        assert!(err_lines.iter().any(|l| l.starts_with("Error:")), "{err_lines:?}");
+        app.draw(&mut canvas);
     }
 }

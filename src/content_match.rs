@@ -37,8 +37,29 @@ pub const SCENE_HASH_FORMAT: &str = "content-match.scene-dct";
 /// The readable format marker a stored spectral record carries (R21).
 pub const SPECTRAL_PEAK_FORMAT: &str = "content-match.spectral-peaks";
 
-/// The number of quantized frequency bins a spectral frame is drawn from.
+/// The number of quantized frequency bins a linear spectral frame is drawn from.
 const PEAK_ALPHABET: usize = 64;
+
+/// Canonical analysis sample rate for recordings captured above 8 kHz so that
+/// frequency resolution (7.8125 Hz/bin at default FFT scaling) and frame rate
+/// (15.625 fps) stay identical across 8, 11.025, 16, 22.05, 44.1, 48 and 96 kHz.
+const CANONICAL_ANALYSIS_RATE: u32 = 16_000;
+
+/// Base frequency (Hz) for logarithmic pitch-scale peak quantization.
+const LOG_PEAK_BASE_HZ: f64 = 40.0;
+
+/// Logarithmic peak resolution: 32 bins per octave (37.5 cents per bin, ~2.67
+/// bins per semitone). Covers 40 Hz..10 kHz inside `0..=255` without clipping
+/// at the 8 kHz Nyquist of [`CANONICAL_ANALYSIS_RATE`].
+const LOG_PEAK_BINS_PER_OCTAVE: f64 = 32.0;
+
+/// Minimum physical peak frequency (Hz) kept in log-frequency spectral frames,
+/// avoiding sub-audible DC leakage.
+const MIN_LOG_PEAK_HZ: f64 = 30.0;
+
+/// Absolute magnitude floor relative to FFT length (~-68 dBFS) so digital
+/// silence and codec dither produce empty frames instead of spurious peaks.
+const ABSOLUTE_PEAK_FLOOR_SCALE: f64 = 1e-4;
 
 /// One decoded picture as the matcher sees it: a luma plane and its size.
 /// The plane must hold `width * height` bytes.
@@ -289,13 +310,11 @@ impl MatchSettings {
     /// spectral window must be a power of two of at least two samples, and
     /// percentages stay within a whole span.
     pub fn validate(&self) -> Result<(), String> {
-        const MAX_GRID: u32 = 4096;
-        const MAX_FFT_SIZE: u32 = 1 << 20;
-        if self.hash_width == 0 || self.hash_width > MAX_GRID {
-            return Err(format!("hash_width must be between 1 and {MAX_GRID}"));
+        if self.hash_width == 0 {
+            return Err("hash_width must be larger than zero".into());
         }
-        if self.hash_height == 0 || self.hash_height > MAX_GRID {
-            return Err(format!("hash_height must be between 1 and {MAX_GRID}"));
+        if self.hash_height == 0 {
+            return Err("hash_height must be larger than zero".into());
         }
         if self.hash_block == 0 || self.hash_block > 8 {
             return Err("hash_block must be between 1 and 8".into());
@@ -315,10 +334,8 @@ impl MatchSettings {
         if self.scene_match_fraction > 100 {
             return Err("scene_match_fraction (visual_threshold) must be between 0 and 100".into());
         }
-        if self.fft_size < 2 || self.fft_size > MAX_FFT_SIZE || !self.fft_size.is_power_of_two() {
-            return Err(format!(
-                "fft_size must be a power of two between 2 and {MAX_FFT_SIZE}"
-            ));
+        if self.fft_size < 2 || !self.fft_size.is_power_of_two() {
+            return Err("fft_size must be a power of two of at least 2".into());
         }
         if self.frame_hop == 0 {
             return Err("frame_hop must be larger than zero".into());
@@ -613,11 +630,13 @@ impl StoredRecord {
 // The picture side: scene cuts and DCT perceptual hashes
 // ---------------------------------------------------------------------------
 
-/// The cosine table of a discrete cosine transform of one size:
+/// The cosine table of a discrete cosine transform for the first `rows`
+/// basis functions over `size` samples:
 /// `table[k][x] = cos(pi * (2x + 1) * k / (2n))`.
-fn dct_table(size: usize) -> Vec<Vec<f64>> {
+fn dct_table(size: usize, rows: usize) -> Vec<Vec<f64>> {
     let n = size as f64;
-    (0..size)
+    let kept = rows.min(size);
+    (0..kept)
         .map(|k| {
             (0..size)
                 .map(|x| {
@@ -769,11 +788,18 @@ pub fn scene_cuts(differences: &[u32], settings: &MatchSettings) -> Vec<usize> {
 /// dropped, so the hash carries the block's area minus one bits and is
 /// stable under level and contrast change.
 pub fn scene_hash(frame: &Frame, settings: &MatchSettings) -> u64 {
-    let table = dct_table(settings.hash_width as usize);
-    scene_hash_with(frame, &table, settings)
+    let block = settings.hash_block as usize;
+    let row_table = dct_table(settings.hash_width as usize, block);
+    let col_table = dct_table(settings.hash_height as usize, block);
+    scene_hash_with(frame, &row_table, &col_table, settings)
 }
 
-fn scene_hash_with(frame: &Frame, table: &[Vec<f64>], settings: &MatchSettings) -> u64 {
+fn scene_hash_with(
+    frame: &Frame,
+    row_table: &[Vec<f64>],
+    col_table: &[Vec<f64>],
+    settings: &MatchSettings,
+) -> u64 {
     let tw = settings.hash_width as usize;
     let th = settings.hash_height as usize;
     let block = settings.hash_block as usize;
@@ -788,7 +814,7 @@ fn scene_hash_with(frame: &Frame, table: &[Vec<f64>], settings: &MatchSettings) 
         for l in 0..block {
             let mut acc = 0.0;
             for x in 0..tw {
-                acc += f64::from(grid[y * tw + x]) * table[l][x];
+                acc += f64::from(grid[y * tw + x]) * row_table[l][x];
             }
             rows[y * block + l] = acc;
         }
@@ -798,7 +824,7 @@ fn scene_hash_with(frame: &Frame, table: &[Vec<f64>], settings: &MatchSettings) 
         for k in 0..block {
             let mut acc = 0.0;
             for y in 0..th {
-                acc += rows[y * block + l] * table[k][y];
+                acc += rows[y * block + l] * col_table[k][y];
             }
             coeffs[k * block + l] = acc;
         }
@@ -949,6 +975,241 @@ pub fn spectral_peaks(sound: &Sound, settings: &MatchSettings) -> Vec<Vec<u8>> {
     out
 }
 
+/// Anti-aliased Hann-windowed sinc resampling to a canonical analysis sample
+/// rate so recordings at 8, 11.025, 16, 22.05, 44.1, 48 and 96 kHz share one
+/// frame grid and physical frequency scale without aliasing.
+fn resample_audio(samples: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || in_rate == 0 || out_rate == 0 || in_rate == out_rate {
+        return samples.to_vec();
+    }
+    let ratio = f64::from(in_rate) / f64::from(out_rate);
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let scale = ratio.max(1.0);
+    let cutoff = 0.45 / scale;
+    let radius = 6.0 * scale;
+    let half = radius.ceil() as isize;
+    let mut out = Vec::with_capacity(out_len);
+
+    // Exact integer decimation (e.g. 48 kHz -> 16 kHz, 32 kHz -> 16 kHz,
+    // 96 kHz -> 16 kHz) reuses one precomputed symmetric FIR kernel.
+    if in_rate > out_rate && in_rate % out_rate == 0 {
+        let step = (in_rate / out_rate) as usize;
+        let taps = (2 * half + 1) as usize;
+        let mut kernel = Vec::with_capacity(taps);
+        for d_idx in -half..=half {
+            let d = d_idx as f64;
+            let u = d / radius;
+            let win = if u.abs() >= 1.0 {
+                0.0
+            } else {
+                0.5 * (1.0 + (std::f64::consts::PI * u).cos())
+            };
+            let x = 2.0 * std::f64::consts::PI * cutoff * d;
+            let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+            kernel.push(win * sinc);
+        }
+        let n = samples.len() as isize;
+        for o in 0..out_len {
+            let center = (o * step) as isize;
+            let lo = (center - half).max(0);
+            let hi = (center + half).min(n - 1);
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in lo..=hi {
+                let w = kernel[(k - center + half) as usize];
+                acc += f64::from(samples[k as usize]) * w;
+                wsum += w;
+            }
+            out.push(if wsum.abs() > 1e-12 {
+                (acc / wsum) as f32
+            } else {
+                0.0
+            });
+        }
+        return out;
+    }
+
+    let n = samples.len() as isize;
+    for o in 0..out_len {
+        let center = o as f64 * ratio;
+        let c_floor = center.floor() as isize;
+        let lo = (c_floor - half).max(0);
+        let hi = (c_floor + half).min(n - 1);
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in lo..=hi {
+            let d = k as f64 - center;
+            let u = d / radius;
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            let win = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+            let x = 2.0 * std::f64::consts::PI * cutoff * d;
+            let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+            let w = win * sinc;
+            acc += f64::from(samples[k as usize]) * w;
+            wsum += w;
+        }
+        out.push(if wsum.abs() > 1e-12 {
+            (acc / wsum) as f32
+        } else {
+            0.0
+        });
+    }
+    out
+}
+
+/// Maps a physical peak frequency (Hz) onto the 256-slot logarithmic pitch
+/// alphabet (`32` bins per octave from `40 Hz`).
+fn quantize_log_frequency(freq_hz: f64) -> u8 {
+    if freq_hz <= LOG_PEAK_BASE_HZ {
+        return 0;
+    }
+    (LOG_PEAK_BINS_PER_OCTAVE * (freq_hz / LOG_PEAK_BASE_HZ).log2())
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Logarithmic pitch-calibrated spectral peaks of one magnitude frame, using
+/// log-magnitude parabolic interpolation for sub-bin frequency accuracy.
+fn log_frame_peaks(
+    mag: &[f64],
+    fft_size: usize,
+    sample_rate: u32,
+    settings: &MatchSettings,
+) -> Vec<u8> {
+    if mag.len() < 3 || fft_size == 0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let max = mag[1..].iter().copied().fold(0.0f64, f64::max);
+    let abs_floor = ABSOLUTE_PEAK_FLOOR_SCALE * (fft_size as f64);
+    if max <= abs_floor {
+        return Vec::new();
+    }
+    let floor = (max * f64::from(settings.peak_floor_percent) / 100.0).max(abs_floor);
+    let mut peaks: Vec<(f64, usize)> = Vec::new();
+    for i in 1..mag.len() - 1 {
+        if mag[i] > mag[i - 1] && mag[i] >= mag[i + 1] && mag[i] >= floor {
+            peaks.push((mag[i], i));
+        }
+    }
+    peaks.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    peaks.truncate(settings.peaks_per_frame as usize);
+    let eps = 1e-12;
+    let bin_hz = f64::from(sample_rate) / fft_size as f64;
+    let mut bins: Vec<u8> = Vec::with_capacity(peaks.len());
+    for (peak_mag, i) in peaks {
+        let y0 = mag[i - 1].max(eps).ln();
+        let y1 = peak_mag.max(eps).ln();
+        let y2 = mag[i + 1].max(eps).ln();
+        let denom = y0 - 2.0 * y1 + y2;
+        let delta = if denom < -1e-12 {
+            (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let freq_hz = (i as f64 + delta) * bin_hz;
+        if freq_hz >= MIN_LOG_PEAK_HZ {
+            bins.push(quantize_log_frequency(freq_hz));
+        }
+    }
+    bins.sort_unstable();
+    bins.dedup();
+    bins
+}
+
+/// Extracts sample-rate-invariant, pitch-calibrated spectral peak frames for
+/// [`build_recording`]. Recordings sampled above 8 kHz are resampled to
+/// [`CANONICAL_ANALYSIS_RATE`] with proportionally scaled FFT/hop lengths so
+/// every source shares one 128 ms / 64 ms analysis grid and 7.8125 Hz bin width.
+fn extract_audio_frames(sound: &Sound, settings: &MatchSettings) -> (Vec<Vec<u8>>, u32, u32) {
+    let base_fft = settings.fft_size as usize;
+    let base_hop = settings.frame_hop as usize;
+    if sound.samples.is_empty()
+        || sound.sample_rate == 0
+        || base_fft < 2
+        || base_hop == 0
+        || !base_fft.is_power_of_two()
+    {
+        return (Vec::new(), sound.sample_rate, settings.frame_hop);
+    }
+
+    let (owned, effective_rate, effective_fft, effective_hop) = if sound.sample_rate > 8_000 {
+        let Some(fft_scaled) = base_fft.checked_mul(2) else {
+            return (Vec::new(), CANONICAL_ANALYSIS_RATE, settings.frame_hop);
+        };
+        let Some(hop_scaled) = base_hop.checked_mul(2) else {
+            return (Vec::new(), CANONICAL_ANALYSIS_RATE, settings.frame_hop);
+        };
+        let ratio = f64::from(sound.sample_rate) / f64::from(CANONICAL_ANALYSIS_RATE);
+        let expected_len = ((sound.samples.len() as f64) / ratio).floor() as usize;
+        if expected_len < fft_scaled {
+            return (
+                Vec::new(),
+                CANONICAL_ANALYSIS_RATE,
+                u32::try_from(hop_scaled).unwrap_or(u32::MAX),
+            );
+        }
+        (
+            Some(resample_audio(
+                &sound.samples,
+                sound.sample_rate,
+                CANONICAL_ANALYSIS_RATE,
+            )),
+            CANONICAL_ANALYSIS_RATE,
+            fft_scaled,
+            hop_scaled,
+        )
+    } else {
+        if sound.samples.len() < base_fft {
+            return (Vec::new(), sound.sample_rate, settings.frame_hop);
+        }
+        (None, sound.sample_rate, base_fft, base_hop)
+    };
+
+    let samples: &[f32] = owned.as_deref().unwrap_or(&sound.samples);
+    if samples.len() < effective_fft {
+        return (
+            Vec::new(),
+            effective_rate,
+            u32::try_from(effective_hop).unwrap_or(u32::MAX),
+        );
+    }
+
+    let window: Vec<f64> = (0..effective_fft)
+        .map(|i| {
+            0.5 - 0.5
+                * (2.0 * std::f64::consts::PI * i as f64 / (effective_fft - 1) as f64).cos()
+        })
+        .collect();
+    let twiddles = twiddle_tables(effective_fft);
+    let mut out = Vec::with_capacity((samples.len() - effective_fft) / effective_hop + 1);
+    let mut re = vec![0f64; effective_fft];
+    let mut im = vec![0f64; effective_fft];
+    let mut mag = vec![0f64; effective_fft / 2 + 1];
+    let mut start = 0usize;
+    while start + effective_fft <= samples.len() {
+        for i in 0..effective_fft {
+            re[i] = f64::from(samples[start + i]) * window[i];
+            im[i] = 0.0;
+        }
+        fft(&mut re, &mut im, &twiddles);
+        for i in 0..=effective_fft / 2 {
+            mag[i] = (re[i] * re[i] + im[i] * im[i]).sqrt();
+        }
+        out.push(log_frame_peaks(&mag, effective_fft, effective_rate, settings));
+        start += effective_hop;
+    }
+    (
+        out,
+        effective_rate,
+        u32::try_from(effective_hop).unwrap_or(u32::MAX),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Chapter hints: title cards and silence
 // ---------------------------------------------------------------------------
@@ -1085,19 +1346,25 @@ pub fn build_recording(frames: &[Frame], sound: &Sound, settings: &MatchSettings
     let differences = frame_differences(frames, settings);
     let cuts = scene_cuts(&differences, settings);
     let anchors = scene_anchors(&cuts, frames.len());
-    let table = dct_table(settings.hash_width as usize);
+    let block = settings.hash_block as usize;
+    let row_table = dct_table(settings.hash_width as usize, block);
+    let col_table = dct_table(settings.hash_height as usize, block);
     let scene_hashes = anchors
         .iter()
-        .filter_map(|&anchor| frames.get(anchor).map(|frame| scene_hash_with(frame, &table, settings)))
+        .filter_map(|&anchor| {
+            frames
+                .get(anchor)
+                .map(|frame| scene_hash_with(frame, &row_table, &col_table, settings))
+        })
         .collect();
-    let audio_frames = spectral_peaks(sound, settings);
+    let (audio_frames, audio_sample_rate, audio_frame_hop) = extract_audio_frames(sound, settings);
     let chapter_hints = chapter_hints(frames, sound, settings);
     Recording {
         scene_hashes,
         audio_frames,
         chapter_hints,
-        audio_sample_rate: sound.sample_rate,
-        audio_frame_hop: settings.frame_hop,
+        audio_sample_rate,
+        audio_frame_hop,
         frame_count: frames.len() as u32,
     }
 }
@@ -1128,10 +1395,10 @@ pub fn visual_similarity(a: &Recording, b: &Recording, settings: &MatchSettings)
     (one + other) / 2.0
 }
 
-/// The agreement of two spectral frames: the mean of both directions of the
-/// peak share, where a peak counts as shared when the other side carries a
-/// peak within the tolerance. Two empty frames agree; an empty frame against
-/// a full one does not.
+/// The agreement of two spectral frames: the harmonic mean (F1) of both
+/// directions of the peak share, where a peak counts as shared when the other
+/// side carries a peak within the tolerance. Using harmonic mean prevents a
+/// single tone from falsely matching a dense unrelated spectrum.
 fn frame_peak_similarity(a: &[u8], b: &[u8], tolerance: u32) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
@@ -1150,35 +1417,186 @@ fn frame_peak_similarity(a: &[u8], b: &[u8], tolerance: u32) -> f64 {
         .filter(|&&y| a.iter().any(|&x| (i64::from(x) - i64::from(y)).abs() <= tol))
         .count() as f64
         / b.len() as f64;
-    (one + other) / 2.0
-}
-
-/// The share of one side's spectral frames that find a matching frame on
-/// the other side: a frame matches when its best agreement stands at or
-/// above the frame match level.
-fn directed_audio_similarity(a: &[Vec<u8>], b: &[Vec<u8>], settings: &MatchSettings) -> f64 {
-    if a.is_empty() {
-        return if b.is_empty() { 1.0 } else { 0.0 };
+    if one + other <= 0.0 {
+        0.0
+    } else {
+        2.0 * one * other / (one + other)
     }
-    let frame_level = f64::from(settings.frame_match_fraction) / 100.0;
-    let matched = a
-        .iter()
-        .filter(|frame| {
-            b.iter().any(|other| {
-                frame_peak_similarity(frame, other, settings.peak_tolerance) >= frame_level
-            })
-        })
-        .count();
-    matched as f64 / a.len() as f64
 }
 
-/// The audio agreement of two recordings: the mean of both directions of
-/// the spectral-frame agreement. As with the pictures, two recordings that
-/// carry no sound at all agree vacuously.
+/// Evaluates frame agreement at one fixed temporal offset `delta` (aligning
+/// `a[i]` with `b[i + delta]`). Silent-against-silent pairs are neutral and
+/// never inflate similarity; a ±1 frame local window tolerates sub-frame codec
+/// priming phase shifts while enforcing global temporal order.
+fn lag_audio_similarity(
+    a: &[Vec<u8>],
+    b: &[Vec<u8>],
+    delta: isize,
+    min_active: usize,
+    settings: &MatchSettings,
+) -> f64 {
+    let i_start = (-delta).max(0) as usize;
+    let i_end = a.len().min((b.len() as isize - delta).max(0) as usize);
+    if i_start >= i_end {
+        return 0.0;
+    }
+    let overlap_len = i_end - i_start;
+    let allow_jitter = overlap_len >= 4;
+    let frame_level = f64::from(settings.frame_match_fraction) / 100.0;
+    let tol = settings.peak_tolerance;
+
+    let mut matched = 0usize;
+    let mut active_overlap = 0usize;
+    for i in i_start..i_end {
+        let j = (i as isize + delta) as usize;
+        let fa = &a[i];
+        let fb = &b[j];
+        if fa.is_empty() && fb.is_empty() {
+            continue;
+        }
+        active_overlap += 1;
+        if fa.is_empty() || fb.is_empty() {
+            continue;
+        }
+        let mut hit = frame_peak_similarity(fa, fb, tol) >= frame_level;
+        if !hit && allow_jitter {
+            hit = (j > 0
+                && !b[j - 1].is_empty()
+                && frame_peak_similarity(fa, &b[j - 1], tol) >= frame_level)
+                || (j + 1 < b.len()
+                    && !b[j + 1].is_empty()
+                    && frame_peak_similarity(fa, &b[j + 1], tol) >= frame_level)
+                || (i > 0
+                    && !a[i - 1].is_empty()
+                    && frame_peak_similarity(&a[i - 1], fb, tol) >= frame_level)
+                || (i + 1 < a.len()
+                    && !a[i + 1].is_empty()
+                    && frame_peak_similarity(&a[i + 1], fb, tol) >= frame_level);
+        }
+        if hit {
+            matched += 1;
+        }
+    }
+    let denom = min_active.max(active_overlap);
+    if denom == 0 {
+        0.0
+    } else {
+        matched as f64 / denom as f64
+    }
+}
+
+/// Time-aligned audio agreement across two spectral-frame sequences. Supports
+/// identical, re-encoded (priming delay) and trimmed recordings by finding the
+/// strongest coherent lag `delta = j - i`, while rejecting different melodies
+/// and reordered sequences.
+fn aligned_audio_similarity(a: &[Vec<u8>], b: &[Vec<u8>], settings: &MatchSettings) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let active_a = a.iter().filter(|f| !f.is_empty()).count();
+    let active_b = b.iter().filter(|f| !f.is_empty()).count();
+    if active_a == 0 && active_b == 0 {
+        return 1.0;
+    }
+    if active_a == 0 || active_b == 0 {
+        return 0.0;
+    }
+    let min_active = active_a.min(active_b);
+    let min_delta = -(a.len() as isize - 1);
+    let max_delta = b.len() as isize - 1;
+    let mut best = 0.0f64;
+
+    if a.len() + b.len() <= 512 {
+        // Test lag 0 first so branch-and-bound prunes tiny edge overlaps quickly.
+        best = lag_audio_similarity(a, b, 0, min_active, settings);
+        if best >= 1.0 {
+            return 1.0;
+        }
+        for delta in min_delta..=max_delta {
+            if delta == 0 {
+                continue;
+            }
+            let i_start = (-delta).max(0) as usize;
+            let i_end = a.len().min((b.len() as isize - delta).max(0) as usize);
+            let overlap = i_end.saturating_sub(i_start);
+            if (overlap as f64) / (min_active as f64) <= best {
+                continue;
+            }
+            let score = lag_audio_similarity(a, b, delta, min_active, settings);
+            if score > best {
+                best = score;
+                if best >= 1.0 {
+                    return 1.0;
+                }
+            }
+        }
+        return best;
+    }
+
+    // Long recordings: inverted-index lag histogram picks top candidate lags.
+    let mut b_bins: Vec<Vec<usize>> = vec![Vec::new(); 256];
+    for (j, frame) in b.iter().enumerate() {
+        for &bin in frame {
+            b_bins[usize::from(bin)].push(j);
+        }
+    }
+    for list in &mut b_bins {
+        if list.len() > 256 {
+            let stride = (list.len() / 256).max(1);
+            *list = list.iter().copied().step_by(stride).collect();
+        }
+    }
+    let offset = a.len() - 1;
+    let mut votes = vec![0u32; a.len() + b.len()];
+    let tol = settings.peak_tolerance.min(255) as u8;
+    let a_stride = (a.len() / 512).max(1);
+    for (i, frame) in a.iter().enumerate().step_by(a_stride) {
+        for &bin in frame {
+            let lo = bin.saturating_sub(tol);
+            let hi = bin.saturating_add(tol);
+            for q in lo..=hi {
+                for &j in &b_bins[usize::from(q)] {
+                    let idx = (j as isize - i as isize + offset as isize) as usize;
+                    votes[idx] = votes[idx].saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(u32, isize)> = votes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &v)| v > 0)
+        .map(|(idx, &v)| (v, idx as isize - offset as isize))
+        .collect();
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.abs().cmp(&right.1.abs())));
+    let mut candidates: Vec<isize> = (-8..=8)
+        .filter(|&d| d >= min_delta && d <= max_delta)
+        .collect();
+    for &(_, delta) in ranked.iter().take(32) {
+        if !candidates.contains(&delta) {
+            candidates.push(delta);
+        }
+    }
+    for delta in candidates {
+        let score = lag_audio_similarity(a, b, delta, min_active, settings);
+        if score > best {
+            best = score;
+            if best >= 1.0 {
+                return 1.0;
+            }
+        }
+    }
+    best
+}
+
+/// The audio agreement of two recordings: time-aligned spectral-frame
+/// agreement across the best coherent offset. Two recordings that carry no
+/// sound at all agree vacuously.
 pub fn audio_similarity(a: &Recording, b: &Recording, settings: &MatchSettings) -> f64 {
-    let one = directed_audio_similarity(&a.audio_frames, &b.audio_frames, settings);
-    let other = directed_audio_similarity(&b.audio_frames, &a.audio_frames, settings);
-    (one + other) / 2.0
+    aligned_audio_similarity(&a.audio_frames, &b.audio_frames, settings)
 }
 
 /// The opening-audio window of one recording, as a frame count.
@@ -1192,14 +1610,13 @@ fn opening_frame_limit(recording: &Recording, settings: &MatchSettings) -> usize
     (window as usize).min(recording.audio_frames.len())
 }
 
-/// The opening-audio agreement of two recordings: the audio agreement over
-/// the opening window of both. This is the signal the episodes of one series
-/// share.
+/// The opening-audio agreement of two recordings: the time-aligned audio
+/// agreement over the opening window of both. This is the signal the episodes
+/// of one series share.
 pub fn opening_audio_similarity(a: &Recording, b: &Recording, settings: &MatchSettings) -> f64 {
-    let limit = opening_frame_limit(a, settings).min(opening_frame_limit(b, settings));
-    let one = directed_audio_similarity(&a.audio_frames[..limit], &b.audio_frames[..limit], settings);
-    let other = directed_audio_similarity(&b.audio_frames[..limit], &a.audio_frames[..limit], settings);
-    (one + other) / 2.0
+    let limit_a = opening_frame_limit(a, settings);
+    let limit_b = opening_frame_limit(b, settings);
+    aligned_audio_similarity(&a.audio_frames[..limit_a], &b.audio_frames[..limit_b], settings)
 }
 
 /// The share of one side's chapter hints that find a partner of the same
@@ -1371,10 +1788,19 @@ mod tests {
     #[test]
     fn invalid_settings_are_refused() {
         let mut settings = MatchSettings::default();
+        settings.hash_width = 0;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.hash_height = 0;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
         settings.hash_block = 9;
         assert!(settings.validate().is_err());
         settings = MatchSettings::default();
         settings.scene_match_distance = 64;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.fft_size = 1;
         assert!(settings.validate().is_err());
         settings = MatchSettings::default();
         settings.fft_size = 1000;
@@ -1391,5 +1817,63 @@ mod tests {
         settings = MatchSettings::default();
         settings.silence_level = 1001;
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn unbounded_grid_and_fft_settings_are_accepted_without_arbitrary_caps() {
+        let mut settings = MatchSettings::default();
+        settings.hash_width = 8192;
+        settings.hash_height = 8192;
+        settings.fft_size = 1 << 21;
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn audio_only_melodies_distinguish_different_tunes_and_match_reencodes_and_trims() {
+        let settings = MatchSettings::default();
+        let make_melody = |rate: u32, notes: &[f64], note_secs: f64, gain: f32| -> Sound {
+            let per_note = (f64::from(rate) * note_secs) as usize;
+            let mut samples = Vec::with_capacity(per_note * notes.len());
+            for &freq in notes {
+                for i in 0..per_note {
+                    let t = i as f64 / f64::from(rate);
+                    let s = (std::f64::consts::TAU * freq * t).sin()
+                        + 0.35 * (std::f64::consts::TAU * (freq * 2.0) * t).sin();
+                    samples.push((s as f32) * 0.45 * gain);
+                }
+            }
+            Sound { samples, sample_rate: rate }
+        };
+
+        let melody_a = make_melody(48_000, &[261.63, 329.63, 392.00, 523.25, 440.00, 392.00], 0.6, 1.0);
+        let melody_a_44k = make_melody(44_100, &[261.63, 329.63, 392.00, 523.25, 440.00, 392.00], 0.6, 0.7);
+        let melody_b = make_melody(48_000, &[293.66, 369.99, 440.00, 587.33, 493.88, 369.99], 0.6, 1.0);
+        let melody_a_rev = make_melody(48_000, &[392.00, 440.00, 523.25, 392.00, 329.63, 261.63], 0.6, 1.0);
+        let trim_start = (48_000.0 * 0.8) as usize;
+        let trim_end = (48_000.0 * 3.0) as usize;
+        let melody_a_trim = Sound {
+            samples: melody_a.samples[trim_start..trim_end].to_vec(),
+            sample_rate: 48_000,
+        };
+
+        let rec_a = build_recording(&[], &melody_a, &settings);
+        let rec_a_44k = build_recording(&[], &melody_a_44k, &settings);
+        let rec_a_trim = build_recording(&[], &melody_a_trim, &settings);
+        let rec_b = build_recording(&[], &melody_b, &settings);
+        let rec_a_rev = build_recording(&[], &melody_a_rev, &settings);
+
+        assert!(same_recording(&rec_a, &rec_a_44k, &settings), "resampled copy must match");
+        assert!(same_recording(&rec_a, &rec_a_trim, &settings), "trimmed excerpt must match");
+        assert!(!same_recording(&rec_a, &rec_b, &settings), "distinct melody must not match");
+        assert!(!same_recording(&rec_a, &rec_a_rev, &settings), "reversed melody must not match");
+
+        let copies = copy_grouping(&[rec_a.clone(), rec_a_44k.clone(), rec_a_trim.clone(), rec_b.clone()], &settings);
+        assert_eq!(copies.groups.len(), 1, "{copies:?}");
+        assert_eq!(copies.groups[0].members, vec![0, 1, 2]);
+        assert_eq!(copies.singles, vec![3]);
+
+        let series = series_grouping(&[rec_a, rec_b, rec_a_rev], &settings);
+        assert!(series.groups.is_empty(), "unrelated melodies must not group as series: {series:?}");
+        assert_eq!(series.singles, vec![0, 1, 2]);
     }
 }

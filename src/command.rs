@@ -97,6 +97,22 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
     Ok(seconds)
 }
 
+fn is_content_match_operation_args(args: &[String]) -> bool {
+    match args {
+        [first, ..] if first.trim_start().starts_with('{') => true,
+        [action, body] if !action.starts_with('-') && body.trim_start().starts_with('{') => true,
+        [action]
+            if matches!(
+                action.as_str(),
+                "fingerprint" | "compare" | "group_copies" | "group_series"
+            ) && !Path::new(action).exists() =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 pub fn cli(a: &[String]) -> R<String> {
     crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
@@ -115,7 +131,11 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
-    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| match name {
+        "dvd_nav" => a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{')),
+        "content_match" => is_content_match_operation_args(&a[2..]),
+        _ => true,
+    }) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
@@ -136,7 +156,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
-            | "network_delivery" | "memory_budget") {
+            | "network_delivery" | "memory_budget" | "content_match") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -488,6 +508,45 @@ mod capture_test_validation_tests {
         for value in ["0", "-1", "not-a-number", "18446744073709551616"] {
             assert!(capture_test_duration(Some(value)).is_err(), "accepted {value}");
         }
+    }
+
+    #[test]
+    fn content_match_dispatch_guard_preserves_legacy_and_json_forms() {
+        use super::is_content_match_operation_args;
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Legacy positional and flag invocations stay on the legacy engine_cli path.
+        assert!(!is_content_match_operation_args(&args(&[])));
+        assert!(!is_content_match_operation_args(&args(&["clip_a.mp4"])));
+        assert!(!is_content_match_operation_args(&args(&["clip_a.mp4", "clip_b.mp4"])));
+        assert!(!is_content_match_operation_args(&args(&[
+            "clip_a.mp4",
+            "clip_b.mp4",
+            "--library",
+            "records.jsonl"
+        ])));
+        assert!(!is_content_match_operation_args(&args(&[
+            "clip_a.mp4",
+            "--sound",
+            "track.wav"
+        ])));
+        assert!(!is_content_match_operation_args(&args(&[
+            "--library",
+            "records.jsonl",
+            "clip_a.mp4"
+        ])));
+        // Structured JSON operation invocations route to the operation handler.
+        assert!(is_content_match_operation_args(&args(&[
+            r#"{"action":"fingerprint","source":"clip_a.mp4"}"#
+        ])));
+        assert!(is_content_match_operation_args(&args(&[
+            "compare",
+            r#"{"source":"clip_a.mp4","other":"clip_b.mp4"}"#
+        ])));
+        assert!(is_content_match_operation_args(&args(&[
+            "explode",
+            r#"{"source":"clip_a.mp4"}"#
+        ])));
+        assert!(is_content_match_operation_args(&args(&["{bad json"])));
     }
 }
 

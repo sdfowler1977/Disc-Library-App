@@ -7,7 +7,7 @@
 //! `operation` entry the CLI and the RPC server share. It never spawns a
 //! child process.
 
-pub use crate::content_match_core::*;
+pub use disc_library::content_match::*;
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
