@@ -71,6 +71,20 @@ use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
 
+/// The active media-pipeline memory policy matching the shared R16 resource mode.
+pub fn active_memory_policy() -> MemoryPolicy {
+    match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    }
+}
+
+/// Discover the host compute topology under the active R16 resource mode.
+pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
+    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
+}
+
 type R<T> = Result<T, String>;
 
 /// What to encode and how.
@@ -641,7 +655,7 @@ pub struct PictureWork {
 /// on them, so a plan that cannot be carried out is refused before a film
 /// is encoded. The number of pictures that were worked on is returned.
 pub fn check_pictures(source: &Path, work: &PictureWork, frames: usize) -> R<u64> {
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology(false);
     let mut state = PictureState::new(false, None, None);
     let mut checked = 0u64;
     let wanted = frames.max(1) as u64;
@@ -730,7 +744,7 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         .unwrap_or(0)
         .max(1);
 
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -1023,7 +1037,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let fps = frame_rate(request.frame_rate.unwrap_or(info.fps));
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -1151,7 +1165,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     ));
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -1402,7 +1416,7 @@ pub fn preview_stream(
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let topology = active_topology(false);
         analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
@@ -1422,7 +1436,7 @@ pub fn preview_stream(
     }
     let es = read_video(source)?;
     let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology(false);
     let mut reader = Mpeg2Reader::new();
     reader.push(&es);
     reader.finish();
@@ -1526,4 +1540,44 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
         }
     }
     out
+}
+
+#[cfg(test)]
+mod active_topology_tests {
+    use super::*;
+    use crate::memory_budget::{BudgetConfig, ResourceMode};
+
+    #[test]
+    fn active_topology_follows_standard_performance_and_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
+        let std_topo = active_topology(false);
+        assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
+        assert_eq!(
+            std_topo.memory.resident_ceiling_bytes,
+            std_topo.memory.total_system_bytes / 2
+        );
+
+        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
+        let perf_topo = active_topology(false);
+        assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        assert_eq!(
+            perf_topo.memory.resident_ceiling_bytes,
+            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+        );
+
+        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
+        let yolo_topo = active_topology(false);
+        assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
+        assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+    }
 }

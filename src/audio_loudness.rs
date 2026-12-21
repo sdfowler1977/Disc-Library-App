@@ -29,8 +29,7 @@
 // playback retiming stage that does not exist yet, and they stay in place
 // for it rather than being removed.
 
-use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
-use crate::media_pipeline::types::MemoryPolicy;
+use crate::media_pipeline::compute::parallel_map;
 use std::collections::VecDeque;
 
 const PI: f64 = std::f64::consts::PI;
@@ -333,7 +332,7 @@ pub fn measure_soundtrack(
     let weights = measurement_weights(channels)?;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
     let (traces, _) = parallel_map(&topology, "audio-loudness-measure", &indices, |&index| {
         measure_channel(samples, channels, index, sample_rate, &phases)
     });
@@ -555,7 +554,7 @@ pub fn limit_to_ceiling(
     let ceiling = 10f64.powf(ceiling_db / 20.0);
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
     let (limited, _) = parallel_map(
         &topology,
         "audio-true-peak-limit",
@@ -705,7 +704,7 @@ pub fn compress(
 ) -> R<Vec<f64>> {
     validate_soundtrack(samples, channels, sample_rate)?;
     let indices: Vec<usize> = (0..channels).collect();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
     let (compressed, _) = parallel_map(
         &topology,
         "audio-dialogue-compress",

@@ -454,8 +454,14 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             }
         }
         "settings.describe" => {
-            if !p.is_object() {
+            let Some(map) = p.as_object() else {
                 return Some(err(-32602, "Expected JSON object"));
+            };
+            if let Some(unknown) = map.keys().next() {
+                return Some(err(
+                    -32602,
+                    &format!("Unknown settings.describe field {unknown:?}"),
+                ));
             }
             match a.dispatch(b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,

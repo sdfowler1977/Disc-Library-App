@@ -81,6 +81,18 @@ impl ResourceMode {
         }
     }
 
+    /// Parse a canonical lowercase resource mode key (`"standard"`,
+    /// `"performance"`, or `"yolo"`), rejecting case variants and surrounding
+    /// whitespace to match `SettingsRegistry` and JSON-RPC validation.
+    pub fn parse_strict(name: &str) -> Option<Self> {
+        match name {
+            "standard" => Some(ResourceMode::Standard),
+            "performance" => Some(ResourceMode::Performance),
+            "yolo" => Some(ResourceMode::Yolo),
+            _ => None,
+        }
+    }
+
     /// The user-facing label.
     pub fn label(self) -> &'static str {
         match self {
@@ -1511,11 +1523,19 @@ mod tests {
         assert_eq!(ResourceMode::parse("STANDARD"), Some(ResourceMode::Standard));
         assert_eq!(ResourceMode::parse("  performance "), Some(ResourceMode::Performance));
         assert_eq!(ResourceMode::parse("PERFORMANCE"), Some(ResourceMode::Performance));
+        assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse(""), None);
         assert_eq!(ResourceMode::parse("economy"), None);
+        assert_eq!(ResourceMode::parse_strict("standard"), Some(ResourceMode::Standard));
+        assert_eq!(ResourceMode::parse_strict("performance"), Some(ResourceMode::Performance));
+        assert_eq!(ResourceMode::parse_strict("yolo"), Some(ResourceMode::Yolo));
+        assert_eq!(ResourceMode::parse_strict("YOLO"), None);
+        assert_eq!(ResourceMode::parse_strict("Standard"), None);
+        assert_eq!(ResourceMode::parse_strict(" yolo "), None);
         assert_eq!(ResourceMode::default(), ResourceMode::Standard);
         assert_eq!(ResourceMode::Standard.label(), "Standard");
         assert_eq!(ResourceMode::Performance.label(), "Performance");
+        assert_eq!(ResourceMode::Yolo.label(), "YOLO");
     }
 
     #[test]

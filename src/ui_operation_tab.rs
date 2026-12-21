@@ -682,7 +682,7 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
 
     let budget = &response["budget"];
     let mode = budget["mode"].as_str().unwrap_or("standard");
-    let ceiling = format_bytes_compact(budget["system_ceiling_bytes"].as_u64().unwrap_or(0));
+    let ceiling = format_ceiling_human(budget["system_ceiling_bytes"].as_u64().unwrap_or(0));
     let avail = format_bytes_compact(budget["system_available_bytes"].as_u64().unwrap_or(0));
     let total = format_bytes_compact(budget["system_total_bytes"].as_u64().unwrap_or(0));
     push_wrapped(
@@ -785,6 +785,15 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             devices.len()
         ),
     );
+    if let Some(budget) = response.get("budget").filter(|v| v.is_object()) {
+        let mode = budget["mode"].as_str().unwrap_or("standard");
+        let ceiling = format_ceiling_human(budget["system_ceiling_bytes"].as_u64().unwrap_or(0));
+        let total = format_bytes_compact(budget["system_total_bytes"].as_u64().unwrap_or(0));
+        push_wrapped(
+            &mut lines,
+            format!("Memory budget ({mode}): ceiling {ceiling}  ·  total {total}"),
+        );
+    }
 
     if action == "dispatch" {
         let kernel = response["kernel"].as_str().unwrap_or("Lanczos3");
@@ -1901,6 +1910,9 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -2822,7 +2834,11 @@ impl App {
                             text,
                             13,
                             false,
-                            SOFT,
+                            if text.starts_with("Error:") {
+                                AMBER
+                            } else {
+                                SOFT
+                            },
                         );
                     }
                 }
@@ -4218,5 +4234,76 @@ mod operation_tests {
         let after = crate::memory_budget::shared_status();
         assert_eq!(after.mode, crate::memory_budget::ResourceMode::Standard);
         assert_eq!(after.system_ceiling, after.measured_system_total / 2);
+    }
+
+    #[test]
+    fn operations_gui_displays_error_on_invalid_memory_budget_numeric_input() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("yolo-ui-invalid-numeric");
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::overrides::clear_cli_overrides();
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Run a valid Memory budget ceiling operation so last_response holds a prior success.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:memory_budget").unwrap();
+        app.action("op:action:ceiling").unwrap();
+        app.action("op:field:ceiling_bytes").unwrap();
+        app.input("1073741824");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "valid ceiling run must populate last_response"
+        );
+
+        // 2. Replace ceiling_bytes with invalid text "abc" and click Run operation.
+        //    The stale success response must be cleared and the human-readable error displayed.
+        app.action("op:field:ceiling_bytes").unwrap();
+        for _ in 0..16 {
+            app.input("\u{8}");
+        }
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "invalid numeric input must clear the previous success response instead of leaving it on screen"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: ceiling_bytes must be a non-negative integer"
+        );
+
+        // 3. Same guarantee for reserve_bytes = "xyz" on reserve action.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.action("op:action:reserve").unwrap();
+        app.action("op:field:reserve_bytes").unwrap();
+        app.input("xyz");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            app.operation.result,
+            "Error: reserve_bytes must be a non-negative integer"
+        );
+
+        // 4. Subsequent valid run recovers cleanly and displays the new success result.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        assert!(!app.operation.result.starts_with("Error:"));
     }
 }
