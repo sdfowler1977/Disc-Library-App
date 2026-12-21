@@ -1756,3 +1756,150 @@ pub fn burn_cdda_to_device(
         on_progress,
     )
 }
+
+/// Return `true` when `a` and `b` refer to the same underlying filesystem entry
+/// (including hardlinks, symlinks, or bind-mounted aliases), checking both
+/// link metadata and target metadata.
+pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ids = |p: &std::path::Path| -> [Option<(u64, u64)>; 2] {
+            [
+                std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino())),
+                std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino())),
+            ]
+        };
+        let ia = ids(a);
+        let ib = ids(b);
+        for ma in ia.into_iter().flatten() {
+            for mb in ib.into_iter().flatten() {
+                if ma == mb {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+
+        extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sec: *mut std::ffi::c_void,
+                disp: u32,
+                flags: u32,
+                tmpl: isize,
+            ) -> isize;
+            fn GetFileInformationByHandle(
+                file: isize,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+
+        const INVALID_HANDLE: isize = -1;
+        const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        const OPEN_EXISTING: u32 = 3;
+        const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        let query_id = |p: &std::path::Path, flags: u32| -> Option<(u32, u32, u32)> {
+            let wide: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string; `access = 0` requests
+            // metadata-only handle access with full sharing and no template/security pointers.
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    0,
+                    SHARE_ALL,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    flags,
+                    0,
+                )
+            };
+            if h == INVALID_HANDLE {
+                return None;
+            }
+            let mut info = ByHandleFileInformation {
+                file_attributes: 0,
+                creation_time: FileTime { low: 0, high: 0 },
+                last_access_time: FileTime { low: 0, high: 0 },
+                last_write_time: FileTime { low: 0, high: 0 },
+                volume_serial_number: 0,
+                file_size_high: 0,
+                file_size_low: 0,
+                number_of_links: 0,
+                file_index_high: 0,
+                file_index_low: 0,
+            };
+            // SAFETY: `h` is an open Win32 file handle and `info` is a valid writable struct.
+            let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+            // SAFETY: `h` is closed exactly once before returning.
+            unsafe { CloseHandle(h as *mut std::ffi::c_void) };
+            if ok != 0 {
+                Some((
+                    info.volume_serial_number,
+                    info.file_index_high,
+                    info.file_index_low,
+                ))
+            } else {
+                None
+            }
+        };
+
+        let ia = [
+            query_id(a, FLAG_BACKUP_SEMANTICS),
+            query_id(a, FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT),
+        ];
+        let ib = [
+            query_id(b, FLAG_BACKUP_SEMANTICS),
+            query_id(b, FLAG_BACKUP_SEMANTICS | FLAG_OPEN_REPARSE_POINT),
+        ];
+        for ma in ia.into_iter().flatten() {
+            for mb in ib.into_iter().flatten() {
+                if ma == mb {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(ca, cb)| ca == cb)
+    }
+}

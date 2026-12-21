@@ -3,8 +3,8 @@
 //! and atomic ISO 9660 / UDF disc image packager).
 
 use super::cdda::{
-    decode_audio_file, reject_path_traversal, resample_to_stereo, validate_new_iso_path,
-    AtomicDirStager,
+    decode_audio_file, reject_output_source_collision, reject_path_traversal, resample_to_stereo,
+    validate_new_iso_path, AtomicDirStager,
 };
 use super::flac::strip_leading_id3v2;
 use super::iso_udf::{
@@ -706,16 +706,24 @@ pub fn verify_mp3_bytes(bytes: &[u8]) -> Result<(u32, u32, u32, u64, &[u8]), Str
     if body.len() >= 128 && &body[body.len() - 128..body.len() - 125] == b"TAG" {
         body = &body[..body.len() - 128];
     }
+    // Strip optional trailing APEv2 tag footer (`APETAGEX`) if present before/without ID3v1.
+    if body.len() >= 32 && &body[body.len() - 32..body.len() - 24] == b"APETAGEX" {
+        let ftr = &body[body.len() - 32..];
+        let tag_size = u32::from_le_bytes([ftr[12], ftr[13], ftr[14], ftr[15]]) as usize;
+        let flags = u32::from_le_bytes([ftr[20], ftr[21], ftr[22], ftr[23]]);
+        let hdr_extra = if (flags & 0x8000_0000) != 0 { 32 } else { 0 };
+        let total_ape = tag_size.saturating_add(hdr_extra);
+        if tag_size >= 32 && total_ape < body.len() {
+            body = &body[..body.len() - total_ape];
+        }
+    }
     if body.len() < 4 {
         return Err("MP3 stream is empty or truncated".to_owned());
     }
 
     let mut pos = 0usize;
-    // Allow up to 4 KiB leading zero/sync padding before first valid frame.
-    while pos + 4 <= body.len() && pos < 4096 {
-        if parse_mp3_frame_header(&body[pos..pos + 4]).is_some() {
-            break;
-        }
+    // Allow up to 4 KiB leading zero padding (only NUL bytes, never arbitrary garbage) before first valid frame.
+    while pos < body.len() && pos < 4096 && body[pos] == 0 {
         pos += 1;
     }
     let start_pos = pos;
@@ -917,6 +925,12 @@ pub fn author_mp3_cd(
             spec.tracks.len()
         ));
     }
+    for trk in &spec.tracks {
+        reject_output_source_collision(output_path, &trk.source_path, "Output path")?;
+        if let Some(ref iso_path) = spec.iso_output {
+            reject_output_source_collision(iso_path, &trk.source_path, "iso_output")?;
+        }
+    }
     let (_, target_kbps) = select_mpeg1_l3_bitrate_index(spec.bitrate_kbps)?;
 
     let total_steps = (spec.tracks.len() as u64) + 2;
@@ -944,7 +958,15 @@ pub fn author_mp3_cd(
             let (fc, sr, br, dur, clean_frames) = verify_mp3_bytes(&src_bytes).map_err(|e| {
                 format!("Invalid MP3 source {}: {e}", trk.source_path.display())
             })?;
-            (clean_frames.to_vec(), fc, sr, br, dur, "verified_mp3")
+            let scrubbed_frames = super::mp3_dec::strip_mp3_encoder_tags(clean_frames);
+            let (v_fc, v_sr, _, _, _) = verify_mp3_bytes(&scrubbed_frames)?;
+            if v_fc != fc || v_sr != sr {
+                return Err(
+                    "MP3 passthrough frame verification mismatch after encoder-tag scrub"
+                        .to_owned(),
+                );
+            }
+            (scrubbed_frames, fc, sr, br, dur, "verified_mp3")
         } else {
             let pcm = decode_audio_file(&trk.source_path)?;
             let stereo_44k1 = resample_to_stereo(&pcm, 44_100);

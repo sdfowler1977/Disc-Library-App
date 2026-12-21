@@ -322,20 +322,25 @@ fn decode_subframe(
 
 /// Skip an optional leading ID3v2 header if present before the `fLaC` stream marker.
 pub fn strip_leading_id3v2(bytes: &[u8]) -> &[u8] {
-    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
-        let flags = bytes[5];
-        let s0 = usize::from(bytes[6] & 0x7F);
-        let s1 = usize::from(bytes[7] & 0x7F);
-        let s2 = usize::from(bytes[8] & 0x7F);
-        let s3 = usize::from(bytes[9] & 0x7F);
-        let tag_size = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3;
-        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
-        let total = 10 + tag_size + footer;
-        if total < bytes.len() {
-            return &bytes[total..];
+    let mut cur = bytes;
+    for _ in 0..4 {
+        if cur.len() >= 10 && &cur[0..3] == b"ID3" {
+            let flags = cur[5];
+            let s0 = usize::from(cur[6] & 0x7F);
+            let s1 = usize::from(cur[7] & 0x7F);
+            let s2 = usize::from(cur[8] & 0x7F);
+            let s3 = usize::from(cur[9] & 0x7F);
+            let tag_size = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3;
+            let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+            let total = 10 + tag_size + footer;
+            if total < cur.len() {
+                cur = &cur[total..];
+                continue;
+            }
         }
+        break;
     }
-    bytes
+    cur
 }
 
 /// Decode a complete RFC 9639 FLAC byte slice into normalized floating-point interleaved PCM.

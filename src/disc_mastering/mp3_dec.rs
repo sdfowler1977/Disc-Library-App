@@ -1155,8 +1155,10 @@ fn inspect_xing_vbri_frame(hdr: &Mp3Header, frame: &[u8]) -> Option<(usize, usiz
         if (flags & 8) != 0 {
             p += 4;
         }
-        // LAME info tag (optional): encoder delay (12 bits) + padding (12 bits) at p + 21..p + 24.
-        if p + 24 <= frame.len() && &frame[p..p + 4] == b"LAME" {
+        // Encoder info tag (optional): encoder delay (12 bits) + padding (12 bits) at p + 21..p + 24.
+        if p + 24 <= frame.len()
+            && (&frame[p..p + 4] == b"LAME" || &frame[p..p + 4] == b"Lavc")
+        {
             let b0 = usize::from(frame[p + 21]);
             let b1 = usize::from(frame[p + 22]);
             let b2 = usize::from(frame[p + 23]);
@@ -1173,27 +1175,255 @@ fn inspect_xing_vbri_frame(hdr: &Mp3Header, frame: &[u8]) -> Option<(usize, usiz
     None
 }
 
-/// Decode an MPEG-1 / MPEG-2 / MPEG-2.5 Layer III (MP3) byte buffer into normalized floating-point PCM.
-pub fn decode_mp3_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String> {
-    let mut body = strip_leading_id3v2(bytes);
-    if body.len() >= 128 && &body[body.len() - 128..body.len() - 125] == b"TAG" {
-        body = &body[..body.len() - 128];
+fn ancillary_contains_encoder_tag(anc: &[u8]) -> bool {
+    const ENCODER_TOKENS: &[&[u8]] = &[
+        b"lavc",
+        b"lavf",
+        b"lame",
+        b"gogo",
+        b"shine",
+        b"helix",
+        b"blade",
+        b"fhg",
+        b"fraunhofer",
+        b"twolame",
+        b"toolame",
+        b"ffmpeg",
+        b"libav",
+        b"xing",
+        b"audacity",
+        b"itunes",
+        b"nero",
+        b"x264",
+        b"x265",
+        b"handbrake",
+        b"makemkv",
+        b"mkvmerge",
+        b"mp4box",
+        b"gpac",
+        b"matroska",
+        b"media foundation",
+        b"disclib",
+        b"disc library",
+        b"disc-library",
+    ];
+    if anc.len() < 4 {
+        return false;
     }
-    if body.len() < 4 {
-        return Err(format!("MP3 input {} is empty or truncated", path.display()));
+    let lower: Vec<u8> = anc.iter().map(|b| b.to_ascii_lowercase()).collect();
+    for tok in ENCODER_TOKENS {
+        if lower.windows(tok.len()).any(|w| w == *tok) {
+            return true;
+        }
     }
-
-    let mut pos = 0usize;
-    let max_scan = body.len().min(8192);
-    while pos + 4 <= max_scan {
-        if let Some(h) = parse_header(&body[pos..]) {
-            if pos + h.frame_len <= body.len() {
-                break;
+    // Also detect generic ASCII encoder version tags such as `Enc60.31` or `Codec 3.100`
+    // in unused ancillary padding (`<3+ letters>[sep]<digits>.<digits>`).
+    let mut i = 0usize;
+    while i + 6 <= anc.len() {
+        let mut letters = 0usize;
+        while i + letters < anc.len() && anc[i + letters].is_ascii_alphabetic() {
+            letters += 1;
+        }
+        if letters >= 3 {
+            let mut j = i + letters;
+            while j < anc.len() && matches!(anc[j], b' ' | b'-' | b'_' | b'/' | b'v' | b'V') {
+                j += 1;
+            }
+            let d1_start = j;
+            while j < anc.len() && anc[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d1_start && j + 1 < anc.len() && anc[j] == b'.' && anc[j + 1].is_ascii_digit() {
+                return true;
             }
         }
-        pos += 1;
+        i += 1;
+    }
+    false
+}
+
+/// Strip or zeroize third-party encoder tags (`Lavc60.31`, `LAME3.100`, `Lavf...`, etc.)
+/// inside Xing/Info/VBRI header frames and unused ancillary padding bytes while keeping
+/// every MPEG Layer III frame header, side info, seek TOC, and coded audio bit intact.
+pub(crate) fn strip_mp3_encoder_tags(clean_frames: &[u8]) -> Vec<u8> {
+    struct FrameMainSpan {
+        file_main_off: usize,
+        cum_main_off: usize,
+        main_len: usize,
+        is_meta_header: bool,
+        main_data_begin: usize,
+        part2_3_bytes: usize,
     }
 
+    let mut out = clean_frames.to_vec();
+    let mut spans: Vec<FrameMainSpan> = Vec::new();
+    let mut pos = 0usize;
+    let mut cum_main = 0usize;
+    let mut frame_idx = 0usize;
+
+    while pos + 4 <= out.len() {
+        let Some(hdr) = parse_header(&out[pos..]) else {
+            break;
+        };
+        if pos + hdr.frame_len > out.len() {
+            break;
+        }
+        let hdr_bytes = 4 + if hdr.crc_protected { 2 } else { 0 };
+        let si_end = hdr_bytes + hdr.side_info_len;
+        let main_len = hdr.frame_len.saturating_sub(si_end);
+
+        let mut handled_meta = false;
+        if frame_idx == 0 {
+            let mut candidate_offs = [
+                hdr_bytes + hdr.side_info_len,
+                hdr_bytes + 32,
+                hdr_bytes + 17,
+                hdr_bytes + 9,
+            ];
+            for xing_off in candidate_offs.iter_mut() {
+                if *xing_off + 8 <= hdr.frame_len
+                    && (&out[pos + *xing_off..pos + *xing_off + 4] == b"Xing"
+                        || &out[pos + *xing_off..pos + *xing_off + 4] == b"Info")
+                {
+                    let flags = u32::from_be_bytes([
+                        out[pos + *xing_off + 4],
+                        out[pos + *xing_off + 5],
+                        out[pos + *xing_off + 6],
+                        out[pos + *xing_off + 7],
+                    ]);
+                    let mut p = *xing_off + 8;
+                    if (flags & 1) != 0 {
+                        p += 4;
+                    }
+                    if (flags & 2) != 0 {
+                        p += 4;
+                    }
+                    if (flags & 4) != 0 {
+                        p += 100;
+                    }
+                    if (flags & 8) != 0 {
+                        p += 4;
+                    }
+                    let scrub_start = p.min(hdr.frame_len);
+                    out[pos + scrub_start..pos + hdr.frame_len].fill(0);
+                    handled_meta = true;
+                    break;
+                }
+            }
+            if !handled_meta {
+                let vbri_off = hdr_bytes + 32;
+                if vbri_off + 26 <= hdr.frame_len
+                    && &out[pos + vbri_off..pos + vbri_off + 4] == b"VBRI"
+                {
+                    let toc_entries = usize::from(u16::from_be_bytes([
+                        out[pos + vbri_off + 18],
+                        out[pos + vbri_off + 19],
+                    ]));
+                    let entry_size = usize::from(u16::from_be_bytes([
+                        out[pos + vbri_off + 22],
+                        out[pos + vbri_off + 23],
+                    ]));
+                    let scrub_start =
+                        (vbri_off + 26 + toc_entries.saturating_mul(entry_size)).min(hdr.frame_len);
+                    out[pos + scrub_start..pos + hdr.frame_len].fill(0);
+                    handled_meta = true;
+                }
+            }
+        }
+
+        if handled_meta {
+            spans.push(FrameMainSpan {
+                file_main_off: pos + si_end,
+                cum_main_off: cum_main,
+                main_len,
+                is_meta_header: true,
+                main_data_begin: 0,
+                part2_3_bytes: 0,
+            });
+        } else if let Some((mdb, _, gr_info)) =
+            parse_side_info(&hdr, &out[pos + hdr_bytes..pos + si_end])
+        {
+            let mut total_p23_bits = 0usize;
+            for gr in 0..hdr.granules {
+                for ch in 0..hdr.channels {
+                    total_p23_bits += gr_info[gr][ch].part2_3_length;
+                }
+            }
+            spans.push(FrameMainSpan {
+                file_main_off: pos + si_end,
+                cum_main_off: cum_main,
+                main_len,
+                is_meta_header: false,
+                main_data_begin: mdb,
+                part2_3_bytes: total_p23_bits.div_ceil(8),
+            });
+        } else {
+            spans.push(FrameMainSpan {
+                file_main_off: pos + si_end,
+                cum_main_off: cum_main,
+                main_len,
+                is_meta_header: true,
+                main_data_begin: 0,
+                part2_3_bytes: 0,
+            });
+        }
+
+        cum_main += main_len;
+        pos += hdr.frame_len;
+        frame_idx += 1;
+    }
+
+    if cum_main == 0 {
+        return out;
+    }
+
+    let mut used = vec![false; cum_main];
+    let mut cum_to_file = vec![0usize; cum_main];
+    for sp in &spans {
+        for i in 0..sp.main_len {
+            cum_to_file[sp.cum_main_off + i] = sp.file_main_off + i;
+        }
+        if sp.is_meta_header {
+            used[sp.cum_main_off..sp.cum_main_off + sp.main_len].fill(true);
+        } else {
+            let start = sp.cum_main_off.saturating_sub(sp.main_data_begin);
+            let end = (start + sp.part2_3_bytes).min(cum_main);
+            if start < end {
+                used[start..end].fill(true);
+            }
+        }
+    }
+
+    let mut cur = 0usize;
+    while cur < cum_main {
+        if used[cur] {
+            cur += 1;
+            continue;
+        }
+        let run_start = cur;
+        while cur < cum_main && !used[cur] {
+            cur += 1;
+        }
+        let run_end = cur;
+        let anc: Vec<u8> = (run_start..run_end)
+            .map(|idx| out[cum_to_file[idx]])
+            .collect();
+        if ancillary_contains_encoder_tag(&anc) {
+            for idx in run_start..run_end {
+                out[cum_to_file[idx]] = 0;
+            }
+        }
+    }
+
+    out
+}
+
+/// Decode an MPEG-1 / MPEG-2 / MPEG-2.5 Layer III (MP3) byte buffer into normalized floating-point PCM.
+pub fn decode_mp3_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String> {
+    let (_, _, _, _, body) = super::mp3_cd::verify_mp3_bytes(bytes)
+        .map_err(|e| format!("Invalid MP3 input {}: {e}", path.display()))?;
+
+    let mut pos = 0usize;
     let mut sample_rate = 0u32;
     let mut channels = 0usize;
     let mut reservoir: Vec<u8> = Vec::with_capacity(4096);
@@ -1209,11 +1439,16 @@ pub fn decode_mp3_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String>
             if decoded_frames > 0 && body[pos..].iter().all(|&b| b == 0) {
                 break;
             }
-            pos += 1;
-            continue;
+            return Err(format!(
+                "Invalid MPEG Layer III frame header in {} at byte offset {pos}",
+                path.display()
+            ));
         };
         if pos + hdr.frame_len > body.len() {
-            break;
+            return Err(format!(
+                "Truncated MPEG Layer III frame in {} at byte offset {pos}",
+                path.display()
+            ));
         }
         let frame = &body[pos..pos + hdr.frame_len];
         pos += hdr.frame_len;
@@ -1221,8 +1456,6 @@ pub fn decode_mp3_bytes(bytes: &[u8], path: &Path) -> Result<DecodedPcm, String>
         if first_frame {
             first_frame = false;
             if let Some((delay, padding)) = inspect_xing_vbri_frame(&hdr, frame) {
-                sample_rate = hdr.sample_rate;
-                channels = hdr.channels;
                 // Decoder synthesis delay is 529 samples on top of encoder delay.
                 if delay > 0 {
                     trim_lead_frames = delay + 529;

@@ -1323,6 +1323,452 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("master_iso");
+    let verified_label = if response["verified"].as_bool().unwrap_or(false) {
+        "verified"
+    } else {
+        "unverified"
+    };
+
+    match action {
+        "list_burners" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            let writable = response["writable_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Optical burners: {count} detected  ·  Writable: {writable}"),
+            );
+            let burners = response["burners"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if burners.is_empty() {
+                lines.push("No optical burner hardware detected on this host.".to_owned());
+            } else {
+                for b in burners {
+                    let dev = b["device"].as_str().unwrap_or("drive");
+                    let vendor = b["vendor"].as_str().unwrap_or("").trim();
+                    let model = b["model"].as_str().unwrap_or("").trim();
+                    let name = match (vendor.is_empty(), model.is_empty()) {
+                        (false, false) => format!("{vendor} {model}"),
+                        (false, true) => vendor.to_owned(),
+                        (true, false) => model.to_owned(),
+                        (true, true) => "Optical drive".to_owned(),
+                    };
+                    let tray = b["tray_state"].as_str().unwrap_or("unknown");
+                    let profile = b["current_profile"].as_str().unwrap_or("none");
+                    let status = b["disc_status"].as_str().unwrap_or("unknown");
+                    let rw = if b["writable"].as_bool().unwrap_or(false) {
+                        "writable"
+                    } else {
+                        "not writable"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Drive {dev}: {name}  ·  Tray: {tray}  ·  Media: {profile} ({status}, {rw})"
+                        ),
+                    );
+                    if let Some(note) = b["status_note"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Status: {note}"));
+                    }
+                }
+            }
+        }
+        "master_iso" | "append_session" => {
+            let mode = if action == "append_session" {
+                "append session"
+            } else {
+                "ISO/UDF image"
+            };
+            let fs_name = response["filesystem"].as_str().unwrap_or("iso9660_udf");
+            let vol = response["volume_label"].as_str().unwrap_or("OPTICAL_DISC");
+            let total_bytes = response["total_bytes"].as_u64().unwrap_or(0);
+            let total_sectors = response["total_sectors"].as_u64().unwrap_or(0);
+            let file_count = response["file_count"].as_u64().unwrap_or(0);
+            let dir_count = response["directory_count"].as_u64().unwrap_or(0);
+            let sessions = response["session_count"].as_u64().unwrap_or(1);
+            let fin = if response["finalized"].as_bool().unwrap_or(true) {
+                "finalized"
+            } else {
+                "open"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc mastering ({mode}): {verified_label}  ·  Filesystem: {fs_name}  ·  Volume: {vol}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Image: {} ({total_sectors} sector(s))  ·  Files: {file_count}  ·  Folders: {dir_count}  ·  Sessions: {sessions} ({fin})",
+                    format_byte_count(total_bytes)
+                ),
+            );
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(sha) = response["sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("SHA-256: {sha}"));
+            }
+            for f in response["files"].as_array().into_iter().flatten() {
+                let dp = f["disc_path"].as_str().unwrap_or("file");
+                let lba = f["lba"].as_u64().unwrap_or(0);
+                let sz = f["size_bytes"].as_u64().unwrap_or(0);
+                let sess = f["session"].as_u64().unwrap_or(1);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "File: {dp}  ·  LBA {lba}  ·  {}  ·  Session {sess}",
+                        format_byte_count(sz)
+                    ),
+                );
+            }
+        }
+        "author_dvd" => {
+            let vol = response["volume_label"].as_str().unwrap_or("DVD_VIDEO");
+            let title = response["menu_title"].as_str().unwrap_or(vol);
+            let w = response["width"].as_u64().unwrap_or(720);
+            let h = response["height"].as_u64().unwrap_or(480);
+            let aspect = response["aspect"].as_str().unwrap_or("16:9");
+            let audio = response["audio_coding"].as_str().unwrap_or("LPCM");
+            let dur = format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0));
+            let sectors = response["total_vob_sectors"].as_u64().unwrap_or(0);
+            let chapters = response["chapters"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "DVD-Video authoring: {verified_label}  ·  Volume: {vol}  ·  Title: {title}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Video: {w}x{h} ({aspect})  ·  Audio: {audio}  ·  Duration: {dur}  ·  VOB sectors: {sectors}  ·  Chapters: {}",
+                    chapters.len()
+                ),
+            );
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(iso_out) = response
+                .pointer("/iso/output")
+                .and_then(OperationValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                push_wrapped(&mut lines, format!("ISO image: {iso_out}"));
+            }
+            for ch in chapters {
+                let num = ch["chapter"].as_u64().unwrap_or(1);
+                let ctitle = ch["title"].as_str().unwrap_or("Chapter");
+                let start = format_duration_ms(ch["start_ms"].as_u64().unwrap_or(0));
+                let first = ch["first_sector"].as_u64().unwrap_or(0);
+                let last = ch["last_sector"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Chapter {num:02}: {ctitle}  ·  Start: {start}  ·  Sectors: {first}..{last}"),
+                );
+            }
+        }
+        "author_bdmv" => {
+            let vol = response["volume_label"].as_str().unwrap_or("BDMV_DISC");
+            let title = response["disc_title"].as_str().unwrap_or(vol);
+            let vcod = response["video_coding"].as_str().unwrap_or("H.264");
+            let acod = response["audio_coding"].as_str().unwrap_or("LPCM");
+            let dur = format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0));
+            let pkts = response["m2ts_packet_count"].as_u64().unwrap_or(0);
+            let m2ts_bytes = response["m2ts_bytes"].as_u64().unwrap_or(0);
+            let chapters = response["chapters"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Blu-ray BDMV authoring: {verified_label}  ·  Volume: {vol}  ·  Title: {title}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Video: {vcod}  ·  Audio: {acod}  ·  Duration: {dur}  ·  M2TS: {} ({pkts} packet(s))  ·  Chapters: {}",
+                    format_byte_count(m2ts_bytes),
+                    chapters.len()
+                ),
+            );
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(iso_out) = response
+                .pointer("/iso/output")
+                .and_then(OperationValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                push_wrapped(&mut lines, format!("ISO image: {iso_out}"));
+            }
+            for ch in chapters {
+                let num = ch["chapter"].as_u64().unwrap_or(1);
+                let ctitle = ch["title"].as_str().unwrap_or("Chapter");
+                let start = format_duration_ms(ch["start_ms"].as_u64().unwrap_or(0));
+                let pkt = ch["source_packet"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Chapter {num:02}: {ctitle}  ·  Start: {start}  ·  Packet: {pkt}"),
+                );
+            }
+        }
+        "author_cdda" => {
+            let album = response["album_title"].as_str().unwrap_or("Audio CD");
+            let perf = response["album_performer"].as_str().unwrap_or("Various");
+            let frames = response["total_frames"].as_u64().unwrap_or(0);
+            let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+            let dur = format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0));
+            let tracks = response["tracks"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Audio CD-DA mastering: {verified_label}  ·  Album: {album}  ·  Performer: {perf}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc: {} ({frames} frame(s))  ·  Duration: {dur}  ·  Tracks: {}",
+                    format_byte_count(bytes),
+                    tracks.len()
+                ),
+            );
+            if let Some(cue) = response["cue_path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("CUE sheet: {cue}"));
+            }
+            if let Some(bin) = response["bin_path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("PCM image: {bin}"));
+            }
+            if let Some(cdt) = response["cdt_path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("CD-Text: {cdt}"));
+            }
+            if let Some(sha) = response["bin_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("BIN SHA-256: {sha}"));
+            }
+            for tr in tracks {
+                let num = tr["track"].as_u64().unwrap_or(1);
+                let title = tr["title"].as_str().unwrap_or("Track");
+                let idx01 = tr["index01"].as_str().unwrap_or("00:00:00");
+                let tframes = tr["frame_count"].as_u64().unwrap_or(0);
+                let tbytes = tr["byte_len"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Track {num:02}: {title}  ·  Index 01: {idx01}  ·  {tframes} frame(s) ({})",
+                        format_byte_count(tbytes)
+                    ),
+                );
+            }
+        }
+        "author_mp3_cd" => {
+            let album = response["album_title"].as_str().unwrap_or("MP3 CD");
+            let perf = response["album_performer"].as_str().unwrap_or("Various");
+            let kbps = response["bitrate_kbps"].as_u64().unwrap_or(192);
+            let tcount = response["track_count"].as_u64().unwrap_or(0);
+            let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+            let dur = format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0));
+            let pl = if response["playlist_written"].as_bool().unwrap_or(false) {
+                "included"
+            } else {
+                "none"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "MP3 CD authoring: {verified_label}  ·  Album: {album}  ·  Performer: {perf}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc: {tcount} track(s)  ·  Bitrate: {kbps} kbps  ·  Total: {}  ·  Duration: {dur}  ·  Playlist: {pl}",
+                    format_byte_count(bytes)
+                ),
+            );
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(sha) = response
+                .pointer("/iso/sha256")
+                .and_then(OperationValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                push_wrapped(&mut lines, format!("SHA-256: {sha}"));
+            }
+            for tr in response["tracks"].as_array().into_iter().flatten() {
+                let num = tr["track"].as_u64().unwrap_or(1);
+                let dp = tr["disc_path"].as_str().unwrap_or("track.mp3");
+                let tkbps = tr["bitrate_kbps"].as_u64().unwrap_or(kbps);
+                let sr = tr["sample_rate"].as_u64().unwrap_or(44_100);
+                let fc = tr["frame_count"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Track {num:02}: {dp}  ·  {tkbps} kbps @ {sr} Hz  ·  {fc} frame(s)"),
+                );
+            }
+        }
+        "verify" => {
+            let fmt = response["format"].as_str().unwrap_or("disc");
+            match fmt {
+                "iso" => {
+                    let sectors = response["total_sectors"].as_u64().unwrap_or(0);
+                    let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+                    let sessions = response["session_count"].as_u64().unwrap_or(1);
+                    let pvd = if response["has_iso9660_pvd"].as_bool().unwrap_or(false) {
+                        "present"
+                    } else {
+                        "absent"
+                    };
+                    let avdp = if response["has_udf_avdp"].as_bool().unwrap_or(false) {
+                        "present"
+                    } else {
+                        "absent"
+                    };
+                    let udf_nsr = response["udf_nsr"].as_str().unwrap_or("none");
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Disc verification (ISO/UDF): {verified_label}  ·  Sectors: {sectors} ({})  ·  Sessions: {sessions}",
+                            format_byte_count(bytes)
+                        ),
+                    );
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Structures: ISO 9660 PVD: {pvd}  ·  UDF AVDP: {avdp} ({udf_nsr})  ·  Files: ISO {} / UDF {}",
+                            response["iso_file_count"].as_u64().unwrap_or(0),
+                            response["udf_file_count"].as_u64().unwrap_or(0)
+                        ),
+                    );
+                    if let Some(p) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Path: {p}"));
+                    }
+                    if let Some(sha) = response["sha256"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SHA-256: {sha}"));
+                    }
+                }
+                "dvd_video" => {
+                    let titles = response["title_count"].as_u64().unwrap_or(0);
+                    let chapters = response["chapter_count"].as_u64().unwrap_or(0);
+                    let nav = response["nav_pack_count"].as_u64().unwrap_or(0);
+                    let sectors = response["title_vob_sectors"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Disc verification (DVD-Video): {verified_label}  ·  Titles: {titles}  ·  Chapters: {chapters}  ·  NAV packs: {nav}  ·  VOB sectors: {sectors}"
+                        ),
+                    );
+                    if let Some(p) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Path: {p}"));
+                    }
+                }
+                "bdmv" => {
+                    let chapters = response["chapter_count"].as_u64().unwrap_or(0);
+                    let pkts = response["m2ts_packet_count"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Disc verification (Blu-ray BDMV): {verified_label}  ·  Chapters: {chapters}  ·  M2TS packets: {pkts}"
+                        ),
+                    );
+                    if let Some(p) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Path: {p}"));
+                    }
+                }
+                "audio_cd" => {
+                    let tracks = response["track_count"].as_u64().unwrap_or(0);
+                    let frames = response["total_frames"].as_u64().unwrap_or(0);
+                    let bytes = response["total_bytes"].as_u64().unwrap_or(0);
+                    let cdt = response["cdt_packs_verified"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Disc verification (Audio CD-DA): {verified_label}  ·  Tracks: {tracks}  ·  Frames: {frames} ({})  ·  CD-Text packs: {cdt}",
+                            format_byte_count(bytes)
+                        ),
+                    );
+                    if let Some(cue) = response["cue_path"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("CUE sheet: {cue}"));
+                    }
+                    if let Some(sha) = response["bin_sha256"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("BIN SHA-256: {sha}"));
+                    }
+                }
+                other => {
+                    push_wrapped(
+                        &mut lines,
+                        format!("Disc verification ({other}): {verified_label}"),
+                    );
+                    if let Some(p) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Path: {p}"));
+                    }
+                }
+            }
+        }
+        "burn_disc" | "burn_audio_cd" => {
+            let mode = if action == "burn_audio_cd" {
+                "Audio CD"
+            } else {
+                "data/video disc"
+            };
+            let dev = response["device"].as_str().unwrap_or("drive");
+            let prof = response["profile"].as_str().unwrap_or("optical");
+            let sectors = response["sectors_written"].as_u64().unwrap_or(0);
+            let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+            let start_lba = response["start_lba"].as_u64().unwrap_or(0);
+            let fin = if response["finalized"].as_bool().unwrap_or(false) {
+                "finalized"
+            } else {
+                "open"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Optical burn ({mode}): {verified_label}  ·  Device: {dev}  ·  Profile: {prof}"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Written: {} ({sectors} sector(s) from LBA {start_lba})  ·  Session: {fin}",
+                    format_byte_count(bytes)
+                ),
+            );
+            if let Some(sha) = response["image_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image SHA-256: {sha}"));
+            }
+        }
+        other => {
+            push_wrapped(
+                &mut lines,
+                format!("Disc mastering ({other}): {verified_label}"),
+            );
+            if let Some(out) = response["output"]
+                .as_str()
+                .or_else(|| response["path"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1331,6 +1777,12 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "disc_mastering" {
+            let lines = format_disc_mastering_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
@@ -1435,6 +1887,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "disc_mastering"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -3314,6 +3767,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "disc_mastering"
                             )
                         {
                             CYAN
@@ -5181,5 +5635,194 @@ mod operation_tests {
             "expected 4294967297 rejection in GUI, got: {}",
             app.operation.result
         );
+    }
+
+    #[test]
+    fn disc_mastering_gui_formats_labeled_result_lines_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("disc-mastering-gui-lines");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let disc_idx = operation_names()
+            .iter()
+            .position(|&name| name == "disc_mastering")
+            .expect("disc_mastering in operations");
+        app.action(&format!("op:page:{}", disc_idx / 4)).unwrap();
+        app.action("op:kind:disc_mastering").unwrap();
+
+        let assert_labeled_no_braces = |lines: &[String], expected_prefix: &str| {
+            assert!(!lines.is_empty(), "expected non-empty labeled lines for {expected_prefix}");
+            assert!(
+                lines[0].starts_with(expected_prefix),
+                "expected first line to start with {expected_prefix:?}, got {:?}",
+                lines[0]
+            );
+            for line in lines {
+                let trimmed = line.trim();
+                assert!(
+                    !trimmed.starts_with('{')
+                        && !trimmed.starts_with('}')
+                        && !trimmed.contains('{')
+                        && !trimmed.contains('}'),
+                    "disc_mastering GUI formatted line must not contain raw JSON braces: {line:?}"
+                );
+            }
+        };
+
+        // 1. Real GUI `master_iso` execution renders labeled lines (no raw `{`).
+        let sample = data.path.join("notes.txt");
+        let iso_out = data.path.join("labeled_master.iso");
+        fs::write(&sample, b"Labeled GUI output verification payload\n").unwrap();
+        for (key, val) in [
+            ("source", sample.to_str().unwrap()),
+            ("output", iso_out.to_str().unwrap()),
+            ("volume_label", "LABELED_ISO"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(val);
+        }
+        execute(&mut app, &mut canvas);
+        let (iso_lines, iso_tab) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("disc_mastering master_iso must return formatted lines");
+        assert_eq!(iso_tab, "Details");
+        assert_labeled_no_braces(&iso_lines, "Disc mastering (ISO/UDF image): verified");
+        assert!(iso_lines.iter().any(|l| l.contains("LABELED_ISO")));
+        assert!(iso_lines.iter().any(|l| l.starts_with("Output: ")));
+        assert!(iso_lines.iter().any(|l| l.starts_with("SHA-256: ")));
+
+        // 2. Real GUI `verify` execution renders labeled lines.
+        app.action("op:action:verify").unwrap();
+        app.operation.fields.insert("path".into(), iso_out.display().to_string());
+        execute(&mut app, &mut canvas);
+        let (ver_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("disc_mastering verify must return formatted lines");
+        assert_labeled_no_braces(&ver_lines, "Disc verification (ISO/UDF): verified");
+
+        // 3. Real GUI `list_burners` execution renders labeled lines.
+        app.action("op:action:list_burners").unwrap();
+        execute(&mut app, &mut canvas);
+        let (burner_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("disc_mastering list_burners must return formatted lines");
+        assert_labeled_no_braces(&burner_lines, "Optical burners:");
+
+        // 4. Real GUI error (re-running `master_iso` onto existing `iso_out`) renders labeled `Error:` line.
+        app.action("op:action:master_iso").unwrap();
+        app.operation.source = sample.display().to_string();
+        app.operation.output = iso_out.display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        let (err_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("disc_mastering error must return formatted lines");
+        assert_labeled_no_braces(&err_lines, "Error:");
+        assert!(
+            err_lines.join(" ").contains("already exists"),
+            "expected wrapped error lines to mention 'already exists', got: {err_lines:?}"
+        );
+
+        // 5. Verify all remaining disc_mastering action response shapes format to labeled lines with zero `{`.
+        for (sample_resp, prefix) in [
+            (
+                serde_json::json!({
+                    "action": "author_cdda",
+                    "verified": true,
+                    "album_title": "Acoustic Session",
+                    "album_performer": "Studio Quartet",
+                    "total_frames": 300,
+                    "total_bytes": 705_600,
+                    "duration_ms": 4000,
+                    "cue_path": "/tmp/session.cue",
+                    "bin_path": "/tmp/session.bin",
+                    "cdt_path": "/tmp/session.cdt",
+                    "bin_sha256": "0123456789abcdef",
+                    "tracks": [{"track": 1, "title": "Opening", "index01": "00:02:00", "frame_count": 150, "byte_len": 352_800}]
+                }),
+                "Audio CD-DA mastering: verified",
+            ),
+            (
+                serde_json::json!({
+                    "action": "author_mp3_cd",
+                    "verified": true,
+                    "album_title": "Road Mix",
+                    "album_performer": "Ensemble",
+                    "bitrate_kbps": 192,
+                    "track_count": 1,
+                    "total_bytes": 48_000,
+                    "duration_ms": 2000,
+                    "playlist_written": true,
+                    "output": "/tmp/road_mix.iso",
+                    "tracks": [{"track": 1, "disc_path": "01_Opening.mp3", "bitrate_kbps": 192, "sample_rate": 44100, "frame_count": 76}]
+                }),
+                "MP3 CD authoring: verified",
+            ),
+            (
+                serde_json::json!({
+                    "action": "author_dvd",
+                    "verified": true,
+                    "volume_label": "FEATURE_DVD",
+                    "menu_title": "Feature Presentation",
+                    "width": 720,
+                    "height": 480,
+                    "aspect": "16:9",
+                    "audio_coding": "LPCM",
+                    "duration_ms": 5000,
+                    "total_vob_sectors": 64,
+                    "output": "/tmp/feature_dvd",
+                    "chapters": [{"chapter": 1, "title": "Intro", "start_ms": 0, "first_sector": 0, "last_sector": 63}]
+                }),
+                "DVD-Video authoring: verified",
+            ),
+            (
+                serde_json::json!({
+                    "action": "author_bdmv",
+                    "verified": true,
+                    "volume_label": "FEATURE_BD",
+                    "disc_title": "High Definition Disc",
+                    "video_coding": "H.264",
+                    "audio_coding": "LPCM",
+                    "duration_ms": 5000,
+                    "m2ts_packet_count": 128,
+                    "m2ts_bytes": 24_576,
+                    "output": "/tmp/feature_bd",
+                    "chapters": [{"chapter": 1, "title": "Scene 1", "start_ms": 0, "source_packet": 0}]
+                }),
+                "Blu-ray BDMV authoring: verified",
+            ),
+            (
+                serde_json::json!({
+                    "action": "burn_disc",
+                    "verified": true,
+                    "device": "/dev/sr0",
+                    "profile": "DVD-R",
+                    "start_lba": 0,
+                    "sectors_written": 512,
+                    "bytes_written": 1_048_576,
+                    "finalized": true,
+                    "image_sha256": "abcdef0123456789"
+                }),
+                "Optical burn (data/video disc): verified",
+            ),
+        ] {
+            let (lines, tab) =
+                operation_result_lines("disc_mastering", Some(&sample_resp), "").unwrap();
+            assert_eq!(tab, "Details");
+            assert_labeled_no_braces(&lines, prefix);
+        }
     }
 }

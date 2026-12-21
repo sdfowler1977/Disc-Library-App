@@ -3310,3 +3310,560 @@ fn author_mp3_cd_rejects_spoofed_extensions_and_path_traversal_on_cli_and_rpc() 
     }));
     assert!(overwrite_err.contains("already exists"), "{overwrite_err}");
 }
+
+// ---------------------------------------------------------------------------
+// Regression: Never overwrite pre-existing outputs, `.cue`/`.bin`/`.cdt`
+// siblings, dangling symlinks, or own sources (including symlinks & hardlinks)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disc_mastering_refuses_overwriting_existing_outputs_siblings_dangling_symlinks_and_sources() {
+    let s = Scratch::new("no-overwrite-or-self-clobber");
+    let data = s.dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let rpc = RpcServer::start(&data);
+
+    let src_file = s.dir.join("payload.txt");
+    let src_bytes = b"PRECIOUS SOURCE FILE DO NOT CLOBBER\n";
+    fs::write(&src_file, src_bytes).unwrap();
+
+    let wav = s.dir.join("tone.wav");
+    write_tone_wav(&wav, 44_100, 2, 440.0, 250);
+    let wav_bytes = fs::read(&wav).unwrap();
+
+    // --- 1. `master_iso`: refuse existing file, dangling symlink, output==source, symlink/hardlink to source, and output inside source dir ---
+    let existing_iso = s.dir.join("existing_archive.iso");
+    let sentinel_iso = b"EXISTING ISO BYTES MUST STAY UNTOUCHED\n";
+    fs::write(&existing_iso, sentinel_iso).unwrap();
+
+    let cli_iso_over = bin_cmd(&data)
+        .args([
+            "--disc-mastering",
+            "master_iso",
+            &json!({"source": src_file, "output": existing_iso}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_iso_over.status.success(), "CLI master_iso overwrote existing .iso");
+    assert_eq!(fs::read(&existing_iso).unwrap(), sentinel_iso);
+
+    let rpc_iso_over = rpc.call_disc_mastering_err(json!({
+        "action": "master_iso",
+        "source": src_file,
+        "output": existing_iso
+    }));
+    assert!(rpc_iso_over.contains("already exists"), "{rpc_iso_over}");
+    assert_eq!(fs::read(&existing_iso).unwrap(), sentinel_iso);
+
+    // Source itself named `.iso` (`output == source`).
+    let self_src_iso = s.dir.join("self_source.iso");
+    fs::write(&self_src_iso, src_bytes).unwrap();
+    let self_err = rpc.call_disc_mastering_err(json!({
+        "action": "master_iso",
+        "source": self_src_iso,
+        "output": self_src_iso
+    }));
+    assert!(
+        self_err.contains("source") || self_err.contains("already exists"),
+        "{self_err}"
+    );
+    assert_eq!(fs::read(&self_src_iso).unwrap(), src_bytes);
+
+    // Hardlink between output `.iso` and source!
+    let hardlink_iso = s.dir.join("hardlinked_to_source.iso");
+    fs::hard_link(&src_file, &hardlink_iso).unwrap();
+    let hl_err = rpc.call_disc_mastering_err(json!({
+        "action": "master_iso",
+        "source": src_file,
+        "output": hardlink_iso
+    }));
+    assert!(
+        hl_err.contains("source") || hl_err.contains("already exists"),
+        "{hl_err}"
+    );
+    assert_eq!(fs::read(&src_file).unwrap(), src_bytes);
+    assert_eq!(fs::read(&hardlink_iso).unwrap(), src_bytes);
+
+    // Output inside source directory!
+    let src_tree = s.dir.join("source_tree");
+    fs::create_dir_all(&src_tree).unwrap();
+    fs::write(src_tree.join("doc.txt"), src_bytes).unwrap();
+    let nested_iso = src_tree.join("nested_inside_source.iso");
+    let nested_err = rpc.call_disc_mastering_err(json!({
+        "action": "master_iso",
+        "source": src_tree,
+        "output": nested_iso
+    }));
+    assert!(nested_err.contains("source"), "{nested_err}");
+    assert!(!nested_iso.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Dangling symlink at `master_iso` output path!
+        let missing_target = s.dir.join("never_create_this_iso_target.dat");
+        let dangling_iso = s.dir.join("dangling_out.iso");
+        symlink(&missing_target, &dangling_iso).unwrap();
+        let dang_err = rpc.call_disc_mastering_err(json!({
+            "action": "master_iso",
+            "source": src_file,
+            "output": dangling_iso
+        }));
+        assert!(dang_err.contains("already exists"), "{dang_err}");
+        assert!(
+            fs::symlink_metadata(&dangling_iso).unwrap().file_type().is_symlink(),
+            "dangling symlink at output must remain untouched"
+        );
+        assert!(!missing_target.exists(), "dangling symlink target must not be created");
+
+        // Valid symlink pointing to source!
+        let sym_to_src_iso = s.dir.join("symlink_to_source.iso");
+        symlink(&src_file, &sym_to_src_iso).unwrap();
+        let sym_err = rpc.call_disc_mastering_err(json!({
+            "action": "master_iso",
+            "source": src_file,
+            "output": sym_to_src_iso
+        }));
+        assert!(
+            sym_err.contains("source") || sym_err.contains("already exists"),
+            "{sym_err}"
+        );
+        assert_eq!(fs::read(&src_file).unwrap(), src_bytes);
+
+        // `append_session`: refuse appending own ISO via direct path, symlink, or hardlink!
+        let base_iso = s.dir.join("session_base.iso");
+        let ok = rpc.call_disc_mastering(json!({
+            "action": "master_iso",
+            "source": src_file,
+            "output": base_iso,
+            "finalize_disc": false
+        }));
+        assert_eq!(ok["verified"], true);
+        let base_iso_bytes = fs::read(&base_iso).unwrap();
+        let sym_base = s.dir.join("alias_of_base.dat");
+        symlink(&base_iso, &sym_base).unwrap();
+        let hard_base = s.dir.join("hard_of_base.dat");
+        fs::hard_link(&base_iso, &hard_base).unwrap();
+        for alias in [&base_iso, &sym_base, &hard_base] {
+            let app_err = rpc.call_disc_mastering_err(json!({
+                "action": "append_session",
+                "image": base_iso,
+                "source": alias
+            }));
+            assert!(app_err.contains("source"), "append_session must reject self-alias: {app_err}");
+            assert_eq!(fs::read(&base_iso).unwrap(), base_iso_bytes);
+        }
+    }
+
+    // --- 2. `author_cdda`: refuse existing `.cue`, `.bin`, or `.cdt` siblings, dangling symlinks, and source collisions ---
+    // 2a. Pre-existing `.cue`
+    let c1 = s.dir.join("album_c1.cue");
+    fs::write(&c1, b"EXISTING CUE\n").unwrap();
+    let e_c1 = rpc.call_disc_mastering_err(json!({
+        "action": "author_cdda",
+        "source": wav,
+        "output": c1
+    }));
+    assert!(e_c1.contains("already exists"), "{e_c1}");
+    assert_eq!(fs::read(&c1).unwrap(), b"EXISTING CUE\n");
+    assert!(!c1.with_extension("bin").exists());
+    assert!(!c1.with_extension("cdt").exists());
+
+    // 2b. Pre-existing `.bin` sibling (when `.cue` does NOT exist!)
+    let c2 = s.dir.join("album_c2.cue");
+    let b2 = c2.with_extension("bin");
+    fs::write(&b2, b"EXISTING BIN SIBLING\n").unwrap();
+    let cli_b2 = bin_cmd(&data)
+        .args([
+            "--disc-mastering",
+            "author_cdda",
+            &json!({"source": wav, "output": c2}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_b2.status.success(), "CLI author_cdda overwrote existing .bin sibling");
+    assert_eq!(fs::read(&b2).unwrap(), b"EXISTING BIN SIBLING\n");
+    assert!(!c2.exists());
+    assert!(!c2.with_extension("cdt").exists());
+
+    // 2c. Pre-existing `.cdt` sibling (both `write_cdtext_binary: true` AND `false`!)
+    for write_cdt in [true, false] {
+        let c3 = s.dir.join(format!("album_c3_{write_cdt}.cue"));
+        let cdt3 = c3.with_extension("cdt");
+        fs::write(&cdt3, b"EXISTING CDT SIBLING\n").unwrap();
+        let e_cdt3 = rpc.call_disc_mastering_err(json!({
+            "action": "author_cdda",
+            "source": wav,
+            "output": c3,
+            "write_cdtext_binary": write_cdt
+        }));
+        assert!(e_cdt3.contains("already exists"), "{e_cdt3}");
+        assert_eq!(fs::read(&cdt3).unwrap(), b"EXISTING CDT SIBLING\n");
+        assert!(!c3.exists());
+        assert!(!c3.with_extension("bin").exists());
+    }
+
+    // 2d. Source collision on `.bin` sibling (source named `collide.bin` with `output: collide.cue`, plus hardlink!)
+    let collide_cue = s.dir.join("collide.cue");
+    let collide_bin_src = collide_cue.with_extension("bin");
+    fs::write(&collide_bin_src, &wav_bytes).unwrap();
+    let e_col = rpc.call_disc_mastering_err(json!({
+        "action": "author_cdda",
+        "source": collide_bin_src,
+        "output": collide_cue
+    }));
+    assert!(
+        e_col.contains("source") || e_col.contains("already exists"),
+        "{e_col}"
+    );
+    assert_eq!(fs::read(&collide_bin_src).unwrap(), wav_bytes);
+    assert!(!collide_cue.exists());
+
+    let hl_cue = s.dir.join("hardlink_sib.cue");
+    let hl_bin = hl_cue.with_extension("bin");
+    fs::hard_link(&wav, &hl_bin).unwrap();
+    let e_hl_cdda = rpc.call_disc_mastering_err(json!({
+        "action": "author_cdda",
+        "source": wav,
+        "output": hl_cue
+    }));
+    assert!(
+        e_hl_cdda.contains("source") || e_hl_cdda.contains("already exists"),
+        "{e_hl_cdda}"
+    );
+    assert_eq!(fs::read(&wav).unwrap(), wav_bytes);
+    assert!(!hl_cue.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Dangling symlinks on `.cue`, `.bin`, and `.cdt` siblings!
+        for ext in ["cue", "bin", "cdt"] {
+            let base_cue = s.dir.join(format!("dang_sib_{ext}.cue"));
+            let sib = base_cue.with_extension(ext);
+            let phantom = s.dir.join(format!("phantom_target_{ext}.dat"));
+            symlink(&phantom, &sib).unwrap();
+            let err = rpc.call_disc_mastering_err(json!({
+                "action": "author_cdda",
+                "source": wav,
+                "output": base_cue,
+                "write_cdtext_binary": false
+            }));
+            assert!(err.contains("already exists"), "ext={ext}: {err}");
+            assert!(fs::symlink_metadata(&sib).unwrap().file_type().is_symlink());
+            assert!(!phantom.exists());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: R5 strict whole-stream MP3 frame validation in `author_cdda`
+// and DVD / Blu-ray `source_audio` rejects 200,000 random bytes (`garbage.mp3`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_mp3_stream_validation_rejects_spoofed_garbage_mp3_in_cdda_and_dvd() {
+    let s = Scratch::new("strict-mp3-antispoof");
+    let data = s.dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let rpc = RpcServer::start(&data);
+
+    // 1. 200,000 deterministic pseudo-random bytes named `garbage.mp3`
+    //    (contains accidental 0xFF 0xEx false syncwords that lenient scanners used to accept!).
+    let garbage_mp3 = s.dir.join("garbage.mp3");
+    let mut prng_state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut garbage = vec![0u8; 200_000];
+    for b in &mut garbage {
+        prng_state ^= prng_state << 13;
+        prng_state ^= prng_state >> 7;
+        prng_state ^= prng_state << 17;
+        *b = (prng_state & 0xFF) as u8;
+    }
+    // Also inject a plausible 4-byte MPEG-1 Layer III header at byte 0 followed by random bytes
+    // in a second spoof file `leading_header_garbage.mp3`.
+    let mut header_plus_garbage = garbage.clone();
+    header_plus_garbage[0..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0x00]); // 192 kbps 44.1 kHz
+    let header_garbage_mp3 = s.dir.join("leading_header_garbage.mp3");
+
+    // Also test a WAV file spoofed with `.mp3` extension!
+    let spoofed_wav_mp3 = s.dir.join("spoofed_wav.mp3");
+    write_tone_wav(&spoofed_wav_mp3, 44_100, 2, 440.0, 200);
+
+    fs::write(&garbage_mp3, &garbage).unwrap();
+    fs::write(&header_garbage_mp3, &header_plus_garbage).unwrap();
+
+    let valid_video = s.dir.join("clip.m2v");
+    write_mpeg2_sample(&valid_video);
+
+    for bad_mp3 in [&garbage_mp3, &header_garbage_mp3, &spoofed_wav_mp3] {
+        // Direct decoder APIs must reject!
+        assert!(
+            disc_library::disc_mastering::cdda::decode_audio_file(bad_mp3).is_err(),
+            "decode_audio_file accepted {}",
+            bad_mp3.display()
+        );
+        assert!(
+            decode_mp3_bytes(&fs::read(bad_mp3).unwrap(), bad_mp3).is_err(),
+            "decode_mp3_bytes accepted {}",
+            bad_mp3.display()
+        );
+
+        // `author_cdda` on CLI & RPC must reject and leave zero files or parent folders!
+        let nested_parent = s.dir.join("never_keep_parent");
+        let bad_cue = nested_parent.join("bad_cdda.cue");
+        let cli_cdda = bin_cmd(&data)
+            .args([
+                "--disc-mastering",
+                "author_cdda",
+                &json!({"source": bad_mp3, "output": bad_cue}).to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !cli_cdda.status.success(),
+            "CLI author_cdda accepted spoofed {}",
+            bad_mp3.display()
+        );
+        assert!(!bad_cue.exists());
+        assert!(!bad_cue.with_extension("bin").exists());
+        assert!(!nested_parent.exists());
+
+        let rpc_cdda_err = rpc.call_disc_mastering_err(json!({
+            "action": "author_cdda",
+            "source": bad_mp3,
+            "output": bad_cue
+        }));
+        assert!(rpc_cdda_err.contains("MP3"), "unexpected error: {rpc_cdda_err}");
+        assert!(!nested_parent.exists());
+
+        // `author_dvd` `source_audio` on CLI & RPC must reject and leave zero output directories!
+        let bad_dvd_dir = s.dir.join("bad_dvd_out");
+        let cli_dvd = bin_cmd(&data)
+            .args([
+                "--disc-mastering",
+                "author_dvd",
+                &json!({
+                    "source": valid_video,
+                    "source_audio": bad_mp3,
+                    "output": bad_dvd_dir
+                })
+                .to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !cli_dvd.status.success(),
+            "CLI author_dvd accepted spoofed source_audio {}",
+            bad_mp3.display()
+        );
+        assert!(!bad_dvd_dir.exists());
+
+        let rpc_dvd_err = rpc.call_disc_mastering_err(json!({
+            "action": "author_dvd",
+            "source": valid_video,
+            "source_audio": bad_mp3,
+            "output": bad_dvd_dir
+        }));
+        assert!(rpc_dvd_err.contains("MP3"), "unexpected DVD error: {rpc_dvd_err}");
+        assert!(!bad_dvd_dir.exists());
+    }
+
+    // Genuine valid MP3 continues to succeed in both `author_cdda` and `author_dvd` `source_audio`!
+    let clean_wav = s.dir.join("clean_440.wav");
+    write_tone_wav(&clean_wav, 44_100, 2, 440.0, 300);
+    let pcm = disc_library::disc_mastering::cdda::decode_audio_file(&clean_wav).unwrap();
+    let stereo = disc_library::disc_mastering::cdda::resample_to_stereo(&pcm, 44_100);
+    let (valid_mp3_bytes, _, _) = encode_stereo_44k1_to_mp3(&stereo, 192).unwrap();
+    let valid_mp3 = s.dir.join("genuine.mp3");
+    fs::write(&valid_mp3, &valid_mp3_bytes).unwrap();
+
+    let good_cue = s.dir.join("good_mp3_cdda.cue");
+    let cdda_ok = rpc.call_disc_mastering(json!({
+        "action": "author_cdda",
+        "source": valid_mp3,
+        "output": good_cue
+    }));
+    assert_eq!(cdda_ok["verified"], true);
+
+    let good_dvd = s.dir.join("good_mp3_dvd");
+    let dvd_ok = rpc.call_disc_mastering(json!({
+        "action": "author_dvd",
+        "source": valid_video,
+        "source_audio": valid_mp3,
+        "output": good_dvd
+    }));
+    assert_eq!(dvd_ok["verified"], true);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: Third-party encoder tags (`Lavc60.31`, `LAME3.100`, `Lavf...`)
+// in Xing/Info frames and ancillary padding are stripped on MP3 CD passthrough
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
+    let s = Scratch::new("mp3-cd-strip-encoder-tags");
+    let data = s.dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let rpc = RpcServer::start(&data);
+
+    let wav = s.dir.join("src_440.wav");
+    write_tone_wav(&wav, 44_100, 2, 440.0, 450);
+    let pcm = disc_library::disc_mastering::cdda::decode_audio_file(&wav).unwrap();
+    let stereo = disc_library::disc_mastering::cdda::resample_to_stereo(&pcm, 44_100);
+    let (audio_frames, _, audio_fc) = encode_stereo_44k1_to_mp3(&stereo, 192).unwrap();
+
+    // 1. Deterministic pure-Rust MP3 fixture containing:
+    //    - Leading ID3v2.3 `TSSE` frame with `Lavf60.16.100`
+    //    - MPEG-1 Layer III 192 kbps 44.1 kHz stereo `Xing` Frame 0 (626 bytes) with `Lavc60.31`
+    //      at the exact 36-byte LAME/Lavc Info Tag offset (4 + 32 + 8 + 4 + 4 + 100 + 4 = 156)
+    //    - Trailing silence audio frame carrying `LAME3.100UUUUUUUUUUUU` in unused ancillary bytes!
+    let lavc_tag = concat!("Lavc", "60.31");
+    let lavf_tag = concat!("Lavf", "60.16.100");
+    let lame_tag = concat!("LAME", "3.100");
+
+    let mut tagged_mp3 = Vec::new();
+    // ID3v2.3 TSSE frame
+    let mut tsse_payload = vec![0x00];
+    tsse_payload.extend_from_slice(lavf_tag.as_bytes());
+    let mut id3_body = Vec::new();
+    id3_body.extend_from_slice(b"TSSE");
+    id3_body.extend_from_slice(&(tsse_payload.len() as u32).to_be_bytes());
+    id3_body.extend_from_slice(&[0x00, 0x00]);
+    id3_body.extend_from_slice(&tsse_payload);
+    let sz = id3_body.len() as u32;
+    tagged_mp3.extend_from_slice(b"ID3\x03\x00\x00");
+    tagged_mp3.extend_from_slice(&[
+        ((sz >> 21) & 0x7F) as u8,
+        ((sz >> 14) & 0x7F) as u8,
+        ((sz >> 7) & 0x7F) as u8,
+        (sz & 0x7F) as u8,
+    ]);
+    tagged_mp3.extend_from_slice(&id3_body);
+
+    // Frame 0: MPEG-1 Layer III 192 kbps 44.1 kHz stereo (frame_len = 626, header = FF FB B0 00)
+    let xing_frame_len = (144_000 * 192) / 44_100;
+    assert_eq!(xing_frame_len, 626);
+    let mut xing_frame = vec![0u8; xing_frame_len];
+    xing_frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0x00]);
+    let xoff = 4 + 32; // stereo MPEG-1 side_info = 32 bytes
+    xing_frame[xoff..xoff + 4].copy_from_slice(b"Xing");
+    xing_frame[xoff + 4..xoff + 8].copy_from_slice(&0x0000_000Fu32.to_be_bytes());
+    xing_frame[xoff + 8..xoff + 12].copy_from_slice(&(audio_fc + 1).to_be_bytes());
+    xing_frame[xoff + 12..xoff + 16]
+        .copy_from_slice(&((audio_frames.len() + xing_frame_len * 2) as u32).to_be_bytes());
+    for i in 0..100usize {
+        xing_frame[xoff + 16 + i] = ((i * 255) / 100) as u8;
+    }
+    xing_frame[xoff + 116..xoff + 120].copy_from_slice(&78u32.to_be_bytes());
+    let tag_off = xoff + 120; // offset 156
+    xing_frame[tag_off..tag_off + lavc_tag.len()].copy_from_slice(lavc_tag.as_bytes());
+    tagged_mp3.extend_from_slice(&xing_frame);
+
+    // Real encoded audio frames
+    tagged_mp3.extend_from_slice(&audio_frames);
+
+    // Final valid 192 kbps frame with 0 part2_3_length (all main_data is unused ancillary padding)
+    // carrying `LAME3.100UUUUUUUUUUUU`!
+    let mut anc_frame = vec![0u8; xing_frame_len];
+    anc_frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0x00]);
+    anc_frame[36..36 + lame_tag.len()].copy_from_slice(lame_tag.as_bytes());
+    anc_frame[36 + lame_tag.len()..36 + lame_tag.len() + 32].fill(b'U');
+    tagged_mp3.extend_from_slice(&anc_frame);
+
+    // Sanity check: our synthetic tagged MP3 has valid MP3 frames AND contains all 3 third-party tags!
+    assert!(verify_mp3_bytes(&tagged_mp3).is_ok());
+    assert!(tagged_mp3.windows(lavc_tag.len()).any(|w| w == lavc_tag.as_bytes()));
+    assert!(tagged_mp3.windows(lavf_tag.len()).any(|w| w == lavf_tag.as_bytes()));
+    assert!(tagged_mp3.windows(lame_tag.len()).any(|w| w == lame_tag.as_bytes()));
+
+    let synth_tagged_path = s.dir.join("synthetic_lavc_xing.mp3");
+    fs::write(&synth_tagged_path, &tagged_mp3).unwrap();
+
+    let mut tracks = vec![json!({
+        "source": synth_tagged_path,
+        "title": "Clean Passthrough One",
+        "performer": "Clean Ensemble"
+    })];
+
+    // 2. Also include a real `ffmpeg -c:a libmp3lame` VBR MP3 when available on host!
+    if has_tool("ffmpeg", "-version") && has_ffmpeg_encoder("libmp3lame") {
+        let ff_mp3 = s.dir.join("ffmpeg_lavc_real.mp3");
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                wav.to_str().unwrap(),
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "2",
+                ff_mp3.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let raw_ff = fs::read(&ff_mp3).unwrap();
+        assert!(
+            raw_ff.windows(4).any(|w| w == b"Lavc" || w == b"LAME"),
+            "expected ffmpeg MP3 input to carry Lavc/LAME encoder tag before passthrough"
+        );
+        tracks.push(json!({
+            "source": ff_mp3,
+            "title": "Clean Passthrough Two",
+            "performer": "Clean Ensemble"
+        }));
+    }
+
+    let out_iso = s.dir.join("clean_passthrough.iso");
+    let out_dir = s.dir.join("clean_passthrough_dir");
+    let res = rpc.call_disc_mastering(json!({
+        "action": "author_mp3_cd",
+        "album_title": "Sanitized Collection",
+        "album_performer": "Clean Ensemble",
+        "output": out_dir,
+        "iso_output": out_iso,
+        "tracks": tracks
+    }));
+    assert_eq!(res["verified"], true, "{res}");
+
+    let iso_bytes = fs::read(&out_iso).unwrap();
+    for forbidden in [b"Lavc".as_slice(), b"lavc", b"Lavf", b"lavf", b"LAME", b"lame"] {
+        assert!(
+            !iso_bytes.windows(forbidden.len()).any(|w| w == forbidden),
+            "Authored MP3 CD ISO still contains third-party encoder tag {:?}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+
+    for tr in res["tracks"].as_array().unwrap() {
+        assert_eq!(tr["source_kind"], "verified_mp3");
+        let disc_rel = tr["disc_path"].as_str().unwrap();
+        let mp3_out = fs::read(out_dir.join(disc_rel)).unwrap();
+        for forbidden in [b"Lavc".as_slice(), b"lavc", b"Lavf", b"lavf", b"LAME", b"lame"] {
+            assert!(
+                !mp3_out.windows(forbidden.len()).any(|w| w == forbidden),
+                "Authored MP3 track {disc_rel} still contains {:?}",
+                String::from_utf8_lossy(forbidden)
+            );
+        }
+        let (fc, sr, _, _, clean) = verify_mp3_bytes(&mp3_out).expect("valid MP3 frames after scrub");
+        assert!(fc >= audio_fc && sr == 44_100);
+        // Confirm Xing header magic & seek TOC remain intact on Track 1 while tag bytes are zeroed!
+        if disc_rel.starts_with("01_") {
+            assert_eq!(&clean[36..40], b"Xing");
+            assert_eq!(&clean[156..165], &[0u8; 9]);
+        }
+        let dec = decode_mp3_bytes(&mp3_out, Path::new(disc_rel)).expect("decode scrubbed MP3");
+        let dec_l: Vec<f32> = dec.samples.iter().step_by(2).copied().collect();
+        let dom_hz = dominant_freq_hz(&dec_l, 44_100, 380, 500);
+        assert!(
+            (dom_hz - 440.0).abs() <= 5.0,
+            "Scrubbed MP3 track {disc_rel} lost audio pitch: {dom_hz} Hz"
+        );
+    }
+}

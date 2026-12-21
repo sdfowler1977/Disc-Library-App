@@ -8,8 +8,8 @@
 
 use super::aac_dec::{decode_mp4_media, DecodedMp4Audio, DecodedMp4VideoFrame};
 use super::cdda::{
-    decode_audio_file, resample_to_stereo, validate_directory_output_path, validate_new_iso_path,
-    AtomicDirStager, DecodedPcm,
+    decode_audio_file, reject_output_source_collision, resample_to_stereo,
+    validate_directory_output_path, validate_new_iso_path, AtomicDirStager, DecodedPcm,
 };
 use super::iso_udf::{
     sha256_file, verify_iso_image, write_iso_image, DiscFilesystem, ImageInputEntry, ImagePayload,
@@ -1057,10 +1057,23 @@ fn prepare_audio_source(path: &Path) -> Result<(DvdAudioCoding, Vec<u8>, u8), St
     if bytes.is_empty() {
         return Err(format!("Audio source {} is empty", path.display()));
     }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "mp3" {
+        let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&bytes)
+            .map_err(|e| format!("Invalid DVD MP3 audio source {}: {e}", path.display()))?;
+        let pcm = super::mp3_dec::decode_mp3_bytes(clean_frames, path)
+            .map_err(|e| format!("Unsupported DVD MP3 audio source {} ({e})", path.display()))?;
+        return pcm_to_dvd_lpcm_be16(&pcm);
+    }
     if bytes.len() >= 8 && bytes[0] == 0x0B && bytes[1] == 0x77 {
         let frames = ac3::split_syncframes(&bytes).frames;
-        if frames.is_empty() {
-            return Err(format!("AC-3 audio {} contains no valid syncframes", path.display()));
+        let synced_bytes: usize = frames.iter().map(Vec::len).sum();
+        if frames.is_empty() || synced_bytes != bytes.len() {
+            return Err(format!("AC-3 audio {} contains invalid or truncated syncframes", path.display()));
         }
         return Ok((DvdAudioCoding::Ac3, bytes, 2));
     }
@@ -2612,7 +2625,15 @@ pub fn author_dvd_video(
     on_progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<DvdAuthorReceipt, String> {
     validate_directory_output_path(output_dir, "author_dvd")?;
+    reject_output_source_collision(output_dir, &spec.source_video, "Output path")?;
+    if let Some(ref aud) = spec.source_audio {
+        reject_output_source_collision(output_dir, aud, "Output path")?;
+    }
     if let Some(ref iso_path) = spec.iso_output {
+        reject_output_source_collision(iso_path, &spec.source_video, "iso_output")?;
+        if let Some(ref aud) = spec.source_audio {
+            reject_output_source_collision(iso_path, aud, "iso_output")?;
+        }
         validate_new_iso_path(iso_path, "iso_output")?;
         if iso_path == output_dir {
             return Err("iso_output must differ from the DVD VIDEO_TS output directory".to_owned());

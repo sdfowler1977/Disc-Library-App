@@ -10,16 +10,186 @@
 //! atomically via staged temporary files.
 
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// RAII cleanup guard that deletes staged temp files unless `.commit()` succeeds.
+/// Return `true` if `path` already exists on disk (including a dangling symlink).
+pub(crate) fn path_exists_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok() || path.exists()
+}
+
+/// Refuse overwriting any pre-existing file, directory, valid symlink, or dangling symlink.
+pub(crate) fn reject_existing_output_path(path: &Path, label: &str) -> Result<(), String> {
+    if path_exists_or_symlink(path) {
+        return Err(format!(
+            "{label} {} already exists; refusing to overwrite existing path",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Normalize a possibly non-existent path by making it absolute, collapsing `.`/`..`,
+/// and canonicalizing its deepest existing ancestor directory.
+fn normalize_with_canonical_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = clean.as_path();
+    loop {
+        if fs::symlink_metadata(cur).is_ok() {
+            if let Ok(canon) = fs::canonicalize(cur) {
+                let mut out = canon;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return out;
+            }
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    clean
+}
+
+fn candidate_resolved_paths(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![normalize_with_canonical_ancestor(path)];
+    if let Ok(canon) = fs::canonicalize(path) {
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    // Follow up to 8 symlink hops manually so dangling symlinks resolve to their target path too.
+    let mut cur = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(target) = fs::read_link(&cur) else {
+            break;
+        };
+        let next = if target.is_absolute() {
+            target
+        } else {
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(target),
+                _ => target,
+            }
+        };
+        let norm = normalize_with_canonical_ancestor(&next);
+        if out.contains(&norm) {
+            break;
+        }
+        out.push(norm);
+        cur = next;
+    }
+    out
+}
+
+/// Refuse when `output` matches, aliases (via symlink or hardlink), or overlaps `source`.
+pub(crate) fn reject_output_source_collision(
+    output: &Path,
+    source: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let same_id = disc_os_ffi::optical_burn::same_file_identity(output, source);
+    let out_candidates = candidate_resolved_paths(output);
+    let src_candidates = candidate_resolved_paths(source);
+    let same_resolved = out_candidates
+        .iter()
+        .any(|oc| src_candidates.iter().any(|sc| oc == sc));
+    let src_is_dir = fs::metadata(source).is_ok_and(|m| m.is_dir());
+    let nested_inside_source_dir = src_is_dir
+        && out_candidates
+            .iter()
+            .any(|oc| src_candidates.iter().any(|sc| oc.starts_with(sc)));
+    let source_inside_output = src_candidates.iter().any(|sc| {
+        out_candidates
+            .iter()
+            .any(|oc| sc != oc && sc.starts_with(oc))
+    });
+
+    if same_id || same_resolved || nested_inside_source_dir || source_inside_output {
+        if path_exists_or_symlink(output) {
+            return Err(format!(
+                "{label} {} matches source {} and already exists; refusing to overwrite source or existing path",
+                output.display(),
+                source.display()
+            ));
+        }
+        return Err(format!(
+            "{label} {} collides with source {}; refusing to overwrite source",
+            output.display(),
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Create any missing ancestor directories for `parent`, returning the newly created
+/// directories in bottom-up order so an aborted operation can remove them cleanly.
+pub(crate) fn create_missing_parent_dirs(parent: &Path) -> Result<Vec<PathBuf>, String> {
+    if parent.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing_ancestors = Vec::new();
+    let mut cur = parent;
+    while !cur.as_os_str().is_empty() && !path_exists_or_symlink(cur) {
+        missing_ancestors.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    let mut created = Vec::new();
+    for anc in missing_ancestors.into_iter().rev() {
+        if let Err(e) = fs::create_dir(&anc) {
+            for p in created.iter().rev() {
+                let _ = fs::remove_dir(p);
+            }
+            return Err(format!(
+                "Cannot create parent directory {}: {e}",
+                anc.display()
+            ));
+        }
+        created.push(anc);
+    }
+    created.reverse();
+    Ok(created)
+}
+
+/// RAII cleanup guard that deletes staged temp files (and newly created empty parent directories)
+/// unless `.commit()` succeeds without overwriting any existing output or sibling file.
 pub(crate) struct AtomicFileStager {
     staged: Vec<(PathBuf, PathBuf)>,
+    guarded_siblings: Vec<PathBuf>,
+    created_parents: Vec<PathBuf>,
     committed: bool,
 }
 
@@ -27,11 +197,28 @@ impl AtomicFileStager {
     pub(crate) fn new() -> Self {
         Self {
             staged: Vec::new(),
+            guarded_siblings: Vec::new(),
+            created_parents: Vec::new(),
             committed: false,
         }
     }
 
-    pub(crate) fn stage(&mut self, final_path: PathBuf) -> PathBuf {
+    pub(crate) fn guard_sibling(&mut self, path: PathBuf) -> Result<(), String> {
+        reject_existing_output_path(&path, "Output path")?;
+        if !self.guarded_siblings.contains(&path) {
+            self.guarded_siblings.push(path);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_parent_dir(&mut self, parent: &Path) -> Result<(), String> {
+        let mut created = create_missing_parent_dirs(parent)?;
+        self.created_parents.append(&mut created);
+        Ok(())
+    }
+
+    pub(crate) fn stage(&mut self, final_path: PathBuf) -> Result<PathBuf, String> {
+        reject_existing_output_path(&final_path, "Output path")?;
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let file_name = final_path
@@ -43,22 +230,40 @@ impl AtomicFileStager {
             Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
             _ => PathBuf::from(tmp_name),
         };
+        reject_existing_output_path(&tmp_path, "Staging path")?;
         self.staged.push((tmp_path.clone(), final_path));
-        tmp_path
+        Ok(tmp_path)
     }
 
     pub(crate) fn commit(mut self) -> Result<(), String> {
+        for sib in &self.guarded_siblings {
+            reject_existing_output_path(sib, "Output path")?;
+        }
+        for (_, dst) in &self.staged {
+            reject_existing_output_path(dst, "Output path")?;
+        }
+        let mut moved: Vec<PathBuf> = Vec::with_capacity(self.staged.len());
         for (tmp, dst) in &self.staged {
-            if cfg!(windows) && dst.exists() {
-                let _ = fs::remove_file(dst);
+            if path_exists_or_symlink(dst) {
+                for created_dst in moved.iter().rev() {
+                    let _ = fs::remove_file(created_dst);
+                }
+                return Err(format!(
+                    "Output path {} already exists; refusing to overwrite existing path",
+                    dst.display()
+                ));
             }
-            fs::rename(tmp, dst).map_err(|e| {
-                format!(
+            if let Err(e) = fs::rename(tmp, dst) {
+                for created_dst in moved.iter().rev() {
+                    let _ = fs::remove_file(created_dst);
+                }
+                return Err(format!(
                     "Atomic commit rename {} -> {} failed: {e}",
                     tmp.display(),
                     dst.display()
-                )
-            })?;
+                ));
+            }
+            moved.push(dst.clone());
         }
         self.committed = true;
         Ok(())
@@ -70,6 +275,9 @@ impl Drop for AtomicFileStager {
         if !self.committed {
             for (tmp, _) in &self.staged {
                 let _ = fs::remove_file(tmp);
+            }
+            for p in &self.created_parents {
+                let _ = fs::remove_dir(p);
             }
         }
     }
@@ -369,6 +577,11 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedPcm, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if ext == "mp3" {
+        let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&bytes)
+            .map_err(|e| format!("Invalid MP3 audio input {}: {e}", path.display()))?;
+        return super::mp3_dec::decode_mp3_bytes(clean_frames, path);
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return decode_wav_bytes(&bytes, path);
     }
@@ -376,8 +589,10 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedPcm, String> {
     if (stripped.len() >= 4 && &stripped[0..4] == b"fLaC") || ext == "flac" {
         return super::flac::decode_flac_bytes(&bytes, path);
     }
-    if ext == "mp3" || super::mp3_dec::looks_like_mp3_bytes(&bytes) {
-        return super::mp3_dec::decode_mp3_bytes(&bytes, path);
+    if super::mp3_dec::looks_like_mp3_bytes(&bytes) {
+        let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&bytes)
+            .map_err(|e| format!("Invalid MP3 audio input {}: {e}", path.display()))?;
+        return super::mp3_dec::decode_mp3_bytes(clean_frames, path);
     }
     if matches!(ext.as_str(), "pcm" | "raw" | "cdda") {
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
@@ -805,25 +1020,53 @@ pub fn master_audio_cdda(
         cue_output_path.with_extension("cue")
     };
     let bin_path = cue_path.with_extension("bin");
+    let cdt_sibling = cue_path.with_extension("cdt");
     let cdt_path = if spec.write_cdtext_binary {
-        Some(cue_path.with_extension("cdt"))
+        Some(cdt_sibling.clone())
     } else {
         None
     };
 
-    if let Some(parent) = cue_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create folder {}: {e}", parent.display()))?;
+    let mut guarded_outputs = vec![
+        cue_output_path.to_path_buf(),
+        cue_path.clone(),
+        bin_path.clone(),
+        cdt_sibling,
+    ];
+    guarded_outputs.dedup();
+
+    // Check output and all .cue/.bin/.cdt siblings against every track source and pre-existing paths
+    // (including dangling symlinks, valid symlinks, and hardlinks) BEFORE touching disk.
+    for out_p in &guarded_outputs {
+        for tr in &spec.tracks {
+            reject_output_source_collision(out_p, &tr.source_path, "Output path")?;
         }
+    }
+    for out_p in &guarded_outputs {
+        reject_existing_output_path(out_p, "Output path")?;
     }
 
     let mut stager = AtomicFileStager::new();
-    let tmp_bin_path = stager.stage(bin_path.clone());
-    let tmp_cdt_path = cdt_path.as_ref().map(|p| stager.stage(p.clone()));
-    let tmp_cue_path = stager.stage(cue_path.clone());
+    for out_p in &guarded_outputs {
+        stager.guard_sibling(out_p.clone())?;
+    }
+    if let Some(parent) = cue_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            stager.ensure_parent_dir(parent)?;
+        }
+    }
 
-    let mut bin_file = File::create(&tmp_bin_path)
+    let tmp_bin_path = stager.stage(bin_path.clone())?;
+    let tmp_cdt_path = match cdt_path.as_ref() {
+        Some(p) => Some(stager.stage(p.clone())?),
+        None => None,
+    };
+    let tmp_cue_path = stager.stage(cue_path.clone())?;
+
+    let mut bin_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_bin_path)
         .map_err(|e| format!("Cannot create staged CD-DA bin {}: {e}", tmp_bin_path.display()))?;
     let mut bin_hasher = Sha256::new();
     let mut cue_text = String::new();
@@ -981,15 +1224,30 @@ pub fn master_audio_cdda(
 
     let cdt_sha256 = if let Some(ref tmp_cdt) = tmp_cdt_path {
         let cdt_bytes = build_cdtext_binary(spec);
-        fs::write(tmp_cdt, &cdt_bytes)
+        let mut cdt_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_cdt)
+            .map_err(|e| format!("Cannot create staged CD-Text {}: {e}", tmp_cdt.display()))?;
+        cdt_file
+            .write_all(&cdt_bytes)
+            .and_then(|()| cdt_file.flush())
             .map_err(|e| format!("Cannot write staged CD-Text {}: {e}", tmp_cdt.display()))?;
         Some(format!("{:x}", Sha256::digest(&cdt_bytes)))
     } else {
         None
     };
 
-    fs::write(&tmp_cue_path, cue_text.as_bytes())
+    let mut cue_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_cue_path)
+        .map_err(|e| format!("Cannot create staged CUE sheet {}: {e}", tmp_cue_path.display()))?;
+    cue_file
+        .write_all(cue_text.as_bytes())
+        .and_then(|()| cue_file.flush())
         .map_err(|e| format!("Cannot write staged CUE sheet {}: {e}", tmp_cue_path.display()))?;
+    drop(cue_file);
     let cue_sha256 = format!("{:x}", Sha256::digest(cue_text.as_bytes()));
 
     // Atomically move BIN -> CDT -> CUE into place only after all outputs succeeded.

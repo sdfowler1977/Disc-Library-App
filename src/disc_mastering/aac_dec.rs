@@ -264,8 +264,18 @@ pub fn decode_mp4_media(path: &Path) -> Result<DecodedMp4Media, String> {
             for idx in 0..atrack.sizes.len() {
                 raw.extend(mp4::read_sample(&mut file, atrack, idx)?);
             }
-            if super::mp3_dec::looks_like_mp3_bytes(&raw) {
-                Some(DecodedMp4Audio::Pcm(super::mp3_dec::decode_mp3_bytes(&raw, path)?))
+            if atrack.codec == ".mp3" {
+                let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&raw)
+                    .map_err(|e| format!("Invalid MP3 audio track in {}: {e}", path.display()))?;
+                Some(DecodedMp4Audio::Pcm(super::mp3_dec::decode_mp3_bytes(
+                    clean_frames,
+                    path,
+                )?))
+            } else if let Ok((_, _, _, _, clean_frames)) = super::mp3_cd::verify_mp3_bytes(&raw) {
+                Some(DecodedMp4Audio::Pcm(super::mp3_dec::decode_mp3_bytes(
+                    clean_frames,
+                    path,
+                )?))
             } else {
                 let decoded = mp2::decode_pcm(&raw)?;
                 Some(DecodedMp4Audio::Pcm(DecodedPcm {

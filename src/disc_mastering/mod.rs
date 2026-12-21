@@ -23,9 +23,9 @@ pub mod verify;
 use bdmv_author::{author_bdmv_disc, BdmvAuthorSpec, BdmvChapterSpec};
 use burner::{burn_cdda_image, burn_disc_image, burner_to_json, list_burners};
 use cdda::{
-    master_audio_cdda, reject_path_traversal, validate_directory_output_path,
-    validate_new_iso_path, CddaMasterSpec, CddaTrackSpec, DEFAULT_PREGAP_FRAMES,
-    MAX_CDDA_DISC_FRAMES,
+    master_audio_cdda, reject_output_source_collision, reject_path_traversal,
+    validate_directory_output_path, validate_new_iso_path, CddaMasterSpec, CddaTrackSpec,
+    DEFAULT_PREGAP_FRAMES, MAX_CDDA_DISC_FRAMES,
 };
 use disc_os_ffi::optical_burn::OpticalWriteParams;
 use dvd_author::{author_dvd_video, DvdAspect, DvdAuthorSpec, DvdChapterSpec};
@@ -308,8 +308,9 @@ fn collect_directory_entries(
     Ok(())
 }
 
-fn parse_iso_entries(obj: &Map<String, Value>) -> Result<Vec<ImageInputEntry>, String> {
+fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, Vec<PathBuf>), String> {
     let mut entries = Vec::new();
+    let mut raw_sources = Vec::new();
     if let Some(val) = obj.get("sources") {
         let arr = val
             .as_array()
@@ -318,6 +319,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<Vec<ImageInputEntry>, S
             match item {
                 Value::String(s) => {
                     let p = PathBuf::from(s);
+                    raw_sources.push(p.clone());
                     if p.is_dir() {
                         collect_directory_entries(&p, "", &mut entries)?;
                     } else if p.is_file() {
@@ -340,6 +342,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<Vec<ImageInputEntry>, S
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| format!("sources[{idx}] requires \"source\" path"))?;
                     let p = PathBuf::from(src_str);
+                    raw_sources.push(p.clone());
                     let disc_path = opt_str(m, "disc_path")?.filter(|s| !s.trim().is_empty());
                     if let Some(dp) = disc_path {
                         if dp.split(['/', '\\']).any(|seg| seg == "..") {
@@ -377,6 +380,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<Vec<ImageInputEntry>, S
     }
     if let Some(src_str) = opt_str(obj, "source")?.filter(|s| !s.trim().is_empty()) {
         let p = PathBuf::from(src_str);
+        raw_sources.push(p.clone());
         if p.is_dir() {
             collect_directory_entries(&p, "", &mut entries)?;
         } else if p.is_file() {
@@ -396,7 +400,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<Vec<ImageInputEntry>, S
     if entries.is_empty() {
         return Err("Provide \"source\" or non-empty \"sources\" to master an optical image".to_owned());
     }
-    Ok(entries)
+    Ok((entries, raw_sources))
 }
 
 fn parse_chapters(obj: &Map<String, Value>) -> Result<Vec<(u64, String)>, String> {
@@ -672,9 +676,13 @@ pub fn operation_with_progress(
 
         "master_iso" => {
             let label = opt_str(obj, "volume_label")?.unwrap_or("OPTICAL_DISC");
-            let entries = parse_iso_entries(obj)?;
             let default_name = format!("{}.iso", sanitize_volume_label(label));
             let output_path = resolve_output_path(obj, &default_name, Some("iso"))?;
+            let (entries, raw_sources) = parse_iso_entries(obj)?;
+            for raw_src in &raw_sources {
+                reject_output_source_collision(&output_path, raw_src, "Output path")?;
+            }
+            validate_new_iso_path(&output_path, "Output path")?;
             let spec = IsoImageSpec {
                 volume_label: label.to_owned(),
                 filesystem,
@@ -707,7 +715,10 @@ pub fn operation_with_progress(
                     img_path.display()
                 ));
             }
-            let entries = parse_iso_entries(obj)?;
+            let (entries, raw_sources) = parse_iso_entries(obj)?;
+            for raw_src in &raw_sources {
+                reject_output_source_collision(&img_path, raw_src, "Output image")?;
+            }
             let vol_override = opt_str(obj, "volume_label")?.filter(|s| !s.trim().is_empty());
             let receipt =
                 append_iso_session(&img_path, &entries, vol_override, finalize, &mut report)?;

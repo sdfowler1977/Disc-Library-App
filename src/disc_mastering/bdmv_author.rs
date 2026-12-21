@@ -8,8 +8,8 @@
 
 use super::aac_dec::{decode_mp4_media, DecodedMp4Audio};
 use super::cdda::{
-    decode_audio_file, resample_to_stereo, validate_directory_output_path, validate_new_iso_path,
-    AtomicDirStager, DecodedPcm,
+    decode_audio_file, reject_output_source_collision, resample_to_stereo,
+    validate_directory_output_path, validate_new_iso_path, AtomicDirStager, DecodedPcm,
 };
 use super::dvd_author::luma_planes_have_non_constant_signal;
 use super::iso_udf::{
@@ -378,10 +378,23 @@ fn prepare_bd_audio(path: &Path) -> Result<(BdAudioKind, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err(format!("Blu-ray audio {} is empty", path.display()));
     }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "mp3" {
+        let (_, _, _, _, clean_frames) = super::mp3_cd::verify_mp3_bytes(&bytes)
+            .map_err(|e| format!("Invalid Blu-ray MP3 audio source {}: {e}", path.display()))?;
+        let pcm = super::mp3_dec::decode_mp3_bytes(clean_frames, path)
+            .map_err(|e| format!("Unsupported Blu-ray MP3 audio source {} ({e})", path.display()))?;
+        return Ok((BdAudioKind::Lpcm, pcm_to_raw_be16_stereo_48k(&pcm)?));
+    }
     if bytes.len() >= 8 && bytes[0] == 0x0B && bytes[1] == 0x77 {
         let syncs = ac3::split_syncframes(&bytes).frames;
-        if syncs.is_empty() {
-            return Err(format!("Blu-ray AC-3 audio {} contains no valid syncframes", path.display()));
+        let synced_bytes: usize = syncs.iter().map(Vec::len).sum();
+        if syncs.is_empty() || synced_bytes != bytes.len() {
+            return Err(format!("Blu-ray AC-3 audio {} contains invalid or truncated syncframes", path.display()));
         }
         return Ok((BdAudioKind::Ac3, bytes));
     }
@@ -1321,7 +1334,15 @@ pub fn author_bdmv_disc(
     on_progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<BdmvAuthorReceipt, String> {
     validate_directory_output_path(output_dir, "author_bdmv")?;
+    reject_output_source_collision(output_dir, &spec.source_video, "Output path")?;
+    if let Some(ref aud) = spec.source_audio {
+        reject_output_source_collision(output_dir, aud, "Output path")?;
+    }
     if let Some(ref iso_path) = spec.iso_output {
+        reject_output_source_collision(iso_path, &spec.source_video, "iso_output")?;
+        if let Some(ref aud) = spec.source_audio {
+            reject_output_source_collision(iso_path, aud, "iso_output")?;
+        }
         validate_new_iso_path(iso_path, "iso_output")?;
         if iso_path == output_dir {
             return Err("iso_output must differ from the Blu-ray BDMV output directory".to_owned());

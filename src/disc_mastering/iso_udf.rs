@@ -6,9 +6,10 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// Standard optical sector size in bytes (ISO 9660 & UDF).
 pub const SECTOR_SIZE: usize = 2048;
@@ -1227,6 +1228,12 @@ pub fn write_iso_image(
     if spec.entries.is_empty() {
         return Err("Cannot master an optical image with zero input entries".to_owned());
     }
+    for entry in &spec.entries {
+        if let ImagePayload::File(ref src_path) = entry.payload {
+            super::cdda::reject_output_source_collision(output_path, src_path, "Output path")?;
+        }
+    }
+    super::cdda::reject_existing_output_path(output_path, "Output path")?;
     let dirs = build_tree(&spec.entries, 1)?;
     write_tree_image(
         dirs,
@@ -1253,6 +1260,11 @@ pub fn append_iso_session(
     super::cdda::reject_path_traversal(existing_iso, "image")?;
     if new_entries.is_empty() {
         return Err("Cannot append an empty session; supply at least one entry".to_owned());
+    }
+    for entry in new_entries {
+        if let ImagePayload::File(ref src_path) = entry.payload {
+            super::cdda::reject_output_source_collision(existing_iso, src_path, "Output image")?;
+        }
     }
     let prior = verify_iso_image(existing_iso)?;
     if !prior.verified {
@@ -1747,29 +1759,59 @@ fn write_tree_image(
     };
     let backup_avdp_lba = total_sectors - 1;
 
-    // Prepare output file cleanly via atomic temp write or direct create + write.
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create directory {}: {e}", parent.display()))?;
+    // Refuse source collisions or overwriting pre-existing output paths before touching disk.
+    for d in &dirs {
+        for f in &d.files {
+            if let FileSource::Disk(ref src_path) = f.source {
+                super::cdda::reject_output_source_collision(output_path, src_path, "Output path")?;
+            }
         }
     }
+    if prior_session.is_none() {
+        super::cdda::reject_existing_output_path(output_path, "Output path")?;
+    }
+
+    let created_parents = match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            super::cdda::create_missing_parent_dirs(parent)?
+        }
+        _ => Vec::new(),
+    };
     struct TmpIsoGuard {
         path: PathBuf,
+        created_parents: Vec<PathBuf>,
         committed: bool,
     }
     impl Drop for TmpIsoGuard {
         fn drop(&mut self) {
             if !self.committed {
                 let _ = fs::remove_file(&self.path);
+                for p in &self.created_parents {
+                    let _ = fs::remove_dir(p);
+                }
             }
         }
     }
+    let seq = super::cdda::STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let out_file_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image.iso");
+    let tmp_name = format!(".{out_file_name}.staging-{pid}-{seq}.tmp");
+    let tmp_path = match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     let mut tmp_guard = TmpIsoGuard {
-        path: output_path.with_extension(format!("iso.part.{}", std::process::id())),
+        path: tmp_path,
+        created_parents,
         committed: false,
     };
-    let mut out = File::create(&tmp_guard.path)
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_guard.path)
         .map_err(|e| format!("Cannot create image {}: {e}", tmp_guard.path.display()))?;
     out.set_len(u64::from(total_sectors) * SECTOR_SIZE as u64)
         .map_err(|e| format!("Cannot size image {}: {e}", tmp_guard.path.display()))?;
@@ -2275,6 +2317,17 @@ fn write_tree_image(
 
     out.flush().map_err(|e| format!("Flush image: {e}"))?;
     drop(out);
+
+    for d in &dirs {
+        for f in &d.files {
+            if let FileSource::Disk(ref src_path) = f.source {
+                super::cdda::reject_output_source_collision(output_path, src_path, "Output path")?;
+            }
+        }
+    }
+    if prior_session.is_none() {
+        super::cdda::reject_existing_output_path(output_path, "Output path")?;
+    }
 
     // Rename temp file into place atomically.
     fs::rename(&tmp_guard.path, output_path)
