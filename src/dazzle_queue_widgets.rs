@@ -1039,6 +1039,7 @@ mod tests {
             note: String::new(),
             progress: 100.0,
             resident_bytes: 0,
+            resource_mode: None,
             work_bytes: Some(1000),
             enqueued_ms: 0,
             active_since_ms: None,

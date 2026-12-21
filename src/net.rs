@@ -153,6 +153,9 @@ fn catalog(a: &dyn App) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if matches!(name.as_str(), "network_delivery" | "memory_budget") {
+            continue;
+        }
         if props.get("input").is_none() { continue; }
         for (key, options) in [("action","actions"), ("role","roles")] {
             if let Some(choices) = fields[options].as_array() {
@@ -302,6 +305,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
+        if matches!(k, "network_delivery" | "memory_budget")
+            && key == "input"
+            && (args.len() != 1 || !(v.is_string() || v.is_object()))
+        {
+            return Err("Use either input or direct operation arguments".into());
+        }
         let ok = match d["type"].as_str() {
             Some("string") => v
                 .as_str()
@@ -330,6 +339,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 Some("boolean") => v.is_boolean(),
                 Some("array") => v.is_array(),
                 Some("object") => v.is_object(),
+                Some("null") => v.is_null(),
                 _ => false,
             })),
             _ => false,
@@ -448,7 +458,9 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             }
         }
         method if a.tools().iter().any(|tool| {
-            tool["name"] == method && tool["inputSchema"]["additionalProperties"] == true
+            tool["name"] == method
+                && (tool["inputSchema"]["additionalProperties"] == true
+                    || matches!(method, "network_delivery" | "memory_budget"))
         }) => match command(a, method, p) {
             Ok(result) => result,
             Err(reason) => return Some(err(-32602, &reason)),
