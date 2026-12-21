@@ -50,6 +50,15 @@ fn pcm_from_mp2(bytes: &[u8]) -> Result<Soundtrack, String> {
     Ok(Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples))
 }
 
+fn pcm_from_flac(bytes: &[u8]) -> Result<Soundtrack, String> {
+    let decoded = crate::audio_waveform_editor::decode_flac(bytes)?;
+    Ok(Soundtrack::new(
+        decoded.sample_rate(),
+        decoded.channels(),
+        decoded.to_f32(),
+    ))
+}
+
 fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     let info = source::probe(path)?;
     let (video, audio) = if program {
@@ -560,12 +569,31 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             audio: vec![crate::audio_mastering::read_wave(path)?],
         });
     }
+    if length >= 4 && (&header[..4] == b"fLaC" || &header[..4] == b"OggS") {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![pcm_from_flac(&data)?],
+        });
+    }
     if length >= 7 && header[0] == 0xff && header[1] & 0xf0 == 0xf0 && header[1] & 0x06 == 0 {
         return read_adts(path);
     }
     if length >= 10 && &header[..3] == b"ID3" {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         let off = skip_id3v2_prefix(&data);
+        if crate::audio_waveform_editor::looks_like_flac(&data) {
+            return Ok(Clip {
+                width: 0,
+                height: 0,
+                fps: (0, 1),
+                frames: Vec::new(),
+                audio: vec![pcm_from_flac(&data)?],
+            });
+        }
         if data.len() >= off + 7
             && data[off] == 0xff
             && data[off + 1] & 0xf0 == 0xf0

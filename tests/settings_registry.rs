@@ -1176,3 +1176,188 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
 }
+
+#[test]
+fn audio_waveform_ringtone_upper_bound_and_non_blank_output_folder_enforced() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry.get_float("audio_waveform.ringtone_seconds").unwrap(),
+        15.0
+    );
+    assert_eq!(
+        registry.get_text("audio_waveform.output_folder").unwrap(),
+        ""
+    );
+    assert!(registry.audit().is_empty());
+
+    // Valid upper boundary (600.0) and valid folder path are accepted across set_user,
+    // cli_dispatch, rpc_dispatch, and from_json.
+    registry
+        .set_user("audio_waveform.ringtone_seconds", SettingValue::Float(600.0))
+        .unwrap();
+    registry
+        .set_user(
+            "audio_waveform.output_folder",
+            SettingValue::Text("/tmp/waveform-out".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_waveform",
+            SettingValue::Text(r#"{"ringtone_seconds":600}"#.to_owned()),
+        )
+        .unwrap();
+    assert!(registry.audit().is_empty());
+    let saved = registry.to_json_string();
+    let reloaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        reloaded.get_float("audio_waveform.ringtone_seconds").unwrap(),
+        600.0
+    );
+    assert_eq!(
+        reloaded.get_text("audio_waveform.output_folder").unwrap(),
+        "/tmp/waveform-out"
+    );
+
+    // Overflowing / non-finite / out-of-range ringtone_seconds values must be refused without mutating state.
+    for bad_float in [
+        0.0,
+        -1.0,
+        600.01,
+        1e20,
+        1e308,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio_waveform.ringtone_seconds",
+                    SettingValue::Float(bad_float)
+                )
+                .is_err(),
+            "set_user must reject audio_waveform.ringtone_seconds={bad_float}"
+        );
+    }
+    for bad_cli in ["0", "-5", "600.01", "1e20", "1e308", "NaN", "inf", "-inf"] {
+        match cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                format!("audio_waveform.ringtone_seconds={bad_cli}"),
+            ],
+            &mut registry,
+        ) {
+            CliOutcome::Failed(_) => {}
+            other => panic!("cli_dispatch must reject ringtone_seconds={bad_cli}, got {other:?}"),
+        }
+    }
+    for bad_json_default in [
+        r#"{"ringtone_seconds":600.01}"#,
+        r#"{"ringtone_seconds":1e20}"#,
+        r#"{"ringtone_seconds":1e308}"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio_waveform",
+                    SettingValue::Text(bad_json_default.to_owned())
+                )
+                .is_err(),
+            "set_user must reject audio_waveform={bad_json_default}"
+        );
+        let resp: Value = serde_json::from_str(&rpc_dispatch(
+            &mut registry,
+            &json!({
+                "method": "settings.set",
+                "key": "audio_waveform",
+                "value": bad_json_default,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(resp["ok"], json!(false), "rpc_dispatch must reject {bad_json_default}");
+    }
+    for bad_rpc_num in [json!(0), json!(-1), json!(600.01), json!(1e20), json!(1e308)] {
+        let resp: Value = serde_json::from_str(&rpc_dispatch(
+            &mut registry,
+            &json!({
+                "method": "settings.set",
+                "key": "audio_waveform.ringtone_seconds",
+                "value": bad_rpc_num,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            resp["ok"],
+            json!(false),
+            "rpc_dispatch must reject audio_waveform.ringtone_seconds={bad_rpc_num}"
+        );
+    }
+
+    // Blank / whitespace / control-char dotted audio_waveform.output_folder must be refused across
+    // set_user, cli_dispatch, rpc_dispatch, and from_json.
+    for blank in ["", " ", "   ", "\t", " \t\n "] {
+        assert!(
+            registry
+                .set_user(
+                    "audio_waveform.output_folder",
+                    SettingValue::Text(blank.to_owned())
+                )
+                .is_err(),
+            "set_user must reject blank output_folder={blank:?}"
+        );
+        match cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                format!("audio_waveform.output_folder={blank}"),
+            ],
+            &mut registry,
+        ) {
+            CliOutcome::Failed(_) => {}
+            other => panic!("cli_dispatch must reject blank output_folder={blank:?}, got {other:?}"),
+        }
+        let resp: Value = serde_json::from_str(&rpc_dispatch(
+            &mut registry,
+            &json!({
+                "method": "settings.set",
+                "key": "audio_waveform.output_folder",
+                "value": blank,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            resp["ok"],
+            json!(false),
+            "rpc_dispatch must reject blank output_folder={blank:?}"
+        );
+        let tampered = json!({"overrides": {"audio_waveform.output_folder": blank}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&tampered).is_err(),
+            "from_json must reject tampered blank output_folder={blank:?}"
+        );
+    }
+
+    for tampered_doc in [
+        r#"{"overrides": {"audio_waveform.ringtone_seconds": 1e20}}"#,
+        r#"{"overrides": {"audio_waveform.ringtone_seconds": 1e308}}"#,
+        r#"{"overrides": {"audio_waveform": "{\"ringtone_seconds\":1e20}"}}"#,
+        r#"{"overrides": {"audio_waveform": "{\"ringtone_seconds\":1e308}"}}"#,
+    ] {
+        assert!(
+            SettingsRegistry::from_json(tampered_doc).is_err(),
+            "from_json must reject tampered ringtone_seconds doc: {tampered_doc}"
+        );
+    }
+
+    assert_eq!(
+        registry.get_float("audio_waveform.ringtone_seconds").unwrap(),
+        600.0
+    );
+    assert_eq!(
+        registry.get_text("audio_waveform.output_folder").unwrap(),
+        "/tmp/waveform-out"
+    );
+}

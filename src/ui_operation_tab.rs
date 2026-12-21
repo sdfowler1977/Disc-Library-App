@@ -1323,6 +1323,167 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_optional_lufs(value: &OperationValue) -> String {
+    value
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .map(|n| format!("{n:.2} LUFS"))
+        .unwrap_or_else(|| "n/a".to_owned())
+}
+
+fn format_audio_waveform_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("analyze");
+    let header_detail = match action {
+        "analyze" => match response["carrier"].as_str() {
+            Some("mpeg_audio") => "MPEG Layer III stream".to_owned(),
+            _ => match response["sample_format"].as_str() {
+                Some(fmt) => format!("Decoded audio ({fmt})"),
+                None => "Decoded audio".to_owned(),
+            },
+        },
+        "regions" => {
+            let sound_n = response["sound_regions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let kept_n = response["kept_regions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            format!("{sound_n} sound / {kept_n} kept region(s)")
+        }
+        _ => {
+            let container = response["container"].as_str().unwrap_or("audio");
+            let codec = response["codec"].as_str().unwrap_or("unknown");
+            format!("{container} ({codec})")
+        }
+    };
+    push_wrapped(
+        &mut lines,
+        format!("Audio waveform  ·  Action: {action}  ·  {header_detail}"),
+    );
+
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+
+    let rate = response["sample_rate"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+    let mut signal = format!(
+        "Signal: {rate} Hz  ·  {channels} ch  ·  {frames} frames  ·  {duration:.3} s"
+    );
+    if let Some(mp3_frames) = response["mp3_frames"].as_u64() {
+        signal.push_str(&format!("  ·  {mp3_frames} MPEG frames"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        signal.push_str(&format!("  ·  {}", format_bytes_compact(bytes)));
+    }
+    push_wrapped(&mut lines, signal);
+
+    if let Some(m) = response.get("measurement").filter(|v| v.is_object()) {
+        let integrated = format_optional_lufs(&m["integrated_lufs"]);
+        let momentary = format_optional_lufs(&m["max_momentary_lufs"]);
+        let short_term = format_optional_lufs(&m["max_short_term_lufs"]);
+        push_wrapped(
+            &mut lines,
+            format!("Loudness: integrated {integrated}  ·  momentary {momentary}  ·  short-term {short_term}"),
+        );
+        let tp = m["true_peak_dbfs"].as_f64().unwrap_or(-120.0);
+        let sp = m["sample_peak_dbfs"].as_f64().unwrap_or(-120.0);
+        let rms = m["rms_dbfs"].as_f64().unwrap_or(-120.0);
+        push_wrapped(
+            &mut lines,
+            format!("Levels: true peak {tp:.2} dBFS  ·  sample peak {sp:.2} dBFS  ·  RMS {rms:.2} dBFS"),
+        );
+    }
+
+    if let Some(settings) = response.get("settings").filter(|v| v.is_object()) {
+        let threshold = settings["silence_threshold_db"].as_f64().unwrap_or(-40.0);
+        let min_ms = settings["min_silence_ms"].as_f64().unwrap_or(120.0);
+        let pad_ms = settings["keep_padding_ms"].as_f64().unwrap_or(25.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Silence settings: threshold {threshold:.1} dBFS  ·  min silence {min_ms:.0} ms  ·  padding {pad_ms:.0} ms"
+            ),
+        );
+    }
+
+    if let Some(sound) = response["sound_regions"].as_array() {
+        if sound.is_empty() {
+            push_wrapped(&mut lines, "Sound regions: none above threshold".to_owned());
+        } else {
+            let preview: Vec<String> = sound
+                .iter()
+                .take(4)
+                .map(|r| {
+                    format!(
+                        "{:.3}s-{:.3}s ({:.3}s)",
+                        r["start_seconds"].as_f64().unwrap_or(0.0),
+                        r["end_seconds"].as_f64().unwrap_or(0.0),
+                        r["duration_seconds"].as_f64().unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            let suffix = if sound.len() > 4 {
+                format!(" (+{} more)", sound.len() - 4)
+            } else {
+                String::new()
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Sound regions ({}): {}{suffix}", sound.len(), preview.join(", ")),
+            );
+        }
+    }
+
+    if let Some(kept) = response["kept_regions"].as_array() {
+        let kept_total: f64 = kept
+            .iter()
+            .filter_map(|r| r["duration_seconds"].as_f64())
+            .sum();
+        push_wrapped(
+            &mut lines,
+            format!("Kept regions: {} segment(s) totaling {kept_total:.3} s", kept.len()),
+        );
+    }
+
+    if let (Some(removed_frames), Some(removed_seconds)) = (
+        response["removed_frames"].as_u64(),
+        response["removed_seconds"].as_f64(),
+    ) {
+        push_wrapped(
+            &mut lines,
+            format!("Trimmed silence: removed {removed_frames} frames ({removed_seconds:.3} s)"),
+        );
+    }
+
+    if let (Some(start), Some(end)) = (
+        response["start_seconds"].as_f64(),
+        response["end_seconds"].as_f64(),
+    ) {
+        push_wrapped(
+            &mut lines,
+            format!("Cut span: {start:.3} s to {end:.3} s"),
+        );
+    }
+
+    if let Some(window) = response.get("window").filter(|v| v.is_object()) {
+        let start = window["start_seconds"].as_f64().unwrap_or(0.0);
+        let dur = window["duration_seconds"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Ringtone window: start {start:.3} s  ·  duration {dur:.3} s"),
+        );
+    }
+
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1392,6 +1553,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "audio_waveform" {
+            let lines = format_audio_waveform_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1435,6 +1602,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "audio_waveform"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1573,6 +1741,46 @@ impl OperationPanel {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
     }
+    fn effective_audio_waveform_output_format(&self) -> String {
+        let explicit = self.field("output_format");
+        if !explicit.is_empty() {
+            return explicit.to_owned();
+        }
+        if let Ok(Some((_, env_val))) =
+            crate::overrides::studio_environment("audio_waveform.output_format")
+        {
+            let normalized = env_val.trim().to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "wav" | "mp3" | "m4a" | "m4r" | "flac" | "ogg"
+            ) {
+                return normalized;
+            }
+        }
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            if let Ok((val, origin)) = settings.get_with_origin("audio_waveform.output_format") {
+                if origin != crate::settings_registry::Origin::BuiltInDefault {
+                    if let Some(s) = val.to_json().as_str() {
+                        return s.to_ascii_lowercase();
+                    }
+                }
+            }
+            if let Ok((defaults, origin)) = settings.get_with_origin("audio_waveform") {
+                if origin != crate::settings_registry::Origin::BuiltInDefault {
+                    if let Some(raw) = defaults.to_json().as_str() {
+                        if let Ok(obj) = serde_json::from_str::<OperationValue>(raw) {
+                            if let Some(fmt) =
+                                obj.get("output_format").and_then(OperationValue::as_str)
+                            {
+                                return fmt.to_ascii_lowercase();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "wav".to_owned()
+    }
     fn field(&self, key: &str) -> &str {
         match key {
             "source" => &self.source,
@@ -1639,7 +1847,13 @@ impl OperationPanel {
                     _ => {}
                 }
             }
-            let raw = self.field(key);
+            let effective_format;
+            let raw = if self.kind == "audio_waveform" && key == "output_format" {
+                effective_format = self.effective_audio_waveform_output_format();
+                effective_format.as_str()
+            } else {
+                self.field(key)
+            };
             if raw.is_empty() {
                 continue;
             }
@@ -1717,6 +1931,66 @@ impl OperationPanel {
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
                     _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "audio_waveform" {
+                let keep = match self.field("action") {
+                    "analyze" => matches!(key, "action" | "source"),
+                    "regions" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "silence_threshold_db"
+                            | "min_silence_ms"
+                            | "keep_padding_ms"
+                    ),
+                    "trim_silence" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "silence_threshold_db"
+                            | "min_silence_ms"
+                            | "keep_padding_ms"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "cut" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "start_seconds"
+                            | "end_seconds"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "ringtone" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "start_seconds"
+                            | "ringtone_seconds"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "export" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    _ => true,
                 };
                 if !keep {
                     continue;
@@ -2088,6 +2362,7 @@ impl App {
                 );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "audio_waveform" { self.operation.fields.insert("action".into(), "analyze".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
@@ -2276,6 +2551,11 @@ impl App {
             self.operation.last_response = None;
             self.operation.menu_frame = None;
             self.operation.menu_open = false;
+            self.operation.menu_result = None;
+            self.operation.receiver = None;
+            self.operation.running = false;
+            self.operation.refreshing = false;
+            self.operation.job_page = 0;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -2287,7 +2567,6 @@ impl App {
             let (tx, rx) = mpsc::channel();
             self.operation.receiver = Some(rx);
             self.operation.running = true;
-            self.operation.refreshing = false;
             self.operation.result = "Running…".into();
             if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
@@ -2833,8 +3112,16 @@ impl App {
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                let effective_choice =
+                    if self.operation.kind == "audio_waveform" && key == "output_format" {
+                        Some(self.operation.effective_audio_waveform_output_format())
+                    } else {
+                        None
+                    };
+                let current = effective_choice
+                    .as_deref()
+                    .unwrap_or_else(|| self.operation.field(key));
                 if choices.len() > 3 {
-                    let current = self.operation.field(key);
                     let next = choices
                         .iter()
                         .position(|&option| option == current)
@@ -3170,6 +3457,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "audio_waveform"
                             )
                         {
                             CYAN
@@ -4920,5 +5208,530 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn audio_waveform_panel_runs_and_formats_human_readable_lines() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-waveform-ui");
+        let dir = &data.path;
+        let source = dir.join("tone.wav");
+        let samples: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        assert_eq!(app.operation.field("action"), "analyze");
+        app.operation.source = source.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "audio_waveform");
+        assert_eq!(report["action"], "analyze");
+        let (analyze_lines, label) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_waveform analyze formats human-readable lines");
+        assert_eq!(label, "Details");
+        assert!(analyze_lines[0].starts_with("Audio waveform"), "{analyze_lines:?}");
+        assert!(
+            analyze_lines.iter().any(|l| l.starts_with("Loudness:")),
+            "{analyze_lines:?}"
+        );
+        assert!(
+            analyze_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{analyze_lines:?}"
+        );
+
+        let m4a_out = dir.join("exported.m4a");
+        app.action("op:choice:action:export").unwrap();
+        app.action("op:choice:output_format:m4a").unwrap();
+        app.operation.output = m4a_out.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let exported: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(exported["codec"], "aac-lc");
+        assert!(m4a_out.exists());
+        let (export_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_waveform export formats human-readable lines");
+        assert!(export_lines[0].contains("aac-lc"), "{export_lines:?}");
+        assert!(
+            export_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{export_lines:?}"
+        );
+
+        let mp3_out = dir.join("exported.mp3");
+        app.action("op:choice:output_format:mp3").unwrap();
+        app.operation.output = mp3_out.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let exported_mp3: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(exported_mp3["container"], "mp3");
+        assert_eq!(exported_mp3["codec"], "mp3");
+        assert!(mp3_out.exists());
+
+        // Switching back to analyze with output/output_format still populated in UI state
+        // must strip non-analyze fields cleanly and succeed under strict field validation.
+        app.action("op:choice:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let reanalyzed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(reanalyzed["action"], "analyze");
+
+        let (err_lines, _) = operation_result_lines(
+            "audio_waveform",
+            None,
+            "Error: The output must name a flac file",
+        )
+        .expect("audio_waveform error formats human-readable lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+    }
+
+    #[test]
+    fn audio_waveform_gui_live_output_format_click_overrides_saved_default() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-waveform-gui-live-format");
+        let dir = &data.path;
+        let source = dir.join("tone6s.wav");
+        let samples: Vec<f32> = (0..(48_000 * 6))
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        // 1. Reproduce Gap #64 #1 directly: set saved audio_waveform.output_format = "wav",
+        // open Operations > Audio waveform, set action to export, click the live rendered
+        // output_format button on the canvas to cycle wav -> mp3, set out.mp3, and click Run.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "audio_waveform.output_format=wav".into(),
+        ])
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        app.action("op:choice:action:export").unwrap();
+        app.draw(&mut canvas);
+
+        // With saved output_format = wav, the visible button starts at wav and its click
+        // action cycles to mp3.
+        let live_click = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .expect("output_format choice button rendered on canvas")
+            .action
+            .clone();
+        assert_eq!(live_click, "op:choice:output_format:mp3");
+        app.action(&live_click).unwrap();
+        app.draw(&mut canvas);
+
+        // After one click, the control visibly displays mp3 (so next cycle target is m4a).
+        let next_after_mp3 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(next_after_mp3, "op:choice:output_format:m4a");
+
+        let out_mp3 = dir.join("live_clicked.mp3");
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.operation.output = out_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_mp3: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_mp3["container"], "mp3");
+        assert_eq!(res_mp3["codec"], "mp3");
+        assert!(out_mp3.exists());
+        let mp3_bytes = fs::read(&out_mp3).unwrap();
+        assert!(!crate::audio_waveform_editor::walk_mp3_frames(&mp3_bytes)
+            .unwrap()
+            .is_empty());
+
+        // Verify cut, ringtone, and trim_silence also honor the live output_format choice
+        // over saved audio_waveform.output_format = "wav".
+        app.action("op:choice:action:cut").unwrap();
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "1.0".into());
+        app.operation
+            .fields
+            .insert("end_seconds".into(), "2.0".into());
+        let cut_mp3 = dir.join("live_cut.mp3");
+        app.operation.output = cut_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_cut: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_cut["container"], "mp3");
+        assert!(cut_mp3.exists());
+
+        // Out-of-range ringtone (start_seconds: 5, ringtone_seconds: 3 on 6s source) in GUI
+        // refuses with Error and writes no file.
+        app.action("op:choice:action:ringtone").unwrap();
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "5.0".into());
+        app.operation
+            .fields
+            .insert("ringtone_seconds".into(), "3.0".into());
+        let bad_ring = dir.join("bad_ring.mp3");
+        app.operation.output = bad_ring.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "expected GUI error, got {}",
+            app.operation.result
+        );
+        assert!(!bad_ring.exists());
+
+        // Valid ringtone + FLAC/Ogg export & read-back in GUI.
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "1.0".into());
+        app.operation
+            .fields
+            .insert("ringtone_seconds".into(), "2.0".into());
+        app.action("op:choice:output_format:flac").unwrap();
+        let ring_flac = dir.join("ring.flac");
+        app.operation.output = ring_flac.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_ring_flac: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_ring_flac["codec"], "flac");
+        assert!(ring_flac.exists());
+
+        // Trim silence on the newly written FLAC source into Ogg FLAC via GUI.
+        app.operation.source = ring_flac.to_string_lossy().into_owned();
+        app.action("op:choice:action:trim_silence").unwrap();
+        app.action("op:choice:output_format:ogg").unwrap();
+        let trimmed_ogg = dir.join("trimmed.ogg");
+        app.operation.output = trimmed_ogg.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_trim_ogg: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_trim_ogg["codec"], "ogg-flac");
+        assert!(trimmed_ogg.exists());
+
+        // Analyze the Ogg FLAC output back in the GUI.
+        app.operation.source = trimmed_ogg.to_string_lossy().into_owned();
+        app.action("op:choice:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let res_analyze_ogg: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_analyze_ogg["carrier"], "decoded");
+        assert_eq!(res_analyze_ogg["sample_rate"], 48_000);
+
+        // 2. Reverse Gap #64 #1 reproduction: saved mp3, open Audio waveform, cycle live
+        // control to m4r (mp3 -> m4a -> m4r); output wrong.mp3 must be refused because
+        // visible control displays m4r, and output right.m4r must write M4R.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "audio_waveform.output_format=mp3".into(),
+        ])
+        .unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        app.action("op:choice:action:export").unwrap();
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.draw(&mut canvas);
+        let step1 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(step1, "op:choice:output_format:m4a");
+        app.action(&step1).unwrap();
+        app.draw(&mut canvas);
+        let step2 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(step2, "op:choice:output_format:m4r");
+        app.action(&step2).unwrap();
+        app.draw(&mut canvas);
+
+        let wrong_mp3 = dir.join("wrong_ext.mp3");
+        app.operation.output = wrong_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation
+                .result
+                .contains("The output must name a m4r file, because the output format is m4r"),
+            "unexpected result: {}",
+            app.operation.result
+        );
+        assert!(!wrong_mp3.exists());
+
+        let right_m4r = dir.join("right.m4r");
+        app.operation.output = right_m4r.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_m4r: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_m4r["container"], "m4r");
+        assert_eq!(res_m4r["codec"], "aac-lc");
+        assert!(right_m4r.exists());
+    }
+
+    #[test]
+    fn audio_waveform_payload_parse_error_clears_stale_success_response_and_preview() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-waveform-stale-success-clear");
+        let dir = &data.path;
+        let source = dir.join("tone2s.wav");
+        let samples: Vec<f32> = (0..(48_000 * 2))
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        assert_eq!(app.operation.field("action"), "analyze");
+        app.operation.source = source.to_string_lossy().into_owned();
+
+        // 1. Default action `analyze`: run a valid analyze first, then enter non-numeric
+        //    `start_seconds = abc` while still on `analyze` — pre-filter validation must
+        //    reject `abc` and clear stale response and preview state.
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_some(), "initial analyze succeeded");
+        let (analyze_ok_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("analyze response formatted");
+        assert!(
+            analyze_ok_lines[0].starts_with("Audio waveform  ·  Action: analyze"),
+            "{analyze_ok_lines:?}"
+        );
+        app.operation.preview = Some(dir.join("stale_analyze_preview.mp4"));
+        app.operation.job_page = 2;
+
+        app.action("op:field:start_seconds").unwrap();
+        app.input("abc");
+        assert_eq!(app.operation.field("start_seconds"), "abc");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "analyze with invalid visible start_seconds must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "analyze with invalid visible start_seconds must clear stale preview"
+        );
+        assert_eq!(app.operation.job_page, 0);
+        assert_eq!(app.operation.result, "Error: start_seconds must be a number");
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:preview"),
+            "stale Preview button must not remain clickable after analyze payload error"
+        );
+        let (analyze_err_lines, analyze_err_label) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("analyze payload parse error formats clean Error lines");
+        assert_eq!(analyze_err_label, "Details");
+        assert!(
+            analyze_err_lines[0].starts_with("Error:")
+                && analyze_err_lines[0].contains("start_seconds"),
+            "{analyze_err_lines:?}"
+        );
+        assert!(
+            analyze_err_lines
+                .iter()
+                .all(|l| !l.contains("Audio waveform  ·  Action: analyze")),
+            "stale analyze success header leaked into error view: {analyze_err_lines:?}"
+        );
+
+        // Replacing `start_seconds` with a valid float on `analyze` validates cleanly and is
+        // then stripped by the per-action filter so `analyze` succeeds.
+        app.action("op:field:start_seconds").unwrap();
+        app.input("\u{8}\u{8}\u{8}0.5");
+        assert_eq!(app.operation.field("start_seconds"), "0.5");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "valid visible start_seconds on analyze must be stripped post-validation and succeed: {}",
+            app.operation.result
+        );
+
+        // 2. Action `export`: run a valid export first, then enter non-numeric
+        //    `start_seconds = abc` while on `export` — pre-filter validation must reject `abc`,
+        //    write no file, and clear stale response and preview state.
+        app.action("op:choice:action:export").unwrap();
+        let export_ok = dir.join("export_ok.wav");
+        app.operation.output = export_ok.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        assert!(export_ok.exists(), "initial export succeeded");
+        assert!(app.operation.last_response.is_some());
+        let (export_ok_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("export response formatted");
+        assert!(
+            export_ok_lines[0].starts_with("Audio waveform  ·  Action: export"),
+            "{export_ok_lines:?}"
+        );
+        app.operation.preview = Some(dir.join("stale_export_preview.mp4"));
+        app.operation.job_page = 4;
+        let export_bad = dir.join("export_must_not_exist.wav");
+        app.operation.output = export_bad.to_string_lossy().into_owned();
+
+        app.action("op:field:start_seconds").unwrap();
+        app.input("\u{8}\u{8}\u{8}abc");
+        assert_eq!(app.operation.field("start_seconds"), "abc");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+
+        assert!(!export_bad.exists(), "invalid visible start_seconds on export must write no file");
+        assert!(
+            app.operation.last_response.is_none(),
+            "export with invalid visible start_seconds must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "export with invalid visible start_seconds must clear stale preview"
+        );
+        assert_eq!(app.operation.job_page, 0);
+        assert_eq!(app.operation.result, "Error: start_seconds must be a number");
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:preview"),
+            "stale Preview button must not remain clickable after export payload error"
+        );
+        let (export_err_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("export payload parse error formats clean Error lines");
+        assert!(
+            export_err_lines[0].starts_with("Error:")
+                && export_err_lines[0].contains("start_seconds"),
+            "{export_err_lines:?}"
+        );
+        assert!(
+            export_err_lines
+                .iter()
+                .all(|l| !l.contains("Audio waveform  ·  Action: export")),
+            "stale export success header leaked into error view: {export_err_lines:?}"
+        );
+
+        // Clear start_seconds before running `cut`.
+        app.action("op:field:start_seconds").unwrap();
+        app.input("\u{8}\u{8}\u{8}");
+        assert_eq!(app.operation.field("start_seconds"), "");
+
+        // 3. Action `cut`: run a valid cut, then enter `start_seconds = abc`.
+        app.action("op:choice:action:cut").unwrap();
+        let cut_out = dir.join("cut_ok.wav");
+        app.operation.output = cut_out.to_string_lossy().into_owned();
+        app.action("op:field:start_seconds").unwrap();
+        app.input("0.2");
+        app.action("op:field:end_seconds").unwrap();
+        app.input("1.2");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        assert!(cut_out.exists(), "initial cut succeeded");
+        assert!(app.operation.last_response.is_some());
+        let (ok_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("cut response formatted");
+        assert!(
+            ok_lines[0].starts_with("Audio waveform  ·  Action: cut"),
+            "{ok_lines:?}"
+        );
+
+        // Seed a preview handle to ensure payload validation failure clears preview too.
+        app.operation.preview = Some(dir.join("stale_preview.mp4"));
+        app.operation.job_page = 3;
+
+        // Replace start_seconds with non-numeric "abc" and click Run.
+        app.action("op:field:start_seconds").unwrap();
+        app.input("\u{8}\u{8}\u{8}abc");
+        assert_eq!(app.operation.field("start_seconds"), "abc");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "payload validation failure must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "payload validation failure must clear stale preview"
+        );
+        assert_eq!(app.operation.job_page, 0);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("start_seconds"),
+            "unexpected error text: {}",
+            app.operation.result
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:preview"),
+            "stale Preview button must not remain clickable after payload error"
+        );
+        let (err_lines, label) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("payload parse error formats clean Error lines");
+        assert_eq!(label, "Details");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines[0].contains("start_seconds"),
+            "{err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.contains("Audio waveform  ·  Action: cut")),
+            "stale success header leaked into error view: {err_lines:?}"
+        );
     }
 }
