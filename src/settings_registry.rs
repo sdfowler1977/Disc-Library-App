@@ -2454,6 +2454,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
+        "autopilot",
+        "Automatic workflow decisions (action status, plan or undo; source file, peer access)",
+        r#"{"peer_access":true}"#,
+    ),
+    (
         "scene_transitions",
         "Scene transition (second, shape, duration_seconds)",
         r#"{"shape":"equal_power"}"#,

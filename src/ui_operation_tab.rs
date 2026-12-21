@@ -428,6 +428,13 @@ impl OperationPanel {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         }
+        if self.kind == "autopilot" {
+            // Only a plan measures a file. An undo and a status read the
+            // journal the engine already holds.
+            fields.retain(|field| {
+                self.action == "plan" && matches!(*field, "source:path" | "peer_access:bool")
+            });
+        }
         fields
     }
     fn effective_bool(&self, key: &str) -> bool {
@@ -483,6 +490,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            | "autopilot"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -884,7 +892,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" {
+            } else if value == "memory_budget" || value == "autopilot" {
                 "status"
             } else {
                 "render"
@@ -892,12 +900,25 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
-            if value == "audio_restoration" {
+            // A boolean the panel shows must start at the value the operation
+            // will actually use, which is the one the settings store holds.
+            let persisted: &[&str] = match value {
+                "audio_restoration" => &[
+                    "de_click",
+                    "de_hum",
+                    "denoise",
+                    "de_esser",
+                    "leveler",
+                ],
+                "autopilot" => &["peer_access"],
+                _ => &[],
+            };
+            if !persisted.is_empty() {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+                for &key in persisted {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }
@@ -1001,6 +1022,8 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "plan" if self.operation.kind == "autopilot" => "plan",
+                "undo" if self.operation.kind == "autopilot" => "undo",
                 "summary" => "summary",
                 "deliver" => "deliver",
                 "verify" => "verify",
@@ -1460,15 +1483,12 @@ impl App {
             true,
             WHITE,
         );
-        c.txt(
-            x + 24,
-            140,
-            width - 48,
-            "Choose an operation. Run it now or add a step for the next render or recording.",
-            14,
-            false,
-            SOFT,
-        );
+        // The declaration carries what the chosen operation does, so the panel
+        // says it rather than repeating the chooser's own instruction.
+        let hint = operation_widget()["controls"][self.operation.kind]["description"]
+            .as_str()
+            .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording.");
+        c.txt(x + 24, 140, width - 48, hint, 14, false, SOFT);
         let operations = operation_names();
         let page = self.operation.choices_page;
         let previous_page = format!("op:page:{}", page.saturating_sub(1));

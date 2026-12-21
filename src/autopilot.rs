@@ -1358,7 +1358,7 @@ pub fn cli(a: &[String]) -> Option<String> {
         return None;
     }
     let home = queue::home();
-    let mut engine = Engine::new(library_root()).with_journal(home.join("autopilot-receipts.log"));
+    let mut engine = engine();
     if a.get(2).map(|s| s.as_str()) == Some("--undo") {
         return Some(match engine.undo() {
             Some(undo) => json!({
@@ -1462,6 +1462,157 @@ fn library_root() -> PathBuf {
     } else {
         PathBuf::from(dest)
     }
+}
+
+/// The name of the receipt journal the autopilot keeps between runs.
+const JOURNAL: &str = "autopilot-receipts.log";
+
+/// The engine the autopilot runs on: the root finished work is filed under,
+/// and the receipt journal that outlives the run.
+fn engine() -> Engine {
+    Engine::new(library_root()).with_journal(queue::home().join(JOURNAL))
+}
+
+// ---------------------------------------------------------------------------
+// The operation the catalog, the RPC and the UI drive
+// ---------------------------------------------------------------------------
+
+/// The actions the operation answers.
+const ACTIONS: [&str; 3] = ["status", "plan", "undo"];
+
+/// The operation entry the catalog, the RPC and the UI drive.
+///
+/// `plan` measures one real file with the product's own container survey,
+/// decides its recipe with the decision tree and the user's peer, files the
+/// work under the library root, writes the receipt and leaves the decision
+/// document beside them. `undo` takes the last decision back. `status`
+/// reports what the engine holds and whether a peer can answer.
+pub fn operation(input: &Value) -> R<Value> {
+    let action = input["action"].as_str().unwrap_or("status").trim();
+    if !ACTIONS.contains(&action) {
+        return Err(format!(
+            "The autopilot action {action} is not one of {}",
+            names(ACTIONS.iter().copied())
+        ));
+    }
+    match action {
+        "status" => Ok(status()),
+        "plan" => plan(input),
+        _ => undo(),
+    }
+}
+
+/// Measure one real file, decide its recipe and file the work.
+fn plan(value: &Value) -> R<Value> {
+    let source = value["source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("The autopilot plan names no source file")?;
+    let consult = value["peer_access"].as_bool().unwrap_or(true);
+    let mut engine = engine();
+    let obs = Observation::probe_file(Path::new(source))?;
+    let mut peer_ready = false;
+    let mut note = None;
+    let decision = if consult {
+        match peer(&queue::home()) {
+            Ok((registry, transport)) => {
+                let ai = AiRouter::new(&registry, &transport);
+                peer_ready = ai.is_ready();
+                engine.decide_with_ai(&obs, &ai)
+            }
+            Err(why) => {
+                note = Some(why);
+                engine.decide(&obs)
+            }
+        }
+    } else {
+        engine.decide(&obs)
+    };
+    let fault = note.or_else(|| decision.fallback.clone());
+    let mut document = report(&engine, &decision, peer_ready, fault);
+    document["action"] = json!("plan");
+    document["file"] = json!(source);
+    document["subject"] = json!(decision.subject);
+    document["peer_access"] = json!(consult);
+    let kept = decision_path(&decision.subject);
+    write_json(&kept, &document)?;
+    document["decision_document"] = json!(kept.display().to_string());
+    Ok(document)
+}
+
+/// Take the last decision back, the filing and the decision document with it.
+fn undo() -> R<Value> {
+    let mut engine = engine();
+    let subject = engine.filed().last().map(|entry| entry.subject.clone());
+    let undone = engine
+        .undo()
+        .ok_or("There is nothing to undo".to_owned())?;
+    if let Some(subject) = subject {
+        let kept = decision_path(&subject);
+        if kept.exists() {
+            fs::remove_file(&kept).map_err(|e| format!("The decision document went: {e}"))?;
+        }
+    }
+    Ok(json!({
+        "action": "undo",
+        "undone": undone.subject,
+        "receipt": undone.receipt.line(),
+        "removed": undone.removed.map(|p| p.display().to_string()),
+        "restored": undone.restored.as_ref().map(|p| p.to_value()),
+    }))
+}
+
+/// What the engine holds and whether a peer can answer.
+fn status() -> Value {
+    let engine = engine();
+    let home = queue::home();
+    let peer_ready = match peer(&home) {
+        Ok((registry, transport)) => AiRouter::new(&registry, &transport).is_ready(),
+        Err(_) => false,
+    };
+    let filed = engine.filed();
+    let mut seen: Vec<String> = Vec::new();
+    let mut plans = Vec::new();
+    for entry in filed.iter().rev() {
+        if seen.iter().any(|subject| subject == &entry.subject) {
+            continue;
+        }
+        seen.push(entry.subject.clone());
+        if let Some(plan) = engine.plan_for(&entry.subject) {
+            plans.push(json!({"subject": entry.subject, "plan": plan.to_value()}));
+        }
+    }
+    json!({
+        "action": "status",
+        "library_root": engine.library_root().display().to_string(),
+        "journal": home.join(JOURNAL).display().to_string(),
+        "store": store().display().to_string(),
+        "peer_ready": peer_ready,
+        "filed": filed.len(),
+        "plans_in_force": plans,
+    })
+}
+
+/// The folder the autopilot keeps its own decision documents in.
+fn store() -> PathBuf {
+    queue::home().join("autopilot")
+}
+
+/// The decision document one subject carries, under the store.
+fn decision_path(subject: &str) -> PathBuf {
+    store().join(format!("{subject}.json"))
+}
+
+/// Write one document as pretty JSON, creating the folder it lives in.
+fn write_json(path: &Path, value: &Value) -> R<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    queue::save(path, &format!("{text}\n"))
 }
 
 #[cfg(test)]
