@@ -169,20 +169,35 @@ fn disc_fixture(root: &Path) {
         .expect("VTS IFO is written");
 }
 
-fn iso_image(path: &Path, label: &str) {
+fn iso_image_with_provenance(
+    path: &Path,
+    label: &str,
+    publisher: &str,
+    preparer: &str,
+    application: &str,
+) {
     let mut image = vec![0u8; 16 * SECTOR_BYTES + SECTOR_BYTES];
     let pvd = &mut image[16 * SECTOR_BYTES..];
     pvd[0] = 1;
     pvd[1..6].copy_from_slice(b"CD001");
     pvd[6] = 1;
+    // Populate realistic ISO9660 header bytes at 120..190 (volume set size, block size, root dir).
+    pvd[120..124].copy_from_slice(&[1, 0, 0, 1]);
+    pvd[128..132].copy_from_slice(&[0, 8, 8, 0]);
+    pvd[156] = 34;
     let put = |field: &mut [u8], text: &str| {
+        field.fill(b' ');
         field[..text.len()].copy_from_slice(text.as_bytes());
     };
     put(&mut pvd[40..72], label);
-    put(&mut pvd[120..248], "PUBLISHER");
-    put(&mut pvd[248..376], "PREPARER");
-    put(&mut pvd[376..504], "APPLICATION");
+    put(&mut pvd[318..446], publisher);
+    put(&mut pvd[446..574], preparer);
+    put(&mut pvd[574..702], application);
     fs::write(path, image).expect("the image is written");
+}
+
+fn iso_image(path: &Path, label: &str) {
+    iso_image_with_provenance(path, label, "PUBLISHER", "PREPARER", "APPLICATION");
 }
 
 #[test]
@@ -454,4 +469,327 @@ fn verify_delivery_answers_through_the_network_delivery_widget() {
     assert!(!widget["lines"].as_array().unwrap().is_empty());
     assert_eq!(widget["delivery_rows"].as_array().unwrap().len(), 1);
     assert_eq!(widget["delivery_rows"][0]["job"], receipt["job"]);
+}
+
+#[test]
+fn drive_health_refuses_non_optical_empty_unreadable_and_missing_paths_across_cli_and_rpc() {
+    let root = workspace("health-faults");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 1. Empty 0-byte regular file must never report condition "sound" or exit 0.
+    let empty_file = root.join("empty.bin");
+    fs::write(&empty_file, []).expect("empty file");
+    let empty_report = root.join("empty-report.txt");
+    let cli_empty = run_cli(
+        &data,
+        &[
+            "--drive-health".to_string(),
+            json!({"path": empty_file, "report": empty_report}).to_string(),
+        ],
+    );
+    assert!(!cli_empty.status.success(), "empty file must exit non-zero");
+    let stderr_empty = String::from_utf8_lossy(&cli_empty.stderr);
+    assert!(stderr_empty.contains("unavailable"), "{stderr_empty}");
+    assert!(!stderr_empty.contains("condition: sound"), "{stderr_empty}");
+    let report_text = fs::read_to_string(&empty_report).expect("fault report written");
+    assert!(report_text.contains("condition: unavailable"), "{report_text}");
+    assert!(!report_text.contains("condition: sound"), "{report_text}");
+
+    // 2. Non-optical directory must be refused honestly with non-zero exit.
+    let plain_dir = root.join("plain-folder");
+    fs::create_dir_all(&plain_dir).expect("plain dir");
+    let cli_dir = run_cli(
+        &data,
+        &[
+            "--drive-health".to_string(),
+            json!({"path": plain_dir}).to_string(),
+        ],
+    );
+    assert!(!cli_dir.status.success(), "directory must exit non-zero");
+    let stderr_dir = String::from_utf8_lossy(&cli_dir.stderr);
+    assert!(stderr_dir.contains("not an optical drive"), "{stderr_dir}");
+    assert!(!stderr_dir.contains("\"condition\":\"sound\""), "{stderr_dir}");
+
+    // 3. Linux non-optical devices (/dev/null, /dev/nvme0n1, /dev/loop0) and /tmp must be refused.
+    #[cfg(target_os = "linux")]
+    for dev in ["/tmp", "/", "/dev/null", "/dev/nvme0n1", "/dev/loop0"] {
+        if !Path::new(dev).exists() {
+            continue;
+        }
+        let out = run_cli(
+            &data,
+            &[
+                "--drive-health".to_string(),
+                json!({"path": dev}).to_string(),
+            ],
+        );
+        assert!(!out.status.success(), "{dev} must exit non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not an optical drive"), "{dev}: {stderr}");
+        assert!(out.stdout.is_empty(), "{dev} must not emit sound JSON on stdout");
+    }
+
+    // 4. Unreadable regular file must fail with non-zero exit.
+    #[cfg(unix)]
+    let unreadable = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("locked.bin");
+        fs::write(&path, vec![1u8; SECTOR_BYTES]).expect("locked file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let out = run_cli(
+            &data,
+            &[
+                "--drive-health".to_string(),
+                json!({"path": path}).to_string(),
+            ],
+        );
+        assert!(!out.status.success(), "unreadable file must exit non-zero");
+        path
+    };
+
+    // 5. Same refusals over --serve RPC must set isError: true and surface the fault.
+    let server = Serve::start(&data);
+    for bad_path in [empty_file.clone(), plain_dir.clone(), root.join("missing.bin")] {
+        let res = server.call("drive_health", json!({"path": bad_path}));
+        assert_eq!(res["isError"], true, "{bad_path:?}: {res}");
+        let msg = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!msg.is_empty() && !msg.contains("\"condition\":\"sound\""), "{msg}");
+    }
+    #[cfg(target_os = "linux")]
+    for dev in ["/tmp", "/dev/null", "/dev/nvme0n1", "/dev/loop0"] {
+        if !Path::new(dev).exists() {
+            continue;
+        }
+        let res = server.call("drive_health", json!({"path": dev}));
+        assert_eq!(res["isError"], true, "{dev}: {res}");
+        let msg = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("not an optical drive"), "{dev}: {msg}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let res = server.call("drive_health", json!({"path": unreadable}));
+        assert_eq!(res["isError"], true, "{res}");
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+    }
+
+    // 6. Real non-empty ISO image file succeeds with wide attempt budget (> 255).
+    let iso = root.join("readable.iso");
+    iso_image(&iso, "READABLE_ISO");
+    let ok_cli = cli_json(
+        &data,
+        &[
+            "--drive-health".to_string(),
+            json!({"path": iso, "attempts": 300}).to_string(),
+        ],
+    );
+    assert_eq!(ok_cli["condition"], "sound");
+    assert!(ok_cli["sectors"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn disc_identify_book_of_life_returns_29_feature_chapters_with_timestamps() {
+    let root = workspace("book-of-life");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/book_of_life");
+    assert!(fixture.join("VIDEO_TS/VIDEO_TS.IFO").is_file());
+
+    // Direct IFO reader verification as well as CLI and RPC end-to-end.
+    let summary = ifo::read_dvd_structure(&fixture).expect("read book_of_life IFO");
+    let direct = ifo::read_dvd_feature_chapters(&fixture, &summary, None)
+        .expect("feature chapters")
+        .expect("has feature");
+    assert_eq!(direct.title_number, 2);
+    assert_eq!(direct.chapters.len(), 29);
+
+    let cli = cli_json(
+        &data,
+        &[
+            "--disc-identify".to_string(),
+            json!({"path": fixture, "volume_label": "BOOK_OF_LIFE"}).to_string(),
+        ],
+    );
+    assert_eq!(cli["kind"], "disc", "{cli}");
+    assert_eq!(cli["feature_title"], 2, "{cli}");
+    assert!(cli["duration_ms"].as_u64().unwrap_or(0) > 5_000_000, "{cli}");
+    let chapters = cli["chapters"].as_array().expect("chapters array");
+    assert_eq!(chapters.len(), 29, "book_of_life feature title 2 has 29 chapters");
+    assert_eq!(chapters[0]["number"], 1);
+    assert_eq!(chapters[0]["label"], "Chapter 01");
+    assert_eq!(chapters[0]["start_ms"], 0);
+    assert_eq!(chapters[1]["number"], 2);
+    assert_eq!(chapters[1]["start_ms"], 180047);
+    assert_eq!(chapters[28]["number"], 29);
+    assert_eq!(chapters[28]["label"], "Chapter 29");
+    assert_eq!(chapters[28]["start_ms"], 5726087);
+    let starts: Vec<u64> = chapters
+        .iter()
+        .map(|c| c["start_ms"].as_u64().expect("real start_ms"))
+        .collect();
+    assert!(starts.windows(2).all(|w| w[0] < w[1]), "chapter timestamps must be strictly increasing");
+
+    let server = Serve::start(&data);
+    let rpc = server.structured(
+        "disc_identify",
+        json!({"path": fixture, "volume_label": "BOOK_OF_LIFE"}),
+    );
+    assert_eq!(rpc["feature_title"], 2);
+    assert_eq!(rpc["chapters"], cli["chapters"]);
+}
+
+#[test]
+fn drive_watch_poll_interval_drives_real_bounded_polling_across_cli_and_rpc() {
+    let root = workspace("watch-polling");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    let cli = cli_json(
+        &data,
+        &[
+            "--drive-watch".to_string(),
+            json!({"poll_interval_ms": 80, "polls": 3, "confirmations": 2}).to_string(),
+        ],
+    );
+    assert_eq!(cli["polls"], 3, "{cli}");
+    assert_eq!(cli["poll_interval_ms"], 80);
+    assert_eq!(cli["cancelled"], false);
+    assert!(
+        cli["elapsed_ms"].as_u64().unwrap_or(0) >= 140,
+        "3 polls at 80ms must sleep at least ~160ms, got {}",
+        cli["elapsed_ms"]
+    );
+
+    // Omitting polls defaults to confirmations (2 polls = 1 real interval sleep).
+    let cli_default = cli_json(
+        &data,
+        &[
+            "--drive-watch".to_string(),
+            json!({"poll_interval_ms": 75, "confirmations": 2}).to_string(),
+        ],
+    );
+    assert_eq!(cli_default["polls"], 2, "{cli_default}");
+    assert!(
+        cli_default["elapsed_ms"].as_u64().unwrap_or(0) >= 65,
+        "2 polls at 75ms must sleep ~75ms, got {}",
+        cli_default["elapsed_ms"]
+    );
+
+    let server = Serve::start(&data);
+    let rpc = server.structured(
+        "drive_watch",
+        json!({"poll_interval_ms": 60, "duration_ms": 150}),
+    );
+    assert!(rpc["polls"].as_u64().unwrap_or(0) >= 2, "{rpc}");
+    assert!(rpc["elapsed_ms"].as_u64().unwrap_or(0) >= 120, "{rpc}");
+}
+
+#[test]
+fn provenance_unknown_fields_settings_validation_and_operations_widget_contract() {
+    let root = workspace("item8-item4");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 1. Blank ISO9660 provenance fields must report empty provenance array.
+    let plain_iso = root.join("plain.iso");
+    iso_image_with_provenance(&plain_iso, "PLAIN_ISO", "", "", "");
+    let plain = cli_json(
+        &data,
+        &["--disc-identify".to_string(), plain_iso.display().to_string()],
+    );
+    assert_eq!(plain["volume_label"], "PLAIN_ISO");
+    assert_eq!(plain["provenance"], json!([]), "{plain}");
+
+    let partial_iso = root.join("partial.iso");
+    iso_image_with_provenance(&partial_iso, "PARTIAL_ISO", "ACME", "", "WRITER");
+    let partial = cli_json(
+        &data,
+        &["--disc-identify".to_string(), partial_iso.display().to_string()],
+    );
+    assert_eq!(partial["provenance"], json!(["publisher", "application"]), "{partial}");
+
+    // 2. Unknown request fields must be rejected across CLI and RPC.
+    for (flag, payload) in [
+        ("--drive-health", json!({"bogus_field": 1})),
+        ("--drive-watch", json!({"bogus_field": 1})),
+        ("--disc-identify", json!({"path": plain_iso, "bogus_field": 1})),
+    ] {
+        let out = run_cli(&data, &[flag.to_string(), payload.to_string()]);
+        assert!(!out.status.success(), "{flag} must reject unknown fields");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("unknown field"), "{flag}: {stderr}");
+    }
+
+    // 3. --settings-set must validate drive_health, drive_watch, and disc_identify at set time.
+    for bad in [
+        r#"drive_health={"attempts":"abc"}"#,
+        r#"drive_health={"attempts":0}"#,
+        r#"drive_health={"bogus":1}"#,
+        r#"drive_watch={"poll_interval_ms":0}"#,
+        r#"drive_watch={"polls":0}"#,
+        r#"drive_watch={"bogus":1}"#,
+        r#"disc_identify={"volume_label":123}"#,
+        r#"disc_identify={"bogus":1}"#,
+    ] {
+        let out = run_cli(&data, &["--settings-set".to_string(), bad.to_string()]);
+        assert!(!out.status.success(), "--settings-set {bad} must fail at set time");
+    }
+
+    // Valid wide attempts (> 255) persists and reaches runtime.
+    let set_ok = cli_json(
+        &data,
+        &[
+            "--settings-set".to_string(),
+            r#"drive_health={"attempts":300}"#.to_string(),
+        ],
+    );
+    assert_eq!(set_ok["key"], "drive_health");
+    let health_ok = cli_json(
+        &data,
+        &[
+            "--drive-health".to_string(),
+            json!({"path": plain_iso}).to_string(),
+        ],
+    );
+    assert_eq!(health_ok["condition"], "sound");
+
+    // Stored unknown field in studio.json must be refused without overwriting studio.json.
+    let studio_path = data.join("studio.json");
+    let bad_studio = r#"{"overrides":{"drive_health":"{\"unknown_setting\":1}"}}"#;
+    fs::write(&studio_path, bad_studio).expect("write studio.json");
+    let bad_run = run_cli(
+        &data,
+        &[
+            "--drive-health".to_string(),
+            json!({"path": plain_iso}).to_string(),
+        ],
+    );
+    assert!(!bad_run.status.success());
+    assert_eq!(fs::read_to_string(&studio_path).unwrap(), bad_studio);
+    fs::remove_file(&studio_path).unwrap();
+
+    // 4. Orphan disc_mastering control is absent from operations.dzv3 and digest self-verifies.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
+    assert!(
+        ops["controls"].get("disc_mastering").is_none(),
+        "orphan disc_mastering must not exist in operations.dzv3"
+    );
+    let declared = ops["content_digest"].as_str().expect("content_digest");
+    let mut body = ops.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+
+    let dm_cli = run_cli(&data, &["--disc-mastering".to_string(), "{}".to_string()]);
+    assert!(!dm_cli.status.success());
+
+    let server = Serve::start(&data);
+    let dm_rpc = server.call("disc_mastering", json!({}));
+    assert_eq!(dm_rpc["isError"], true, "{dm_rpc}");
+    let bad_rpc = server.call("drive_health", json!({"bogus_field": 1}));
+    assert_eq!(bad_rpc["isError"], true, "{bad_rpc}");
 }

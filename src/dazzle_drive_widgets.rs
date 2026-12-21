@@ -263,10 +263,12 @@ fn fit(name: &str, value: u64, maximum: u64) -> R<u64> {
 /// The lower-case display name of a condition tier.
 fn condition_label(condition: DiscCondition) -> &'static str {
     match condition {
+        DiscCondition::Unmeasured => "unmeasured",
         DiscCondition::Sound => "sound",
         DiscCondition::Watch => "watch",
         DiscCondition::Degraded => "degraded",
         DiscCondition::Failing => "failing",
+        DiscCondition::Unavailable => "unavailable",
     }
 }
 
@@ -303,7 +305,8 @@ fn care_area_label(area: CareArea) -> &'static str {
 /// The disc health the widget's status surface shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriveHealthStatus {
-    /// The derived condition tier, or `unmeasured` when nothing is recorded.
+    /// The derived condition tier, `unmeasured` when nothing is recorded, or
+    /// `unavailable` when a fault prevented any sector from being read.
     pub condition: &'static str,
     /// How many reads the session has recorded.
     pub reads: u64,
@@ -311,11 +314,30 @@ pub struct DriveHealthStatus {
     pub retries: u64,
     /// The sector with the most attempts, when any read was recorded.
     pub worst_sector: Option<u64>,
+    /// The fault that prevented or interrupted the measurement, when any.
+    pub fault: Option<String>,
 }
 
 impl DriveHealthStatus {
     /// The plain lines the status surface shows, in order.
     pub fn lines(&self) -> Vec<String> {
+        if let Some(fault) = &self.fault {
+            if self.reads == 0 {
+                return vec![
+                    format!("Condition: {}.", self.condition),
+                    format!("Fault: {fault}"),
+                ];
+            }
+            return vec![
+                format!("Condition: {}.", self.condition),
+                format!("Fault: {fault}"),
+                format!("{} reads measured, {} retries.", self.reads, self.retries),
+                match self.worst_sector {
+                    Some(sector) => format!("Worst sector: {sector}."),
+                    None => "Worst sector: none.".to_owned(),
+                },
+            ];
+        }
         if self.reads == 0 {
             return vec!["No readings are recorded yet.".to_owned()];
         }
@@ -334,7 +356,7 @@ impl DriveHealthStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryRow {
     /// The attempt count the row carries.
-    pub attempts: u8,
+    pub attempts: u64,
     /// How many reads needed that many attempts.
     pub reads: u64,
 }
@@ -394,6 +416,7 @@ pub struct DriveHealthSurface {
     declaration: &'static Declaration,
     health: DriveHealth,
     report: Option<String>,
+    fault: Option<String>,
 }
 
 impl DriveHealthSurface {
@@ -403,17 +426,26 @@ impl DriveHealthSurface {
             declaration: drive_health_declaration(),
             health: DriveHealth::new(),
             report: None,
+            fault: None,
         }
     }
 
-    /// Bind the widget declaration to a measurement session the engine has
-    /// already recorded into.
-    pub fn from_health(health: DriveHealth) -> Self {
+    /// Bind the widget declaration to a completed drive scan, preserving any
+    /// fault that stopped the measurement.
+    pub fn from_scan(scan: &crate::drive_health::DriveScan) -> Self {
         Self {
             declaration: drive_health_declaration(),
-            health,
+            health: scan.health.clone(),
             report: None,
+            fault: scan.fault.clone(),
         }
+    }
+
+    /// Record a measurement fault on the surface so the widget reports it
+    /// honestly alongside the non-sound condition.
+    pub fn set_fault(&mut self, fault: impl Into<String>) {
+        self.fault = Some(fault.into());
+        self.report = None;
     }
 
     /// The declaration the surface is bound to.
@@ -429,16 +461,19 @@ impl DriveHealthSurface {
     /// The disc health the status surface shows.
     pub fn condition(&self) -> DriveHealthStatus {
         let statistics = self.health.retry_statistics();
-        let measured = statistics.reads > 0;
+        let condition = if self.fault.is_some() && statistics.reads == 0 {
+            "unavailable"
+        } else if statistics.reads == 0 {
+            "unmeasured"
+        } else {
+            condition_label(self.health.condition())
+        };
         DriveHealthStatus {
-            condition: if measured {
-                condition_label(self.health.condition())
-            } else {
-                "unmeasured"
-            },
+            condition,
             reads: statistics.reads,
             retries: statistics.retries,
             worst_sector: statistics.worst_sector,
+            fault: self.fault.clone(),
         }
     }
 
@@ -533,7 +568,7 @@ impl DriveHealthSurface {
         &mut self,
         sector: u64,
         sectors: u32,
-        attempts: u8,
+        attempts: u64,
         outcome: &str,
     ) -> R<()> {
         let outcome = match outcome {
@@ -569,11 +604,20 @@ impl DriveHealthSurface {
     pub fn clear(&mut self) {
         self.health = DriveHealth::new();
         self.report = None;
+        self.fault = None;
     }
 
     /// Render the health report and keep it for the surface.
     pub fn render_report(&mut self) -> R<String> {
-        let report = self.health.render_report();
+        let mut report = if self.fault.is_some() && self.health.retry_statistics().reads == 0 {
+            self.health
+                .render_report_with_condition(DiscCondition::Unavailable)
+        } else {
+            self.health.render_report()
+        };
+        if let Some(fault) = &self.fault {
+            report = format!("fault: {fault}\n{report}");
+        }
         self.report = Some(report.clone());
         Ok(report)
     }
@@ -595,9 +639,9 @@ impl DriveHealthSurface {
                 let args = parse_args(args)?;
                 let sector = u64_field(&args, "sector")?;
                 let sectors = fit("sector span", u64_field(&args, "sectors")?, u64::from(u32::MAX))?;
-                let attempts = fit("attempt count", u64_field(&args, "attempts")?, u64::from(u8::MAX))?;
+                let attempts = u64_field(&args, "attempts")?;
                 let outcome = string_field(&args, "outcome")?;
-                self.record_read(sector, sectors as u32, attempts as u8, &outcome)?;
+                self.record_read(sector, sectors as u32, attempts, &outcome)?;
                 Ok(format!("Read recorded at sector {sector}."))
             }
             "record_rate" => {

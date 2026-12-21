@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::disc::R;
-use crate::drive_health::{BinSeverity, CareArea, DiscCondition, GapSeverity};
+use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
@@ -43,6 +43,19 @@ const SCENE_FRAME_LIMIT: usize = 600;
 // ---------------------------------------------------------------------------
 // drive health
 // ---------------------------------------------------------------------------
+
+/// Reject non-object inputs and any keys outside an operation's declared schema.
+fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<()> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| format!("{operation}: expected a JSON object"))?;
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{operation}: unknown field {key:?}"));
+        }
+    }
+    Ok(())
+}
 
 /// The path one operation request names, when it names one.
 fn operation_path(input: &Value, key: &str) -> R<Option<PathBuf>> {
@@ -75,78 +88,72 @@ fn operation_bool(input: &Value, key: &str) -> R<Option<bool>> {
     }
 }
 
-/// Measures the optical drives and reports their health.
-///
-/// The measurement reads the drives' real sectors through the platform's own
-/// optical device, so it exercises the drive, its firmware and the medium in
-/// it. Every read is given the attempt budget the request names, and a read
-/// that fails and then succeeds is a retried read rather than a clean one.
-/// A machine with no optical drive reports so plainly rather than answering
-/// with a figure standing in for one.
-pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+/// The optional text one operation request names, when it names one.
+fn operation_text(input: &Value, key: &str) -> R<Option<String>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{key} must be text")),
+    }
+}
+
+const DRIVE_HEALTH_FIELDS: [&str; 3] = ["path", "attempts", "report"];
+const DRIVE_WATCH_FIELDS: [&str; 7] = [
+    "poll_interval_ms",
+    "polls",
+    "duration_ms",
+    "confirmations",
+    "auto_eject",
+    "paused",
+    "cancel_job",
+];
+const DISC_IDENTIFY_FIELDS: [&str; 2] = ["path", "volume_label"];
+
+struct DriveHealthParams {
+    path: Option<PathBuf>,
+    attempts: u64,
+    report_path: Option<PathBuf>,
+}
+
+fn validate_drive_health_input(input: &Value) -> R<DriveHealthParams> {
+    reject_unknown_fields(input, "drive_health", &DRIVE_HEALTH_FIELDS)?;
     let path = operation_path(input, "path")?;
     let attempts = operation_uint(input, "attempts")?
-        .unwrap_or(u64::from(crate::drive_health::DEFAULT_READ_ATTEMPTS));
+        .unwrap_or(crate::drive_health::DEFAULT_READ_ATTEMPTS);
     if attempts == 0 {
         return Err("attempts takes at least one attempt".into());
     }
-    let attempts = u8::try_from(attempts)
-        .map_err(|_| "attempts is larger than the read attempt budget".to_string())?;
     let report_path = operation_path(input, "report")?;
-    let document = match &path {
-        Some(root) if root.is_file() => drive_health_of_file(root)?,
-        Some(root) => drive_health_of_drive(root, attempts)?,
-        None => {
-            let scans = crate::drive_health::scan_attached_drives(attempts)?;
-            let mut report = String::new();
-            let mut drives = Vec::new();
-            for scan in &scans {
-                report.push_str(&scan.render());
-                drives.push(scan_document(scan)?);
-            }
-            if let Some(path) = &report_path {
-                std::fs::write(path, &report)
-                    .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
-            }
-            return Ok(json!({
-                "drives": drives,
-                "report": report,
-                "report_path": report_path.as_ref().map(|path| path.display().to_string()),
-            }));
-        }
-    };
-    if let Some(path) = &report_path {
-        let report = document["report"].as_str().unwrap_or_default().to_owned();
-        std::fs::write(path, report)
-            .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
-    }
-    Ok(document)
+    Ok(DriveHealthParams {
+        path,
+        attempts,
+        report_path,
+    })
 }
 
-/// The drive one path names, when the platform reports it.
-fn drive_device_for(root: &Path) -> crate::drive_health::DriveDevice {
-    crate::drive_health::drive_devices()
-        .into_iter()
-        .find(|device| device.root == root)
-        .unwrap_or_else(|| crate::drive_health::DriveDevice {
-            name: root.display().to_string(),
-            root: root.to_path_buf(),
-            label: String::new(),
-            kind: String::new(),
-        })
+struct DriveWatchParams {
+    poll_interval_ms: u64,
+    polls: Option<u64>,
+    duration_ms: Option<u64>,
+    confirmations: u32,
+    auto_eject: bool,
+    paused: Option<bool>,
+    cancel_job: Option<u64>,
 }
 
-/// Polls the optical drives and reports what the watcher saw.
-///
-/// The watcher applies the product's observation rule to the drives the
-/// platform reports, confirms the changes the observations agree on, and
-/// answers with the events the poll produced, the discs the ledger already
-/// holds and the rules the watcher applied.
-pub fn drive_watch_operation(input: &Value) -> R<Value> {
+fn validate_drive_watch_input(input: &Value) -> R<DriveWatchParams> {
+    reject_unknown_fields(input, "drive_watch", &DRIVE_WATCH_FIELDS)?;
     let poll_interval_ms = operation_uint(input, "poll_interval_ms")?;
     if poll_interval_ms == Some(0) {
         return Err("poll_interval_ms takes a positive interval".into());
+    }
+    let polls = operation_uint(input, "polls")?;
+    if polls == Some(0) {
+        return Err("polls takes at least one observation".into());
+    }
+    let duration_ms = operation_uint(input, "duration_ms")?;
+    if duration_ms == Some(0) {
+        return Err("duration_ms takes a positive duration".into());
     }
     let confirmations = operation_uint(input, "confirmations")?
         .unwrap_or(u64::from(crate::drive_watcher::WatchPolicy::default().confirmations));
@@ -156,55 +163,179 @@ pub fn drive_watch_operation(input: &Value) -> R<Value> {
     let auto_eject = operation_bool(input, "auto_eject")?.unwrap_or(false);
     let paused = operation_bool(input, "paused")?;
     let cancel_job = operation_uint(input, "cancel_job")?;
+    Ok(DriveWatchParams {
+        poll_interval_ms: poll_interval_ms.unwrap_or(crate::drive_watcher::DEFAULT_POLL_INTERVAL_MS),
+        polls,
+        duration_ms,
+        confirmations: u32::try_from(confirmations).unwrap_or(u32::MAX),
+        auto_eject,
+        paused,
+        cancel_job,
+    })
+}
+
+fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
+    reject_unknown_fields(input, "disc_identify", &DISC_IDENTIFY_FIELDS)?;
+    let path = operation_path(input, "path")?;
+    let label = operation_text(input, "volume_label")?.unwrap_or_default();
+    Ok((path, label))
+}
+
+/// Measures the optical drives and reports their health.
+///
+/// The measurement reads the drives' real sectors through the platform's own
+/// optical device, so it exercises the drive, its firmware and the medium in
+/// it. Every read is given the attempt budget the request names, and a read
+/// that fails and then succeeds is a retried read rather than a clean one.
+/// A machine with no optical drive, a non-optical path, an unreadable medium,
+/// or a zero-sector session reports a non-sound condition and fails honestly.
+pub fn drive_health_operation(input: &Value) -> R<Value> {
+    crate::dazzle_drive_widgets::validate_declarations()?;
+    let params = validate_drive_health_input(input)?;
+    let report_path = params.report_path;
+    match &params.path {
+        Some(root) if root.is_file() => {
+            let (document, sectors, fault) = drive_health_of_file(root)?;
+            if let Some(path) = &report_path {
+                let report = document["report"].as_str().unwrap_or_default().to_owned();
+                std::fs::write(path, report)
+                    .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
+            }
+            if let Some(reason) = fault {
+                return Err(format!("Drive health unavailable: {reason}"));
+            }
+            if sectors == 0 {
+                return Err(format!(
+                    "Drive health unavailable: {}: no readable sectors were measured",
+                    root.display()
+                ));
+            }
+            Ok(document)
+        }
+        Some(root) => {
+            let scan = drive_health_scan_optical(root, params.attempts)?;
+            let document = scan_document(&scan)?;
+            if let Some(path) = &report_path {
+                let report = document["report"].as_str().unwrap_or_default().to_owned();
+                std::fs::write(path, report)
+                    .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
+            }
+            if scan.fault.is_some() || scan.sectors == 0 {
+                let cond = condition_name(scan.condition());
+                let reason = scan
+                    .fault
+                    .as_deref()
+                    .unwrap_or("no readable sectors were measured");
+                return Err(format!("Drive health {cond}: {reason}"));
+            }
+            Ok(document)
+        }
+        None => {
+            let scans = crate::drive_health::scan_attached_drives(params.attempts)?;
+            let mut report = String::new();
+            let mut drives = Vec::new();
+            let mut faults = Vec::new();
+            for scan in &scans {
+                report.push_str(&scan.render());
+                drives.push(scan_document(scan)?);
+                if let Some(reason) = &scan.fault {
+                    faults.push(reason.clone());
+                } else if scan.sectors == 0 {
+                    faults.push(format!(
+                        "{} holds no readable sectors",
+                        scan.device.root.display()
+                    ));
+                }
+            }
+            if let Some(path) = &report_path {
+                std::fs::write(path, &report)
+                    .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
+            }
+            if !faults.is_empty() {
+                return Err(format!(
+                    "Drive health unavailable: {}",
+                    faults.join("; ")
+                ));
+            }
+            Ok(json!({
+                "drives": drives,
+                "report": report,
+                "report_path": report_path.as_ref().map(|path| path.display().to_string()),
+            }))
+        }
+    }
+}
+
+/// Polls the optical drives and reports what the watcher saw.
+///
+/// The watcher applies the product's observation rule on a real bounded
+/// polling interval, confirms tray changes that meet `confirmations`,
+/// checkpoints durable state atomically, and answers with the events,
+/// poll count, measured elapsed time, ledger, queue and policy.
+pub fn drive_watch_operation(input: &Value) -> R<Value> {
+    let params = validate_drive_watch_input(input)?;
     let home = crate::queue::home();
     let checkpoint = home.join(crate::drive_watcher::CHECKPOINT_FILE);
     let mut watcher = crate::drive_watcher::DriveWatcher::restore(
         &checkpoint,
         crate::drive_watcher::WatchPolicy {
-            confirmations: u32::try_from(confirmations).unwrap_or(u32::MAX),
+            confirmations: params.confirmations,
         },
-        crate::drive_watcher::TrayPolicy { auto_eject },
+        crate::drive_watcher::TrayPolicy {
+            auto_eject: params.auto_eject,
+        },
         crate::drive_watcher::IngestPolicy::new(
             home.join("ingest"),
             false,
             crate::drive_watcher::DEFAULT_MAX_ATTEMPTS,
         )?,
     )?;
-    if let Some(paused) = paused {
+    if let Some(paused) = params.paused {
         if paused {
             watcher.queue_mut().pause();
         } else {
             watcher.queue_mut().resume();
         }
     }
-    if let Some(job) = cancel_job {
+    if let Some(job) = params.cancel_job {
         watcher.queue_mut().cancel(job)?;
     }
-    let scan = crate::drive_watcher::scan_drives();
-    let events = watcher.observe(&scan);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let run = watcher.watch_bounded(
+        crate::drive_watcher::scan_drives,
+        std::time::Duration::from_millis(params.poll_interval_ms),
+        params.polls,
+        params.duration_ms.map(std::time::Duration::from_millis),
+        Some(&checkpoint),
+        &cancel,
+    )?;
     let mut lines = Vec::new();
-    for event in &events {
+    for event in &run.events {
         lines.push(event.summary());
     }
-    if events.is_empty() {
+    if run.events.is_empty() {
         lines.push(if watcher.ledger().is_empty() {
             "No disc has been seen on any drive.".to_string()
         } else {
             format!(
-                "{} disc(s) recorded; no tray change confirmed on this poll.",
-                watcher.ledger().len()
+                "{} disc(s) recorded; no tray change confirmed across {} poll(s).",
+                watcher.ledger().len(),
+                run.polls
             )
         });
     }
     watcher.checkpoint(&checkpoint)?;
     Ok(json!({
-        "drives": scan.iter().map(|drive| json!({
+        "drives": run.last_scan.iter().map(|drive| json!({
             "drive": drive.drive,
             "label": drive.disc.as_ref().map(|disc| disc.label.clone()).unwrap_or_default(),
             "identity": drive.disc.as_ref().map(|disc| disc.identity.clone()).unwrap_or_default(),
         })).collect::<Vec<_>>(),
-        "events": events.iter().map(|event| json!({"summary": event.summary()})).collect::<Vec<_>>(),
+        "events": run.events.iter().map(|event| json!({"summary": event.summary()})).collect::<Vec<_>>(),
         "lines": lines,
+        "polls": run.polls,
+        "elapsed_ms": run.elapsed_ms,
+        "cancelled": run.cancelled,
         "sequence": watcher.sequence(),
         "ledger": watcher.ledger().len(),
         "ledger_empty": watcher.ledger().is_empty(),
@@ -213,7 +344,7 @@ pub fn drive_watch_operation(input: &Value) -> R<Value> {
         "paused": watcher.queue().paused(),
         "tray_policy": {"auto_eject": watcher.tray_policy().auto_eject},
         "checkpoint": checkpoint.display().to_string(),
-        "poll_interval_ms": poll_interval_ms.unwrap_or(u64::from(crate::drive_watcher::DEFAULT_POLL_INTERVAL_MS)),
+        "poll_interval_ms": params.poll_interval_ms,
         "confirmations": watcher.watch_policy().confirmations,
     }))
 }
@@ -221,37 +352,27 @@ pub fn drive_watch_operation(input: &Value) -> R<Value> {
 /// Identifies the disc at a path and reports what the disc states.
 ///
 /// A directory is read as a mounted disc: the identity engine reads the
-/// disc's own structure and the title its volume label states. An image
-/// file is read as an ISO9660 volume: the volume identifier, the
-/// provenance fields the descriptor carries and the digest of the image's
-/// bytes. A path that is neither, or an image without a volume descriptor,
-/// reports so rather than guessing.
+/// disc's own structure, the title its volume label states, and the real
+/// chapters of the feature title (numbers, start times, and disc-stated names).
+/// An image file is read as an ISO9660 volume: the volume identifier, only
+/// the provenance fields actually populated in the descriptor, and the
+/// digest of the image's bytes.
 pub fn disc_identify_operation(input: &Value) -> R<Value> {
-    let path = operation_path(input, "path")?.ok_or("The disc identity needs a path.")?;
-    let label = input
-        .get("volume_label")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let (path, label) = validate_disc_identify_input(input)?;
+    let path = path.ok_or("The disc identity needs a path.")?;
     if path.is_dir() {
         let identity = crate::disc_identity::read_disc_identity(&path, &label)?;
         let tags = crate::disc_identity::playback_tags(&identity.container_tags());
-        let chapters: Vec<crate::disc_identity::ChapterInput> = identity
-            .evidence
-            .titles
-            .first()
-            .map(|title| {
-                (0..u64::from(title.chapters))
-                    .map(|_| crate::disc_identity::ChapterInput { name: None, start_ms: None })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let chapter_map = identity.chapter_titles(&chapters);
+        let preferred_title = crate::playback::feature_title_number(&path);
+        let (feature_title, duration_ms, chapter_map) =
+            identity.read_feature_chapters(&path, preferred_title)?;
         return Ok(json!({
             "kind": "disc",
             "path": path.display().to_string(),
             "identity": identity.identity,
             "volume_label": identity.evidence.volume_label,
+            "feature_title": feature_title,
+            "duration_ms": duration_ms,
             "titles": identity.evidence.titles.iter().map(|title| json!({
                 "title_number": title.title_number,
                 "title_set": title.title_set,
@@ -287,33 +408,42 @@ pub fn disc_identify_operation(input: &Value) -> R<Value> {
     }))
 }
 
-/// Measures one file as a drive read session and reports the drive health.
-fn drive_health_of_file(path: &Path) -> R<Value> {
+/// Measures one regular file as a drive read session and reports the drive health.
+fn drive_health_of_file(path: &Path) -> R<(Value, u64, Option<String>)> {
     let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::new();
     surface.run("clear", None)?;
     let (sectors, size) = scan_as_read_session(&mut surface, path)?;
+    let fault = if sectors == 0 {
+        let msg = format!("{}: file is empty (0 readable sectors)", path.display());
+        surface.set_fault(msg.clone());
+        Some(msg)
+    } else {
+        None
+    };
     let mut document = health_document(&mut surface)?;
     if let Some(object) = document.as_object_mut() {
         object.insert("path".into(), json!(path.display().to_string()));
         object.insert("size".into(), json!(size));
         object.insert("sectors".into(), json!(sectors));
+        if let Some(ref reason) = fault {
+            object.insert("fault".into(), json!(reason));
+        }
     }
-    Ok(document)
+    Ok((document, sectors, fault))
 }
 
-/// Measures one optical drive by the path it is reached through.
-fn drive_health_of_drive(root: &Path, attempts: u8) -> R<Value> {
-    if !root.exists() {
-        return Err(format!("{}: the drive path does not exist", root.display()));
-    }
-    let scan = crate::drive_health::scan_drive(&drive_device_for(root), attempts)?;
-    scan_document(&scan)
+/// Resolves and measures one optical drive by the path it is reached through.
+/// Refuses missing paths, non-optical block devices, character devices and
+/// ordinary directories.
+fn drive_health_scan_optical(root: &Path, attempts: u64) -> R<crate::drive_health::DriveScan> {
+    let device = crate::drive_health::resolve_optical_drive(root)
+        .map_err(|reason| format!("Drive health unavailable: {reason}"))?;
+    crate::drive_health::scan_drive(&device, attempts)
 }
 
 /// The measurement of one drive as a JSON document.
 fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
-    let mut surface =
-        crate::dazzle_drive_widgets::DriveHealthSurface::from_health(scan.health.clone());
+    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::from_scan(scan);
     let mut document = health_document(&mut surface)?;
     if let Some(object) = document.as_object_mut() {
         object.insert("name".into(), json!(scan.device.name));
@@ -350,7 +480,6 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
     let geometry = surface.geometry()?;
     let report = surface.report().unwrap_or(&report).to_owned();
     let health = surface.health();
-    let condition = health.condition();
     let retry = health.retry_statistics();
     let profile = health.rate_profile();
     let heatmap = health.region_heatmap();
@@ -372,7 +501,8 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
         ));
     }
     Ok(json!({
-        "condition": condition_name(condition),
+        "condition": status.condition,
+        "fault": status.fault,
         "retries": {
             "reads": retry.reads,
             "sectors_read": retry.sectors_read,
@@ -449,6 +579,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
                 "command": command,
             })).collect::<Vec<_>>(),
             "condition": status.condition,
+            "fault": status.fault,
             "reads": status.reads,
             "retries": status.retries,
             "worst_sector": status.worst_sector,
@@ -526,6 +657,9 @@ fn scan_as_read_session(
         }
         sector_index += 1;
     }
+    if window_sectors > 0 {
+        surface.record_rate(window_sector, window_sectors, window_micros)?;
+    }
     Ok((sectors, size))
 }
 
@@ -541,16 +675,6 @@ fn fill_sector(file: &mut File, sector: &mut [u8; SECTOR_BYTES], path: &Path) ->
         }
     }
     Ok(filled)
-}
-
-/// The name of a disc condition.
-fn condition_name(condition: DiscCondition) -> &'static str {
-    match condition {
-        DiscCondition::Sound => "sound",
-        DiscCondition::Watch => "watch",
-        DiscCondition::Degraded => "degraded",
-        DiscCondition::Failing => "failing",
-    }
 }
 
 /// The name of a heatmap bin severity.
@@ -2302,18 +2426,18 @@ mod tests {
         let dir = scratch("drive-health-empty");
         let path = dir.join("empty.bin");
         std::fs::write(&path, []).expect("the file is written");
+        let report = dir.join("empty-report.txt");
 
-        let answer = ok(drive_health_operation(&json!({
+        let err = drive_health_operation(&json!({
             "path": path.display().to_string(),
-        })));
-        assert_eq!(answer["sectors"], json!(0));
-        assert_eq!(answer["size"], json!(0));
-        assert_eq!(answer["condition"], json!("sound"));
-        assert_eq!(answer["retries"]["reads"], json!(0));
-        assert_eq!(answer["retries"]["worst_sector"], json!(null));
-        assert_eq!(answer["retries"]["attempts"], json!([]));
-        assert_eq!(answer["rate"]["samples"], json!(0));
-        assert_eq!(answer["rate"]["slowest"], json!(null));
+            "report": report.display().to_string(),
+        }))
+        .expect_err("an empty file must not succeed as sound");
+        assert!(err.contains("unavailable"), "{err}");
+        assert!(err.contains("empty"), "{err}");
+        let written = std::fs::read_to_string(&report).expect("the report is written");
+        assert!(written.contains("condition: unavailable"), "{written}");
+        assert!(!written.contains("condition: sound"), "{written}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2332,6 +2456,18 @@ mod tests {
             drive_health_operation(&json!({"path": 7})),
             "path names a path",
         );
+        failure(
+            drive_health_operation(&json!({"bogus_field": 1})),
+            "unknown field",
+        );
+        // Attempts above 255 must be accepted without an artificial u8 cap.
+        let sample = dir.join("wide.bin");
+        std::fs::write(&sample, vec![1u8; SECTOR_BYTES]).expect("sample");
+        let ok_wide = ok(drive_health_operation(&json!({
+            "path": sample.display().to_string(),
+            "attempts": 300,
+        })));
+        assert_eq!(ok_wide["condition"], json!("sound"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3313,6 +3449,15 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
+    }
+    if name == "drive_health" {
+        validate_drive_health_input(&Value::Object(values.clone()))?;
+    }
+    if name == "drive_watch" {
+        validate_drive_watch_input(&Value::Object(values.clone()))?;
+    }
+    if name == "disc_identify" {
+        validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }

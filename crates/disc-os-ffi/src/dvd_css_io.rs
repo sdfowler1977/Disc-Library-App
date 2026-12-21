@@ -65,6 +65,7 @@ mod imp {
             read: *mut u32,
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
+        fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
     }
 
     fn wide(s: &OsStr) -> Vec<u16> {
@@ -214,6 +215,7 @@ mod imp {
 
     pub struct DvdDriveIo {
         handle: Handle,
+        image_file: bool,
     }
 
     // SAFETY: The Win32 volume handle is owned exclusively by DvdDriveIo and only accessed via &self/&mut self.
@@ -250,7 +252,64 @@ mod imp {
             if handle == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { handle })
+            Ok(Self {
+                handle,
+                image_file: false,
+            })
+        }
+
+        pub fn open_image(path: &Path) -> io::Result<Self> {
+            let w = wide(path.as_os_str());
+            // SAFETY: w is a valid NUL-terminated UTF-16 file path.
+            let handle = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                handle,
+                image_file: true,
+            })
+        }
+
+        pub fn capacity(&self) -> io::Result<u64> {
+            if self.image_file {
+                let mut size = 0i64;
+                // SAFETY: self.handle is a valid open file handle; size is a live i64 out-pointer.
+                let ok = unsafe { GetFileSizeEx(self.handle, &mut size) };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(size.max(0) as u64);
+            }
+            let mut out = [0u8; 16];
+            let mut returned = 0u32;
+            // SAFETY: self.handle is a valid open volume handle; out holds GET_LENGTH_INFORMATION.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_DISK_GET_LENGTH_INFO,
+                    std::ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(u64::from_le_bytes(out[0..8].try_into().unwrap()))
         }
 
         pub fn read_raw_sectors(&self, lba: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -542,9 +601,34 @@ mod imp {
     const DVD_SECTOR_SIZE: u64 = 2048;
     const DVD_AUTH: usize = 0x5392;
     const DVD_READ_STRUCT: usize = 0x5390;
+    const CDROM_DRIVE_STATUS: usize = 0x5326;
+    const CDROM_SEND_PACKET: usize = 0x5393;
     const FS_IOC_FIEMAP: usize = 0xC020_660B;
     const FIBMAP: usize = 0x0000_0001;
     const FIGETBSZ: usize = 0x0000_0002;
+    // Linux block ioctls: BLKGETSIZE64 = _IOR(0x12, 114, size_t), BLKGETSIZE = _IO(0x12, 96).
+    pub(super) const BLKGETSIZE64: usize =
+        (2usize << 30) | (std::mem::size_of::<usize>() << 16) | (0x12usize << 8) | 114;
+    const BLKGETSIZE: usize = (0x12usize << 8) | 96;
+    const CDSL_CURRENT: std::ffi::c_int = std::ffi::c_int::MAX;
+    const CDS_NO_DISC: i32 = 1;
+    const CDS_TRAY_OPEN: i32 = 2;
+    const CDS_DRIVE_NOT_READY: i32 = 3;
+    const CGC_DATA_READ: u8 = 2;
+    const GPCMD_READ_CAPACITY_10: u8 = 0x25;
+
+    #[repr(C)]
+    struct CdromGenericCommand {
+        cmd: [u8; 12],
+        buffer: *mut u8,
+        buflen: u32,
+        stat: i32,
+        sense: *mut u8,
+        data_direction: u8,
+        quiet: i32,
+        timeout: i32,
+        unused: *mut std::ffi::c_void,
+    }
 
     const DVD_LU_SEND_AGID: u8 = 0;
     const DVD_HOST_SEND_CHALLENGE: u8 = 1;
@@ -809,21 +893,153 @@ mod imp {
         iso9660_file_extents(path)
     }
 
+    /// Query the medium's capacity via SCSI READ CAPACITY (10) over CDROM_SEND_PACKET.
+    fn cdrom_read_capacity(file: &File) -> io::Result<u64> {
+        let mut resp = [0u8; 8];
+        let mut cgc = CdromGenericCommand {
+            cmd: [0u8; 12],
+            buffer: resp.as_mut_ptr(),
+            buflen: resp.len() as u32,
+            stat: 0,
+            sense: std::ptr::null_mut(),
+            data_direction: CGC_DATA_READ,
+            quiet: 1,
+            timeout: 5000,
+            unused: std::ptr::null_mut(),
+        };
+        cgc.cmd[0] = GPCMD_READ_CAPACITY_10;
+        // SAFETY: fd is an open descriptor owned by file; cgc matches Linux struct
+        // cdrom_generic_command and resp is a live 8-byte writable output buffer.
+        let rc = unsafe { ioctl(file.as_raw_fd(), CDROM_SEND_PACKET as _, &mut cgc as *mut CdromGenericCommand) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if cgc.stat != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("READ CAPACITY status {}", cgc.stat),
+            ));
+        }
+        let last_lba = u32::from_be_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        let block_len = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        if last_lba == u32::MAX || block_len == 0 {
+            return Ok(0);
+        }
+        let blocks = u64::from(last_lba).saturating_add(1);
+        Ok(blocks.saturating_mul(u64::from(block_len)))
+    }
+
+    /// Translate optical tray status when a drive reports zero readable capacity.
+    fn cdrom_no_medium_reason(file: &File) -> Option<&'static str> {
+        // SAFETY: fd is an open descriptor owned by file; CDSL_CURRENT is an integer slot selector.
+        let status = unsafe { ioctl(file.as_raw_fd(), CDROM_DRIVE_STATUS as _, CDSL_CURRENT) };
+        match status {
+            CDS_NO_DISC => Some("drive tray holds no disc"),
+            CDS_TRAY_OPEN => Some("drive tray is open"),
+            CDS_DRIVE_NOT_READY => Some("drive is not ready"),
+            _ => None,
+        }
+    }
+
+    /// Read a Linux block device's byte capacity from `/sys/class/block/<dev>/size`.
+    /// The Linux kernel always exports `size` in 512-byte sectors regardless of the
+    /// device's logical sector size.
+    pub fn sysfs_block_capacity(device: &Path) -> io::Result<u64> {
+        let canon = std::fs::canonicalize(device).unwrap_or_else(|_| device.to_path_buf());
+        let name = canon.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no block device name", device.display()),
+            )
+        })?;
+        let sys_size = Path::new("/sys/class/block").join(name).join("size");
+        let text = std::fs::read_to_string(&sys_size)?;
+        let sectors_512 = text.trim().parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid block size in {}", sys_size.display()),
+            )
+        })?;
+        sectors_512
+            .checked_mul(512)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block device size overflow"))
+    }
+
+    /// Determine capacity in bytes for an open block device or image file.
+    /// Linux `stat(2)` reports `st_size == 0` for every block device, so block
+    /// devices are queried via `BLKGETSIZE64`, optical `READ CAPACITY (10)`,
+    /// `BLKGETSIZE`, `/sys/class/block/<dev>/size`, and `lseek(SEEK_END)`.
+    fn file_capacity(file: &File, device: &Path) -> io::Result<u64> {
+        use std::io::Seek;
+        use std::os::unix::fs::FileTypeExt;
+        let meta = file.metadata()?;
+        let ft = meta.file_type();
+        if ft.is_block_device() {
+            let mut bytes: u64 = 0;
+            // SAFETY: fd is an open block device descriptor owned by file; bytes is a live u64 out-pointer.
+            let rc = unsafe { ioctl(file.as_raw_fd(), BLKGETSIZE64 as _, &mut bytes as *mut u64) };
+            if rc == 0 && bytes > 0 {
+                return Ok(bytes);
+            }
+            if let Ok(cap) = cdrom_read_capacity(file) {
+                if cap > 0 {
+                    return Ok(cap);
+                }
+            }
+            let mut sectors_512: std::ffi::c_ulong = 0;
+            // SAFETY: fd is an open block device descriptor owned by file; sectors_512 is a live c_ulong out-pointer.
+            let rc = unsafe {
+                ioctl(
+                    file.as_raw_fd(),
+                    BLKGETSIZE as _,
+                    &mut sectors_512 as *mut std::ffi::c_ulong,
+                )
+            };
+            if rc == 0 && sectors_512 > 0 {
+                return Ok((sectors_512 as u64).saturating_mul(512));
+            }
+            if let Ok(cap) = sysfs_block_capacity(device) {
+                if cap > 0 {
+                    return Ok(cap);
+                }
+            }
+            if let Ok(mut dup) = file.try_clone() {
+                if let Ok(end) = dup.seek(io::SeekFrom::End(0)) {
+                    if end > 0 {
+                        return Ok(end);
+                    }
+                }
+            }
+            if let Some(reason) = cdrom_no_medium_reason(file) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, reason));
+            }
+            return Ok(0);
+        }
+        if ft.is_file() {
+            return Ok(meta.len());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a block device or regular file", device.display()),
+        ))
+    }
+
     /// The medium's size in bytes, as the block driver reports it.
     ///
     /// The driver knows the size only while a medium is in the drive; an
-    /// empty drive reports a zero length, which the caller reads as no
-    /// medium rather than as a zero-length disc.
+    /// empty drive reports an error or a zero length, which the caller reads
+    /// as no readable medium rather than as a zero-length disc.
     pub fn drive_capacity(root: &Path) -> io::Result<u64> {
         let device = device_for(root)?;
         let file = File::open(&device).map_err(|e| {
             io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
         })?;
-        Ok(file.metadata()?.len())
+        file_capacity(&file, &device)
     }
 
     pub struct DvdDriveIo {
         file: File,
+        device: PathBuf,
     }
 
     impl DvdDriveIo {
@@ -832,7 +1048,21 @@ mod imp {
             let file = OpenOptions::new().read(true).open(&device).map_err(|e| {
                 io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
             })?;
-            Ok(Self { file })
+            Ok(Self { file, device })
+        }
+
+        pub fn open_image(path: &Path) -> io::Result<Self> {
+            let file = OpenOptions::new().read(true).open(path).map_err(|e| {
+                io::Error::new(e.kind(), format!("open {}: {e}", path.display()))
+            })?;
+            Ok(Self {
+                file,
+                device: path.to_path_buf(),
+            })
+        }
+
+        pub fn capacity(&self) -> io::Result<u64> {
+            file_capacity(&self.file, &self.device)
         }
 
         pub fn read_raw_sectors(&self, lba: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -942,3 +1172,79 @@ mod imp {
 }
 
 pub use imp::{drive_capacity, file_extents, DvdDriveIo};
+#[cfg(not(windows))]
+pub use imp::sysfs_block_capacity;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_capacity_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn blkgetsize64_matches_linux_abi() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(imp::BLKGETSIZE64, 0x8008_1272);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(imp::BLKGETSIZE64, 0x8004_1272);
+    }
+
+    #[test]
+    fn sysfs_reports_nonzero_capacity_for_real_block_devices_where_st_size_is_zero() {
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir("/sys/class/block")
+            .expect("/sys/class/block readable")
+            .flatten()
+        {
+            let size_text = match std::fs::read_to_string(entry.path().join("size")) {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
+            let sectors_512 = match size_text.trim().parse::<u64>() {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let dev = Path::new("/dev").join(entry.file_name());
+            if !dev.exists() {
+                continue;
+            }
+            // Confirm why metadata().len() alone fails on Linux block devices:
+            assert_eq!(std::fs::metadata(&dev).unwrap().len(), 0);
+            let cap = sysfs_block_capacity(&dev).expect("sysfs capacity");
+            assert_eq!(cap, sectors_512 * 512);
+            assert!(cap > 0);
+            checked += 1;
+        }
+        assert!(checked > 0, "expected at least one non-zero Linux block device in /sys/class/block");
+    }
+
+    #[test]
+    fn dev_null_is_rejected_as_non_block_device() {
+        let err = drive_capacity(Path::new("/dev/null"))
+            .expect_err("/dev/null must not report as a valid block medium");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn image_backed_io_reports_nonzero_capacity_and_reads_exact_sectors() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-os-ffi-cap-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disc.iso");
+        let sectors = 40usize;
+        let payload: Vec<u8> = (0..sectors * DVD_SECTOR_SIZE)
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        std::fs::write(&img, &payload).unwrap();
+
+        let io = DvdDriveIo::open_image(&img).expect("open image");
+        assert_eq!(io.capacity().expect("capacity"), payload.len() as u64);
+        let mut buf = vec![0u8; 4 * DVD_SECTOR_SIZE];
+        let got = io.read_raw_sectors(10, &mut buf).expect("read sectors");
+        assert_eq!(got, buf.len());
+        assert_eq!(buf, &payload[10 * DVD_SECTOR_SIZE..14 * DVD_SECTOR_SIZE]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -49,6 +49,271 @@ fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
         })
         .unwrap_or_default()
 }
+fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
+fn wrap_display_line(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return vec![trimmed.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in trimmed.split_whitespace() {
+        let word_len = word.chars().count();
+        let cur_len = current.chars().count();
+        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+            lines.push(std::mem::take(&mut current));
+        }
+        if word_len > max_chars {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let chars: Vec<char> = word.chars().collect();
+            for chunk in chars.chunks(max_chars) {
+                lines.push(chunk.iter().collect());
+            }
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn push_wrapped(out: &mut Vec<String>, text: impl AsRef<str>) {
+    out.extend(wrap_display_line(text.as_ref(), 136));
+}
+
+fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["kind"].as_str() {
+        Some("disc") => {
+            lines.push("Kind: Mounted disc".to_owned());
+            if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Path: {path}"));
+            }
+            if let Some(display) = response.pointer("/title/display").and_then(OperationValue::as_str) {
+                push_wrapped(&mut lines, format!("Title: {display}"));
+            }
+            if let Some(label) = response["volume_label"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Volume label: {label}"));
+            }
+            if let Some(identity) = response["identity"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Identity: {identity}"));
+            }
+            let total_titles = response["titles"].as_array().map_or(0, Vec::len);
+            let chapters = response["chapters"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let feature = response["feature_title"].as_u64();
+            let duration = response["duration_ms"].as_u64().map(format_duration_ms);
+            let mut summary = match feature {
+                Some(num) => format!("Feature title: Title {num}  ·  {} chapter(s)", chapters.len()),
+                None => format!("Chapters: {}", chapters.len()),
+            };
+            if let Some(dur) = duration {
+                summary.push_str(&format!("  ·  {dur}"));
+            }
+            summary.push_str(&format!("  ·  {total_titles} title(s) on disc"));
+            push_wrapped(&mut lines, summary);
+            if let Some(tags) = response["tags"].as_array().filter(|t| !t.is_empty()) {
+                let tag_text = tags
+                    .iter()
+                    .filter_map(|tag| {
+                        Some(format!("{}={}", tag["key"].as_str()?, tag["value"].as_str()?))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                if !tag_text.is_empty() {
+                    push_wrapped(&mut lines, format!("Tags: {tag_text}"));
+                }
+            }
+            for chapter in chapters {
+                let number = chapter["number"].as_u64().unwrap_or(0);
+                let label = chapter["label"].as_str().unwrap_or("");
+                let default_label = format!("Chapter {number:02}");
+                let base = if label.is_empty() {
+                    default_label
+                } else if label == default_label {
+                    label.to_owned()
+                } else {
+                    format!("{number:02}. {label}")
+                };
+                if let Some(start_ms) = chapter["start_ms"].as_u64() {
+                    lines.push(format!("{base}  ·  {}", format_duration_ms(start_ms)));
+                } else {
+                    lines.push(base);
+                }
+            }
+        }
+        Some("image") => {
+            lines.push("Kind: Disc image (ISO9660)".to_owned());
+            if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Path: {path}"));
+            }
+            let label = response["volume_label"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Volume label: {}", if label.is_empty() { "(none)" } else { label }),
+            );
+            if let Some(fp) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Fingerprint: {fp}"));
+            }
+            let prov: Vec<&str> = response["provenance"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(OperationValue::as_str)
+                .collect();
+            if prov.is_empty() {
+                lines.push("Provenance fields: none".to_owned());
+            } else {
+                push_wrapped(&mut lines, format!("Provenance fields dropped: {}", prov.join(", ")));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let state = if response["paused"].as_bool().unwrap_or(false) {
+        "Paused"
+    } else {
+        "Active"
+    };
+    let polls = response["polls"].as_u64().unwrap_or(1);
+    let interval = response["poll_interval_ms"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let confirmations = response["confirmations"].as_u64().unwrap_or(0);
+    let auto_eject = if response.pointer("/tray_policy/auto_eject").and_then(OperationValue::as_bool).unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    let drives = response["drives"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let events = response["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let ledger = response["ledger"].as_u64().unwrap_or(0);
+    let queue = response["queue"].as_u64().unwrap_or(0);
+    let sequence = response["sequence"].as_u64().unwrap_or(0);
+
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Watcher: {state}  ·  Polls: {polls}  ·  Interval: {interval} ms  ·  Elapsed: {elapsed} ms"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Policy: confirmations {confirmations}  ·  Auto-eject: {auto_eject}  ·  Sequence: {sequence}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Summary: {} drive(s)  ·  {} event(s)  ·  {ledger} disc(s) in ledger  ·  {queue} ingest job(s)",
+            drives.len(),
+            events.len()
+        ),
+    );
+    if let Some(cp) = response["checkpoint"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Checkpoint: {cp}"));
+    }
+    for drive in drives {
+        let name = drive["drive"].as_str().unwrap_or("drive");
+        let label = drive["label"].as_str().unwrap_or("");
+        if label.is_empty() {
+            push_wrapped(&mut lines, format!("Drive: {name}  ·  Empty tray"));
+        } else {
+            push_wrapped(&mut lines, format!("Drive: {name}  ·  {label}"));
+        }
+    }
+    for line in response["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(OperationValue::as_str)
+    {
+        push_wrapped(&mut lines, format!("Status: {line}"));
+    }
+    lines
+}
+
+fn operation_result_lines(
+    kind: &str,
+    response: Option<&OperationValue>,
+    raw_result: &str,
+) -> Option<(Vec<String>, &'static str)> {
+    if let Some(resp) = response {
+        if kind == "render_queue" && resp["jobs"].is_array() {
+            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "disc_identify" {
+            let lines = format_disc_identify_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "drive_watch" {
+            let lines = format_drive_watch_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Events"));
+            }
+        }
+        if resp
+            .pointer("/widget/lines")
+            .is_some_and(OperationValue::is_array)
+        {
+            let mut lines = Vec::new();
+            if let Some(path) = resp["path"]
+                .as_str()
+                .or_else(|| resp["root"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                push_wrapped(&mut lines, format!("Source: {path}"));
+            }
+            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Lines"));
+        }
+    }
+    if let Some(err) = raw_result.strip_prefix("Error: ") {
+        if kind == "drive_health" {
+            let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
+                ("unavailable", rest)
+            } else if let Some(rest) = err.strip_prefix("Drive health unmeasured: ") {
+                ("unmeasured", rest)
+            } else {
+                ("unavailable", err)
+            };
+            let mut lines = vec![format!("Condition: {cond}.")];
+            push_wrapped(&mut lines, format!("Fault: {detail}"));
+            return Some((lines, "Details"));
+        }
+        if matches!(kind, "disc_identify" | "drive_watch") {
+            let mut lines = Vec::new();
+            push_wrapped(&mut lines, format!("Error: {err}"));
+            return Some((lines, "Details"));
+        }
+    }
+    None
+}
+
 fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
@@ -1441,22 +1706,44 @@ impl App {
         let result_y = submit_y + 52;
         if result_y < h - 64 {
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
-            let status_offset = if self.operation.last_response.as_ref().is_some_and(|v| v["enabled"].is_boolean()) { 24 } else { 0 };
-            if let Some(status) = self.operation.last_response.as_ref().filter(|v| v["enabled"].is_boolean()) {
-                let watching = status["enabled"] == true;
-                let count = status["ids"].as_array().map_or(0, Vec::len);
-                let errors = status["source_errors"].as_array().map_or(0, Vec::len);
-                c.txt(x + 24, result_y + 22, width - 48,
-                    &format!("Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
-                        if watching { "running" } else { "stopped" },
-                        status["directory"].as_str().unwrap_or("No folder")), 13, true, CYAN);
+            let show_watch_status = self.operation.kind == "render_queue"
+                && self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .is_some_and(|v| v["enabled"].is_boolean());
+            let status_offset = if show_watch_status { 24 } else { 0 };
+            if show_watch_status {
+                if let Some(status) = self.operation.last_response.as_ref() {
+                    let watching = status["enabled"] == true;
+                    let count = status["ids"].as_array().map_or(0, Vec::len);
+                    let errors = status["source_errors"].as_array().map_or(0, Vec::len);
+                    c.txt(
+                        x + 24,
+                        result_y + 22,
+                        width - 48,
+                        &format!(
+                            "Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
+                            if watching { "running" } else { "stopped" },
+                            status["directory"].as_str().unwrap_or("No folder")
+                        ),
+                        13,
+                        true,
+                        CYAN,
+                    );
+                }
             }
-            if let Some(queue) = self
-                .operation
-                .last_response
-                .as_ref()
-                .and_then(|v| v.get("queue"))
-            {
+            let queue_summary = if self.operation.kind == "render_queue" {
+                self.operation
+                    .last_response
+                    .as_ref()
+                    .and_then(|v| v.get("queue"))
+                    .filter(|v| v.is_object())
+            } else {
+                None
+            };
+            let queue_offset = if queue_summary.is_some() { 44 } else { 0 };
+            if let Some(queue) = queue_summary {
                 let counts = [
                     "queued",
                     "running",
@@ -1492,23 +1779,14 @@ impl App {
                     SOFT,
                 );
             }
-            let rendered = self.operation.last_response.as_ref().and_then(|response| {
-                if response["jobs"].is_array() {
-                    Some((
-                        crate::dazzle_queue_widgets::render_lines(response),
-                        "Jobs",
-                    ))
-                } else if response
-                    .pointer("/widget/lines")
-                    .is_some_and(serde_json::Value::is_array)
-                {
-                    Some((crate::dazzle_drive_widgets::render_lines(response), "Lines"))
-                } else {
-                    None
-                }
-            });
+            let lines_y = result_y + 24 + status_offset + queue_offset;
+            let rendered = operation_result_lines(
+                self.operation.kind,
+                self.operation.last_response.as_ref(),
+                &self.operation.result,
+            );
             if let Some((lines, label)) = rendered {
-                let per_page = ((h - result_y - 140) / 20).max(1) as usize;
+                let per_page = ((h - 68 - lines_y) / 20).max(1) as usize;
                 let page = self
                     .operation
                     .job_page
@@ -1541,14 +1819,27 @@ impl App {
                     .take(per_page)
                     .enumerate()
                 {
+                    let color = if line.starts_with("Condition: unavailable")
+                        || line.starts_with("Condition: unmeasured")
+                        || line.starts_with("Fault:")
+                        || line.starts_with("Error:")
+                    {
+                        AMBER
+                    } else if row == 0
+                        && matches!(self.operation.kind, "disc_identify" | "drive_watch" | "drive_health")
+                    {
+                        CYAN
+                    } else {
+                        SOFT
+                    };
                     c.txt(
                         x + 24,
-                        result_y + 68 + row as i32 * 20,
+                        lines_y + row as i32 * 20,
                         width - 48,
                         line,
                         13,
                         false,
-                        SOFT,
+                        color,
                     );
                 }
             } else {
@@ -1556,12 +1847,12 @@ impl App {
                     .operation
                     .result
                     .lines()
-                    .take(((h - 68 - result_y - 68) / 20).max(0) as usize)
+                    .take(((h - 68 - lines_y) / 20).max(0) as usize)
                     .enumerate()
                 {
                     c.txt(
                         x + 24,
-                        result_y + 68 + line as i32 * 20,
+                        lines_y + line as i32 * 20,
                         width - 48,
                         text,
                         13,
@@ -1955,5 +2246,106 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+
+    #[test]
+    fn operations_catalog_has_no_orphan_disc_mastering_and_formats_drive_results_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("drive-gui-results");
+        let names = operation_names();
+        assert!(!names.contains(&"disc_mastering"), "orphan disc_mastering must be removed");
+        const STUDIO_ACTIONS: &[&str] = &[
+            "replay_save",
+            "capture_start",
+            "capture_stop",
+            "scene_new",
+            "scene_switch",
+            "source_switch",
+            "audio_mute",
+            "audio_gain",
+            "studio_status",
+        ];
+        for name in &names {
+            let wired = crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == *name)
+                || STUDIO_ACTIONS.contains(name);
+            assert!(wired, "Operations control {name} has no backend wiring");
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. Disc identity on book_of_life: labeled lines with 29 feature chapters, no raw JSON.
+        let book_of_life = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/book_of_life");
+        app.action("op:kind:disc_identify").unwrap();
+        app.action("op:field:path").unwrap();
+        app.input(book_of_life.to_str().unwrap());
+        app.action("op:field:volume_label").unwrap();
+        app.input("BOOK_OF_LIFE");
+        execute(&mut app, &mut canvas);
+        let (id_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("disc_identify formats labeled lines");
+        assert!(id_lines.iter().any(|l| l == "Kind: Mounted disc"), "{id_lines:?}");
+        assert!(id_lines.iter().any(|l| l.contains("Title 2") && l.contains("29 chapter")), "{id_lines:?}");
+        assert!(id_lines.iter().any(|l| l.contains("Chapter 01") && l.contains("00:00:00")), "{id_lines:?}");
+        assert!(id_lines.iter().any(|l| l.contains("Chapter 29") && l.contains("01:35:26")), "{id_lines:?}");
+        assert!(!id_lines.iter().any(|l| l.trim() == "{" || l.contains("\"chapters\"")), "{id_lines:?}");
+        app.draw(&mut canvas);
+        let snap_dir = data.path.join("snaps");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(
+            snap_dir.join("gui-disc-identify.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 2. Optical drive watcher: labeled lines, real polling, no render-queue summary lines.
+        app.action("op:kind:drive_watch").unwrap();
+        app.action("op:field:poll_interval_ms").unwrap();
+        app.input("50");
+        app.action("op:field:polls").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let (watch_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("drive_watch formats labeled lines");
+        assert!(watch_lines.iter().any(|l| l.starts_with("Watcher:") && l.contains("Polls: 2")), "{watch_lines:?}");
+        assert!(!watch_lines.iter().any(|l| l.contains("dead_lettered") || l.contains("Throughput")), "{watch_lines:?}");
+        assert!(!watch_lines.iter().any(|l| l.trim() == "{"), "{watch_lines:?}");
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-drive-watch.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 3. Failed Drive health (non-optical path): surfaces unavailable condition and fault text.
+        app.action("op:kind:drive_health").unwrap();
+        app.action("op:field:path").unwrap();
+        app.input(data.path.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (fault_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("failed drive_health formats fault lines");
+        assert!(fault_lines.iter().any(|l| l == "Condition: unavailable."), "{fault_lines:?}");
+        assert!(fault_lines.iter().any(|l| l.contains("Fault:") && l.contains("not an optical drive")), "{fault_lines:?}");
+        assert!(!fault_lines.iter().any(|l| l.contains("No readings are recorded yet.")), "{fault_lines:?}");
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-drive-health-fault.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
     }
 }

@@ -2422,7 +2422,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "drive_watch",
-        "Optical drive hotplug watcher (poll_interval_ms, confirmations, auto_eject, paused, cancel_job)",
+        "Optical drive hotplug watcher (poll_interval_ms, polls, duration_ms, confirmations, auto_eject, paused, cancel_job)",
         r#"{}"#,
     ),
     (

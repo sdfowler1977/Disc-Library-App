@@ -36,7 +36,7 @@ const DEGRADED_JITTER_PERMILLE: u64 = 300;
 /// advice.
 const SLOWDOWN_PERMILLE: u64 = 250;
 /// The attempt count at which the retry window advice fires.
-const RETRY_WINDOW_ATTEMPTS: u8 = 8;
+const RETRY_WINDOW_ATTEMPTS: u64 = 8;
 /// The retried-sector count below which a retry concentration cannot be
 /// localized to one region.
 const LOCALIZED_RETRY_MIN_SECTORS: u64 = 16;
@@ -75,7 +75,7 @@ pub struct ReadObservation {
     /// Number of sectors the request covered.
     pub sectors: u32,
     /// Attempts made; a first-pass read makes exactly one.
-    pub attempts: u8,
+    pub attempts: u64,
     pub outcome: ReadOutcome,
 }
 
@@ -102,11 +102,11 @@ pub struct RetryStatistics {
     pub failed_reads: u64,
     /// Total retry events: the sum of attempts minus one over all reads.
     pub retries: u64,
-    pub max_attempts: u8,
+    pub max_attempts: u64,
     /// The sector with the most attempts; the lowest sector on a tie.
     pub worst_sector: Option<u64>,
     /// Attempts-count histogram, sorted by attempt count.
-    pub attempts: Vec<(u8, u64)>,
+    pub attempts: Vec<(u64, u64)>,
     /// Retried reads per mille of recorded reads.
     pub retry_permille: u64,
     /// Failed reads per mille of recorded reads.
@@ -251,10 +251,12 @@ pub struct SpliceGapAudit {
 /// Overall disc condition derived from the recorded telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiscCondition {
+    Unmeasured,
     Sound,
     Watch,
     Degraded,
     Failing,
+    Unavailable,
 }
 
 /// The part of the product a care action addresses.
@@ -357,12 +359,14 @@ fn tier_for(value: u64, watch: u64, degraded: u64, failing: u64) -> DiscConditio
 }
 
 /// Lower-case display name of a condition tier.
-fn condition_name(condition: DiscCondition) -> &'static str {
+pub fn condition_name(condition: DiscCondition) -> &'static str {
     match condition {
+        DiscCondition::Unmeasured => "unmeasured",
         DiscCondition::Sound => "sound",
         DiscCondition::Watch => "watch",
         DiscCondition::Degraded => "degraded",
         DiscCondition::Failing => "failing",
+        DiscCondition::Unavailable => "unavailable",
     }
 }
 
@@ -455,11 +459,11 @@ impl DriveHealth {
     pub fn retry_statistics(&self) -> RetryStatistics {
         let mut stats = RetryStatistics::default();
         let mut histogram = BTreeMap::new();
-        let mut worst: Option<(u8, u64)> = None;
+        let mut worst: Option<(u64, u64)> = None;
         for observation in &self.observations {
             stats.reads += 1;
             *histogram.entry(observation.attempts).or_insert(0) += 1;
-            stats.retries += u64::from(observation.attempts) - 1;
+            stats.retries = stats.retries.saturating_add(observation.attempts - 1);
             stats.max_attempts = stats.max_attempts.max(observation.attempts);
             let more = match worst {
                 Some(current) => observation.attempts > current.0
@@ -664,10 +668,14 @@ impl DriveHealth {
     }
 
     /// Overall disc condition derived from every recorded figure: the worst
-    /// tier reached by any single measure.
+    /// tier reached by any single measure. A session with no recorded reads
+    /// or rate samples is unmeasured rather than sound.
     pub fn condition(&self) -> DiscCondition {
         let retry = self.retry_statistics();
         let profile = self.rate_profile();
+        if retry.reads == 0 && profile.samples == 0 {
+            return DiscCondition::Unmeasured;
+        }
         let gaps = self.splice_gap_audit();
         let mut tier = DiscCondition::Sound;
         tier = tier.max(tier_for(
@@ -831,6 +839,12 @@ impl DriveHealth {
 
     /// A deterministic plain-text report of every analysis.
     pub fn render_report(&self) -> String {
+        self.render_report_with_condition(self.condition())
+    }
+
+    /// A deterministic plain-text report with an explicit condition header,
+    /// used when a scan fault prevented any sectors from being measured.
+    pub fn render_report_with_condition(&self, condition: DiscCondition) -> String {
         let retry = self.retry_statistics();
         let profile = self.rate_profile();
         let heatmap = self.region_heatmap();
@@ -840,7 +854,7 @@ impl DriveHealth {
         out.push_str("drive health report\n");
         out.push_str(&format!(
             "condition: {}\n",
-            condition_name(self.condition())
+            condition_name(condition)
         ));
         out.push_str("sector retry statistics\n");
         out.push_str(&format!(
@@ -936,7 +950,7 @@ pub const HEALTH_WINDOW_SECTORS: u32 = 32;
 pub const RATE_WINDOW_SECTORS: u32 = 512;
 
 /// The number of attempts one read is given before it counts as failed.
-pub const DEFAULT_READ_ATTEMPTS: u8 = 3;
+pub const DEFAULT_READ_ATTEMPTS: u64 = 3;
 
 /// One optical drive the product can measure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,6 +977,171 @@ pub fn drive_devices() -> Vec<DriveDevice> {
             root: drive.root,
             label: drive.label,
             kind: drive.kind,
+        })
+        .collect()
+}
+
+/// Resolve one caller-supplied path against the platform's enumerated optical
+/// drives. Non-optical block devices, character devices and ordinary folders
+/// are refused so they are never opened as optical media.
+pub fn resolve_optical_drive(root: &std::path::Path) -> R<DriveDevice> {
+    let devices = drive_devices();
+
+    #[cfg(windows)]
+    {
+        let letter_of = |path: &std::path::Path| -> Option<char> {
+            let text = path.to_string_lossy();
+            let trimmed = text
+                .strip_prefix(r"\\.\")
+                .or_else(|| text.strip_prefix(r"\\?\"))
+                .unwrap_or(&text);
+            let bytes = trimmed.as_bytes();
+            let is_root = bytes.len() == 2
+                || (bytes.len() == 3 && (bytes[2] == b'\\' || bytes[2] == b'/'));
+            if is_root && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                Some(bytes[0].to_ascii_uppercase() as char)
+            } else {
+                None
+            }
+        };
+        if let Some(want) = letter_of(root) {
+            if let Some(found) = devices
+                .into_iter()
+                .find(|device| letter_of(&device.root) == Some(want))
+            {
+                return Ok(found);
+            }
+        }
+        if !root.exists() {
+            return Err(format!("{}: the drive path does not exist", root.display()));
+        }
+        return Err(format!(
+            "{}: not an optical drive (no matching optical drive enumerated)",
+            root.display()
+        ));
+    }
+
+    #[cfg(not(windows))]
+    if !root.exists() {
+        return Err(format!("{}: the drive path does not exist", root.display()));
+    }
+    #[cfg(not(windows))]
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    #[cfg(target_os = "linux")]
+    {
+        let optical_mounts = linux_optical_mounts();
+        let is_optical_block = |path: &std::path::Path| -> bool {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !resolved.starts_with("/dev/") {
+                return false;
+            }
+            let Some(name) = resolved.file_name() else {
+                return false;
+            };
+            std::fs::read_to_string(
+                std::path::Path::new("/sys/class/block")
+                    .join(name)
+                    .join("device/type"),
+            )
+            .is_ok_and(|kind| kind.trim() == "5")
+        };
+
+        for device in &devices {
+            let dev_canon =
+                std::fs::canonicalize(&device.root).unwrap_or_else(|_| device.root.clone());
+            if device.root == root || dev_canon == canon {
+                let backing_optical = is_optical_block(&dev_canon)
+                    || optical_mounts.iter().any(|(_, mount)| mount == &dev_canon);
+                if backing_optical {
+                    return Ok(device.clone());
+                }
+            }
+        }
+        if is_optical_block(&canon) {
+            if let Some((_, mount)) = optical_mounts.iter().find(|(dev, _)| dev == &canon) {
+                if let Some(found) = devices.iter().find(|d| {
+                    std::fs::canonicalize(&d.root).unwrap_or_else(|_| d.root.clone()) == *mount
+                }) {
+                    return Ok(DriveDevice {
+                        name: canon.display().to_string(),
+                        root: canon,
+                        label: found.label.clone(),
+                        kind: found.kind.clone(),
+                    });
+                }
+            }
+            return Ok(DriveDevice {
+                name: canon.display().to_string(),
+                root: canon,
+                label: String::new(),
+                kind: String::new(),
+            });
+        }
+        if let Some((_, mount)) = optical_mounts.iter().find(|(dev, _)| dev == &canon) {
+            if let Some(found) = devices.iter().find(|d| {
+                std::fs::canonicalize(&d.root).unwrap_or_else(|_| d.root.clone()) == *mount
+            }) {
+                return Ok(DriveDevice {
+                    name: canon.display().to_string(),
+                    root: canon,
+                    label: found.label.clone(),
+                    kind: found.kind.clone(),
+                });
+            }
+            return Ok(DriveDevice {
+                name: canon.display().to_string(),
+                root: canon,
+                label: String::new(),
+                kind: String::new(),
+            });
+        }
+        return Err(format!(
+            "{}: not an optical drive (no matching optical drive enumerated)",
+            root.display()
+        ));
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        for device in devices {
+            let dev_canon =
+                std::fs::canonicalize(&device.root).unwrap_or_else(|_| device.root.clone());
+            if device.root == root || dev_canon == canon {
+                return Ok(device);
+            }
+        }
+        Err(format!(
+            "{}: not an optical drive (no matching optical drive enumerated)",
+            root.display()
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_optical_mounts() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    let unescape = |text: &str| {
+        std::path::PathBuf::from(
+            text.replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\134", "\\"),
+        )
+    };
+    std::fs::read_to_string("/proc/self/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let dev = unescape(fields.next()?);
+            let mount = unescape(fields.next()?);
+            let fstype = fields.next()?;
+            if dev.starts_with("/dev/") && matches!(fstype, "iso9660" | "udf" | "fuse.udf") {
+                let dev = std::fs::canonicalize(&dev).unwrap_or(dev);
+                let mount = std::fs::canonicalize(&mount).unwrap_or(mount);
+                Some((dev, mount))
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -996,6 +1175,16 @@ pub struct DriveScan {
 }
 
 impl DriveScan {
+    /// The condition derived from the measurement. A scan that suffered a
+    /// fault before any sector could be read is unavailable rather than sound.
+    pub fn condition(&self) -> DiscCondition {
+        if self.fault.is_some() && self.sectors == 0 {
+            DiscCondition::Unavailable
+        } else {
+            self.health.condition()
+        }
+    }
+
     /// A deterministic plain-text rendering of the measurement.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -1014,7 +1203,7 @@ impl DriveScan {
             "  read {} sectors  {} bytes  {} attempts\n",
             self.sectors, self.bytes, self.attempts
         ));
-        out.push_str(&self.health.render_report());
+        out.push_str(&self.health.render_report_with_condition(self.condition()));
         out
     }
 }
@@ -1028,7 +1217,32 @@ impl DriveScan {
 /// every attempt is a failed read. No outcome is invented, and a drive
 /// that cannot be read reports the fault the platform raised rather than a
 /// figure standing in for one.
-pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
+pub fn scan_drive(device: &DriveDevice, attempts: u64) -> R<DriveScan> {
+    let io = match disc_os_ffi::dvd_css_io::DvdDriveIo::open(&device.root) {
+        Ok(io) => io,
+        Err(fault) => {
+            return Ok(DriveScan {
+                device: device.clone(),
+                health: DriveHealth::new(),
+                sectors: 0,
+                bytes: 0,
+                attempts: 0,
+                fault: Some(format!(
+                    "the drive {} could not be opened: {fault}",
+                    device.root.display()
+                )),
+            });
+        }
+    };
+    scan_drive_io(device, &io, attempts)
+}
+
+/// Measures one already-opened drive or image descriptor by reading its real sectors.
+pub fn scan_drive_io(
+    device: &DriveDevice,
+    io: &disc_os_ffi::dvd_css_io::DvdDriveIo,
+    attempts: u64,
+) -> R<DriveScan> {
     let budget = attempts.max(1);
     let mut health = DriveHealth::new();
     let mut scan = DriveScan {
@@ -1039,17 +1253,7 @@ pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
         attempts: 0,
         fault: None,
     };
-    let io = match disc_os_ffi::dvd_css_io::DvdDriveIo::open(&device.root) {
-        Ok(io) => io,
-        Err(fault) => {
-            scan.fault = Some(format!(
-                "the drive {} could not be opened: {fault}",
-                device.root.display()
-            ));
-            return Ok(scan);
-        }
-    };
-    let capacity = match disc_os_ffi::dvd_css_io::drive_capacity(&device.root) {
+    let capacity = match io.capacity() {
         Ok(bytes) => bytes,
         Err(fault) => {
             scan.fault = Some(format!(
@@ -1074,7 +1278,7 @@ pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
     while sector < total_sectors {
         let count = HEALTH_WINDOW_SECTORS.min((total_sectors - sector) as u32);
         let started = std::time::Instant::now();
-        let mut attempt = 0u8;
+        let mut attempt = 0u64;
         let mut read = None;
         while attempt < budget {
             attempt += 1;
@@ -1125,27 +1329,23 @@ pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
         } else {
             ReadOutcome::FirstPass
         };
-        health
-            .record_read(ReadObservation {
-                sector,
-                sectors: count,
-                attempts: attempt,
-                outcome,
-            })
-            .map_err(|e| e)?;
-        scan.attempts += u64::from(attempt);
+        health.record_read(ReadObservation {
+            sector,
+            sectors: count,
+            attempts: attempt,
+            outcome,
+        })?;
+        scan.attempts = scan.attempts.saturating_add(attempt);
         scan.sectors += u64::from(count);
         scan.bytes += read.bytes;
         rate_sectors += count;
         rate_micros += read.elapsed_micros;
         if rate_sectors >= RATE_WINDOW_SECTORS {
-            health
-                .record_rate_sample(RateSample {
-                    sector: rate_sector,
-                    sectors: rate_sectors,
-                    elapsed_micros: rate_micros,
-                })
-                .map_err(|e| e)?;
+            health.record_rate_sample(RateSample {
+                sector: rate_sector,
+                sectors: rate_sectors,
+                elapsed_micros: rate_micros,
+            })?;
             rate_sector += u64::from(rate_sectors);
             rate_sectors = 0;
             rate_micros = 0;
@@ -1153,13 +1353,11 @@ pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
         sector += u64::from(count);
     }
     if rate_sectors > 0 {
-        health
-            .record_rate_sample(RateSample {
-                sector: rate_sector,
-                sectors: rate_sectors,
-                elapsed_micros: rate_micros,
-            })
-            .map_err(|e| e)?;
+        health.record_rate_sample(RateSample {
+            sector: rate_sector,
+            sectors: rate_sectors,
+            elapsed_micros: rate_micros,
+        })?;
     }
     scan.health = health;
     Ok(scan)
@@ -1170,7 +1368,7 @@ pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
 /// A machine with no optical drive reports so plainly: the measurement
 /// fails with the fact that no drive is attached rather than with a figure
 /// that stands in for one.
-pub fn scan_attached_drives(attempts: u8) -> R<Vec<DriveScan>> {
+pub fn scan_attached_drives(attempts: u64) -> R<Vec<DriveScan>> {
     let devices = drive_devices();
     if devices.is_empty() {
         return Err("no optical drive is attached to this machine".into());
@@ -1186,7 +1384,7 @@ pub fn scan_attached_drives(attempts: u8) -> R<Vec<DriveScan>> {
 mod tests {
     use super::*;
 
-    fn obs(sector: u64, sectors: u32, attempts: u8, outcome: ReadOutcome) -> ReadObservation {
+    fn obs(sector: u64, sectors: u32, attempts: u64, outcome: ReadOutcome) -> ReadObservation {
         ReadObservation {
             sector,
             sectors,
@@ -1783,7 +1981,8 @@ mod tests {
     fn report_renders_every_section() {
         let report = DriveHealth::new().render_report();
         assert!(report.contains("drive health report"));
-        assert!(report.contains("condition: sound"));
+        assert!(report.contains("condition: unmeasured"));
+        assert!(!report.contains("condition: sound"));
         assert!(report.contains("sector retry statistics"));
         assert!(report.contains("read rate profile"));
         assert!(report.contains("region heatmap"));
@@ -1845,6 +2044,86 @@ mod tests {
             "seamless",
         ] {
             assert!(!product.contains(token), "the naming token {token:?} must not appear");
+        }
+    }
+
+    #[test]
+    fn empty_session_and_faulted_scan_never_report_sound() {
+        let empty = DriveHealth::new();
+        assert_eq!(empty.condition(), DiscCondition::Unmeasured);
+        assert_eq!(condition_name(empty.condition()), "unmeasured");
+
+        let faulted = DriveScan {
+            device: DriveDevice {
+                name: "/dev/sr0".into(),
+                root: std::path::PathBuf::from("/dev/sr0"),
+                label: String::new(),
+                kind: String::new(),
+            },
+            health: DriveHealth::new(),
+            sectors: 0,
+            bytes: 0,
+            attempts: 0,
+            fault: Some("the drive /dev/sr0 holds no readable medium".into()),
+        };
+        assert_eq!(faulted.condition(), DiscCondition::Unavailable);
+        let rendered = faulted.render();
+        assert!(rendered.contains("condition: unavailable"), "{rendered}");
+        assert!(!rendered.contains("condition: sound"), "{rendered}");
+        assert!(rendered.contains("holds no readable medium"), "{rendered}");
+    }
+
+    #[test]
+    fn scan_drive_io_reads_real_image_sectors_with_wide_attempt_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "drive-health-scan-io-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disc-image.iso");
+        let sectors = 96usize;
+        let payload: Vec<u8> = (0..sectors * SECTOR_BYTES as usize)
+            .map(|i| ((i * 19 + 5) % 251) as u8)
+            .collect();
+        std::fs::write(&img, &payload).unwrap();
+
+        let io = disc_os_ffi::dvd_css_io::DvdDriveIo::open_image(&img).unwrap();
+        let device = DriveDevice {
+            name: img.display().to_string(),
+            root: img.clone(),
+            label: "TEST_ISO".into(),
+            kind: "ISO".into(),
+        };
+        // Attempts > 255 must work without an artificial u8 ceiling.
+        let scan = scan_drive_io(&device, &io, 300).unwrap();
+        assert_eq!(scan.fault, None);
+        assert_eq!(scan.sectors, sectors as u64);
+        assert_eq!(scan.bytes, payload.len() as u64);
+        assert_eq!(scan.condition(), DiscCondition::Sound);
+        assert_eq!(scan.health.retry_statistics().reads, 3);
+        assert_eq!(scan.health.rate_profile().samples, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_optical_drive_refuses_non_optical_paths() {
+        let dir = std::env::temp_dir();
+        let err = resolve_optical_drive(&dir).expect_err("temp dir is not an optical drive");
+        assert!(err.contains("not an optical drive"), "{err}");
+
+        #[cfg(target_os = "linux")]
+        for path in ["/", "/dev/null", "/dev/nvme0n1", "/dev/loop0"] {
+            let p = std::path::Path::new(path);
+            if p.exists() {
+                let err = resolve_optical_drive(p)
+                    .expect_err(&format!("{path} must be refused as non-optical"));
+                assert!(err.contains("not an optical drive"), "{path}: {err}");
+            }
         }
     }
 

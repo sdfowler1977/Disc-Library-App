@@ -259,6 +259,20 @@ include!("supplement.rs");
 pub(crate) fn single_feature(all:&[serde_json::Value],unknown:Option<u64>)->bool{
     auto_feature(all,unknown).is_some()||mapped_feature(all,unknown).is_some()||menu_pair(all).is_some()
 }
+pub(crate) fn feature_title_number(root: &Path) -> Option<u16> {
+    let parent = if root.join("VIDEO_TS").is_dir() {
+        root
+    } else if root.join("VIDEO_TS.IFO").is_file() {
+        root.parent()?
+    } else {
+        return None;
+    };
+    let (all, unknown) = title_inventory(parent).ok()?;
+    let target = auto_feature(&all, unknown)
+        .or_else(|| mapped_feature(&all, unknown))
+        .or_else(|| menu_pair(&all))?;
+    u16::try_from(target).ok()
+}
 pub(crate) fn paired_editions(all:&[serde_json::Value],unknown:Option<u64>)->bool{menu_pair(all).is_some()||mapped_feature(all,unknown).is_some()}
 include!("batch_reader.rs");
 fn counterpart<'a>(
