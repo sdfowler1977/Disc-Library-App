@@ -749,6 +749,35 @@ pub fn measure_one(
     measure(&[picture.clone()], settings, reference)
 }
 
+/// Re-measure the corrected pictures and report the error the correction
+/// left behind: the largest chroma drift, the largest phase error and the
+/// largest black-code error across the pass. A converged correction answers
+/// at rounding distance from zero on all three. The reference only stands
+/// in while it still shares the corrected geometry; a picture the border
+/// crop changed is verified without it.
+fn verify_correction(
+    corrected: &[Picture],
+    settings: &Settings,
+    reference: Option<&Picture>,
+) -> R<(f64, f64, f64)> {
+    let verify_reference = reference.filter(|reference| {
+        corrected.first().is_some_and(|picture| {
+            reference.width == picture.width && reference.height == picture.height
+        })
+    });
+    let target_black = settings.levels.black_code();
+    let mut drift: f64 = 0.0;
+    let mut phase: f64 = 0.0;
+    let mut black: f64 = 0.0;
+    for picture in corrected {
+        let remeasured = measure_one(picture, settings, verify_reference)?;
+        drift = drift.max(remeasured.chroma.cb_drift.abs().max(remeasured.chroma.cr_drift.abs()));
+        phase = phase.max(remeasured.chroma.phase_error_deg.abs());
+        black = black.max((remeasured.levels.black_code - target_black).abs());
+    }
+    Ok((drift, phase, black))
+}
+
 // ---------------------------------------------------------------- correction
 
 /// Crop the head-switching band rows away. Each edge is rounded down to an
@@ -993,9 +1022,9 @@ pub fn run(args: &[String]) -> R<String> {
                     .ok_or_else(|| format!("--size needs WIDTHxHEIGHT, got {value}"))?;
                 size = Some((
                     w.parse()
-                        .map_err(|_| format!("Invalid --size width in {value}"))?,
+                        .map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?,
                     h.parse()
-                        .map_err(|_| format!("Invalid --size height in {value}"))?,
+                        .map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?,
                 ));
             }
             "--levels" => {
@@ -1077,6 +1106,8 @@ pub fn run(args: &[String]) -> R<String> {
         out.extend_from_slice(&picture.cr);
     }
     std::fs::write(output, out).map_err(|e| format!("write {output}: {e}"))?;
+    let (residual_drift, residual_phase, residual_black) =
+        verify_correction(&corrected, &settings, reference.as_ref())?;
     let border = if calibration.border.found {
         format!(
             "head switch: {} top, {} bottom lines, confidence {:.2}",
@@ -1102,7 +1133,9 @@ pub fn run(args: &[String]) -> R<String> {
          white {:.1} code ({:.1} IRE)   ·   \
          crushed {:.1}%, clipped {:.1}%   ·   \
          chroma drift {:+.1}/{:+.1}   ·   {phase}   ·   \
-         delay {:+.2} samples, confidence {:.2}",
+         delay {:+.2} samples, confidence {:.2}   ·   \
+         verify: residual drift {residual_drift:.1}, phase {residual_phase:.1} deg, \
+         black {residual_black:.1} code",
         calibration.levels.black_code,
         calibration.levels.black_ire,
         calibration.levels.setup_ire,
@@ -1115,6 +1148,168 @@ pub fn run(args: &[String]) -> R<String> {
         calibration.chroma.delay_samples,
         calibration.chroma.delay_confidence,
     ))
+}
+
+// ------------------------------------------------------------- operation
+
+/// Read one field of the operation payload as a string.
+fn operation_str(x: &serde_json::Value, name: &str) -> R<String> {
+    x.get(name)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("The calibration needs a {name}"))
+}
+
+/// Read one optional numeric field of the operation payload.
+fn operation_opt_number(x: &serde_json::Value, name: &str) -> Option<f64> {
+    x.get(name).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+}
+
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it calibrates one tape capture and answers with the measurement.
+///
+/// ```text
+/// {"source": PATH, "output": PATH, "size": "WxH", "levels": "legal|full",
+///  "setup": IRE, "border": false, "chroma": false, "delay_limit": N,
+///  "reference": "bars|PATH", "crop_border": true}
+/// ```
+///
+/// Every field but `source` and `output` is optional. `size` is the geometry
+/// of a raw picture source; a capture container carries its own. `border` and
+/// `chroma` switch the two measurement stages off, exactly as the command
+/// line's `--no-border` and `--no-chroma` do. The answer carries the border,
+/// level and chroma reports of the pass, the verify residuals the corrected
+/// pictures answer to, and the picture it corrected.
+pub fn operation(x: &serde_json::Value) -> R<serde_json::Value> {
+    let source = operation_str(x, "source")?;
+    let output = operation_str(x, "output")?;
+    let mut settings = Settings::default();
+    let mut size: Option<(usize, usize)> = None;
+    let mut reference: Option<String> = None;
+    let mut crop = false;
+    if let Some(value) = x.get("size").and_then(|v| v.as_str()) {
+        let (w, h) = value
+            .split_once('x')
+            .ok_or_else(|| format!("size needs WIDTHxHEIGHT, got {value}"))?;
+        size = Some((
+            w.trim().parse().map_err(|_| {
+                format!("size needs WIDTHxHEIGHT, got {value}")
+            })?,
+            h.trim().parse().map_err(|_| {
+                format!("size needs WIDTHxHEIGHT, got {value}")
+            })?,
+        ));
+    }
+    if let Some(value) = x.get("levels").and_then(|v| v.as_str()) {
+        let setup = settings.levels.setup_ire;
+        settings.levels = match value.to_ascii_lowercase().as_str() {
+            "legal" => Levels::legal(setup),
+            "full" => Levels::full_range(setup),
+            other => return Err(format!("Use legal or full for levels, got {other}")),
+        };
+    }
+    if let Some(value) = operation_opt_number(x, "setup") {
+        settings.levels.setup_ire = value.clamp(0.0, 40.0);
+    }
+    if let Some(value) = x.get("border").and_then(|v| v.as_bool()) {
+        settings.border = value;
+    }
+    if let Some(value) = x.get("chroma").and_then(|v| v.as_bool()) {
+        settings.chroma_phase = value;
+        settings.chroma_delay = value;
+        settings.chroma_dc = value;
+    }
+    if let Some(value) = operation_opt_number(x, "delay_limit") {
+        settings.chroma_delay_limit = (value.round() as usize).min(64);
+    }
+    if let Some(value) = x.get("reference").and_then(|v| v.as_str()) {
+        reference = Some(value.to_owned());
+    }
+    if let Some(value) = x.get("crop_border").and_then(|v| v.as_bool()) {
+        crop = value;
+    }
+    let pictures = load_capture(&source, size)?;
+    let reference: Option<Picture> = match reference.as_deref() {
+        Some(value) if value.eq_ignore_ascii_case("bars") => {
+            Some(bars(pictures[0].width, pictures[0].height))
+        }
+        Some(path) => {
+            let mut loaded = load_capture(path, size)?;
+            if loaded.len() != 1 {
+                return Err(format!("The reference file {path} holds {} pictures", loaded.len()));
+            }
+            Some(loaded.swap_remove(0))
+        }
+        None => None,
+    };
+    let calibration = measure(&pictures, &settings, reference.as_ref())?;
+    let (width, height, count) = (
+        pictures[0].width,
+        pictures[0].height,
+        pictures.len(),
+    );
+    let mut corrected = Vec::with_capacity(count);
+    for picture in &pictures {
+        corrected.push(apply(picture, &calibration, crop)?);
+    }
+    let mut out = Vec::with_capacity(
+        corrected
+            .iter()
+            .map(|p| p.luma.len() + p.cb.len() + p.cr.len())
+            .sum::<usize>(),
+    );
+    for picture in &corrected {
+        out.extend_from_slice(&picture.luma);
+        out.extend_from_slice(&picture.cb);
+        out.extend_from_slice(&picture.cr);
+    }
+    std::fs::write(&output, out).map_err(|e| format!("write {output}: {e}"))?;
+    let (residual_drift, residual_phase, residual_black) =
+        verify_correction(&corrected, &settings, reference.as_ref())?;
+    Ok(serde_json::json!({
+        "source": source,
+        "output": output,
+        "width": width,
+        "height": height,
+        "pictures": count,
+        "crop_border": crop,
+        "border": {
+            "found": calibration.border.found,
+            "top_lines": calibration.border.top_lines,
+            "bottom_lines": calibration.border.bottom_lines,
+            "confidence": calibration.border.confidence,
+        },
+        "levels": {
+            "black_code": calibration.levels.black_code,
+            "white_code": calibration.levels.white_code,
+            "black_ire": calibration.levels.black_ire,
+            "white_ire": calibration.levels.white_ire,
+            "setup_ire": calibration.levels.setup_ire,
+            "crushed_blacks": calibration.levels.crushed_blacks,
+            "clipped_whites": calibration.levels.clipped_whites,
+            "slope": calibration.levels.slope,
+            "intercept": calibration.levels.intercept,
+        },
+        "chroma": {
+            "cb_drift": calibration.chroma.cb_drift,
+            "cr_drift": calibration.chroma.cr_drift,
+            "phase_error_deg": calibration.chroma.phase_error_deg,
+            "phase_locked": calibration.chroma.phase_locked,
+            "phase_samples": calibration.chroma.phase_samples,
+            "delay_samples": calibration.chroma.delay_samples,
+            "delay_confidence": calibration.chroma.delay_confidence,
+        },
+        "verify": {
+            "pictures": count,
+            "residual_drift": residual_drift,
+            "residual_phase_deg": residual_phase,
+            "residual_black_code": residual_black,
+        },
+    }))
 }
 
 // ---------------------------------------------------------------- tests
@@ -1419,6 +1614,39 @@ mod tests {
     }
 
     #[test]
+    fn verify_reports_the_residual_a_converged_correction_leaves() {
+        let settings = Settings::default();
+        let picture = level_picture(64, 64);
+        let calibration = measure_one(&picture, &settings, None).unwrap();
+        let corrected = apply(&picture, &calibration, false).unwrap();
+        let (drift, phase, black) = verify_correction(&[corrected], &settings, None).unwrap();
+        assert!(drift < 2.0, "the corrected chroma still drifts by {drift}");
+        assert!(
+            phase < 2.0,
+            "the corrected chroma still carries {phase} deg of phase error"
+        );
+        assert!(
+            black < 2.0,
+            "the corrected black still sits {black} codes off target"
+        );
+    }
+
+    #[test]
+    fn verify_drops_a_reference_that_no_longer_matches_the_geometry() {
+        let settings = Settings::default();
+        let picture = level_picture(64, 64);
+        let reference = level_picture(32, 32);
+        // Measuring the picture against the mismatched reference would
+        // refuse; the verify pass drops it and still answers. The picture
+        // carries no correction here, so only the geometry drop is under
+        // test, not convergence.
+        let (drift, _phase, black) =
+            verify_correction(&[picture], &settings, Some(&reference)).unwrap();
+        assert!(drift < 2.0, "the flat chroma still drifts by {drift}");
+        assert!(black < 10.0, "the verify pass lost the picture: {black}");
+    }
+
+    #[test]
     fn crushed_blacks_and_clipped_whites_are_measured() {
         let mut picture = Picture::new(64, 64);
         for y in 0..64 {
@@ -1708,6 +1936,81 @@ mod tests {
         let args: Vec<String> = vec!["--vhs-calibrate".into()];
         let err = run(&args).unwrap_err();
         assert!(err.contains("INPUT"));
+
+        let _ = std::fs::remove_file(&in_path);
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn operation_calibrates_a_capture_and_reports_the_measurement() {
+        let frames = vec![
+            banded(64, 64, 0, 6, 21),
+            banded(64, 64, 0, 6, 22),
+            banded(64, 64, 0, 6, 23),
+        ];
+        let in_path = scratch("op-in");
+        std::fs::write(&in_path, container_bytes(&frames)).unwrap();
+        let out_path = scratch("op-out");
+        let report = operation(&serde_json::json!({
+            "source": in_path.to_str().unwrap(),
+            "output": out_path.to_str().unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(report["source"], in_path.to_str().unwrap());
+        assert_eq!(report["output"], out_path.to_str().unwrap());
+        assert_eq!(report["width"], 64);
+        assert_eq!(report["height"], 64);
+        assert_eq!(report["pictures"], 3);
+        assert_eq!(report["crop_border"], false);
+        // The head-switching band the frames carry is measured and reported.
+        assert_eq!(report["border"]["found"], true);
+        assert_eq!(report["border"]["bottom_lines"], 6);
+        assert!(report["border"]["confidence"].as_f64().unwrap() > 0.5);
+        // The levels of the bars content are measured.
+        assert!(report["levels"]["black_code"].as_f64().unwrap() > 0.0);
+        assert!(report["levels"]["white_code"].as_f64().unwrap() > 0.0);
+        assert!(report["levels"]["slope"].as_f64().unwrap() > 0.0);
+        // The written picture is the corrected capture, one raw frame per input.
+        let written = std::fs::read(&out_path).unwrap();
+        assert_eq!(written.len(), 3 * 64 * 64 * 3 / 2);
+        for path in [&in_path, &out_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn operation_options_switch_stages_off_and_correct() {
+        let frames = vec![delayed_picture(64, 64, 2.0), delayed_picture(64, 64, 2.0)];
+        let in_path = scratch("op-opt-in");
+        std::fs::write(&in_path, container_bytes(&frames)).unwrap();
+        let out_path = scratch("op-opt-out");
+        // The chroma stage is measured against the colour bars and switched
+        // off; the border stage is switched off with it.
+        let report = operation(&serde_json::json!({
+            "source": in_path.to_str().unwrap(),
+            "output": out_path.to_str().unwrap(),
+            "chroma": false,
+            "border": false,
+            "crop_border": true,
+            "reference": "bars",
+        }))
+        .unwrap();
+        assert_eq!(report["border"]["found"], false);
+        assert_eq!(report["chroma"]["phase_locked"], false);
+        assert_eq!(report["crop_border"], true);
+        assert!(out_path.is_file());
+
+        // A missing source is refused.
+        let err = operation(&serde_json::json!({"output": "/tmp/none"})).unwrap_err();
+        assert!(err.contains("source"));
+        // An invalid size is refused.
+        let err = operation(&serde_json::json!({
+            "source": in_path.to_str().unwrap(),
+            "output": out_path.to_str().unwrap(),
+            "size": "sixty-four",
+        }))
+        .unwrap_err();
+        assert!(err.contains("WIDTHxHEIGHT"));
 
         let _ = std::fs::remove_file(&in_path);
         let _ = std::fs::remove_file(&out_path);

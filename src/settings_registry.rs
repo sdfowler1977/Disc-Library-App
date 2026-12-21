@@ -2415,6 +2415,26 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "vhs_calibration",
+        "Tape calibration (source, output, size, levels, setup, border, chroma, delay limit, reference, crop border)",
+        r#"{}"#,
+    ),
+    (
+        "vhs_restore",
+        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, hum, hiss, clicks, dc)",
+        r#"{}"#,
+    ),
+    (
+        "legacy_intake",
+        "Legacy tape survey and demux (source or sources)",
+        r#"{}"#,
+    ),
+    (
+        "restore_presets",
+        "Restoration preset catalog and plan (preset, width, height, target, ask)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

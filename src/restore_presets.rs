@@ -1024,6 +1024,80 @@ and an optional output height"
     Some(answer.to_string())
 }
 
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it reports the restoration catalog, one preset, or the plan a preset
+/// builds for a source geometry.
+///
+/// ```text
+/// {}                                              the whole catalog
+/// {"preset": ID}                                  one preset report
+/// {"preset": ID, "width": W, "height": H,
+///  "target": TH, "ask": bool}                     the plan for a preset
+/// {"width": W, "height": H, "target": TH,
+///  "ask": bool}                                   the plan a source selects
+/// ```
+///
+/// Widths and heights are source geometry in pixels; `target` is the output
+/// height the plan aims at, when one is wanted. `ask` refines the recipe with
+/// a configured peer when one is available, and never fails the plan when the
+/// peer is absent.
+pub fn operation(x: &Value) -> R<Value> {
+    let registry =
+        Registry::read(&crate::ai_providers::config_path(&crate::queue::home()))?;
+    let ask = x.get("ask").and_then(|v| v.as_bool()).unwrap_or(false);
+    let number = |name: &str| -> Result<Option<u32>, String> {
+        let text = match x.get(name) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Number(n)) => {
+                return Ok(Some(
+                    n.as_u64()
+                        .ok_or_else(|| format!("The {name} is not a whole number"))?
+                        as u32,
+                ))
+            }
+            Some(Value::String(s)) => s.trim().to_owned(),
+            Some(_) => return Err(format!("The {name} is not a number")),
+        };
+        text.parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("The {name} is not a number"))
+    };
+    // An empty preset asks for the whole catalog, the way the command line
+    // does when no id is given.
+    let preset_id = x
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sw = number("width")?;
+    let sh = number("height")?;
+    let target = number("target")?;
+    match (preset_id, sw, sh) {
+        (Some(id), Some(sw), Some(sh)) => {
+            let preset = match by_id(id) {
+                Some(preset) => preset,
+                None => return Err(format!("The catalog has no preset {id}")),
+            };
+            Ok(plan_value(preset, sw, sh, target, ask, &registry))
+        }
+        (Some(id), _, _) => {
+            let preset = match by_id(id) {
+                Some(preset) => preset,
+                None => return Err(format!("The catalog has no preset {id}")),
+            };
+            Ok(preset_report(preset, &registry))
+        }
+        (None, Some(sw), Some(sh)) => Ok(auto_plan(
+            &sw.to_string(),
+            &sh.to_string(),
+            target.map(|t| t.to_string()).as_deref(),
+            ask,
+            &registry,
+        )),
+        (None, _, _) => Ok(report(&registry)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,6 +1713,45 @@ Content-Length: {}\r\nConnection: close\r\n\r\n",
         ];
         let out = cli(&args, missing).unwrap();
         assert!(out.contains("error"));
+    }
+
+    #[test]
+    fn the_operation_answers_the_catalog_preset_and_plan() {
+        // The whole catalog.
+        let answer = operation(&json!({})).expect("the catalog answers");
+        assert_eq!(answer["presets"].as_array().unwrap().len(), CATALOG.len());
+        // One preset report.
+        let answer = operation(&json!({"preset": "dvd-480-to-1080"})).expect("the preset answers");
+        assert_eq!(answer["preset"]["id"], "dvd-480-to-1080");
+        // An unknown preset is refused.
+        assert!(operation(&json!({"preset": "no-such-preset"})).is_err());
+        // The plan a preset builds for a source geometry.
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": "720",
+            "height": "480",
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        assert_eq!(answer["plan"]["sw"], 720);
+        assert_eq!(answer["plan"]["sh"], 480);
+        assert_eq!(answer["ai"]["asked"], false);
+        assert!(answer["recipe"].is_object());
+        // The plan a source geometry selects on its own.
+        let answer = operation(&json!({"width": 720, "height": 480})).expect("the plan builds");
+        assert_eq!(answer["id"], "dvd-480-to-1080");
+        // A target height steers the plan.
+        let answer = operation(&json!({
+            "preset": "dvd-480-to-1080",
+            "width": 720,
+            "height": 480,
+            "target": 1080,
+        }))
+        .expect("the plan builds");
+        assert_eq!(answer["plan"]["oh"], 1080);
+        assert_eq!(answer["plan"]["ow"], 1620);
+        // A bad dimension is refused.
+        assert!(operation(&json!({"width": "wide", "height": 480})).is_err());
     }
 
     #[test]

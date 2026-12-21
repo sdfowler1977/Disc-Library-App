@@ -13,7 +13,7 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{path::Path, thread};
 
 pub const CONTAINER_MAGIC: [u8; 9] = *b"DISCTAPE1";
@@ -2285,8 +2285,8 @@ pub fn run(args: &[String]) -> R<String> {
                     .split_once('x')
                     .ok_or_else(|| format!("--size needs WIDTHxHEIGHT, got {value}"))?;
                 size = Some((
-                    w.parse().map_err(|_| format!("Invalid --size width in {value}"))?,
-                    h.parse().map_err(|_| format!("Invalid --size height in {value}"))?,
+                    w.parse().map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?,
+                    h.parse().map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?,
                 ));
             }
             "--field-order" => {
@@ -2333,6 +2333,173 @@ pub fn run(args: &[String]) -> R<String> {
             String::new()
         }
     ))
+}
+
+// ------------------------------------------------------------- operation
+
+/// Read one field of the operation payload as a string.
+fn operation_str(x: &Value, name: &str) -> R<String> {
+    x.get(name)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("The restoration needs a {name}"))
+}
+
+/// Read one optional numeric field of the operation payload. A number and a
+/// numeric string are both accepted, the way the command line accepts one.
+fn operation_opt_number(x: &Value, name: &str) -> Option<f64> {
+    x.get(name).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+}
+
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it restores one tape capture and answers with the measurement.
+///
+/// ```text
+/// {"source": PATH, "output": PATH, "size": "WxH",
+///  "field_order": "auto|frames|top_field_first|bottom_field_first",
+///  "deinterlace": "none|bob|blend|adaptive", "motion": VALUE, "luma": VALUE,
+///  "chroma": VALUE, "temporal": VALUE, "tracking": VALUE,
+///  "jitter_limit": N, "head_switch": "auto|off|N", "chroma_alignment": bool,
+///  "hum": "off|auto|FREQ", "hum_harmonics": N, "hiss": VALUE,
+///  "clicks": bool, "click_threshold": VALUE, "dc": bool, "workers": N,
+///  "tune": PATH}
+/// ```
+///
+/// Every field but `source` and `output` is optional and defaults to the
+/// command line default. `size` is the geometry of a raw picture source; a
+/// capture container carries its own. `tune` is a stored advisor file. The
+/// answer carries the restoration report: the geometry, the field order and
+/// deinterlace mode measured, the worker count, and the before and after
+/// measurements of combing, noise, tracking, jitter, head switch, hum, hiss,
+/// clicks and peak.
+pub fn operation(x: &Value) -> R<Value> {
+    let source = operation_str(x, "source")?;
+    let output = operation_str(x, "output")?;
+    let mut settings = Settings::default();
+    let mut size: Option<(usize, usize)> = None;
+    let mut order = FieldOrder::Unknown;
+    let mut tuned: Option<String> = None;
+    if let Some(value) = x.get("size").and_then(|v| v.as_str()) {
+        let (w, h) = value
+            .split_once('x')
+            .ok_or_else(|| format!("size needs WIDTHxHEIGHT, got {value}"))?;
+        size = Some((
+            w.trim().parse().map_err(|_| {
+                format!("size needs WIDTHxHEIGHT, got {value}")
+            })?,
+            h.trim().parse().map_err(|_| {
+                format!("size needs WIDTHxHEIGHT, got {value}")
+            })?,
+        ));
+    }
+    if let Some(value) = x.get("field_order").and_then(|v| v.as_str()) {
+        order = FieldOrder::parse(value)?;
+    }
+    if let Some(value) = x.get("deinterlace").and_then(|v| v.as_str()) {
+        settings.picture.deinterlace = DeinterlaceMode::parse(value)?;
+    }
+    if let Some(value) = operation_opt_number(x, "motion") {
+        settings.picture.motion_threshold = value;
+    }
+    if let Some(value) = operation_opt_number(x, "luma") {
+        settings.picture.luma_denoise = value;
+    }
+    if let Some(value) = operation_opt_number(x, "chroma") {
+        settings.picture.chroma_denoise = value;
+    }
+    if let Some(value) = operation_opt_number(x, "temporal") {
+        settings.picture.temporal_denoise = value;
+    }
+    if let Some(value) = operation_opt_number(x, "tracking") {
+        settings.picture.tracking = value;
+    }
+    if let Some(value) = operation_opt_number(x, "jitter_limit") {
+        settings.picture.jitter_limit = value.round() as usize;
+    }
+    if let Some(value) = x.get("head_switch").and_then(|v| v.as_str()) {
+        settings.picture.head_switch = HeadSwitch::parse(value)?;
+    }
+    if let Some(value) = x.get("chroma_alignment").and_then(|v| v.as_bool()) {
+        settings.picture.chroma_alignment = value;
+    }
+    if let Some(value) = x.get("hum").and_then(|v| v.as_str()) {
+        match value.to_ascii_lowercase().as_str() {
+            "off" | "none" => settings.sound.hum = false,
+            "auto" => settings.sound.hum = true,
+            other => {
+                settings.sound.hum = true;
+                settings.sound.hum_frequency = other
+                    .parse()
+                    .map_err(|_| format!("hum needs auto, off or a frequency, got {other}"))?;
+            }
+        }
+    }
+    if let Some(value) = operation_opt_number(x, "hum_harmonics") {
+        settings.sound.hum_harmonics = value.round() as usize;
+    }
+    if let Some(value) = operation_opt_number(x, "hiss") {
+        settings.sound.hiss = value;
+    }
+    if let Some(value) = x.get("clicks").and_then(|v| v.as_bool()) {
+        settings.sound.clicks = value;
+    }
+    if let Some(value) = operation_opt_number(x, "click_threshold") {
+        settings.sound.click_threshold = value;
+    }
+    if let Some(value) = x.get("dc").and_then(|v| v.as_bool()) {
+        settings.sound.dc_removal = value;
+    }
+    if let Some(value) = operation_opt_number(x, "workers") {
+        settings.workers = value.round() as usize;
+    }
+    if let Some(value) = x.get("tune").and_then(|v| v.as_str()) {
+        tuned = Some(value.to_owned());
+    }
+    let mut tape = load(&source, size, order)?;
+    let advisor = match tuned {
+        Some(path) => Some(StoredAdvisor::load(Path::new(&path))?),
+        None => None,
+    };
+    let report = restore_tape(
+        &mut tape,
+        &settings,
+        advisor.as_ref().map(|a| a as &dyn TuningAdvisor),
+    )?;
+    write_container(Path::new(&output), &tape)?;
+    let metrics = |m: &Metrics| json!({
+        "combing": m.combing,
+        "luma_noise": m.luma_noise,
+        "chroma_noise": m.chroma_noise,
+        "jitter": m.jitter,
+        "tracking_error": m.tracking_error,
+        "head_switch_lines": m.head_switch_lines,
+        "hum_level": m.hum_level,
+        "hiss_level": m.hiss_level,
+        "clicks": m.clicks,
+        "peak": m.peak,
+    });
+    Ok(json!({
+        "source": source,
+        "output": output,
+        "width": tape.width,
+        "height": tape.height,
+        "frames": report.frames,
+        "field_order": report.field_order.label(),
+        "deinterlace": settings.picture.deinterlace.label(),
+        "workers": report.workers,
+        "advisor": {
+            "applied": report.applied.iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect::<Vec<_>>(),
+            "advised": report.advised,
+        },
+        "before": metrics(&report.before),
+        "after": metrics(&report.after),
+    }))
 }
 
 #[cfg(test)]
@@ -3422,6 +3589,103 @@ mod tests {
         .map(|v| v.to_string())
         .collect();
         assert!(run(&unknown).is_err());
+    }
+
+    #[test]
+    fn operation_restores_a_capture_and_reports_the_measurement() {
+        let input = unique("op-input");
+        let output = unique("op-output");
+        let mut tape = Container::new(64, 48, FieldOrder::TopFieldFirst);
+        tape.frames.clear();
+        for frame in 0..2 {
+            tape.frames
+                .push(capture(64, 48, frame, FieldOrder::TopFieldFirst, 5, 61, 10.0));
+        }
+        tape.channels = 2;
+        tape.sample_rate = 8000;
+        tape.samples = sound(512, 8000, 50.0, 67);
+        write_container(&input, &tape).unwrap();
+        let report = operation(&serde_json::json!({
+            "source": input.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "workers": 2,
+        }))
+        .expect("The operation must restore the capture");
+        assert_eq!(report["source"], input.to_str().unwrap());
+        assert_eq!(report["output"], output.to_str().unwrap());
+        assert_eq!(report["width"], 64);
+        assert_eq!(report["height"], 48);
+        assert_eq!(report["frames"], 2);
+        assert_eq!(report["field_order"], "top field first");
+        assert_eq!(report["workers"], 2);
+        assert_eq!(report["advisor"]["advised"], false);
+        // The measurement reports the degradation of the input and its
+        // removal in the output.
+        assert!(report["before"]["luma_noise"].as_f64().unwrap() > 0.0);
+        assert!(report["before"]["combing"].as_f64().unwrap() > 0.0);
+        assert!(report["after"]["combing"].as_f64().unwrap() < report["before"]["combing"].as_f64().unwrap());
+        assert!(report["after"]["luma_noise"].as_f64().unwrap() < report["before"]["luma_noise"].as_f64().unwrap());
+        // The sound of the capture carries hum, and the report measures it.
+        assert!(report["before"]["hum_level"].as_f64().unwrap() < 0.0);
+        let restored = read_container(&output).unwrap();
+        assert_eq!(restored.frames.len(), 2);
+        assert_ne!(restored.frames[0].luma, tape.frames[0].luma);
+        std::fs::remove_file(&input).ok();
+        std::fs::remove_file(&output).ok();
+    }
+
+    #[test]
+    fn operation_options_reach_the_settings_and_bad_payloads_are_refused() {
+        let input = unique("op-opt-input");
+        let output = unique("op-opt-output");
+        let mut tape = Container::new(64, 48, FieldOrder::Unknown);
+        tape.frames.clear();
+        tape.frames
+            .push(capture(64, 48, 0, FieldOrder::Unknown, 4, 71, 8.0));
+        tape.channels = 2;
+        tape.sample_rate = 8000;
+        tape.samples = sound(256, 8000, 50.0, 71);
+        write_container(&input, &tape).unwrap();
+        let report = operation(&serde_json::json!({
+            "source": input.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "field_order": "top",
+            "deinterlace": "bob",
+            "head_switch": "off",
+            "chroma_alignment": false,
+            "hum": "off",
+            "clicks": false,
+            "dc": false,
+            "tracking": "0.25",
+        }))
+        .expect("The operation must restore the capture");
+        assert_eq!(report["field_order"], "top field first");
+        assert_eq!(report["deinterlace"], "bob");
+        // The hum is measured but left alone when the removal is switched off.
+        assert!(report["after"]["hum_level"].as_f64().unwrap()
+            >= report["before"]["hum_level"].as_f64().unwrap() - 0.5);
+        std::fs::remove_file(&input).ok();
+        std::fs::remove_file(&output).ok();
+
+        // A missing source is refused.
+        let err = operation(&serde_json::json!({"output": "/tmp/none"})).unwrap_err();
+        assert!(err.contains("source"));
+        // A bad field order is refused.
+        let err = operation(&serde_json::json!({
+            "source": input.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "field_order": "sideways",
+        }))
+        .unwrap_err();
+        assert!(err.contains("field order"));
+        // A bad head switch is refused.
+        let err = operation(&serde_json::json!({
+            "source": input.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "head_switch": "many",
+        }))
+        .unwrap_err();
+        assert!(err.contains("head switch"));
     }
 
     #[test]

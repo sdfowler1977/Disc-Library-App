@@ -1669,6 +1669,105 @@ pub fn report(survey: &LegacySurvey) -> Value {
     })
 }
 
+// ------------------------------------------------------------- operation
+
+/// Read the source list of the operation payload. A single `source` and a
+/// `sources` list are both accepted; the two may not be mixed.
+fn operation_sources(x: &Value) -> R<Vec<String>> {
+    let mut sources = Vec::new();
+    if let Some(value) = x.get("source").and_then(|v| v.as_str()) {
+        if !value.trim().is_empty() {
+            sources.push(value.to_owned());
+        }
+    }
+    if let Some(value) = x.get("sources").and_then(|v| v.as_array()) {
+        for item in value {
+            match item.as_str() {
+                Some(path) if !path.trim().is_empty() => sources.push(path.to_owned()),
+                Some(_) => return Err("Every source of the intake must be a path".into()),
+                None => return Err("Every source of the intake must be a path".into()),
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("The intake needs a source or a list of sources".into());
+    }
+    Ok(sources)
+}
+
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it surveys and demuxes the legacy files it is given and answers with
+/// the reports.
+///
+/// ```text
+/// {"source": PATH}            one file
+/// {"sources": [PATH, ...]}    a list of files
+/// ```
+///
+/// Every file is surveyed from its own headers and its frame packets are
+/// located, exactly as the command line survey does. One unreadable file does
+/// not stop the others: its entry carries the error instead. The answer
+/// carries one entry per file with the survey report and the demux summary.
+pub fn operation(x: &Value) -> R<Value> {
+    let sources = operation_sources(x)?;
+    let mut files = Vec::with_capacity(sources.len());
+    let mut errors = Vec::new();
+    for source in &sources {
+        let path = Path::new(source);
+        let entry = match (probe(path), demux(path)) {
+            (Ok(survey), Ok(demux)) => {
+                let mut video = 0u64;
+                let mut audio = 0u64;
+                let mut video_keyframes = 0u64;
+                let mut first_ms = None;
+                let mut last_ms = None;
+                for packet in &demux.packets {
+                    match packet.kind {
+                        PacketKind::Video => {
+                            video += 1;
+                            if packet.keyframe {
+                                video_keyframes += 1;
+                            }
+                        }
+                        PacketKind::Audio => audio += 1,
+                    }
+                    if let Some(ms) = packet.timestamp_ms {
+                        first_ms = Some(first_ms.map_or(ms, |old: u64| old.min(ms)));
+                        last_ms = Some(last_ms.map_or(ms, |old: u64| old.max(ms)));
+                    }
+                }
+                json!({
+                    "path": source,
+                    "survey": report(&survey),
+                    "demux": {
+                        "family": demux.family.name(),
+                        "packets": demux.packets.len(),
+                        "video_packets": video,
+                        "audio_packets": audio,
+                        "video_keyframes": video_keyframes,
+                        "first_timestamp_ms": first_ms,
+                        "last_timestamp_ms": last_ms,
+                    },
+                })
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                errors.push(error.clone());
+                json!({"path": source, "error": error})
+            }
+        };
+        files.push(entry);
+    }
+    if files.len() == errors.len() {
+        // Every file failed: report the first error the way the command line
+        // does, rather than a list of identical failures.
+        return Err(errors.remove(0));
+    }
+    Ok(json!({
+        "sources": sources.len(),
+        "files": files,
+    }))
+}
+
 /// The command line entry for the legacy survey.
 pub fn cli(a: &[String]) -> Option<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--legacy-intake") {
@@ -2559,6 +2658,57 @@ mod tests {
         assert!(answer.contains("Give the file to survey"));
         // Another entry point answers nothing.
         assert!(cli(&[String::new(), "--intake".to_owned()]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_surveys_and_demuxes_a_list_of_legacy_files() {
+        let dir = scratch("operation");
+        let dv = put(&dir, "clip.dv", &build_dv(false, 3, Some((1, 2, 34, 5, false))));
+        let avi = put(&dir, "clip.avi", &build_avi(true, true, 25, 1));
+        let answer = operation(&json!({
+            "sources": [dv.display().to_string(), avi.display().to_string()],
+        }))
+        .expect("the intake must survey both files");
+        assert_eq!(answer["sources"], json!(2));
+        assert_eq!(answer["files"].as_array().unwrap().len(), 2);
+        let first = &answer["files"][0];
+        assert_eq!(first["path"], json!(dv.display().to_string()));
+        assert_eq!(first["survey"]["family"], json!("dv"));
+        assert_eq!(first["survey"]["video"]["width"], json!(720));
+        assert_eq!(first["survey"]["timecode"]["hours"], json!(1));
+        assert_eq!(first["demux"]["family"], json!("dv"));
+        assert!(first["demux"]["video_packets"].as_u64().unwrap() >= 3);
+        let second = &answer["files"][1];
+        assert_eq!(second["survey"]["family"], json!("avi"));
+        assert_eq!(second["survey"]["video"]["codec"], json!("mjpeg"));
+        assert!(second["demux"]["audio_packets"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_surveys_one_source_and_refuses_bad_payloads() {
+        let dir = scratch("operation-one");
+        let dv = put(&dir, "clip.dv", &build_dv(false, 2, None));
+        let answer = operation(&json!({"source": dv.display().to_string()}))
+            .expect("the intake must survey the file");
+        assert_eq!(answer["sources"], json!(1));
+        assert_eq!(answer["files"][0]["survey"]["family"], json!("dv"));
+
+        // No source at all is refused.
+        assert!(operation(&json!({})).is_err());
+        // A source that is not a legacy container carries its error, and when
+        // every file fails the whole intake fails.
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"not a tape").unwrap();
+        let answer = operation(&json!({
+            "sources": [dv.display().to_string(), plain.display().to_string()],
+        }))
+        .expect("one readable file keeps the intake alive");
+        assert_eq!(answer["sources"], json!(2));
+        assert!(answer["files"][1]["error"].as_str().unwrap().contains("legacy"));
+        let err = operation(&json!({"source": plain.display().to_string()})).unwrap_err();
+        assert!(err.contains("legacy"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
