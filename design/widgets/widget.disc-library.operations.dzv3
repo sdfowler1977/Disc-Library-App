@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d3d435ac65f132be4d1c06420253629849ede13718db6456b548159df184de9e",
+  "content_digest": "sha256:318a69a80e437dba1233c76896972a357226188a9b3983dc828c8adf93b2db5b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -60,6 +60,11 @@
       "label": "Memory budget",
       "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
       "fields": ["mode:choice:standard|performance", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
+    },
+    "captions": {
+      "label": "Captions",
+      "actions": ["report", "convert", "conform", "shift", "fix_overlaps", "layout", "decode_cea"],
+      "fields": ["source:path", "output:path", "format:choice:srt|vtt|ass", "source_frame_rate:text", "target_frame_rate:text", "timing_offset_ms:int", "overlap_policy:choice:report|trim|merge|drop", "max_chars_per_line:uint", "max_lines:uint", "cea_channel:choice:cc1|cc2|cc3|cc4|708"]
     }
   }
 }

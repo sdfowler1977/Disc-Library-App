@@ -723,6 +723,7 @@ impl App {
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::Signed
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port

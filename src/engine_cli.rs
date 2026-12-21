@@ -4078,7 +4078,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "captions"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4426,6 +4426,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if name == "captions" {
+            // The captions panel carries the operator's choice for this run,
+            // so the request map stays beside the fields: a saved captions
+            // setting fills in what the panel leaves out and never replaces a
+            // value the panel names.
+            fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -4464,6 +4470,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "captions" => Some("captions."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4548,6 +4555,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "captions" => captions_operation::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;

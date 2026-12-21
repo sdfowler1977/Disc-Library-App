@@ -1288,7 +1288,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "captions"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1692,6 +1692,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "captions" {
+                "report"
             } else {
                 "render"
             };
@@ -1833,6 +1835,15 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                // The captions actions are names of the operation's own work,
+                // so they are only accepted while the captions panel is open.
+                "report" if self.operation.kind == "captions" => "report",
+                "convert" if self.operation.kind == "captions" => "convert",
+                "conform" if self.operation.kind == "captions" => "conform",
+                "shift" if self.operation.kind == "captions" => "shift",
+                "fix_overlaps" if self.operation.kind == "captions" => "fix_overlaps",
+                "layout" if self.operation.kind == "captions" => "layout",
+                "decode_cea" if self.operation.kind == "captions" => "decode_cea",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());

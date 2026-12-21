@@ -49,6 +49,8 @@ mod scene_qc;
 mod smart_crop;
 mod series;
 mod subtitles_chapters;
+mod captions_engine;
+mod captions_operation;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
