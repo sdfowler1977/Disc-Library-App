@@ -1006,6 +1006,280 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// A float as a short number: two places, trailing zeros removed.
+fn short_num(value: OperationValue) -> String {
+    match value.as_f64() {
+        Some(number) => {
+            let text = format!("{number:.2}");
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        }
+        None => value.as_str().unwrap_or("?").to_owned(),
+    }
+}
+
+/// One line describing a recipe in words.
+fn format_recipe(recipe: &serde_json::Map<String, OperationValue>) -> String {
+    format!(
+        "Recipe: block {}  ·  denoise {} / {} / {}  ·  deband {}  ·  sharpen {}  ·  grain {}  ·  resampler {}  ·  fields {}",
+        recipe["block"].as_u64().unwrap_or(0),
+        short_num(recipe["denoise_luma"].clone()),
+        short_num(recipe["denoise_chroma"].clone()),
+        short_num(recipe["denoise_temporal"].clone()),
+        short_num(recipe["deband"].clone()),
+        short_num(recipe["sharpen"].clone()),
+        if recipe["grain_preserved"].as_bool().unwrap_or(false) {
+            "preserved"
+        } else {
+            "cleaned"
+        },
+        recipe["resampler"].as_str().unwrap_or("?"),
+        recipe["field_policy"].as_str().unwrap_or("?"),
+    )
+}
+
+/// The AI line of an answer: what the peer did for this work, or what the
+/// registry offers when no work was asked of it.
+fn ai_note(response: &OperationValue) -> Option<String> {
+    let ai = response["ai"].as_object()?;
+    if ai.get("asked").is_some() {
+        if ai["asked"].as_bool().unwrap_or(false) {
+            if ai["advised"].as_bool().unwrap_or(false) {
+                let provider = ai["provider"].as_str().unwrap_or("a configured peer");
+                let applied: Vec<String> = ai["applied"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        Some(format!(
+                            "{}={}",
+                            entry["name"].as_str()?,
+                            entry["value"].as_f64()?
+                        ))
+                    })
+                    .collect();
+                return Some(format!(
+                    "AI: {provider} refined the recipe ({})",
+                    applied.join(", ")
+                ));
+            }
+            if let Some(refused) = ai["refused"].as_str() {
+                return Some(format!("AI: the peer's proposal was refused: {refused}"));
+            }
+            return Some(
+                "AI: the peer had nothing to add; the deterministic recipe stands".to_owned(),
+            );
+        }
+        return Some("AI: off — the deterministic recipe is in charge".to_owned());
+    }
+    if ai["vision_ready"].as_bool().unwrap_or(false) {
+        let provider = ai["provider"].as_str().unwrap_or("a configured peer");
+        return Some(format!("AI: {provider} is ready to advise"));
+    }
+    let note = ai["note"].as_str().unwrap_or("no peer configured");
+    Some(format!("AI: {note}"))
+}
+
+/// The human-readable lines of a restore presets answer. The result panel
+/// never shows raw JSON: every action answers with its own readable shape.
+fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(presets) = response["presets"].as_array() {
+        let count = response["count"].as_u64().unwrap_or(presets.len() as u64);
+        lines.push(format!("Restoration presets: {count}"));
+        for preset in presets {
+            let id = preset["id"].as_str().unwrap_or("?");
+            let label = preset["label"].as_str().unwrap_or("");
+            let class = preset["class"].as_str().unwrap_or("?");
+            let low = preset["source_height"].as_u64().unwrap_or(0);
+            let high = preset["default_height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("  {id}  ·  {label}  ·  {class} material, {low} to {high} lines"),
+            );
+        }
+        return lines;
+    }
+    if response["defaults"].is_object() {
+        let defaults = &response["defaults"];
+        let preset = defaults["default_preset"].as_str().unwrap_or("");
+        let resolves = defaults["default_preset_resolves"].as_bool().unwrap_or(false);
+        let height = defaults["target_height"].as_u64().unwrap_or(0);
+        let ai = defaults["ai_refine"].as_bool().unwrap_or(false);
+        let containers: Vec<&str> = response["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(OperationValue::as_str)
+            .collect();
+        lines.push("Restore presets operation".to_owned());
+        if let Some(actions) = response["actions"].as_array() {
+            let actions: Vec<&str> = actions
+                .iter()
+                .filter_map(OperationValue::as_str)
+                .collect();
+            push_wrapped(&mut lines, format!("Actions: {}", actions.join(", ")));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Presets: {}  ·  containers: {}",
+                response["presets"].as_u64().unwrap_or(0),
+                containers.join(", ")
+            ),
+        );
+        let preset_text = if preset.is_empty() {
+            "(none named)".to_owned()
+        } else if resolves {
+            preset.to_owned()
+        } else {
+            format!("{preset} (not in the catalog)")
+        };
+        let height_text = if height == 0 {
+            "the preset's own".to_owned()
+        } else {
+            format!("{height} lines")
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Defaults: preset {preset_text}  ·  target height {height_text}  ·  AI refine {}",
+                if ai { "on" } else { "off" }
+            ),
+        );
+        if let Some(note) = ai_note(response) {
+            push_wrapped(&mut lines, note);
+        }
+        return lines;
+    }
+    if response["audit"].is_object() {
+        let preset = &response["preset"];
+        let id = preset["id"].as_str().unwrap_or("?");
+        let label = preset["label"].as_str().unwrap_or("");
+        lines.push(format!("Restored {id} — {label}"));
+        if let Some(path) = response["source"]["path"].as_str() {
+            let width = response["source"]["width"].as_u64().unwrap_or(0);
+            let height = response["source"]["height"].as_u64().unwrap_or(0);
+            let codec = response["source"]["codec"].as_str().unwrap_or("?");
+            push_wrapped(&mut lines, format!("Source: {path}  ·  {width}x{height} {codec}"));
+        }
+        if let Some(path) = response["output"]["path"].as_str() {
+            let width = response["output"]["width"].as_u64().unwrap_or(0);
+            let height = response["output"]["height"].as_u64().unwrap_or(0);
+            let container = response["output"]["container"].as_str().unwrap_or("?");
+            let pictures = response["output"]["pictures"].as_u64().unwrap_or(0);
+            let fps = response["output"]["fps"].as_array();
+            let (num, den) = fps.map_or((0, 0), |fps| (
+                fps.first().and_then(OperationValue::as_u64).unwrap_or(0),
+                fps.get(1).and_then(OperationValue::as_u64).unwrap_or(1),
+            ));
+            let kbps = response["output"]["bitrate_kbps"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Output: {path}  ·  {container}  ·  {width}x{height}  ·  {pictures} picture(s) at {num}/{den} fps  ·  {kbps} kbps"
+                ),
+            );
+        }
+        if let Some(sound) = response["sound"].as_object() {
+            let tracks = sound["tracks"].as_u64().unwrap_or(0);
+            if sound["carried"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Sound: {tracks} track(s) on the source, the primary one carried at {} Hz, {} channel(s), {} sample(s)",
+                        sound["sample_rate"].as_u64().unwrap_or(0),
+                        sound["channels"].as_u64().unwrap_or(0),
+                        sound["samples"].as_u64().unwrap_or(0),
+                    ),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Sound: {tracks} track(s) on the source, none carried"),
+                );
+            }
+        }
+        if let Some(recipe) = response["recipe"].as_object() {
+            push_wrapped(&mut lines, format_recipe(recipe));
+        }
+        if let Some(note) = ai_note(response) {
+            push_wrapped(&mut lines, note);
+        }
+        let audit = &response["audit"];
+        let clean = audit["clean"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Audit: {}  ·  {} bytes  ·  {}",
+                audit["container"].as_str().unwrap_or("unknown"),
+                audit["bytes"].as_u64().unwrap_or(0),
+                if clean { "clean" } else { "findings" }
+            ),
+        );
+        for finding in audit["findings"].as_array().into_iter().flatten() {
+            if let Some(text) = finding.as_str() {
+                push_wrapped(&mut lines, format!("  {text}"));
+            }
+        }
+        return lines;
+    }
+    if response["plan"].is_object() {
+        let id = response["id"].as_str().unwrap_or("?");
+        let label = response["label"].as_str().unwrap_or("");
+        let plan = &response["plan"];
+        lines.push(format!("Plan for {id} — {label}"));
+        if let Some(path) = response["source"]["path"].as_str() {
+            let width = response["source"]["width"].as_u64().unwrap_or(0);
+            let height = response["source"]["height"].as_u64().unwrap_or(0);
+            let codec = response["source"]["codec"].as_str().unwrap_or("?");
+            push_wrapped(&mut lines, format!("Source: {path}  ·  {width}x{height} {codec}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Geometry: {}x{} to {}x{}",
+                plan["sw"].as_u64().unwrap_or(0),
+                plan["sh"].as_u64().unwrap_or(0),
+                plan["ow"].as_u64().unwrap_or(0),
+                plan["oh"].as_u64().unwrap_or(0),
+            ),
+        );
+        if let Some(recipe) = response["recipe"].as_object() {
+            push_wrapped(&mut lines, format_recipe(recipe));
+        }
+        if let Some(note) = ai_note(response) {
+            push_wrapped(&mut lines, note);
+        }
+        return lines;
+    }
+    if response["recipe"].is_object() {
+        let id = response["id"].as_str().unwrap_or("?");
+        let label = response["label"].as_str().unwrap_or("");
+        let class = response["class"].as_str().unwrap_or("?");
+        lines.push(format!("{id} — {label}"));
+        if let Some(description) = response["description"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, description);
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Class: {class}  ·  source {} lines  ·  default {} lines  ·  max {} lines",
+                response["source_height"].as_u64().unwrap_or(0),
+                response["default_height"].as_u64().unwrap_or(0),
+                response["max_height"].as_u64().unwrap_or(0),
+            ),
+        );
+        if let Some(recipe) = response["recipe"].as_object() {
+            push_wrapped(&mut lines, format_recipe(recipe));
+        }
+        if let Some(note) = ai_note(response) {
+            push_wrapped(&mut lines, note);
+        }
+        return lines;
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1067,6 +1341,12 @@ fn operation_result_lines(
             let lines = format_codec_widgets_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Rows"));
+            }
+        }
+        if kind == "restore_presets" {
+            let lines = format_restore_presets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Presets"));
             }
         }
         if resp
@@ -1288,7 +1568,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "restore_presets"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1333,6 +1618,17 @@ impl OperationPanel {
                     "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
                     "unload" | "touch" => key == "name",
                     _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "restore_presets" {
+                let keep = match self.action {
+                    "list" | "status" => false,
+                    "show" => matches!(key, "id" | "preset"),
+                    "plan" => matches!(key, "id" | "preset" | "source" | "target_height"),
+                    _ => true,
                 };
                 if !keep {
                     continue;
@@ -1816,6 +2112,9 @@ impl App {
                 "status" => "status",
                 "cancel" => "cancel",
                 "list" => "list",
+                "show" => "show",
+                "plan" => "plan",
+                "apply" => "apply",
                 "watch" => "watch",
                 "watch_start" => "watch_start",
                 "watch_status" => "watch_status",
@@ -4017,5 +4316,423 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn restore_presets_formatter_covers_every_answer_shape() {
+        let recipe = serde_json::json!({
+            "block": 0,
+            "denoise_luma": 0.35,
+            "denoise_chroma": 0.5,
+            "denoise_temporal": 0.5,
+            "deband": 0.004,
+            "sharpen": 0.0,
+            "grain_preserved": true,
+            "resampler": "bicubic",
+            "field_policy": "progressive",
+        });
+        let registry_ai = serde_json::json!({
+            "configured": 0,
+            "enabled": false,
+            "note": "AI is switched off",
+            "provider": null,
+            "vision_ready": false,
+        });
+        let asked_ai = serde_json::json!({
+            "advised": false,
+            "applied": [],
+            "asked": false,
+            "provider": null,
+            "refused": null,
+        });
+
+        // list: one line per catalog entry, never raw JSON.
+        let list = serde_json::json!({
+            "count": 7,
+            "presets": [
+                {
+                    "id": "film-grain",
+                    "label": "Film grain",
+                    "class": "film",
+                    "source_height": 480,
+                    "default_height": 1080,
+                },
+            ],
+        });
+        let lines = format_restore_presets_lines(&list);
+        assert_eq!(lines[0], "Restoration presets: 7");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("film-grain") && l.contains("Film grain") && l.contains("film material, 480 to 1080 lines")),
+            "{lines:?}"
+        );
+
+        // status: the operation describes itself with its saved defaults.
+        let status = serde_json::json!({
+            "operation": "restore_presets",
+            "actions": ["list", "show", "plan", "apply", "status"],
+            "presets": 7,
+            "containers": ["mp4", "hybrid_mp4", "fmp4", "mkv", "webm", "mov", "ts", "flv"],
+            "defaults": {
+                "default_preset": "film-grain",
+                "default_preset_resolves": true,
+                "target_height": 720,
+                "ai_refine": false,
+            },
+            "ai": registry_ai,
+        });
+        let lines = format_restore_presets_lines(&status);
+        assert!(lines.iter().any(|l| l == "Restore presets operation"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Actions: list, show, plan, apply, status")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Presets: 7") && l.contains("containers: mp4")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Defaults: preset film-grain") && l.contains("720 lines") && l.contains("AI refine off")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "AI: AI is switched off"),
+            "{lines:?}"
+        );
+
+        // status with a default the catalog does not carry says so.
+        let dangling = serde_json::json!({
+            "operation": "restore_presets",
+            "actions": ["list"],
+            "presets": 7,
+            "containers": ["mp4"],
+            "defaults": {
+                "default_preset": "lost-preset",
+                "default_preset_resolves": false,
+                "target_height": 0,
+                "ai_refine": false,
+            },
+            "ai": registry_ai,
+        });
+        let lines = format_restore_presets_lines(&dangling);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("lost-preset (not in the catalog)") && l.contains("the preset's own")),
+            "{lines:?}"
+        );
+
+        // show: the preset described in words.
+        let mut show = serde_json::json!({
+            "id": "film-grain",
+            "label": "Film grain",
+            "class": "film",
+            "description": "Keeps the photographic grain of a film scan.",
+            "source_height": 480,
+            "default_height": 1080,
+            "max_height": 2160,
+            "recipe": recipe,
+            "ai": registry_ai,
+        });
+        let lines = format_restore_presets_lines(&show);
+        assert!(lines.iter().any(|l| l.starts_with("film-grain — Film grain")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Keeps the photographic grain")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Class: film") && l.contains("source 480 lines")),
+            "{lines:?}"
+        );
+        assert!(
+            {
+                // The recipe line wraps at the panel width, so read it across its wrapped lines.
+                let joined = lines.join(" ");
+                joined.contains("Recipe: block 0") && joined.contains("denoise 0.35 / 0.5 / 0.5") && joined.contains("grain preserved") && joined.contains("resampler bicubic") && joined.contains("fields progressive")
+            },
+            "{lines:?}"
+        );
+        // The peer-refined recipe names the peer and what it changed.
+        show["ai"] = serde_json::json!({
+            "advised": true,
+            "applied": [{"name": "sharpen", "value": 0.2}],
+            "asked": true,
+            "provider": "peer-a",
+            "refused": null,
+        });
+        let lines = format_restore_presets_lines(&show);
+        assert!(
+            lines.iter().any(|l| l == "AI: peer-a refined the recipe (sharpen=0.2)"),
+            "{lines:?}"
+        );
+
+        // plan: the geometry and the recipe before anything is written.
+        let plan = serde_json::json!({
+            "id": "dvd-480-to-1080",
+            "label": "DVD to HD",
+            "plan": {"ow": 1440, "oh": 1080, "sw": 128, "sh": 96},
+            "source": {"path": "s.mp4", "width": 128, "height": 96, "codec": "h264"},
+            "recipe": recipe,
+            "ai": asked_ai,
+        });
+        let lines = format_restore_presets_lines(&plan);
+        assert!(lines.iter().any(|l| l.starts_with("Plan for dvd-480-to-1080")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Source: s.mp4") && l.contains("128x96 h264")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Geometry: 128x96 to 1440x1080")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "AI: off — the deterministic recipe is in charge"),
+            "{lines:?}"
+        );
+
+        // apply: what was written, what carried, and the audit verdict.
+        let apply = serde_json::json!({
+            "preset": {"id": "film-grain", "label": "Film grain"},
+            "source": {"path": "s.mp4", "width": 128, "height": 96, "codec": "h264"},
+            "output": {
+                "path": "o.mp4",
+                "container": "mp4",
+                "width": 128,
+                "height": 96,
+                "pictures": 25,
+                "fps": [12800, 512],
+                "bitrate_kbps": 5500,
+            },
+            "sound": {
+                "tracks": 1,
+                "carried": true,
+                "sample_rate": 44100,
+                "channels": 1,
+                "samples": 46080,
+            },
+            "recipe": recipe,
+            "ai": asked_ai,
+            "audit": {"container": "mp4", "bytes": 37024, "clean": true, "findings": []},
+        });
+        let lines = format_restore_presets_lines(&apply);
+        assert!(lines.iter().any(|l| l.starts_with("Restored film-grain — Film grain")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Output: o.mp4") && l.contains("mp4") && l.contains("25 picture(s) at 12800/512 fps")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Sound: 1 track(s)") && l.contains("44100 Hz") && l.contains("46080 sample(s)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
+            "{lines:?}"
+        );
+        // A source without sound is reported as such, not silently skipped.
+        let mut silent = apply.clone();
+        silent["sound"] = serde_json::json!({"tracks": 0, "carried": false, "sample_rate": 0, "channels": 0, "samples": 0});
+        silent["audit"]["clean"] = serde_json::json!(false);
+        silent["audit"]["findings"] = serde_json::json!(["a finding"]);
+        let lines = format_restore_presets_lines(&silent);
+        assert!(
+            lines.iter().any(|l| l.contains("Sound: 0 track(s) on the source, none carried")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Audit: mp4") && l.contains("findings")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("a finding")), "{lines:?}");
+    }
+
+    #[test]
+    fn restore_presets_panel_runs_the_operation_and_the_request_outranks_saved_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("restore-presets-ui");
+
+        // A real source the operation can decode, written by the product itself.
+        let source = data.path.join("source.mp4");
+        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            48,
+            (25, 1),
+            256,
+            None,
+        );
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&source, options)
+            .expect("the fixture sink is created");
+        for _ in 0..3 {
+            sink.push_bgra(&vec![128u8; 64 * 48 * 4]).expect("a frame is pushed");
+        }
+        sink.finish().expect("the fixture is finished");
+
+        // Saved settings the settings dialog would leave behind.
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({
+                "overrides": {
+                    "restore_presets.default_preset": "tape-interlaced",
+                    "restore_presets.target_height": 720,
+                    "restore_presets.ai_refine": false,
+                }
+            })
+            .to_string(),
+        )
+        .expect("the saved settings are written");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:restore_presets").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel carries the operation's actions and fields as controls.
+        for action in ["op:action:list", "op:field:id", "op:field:source", "op:field:output"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "the panel is missing {action}"
+            );
+        }
+
+        // list: no fields travel, the catalog answers in readable lines.
+        app.action("op:action:list").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload, serde_json::json!({"action": "list"}));
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("list response present");
+        let lines = format_restore_presets_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Restoration presets: 7")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("film-grain")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
+
+        // plan with only the source named: the saved settings fill the gaps.
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({"action": "plan", "source": source.to_str().unwrap()})
+        );
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("plan response present");
+        assert_eq!(resp["id"].as_str(), Some("tape-interlaced"));
+        assert_eq!(resp["plan"]["oh"].as_u64(), Some(720));
+        let lines = format_restore_presets_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Plan for tape-interlaced")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Geometry: 64x48 to 960x720")),
+            "{lines:?}"
+        );
+
+        // The panel's own values outrank the saved settings.
+        app.action("op:field:id").unwrap();
+        app.input("film-grain");
+        app.action("op:field:target_height").unwrap();
+        app.input("2160");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "action": "plan",
+                "source": source.to_str().unwrap(),
+                "id": "film-grain",
+                "target_height": 2160,
+            })
+        );
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("explicit plan response present");
+        assert_eq!(resp["id"].as_str(), Some("film-grain"));
+        assert_eq!(resp["plan"]["oh"].as_u64(), Some(2160));
+
+        // show: the preset the panel names is described.
+        app.action("op:action:show").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({"action": "show", "id": "film-grain"})
+        );
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("show response present");
+        let lines = format_restore_presets_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.starts_with("film-grain — Film grain")),
+            "{lines:?}"
+        );
+
+        // apply: the real file is written and reported in readable lines.
+        let output = data.path.join("restored.mp4");
+        app.action("op:action:apply").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "action": "apply",
+                "source": source.to_str().unwrap(),
+                "id": "film-grain",
+                "target_height": 2160,
+                "output": output.to_str().unwrap(),
+            })
+        );
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("apply response present");
+        assert!(output.is_file(), "the panel's apply wrote the file");
+        assert_eq!(resp["preset"]["id"].as_str(), Some("film-grain"));
+        assert_eq!(resp["output"]["container"].as_str(), Some("mp4"));
+        let lines = format_restore_presets_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Restored film-grain")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
+        app.draw(&mut canvas);
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("bloat/tmp/disc-library-restore-presets-ui.png");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
     }
 }

@@ -21,10 +21,18 @@
 use crate::ai_providers::{
     Capability, Endpoint, HttpTransport, Registry, Selection, StdioTransport, Task, Transport,
 };
+use crate::container_recording::{
+    ContainerEncodeOptions, ContainerMediaSink, RecordingContainer,
+};
 use crate::disc::R;
 use crate::media_pipeline::cleanup::Cleanup;
+use crate::media_pipeline::color::{rgb24_to_yuv420p, yuv420p_to_rgb24};
+use crate::media_pipeline::compute::ComputeTopology;
+use crate::media_pipeline::deinterlace::{Deinterlacer, OutputMode, Parity};
+use crate::media_pipeline::types::MemoryPolicy;
+use crate::media_pipeline::{PictureState, prepare};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The smallest side a source may have for a plan to be built.
 pub const MIN_DIM: u32 = 16;
@@ -1022,6 +1030,598 @@ and an optional output height"
         }),
     };
     Some(answer.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The containers the apply action writes, each named by the key that
+/// carries it. These are exactly the recording containers the product holds,
+/// so the list cannot drift from what the writer accepts.
+pub fn containers() -> Vec<&'static str> {
+    [
+        RecordingContainer::Mp4,
+        RecordingContainer::HybridMp4,
+        RecordingContainer::FragmentedMp4,
+        RecordingContainer::Matroska,
+        RecordingContainer::WebM,
+        RecordingContainer::QuickTime,
+        RecordingContainer::MpegTs,
+        RecordingContainer::Flv,
+    ]
+    .iter()
+    .map(|container| container.key())
+    .collect()
+}
+
+/// One preset of the catalog as the operation reports it.
+pub fn preset_json(preset: &Preset) -> Value {
+    json!({
+        "id": preset.id,
+        "label": preset.label,
+        "description": preset.description,
+        "class": preset.class.name(),
+        "source_height": preset.source_height,
+        "default_height": preset.default_height,
+        "max_height": preset.max_height,
+    })
+}
+
+/// The whole catalog as the operation's list answer.
+pub fn catalog_json() -> Value {
+    json!({
+        "count": CATALOG.len(),
+        "presets": CATALOG.iter().map(preset_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Run one action of the restore presets operation.
+///
+/// The action names what the operation does: `list` answers with the whole
+/// catalog; `show` answers with one preset and the AI availability beside
+/// it; `plan` builds the geometry-validated plan over the real source file;
+/// `apply` restores the real source file into the requested container and
+/// answers with the receipt of the work; `status` answers with the saved
+/// defaults the operation runs under and the containers it writes.
+///
+/// The provider registry at `config` is read for the AI availability block.
+/// A missing registry leaves the operation working with the deterministic
+/// recipe alone, which stays the authoritative path; a registry that cannot
+/// be read is reported, because a broken configuration is a fault the caller
+/// should hear about.
+pub fn operation(action: &str, fields: &Value, config: &Path) -> R<Value> {
+    match action {
+        "list" => Ok(catalog_json()),
+        "show" => show_operation(fields, &Registry::read(config)?),
+        "plan" => plan_operation(fields, &Registry::read(config)?),
+        "apply" => apply_operation(fields, &Registry::read(config)?),
+        "status" => status_operation(fields, &Registry::read(config)?),
+        other => Err(format!(
+            "Unknown restore presets action {other:?}; the operation answers \
+list, show, plan, apply and status"
+        )),
+    }
+}
+
+/// The `show` action: one preset in full, with the AI availability beside it.
+fn show_operation(fields: &Value, registry: &Registry) -> R<Value> {
+    let id = preset_id_field(fields)?;
+    let preset = by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?;
+    let mut answer = describe_preset(preset);
+    answer["ai"] = ai_block(registry);
+    Ok(answer)
+}
+
+/// The `status` action: the saved defaults the operation runs under, the
+/// containers it writes and the AI availability beside them.
+fn status_operation(fields: &Value, registry: &Registry) -> R<Value> {
+    let default_preset = fields
+        .get("default_preset")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let target_height = optional_u32(fields, "target_height")?.unwrap_or(0);
+    Ok(json!({
+        "operation": "restore_presets",
+        "actions": ["list", "show", "plan", "apply", "status"],
+        "presets": CATALOG.len(),
+        "containers": containers(),
+        "defaults": {
+            "default_preset": default_preset,
+            "default_preset_resolves": !default_preset.is_empty()
+                && by_id(&default_preset).is_some(),
+            "target_height": target_height,
+            "ai_refine": bool_field(fields, "ai_refine")?,
+        },
+        "ai": ai_block(registry),
+    }))
+}
+
+/// The `plan` action: the geometry-validated plan of one preset over the
+/// real source file, before anything is written.
+fn plan_operation(fields: &Value, registry: &Registry) -> R<Value> {
+    let source = required_path(fields, "source")?;
+    let (preset, requested) = resolve_preset_and_target(fields)?;
+    let profile = source_profile(&source)?;
+    let built = plan(preset, (profile.width, profile.height), requested)?;
+    let mut answer = plan_value(
+        preset,
+        profile.width,
+        profile.height,
+        requested,
+        bool_field(fields, "ai_refine")?,
+        registry,
+    );
+    answer["source"] = json!({
+        "path": source.display().to_string(),
+        "width": profile.width,
+        "height": profile.height,
+        "codec": profile.video,
+        "interlaced": profile.interlaced,
+    });
+    answer["target_height"] = json!(requested.unwrap_or(built.oh));
+    Ok(answer)
+}
+
+/// The source header of one file: the geometry the plan is validated
+/// against, read without decoding a single picture.
+fn source_profile(source: &Path) -> R<crate::media_pipeline::profile::Profile> {
+    let profile = crate::media_pipeline::profile::profile(source)
+        .map_err(|e| format!("Cannot read the source {}: {e}", source.display()))?;
+    if profile.width == 0 || profile.height == 0 {
+        return Err(format!("The source {} carries no picture", source.display()));
+    }
+    Ok(profile)
+}
+
+/// The `apply` action: the real source is decoded in process, every picture
+/// is cleaned, restored and resampled under the recipe, the sound travels
+/// with it, and the written file is audited at the byte level.
+fn apply_operation(fields: &Value, registry: &Registry) -> R<Value> {
+    let source = required_path(fields, "source")?;
+    let output = output_path(fields)?;
+    let (preset, requested) = resolve_preset_and_target(fields)?;
+    let profile = source_profile(&source)?;
+    let built = plan(preset, (profile.width, profile.height), requested)?;
+    let (container, output) = resolve_container_and_output(fields, &output)?;
+
+    // The recipe the work runs under: the deterministic recipe, plus any
+    // clamped proposal a configured peer contributed. The peer is consulted
+    // only when the request or the saved setting asks for it, and the
+    // deterministic recipe stays the authoritative path.
+    let ai_refine = bool_field(fields, "ai_refine")?;
+    let refinement = if ai_refine {
+        refine(preset, Some(&PeerAdvisor::new(registry)))
+    } else {
+        refine(preset, None)
+    };
+    let recipe = &refinement.recipe;
+    let cleanup = recipe.to_cleanup();
+    let resampler = pipeline_resampler(recipe.resampler);
+    let mut deinterlacer = field_policy_deinterlacer(recipe.field_policy);
+
+    // The real source is decoded in process: every picture and every sound
+    // track the file carries comes back as samples this operation works
+    // with. Nothing outside this process is started.
+    let clip = crate::footage::read(&source)
+        .map_err(|e| format!("Cannot read the source {}: {e}", source.display()))?;
+    if clip.frames.is_empty() {
+        return Err(format!("The source {} carries no pictures", source.display()));
+    }
+    if clip.width as u32 != profile.width || clip.height as u32 != profile.height {
+        return Err(format!(
+            "The source {} decoded to {}x{} but its header says {}x{}",
+            source.display(),
+            clip.width,
+            clip.height,
+            profile.width,
+            profile.height
+        ));
+    }
+
+    // The picture rate comes from the source's own timing; the bitrate comes
+    // from the product's quality ladder at the output height, so no number
+    // is invented here.
+    let fps = if clip.fps.0 > 0 && clip.fps.1 > 0 {
+        clip.fps
+    } else {
+        (25, 1)
+    };
+    let kbps = crate::restoration::Quality::default().kbps(built.oh, false);
+    let audio_format = clip
+        .audio
+        .first()
+        .map(|track| (track.sample_rate, track.channels));
+    let options = ContainerEncodeOptions::basic_default(
+        container,
+        built.ow as usize,
+        built.oh as usize,
+        fps,
+        kbps,
+        audio_format,
+    );
+    let mut sink = ContainerMediaSink::create(&output, options)?;
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut state = PictureState::new(false, None, None);
+    let mut pictures = 0u64;
+    for frame in &clip.frames {
+        let (luma, cb, cr) = rgb24_to_yuv420p(frame, clip.width, clip.height)?;
+        let (luma, cb, cr, width, height) = match deinterlacer.as_mut() {
+            None => (luma, cb, cr, clip.width, clip.height),
+            Some(deinterlacer) => {
+                // The decoded frames do not carry the field order, so the
+                // deinterlacer is told the top field leads, the common order
+                // of the interlaced materials these presets were written for.
+                match deinterlacer.push(
+                    luma,
+                    cb,
+                    cr,
+                    clip.width,
+                    clip.height,
+                    true,
+                ) {
+                    Some(deinterlaced) => (
+                        deinterlaced.y,
+                        deinterlaced.cb,
+                        deinterlaced.cr,
+                        deinterlaced.width,
+                        deinterlaced.height,
+                    ),
+                    None => continue,
+                }
+            }
+        };
+        let (luma, cb, cr) = prepare(
+            &luma,
+            &cb,
+            &cr,
+            width,
+            height,
+            built.ow as usize,
+            built.oh as usize,
+            None,
+            &topology,
+            &cleanup,
+            resampler,
+            &mut state,
+        )?;
+        push_picture(&mut sink, &luma, &cb, &cr, built.ow as usize, built.oh as usize)?;
+        pictures += 1;
+    }
+    // The deinterlacer holds the last picture back; flushing releases it, so
+    // every picture of the source reaches the writer.
+    if let Some(deinterlacer) = deinterlacer.as_mut() {
+        if let Some(deinterlaced) = deinterlacer.flush() {
+            let (luma, cb, cr) = prepare(
+                &deinterlaced.y,
+                &deinterlaced.cb,
+                &deinterlaced.cr,
+                deinterlaced.width,
+                deinterlaced.height,
+                built.ow as usize,
+                built.oh as usize,
+                None,
+                &topology,
+                &cleanup,
+                resampler,
+                &mut state,
+            )?;
+            push_picture(
+                &mut sink,
+                &luma,
+                &cb,
+                &cr,
+                built.ow as usize,
+                built.oh as usize,
+            )?;
+            pictures += 1;
+        }
+    }
+
+    // The sound the source carries goes into the writer as it was decoded.
+    // The writer carries one sound track, so the primary soundtrack - the
+    // first one the source ordered - is the one that travels; the answer
+    // reports how many the source carried.
+    let sound = match clip.audio.first() {
+        Some(track) => {
+            sink.push_audio(&track.samples)?;
+            json!({
+                "tracks": clip.audio.len(),
+                "carried": true,
+                "sample_rate": track.sample_rate,
+                "channels": track.channels,
+                "samples": track.samples.len(),
+            })
+        }
+        None => json!({"tracks": clip.audio.len(), "carried": false}),
+    };
+    sink.finish()?;
+
+    // The written file is audited at the byte level: the receipt names the
+    // container the auditor finds, its size, its findings and its digest.
+    let receipt = crate::output_audit::audit_file(&output)?;
+    let provider = if ai_refine {
+        registry
+            .select(Capability::Vision)
+            .provider_id()
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(json!({
+        "preset": preset_json(preset),
+        "source": {
+            "path": source.display().to_string(),
+            "width": profile.width,
+            "height": profile.height,
+            "codec": profile.video,
+            "interlaced": profile.interlaced,
+            "pictures": clip.frames.len(),
+        },
+        "output": {
+            "path": output.display().to_string(),
+            "container": container.key(),
+            "width": built.ow,
+            "height": built.oh,
+            "pictures": pictures,
+            "fps": [fps.0, fps.1],
+            "bitrate_kbps": kbps,
+        },
+        "recipe": describe_recipe(recipe),
+        "cleanup": describe_cleanup(&cleanup),
+        "sound": sound,
+        "ai": {
+            "asked": ai_refine,
+            "provider": provider.map(Value::String).unwrap_or(Value::Null),
+            "advised": refinement.advised,
+            "applied": refinement
+                .applied
+                .iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect::<Vec<_>>(),
+            "refused": refinement.refused,
+        },
+        "audit": {
+            "path": receipt.path,
+            "bytes": receipt.bytes,
+            "container": receipt.container,
+            "findings": receipt.findings,
+            "clean": receipt.clean,
+            "digest": receipt.digest,
+        },
+    }))
+}
+
+/// One restored picture into the writer. The pipeline works in YUV and the
+/// writer takes BGRA, so the picture crosses the two colour spaces exactly
+/// as the product's own recording path does.
+fn push_picture(
+    sink: &mut ContainerMediaSink,
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+) -> R<()> {
+    let rgb = yuv420p_to_rgb24(luma, cb, cr, width, height)?;
+    let mut bgra = vec![0u8; width * height * 4];
+    for (pixel, triplet) in bgra.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+        pixel[0] = triplet[2];
+        pixel[1] = triplet[1];
+        pixel[2] = triplet[0];
+        pixel[3] = 255;
+    }
+    sink.push_bgra(&bgra)
+}
+
+/// The pipeline kernel a recipe's resampling policy drives. The recipe names
+/// its kernels by the feel the restoration wants, and the pipeline carries
+/// three kernels with the same characters: the recipe's compact cubic is the
+/// pipeline's Catmull-Rom bicubic, its soft bicubic is the pipeline's
+/// B-spline, and its three-lobe window is the pipeline's three-lobe Lanczos.
+fn pipeline_resampler(policy: Resampler) -> crate::media_pipeline::scale::Resampler {
+    match policy {
+        Resampler::Cubic => crate::media_pipeline::scale::Resampler::Bicubic,
+        Resampler::Bicubic => crate::media_pipeline::scale::Resampler::Spline,
+        Resampler::Lanczos3 => crate::media_pipeline::scale::Resampler::Lanczos,
+    }
+}
+
+/// The deinterlacer a recipe's field policy drives. The progressive policy
+/// needs none; the adaptive policy is the pipeline's adaptive rebuild, which
+/// decides line by line; the weave policy keeps every field's lines by
+/// stacking the two field pictures, exactly as the recipe documents.
+fn field_policy_deinterlacer(policy: FieldPolicy) -> Option<Deinterlacer> {
+    match policy {
+        FieldPolicy::Progressive => None,
+        FieldPolicy::Adaptive => Some(Deinterlacer::new(Parity::Auto)),
+        FieldPolicy::Weave => Some(
+            Deinterlacer::new(Parity::Top)
+                .with_output_mode(OutputMode::Bob),
+        ),
+    }
+}
+
+/// The container the work writes and the name it writes under. The request's
+/// container names the work when it gives one; otherwise the output name's
+/// extension decides. A name that carries no extension takes the container's
+/// extension, and a name whose extension belongs to a different container is
+/// refused rather than silently rewritten.
+fn resolve_container_and_output(
+    fields: &Value,
+    output: &Path,
+) -> R<(RecordingContainer, PathBuf)> {
+    let explicit = match fields.get("container").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "The container field must be a name".to_owned())?
+                .trim();
+            if text.is_empty() {
+                return Err("The container field is empty".into());
+            }
+            Some(text)
+        }
+    };
+    let extension_container = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(RecordingContainer::parse);
+    let container = match (&explicit, extension_container) {
+        (Some(text), _) => RecordingContainer::parse(text).ok_or_else(|| {
+            format!(
+                "The output container {text:?} is not one the apply action writes; \
+it writes {}",
+                containers().join(", ")
+            )
+        })?,
+        (None, Some(container)) => container,
+        (None, None) => {
+            return Err(format!(
+                "The output name carries no container the apply action knows; name \
+it with one of {}",
+                containers().join(", ")
+            ))
+        }
+    };
+    if let Some(extension_container) = extension_container {
+        if extension_container != container
+            && extension_container.extension() != container.extension()
+        {
+            return Err(format!(
+                "The output name says {} but the request asks for {}",
+                extension_container.key(),
+                container.key()
+            ));
+        }
+    }
+    let mut final_output = output.to_path_buf();
+    if output.extension().is_none() {
+        final_output.set_extension(container.extension());
+    }
+    Ok((container, final_output))
+}
+
+/// The preset the work runs under and the output height it drives. The
+/// request names the preset with `id` or `preset`; when it names none, the
+/// saved default preset names it. The output height is the request's own
+/// `target_height`, and zero keeps the preset's documented height.
+fn resolve_preset_and_target(fields: &Value) -> R<(&'static Preset, Option<u32>)> {
+    let preset = match preset_id_field(fields) {
+        Ok(id) => by_id(id).ok_or_else(|| format!("The catalog has no preset {id}"))?,
+        Err(_) => {
+            let default = fields
+                .get("default_preset")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if default.is_empty() {
+                return Err(
+                    "Name the preset with id or preset, or set the default_preset setting"
+                        .into(),
+                );
+            }
+            by_id(default)
+                .ok_or_else(|| format!("The default preset {default} is not in the catalog"))?
+        }
+    };
+    let requested = match optional_u32(fields, "target_height")? {
+        Some(0) | None => None,
+        Some(height) => Some(height),
+    };
+    Ok((preset, requested))
+}
+
+/// The preset identifier named by the request, under `id` or `preset`.
+fn preset_id_field(fields: &Value) -> R<&str> {
+    for name in ["id", "preset"] {
+        if let Some(value) = fields.get(name).filter(|value| !value.is_null()) {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("The {name} field must be a preset name"))?
+                .trim();
+            if text.is_empty() {
+                return Err(format!("The {name} field is empty"));
+            }
+            return Ok(text);
+        }
+    }
+    Err("Name the preset with id or preset".into())
+}
+
+/// A path field the request must name, and that must be a file on disk.
+fn required_path(fields: &Value, name: &str) -> R<PathBuf> {
+    let value = fields
+        .get(name)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| format!("Name the {name} to work on"))?;
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("The {name} field must be a path"))?
+        .trim();
+    if text.is_empty() {
+        return Err(format!("The {name} field is empty"));
+    }
+    let path = PathBuf::from(text);
+    if !path.is_file() {
+        return Err(format!("The {name} {} is not a file", path.display()));
+    }
+    Ok(path)
+}
+
+/// The output path the request must name. The file itself does not exist
+/// yet; the writer creates it.
+fn output_path(fields: &Value) -> R<PathBuf> {
+    let value = fields
+        .get("output")
+        .filter(|value| !value.is_null())
+        .ok_or("Name the output file with output")?;
+    let text = value
+        .as_str()
+        .ok_or_else(|| "The output field must be a path".to_owned())?
+        .trim();
+    if text.is_empty() {
+        return Err("The output field is empty".into());
+    }
+    Ok(PathBuf::from(text))
+}
+
+/// A whole number field the request may name. Zero is reported as it stands,
+/// so the caller can read it as "keep the preset height".
+fn optional_u32(fields: &Value, name: &str) -> R<Option<u32>> {
+    match fields.get(name).filter(|value| !value.is_null()) {
+        None => Ok(None),
+        Some(value) => {
+            let raw = match value {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            };
+            match raw {
+                Some(raw) if raw <= u64::from(u32::MAX) => Ok(Some(raw as u32)),
+                Some(_) => Err(format!("The {name} field does not fit a whole number")),
+                None => Err(format!("The {name} field is not a whole number")),
+            }
+        }
+    }
+}
+
+/// A true or false field the request may name. A missing field is false.
+fn bool_field(fields: &Value, name: &str) -> R<bool> {
+    match fields.get(name).filter(|value| !value.is_null()) {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::String(text)) => match text.trim() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(format!("The {name} field is not a true or false value")),
+        },
+        Some(_) => Err(format!("The {name} field must be true or false")),
+    }
 }
 
 #[cfg(test)]
