@@ -1407,7 +1407,27 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Bool(false),
             Rule::Boolean,
             BOTH_MODES,
-            2,
+            3,
+        ),
+        descriptor(
+            "daemon.acp",
+            "Agent client endpoint",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "daemon.a2a",
+            "Agent to agent endpoint",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            3,
         ),
         descriptor(
             "daemon.share",
@@ -1417,7 +1437,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Bool(false),
             Rule::Boolean,
             BOTH_MODES,
-            2,
+            3,
         ),
         descriptor(
             "daemon.remote",
@@ -2414,6 +2434,26 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
+    ),
+    (
+        "serve_status",
+        "Report the serve surface: every endpoint, the binding, the port and discovery",
+        "{}",
+    ),
+    (
+        "serve_endpoints",
+        "List the configured serve endpoints and the address each one carries",
+        "{}",
+    ),
+    (
+        "serve_discover",
+        "Discover serving peers on the local network",
+        "{}",
+    ),
+    (
+        "serve_peers",
+        "Read the paired peer file and report the paired peers",
+        "{}",
     ),
 ];
 

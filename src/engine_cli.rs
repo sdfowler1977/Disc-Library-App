@@ -3029,6 +3029,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "serve_status" | "serve_endpoints" | "serve_discover" | "serve_peers" => {
+            crate::serve_controls::operation(name, &x)
+        }
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

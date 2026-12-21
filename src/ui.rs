@@ -760,7 +760,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:", "serve:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)

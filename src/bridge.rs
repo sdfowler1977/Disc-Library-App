@@ -3379,8 +3379,8 @@ impl State {
         crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         let c = Config::load();
-        if !c.mcp {
-            return Err("Enable MCP in Connections first".into());
+        if !c.mcp && !c.extra.serve_acp && !c.extra.serve_a2a {
+            return Err("Enable an endpoint in Connections first".into());
         }
         let mut s = State::default();
         s.bind_port = port;
@@ -3407,7 +3407,9 @@ impl State {
     pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
         *self.shared.tx.lock().unwrap() = Some(tx);
         *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
-        self.set(cfg.mcp)
+        // The listener runs while any endpoint is switched on, not only the
+        // MCP one; each endpoint answers its own path and reports its state.
+        self.set(cfg.mcp || cfg.extra.serve_acp || cfg.extra.serve_a2a)
     }
     pub fn set(&mut self, on: bool) -> String {
         let cfg = self
@@ -3421,7 +3423,7 @@ impl State {
             self.server = None;
             self.bind.clear();
             self.key.clear();
-            return "Off   /   Enable MCP and apply to start".into();
+            return "Off   /   Enable an endpoint and apply to start".into();
         }
         let ip = if cfg.share {
             match net::overlay() {
@@ -3441,7 +3443,14 @@ impl State {
                 Err(e) => return format!("MCP unavailable. {e}"),
             }
         } else {
-            self.bind_port.unwrap_or(18767)
+            // The --serve port wins; otherwise the saved setting decides, so
+            // the port the Connections serve panel carries is the port the
+            // listener actually opens.
+            self.bind_port.unwrap_or_else(|| {
+                crate::overrides::resolve_serve_port(&cfg.extra)
+                    .value
+                    .unwrap_or(18767)
+            })
         };
         let address = format!("http://{host}:{port}/mcp");
         let tag = format!("{address} {}", cfg.advertise);
@@ -3620,6 +3629,22 @@ impl App for Desktop {
     }
     fn events(&self) -> V {
         self.studio.events()
+    }
+    fn serve_endpoints(&self) -> [bool; 3] {
+        let cfg = self.cfg.lock().unwrap();
+        match cfg.as_ref() {
+            Some(c) => [c.mcp, c.extra.serve_acp, c.extra.serve_a2a],
+            None => [false; 3],
+        }
+    }
+    fn serve_operation_catalog(&self) -> Vec<(String, String)> {
+        crate::settings_registry::OPERATIONS
+            .iter()
+            .map(|(name, description, _)| ((*name).to_owned(), (*description).to_owned()))
+            .collect()
+    }
+    fn run_serve_operation(&self, name: &str, input: &str) -> R<V> {
+        crate::engine_cli::operation(name, input)
     }
     fn tools(&self) -> Vec<V> {
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),

@@ -120,6 +120,23 @@ pub trait App: Send + Sync + 'static {
     fn events(&self) -> V {
         V::Null
     }
+    /// Whether the MCP, ACP and A2A serve endpoints are switched on, in that
+    /// order. An app that does not serve answers all off, so its endpoints
+    /// report themselves as switched off instead of pretending to listen.
+    fn serve_endpoints(&self) -> [bool; 3] {
+        [false; 3]
+    }
+    /// The operation catalog the agent card advertises: each operation's name
+    /// and description. An app without operations advertises an empty card.
+    fn serve_operation_catalog(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Run a named operation and return its result as JSON. The agent-to-agent
+    /// message path drives the app's real operations through this.
+    fn run_serve_operation(&self, name: &str, input: &str) -> R<V> {
+        let _ = (name, input);
+        Err("This surface carries no operations".into())
+    }
 }
 fn catalog(a: &dyn App) -> Vec<V> {
     let mut t=vec![
@@ -471,6 +488,95 @@ pub fn in_process(call: &V) -> Option<V> {
     }
 }
 
+/// The protocol version the Agent Client Protocol endpoint announces.
+const ACP_PROTOCOL: &str = "acp/1";
+/// The protocol version the Agent-to-Agent endpoint announces.
+const A2A_PROTOCOL: &str = "a2a/1";
+
+fn jsonrpc_error(id: &V, code: i64, message: &str) -> V {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+/// The Agent Client Protocol surface: a real JSON-RPC endpoint an agent host
+/// drives. The handshake reports the agent and the capability call lists the
+/// tools this program actually carries. A switched-off endpoint says so
+/// instead of pretending to answer.
+fn acp(a: &dyn App, call: &V, enabled: bool) -> Option<V> {
+    let id = call["id"].clone();
+    if !enabled {
+        return Some(jsonrpc_error(&id, -32601, "The ACP endpoint is switched off"));
+    }
+    let result = match call["method"].as_str().unwrap_or("") {
+        "initialize" => json!({
+            "protocolVersion": ACP_PROTOCOL,
+            "capabilities": {"sessionControls": true, "tools": {"listChanged": false}},
+            "agentInfo": {"name": a.name(), "version": VERSION, "title": "Disc Library"}
+        }),
+        "agent/info" | "tools/list" => json!({
+            "name": a.name(),
+            "version": VERSION,
+            "protocol": ACP_PROTOCOL,
+            "tools": catalog(a).iter().map(|v| v["name"].clone()).collect::<Vec<_>>()
+        }),
+        "" => return Some(jsonrpc_error(&id, -32602, "Missing method")),
+        _ => return Some(jsonrpc_error(&id, -32601, "Unknown method or resource")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+/// The Agent-to-Agent surface: a real JSON-RPC endpoint another instance of
+/// this program talks to. The agent card describes the peer, and message/send
+/// runs a real operation and returns its result as a message part.
+fn a2a(a: &dyn App, call: &V, enabled: bool) -> Option<V> {
+    let id = call["id"].clone();
+    if !enabled {
+        return Some(jsonrpc_error(&id, -32601, "The A2A endpoint is switched off"));
+    }
+    match call["method"].as_str().unwrap_or("") {
+        "agent/card" | "card" => {
+            let skills = a
+                .serve_operation_catalog()
+                .iter()
+                .map(|(name, description)| {
+                    json!({"id": name, "name": name, "description": description})
+                })
+                .collect::<Vec<_>>();
+            Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                "name": a.name(),
+                "description": "Disc library serve surface",
+                "version": VERSION,
+                "protocol": A2A_PROTOCOL,
+                "capabilities": {"streaming": false, "pushNotifications": false},
+                "defaultInputModes": ["text"],
+                "defaultOutputModes": ["text"],
+                "skills": skills
+            }}))
+        }
+        "message/send" => {
+            let text = call["params"]["message"]["parts"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .trim();
+            let mut words = text.splitn(2, char::is_whitespace);
+            let name = words.next().unwrap_or("").trim();
+            let input = words.next().unwrap_or("").trim();
+            if name.is_empty() {
+                return Some(jsonrpc_error(&id, -32602, "The message carries no operation"));
+            }
+            match a.run_serve_operation(name, input) {
+                Ok(result) => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                    "role": "agent",
+                    "parts": [{"kind": "text", "text": result.to_string()}],
+                    "metadata": {"operation": name, "protocol": A2A_PROTOCOL}
+                }})),
+                Err(reason) => Some(jsonrpc_error(&id, -32603, &reason)),
+            }
+        }
+        "" => Some(jsonrpc_error(&id, -32602, "Missing method")),
+        _ => Some(jsonrpc_error(&id, -32601, "Unknown method or resource")),
+    }
+}
+
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
     s.write_all(b).s()
@@ -653,6 +759,30 @@ fn serve(
         return match rpc(a, &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
+        };
+    }
+    if path == "/acp" || path == "/a2a" {
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let call = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+            ),
+        };
+        let endpoints = a.serve_endpoints();
+        let response = if path == "/acp" {
+            acp(a, &call, endpoints[1])
+        } else {
+            a2a(a, &call, endpoints[2])
+        };
+        return match response {
+            None => reply(&mut s, "202 Accepted", "", b""),
+            Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
         };
     }
     let action = (|| -> R<()> {

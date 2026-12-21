@@ -24,7 +24,7 @@ use crate::overrides;
 use crate::paint::{CYAN, GREEN, LINE, MUTED, SOFT, WHITE};
 use crate::preview_viewport::Rect;
 use crate::queue::{self, Config};
-use serde_json::Value as V;
+use serde_json::{json, Value as V};
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
@@ -181,7 +181,7 @@ pub fn endpoints() -> &'static [EndpointSpec] {
 }
 
 /// The endpoint a declaration key names.
-fn endpoint_of(key: &str) -> Result<Endpoint, String> {
+pub(crate) fn endpoint_of(key: &str) -> Result<Endpoint, String> {
     match key {
         "mcp" => Ok(Endpoint::Mcp),
         "acp" => Ok(Endpoint::Acp),
@@ -408,14 +408,19 @@ pub struct ServeControls {
 impl ServeControls {
     /// Read the controls from a saved configuration.
     ///
-    /// The configuration carries the MCP endpoint, the binding and the
-    /// announcement. The agent endpoint switches are held here for the session,
-    /// because the configuration has no field for them yet.
+    /// The configuration carries every endpoint switch: the MCP endpoint on its
+    /// own row and the ACP and A2A agent endpoints on the advanced rows the
+    /// serve surface owns, together with the binding, the announcement and the
+    /// port.
     pub fn load(cfg: &Config) -> Self {
-        let overlay = if cfg.share { Binding::overlay() } else { None };
+        let binding = if cfg.share {
+            Binding::detect()
+        } else {
+            Binding::Loopback
+        };
         Self {
-            enabled: [cfg.mcp, false, false],
-            binding: overlay.map(Binding::Overlay).unwrap_or(Binding::Loopback),
+            enabled: [cfg.mcp, cfg.extra.serve_acp, cfg.extra.serve_a2a],
+            binding,
             port: overrides::resolve_serve_port(&cfg.extra)
                 .value
                 .unwrap_or(SERVE_PORT),
@@ -428,10 +433,13 @@ impl ServeControls {
 
     /// Write the controls back into a configuration.
     ///
-    /// Writes the MCP endpoint, the binding, the announcement and the port. The
-    /// agent endpoint switches are not carried by the configuration.
+    /// Writes every endpoint switch, the binding, the announcement and the
+    /// port. The MCP endpoint keeps its own configuration row; the ACP and A2A
+    /// agent endpoints are carried on the advanced rows the serve surface owns.
     pub fn store(&self, cfg: &mut Config) {
         cfg.mcp = self.enabled[Endpoint::Mcp as usize];
+        cfg.extra.serve_acp = self.enabled[Endpoint::Acp as usize];
+        cfg.extra.serve_a2a = self.enabled[Endpoint::A2a as usize];
         cfg.share = matches!(self.binding, Binding::Overlay(_));
         cfg.advertise = self.discovery.advertise;
         cfg.extra.serve_port = (self.port != SERVE_PORT).then_some(self.port);
@@ -472,8 +480,7 @@ impl ServeControls {
                 range.minimum, range.maximum
             ));
         }
-        self.port = port as u16;
-        Ok(())
+        self.set_port(port as u16)
     }
 
     /// Switch discovery on or off. Announcing needs an address to announce.
@@ -932,6 +939,179 @@ fn draw_switch(canvas: &mut Canvas, rect: Rect, on: bool) {
     canvas.panel(knob + 2, rect.y + 2, rect.h - 4, rect.h - 4, (rect.h - 4) / 2, fill, fill);
 }
 
+/// The value a registry setting holds when the user actually set it, and
+/// nothing otherwise. The serve runtime applies these over the saved
+/// configuration so the command line and the GUI drive one surface.
+fn explicit_setting(
+    registry: &crate::settings_registry::SettingsRegistry,
+    key: &str,
+) -> Option<crate::settings_registry::SettingValue> {
+    registry
+        .get_with_origin(key)
+        .ok()
+        .filter(|(_, origin)| *origin != crate::settings_registry::Origin::BuiltInDefault)
+        .map(|(value, _)| value)
+}
+
+/// The serve surface this program runs with: the saved configuration with the
+/// command line settings store's explicit values applied on top.
+///
+/// The GUI writes the configuration; `--settings-set` writes the settings
+/// registry. A registry value the user actually set wins, so either surface
+/// drives the serve runtime and every registered `daemon` setting has a real
+/// reader.
+pub fn serve_config() -> Config {
+    let mut cfg = Config::load();
+    let Ok(registry) = crate::engine_cli::runtime_settings() else {
+        return cfg;
+    };
+    if let Some(value) = explicit_setting(&registry, "daemon.mcp").and_then(|v| v.as_bool()) {
+        cfg.mcp = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.acp").and_then(|v| v.as_bool()) {
+        cfg.extra.serve_acp = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.a2a").and_then(|v| v.as_bool()) {
+        cfg.extra.serve_a2a = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.share").and_then(|v| v.as_bool()) {
+        cfg.share = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.advertise").and_then(|v| v.as_bool()) {
+        cfg.advertise = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.remote").and_then(|v| v.as_bool()) {
+        cfg.remote = value;
+    }
+    if let Some(value) = explicit_setting(&registry, "daemon.serve_port")
+        .and_then(|v| v.as_int())
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        cfg.extra.serve_port = Some(value);
+    }
+    cfg
+}
+
+/// The path the serve listener carries one endpoint on.
+fn endpoint_path(endpoint: Endpoint) -> &'static str {
+    match endpoint {
+        Endpoint::Mcp => "/mcp",
+        Endpoint::Acp => "/acp",
+        Endpoint::A2a => "/a2a",
+    }
+}
+
+/// Whether something listens on the local serve port right now.
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+/// Report the whole serve surface: every endpoint, the binding, the port,
+/// discovery, whether a listener is up and who is paired.
+fn status_report() -> Result<V, String> {
+    let cfg = serve_config();
+    let controls = ServeControls::load(&cfg);
+    let address = controls.binding.address();
+    let port = controls.port;
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let bind_address = registry
+        .as_ref()
+        .and_then(|registry| explicit_setting(registry, "daemon.bind_address"))
+        .and_then(|value| value.as_text().map(str::to_owned));
+    let node_home = registry
+        .as_ref()
+        .and_then(|registry| explicit_setting(registry, "daemon.node_home"))
+        .and_then(|value| value.as_text().map(str::to_owned));
+    Ok(json!({
+        "endpoints": {
+            "mcp": controls.enabled[Endpoint::Mcp as usize],
+            "acp": controls.enabled[Endpoint::Acp as usize],
+            "a2a": controls.enabled[Endpoint::A2a as usize]
+        },
+        "binding": controls.binding.label(),
+        "address": address.to_string(),
+        "port": port,
+        "discovery": controls.discovery.advertise,
+        "announce": controls.listen_plan().announce,
+        "listening": port_open(port),
+        "paired": controls.paired(),
+        "bind_address": bind_address,
+        "node_home": node_home
+    }))
+}
+
+/// Report each configured endpoint and the address it carries.
+fn endpoints_report() -> Result<V, String> {
+    let cfg = serve_config();
+    let controls = ServeControls::load(&cfg);
+    let address = controls.binding.address();
+    let endpoints = Endpoint::ALL
+        .iter()
+        .map(|endpoint| {
+            let path = endpoint_path(*endpoint);
+            json!({
+                "endpoint": path.trim_start_matches('/'),
+                "name": endpoint.label(),
+                "summary": endpoint.summary(),
+                "enabled": controls.enabled[*endpoint as usize],
+                "path": path,
+                "url": format!("http://{address}:{}{path}", controls.port)
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "endpoints": endpoints,
+        "binding": controls.binding.label(),
+        "address": address.to_string(),
+        "port": controls.port
+    }))
+}
+
+/// Discover serving peers on the local network over the real mDNS browse.
+fn discover_report() -> Result<V, String> {
+    let cfg = serve_config();
+    let mut controls = ServeControls::load(&cfg);
+    let peers = controls.scan()?;
+    Ok(json!({
+        "advertise": controls.discovery.advertise,
+        "peers": peers
+            .iter()
+            .map(|peer| json!({"url": peer.url(), "role": peer.role, "trusted": peer.trusted}))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// Read the real paired peer file and report the paired peers.
+fn peers_report() -> Result<V, String> {
+    let path = queue::home().join("worker.peer");
+    let paired = path.is_file();
+    let mut peers = Vec::new();
+    if paired {
+        let client = net::Client::load(&path)?;
+        peers.push(json!({
+            "url": format!("http://{}/mcp", client.addr),
+            "role": "paired",
+            "trusted": true
+        }));
+    }
+    Ok(json!({
+        "paired": paired,
+        "path": path.display().to_string(),
+        "peers": peers
+    }))
+}
+
+/// Run a serve surface operation and report its result.
+pub fn operation(name: &str, _input: &V) -> Result<V, String> {
+    match name {
+        "serve_status" => status_report(),
+        "serve_endpoints" => endpoints_report(),
+        "serve_discover" => discover_report(),
+        "serve_peers" => peers_report(),
+        _ => Err(format!("Unknown operation {name}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,6 +1241,7 @@ mod tests {
         assert!(cfg.share);
         assert!(cfg.advertise);
         assert_eq!(cfg.extra.serve_port, Some(19000));
+        assert!(cfg.extra.serve_a2a);
 
         let loaded = ServeControls::load(&cfg);
         assert_eq!(loaded.enabled[Endpoint::Mcp as usize], true);
@@ -1074,8 +1255,8 @@ mod tests {
         }
         assert_eq!(loaded.port, 19000);
         assert_eq!(loaded.discovery.advertise, true);
-        // The agent endpoint switches are held for the session.
-        assert!(!loaded.enabled[Endpoint::A2a as usize]);
+        // The agent endpoint switches persist with the configuration now.
+        assert!(loaded.enabled[Endpoint::A2a as usize]);
 
         // Storing the default port leaves the configuration without one.
         assert!(controls.set_port(SERVE_PORT).is_ok());
