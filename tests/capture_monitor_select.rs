@@ -9,12 +9,14 @@
 //! runs. Nothing is mocked, and every spawned process runs against its own
 //! data folder so the checks never read or write the operator's settings.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value as V};
@@ -60,15 +62,21 @@ fn raw_x_display() -> String {
 
 #[cfg(target_os = "linux")]
 mod test_x11_fixture {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc, Arc, Mutex,
     };
     use std::time::Duration;
+
+    const DISPLAY_RANGE_START: u32 = 96;
+    const DISPLAY_RANGE_LEN: u32 = 144; // 96..240 (keeps :253 permanently unbacked)
+
+    static DISPLAY_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_DISPLAY_NUM: AtomicU32 = AtomicU32::new(DISPLAY_RANGE_START);
 
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -143,7 +151,7 @@ mod test_x11_fixture {
 
     pub struct IsolatedTestDisplay {
         pub display: String,
-        _xvfb_guard: Child,
+        xvfb_guard: Child,
         stop: Arc<AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
@@ -153,46 +161,75 @@ mod test_x11_fixture {
             let mut chosen_display = None;
             let mut chosen_sock = None;
             let mut guard_child = None;
-            for num in 96..136u32 {
-                let sock = format!("/tmp/.X11-unix/X{num}");
-                let lock = format!("/tmp/.X{num}-lock");
-                if Path::new(&sock).exists() || Path::new(&lock).exists() {
-                    continue;
-                }
-                let disp = format!(":{num}");
-                // Hold stdin pipe open for the lifetime of this test binary; when
-                // the test process exits, stdin closes -> `cat` returns EOF -> Xvfb
-                // is killed immediately without needing any unsafe FFI hooks.
-                let script = format!(
-                    "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & pid=$!; cat >/dev/null; kill $pid 2>/dev/null || true"
-                );
-                if let Ok(mut child) = Command::new("sh")
-                    .args(["-c", &script])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    for _ in 0..40 {
-                        if Path::new(&sock).exists() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
+            {
+                let _alloc_guard = DISPLAY_ALLOC_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for _ in 0..DISPLAY_RANGE_LEN {
+                    let seq = NEXT_DISPLAY_NUM.fetch_add(1, Ordering::SeqCst);
+                    let num = DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
+                    let sock = format!("/tmp/.X11-unix/X{num}");
+                    let lock = format!("/tmp/.X{num}-lock");
+                    if Path::new(&sock).exists() || Path::new(&lock).exists() {
+                        continue;
                     }
-                    if Path::new(&sock).exists() {
-                        chosen_display = Some(disp);
-                        chosen_sock = Some(sock);
-                        guard_child = Some(child);
-                        break;
-                    } else {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                    let disp = format!(":{num}");
+                    // Hold stdin pipe open for the lifetime of this display guard;
+                    // when the guard drops or the test process exits, stdin closes ->
+                    // `cat` returns EOF -> EXIT trap terminates our Xvfb cleanly.
+                    // Verify our own spawned Xvfb PID stays alive after the socket
+                    // appears so a bind collision with any external process retries
+                    // the next display number instead of sharing a socket.
+                    let script = format!(
+                        "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & \
+                         pid=$!; \
+                         trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true' EXIT INT TERM; \
+                         i=0; \
+                         while [ $i -lt 60 ]; do \
+                           if ! kill -0 $pid 2>/dev/null; then echo FAIL; exit 1; fi; \
+                           if [ -S {sock} ]; then \
+                             sleep 0.05; \
+                             if kill -0 $pid 2>/dev/null; then echo READY; break; else echo FAIL; exit 1; fi; \
+                           fi; \
+                           sleep 0.025; \
+                           i=$((i + 1)); \
+                         done; \
+                         if ! kill -0 $pid 2>/dev/null || [ ! -S {sock} ]; then echo FAIL; exit 1; fi; \
+                         cat >/dev/null"
+                    );
+                    if let Ok(mut child) = Command::new("sh")
+                        .args(["-c", &script])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let ready = child
+                            .stdout
+                            .take()
+                            .and_then(|out| {
+                                let mut line = String::new();
+                                BufReader::new(out).read_line(&mut line).ok()?;
+                                Some(line.trim() == "READY")
+                            })
+                            .unwrap_or(false);
+                        let alive = matches!(child.try_wait(), Ok(None));
+                        if ready && alive && Path::new(&sock).exists() {
+                            chosen_display = Some(disp);
+                            chosen_sock = Some(sock);
+                            guard_child = Some(child);
+                            break;
+                        } else {
+                            drop(child.stdin.take());
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
                     }
                 }
             }
             let display = chosen_display?;
             let sock_path = chosen_sock?;
-            let guard = guard_child?;
+            let mut guard = guard_child?;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
             let (tx, rx) = mpsc::channel();
@@ -386,13 +423,15 @@ mod test_x11_fixture {
             match rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(true) => Some(Self {
                     display,
-                    _xvfb_guard: guard,
+                    xvfb_guard: guard,
                     stop,
                     worker: Some(worker),
                 }),
                 _ => {
                     stop.store(true, Ordering::Relaxed);
                     let _ = worker.join();
+                    drop(guard.stdin.take());
+                    let _ = guard.wait();
                     None
                 }
             }
@@ -405,6 +444,8 @@ mod test_x11_fixture {
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
             }
+            drop(self.xvfb_guard.stdin.take());
+            let _ = self.xvfb_guard.wait();
         }
     }
 }
@@ -423,7 +464,6 @@ fn x_display() -> String {
             .get_or_init(|| {
                 let candidate = std::env::var("DISPLAY").unwrap_or_default();
                 if !candidate.trim().is_empty() {
-                    std::env::set_var("DISPLAY", &candidate);
                     let monitors = disc_os_ffi::capture_devices::enumerate_monitors();
                     let has_windows = !disc_os_ffi::capture_devices::enumerate_windows().is_empty();
                     let root_live = monitors
@@ -451,7 +491,9 @@ fn x_display() -> String {
                     return (disp, Some(isolated));
                 }
                 let fallback = raw_x_display();
-                std::env::set_var("DISPLAY", &fallback);
+                if fallback != candidate {
+                    std::env::set_var("DISPLAY", &fallback);
+                }
                 (fallback, None)
             })
             .0
@@ -489,10 +531,36 @@ fn seed_settings(data: &Path) {
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
-/// One free loopback port, taken and released for the server to bind.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
-    listener.local_addr().expect("the port is reported").port()
+static PORT_BIND_GATE: Mutex<()> = Mutex::new(());
+static RESERVED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+
+fn reserved_ports() -> &'static Mutex<HashSet<u16>> {
+    RESERVED_PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Reserve a loopback port not currently owned by any live `Server` in this
+/// process. Must be paired with `release_reserved_port` on drop or retry.
+fn reserve_free_port() -> u16 {
+    let mut reserved = reserved_ports()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+        let port = listener.local_addr().expect("the port is reported").port();
+        if reserved.insert(port) {
+            return port;
+        }
+        held.push(listener);
+    }
+    panic!("could not reserve an unused loopback port after 64 attempts");
+}
+
+fn release_reserved_port(port: u16) {
+    let mut reserved = reserved_ports()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reserved.remove(&port);
 }
 
 /// One command-line run returning the full process output without asserting success.
@@ -685,32 +753,79 @@ struct Server {
 }
 
 impl Server {
-    /// Start a served session against the given data folder.
+    /// Start a served session against the given data folder, serializing port
+    /// reservation with readiness probing and retrying on bind collisions.
     fn start(data: &Path, env: &[(&str, &str)]) -> Server {
         seed_settings(data);
-        let port = free_port();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-        cmd.arg("--serve")
-            .arg(port.to_string())
-            .env("DISPLAY", x_display())
-            .env("DISC_LIBRARY_DATA", data)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in env {
-            cmd.env(key, value);
+        let default_display = x_display();
+        let mut last_failure = String::new();
+        for attempt in 0..12 {
+            let port = {
+                let _gate = PORT_BIND_GATE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let port = reserve_free_port();
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+                cmd.arg("--serve")
+                    .arg(port.to_string())
+                    .env("DISPLAY", &default_display)
+                    .env("DISC_LIBRARY_DATA", data)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                for (key, value) in env {
+                    cmd.env(key, value);
+                }
+                let mut child = cmd.spawn().expect("the server starts");
+                let mut stdout =
+                    BufReader::new(child.stdout.take().expect("the server prints its address"));
+                let mut line = String::new();
+                let read_ok = stdout.read_line(&mut line).is_ok();
+                let address = line.trim().to_string();
+                let expected_prefix = format!("http://127.0.0.1:{port}/");
+                let alive = matches!(child.try_wait(), Ok(None));
+                if read_ok && alive && address.starts_with(&expected_prefix) {
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    let mut ready = false;
+                    for _ in 0..20 {
+                        if !matches!(child.try_wait(), Ok(None)) {
+                            break;
+                        }
+                        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+                            ready = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if ready {
+                        if let Ok(key) = fs::read_to_string(data.join("harness-v2.key")) {
+                            let trimmed = key.trim().to_string();
+                            if !trimmed.is_empty() && matches!(child.try_wait(), Ok(None)) {
+                                return Server {
+                                    port,
+                                    key: trimmed,
+                                    child,
+                                };
+                            }
+                        }
+                    }
+                }
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err_buf);
+                }
+                last_failure = format!(
+                    "attempt {} on port {port} failed (stdout={address:?}, stderr={:?})",
+                    attempt + 1,
+                    err_buf.trim()
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                port
+            };
+            release_reserved_port(port);
+            std::thread::sleep(Duration::from_millis(25));
         }
-        let mut child = cmd.spawn().expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
-        let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
-        let address = line.trim().to_string();
-        assert!(
-            address.starts_with("http://127.0.0.1:"),
-            "the server serves on loopback: {address}"
-        );
-        let key = fs::read_to_string(data.join("harness-v2.key"))
-            .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        panic!("the server failed to bind and become ready after retries: {last_failure}");
     }
 
     /// One JSON-RPC request, answered with its parsed response.
@@ -798,6 +913,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
+        release_reserved_port(self.port);
     }
 }
 
@@ -1625,7 +1742,7 @@ fn layout_mixed_dpi_capture_unknown_flags_and_off_edge_clamping() {
     let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
     let sw = displays[0]["physical_width"].as_u64().unwrap() as i32;
     let sh = displays[0]["physical_height"].as_u64().unwrap() as i32;
-    std::env::set_var("DISPLAY", x_display());
+    let _ = x_display();
     let (lw, lh, left_bytes) = disc_os_ffi::capture_devices::capture_region_bgra(
         disc_os_ffi::capture_devices::CaptureRect::new(-40, 20, 400, 300),
     )
@@ -2075,6 +2192,177 @@ fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_lef
     assert!(
         !rpc_gap_err.is_empty() && !rpc_gap_out.exists(),
         "RPC capture_display for negative-origin RandR monitor must fail with no file: {rpc_gap_err}"
+    );
+}
+
+/// Gap #54 regression: on a negative-origin RandR layout (`gapleft` at
+/// `-1920,0,1920x1080` alongside real `(0,0,1920x1080)`), recording `"all"` in
+/// BOTH Basic (`--capture-test`) and Studio (`capture_start` / `capture_stop`)
+/// must refuse honestly with the same framebuffer-coverage refusal as still
+/// capture and RPC, leaving zero black-bar `.mp4` files on disk, while
+/// recording the real `(0,0)` monitor still succeeds with real `1920x1080`
+/// non-black video.
+#[cfg(target_os = "linux")]
+#[test]
+fn negative_origin_randr_all_recording_refuses_honestly_without_black_bars() {
+    let Some(iso) = test_x11_fixture::IsolatedTestDisplay::start() else {
+        panic!("isolated Xvfb display is required for negative-origin RandR recording test");
+    };
+    let setmon = Command::new("xrandr")
+        .env("DISPLAY", &iso.display)
+        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
+        .output()
+        .expect("xrandr is available");
+    assert!(
+        setmon.status.success(),
+        "xrandr --setmonitor gapleft failed: {}",
+        String::from_utf8_lossy(&setmon.stderr)
+    );
+
+    let data = scratch("g54-neg-randr-all-rec");
+    let env_disp = [("DISPLAY", iso.display.as_str())];
+
+    let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &env_disp));
+    let real_mon = displays
+        .iter()
+        .find(|d| d["x"].as_i64() == Some(0) && d["y"].as_i64() == Some(0))
+        .unwrap_or_else(|| panic!("expected real (0,0) monitor alongside gapleft: {displays:?}"));
+    let real_id = real_mon["id"].as_str().expect("real monitor id").to_owned();
+    assert!(
+        displays
+            .iter()
+            .any(|d| d["name"].as_str() == Some("gapleft") && d["x"].as_i64() == Some(-1920)),
+        "expected negative-origin gapleft monitor: {displays:?}"
+    );
+
+    // Configure persisted capture source to "all" (covering -1920..1920 = 3840x1080).
+    run_cli(&data, &["--capture-source", "all"], &env_disp);
+    run_cli(&data, &["--capture-region", ""], &env_disp);
+    run_cli(&data, &["--capture-region-mode", "manual"], &env_disp);
+    run_cli(&data, &["--capture-dpi-framing", "on"], &env_disp);
+
+    // 1. Still capture and RPC capture_display still refuse "all" honestly.
+    let still_all = data.join("still-all-refused.png");
+    let still_out = run_cli_raw(
+        &data,
+        &["--capture-display", "all", "--out", still_all.to_str().unwrap()],
+        &env_disp,
+    );
+    assert!(
+        !still_out.status.success() && !still_all.exists(),
+        "still capture of 'all' must keep refusing honestly"
+    );
+
+    let server = Server::start(&data, &env_disp);
+    let rpc_all = data.join("rpc-all-refused.png");
+    let rpc_all_err = server.err(
+        "capture_display",
+        json!({"source": "all", "out": rpc_all.to_str().unwrap()}),
+    );
+    assert!(
+        rpc_all_err.contains("outside the live framebuffer") && !rpc_all.exists(),
+        "RPC capture_display of 'all' must keep refusing honestly: {rpc_all_err}"
+    );
+
+    // 2. Basic / --capture-test recording of "all" (manual and ai modes) MUST
+    // refuse honestly with zero output file instead of writing 3840x1080 black bars.
+    for mode in ["manual", "ai"] {
+        run_cli(&data, &["--capture-region-mode", mode], &env_disp);
+        let basic_all_mp4 = data.join(format!("basic-all-{mode}-refused.mp4"));
+        let basic_out = run_cli_raw(
+            &data,
+            &["--capture-test", basic_all_mp4.to_str().unwrap(), "1"],
+            &env_disp,
+        );
+        let basic_stderr = String::from_utf8_lossy(&basic_out.stderr);
+        assert!(
+            !basic_out.status.success(),
+            "Basic --capture-test of 'all' ({mode}) must exit non-zero on negative-origin RandR: stdout={} stderr={basic_stderr}",
+            String::from_utf8_lossy(&basic_out.stdout)
+        );
+        assert!(
+            basic_stderr.contains("outside the live framebuffer"),
+            "Basic --capture-test of 'all' ({mode}) must report framebuffer refusal: {basic_stderr}"
+        );
+        assert!(
+            !basic_all_mp4.exists(),
+            "Basic --capture-test of 'all' ({mode}) must never create a black-bar .mp4"
+        );
+    }
+
+    // 3. Studio recording of "all" (manual and ai modes) MUST refuse honestly
+    // on capture_stop with zero .mp4 written instead of writing 3840x1080 black bars.
+    for mode in ["manual", "ai"] {
+        server.ok(
+            "settings_set",
+            json!({"key": "capture.region_mode", "value": mode}),
+        );
+        server.ok("capture_select_source", json!({"source": "all"}));
+        let rec_name = format!("studio-all-{mode}-refused");
+        let _ = server.ok("capture_start", json!({"name": rec_name}));
+        std::thread::sleep(Duration::from_millis(250));
+        let studio_err = server.err("capture_stop", json!({}));
+        assert!(
+            studio_err.contains("outside the live framebuffer"),
+            "Studio recording of 'all' ({mode}) must report framebuffer refusal: {studio_err}"
+        );
+        assert!(
+            !data.join("captures").join(format!("{rec_name}.mp4")).exists(),
+            "Studio recording of 'all' ({mode}) must never leave a black-bar .mp4 on disk"
+        );
+    }
+
+    // 4. Scoped-failure isolation: selecting the real (0,0) monitor on the SAME
+    // display and SAME server still records real 1920x1080 non-black MP4s in
+    // both Basic and Studio modes.
+    server.ok(
+        "settings_set",
+        json!({"key": "capture.region_mode", "value": "manual"}),
+    );
+    server.ok("capture_select_source", json!({"source": real_id}));
+
+    let basic_real_mp4 = data.join("basic-real-1920x1080.mp4");
+    run_cli(
+        &data,
+        &["--capture-test", basic_real_mp4.to_str().unwrap(), "1"],
+        &env_disp,
+    );
+    let basic_info = inspect_mp4(&basic_real_mp4);
+    assert_eq!((basic_info.video_width, basic_info.video_height), (1920, 1080));
+    assert!(basic_info.has_avcc && basic_info.video_samples > 0);
+    let basic_meta: V = serde_json::from_str(
+        run_cli(
+            &data,
+            &["--hdr-dynamic-meta", basic_real_mp4.to_str().unwrap()],
+            &env_disp,
+        )
+        .trim(),
+    )
+    .expect("in-process decode of real Basic recording");
+    assert!(
+        basic_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        "real Basic recording must carry non-black pixels: {basic_meta}"
+    );
+
+    server.ok("capture_start", json!({"name": "studio-real-1920x1080"}));
+    std::thread::sleep(Duration::from_millis(700));
+    let studio_stop = server.ok("capture_stop", json!({}));
+    let studio_real_mp4 = PathBuf::from(studio_stop["output"].as_str().unwrap());
+    let studio_info = inspect_mp4(&studio_real_mp4);
+    assert_eq!((studio_info.video_width, studio_info.video_height), (1920, 1080));
+    assert!(studio_info.has_avcc && studio_info.video_samples > 0 && studio_info.audio_samples > 0);
+    let studio_meta: V = serde_json::from_str(
+        run_cli(
+            &data,
+            &["--hdr-dynamic-meta", studio_real_mp4.to_str().unwrap()],
+            &env_disp,
+        )
+        .trim(),
+    )
+    .expect("in-process decode of real Studio recording");
+    assert!(
+        studio_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        "real Studio recording must carry non-black pixels: {studio_meta}"
     );
 }
 

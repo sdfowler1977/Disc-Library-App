@@ -260,13 +260,14 @@ impl DisplaySource {
         ) || settings.basic.capture_region.is_some()
             || settings.basic.region_mode.eq_ignore_ascii_case("ai")
             || !settings.basic.dpi_framing;
+        let allow_partial_clip = matches!(
+            settings.basic.focus,
+            super::super::config::MonitorFocus::Window(_)
+        );
         let mut rect = if !has_explicit {
             Self::primary_display()?
         } else {
-            let windows = if matches!(
-                settings.basic.focus,
-                super::super::config::MonitorFocus::Window(_)
-            ) {
+            let windows = if allow_partial_clip {
                 devices::enumerate_windows()
             } else {
                 Vec::new()
@@ -282,13 +283,17 @@ impl DisplaySource {
         if rect.width < 2 || rect.height < 2 {
             return Err("The display region is too small to record".into());
         }
-        // Verify that the selected display region produces readable pixels before
-        // opening any output file so an unbacked or locked display fails honestly
-        // rather than writing a solid-black recording.
+        // Verify that the selected display region produces readable pixels covering
+        // the full requested rectangle before opening any output file so an unbacked,
+        // locked, or off-framebuffer display (such as "all" spanning a negative-origin
+        // virtual RandR monitor) fails honestly rather than writing black-bar frames.
         let (fw, fh, bgra) = devices::capture_region_bgra(rect)?;
-        if fw < 2 || fh < 2 {
-            return Err("The display region carries no picture".into());
-        }
+        devices::validate_framebuffer_coverage(
+            rect,
+            fw,
+            fh,
+            allow_partial_clip,
+        )?;
         if settings.basic.capture_region.is_none()
             && settings.basic.region_mode.eq_ignore_ascii_case("ai")
         {
@@ -300,9 +305,12 @@ impl DisplaySource {
             );
             if refined != rect {
                 let (rw, rh, _) = devices::capture_region_bgra(refined)?;
-                if rw < 2 || rh < 2 {
-                    return Err("The detected display region carries no picture".into());
-                }
+                devices::validate_framebuffer_coverage(
+                    refined,
+                    rw,
+                    rh,
+                    allow_partial_clip,
+                )?;
                 rect = refined;
             }
         }
