@@ -389,9 +389,16 @@ pub fn cli(a: &[String]) -> R<String> {
      } else { None };
      request.hardware=!a.iter().any(|s|s=="--cpu");
      let studio = crate::engine_cli::runtime_settings()?;
+     crate::engine_cli::sync_memory_budget_settings()?;
      request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
      request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
-     request.resources=if a.iter().any(|s|s=="--performance"){crate::memory_budget::ResourceMode::Performance}else{crate::memory_budget::ResourceMode::Standard};
+     request.resources = if a.iter().any(|s| s == "--performance") {
+         crate::memory_budget::ResourceMode::Performance
+     } else if a.iter().any(|s| s == "--standard") {
+         crate::memory_budget::ResourceMode::Standard
+     } else {
+         crate::memory_budget::shared_config().mode
+     };
      request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
      if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;request.audio_adjustment_explicit=true;}
      if let Some(i)=a.iter().position(|s|s=="--soundtrack"){

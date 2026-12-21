@@ -350,6 +350,9 @@ pub struct Item {
     pub progress: f32,
     /// The resident-memory estimate while running.
     pub resident_bytes: u64,
+    /// Optional per-job R16 resource mode override (`Standard` 50% or
+    /// `Performance`). When `None`, the queue's active budget mode applies.
+    pub resource_mode: Option<ResourceMode>,
     /// The work-size estimate used for throughput weighting, when known.
     pub work_bytes: Option<u64>,
     /// The enqueue time in unix milliseconds.
@@ -376,6 +379,7 @@ impl Item {
             "note": self.note,
             "progress": self.progress as f64,
             "resident_bytes": self.resident_bytes,
+            "resource_mode": self.resource_mode.map(|m| m.label().to_ascii_lowercase()),
             "work_bytes": self.work_bytes,
             "enqueued_ms": self.enqueued_ms,
             "active_since_ms": self.active_since_ms,
@@ -491,6 +495,7 @@ pub struct BatchQueue {
     next_id: u64,
     telemetry: Telemetry,
     ledger: ResidencyLedger,
+    base_mode: ResourceMode,
     ejects: Vec<String>,
 }
 
@@ -658,6 +663,18 @@ fn parse_item(row: &Value) -> R<Item> {
         .get("resident_bytes")
         .and_then(Value::as_u64)
         .ok_or_else(|| missing("resident_bytes"))?;
+    let resource_mode = match row.get("resource_mode") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let name = value
+                .as_str()
+                .ok_or("Checkpoint item resource_mode must be a mode name")?;
+            Some(
+                ResourceMode::parse(name)
+                    .ok_or_else(|| format!("Checkpoint item resource_mode {name:?} is not recognized"))?,
+            )
+        }
+    };
     Ok(Item {
         id: id.into(),
         title: title.into(),
@@ -674,6 +691,7 @@ fn parse_item(row: &Value) -> R<Item> {
             .unwrap_or_default()
             .clamp(0.0, 1.0) as f32,
         resident_bytes,
+        resource_mode,
         work_bytes: row.get("work_bytes").and_then(Value::as_u64),
         enqueued_ms,
         active_since_ms: row.get("active_since_ms").and_then(Value::as_u64),
@@ -683,6 +701,8 @@ fn parse_item(row: &Value) -> R<Item> {
 }
 
 fn empty_queue(path: PathBuf, policy: Policy) -> BatchQueue {
+    let budget_policy = crate::memory_budget::shared_policy();
+    let base_mode = budget_policy.mode;
     BatchQueue {
         path,
         policy,
@@ -690,10 +710,8 @@ fn empty_queue(path: PathBuf, policy: Policy) -> BatchQueue {
         items: BTreeMap::new(),
         next_id: 1,
         telemetry: Telemetry::default(),
-        ledger: ResidencyLedger::new(BudgetPolicy::new(
-            ResourceMode::default(),
-            crate::memory_budget::measure(),
-        )),
+        ledger: ResidencyLedger::new(budget_policy),
+        base_mode,
         ejects: Vec::new(),
     }
 }
@@ -702,6 +720,8 @@ fn from_checkpoint(text: &str, policy: Policy) -> R<BatchQueue> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| format!("Checkpoint is not valid JSON: {e}"))?;
     let obj = v.as_object().ok_or("Checkpoint is not an object")?;
+    let budget_policy = crate::memory_budget::shared_policy();
+    let base_mode = budget_policy.mode;
     let mut queue = BatchQueue {
         path: PathBuf::new(),
         policy,
@@ -709,10 +729,8 @@ fn from_checkpoint(text: &str, policy: Policy) -> R<BatchQueue> {
         items: BTreeMap::new(),
         next_id: 1,
         telemetry: parse_telemetry(obj.get("telemetry"))?,
-        ledger: ResidencyLedger::new(BudgetPolicy::new(
-            ResourceMode::default(),
-            crate::memory_budget::measure(),
-        )),
+        ledger: ResidencyLedger::new(budget_policy),
+        base_mode,
         ejects: Vec::new(),
     };
     if let Some(list) = obj.get("items").and_then(Value::as_array) {
@@ -772,6 +790,7 @@ impl BatchQueue {
     }
 
     fn open_inner(path: &Path, policy: Policy, quarantine: bool) -> R<(Self, Option<String>)> {
+        crate::engine_cli::sync_memory_budget_settings()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).msg()?;
         }
@@ -896,6 +915,7 @@ impl BatchQueue {
             note: String::new(),
             progress: 0.0,
             resident_bytes: self.policy.item_resident_bytes,
+            resource_mode: None,
             work_bytes,
             enqueued_ms: now_ms(),
             active_since_ms: None,
@@ -985,6 +1005,7 @@ impl BatchQueue {
         }
         self.items.remove(id);
         self.ejects.retain(|e| e != id);
+        self.sync_ledger_mode();
         self.checkpoint()
     }
 
@@ -1045,6 +1066,17 @@ impl BatchQueue {
             .get_mut(id)
             .ok_or_else(|| format!("No batch item {id:?}"))?;
         item.resident_bytes = bytes;
+        self.checkpoint()
+    }
+
+    /// Select an R16 resource mode (`Standard` 50% or `Performance`) for one
+    /// batch job, or `None` to inherit the queue's active budget mode.
+    pub fn set_resource_mode(&mut self, id: &str, mode: Option<ResourceMode>) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        item.resource_mode = mode;
         self.checkpoint()
     }
 
@@ -1121,6 +1153,7 @@ impl BatchQueue {
     /// Switch the R16 resource mode; enforcement applies to the next
     /// dispatch.
     pub fn set_mode(&mut self, mode: ResourceMode) {
+        self.base_mode = mode;
         self.ledger.set_mode(mode);
     }
 
@@ -1128,6 +1161,27 @@ impl BatchQueue {
     /// dispatch.
     pub fn set_capacity(&mut self, capacity: MemoryCapacity) {
         self.ledger.set_capacity(capacity);
+    }
+
+    fn effective_policy_for(&self, item: &Item) -> BudgetPolicy {
+        let mut policy = *self.ledger.policy();
+        policy.mode = item.resource_mode.unwrap_or(self.base_mode);
+        policy
+    }
+
+    fn sync_ledger_mode(&mut self) {
+        let any_perf_running = self.items.values().any(|item| {
+            item.phase == Phase::Running
+                && item.resource_mode.unwrap_or(self.base_mode) == ResourceMode::Performance
+        });
+        let target = if any_perf_running {
+            ResourceMode::Performance
+        } else {
+            self.base_mode
+        };
+        if self.ledger.policy().mode != target {
+            self.ledger.set_mode(target);
+        }
     }
 
     /// What dispatch offers at `now`: the highest-priority item that fits the
@@ -1157,18 +1211,21 @@ impl BatchQueue {
                 None => Dispatch::Idle,
             };
         }
-        let ceiling = self.ledger.policy().system_ceiling();
-        let headroom = ceiling.saturating_sub(self.ledger.resident_system());
+        let resident = self.ledger.resident_system();
         for item in &candidates {
+            let ceiling = self.effective_policy_for(item).system_ceiling();
+            let headroom = ceiling.saturating_sub(resident);
             if item.resident_bytes <= headroom {
                 return Dispatch::Ready((*item).clone());
             }
         }
+        let first_ceiling = self.effective_policy_for(candidates[0]).system_ceiling();
+        let first_headroom = first_ceiling.saturating_sub(resident);
         Dispatch::Blocked(BudgetBlock {
             item_id: candidates[0].id.clone(),
             requested_bytes: candidates[0].resident_bytes,
-            headroom_bytes: headroom,
-            ceiling_bytes: ceiling,
+            headroom_bytes: first_headroom,
+            ceiling_bytes: first_ceiling,
         })
     }
 
@@ -1176,20 +1233,22 @@ impl BatchQueue {
     /// loaded into the residency ledger under its memory estimate.
     pub fn start(&mut self, id: &str, now: SystemTime) -> R<()> {
         let now_ms = ms_of(now);
-        let item = self
-            .items
-            .get(id)
-            .ok_or_else(|| format!("No batch item {id:?}"))?;
-        let eligible = item.phase == Phase::Queued
-            || (item.phase == Phase::Waiting
-                && item
-                    .retry_after_ms
-                    .is_some_and(|deadline| deadline <= now_ms));
-        if !eligible {
-            return Err(format!("Item {id:?} is not ready to start"));
-        }
-        let requested = item.resident_bytes;
-        let ceiling = self.ledger.policy().system_ceiling();
+        let (requested, item_policy) = {
+            let item = self
+                .items
+                .get(id)
+                .ok_or_else(|| format!("No batch item {id:?}"))?;
+            let eligible = item.phase == Phase::Queued
+                || (item.phase == Phase::Waiting
+                    && item
+                        .retry_after_ms
+                        .is_some_and(|deadline| deadline <= now_ms));
+            if !eligible {
+                return Err(format!("Item {id:?} is not ready to start"));
+            }
+            (item.resident_bytes, self.effective_policy_for(item))
+        };
+        let ceiling = item_policy.system_ceiling();
         let headroom = ceiling.saturating_sub(self.ledger.resident_system());
         if requested > headroom {
             return Err(format!(
@@ -1197,15 +1256,21 @@ impl BatchQueue {
                  {headroom} bytes of headroom under the {ceiling} byte ceiling"
             ));
         }
-        self.ledger
-            .load(&ledger_name(id), requested, 0)
-            .map_err(|e| {
-                format!(
-                    "Memory budget refused item {id:?}: {} bytes requested, {} bytes \
-                     resident on the binding budget with a {} byte ceiling",
-                    e.system_bytes, e.resident, e.ceiling
-                )
-            })?;
+        let previous_mode = self.ledger.policy().mode;
+        if item_policy.mode == ResourceMode::Performance && previous_mode != ResourceMode::Performance
+        {
+            self.ledger.set_mode(ResourceMode::Performance);
+        }
+        if let Err(e) = self.ledger.load(&ledger_name(id), requested, 0) {
+            if self.ledger.policy().mode != previous_mode {
+                self.ledger.set_mode(previous_mode);
+            }
+            return Err(format!(
+                "Memory budget refused item {id:?}: {} bytes requested, {} bytes \
+                 resident on the binding budget with a {} byte ceiling",
+                e.system_bytes, e.resident, e.ceiling
+            ));
+        }
         let item = self.items.get_mut(id).expect("checked above");
         item.phase = Phase::Running;
         item.attempts += 1;
@@ -1316,6 +1381,7 @@ impl BatchQueue {
                 self.telemetry.last_finished_ms = Some(now_ms);
             }
         }
+        self.sync_ledger_mode();
         self.checkpoint()
     }
 
@@ -2154,5 +2220,77 @@ mod tests {
         assert_eq!(item.priority, 0);
         assert!(queue.get("no-such-item").is_none());
         assert!(queue.remove("no-such-item").is_err());
+    }
+
+    #[test]
+    fn shared_saved_ceiling_and_per_job_resource_mode_govern_admission() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("batch-budget-mode");
+        let saved_config = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved_config);
+
+        // A saved ceiling of 1024 bytes governs a newly opened batch queue.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.ceiling_bytes":1024}}"#,
+        )
+        .unwrap();
+        let (_scratch, path) = fresh("shared-ceiling");
+        let mut queue = BatchQueue::open(&path).unwrap();
+        assert_eq!(queue.budget_state().ceiling_bytes, 1024);
+        let big = queue.enqueue("Big", Origin::file("/media/big.mkv")).unwrap();
+        queue.set_resident_bytes(&big.id, 4096).unwrap();
+        match queue.next(at(1_000)) {
+            Dispatch::Blocked(block) => {
+                assert_eq!(block.item_id, big.id);
+                assert_eq!(block.ceiling_bytes, 1024);
+                assert_eq!(block.requested_bytes, 4096);
+            }
+            other => panic!("expected budget block under saved ceiling, got {other:?}"),
+        }
+        assert!(queue.start(&big.id, at(1_000)).is_err());
+
+        // Clear the saved ceiling and test per-job Standard vs Performance (R16).
+        fs::write(data.path.join("studio.json"), r#"{"overrides":{}}"#).unwrap();
+        let (_scratch2, path2) = fresh("per-job-mode");
+        let mut queue = BatchQueue::open(&path2).unwrap();
+        let gib = 1u64 << 30;
+        queue.set_capacity(MemoryCapacity::new(32 * gib, 24 * gib, 0, 0, false));
+        queue.set_mode(ResourceMode::Standard);
+        let job = queue.enqueue("Heavy", Origin::file("/media/heavy.mkv")).unwrap();
+        queue.set_resident_bytes(&job.id, 20 * gib).unwrap();
+        // Under Standard (16 GiB), the 20 GiB job is blocked.
+        assert!(matches!(queue.next(at(2_000)), Dispatch::Blocked(_)));
+        // Selecting Performance for this job raises its ceiling to 30 GiB and survives reload.
+        queue
+            .set_resource_mode(&job.id, Some(ResourceMode::Performance))
+            .unwrap();
+        let mut reloaded = BatchQueue::open(&path2).unwrap();
+        reloaded.set_capacity(MemoryCapacity::new(32 * gib, 24 * gib, 0, 0, false));
+        reloaded.set_mode(ResourceMode::Standard);
+        assert_eq!(
+            reloaded.get(&job.id).unwrap().resource_mode,
+            Some(ResourceMode::Performance)
+        );
+        assert!(matches!(reloaded.next(at(2_000)), Dispatch::Ready(_)));
+        reloaded.start(&job.id, at(2_000)).unwrap();
+        // A second Standard job cannot exceed the 16 GiB Standard ceiling while 20 GiB is resident.
+        let standard_job = reloaded
+            .enqueue("Standard", Origin::file("/media/std.mkv"))
+            .unwrap();
+        reloaded.set_resident_bytes(&standard_job.id, 1 * gib).unwrap();
+        assert!(matches!(reloaded.next(at(2_100)), Dispatch::Blocked(_)));
+        // Finishing the Performance job restores the queue's Standard mode.
+        reloaded
+            .finish(&job.id, Outcome::done(), at(3_000))
+            .unwrap();
+        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Standard);
+        assert!(matches!(reloaded.next(at(3_100)), Dispatch::Ready(_)));
     }
 }

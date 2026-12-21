@@ -215,6 +215,7 @@ struct StudioState {
     mode: String,
     selected_playbook: Option<String>,
     pad_grid: (usize, usize),
+    replay_resource_mode: Option<crate::memory_budget::ResourceMode>,
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
@@ -300,8 +301,51 @@ fn save_profile(profile: &EncodeProfile) -> R<()> {
 }
 
 impl StudioState {
+    fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
+        match self.replay_resource_mode {
+            Some(mode) => crate::memory_budget::policy_for(mode),
+            None => crate::memory_budget::shared_policy(),
+        }
+    }
+
+    fn sync_replay_budget(&mut self) {
+        let target_budget = crate::memory_budget::capture_ring_budget(
+            &self.replay_policy(),
+            DEFAULT_BUDGET_BYTES,
+        );
+        if self.replay_config.budget_bytes() != target_budget {
+            if let Ok(config) = ReplayConfig::new(
+                self.replay_config.mode(),
+                self.replay_config.retention_ms(),
+                target_budget,
+            ) {
+                let drained = self
+                    .replay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .flush_all();
+                let mut ring = ReplayBuffer::new(config);
+                for packet in drained.packets {
+                    let _ = ring.push(packet);
+                }
+                *self.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+                self.replay_config = config;
+            }
+        }
+    }
+
     fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
-        let config = ReplayConfig::default_for(CaptureMode::Professional);
+        crate::engine_cli::sync_memory_budget_settings()?;
+        let budget = crate::memory_budget::capture_ring_budget(
+            &crate::memory_budget::shared_policy(),
+            DEFAULT_BUDGET_BYTES,
+        );
+        let config = ReplayConfig::new(
+            CaptureMode::Professional,
+            crate::replay_buffer::DEFAULT_RETENTION_MS,
+            budget,
+        )
+        .unwrap_or_else(|_| ReplayConfig::default_for(CaptureMode::Professional));
         let track_count = limits.get_int("studio.audio_tracks").unwrap() as u64;
         let mut settings = EngineSettings::load();
         let mut profile = load_profile();
@@ -397,6 +441,7 @@ impl StudioState {
             mode,
             selected_playbook,
             pad_grid,
+            replay_resource_mode: None,
             replay_config,
             replay: Arc::new(Mutex::new(ReplayBuffer::new(replay_config))),
             control,
@@ -518,6 +563,7 @@ fn replay_json(st: &StudioState) -> V {
     let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
     json!({
         "mode": window.mode.label(),
+        "resource_mode": st.replay_policy().mode.label(),
         "retention_ms": st.replay_config.retention_ms(),
         "budget_bytes": st.replay_config.budget_bytes(),
         "packet_count": window.packet_count,
@@ -776,7 +822,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
             Ok(())
         }
         "replay_save" => {
-            check_allowed_keys(&["duration_seconds", "width", "height", "name", "source_wav"])?;
+            check_allowed_keys(&["duration_seconds", "width", "height", "name", "source_wav", "resource_mode"])?;
             require_static_u64("duration_seconds", true)?;
             if find("width").is_some() != find("height").is_some() {
                 return Err(format!(
@@ -942,7 +988,13 @@ fn clip_receipt(
     })
 }
 
-fn write_wave_movie(path: &Path, track: &crate::audio_mastering::Soundtrack, canvas: Option<(u64,u64)>, bitrate: u32) -> R<(usize,usize)> {
+fn write_wave_movie(
+    path: &Path,
+    track: &crate::audio_mastering::Soundtrack,
+    canvas: Option<(u64, u64)>,
+    bitrate: u32,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<(usize, usize)> {
     use crate::media_pipeline::{aac::{AacEncoder,AacPcmStream}, mp4::{AudioTrackSpec,Mp4Writer}};
     use crate::media_pipeline::compute::ComputeTopology;
     use crate::media_pipeline::types::MemoryPolicy;
@@ -961,12 +1013,17 @@ fn write_wave_movie(path: &Path, track: &crate::audio_mastering::Soundtrack, can
     let pixels=usize::try_from(width).ok().and_then(|w|usize::try_from(height).ok().and_then(|h|w.checked_mul(h)))
         .ok_or("Replay canvas area overflows address space")?;
     let needed=pixels.checked_mul(64).ok_or("Replay canvas memory estimate overflows address space")?;
-    let capacity=crate::memory_budget::measure();
+    let capacity = policy.capacity;
     if capacity.system_total==0 || capacity.system_available==0 {
         return Err("Available system memory cannot be measured for replay encoding".into());
     }
-    if (needed as u128)>u128::from((capacity.system_total/2).min(capacity.system_available)) {
-        return Err("Replay canvas exceeds measured available memory or the Standard memory budget".into());
+    let ceiling = policy.system_ceiling();
+    if (needed as u128)>u128::from(ceiling.min(capacity.system_available)) {
+        return Err(format!(
+            "Replay canvas exceeds measured available memory or the {} memory budget ({needed} bytes needed, {} allowed)",
+            policy.mode.label(),
+            ceiling.min(capacity.system_available)
+        ));
     }
     let mut y=Vec::new();
     y.try_reserve_exact(pixels).map_err(|_|"Replay picture allocation failed")?;
@@ -988,7 +1045,13 @@ fn write_wave_movie(path: &Path, track: &crate::audio_mastering::Soundtrack, can
             y[row*w+column]=220;
         }
     }
-    let topology=ComputeTopology::discover(MemoryPolicy::Standard,false);
+    let topology = ComputeTopology::discover(
+        match policy.mode {
+            crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+            crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        },
+        false,
+    );
     let mut video=RealH264Encoder::new(w,h,1,500);
     let mut movie=Mp4Writer::create(path,width as u32,height as u32,1,&Default::default(),&[])?;
     movie.set_video_config(video.avcc_record());
@@ -1068,6 +1131,7 @@ fn safe_source_token(text: &str, fallback: &str) -> String {
 impl Studio {
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
+        crate::engine_cli::sync_memory_budget_settings()?;
         let tracks = limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
         if tracks < 0 { return Err("Studio audio track count cannot be negative".into()); }
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1109,6 +1173,7 @@ impl Studio {
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
         st.limits = limits;
+        st.sync_replay_budget();
         Ok(())
     }
 
@@ -2204,8 +2269,16 @@ impl Studio {
         height: Option<u64>,
         name: Option<&str>,
         source_wav: Option<&str>,
+        resource_mode: Option<&str>,
     ) -> R<V> {
         let mut st = self.lock();
+        if let Some(raw_mode) = resource_mode {
+            let parsed = crate::memory_budget::ResourceMode::parse(raw_mode)
+                .ok_or_else(|| format!("Unknown memory budget mode {raw_mode}"))?;
+            st.replay_resource_mode = Some(parsed);
+        }
+        st.sync_replay_budget();
+        let policy = st.replay_policy();
         let minimum = st.limits.get_int("studio.replay_min_seconds").unwrap() as u64;
         let maximum = st.limits.get_int("studio.replay_max_seconds").unwrap() as u64;
         if duration_seconds < minimum {
@@ -2233,8 +2306,12 @@ impl Studio {
         // retained packets move to the larger ring untouched.
         let grown = if st.replay_config.retention_ms() < window_ms {
             let drained = st.replay.lock().unwrap_or_else(|p| p.into_inner()).flush_all();
-            let config = ReplayConfig::new(CaptureMode::Professional, window_ms, DEFAULT_BUDGET_BYTES)
-                .map_err(|e| e.to_string())?;
+            let config = ReplayConfig::new(
+                st.replay_config.mode(),
+                window_ms,
+                st.replay_config.budget_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
             let mut ring = ReplayBuffer::new(config);
             for packet in drained.packets {
                 let _ = ring.push(packet);
@@ -2265,7 +2342,7 @@ impl Studio {
             };
             let path = dir.join(file_name);
             if path.try_exists().s()? { return Err("Replay output already exists".into()); }
-            let (audio_packets,encoded_bytes)=write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps)?;
+            let (audio_packets,encoded_bytes)=write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps,&policy)?;
             let measured_canvas=canvas.unwrap_or((64,64));
             let receipt=json!({"format":"mp4","saved":path.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
             let event = self.log(&mut st, "replay_saved", &format!("path={} frames={}",path.display(),track.frames()));
@@ -2665,6 +2742,7 @@ impl Studio {
                 None,
                 context["name"].as_str(),
                 context["source_wav"].as_str(),
+                context["resource_mode"].as_str(),
             ),
             Operation::ToggleRecording => {
                 if self.lock().capture.is_some() {
@@ -3725,6 +3803,7 @@ impl Studio {
                 find("height").and_then(|v| v.parse().ok()),
                 find("name"),
                 find("source_wav"),
+                find("resource_mode"),
             ),
             "playbook_run" => self.run_playbook(required("name")?),
             "studio_export" => self.export(),
@@ -3774,7 +3853,7 @@ impl State {
     }
     pub(crate) fn replay_save(&self, duration_seconds: u64, name: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.replay_save(duration_seconds, None, None, name, None)
+        self.shared.studio.replay_save(duration_seconds, None, None, name, None, None)
     }
     pub(crate) fn studio_stream_start(&self, endpoint: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -4261,7 +4340,7 @@ impl App for Desktop {
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
- tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav?"),
+ tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder with optional variable overrides.","name vars? variables?"),
  tool("playbook_list","List capture playbooks from the playbooks folder with parsed titles and trigger counts.",""),
@@ -4308,8 +4387,35 @@ impl App for Desktop {
         }
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
-            entry["inputSchema"]["additionalProperties"] = json!(true);
-            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            if name == "network_delivery" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "file_name": {"type": "string"},
+                    "chunk_bytes": {"type": "integer"},
+                    "max_attempts": {"type": "integer"},
+                    "retry_backoff_ms": {"type": "integer"},
+                    "reserve_bytes": {"type": "integer"}
+                });
+            } else if name == "memory_budget" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "ceiling_bytes": {"type": ["integer", "null"]},
+                    "reserve_bytes": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "system_bytes": {"type": "integer"},
+                    "accelerator_bytes": {"type": "integer"}
+                });
+            } else {
+                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            }
             tools.push(entry);
         }
         tools
@@ -4403,6 +4509,13 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
+            if matches!(k, "network_delivery" | "memory_budget") {
+                if let Some(obj) = x.as_object() {
+                    if obj.contains_key("input") && obj.len() != 1 {
+                        return Err("Use either input or direct operation arguments".into());
+                    }
+                }
+            }
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
@@ -4489,7 +4602,10 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
-            "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
+            "accelerator.probe" | "accelerator.select" | "accelerator.bench" => {
+                crate::engine_cli::sync_memory_budget_settings()?;
+                crate::frame_bench::rpc(k, x)
+            }
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
@@ -4822,6 +4938,7 @@ impl App for Desktop {
                 x["height"].as_u64(),
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["source_wav"].as_str().filter(|v| !v.is_empty()),
+                x["resource_mode"].as_str().filter(|v| !v.is_empty()),
             ),
             "studio_export" => self.studio.export(),
             "playbook_run" => {

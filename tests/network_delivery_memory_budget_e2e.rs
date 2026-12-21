@@ -4,6 +4,8 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[path = "../src/media_pipeline/mpeg2.rs"]
+mod mpeg2;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -113,6 +115,69 @@ fn cli_fails(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
         combined(&output)
     );
     combined(&output)
+}
+
+fn cli_fails_json(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let output = run_cli(data, args, envs);
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stderr).expect("the error answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the failing command {args:?} answers with JSON: {e}: {text}"))
+}
+
+#[cfg(target_os = "linux")]
+fn host_meminfo_bytes() -> (u64, u64) {
+    let text = fs::read_to_string("/proc/meminfo").expect("/proc/meminfo is readable");
+    let mut total = None;
+    let mut available = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|k| k * 1024);
+        }
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|k| k * 1024);
+        }
+    }
+    (
+        total.expect("MemTotal present"),
+        available.expect("MemAvailable present"),
+    )
+}
+
+fn write_test_wave(path: &Path) {
+    let rate = 48_000u32;
+    let samples = rate / 2;
+    let bytes = samples * 2;
+    let mut data = Vec::with_capacity(bytes as usize + 44);
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&(bytes + 36).to_le_bytes());
+    data.extend_from_slice(b"WAVEfmt ");
+    data.extend_from_slice(&16u32.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&rate.to_le_bytes());
+    data.extend_from_slice(&(rate * 2).to_le_bytes());
+    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&16u16.to_le_bytes());
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&bytes.to_le_bytes());
+    for i in 0..samples {
+        let sample = if (i / 100) % 2 == 0 { 4000i16 } else { -4000i16 };
+        data.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, data).expect("test wave written");
 }
 
 fn settings_set(data: &Path, pair: &str) -> Value {
@@ -415,6 +480,15 @@ fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
         &[],
     );
 
+    // Before tampering, verifying the clean target exits zero.
+    let clean_report = cli_ok(
+        &data,
+        &["--verify-network-target", destination.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(clean_report["verified"], json!(2));
+    assert_eq!(clean_report["failed"], json!(0));
+
     let extra = b"untracked bytes".to_vec();
     fs::write(destination.join("extra.txt"), &extra).unwrap();
     fs::create_dir_all(destination.join("nested")).unwrap();
@@ -424,11 +498,23 @@ fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
     let tampered: Vec<u8> = tampered.into_iter().map(|byte| byte ^ 0x5a).collect();
     fs::write(destination.join("second.bin"), &tampered).unwrap();
 
-    let report = cli_ok(
+    // With failed > 0, --verify-network-target and --network-delivery verify exit non-zero
+    // while still returning the complete JSON report.
+    let report = cli_fails_json(
         &data,
         &["--verify-network-target", destination.to_str().unwrap()],
         &[],
     );
+    let op_report = cli_fails_json(
+        &data,
+        &[
+            "--network-delivery",
+            "verify",
+            &json!({ "output": destination.display().to_string() }).to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(op_report["failed"], json!(1));
     assert_eq!(report["kind"], json!("local"));
     assert_eq!(report["verified"], json!(1));
     assert_eq!(report["failed"], json!(1));
@@ -471,7 +557,7 @@ fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
     assert_eq!(nested_entry["size"], json!(nested.len()));
 
     fs::remove_file(destination.join("first.bin")).unwrap();
-    let after = cli_ok(
+    let after = cli_fails_json(
         &data,
         &["--verify-network-target", destination.to_str().unwrap()],
         &[],
@@ -624,6 +710,40 @@ fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
         &[("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES", "zero")],
     );
     assert!(failed.contains("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES"), "{failed}");
+
+    // Item 7: max_attempts above u32::MAX is refused up front at --settings-set.
+    for bad in ["4294967296", "5000000000"] {
+        let failed = cli_fails(
+            &data,
+            &["--settings-set", &format!("network_delivery.max_attempts={bad}")],
+            &[],
+        );
+        assert!(failed.contains("4294967295"), "{bad}: {failed}");
+        assert_eq!(
+            cli_ok(&data, &["--settings-get", "network_delivery.max_attempts"], &[])["value"],
+            json!(2)
+        );
+    }
+    let max_ok = settings_set(&data, "network_delivery.max_attempts=4294967295");
+    assert_eq!(max_ok["value"], json!(4294967295u64));
+
+    // Item 8: unknown fields are refused on CLI for network_delivery.
+    let failed = cli_fails(
+        &data,
+        &[
+            "--network-delivery",
+            "deliver",
+            &json!({
+                "source": source.display().to_string(),
+                "output": destination.display().to_string(),
+                "file_name": "bogus.bin",
+                "bogus": 1,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(failed.contains("Unknown network_delivery field"), "{failed}");
 }
 
 #[test]
@@ -772,6 +892,42 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     );
     assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
     assert_eq!(automatic["status"]["ceiling_source"], json!("auto"));
+
+    // Item 2: measured.system_total stays equal to host MemTotal when a 1 GiB ceiling is configured.
+    settings_set(&data, "memory_budget.ceiling_bytes=1073741824");
+    let capped_status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(capped_status["ceiling_bytes"], json!(1_073_741_824u64));
+    assert_eq!(capped_status["system_ceiling"], json!(1_073_741_824u64));
+    #[cfg(target_os = "linux")]
+    {
+        let (mem_total, _) = host_meminfo_bytes();
+        assert_eq!(capped_status["measured"]["system_total"], json!(mem_total));
+    }
+
+    // Item 8: unknown fields are refused on CLI for memory_budget.
+    let failed = cli_fails(
+        &data,
+        &["--memory-budget", r#"{"action":"status","bogus_field":1}"#],
+        &[],
+    );
+    assert!(failed.contains("Unknown memory_budget field"), "{failed}");
+
+    // Item 9: empty load name, missing reserve_bytes, and missing ceiling_bytes are refused.
+    for empty_name in ["", "   "] {
+        let failed = cli_fails(
+            &data,
+            &[
+                "--memory-budget",
+                &json!({"action": "load", "name": empty_name, "system_bytes": 1024}).to_string(),
+            ],
+            &[],
+        );
+        assert!(failed.contains("names no module"), "{failed}");
+    }
+    let failed = cli_fails(&data, &["--memory-budget", r#"{"action":"reserve"}"#], &[]);
+    assert!(failed.contains("names no byte count"), "{failed}");
+    let failed = cli_fails(&data, &["--memory-budget", r#"{"action":"ceiling"}"#], &[]);
+    assert!(failed.contains("names no byte count"), "{failed}");
 }
 
 #[test]
@@ -790,7 +946,7 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert!(delivery_tool["description"]
         .as_str()
         .is_some_and(|text| text.contains("Deliver a file")));
-    assert_eq!(delivery_tool["inputSchema"]["additionalProperties"], json!(true));
+    assert_eq!(delivery_tool["inputSchema"]["additionalProperties"], json!(false));
     let budget_tool = tools
         .iter()
         .find(|tool| tool["name"] == json!("memory_budget"))
@@ -798,7 +954,7 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert!(budget_tool["description"]
         .as_str()
         .is_some_and(|text| text.contains("memory budget")));
-    assert_eq!(budget_tool["inputSchema"]["additionalProperties"], json!(true));
+    assert_eq!(budget_tool["inputSchema"]["additionalProperties"], json!(false));
 
     let status = server.call("memory_budget", json!({}));
     assert_eq!(status["mode"], json!("Performance"));
@@ -943,6 +1099,257 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
         json!({ "action": "configure", "mode": "warp" }),
     );
     assert!(refused.contains("Unknown memory budget mode"), "{refused}");
+
+    // Item 2 over --serve: ceiling_bytes never overwrites measured.system_total,
+    // and status re-measures live host MemAvailable across calls.
+    let one_gib: u64 = 1_073_741_824;
+    let capped = server.call(
+        "memory_budget",
+        json!({ "action": "ceiling", "ceiling_bytes": one_gib }),
+    );
+    assert_eq!(capped["status"]["ceiling_bytes"], json!(one_gib));
+    assert_eq!(capped["status"]["system_ceiling"], json!(one_gib));
+    #[cfg(target_os = "linux")]
+    {
+        let (mem_total, _) = host_meminfo_bytes();
+        assert_eq!(capped["status"]["measured"]["system_total"], json!(mem_total));
+        let before = server.call("memory_budget", json!({ "action": "status" }));
+        assert_eq!(before["measured"]["system_total"], json!(mem_total));
+        // Allocate and touch real pages in this process so host MemAvailable moves,
+        // then confirm --serve re-measures rather than returning a frozen snapshot.
+        let mut pressure = vec![0u8; 48 * 1024 * 1024];
+        for chunk in pressure.chunks_mut(4096) {
+            chunk[0] = 0xA5;
+        }
+        let (_, proc_avail_under_pressure) = host_meminfo_bytes();
+        let during = server.call("memory_budget", json!({ "action": "status" }));
+        let during_avail = during["measured"]["system_available"].as_u64().unwrap();
+        let before_avail = before["measured"]["system_available"].as_u64().unwrap();
+        assert_ne!(
+            during_avail, before_avail,
+            "served status must re-measure MemAvailable instead of staying frozen"
+        );
+        let diff = during_avail.abs_diff(proc_avail_under_pressure);
+        assert!(
+            diff < 256 * 1024 * 1024,
+            "served MemAvailable ({during_avail}) drifted far from /proc/meminfo ({proc_avail_under_pressure})"
+        );
+        drop(pressure);
+    }
+
+    // Item 8 over --serve: unknown fields are rejected with isError:true.
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "action": "status", "bogus_field": 1 }),
+    );
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "input": { "action": "status", "bogus_field": 1 } }),
+    );
+    let _ = server.fails(
+        "network_delivery",
+        json!({
+            "action": "deliver",
+            "source": source.display().to_string(),
+            "output": destination.display().to_string(),
+            "bogus": 1,
+        }),
+    );
+
+    // Item 9 over --serve: empty load name, missing reserve_bytes, and tampered verify fail honestly.
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "action": "load", "name": "", "system_bytes": 4096 }),
+    );
+    let _ = server.fails(
+        "memory_budget",
+        json!({ "action": "load", "name": "   ", "system_bytes": 4096 }),
+    );
+    let _ = server.fails("memory_budget", json!({ "action": "reserve" }));
+    let _ = server.fails("memory_budget", json!({ "action": "ceiling" }));
+
+    fs::write(destination.join("rpc.bin"), vec![0xFFu8; 4096]).unwrap();
+    let failed_verify = server.fails(
+        "network_delivery",
+        json!({ "action": "verify", "output": destination.display().to_string() }),
+    );
+    let failed_verify: Value =
+        serde_json::from_str(&failed_verify).expect("failed verify returns JSON");
+    assert_eq!(failed_verify["failed"], json!(1));
+}
+
+#[test]
+fn saved_memory_budget_governs_pipeline_batch_accelerator_and_capture_ring() {
+    let scratch = Scratch::new("budget-governs-engines");
+    let data = scratch.data();
+    seed_settings(&data, None);
+
+    // Real MPEG-2 source clip for --pipeline.
+    let clip = scratch.path().join("source.m2v");
+    fs::write(
+        &clip,
+        mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 32,
+            aspect: mpeg2::VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        }),
+    )
+    .unwrap();
+
+    // Real PPM frame for --accel-bench.
+    let ppm = scratch.path().join("frame.ppm");
+    fs::write(
+        &ppm,
+        b"P6\n2 2\n255\n\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0",
+    )
+    .unwrap();
+
+    // Real WAV source for replay_save.
+    let wav = scratch.path().join("tone.wav");
+    write_test_wave(&wav);
+
+    // 1. Save a 1-byte ceiling: real pipeline, batch queue, accelerator bench,
+    //    and capture ring must all enforce it.
+    settings_set(&data, "memory_budget.ceiling_bytes=1");
+
+    let blocked_out = scratch.path().join("blocked.mp4");
+    let err = cli_fails(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            blocked_out.to_str().unwrap(),
+            "living-room-1080p",
+            "--cpu",
+        ],
+        &[],
+    );
+    assert!(err.contains("budget allows 1"), "{err}");
+    assert!(!blocked_out.exists(), "pipeline must not write output when budget refuses");
+
+    let queue_status = cli_ok(&data, &["--batch-queue-status"], &[]);
+    assert_eq!(queue_status["budget"]["ceiling_bytes"], json!(1));
+
+    let bench_out = scratch.path().join("bench-blocked");
+    let bench_err = cli_fails(
+        &data,
+        &[
+            "--accel-bench",
+            ppm.to_str().unwrap(),
+            "--out",
+            bench_out.to_str().unwrap(),
+            "--scale",
+            "2",
+        ],
+        &[],
+    );
+    assert!(bench_err.contains("1 allowed"), "{bench_err}");
+
+    {
+        let server = Server::start(&data);
+        server.handshake();
+        let studio = server.call("studio_status", json!({}));
+        assert_eq!(studio["replay"]["budget_bytes"], json!(1));
+        let replay_err = server.fails(
+            "replay_save",
+            json!({
+                "duration_seconds": 1,
+                "name": "blocked-replay",
+                "source_wav": wav.display().to_string(),
+            }),
+        );
+        assert!(replay_err.contains("1 allowed"), "{replay_err}");
+    }
+
+    // 2. Restore Automatic ceiling: pipeline, accelerator bench, and capture ring succeed,
+    //    and switching to Performance mode raises the ceiling on real runs.
+    settings_set(&data, "memory_budget.ceiling_bytes=0");
+    settings_set(&data, "memory_budget.mode=standard");
+
+    let std_out = scratch.path().join("standard.mp4");
+    let std_report = cli_ok(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            std_out.to_str().unwrap(),
+            "living-room-1080p",
+            "--cpu",
+        ],
+        &[],
+    );
+    assert!(std_out.is_file());
+    let std_ceiling = std_report["ceiling_system"].as_u64().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let (mem_total, _) = host_meminfo_bytes();
+        assert_eq!(std_ceiling, mem_total / 2);
+    }
+
+    settings_set(&data, "memory_budget.mode=performance");
+    let perf_out = scratch.path().join("performance.mp4");
+    let perf_report = cli_ok(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            perf_out.to_str().unwrap(),
+            "living-room-1080p",
+            "--cpu",
+        ],
+        &[],
+    );
+    assert!(perf_out.is_file());
+    let perf_ceiling = perf_report["ceiling_system"].as_u64().unwrap();
+    assert!(
+        perf_ceiling > std_ceiling,
+        "Performance ceiling ({perf_ceiling}) should exceed Standard ({std_ceiling})"
+    );
+
+    let bench_ok_dir = scratch.path().join("bench-ok");
+    let bench_res = cli_ok(
+        &data,
+        &[
+            "--accel-bench",
+            ppm.to_str().unwrap(),
+            "--out",
+            bench_ok_dir.to_str().unwrap(),
+            "--scale",
+            "2",
+        ],
+        &[],
+    );
+    assert!(bench_res["output"].as_str().is_some());
+
+    {
+        let server = Server::start(&data);
+        server.handshake();
+        let studio_perf = server.call("studio_status", json!({}));
+        assert_eq!(studio_perf["replay"]["resource_mode"], json!("Performance"));
+        let perf_ring_budget = studio_perf["replay"]["budget_bytes"].as_u64().unwrap();
+        assert!(
+            perf_ring_budget > (256u64 << 20),
+            "Performance capture ring budget ({perf_ring_budget}) should rise above 256 MiB Standard baseline"
+        );
+        // Selecting Standard per capture ring via replay_save switches the ring back to Standard.
+        let saved_clip = server.call(
+            "replay_save",
+            json!({
+                "duration_seconds": 1,
+                "name": "std-ring-clip",
+                "source_wav": wav.display().to_string(),
+                "resource_mode": "standard",
+            }),
+        );
+        assert!(Path::new(saved_clip["saved"].as_str().unwrap()).is_file());
+        let studio_std = server.call("studio_status", json!({}));
+        assert_eq!(studio_std["replay"]["resource_mode"], json!("Standard"));
+        assert_eq!(studio_std["replay"]["budget_bytes"], json!(256u64 << 20));
+    }
 }
 
 #[test]
