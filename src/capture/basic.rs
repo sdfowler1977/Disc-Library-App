@@ -449,10 +449,11 @@ where
     F: FnMut(CaptureRect) -> R<(usize, usize, Vec<u8>)>,
 {
     let mut grab = resolve_basic_capture_rect(settings, monitors, windows, dpi_aware)?.even();
+    let allow_partial_clip = matches!(settings.focus, MonitorFocus::Window(_));
     if settings.capture_region.is_none() && settings.region_mode.eq_ignore_ascii_case("ai") {
-        if let Ok((fw, fh, bgra)) = probe(grab) {
-            grab = refine_ai_capture_rect(grab, fw as u32, fh as u32, &bgra);
-        }
+        let (fw, fh, bgra) = probe(grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(grab, fw, fh, allow_partial_clip)?;
+        grab = refine_ai_capture_rect(grab, fw as u32, fh as u32, &bgra);
     }
     if grab.width < 2 || grab.height < 2 {
         return Err("The display region is too small to record".into());
@@ -1469,6 +1470,14 @@ impl CaptureDevice {
             dpi_aware,
             cd::capture_region_bgra,
         )?;
+        let allow_partial_clip = matches!(settings.focus, MonitorFocus::Window(_));
+        let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+            planned.grab,
+            gw,
+            gh,
+            allow_partial_clip,
+        )?;
         Ok(Self {
             settings: settings.clone(),
             dpi_aware,
@@ -1494,6 +1503,14 @@ impl CaptureDevice {
             &windows,
             self.dpi_aware,
             cd::capture_region_bgra,
+        )?;
+        let allow_partial_clip = matches!(self.settings.focus, MonitorFocus::Window(_));
+        let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+            planned.grab,
+            gw,
+            gh,
+            allow_partial_clip,
         )?;
         self.region = planned.grab;
         Ok(true)
@@ -1531,6 +1548,14 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         &windows,
         dpi_aware,
         cd::capture_region_bgra,
+    )?;
+    let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
+    let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+    disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+        planned.grab,
+        gw,
+        gh,
+        allow_partial_clip,
     )?;
     let (w, h) = (planned.output_width, planned.output_height);
     if w < 16 || h < 16 {
@@ -2004,8 +2029,12 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         cd::capture_region_bgra,
     )?;
     let region = planned.grab;
+    let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
     #[cfg(target_os = "linux")]
-    let _ = x11_session.capture_region_bgra(region)?;
+    let (gw, gh, _) = x11_session.capture_region_bgra(region)?;
+    #[cfg(not(target_os = "linux"))]
+    let (gw, gh, _) = cd::capture_region_bgra(region)?;
+    disc_os_ffi::capture_devices::validate_framebuffer_coverage(region, gw, gh, allow_partial_clip)?;
     if region.width < 16 || region.height < 16 {
         return Err(format!(
             "The focused capture area is {}x{}, too small to record",
@@ -2891,6 +2920,66 @@ mod tests {
         .unwrap();
         assert_eq!((ai_plan.output_width, ai_plan.output_height), (1640, 880));
         assert_eq!(ai_plan.grab, CaptureRect::new(140, 100, 1640, 880));
+    }
+
+    #[test]
+    fn negative_origin_all_monitor_clip_is_refused_in_basic_recording_and_coverage_check() {
+        let monitors = vec![
+            MonitorInfo {
+                id: "monitor:gapleft".to_string(),
+                index: 0,
+                name: "gapleft".to_string(),
+                bounds: CaptureRect::new(-1920, 0, 1920, 1080),
+                primary: false,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+            MonitorInfo {
+                id: "monitor:screen-0".to_string(),
+                index: 1,
+                name: "screen-0".to_string(),
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                primary: true,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+        ];
+
+        let mut settings = BasicSettings::default();
+        settings.focus = MonitorFocus::All;
+        settings.capture_region = None;
+        settings.region_mode = "manual".to_string();
+        let rect = resolve_basic_capture_rect(&settings, &monitors, &[], true).unwrap();
+        assert_eq!(rect, CaptureRect::new(-1920, 0, 3840, 1080));
+
+        // Clipped 1920x1080 grab for requested 3840x1080 "all" span must refuse honestly.
+        let err = disc_os_ffi::capture_devices::validate_framebuffer_coverage(rect, 1920, 1080, false)
+            .unwrap_err();
+        assert!(
+            err.contains("outside the live framebuffer") && err.contains("3840x1080"),
+            "unexpected error: {err}"
+        );
+
+        // AI-mode planning must also refuse when the probe returns clipped 1920x1080 pixels.
+        settings.region_mode = "ai".to_string();
+        let ai_err = plan_basic_recording_with_probe(&settings, &monitors, &[], true, |_| {
+            Ok((1920, 1080, vec![0u8; 1920 * 1080 * 4]))
+        })
+        .unwrap_err();
+        assert!(
+            ai_err.contains("outside the live framebuffer"),
+            "unexpected AI refusal: {ai_err}"
+        );
+
+        // Real (0,0,1920x1080) monitor passes coverage validation cleanly.
+        settings.focus = MonitorFocus::DisplayId("monitor:screen-0".to_string());
+        settings.region_mode = "manual".to_string();
+        let real_rect = resolve_basic_capture_rect(&settings, &monitors, &[], true).unwrap();
+        assert_eq!(real_rect, CaptureRect::new(0, 0, 1920, 1080));
+        assert!(
+            disc_os_ffi::capture_devices::validate_framebuffer_coverage(real_rect, 1920, 1080, false)
+                .is_ok()
+        );
     }
 
     #[test]

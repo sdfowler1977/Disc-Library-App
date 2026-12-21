@@ -158,22 +158,27 @@ where
     };
     if let Some(ref mut resolved) = plan {
         if resolved.crop.is_none() && framing.region_mode == RegionMode::Ai {
-            if let Ok(frame) = probe(&resolved.grab) {
-                if let Ok(detection) = crate::capture_select::detect_region(&frame, true) {
-                    let proposed = detection.proposed;
-                    let grab = cd::CaptureRect::new(
-                        resolved.scope.x + proposed.left,
-                        resolved.scope.y + proposed.top,
-                        proposed.width(),
-                        proposed.height(),
-                    )
-                    .even();
-                    if grab.width >= 2 && grab.height >= 2 {
-                        resolved.crop = Some(proposed);
-                        resolved.grab = grab;
-                        resolved.width = grab.width;
-                        resolved.height = grab.height;
-                    }
+            let frame = probe(&resolved.grab)?;
+            disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+                resolved.grab,
+                frame.width as usize,
+                frame.height as usize,
+                resolved.selection.is_window(),
+            )?;
+            if let Ok(detection) = crate::capture_select::detect_region(&frame, true) {
+                let proposed = detection.proposed;
+                let grab = cd::CaptureRect::new(
+                    resolved.scope.x + proposed.left,
+                    resolved.scope.y + proposed.top,
+                    proposed.width(),
+                    proposed.height(),
+                )
+                .even();
+                if grab.width >= 2 && grab.height >= 2 {
+                    resolved.crop = Some(proposed);
+                    resolved.grab = grab;
+                    resolved.width = grab.width;
+                    resolved.height = grab.height;
                 }
             }
         }
@@ -503,8 +508,16 @@ pub fn start_capture_with_container(
             .map(|r| r.grab.even())
             .or(planned.custom_grab)
             .unwrap_or(fallback_bounds);
-        // Validate readable framebuffer pixels before creating the output container on disk.
-        let _ = session.capture_region_bgra(rect)?;
+        let allow_partial_clip = planned
+            .resolved
+            .as_ref()
+            .map(|r| r.selection.is_window())
+            .unwrap_or_else(|| framing.source.is_window() || source.id.starts_with("hwnd:"));
+        // Validate readable framebuffer pixels covering the full requested rectangle
+        // before creating the output container on disk so off-framebuffer monitors
+        // or "all" spans refuse honestly instead of padding black bars.
+        let (gw, gh, _) = session.capture_region_bgra(rect)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(rect, gw, gh, allow_partial_clip)?;
         (session, rect)
     };
     #[cfg(not(target_os = "linux"))]
@@ -789,6 +802,15 @@ pub fn start_capture_with_framing_and_container(
     let hwnd = planned.hwnd;
     let custom_grab = planned.custom_grab;
     let dxgi_display_index = planned.dxgi_display_index;
+    let allow_partial_clip = planned
+        .resolved
+        .as_ref()
+        .map(|r| r.selection.is_window())
+        .unwrap_or_else(|| framing.source.is_window() || source.id.starts_with("hwnd:"));
+    if let Some(grab) = custom_grab {
+        let (gw, gh, _) = cd::capture_region_bgra(grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(grab, gw, gh, allow_partial_clip)?;
+    }
     let w = planned.output_width as usize;
     let h = planned.output_height as usize;
     let out = crate::container_recording::with_container_extension(&out, container);
@@ -1364,5 +1386,59 @@ mod tests {
             |_| Err("no probe".into()),
         )
         .is_err());
+
+        // 6. Clipped "all" span with a negative-origin virtual monitor is refused in AI mode.
+        let neg_displays = vec![
+            crate::capture_select::DisplayRecord {
+                index: 0,
+                id: "monitor:gapleft".into(),
+                name: "gapleft".into(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+                primary: false,
+                bounds_are_logical: false,
+            },
+            crate::capture_select::DisplayRecord {
+                index: 1,
+                id: "monitor:screen-0".into(),
+                name: "screen-0".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+                primary: true,
+                bounds_are_logical: false,
+            },
+        ];
+        let clipped_err = plan_window_recording_with_probe(
+            &CaptureSource { id: "monitor:0".into(), label: "All".into(), hwnd: 0 },
+            &CaptureFraming {
+                source: crate::capture_select::SourceSelection::All,
+                region: None,
+                region_mode: crate::capture_select::RegionMode::Ai,
+                dpi_framing: true,
+            },
+            &neg_displays,
+            &[],
+            (1920, 1080),
+            |_| {
+                Ok(crate::capture_select::GrabbedFrame {
+                    width: 1920,
+                    height: 1080,
+                    bgra: vec![0u8; 1920 * 1080 * 4],
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(
+            clipped_err.contains("outside the live framebuffer"),
+            "unexpected clipped refusal: {clipped_err}"
+        );
     }
 }

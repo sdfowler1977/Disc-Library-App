@@ -1087,16 +1087,12 @@ pub fn grab_frame_for_desktop(
         }
     }
     let frame = grab_frame(grab)?;
-    if !allow_partial_clip {
-        let expected_w = grab.width & !1;
-        let expected_h = grab.height & !1;
-        if frame.width != expected_w || frame.height != expected_h {
-            return Err(format!(
-                "Capture region ({},{},{}x{}) lies outside the live framebuffer (captured {}x{})",
-                grab.x, grab.y, expected_w, expected_h, frame.width, frame.height
-            ));
-        }
-    }
+    devices::validate_framebuffer_coverage(
+        *grab,
+        frame.width as usize,
+        frame.height as usize,
+        allow_partial_clip,
+    )?;
     Ok(frame)
 }
 
