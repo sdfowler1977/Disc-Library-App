@@ -179,15 +179,19 @@ impl Canvas {
         }
     }
     /// Compact broadcast waveform / signal scope strip with IRE graticule ticks.
+    /// Draws ONLY real measured frame luma, chroma, and audio column amplitudes;
+    /// when idle (`luma_cols`, `chroma_cols`, and `audio_cols` empty or zero),
+    /// renders a clean zero-baseline scope with no synthetic waveform.
+    #[allow(clippy::too_many_arguments)]
     pub fn signal_scope(
         &mut self,
         x: i32,
         y: i32,
         w: i32,
         h: i32,
-        luma: f32,
-        chroma: f32,
-        audio: f32,
+        luma_cols: &[f32],
+        chroma_cols: &[f32],
+        audio_cols: &[f32],
         live: bool,
     ) {
         self.fill_rect(x, y, w, h, 0x07090e);
@@ -197,28 +201,98 @@ impl Canvas {
             let gy = y + ((h as f32) * frac) as i32;
             self.fill_rect(x + 1, gy, w - 2, 1, 0x161d29);
         }
-        let cols = ((w - 8) / 4).clamp(12, 72);
+        if luma_cols.is_empty() && chroma_cols.is_empty() && audio_cols.is_empty() {
+            return;
+        }
+        let cols = ((w - 8) / 4).clamp(12, 72) as usize;
         let base_y = y + h - 3;
         let max_h = (h - 6).max(4) as f32;
+        let sample_at = |bins: &[f32], i: usize| -> f32 {
+            if bins.is_empty() {
+                0.0
+            } else {
+                let idx = (i * bins.len() / cols).min(bins.len() - 1);
+                bins[idx].clamp(0.0, 1.0)
+            }
+        };
+        let l_col = if live { CYAN } else { mix(CYAN, MUTED, 0.45) };
+        let c_col = if live { GREEN } else { mix(GREEN, MUTED, 0.50) };
+        let a_col = if live { AMBER } else { mix(AMBER, MUTED, 0.50) };
         for i in 0..cols {
-            let t = i as f32 / cols as f32;
-            let wave_l = (luma * (0.45 + 0.35 * (t * 11.0).sin().abs() + 0.20 * (t * 23.0).cos().abs()))
-                .clamp(0.06, 0.96);
-            let wave_c = (chroma * (0.35 + 0.45 * (t * 7.5 + 1.2).sin().abs()))
-                .clamp(0.04, 0.88);
-            let wave_a = (audio * (0.30 + 0.55 * (t * 17.0 + 0.5).cos().abs()))
-                .clamp(0.04, 0.92);
-            let bx = x + 4 + i * 4;
-            let hl = (wave_l * max_h) as i32;
-            let hc = (wave_c * max_h) as i32;
-            let ha = (wave_a * max_h) as i32;
-            let l_col = if live { CYAN } else { mix(CYAN, MUTED, 0.55) };
-            let c_col = if live { GREEN } else { mix(GREEN, MUTED, 0.60) };
-            let a_col = if live { AMBER } else { mix(AMBER, MUTED, 0.60) };
-            self.fill_rect(bx, base_y - hl, 2, hl.max(1), mix(l_col, 0x07090e, 0.35));
-            self.fill_rect(bx, base_y - hc, 2, 2, c_col);
-            self.fill_rect(bx + 2, base_y - ha, 1, ha.max(1), mix(a_col, 0x07090e, 0.45));
+            let wl = sample_at(luma_cols, i);
+            let wc = sample_at(chroma_cols, i);
+            let wa = sample_at(audio_cols, i);
+            let bx = x + 4 + (i as i32) * 4;
+            let hl = (wl * max_h).round() as i32;
+            let hc = (wc * max_h).round() as i32;
+            let ha = (wa * max_h).round() as i32;
+            if hl > 0 {
+                self.fill_rect(bx, base_y - hl, 2, hl, mix(l_col, 0x07090e, 0.35));
+            }
+            if hc > 0 {
+                self.fill_rect(bx, base_y - hc, 2, 2.min(hc), c_col);
+            }
+            if ha > 0 {
+                self.fill_rect(bx + 2, base_y - ha, 1, ha, mix(a_col, 0x07090e, 0.40));
+            }
         }
+    }
+
+    /// Blit a top-down BGRA8888 frame (`src_w x src_h`) aspect-fitted inside `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_bgra_fit(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src_w: u32,
+        src_h: u32,
+        bgra: &[u8],
+    ) -> bool {
+        let sw = src_w as usize;
+        let sh = src_h as usize;
+        if w <= 2 || h <= 2 || sw == 0 || sh == 0 || bgra.len() < sw.saturating_mul(sh).saturating_mul(4) {
+            return false;
+        }
+        let px0 = self.px(x).max(0);
+        let py0 = self.px(y).max(0);
+        let px1 = self.px(x + w).min(self.w);
+        let py1 = self.px(y + h).min(self.h);
+        let avail_w = px1 - px0;
+        let avail_h = py1 - py0;
+        if avail_w <= 2 || avail_h <= 2 {
+            return false;
+        }
+        let (fit_w, fit_h) = if (avail_w as i64) * (sh as i64) <= (avail_h as i64) * (sw as i64) {
+            let fw = avail_w;
+            let fh = ((avail_w as i64 * sh as i64) / sw as i64).max(1) as i32;
+            (fw, fh)
+        } else {
+            let fh = avail_h;
+            let fw = ((avail_h as i64 * sw as i64) / sh as i64).max(1) as i32;
+            (fw, fh)
+        };
+        let dx0 = px0 + (avail_w - fit_w) / 2;
+        let dy0 = py0 + (avail_h - fit_h) / 2;
+        let dx1 = (dx0 + fit_w).min(self.w);
+        let dy1 = (dy0 + fit_h).min(self.h);
+        let canvas_w = self.w as usize;
+        let data = self.data();
+        for py in dy0.max(0)..dy1 {
+            let sy = (((py - dy0) as usize) * sh / (fit_h as usize)).min(sh - 1);
+            let src_row = sy * sw * 4;
+            let dst_row = (py as usize) * canvas_w;
+            for px in dx0.max(0)..dx1 {
+                let sx = (((px - dx0) as usize) * sw / (fit_w as usize)).min(sw - 1);
+                let sp = src_row + sx * 4;
+                let rgb = (u32::from(bgra[sp + 2]) << 16)
+                    | (u32::from(bgra[sp + 1]) << 8)
+                    | u32::from(bgra[sp]);
+                data[dst_row + px as usize] = rgb;
+            }
+        }
+        true
     }
     pub fn txt(&mut self, x: i32, y: i32, w: i32, s: &str, n: i32, b: bool, c: u32) {
         self.text(x, y, w, n + 8, s, n, b, c, 0)

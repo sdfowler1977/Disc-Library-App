@@ -327,7 +327,7 @@ fn stream_deck_rpc_harness() {
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // Shared, product, studio and picture tools plus registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 21 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 27 + 4 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -363,13 +363,19 @@ fn stream_deck_rpc_harness() {
         "plan_dvd_restoration",
         "probe_worker",
         "studio_status",
+        "studio_set_mode",
+        "settings_get",
+        "settings_set",
         "capture_start",
         "capture_stop",
         "scene_switch",
+        "studio_transition",
         "scene_new",
         "source_switch",
         "audio_mute",
+        "audio_solo",
         "audio_gain",
+        "recover_recording",
         "encode_profile",
         "replay_save",
         "studio_export",
@@ -414,7 +420,7 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status["audio_tracks"].as_array().expect("the mixer").len(), 8);
     assert_eq!(
         status["audio_tracks"][0],
-        json!({"track":1,"muted":false,"gain_db":0.0})
+        json!({"track":1,"muted":false,"solo":false,"gain_db":0.0,"level":0.0,"peak":0.0})
     );
     assert_eq!(status["encoder"], json!({"codec":"h264","preference":"auto"}));
     assert_eq!(status["replay"]["retention_ms"], json!(30000));
@@ -446,7 +452,7 @@ fn stream_deck_rpc_harness() {
 
     // -- The audio mixer ------------------------------------------------------
     let muted = server.ok("audio_mute", json!({"track":1}));
-    assert_eq!(muted, json!({"track":1,"muted":true,"gain_db":0.0}));
+    assert_eq!(muted, json!({"track":1,"muted":true,"solo":false,"gain_db":0.0}));
     let gain = server.ok("audio_gain", json!({"track":1,"gain_db":"-3"}));
     assert_eq!(gain["gain_db"].as_f64(), Some(-3.0));
     assert_eq!(gain["muted"], json!(true));
@@ -464,7 +470,9 @@ fn stream_deck_rpc_harness() {
     let scene = server.ok("scene_new", json!({"name":"harness","width":1280,"height":720}));
     assert_eq!(scene, json!({"active":1,"name":"harness","width":1280,"height":720}));
     let switched = server.ok("scene_switch", json!({"scene":"Untitled"}));
-    assert_eq!(switched, json!({"active":0,"name":"Untitled","count":2}));
+    assert_eq!(switched["active"], json!(0));
+    assert_eq!(switched["name"], json!("Untitled"));
+    assert_eq!(switched["count"], json!(2));
     let by_index = server.ok("scene_switch", json!({"scene":"1"}));
     assert_eq!(by_index["name"], "harness");
     assert!(server.fails("scene_switch", json!({"scene":"9"})).contains("2 scenes"));

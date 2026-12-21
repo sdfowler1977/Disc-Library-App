@@ -1,5 +1,5 @@
 {
-  "content_digest": "sha256:554a5fafe09857601506ddc21b7faa121adb85034cb4b18d1532cae719861255",
+  "content_digest": "sha256:03ef60945caf133ebbd4022b4b1497155d8bac59bf2a3f050ff9012456ee7360",
   "content_widgets": [
     "widget.disc-library.studio-header-chrome",
     "widget.disc-library.pro-studio-workspace",
@@ -22,7 +22,6 @@
       "slots": [
         "title_action",
         "primary_work",
-        "live_config",
         "evidence_status",
         "overlay_stack",
         "context_support",

@@ -3055,6 +3055,25 @@ fn persist_widget_state(
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
     crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    // If the widget operation explicitly executed a `mode_set` command,
+    // propagate the new product mode to `capture.mode` in `studio.json` and
+    // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
+    let mut explicit_mode: Option<crate::settings_registry::Mode> = None;
+    if let Some(outcomes) = result.get("outcomes").and_then(Value::as_array) {
+        for entry in outcomes {
+            if entry.pointer("/outcome/outcome").and_then(Value::as_str) == Some("mode_set") {
+                if let Some(mode_str) = entry.pointer("/outcome/mode").and_then(Value::as_str) {
+                    explicit_mode = crate::settings_registry::Mode::parse(mode_str);
+                }
+            }
+        }
+    }
+    if let Some(m) = explicit_mode {
+        settings.set_mode(m);
+        let mut cfg = crate::queue::Config::load();
+        cfg.extra.capture_mode = m.key().to_owned();
+        let _ = crate::queue::save(&crate::queue::home().join("settings"), &cfg.data());
+    }
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lock = File::options()
@@ -3120,7 +3139,7 @@ pub(crate) fn save_capture_studio_widgets(
 }
 
 /// Persist a full validated `SettingsRegistry` snapshot to `studio.json`
-/// under `studio.lock` so GUI Live Config, CLI `--settings-set`, and `--serve`
+/// under `studio.lock` so GUI Settings, CLI `--settings-set`, and `--serve`
 /// share one atomic settings document.
 pub(crate) fn save_runtime_settings(
     settings: &crate::settings_registry::SettingsRegistry,

@@ -192,22 +192,166 @@ pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
 
 #[cfg(not(windows))]
 pub fn list_sources() -> Vec<CaptureSource> {
-    vec![CaptureSource {
-        id: "screen:0".into(),
-        label: "Primary Display".into(),
-        hwnd: 0,
-    }]
+    let monitors = disc_os_ffi::capture_devices::enumerate_monitors();
+    if monitors.is_empty() {
+        return vec![CaptureSource {
+            id: "screen:0".into(),
+            label: "Primary Display".into(),
+            hwnd: 0,
+        }];
+    }
+    monitors
+        .into_iter()
+        .map(|m| CaptureSource {
+            id: format!("screen:{}", m.index),
+            label: m.name,
+            hwnd: m.index as isize,
+        })
+        .collect()
+}
+
+pub fn start_capture_with(
+    source: &CaptureSource,
+    out: PathBuf,
+    video: disc_os_ffi::encode_settings::VideoEncodeSettings,
+    audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
+    cfr: bool,
+) -> R<CaptureHandle> {
+    let reg = crate::engine_cli::runtime_settings().ok();
+    let container = reg
+        .as_ref()
+        .and_then(|r| r.get_text("output.container").ok())
+        .and_then(|c| crate::container_recording::RecordingContainer::parse(&c))
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let out = crate::container_recording::with_container_extension(&out, container);
+    start_capture_with_container(source, out, video, audio, cfr, container, reg.as_ref())
 }
 
 #[cfg(not(windows))]
-pub fn start_capture_with(
-    _source: &CaptureSource,
-    _out: PathBuf,
-    _video: disc_os_ffi::encode_settings::VideoEncodeSettings,
-    _audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
+pub fn start_capture_with_container(
+    source: &CaptureSource,
+    out: PathBuf,
+    video: disc_os_ffi::encode_settings::VideoEncodeSettings,
+    audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
     _cfr: bool,
+    container: crate::container_recording::RecordingContainer,
+    registry: Option<&disc_library::settings_registry::SettingsRegistry>,
 ) -> R<CaptureHandle> {
-    Err("DXGI/WASAPI stream capture requires Windows".into())
+    use disc_os_ffi::capture_devices as cd;
+    let monitors = cd::enumerate_monitors();
+    if monitors.is_empty() {
+        return Err(
+            "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
+                .into(),
+        );
+    }
+    let idx = (source.hwnd.max(0) as usize).min(monitors.len() - 1);
+    let rect = monitors[idx].bounds.even();
+    if rect.width < 16 || rect.height < 16 {
+        return Err(format!(
+            "Display region {}x{} is too small to record",
+            rect.width, rect.height
+        ));
+    }
+    let w = rect.width as usize;
+    let h = rect.height as usize;
+    let fps = video.fps.max(1);
+    let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
+    let audio_fmt = audio.first().map(|a| (a.sample_rate.max(8_000), (a.channels as usize).clamp(1, 6)));
+    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        container,
+        w,
+        h,
+        (fps, 1),
+        kbps,
+        audio_fmt,
+    );
+    if let Some(reg) = registry {
+        opts.apply_registry(reg)?;
+    }
+    opts.container = container;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
+    opts.rate_control = video.rate_control.as_str().to_owned();
+    if video.keyframe_interval_frames > 0 {
+        opts.keyframe_interval_frames = video.keyframe_interval_frames;
+    }
+
+    let out_c = crate::container_recording::with_container_extension(&out, container);
+    let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let frames = Arc::new(AtomicU64::new(0));
+    let stop_c = stop.clone();
+    let frames_c = frames.clone();
+    let out_worker = out_c.clone();
+
+    let worker = thread::spawn(move || -> R<CaptureSummary> {
+        let start_time = Instant::now();
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let mut count = 0u64;
+        let mut audio_emitted = 0u64;
+        let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
+
+        while !stop_c.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
+            if gw == w && gh == h {
+                sink.push_bgra(&bgra)?;
+            } else {
+                let frame = crate::screen_capture::frame::Frame::from_bgra(
+                    gw as u32,
+                    gh as u32,
+                    start_time.elapsed().as_millis() as u64,
+                    bgra,
+                )?;
+                let fitted = crate::screen_capture::basic::fit_to_encoder(&frame, w as u32, h as u32)?;
+                sink.push_bgra(&fitted.bgra)?;
+            }
+            count += 1;
+            frames_c.store(count, Ordering::Relaxed);
+
+            if a_rate > 0 && a_ch > 0 {
+                let target_frames = (count * u64::from(a_rate)) / u64::from(fps);
+                if target_frames > audio_emitted {
+                    let delta = (target_frames - audio_emitted) as usize;
+                    let silence = vec![0.0f32; delta * a_ch];
+                    sink.push_audio(&silence)?;
+                    audio_emitted = target_frames;
+                }
+            }
+
+            let spent = tick.elapsed();
+            if spent < interval {
+                thread::sleep(interval - spent);
+            }
+        }
+
+        // Ensure at least 1 picture is written even if stop() raced immediately after start.
+        if count == 0 {
+            let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
+            let frame = crate::screen_capture::frame::Frame::from_bgra(gw as u32, gh as u32, 0, bgra)?;
+            let fitted = crate::screen_capture::basic::fit_to_encoder(&frame, w as u32, h as u32)?;
+            sink.push_bgra(&fitted.bgra)?;
+            count = 1;
+            frames_c.store(1, Ordering::Relaxed);
+        }
+
+        sink.finish()?;
+        Ok(CaptureSummary {
+            output: out_worker,
+            frames: count,
+            duration_ms: start_time.elapsed().as_millis() as u64,
+            backend: format!("X11 Display Capture + Owned Rust {}", container.label()),
+        })
+    });
+
+    Ok(CaptureHandle {
+        stop,
+        started: Instant::now(),
+        frames,
+        _output: out_c,
+        worker: Some(worker),
+    })
 }
 
 #[cfg(windows)]
@@ -238,14 +382,90 @@ fn tag_captured_mp4(path: &std::path::Path) {
 /// recording stamps each picture from its index and the frame rate; a
 /// variable frame rate recording stamps each picture as it arrives.
 #[cfg(windows)]
-pub fn start_capture_with(
+pub fn start_capture_with_container(
     source: &CaptureSource,
     out: PathBuf,
     video: VideoEncodeSettings,
     audio: Vec<AudioTrackSettings>,
     cfr: bool,
+    container: crate::container_recording::RecordingContainer,
+    registry: Option<&disc_library::settings_registry::SettingsRegistry>,
 ) -> R<CaptureHandle> {
     use disc_os_ffi::capture_win as ffi;
+    let out = crate::container_recording::with_container_extension(&out, container);
+    if container != crate::container_recording::RecordingContainer::Mp4 {
+        let hwnd = source.hwnd;
+        let (raw_w, raw_h) = ffi::source_dimensions(hwnd);
+        let w = ((raw_w as usize) & !1).max(16);
+        let h = ((raw_h as usize) & !1).max(16);
+        let fps = video.fps.max(1);
+        let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
+        let a_fmt = audio
+            .first()
+            .map(|a| (a.sample_rate.max(8_000), (a.channels as usize).clamp(1, 6)));
+        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+            container,
+            w,
+            h,
+            (fps, 1),
+            kbps,
+            a_fmt,
+        );
+        if let Some(reg) = registry {
+            opts.apply_registry(reg)?;
+        }
+        opts.container = container;
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicU64::new(0));
+        let stop_c = stop.clone();
+        let frames_c = frames.clone();
+        let out_c = out.clone();
+        let worker = thread::spawn(move || -> R<CaptureSummary> {
+            let wasapi = ffi::WasapiLoopback::open();
+            let mut bgra = vec![0u8; w * h * 4];
+            let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+            let start_time = Instant::now();
+            let mut v_idx = 0u64;
+            while !stop_c.load(Ordering::Relaxed) {
+                let tick = Instant::now();
+                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                sink.push_bgra(&bgra)?;
+                if let Some(ref wa) = wasapi {
+                    let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                    if !pcm.is_empty() {
+                        sink.push_audio_i16_le(&pcm)?;
+                    }
+                }
+                v_idx += 1;
+                frames_c.store(v_idx, Ordering::Relaxed);
+                let spent = tick.elapsed();
+                if spent < interval {
+                    thread::sleep(interval - spent);
+                }
+            }
+            if v_idx == 0 {
+                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                sink.push_bgra(&bgra)?;
+                v_idx = 1;
+                frames_c.store(1, Ordering::Relaxed);
+            }
+            sink.finish()?;
+            Ok(CaptureSummary {
+                output: out_c,
+                frames: v_idx,
+                duration_ms: start_time.elapsed().as_millis() as u64,
+                backend: format!("Win32 Capture + WASAPI + Owned Rust {}", container.label()),
+            })
+        });
+        return Ok(CaptureHandle {
+            stop,
+            started: Instant::now(),
+            frames,
+            _output: out,
+            worker: Some(worker),
+        });
+    }
     let hwnd = source.hwnd;
     let (raw_w, raw_h) = ffi::source_dimensions(hwnd);
     let w = (raw_w as usize) & !1;

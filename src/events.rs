@@ -217,7 +217,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             }
                             27 => a.close(),
                             13 if a.page == Page::Settings && a.settings_editing.is_some() => {
-                                if let Err(error) = a.commit_live_config_edit() { a.status = error; }
+                                if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
                             }
                             13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                 if let Err(error) = a.commit_accelerator_edit() { a.status = error; }

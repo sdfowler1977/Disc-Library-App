@@ -2733,19 +2733,19 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "stream.protocol",
             "Stream transport protocol",
             "rtmps",
-            &["rtmp", "rtmps", "srt", "whip", "custom"],
+            &["rtmp", "rtmps", "srt", "custom"],
         ),
         (
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4", "webm"],
+            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1", "prores", "dnxhr", "vp9", "mpeg2"],
+            &["auto", "h264", "hevc", "av1"],
         ),
         (
             "output.rate_control",
@@ -2781,7 +2781,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.audio_encoder",
             "Recording audio encoder",
             "aac",
-            &["aac", "pcm", "flac", "opus", "ac3"],
+            &["aac", "pcm", "flac", "ac3"],
         ),
         (
             "output.virtual_camera_source",
@@ -2904,8 +2904,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         (
             "nle.proxy_codec",
             "Proxy media codec",
-            "prores_proxy",
-            &["prores_proxy", "dnxhr_lb", "h264_intra", "hevc_intra"],
+            "h264_intra",
+            &["h264_intra", "hevc_intra"],
         ),
         (
             "nle.proxy_resolution",
@@ -3019,15 +3019,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.auto_record_when_streaming", "Record automatically when streaming", false),
         ("studio.keep_recording_when_stream_stops", "Keep recording when stream stops", true),
         ("studio.snapping_enabled", "Snap sources to canvas guides", true),
-        ("studio.projectors_always_on_top", "Keep preview projectors on top", false),
-        ("studio.system_tray_enabled", "Enable system tray indicator", true),
-        ("studio.minimize_to_tray", "Minimize window to system tray", false),
-        ("stream.multitrack_video", "Multi-rendition broadcast video", false),
         ("stream.auto_reconnect", "Reconnect automatically on drop", true),
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
-        ("output.auto_remux_mp4", "Remux finished recordings to MP4", true),
+        ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
@@ -3210,5 +3206,20 @@ pub fn setting_category(key: &str) -> &'static str {
         "disc_tape_compute"
     } else {
         "studio_json"
+    }
+}
+
+/// Normalize any supported recording container identifier (`mp4`, `hybrid_mp4`,
+/// `fmp4`, `mkv`, `mov`, `ts`, `flv` and standard aliases) to its canonical key.
+pub fn normalize_recording_container(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mp4" => Some("mp4"),
+        "hybrid_mp4" | "hybrid-mp4" => Some("hybrid_mp4"),
+        "fmp4" | "fragmented_mp4" => Some("fmp4"),
+        "mkv" | "matroska" => Some("mkv"),
+        "mov" | "qt" | "quicktime" => Some("mov"),
+        "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some("ts"),
+        "flv" => Some("flv"),
+        _ => None,
     }
 }

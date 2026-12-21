@@ -5,8 +5,8 @@
         "Every broadcast, NLE, optical disc, tape and compute setting can be edited, validated and saved to studio.json.",
         "Segmented controls replace disconnected pill buttons."
       ],
-      "id": "acceptance.settings.live_config_only_in_settings",
-      "statement": "Live Config stays off the main side panel and is prominent and editable inside the Settings tab."
+      "id": "acceptance.settings.controls_only_in_settings",
+      "statement": "All configuration controls stay off the main side panel and are editable inside the Settings tab."
     }
   ],
   "accessibility": {
@@ -77,7 +77,7 @@
       "resource_budgets"
     ],
     "selection_rationale": "required_and_machine_readable",
-    "stable_template_identity": "widget.disc-library.settings-live-config"
+    "stable_template_identity": "widget.disc-library.settings-studio-json"
   },
   "capabilities": {
     "conditional_groups": [
@@ -123,14 +123,14 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:3df2cf507c7bc4fe81efccaaec777c89fac44dd51ac24cfba9d8b4f8e86cf0d7",
+  "content_digest": "sha256:f7182436b66ad40ad62baa4e053323764b2bc64272406f3c3425405fab4f9070",
   "data_contracts": [
     "product.mode",
-    "settings.live_config",
+    "settings.studio_json",
     "settings.inventory"
   ],
   "declaration_kind": "widget",
-  "description": "Complete Settings tab hosting Live Config off the main side panel, with live read, edit, validation and atomic persistence of studio.json across Broadcast and Output, Audio and Video, NLE and Color, Disc, Tape and Compute and Studio JSON views.",
+  "description": "Complete Settings tab with read, edit, validation and atomic persistence of studio.json across Overview, Broadcast and Output, Audio and Video, NLE and Color, Disc, Tape and Compute and Studio JSON views.",
   "evidence_contract": {
     "closure_effect": "NONE",
     "content_bound_receipts": true,
@@ -159,7 +159,7 @@
       ],
       "stable_identity_required": true
     },
-    "surface_identity": "widget.disc-library.settings-live-config"
+    "surface_identity": "widget.disc-library.settings-studio-json"
   },
   "i18n_contract": {
     "bidi": true,
@@ -171,7 +171,7 @@
     "unicode": "17.0",
     "vertical_writing": "where_language_requires"
   },
-  "id": "widget.disc-library.settings-live-config",
+  "id": "widget.disc-library.settings-studio-json",
   "input_contract": {
     "clipboard": true,
     "drag_drop": true,
@@ -203,7 +203,7 @@
     "children": [
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.decoration.frame",
+        "id": "widget.disc-library.settings-studio-json.decoration.frame",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 600,
@@ -224,7 +224,7 @@
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Structured two-column Live Config and tabbed registry browser.",
+          "description": "Structured two-column Settings overview and tabbed registry browser.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
           "name": "Settings Frame",
@@ -244,7 +244,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.settings-live-config.content.modes.basic",
+                "id": "widget.disc-library.settings-studio-json.content.modes.basic",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 28,
@@ -282,7 +282,7 @@
               },
               {
                 "children": [],
-                "id": "widget.disc-library.settings-live-config.content.modes.professional",
+                "id": "widget.disc-library.settings-studio-json.content.modes.professional",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 28,
@@ -319,7 +319,7 @@
                 "widget_class": "toggle"
               }
             ],
-            "id": "widget.disc-library.settings-live-config.content.modes",
+            "id": "widget.disc-library.settings-studio-json.content.modes",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 30,
@@ -360,7 +360,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.settings-live-config.content.categories",
+            "id": "widget.disc-library.settings-studio-json.content.categories",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 26,
@@ -373,10 +373,10 @@
             },
             "properties": {
               "control": "choice_list",
-              "data_contract": "settings.live_config",
+              "data_contract": "settings.studio_json",
               "label": "Settings Categories",
               "options": [
-                "Live Config",
+                "Overview",
                 "Broadcast & Output",
                 "Audio & Video",
                 "NLE & Color",
@@ -387,7 +387,7 @@
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
-              "description": "Switches between Live Config overview, domain categories and full Studio JSON editor.",
+              "description": "Switches between Settings overview, domain categories and full Studio JSON editor.",
               "focusable": true,
               "keyboard_operation": "complete",
               "name": "Settings Categories",
@@ -403,7 +403,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.settings-live-config.content.search",
+            "id": "widget.disc-library.settings-studio-json.content.search",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 26,
@@ -439,7 +439,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.settings-live-config.content.registry",
+            "id": "widget.disc-library.settings-studio-json.content.registry",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 420,
@@ -474,7 +474,7 @@
           },
           {
             "children": [],
-            "id": "widget.disc-library.settings-live-config.content.json_preview",
+            "id": "widget.disc-library.settings-studio-json.content.json_preview",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 420,
@@ -487,7 +487,7 @@
             },
             "properties": {
               "control": "readout",
-              "data_contract": "settings.live_config",
+              "data_contract": "settings.studio_json",
               "label": "Live Studio JSON Document",
               "title": "Live Studio JSON Document"
             },
@@ -508,7 +508,7 @@
             "widget_class": "readout"
           }
         ],
-        "id": "widget.disc-library.settings-live-config.content",
+        "id": "widget.disc-library.settings-studio-json.content",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 540,
@@ -521,15 +521,15 @@
         },
         "properties": {
           "enabled": true,
-          "title": "Live Config Categories and Controls",
+          "title": "Settings Categories and Controls",
           "visible": true
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Category switcher, core Live Config controls, searchable registry editor and live JSON preview.",
+          "description": "Category switcher, core Settings controls, searchable registry editor and studio.json preview.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Live Config Categories and Controls",
+          "name": "Settings Categories and Controls",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "group",
@@ -542,7 +542,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.status",
+        "id": "widget.disc-library.settings-studio-json.status",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 24,
@@ -554,7 +554,7 @@
           "translation_expansion_percent": 100
         },
         "properties": {
-          "data_contract": "settings.live_config",
+          "data_contract": "settings.studio_json",
           "empty_state": "Settings saved",
           "error_state": "Invalid configuration",
           "label": "Validation Status",
@@ -578,7 +578,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.validate",
+        "id": "widget.disc-library.settings-studio-json.actions.validate",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -595,7 +595,7 @@
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Run full registry audit on the live configuration.",
+          "description": "Run full registry audit on the studio.json settings.",
           "focusable": true,
           "keyboard_operation": "complete",
           "name": "Validate Config",
@@ -611,7 +611,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.reload",
+        "id": "widget.disc-library.settings-studio-json.actions.reload",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -644,7 +644,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.save",
+        "id": "widget.disc-library.settings-studio-json.actions.save",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -677,7 +677,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.overrides",
+        "id": "widget.disc-library.settings-studio-json.actions.overrides",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 26,
@@ -690,14 +690,14 @@
         },
         "properties": {
           "command": "adv:open",
-          "label": "System Overrides"
+          "label": "Professional Mode"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
           "description": "Open engine path and system override controls.",
           "focusable": true,
           "keyboard_operation": "complete",
-          "name": "System Overrides",
+          "name": "Professional Mode",
           "non_drag_alternative": "required",
           "protected": false,
           "role": "button",
@@ -710,7 +710,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.apply",
+        "id": "widget.disc-library.settings-studio-json.actions.apply",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -743,7 +743,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.reset",
+        "id": "widget.disc-library.settings-studio-json.actions.reset",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -776,7 +776,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.settings-live-config.actions.export",
+        "id": "widget.disc-library.settings-studio-json.actions.export",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -808,7 +808,7 @@
         "widget_class": "button"
       }
     ],
-    "id": "widget.disc-library.settings-live-config",
+    "id": "widget.disc-library.settings-studio-json",
     "layout": {
       "container_queries": "required",
       "minimum_height_dip": 600,
@@ -821,15 +821,15 @@
     },
     "properties": {
       "enabled": true,
-      "title": "Settings Live Config",
+      "title": "Studio Settings",
       "visible": true
     },
     "semantics": {
       "chart_or_scene_alternative": "not_applicable",
-      "description": "Complete Settings tab hosting Live Config off the main side panel, with live read, edit, validation and atomic persistence of studio.json across Broadcast and Output, Audio and Video, NLE and Color, Disc, Tape and Compute and Studio JSON views.",
+      "description": "Complete Settings tab with read, edit, validation and atomic persistence of studio.json across Overview, Broadcast and Output, Audio and Video, NLE and Color, Disc, Tape and Compute and Studio JSON views.",
       "focusable": false,
       "keyboard_operation": "not_applicable",
-      "name": "Settings Live Config",
+      "name": "Studio Settings",
       "non_drag_alternative": "not_applicable",
       "protected": false,
       "role": "group",
@@ -1034,10 +1034,10 @@
     "sdr_companion_required": true,
     "status": "declared_not_runtime_evidence"
   },
-  "title": "Settings Live Config",
+  "title": "Studio Settings",
   "web_policy": "policy_required",
   "widget_contract": {
-    "authority": "the operator owns mode, layout and live config edits; the engine validates every value",
+    "authority": "the operator owns mode, layout and studio.json setting edits; the engine validates every value",
     "fallback": "refuses malformed changes with an explicit diagnostic and leaves the previous state standing",
     "inputs": [
       "category_select",
@@ -1052,7 +1052,7 @@
       "applied_settings"
     ],
     "performance_evidence": "state and validation receipts",
-    "purpose": "Hosts Live Config and every typed setting category inside the Settings tab with atomic studio.json persistence.",
+    "purpose": "Hosts every typed setting category inside the Settings tab with atomic studio.json persistence.",
     "risk": "bounded_by_typed_registry",
     "side_effects": [
       "writes settings and studio.json atomically"

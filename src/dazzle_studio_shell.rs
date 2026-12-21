@@ -1,5 +1,5 @@
 //! Validation and binding contracts for the unified studio shell, the
-//! multi-pane Professional Mode studio workspace, and the Settings Live Config
+//! multi-pane Professional Mode studio workspace, and the Settings studio.json
 //! surface.
 //!
 //! Every widget declaration lives under `design/widgets/` and every main page
@@ -65,17 +65,17 @@ pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 10] = [
     "pro:export",
 ];
 
-/// Settings Live Config surface widget identity.
-pub const SETTINGS_LIVE_CONFIG_WIDGET: &str = "widget.disc-library.settings-live-config";
-/// Relative path to the Settings Live Config declaration.
-pub const SETTINGS_LIVE_CONFIG_PATH: &str =
-    "design/widgets/widget.disc-library.settings-live-config.dzv3";
-/// Embedded Settings Live Config declaration.
-pub const SETTINGS_LIVE_CONFIG_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.settings-live-config.dzv3");
+/// Studio Settings surface widget identity.
+pub const SETTINGS_STUDIO_JSON_WIDGET: &str = "widget.disc-library.settings-studio-json";
+/// Relative path to the Studio Settings declaration.
+pub const SETTINGS_STUDIO_JSON_PATH: &str =
+    "design/widgets/widget.disc-library.settings-studio-json.dzv3";
+/// Embedded Studio Settings declaration.
+pub const SETTINGS_STUDIO_JSON_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.settings-studio-json.dzv3");
 
-/// Live GUI action commands bound by the Settings Live Config widget.
-pub const SETTINGS_LIVE_CONFIG_COMMANDS: [&str; 9] = [
+/// GUI action commands bound by the Studio Settings widget.
+pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
     "capmode:basic",
     "capmode:professional",
     "cfg:validate",
@@ -99,7 +99,7 @@ pub const STUDIO_PAGE_PATH: &str = "design/pages/page.disc-library.studio.dzv3";
 pub const STUDIO_PAGE_SOURCE: &str =
     include_str!("../design/pages/page.disc-library.studio.dzv3");
 
-/// Settings page surface identity hosting Live Config.
+/// Settings page surface identity hosting studio.json configuration.
 pub const SETTINGS_PAGE_ID: &str = "page.disc-library.settings";
 /// Relative path to the settings page declaration.
 pub const SETTINGS_PAGE_PATH: &str = "design/pages/page.disc-library.settings.dzv3";
@@ -112,7 +112,7 @@ pub const PRO_WORKSPACE_LAYOUTS: [&str; 4] = ["broadcast", "edit_color", "macros
 
 /// Required Settings categories hosted inside the Settings tab.
 pub const SETTINGS_CATEGORIES: [&str; 6] = [
-    "live_config",
+    "overview",
     "broadcast_output",
     "audio_video",
     "nle_color",
@@ -268,12 +268,12 @@ pub fn pro_studio_workspace_declaration() -> Result<Value, BindingError> {
     )
 }
 
-/// Validate the embedded Settings Live Config widget declaration.
-pub fn settings_live_config_declaration() -> Result<Value, BindingError> {
+/// Validate the embedded Studio Settings widget declaration.
+pub fn settings_studio_json_declaration() -> Result<Value, BindingError> {
     validate_declaration(
-        SETTINGS_LIVE_CONFIG_SOURCE,
-        SETTINGS_LIVE_CONFIG_WIDGET,
-        &SETTINGS_LIVE_CONFIG_COMMANDS,
+        SETTINGS_STUDIO_JSON_SOURCE,
+        SETTINGS_STUDIO_JSON_WIDGET,
+        &SETTINGS_STUDIO_JSON_COMMANDS,
     )
 }
 
@@ -329,16 +329,17 @@ fn verify_settings_page_contract(document: &Value) -> Result<(), BindingError> {
             message: "settings page title must be Settings".to_owned(),
         });
     }
-    if !expect_str(document, "description")?.contains("Live Config") {
+    let desc = expect_str(document, "description")?;
+    if desc.trim().is_empty() || !desc.contains("studio.json") {
         return Err(BindingError::Field {
             field: "description".to_owned(),
-            message: "settings page description must name Live Config".to_owned(),
+            message: "settings page description must describe studio.json settings".to_owned(),
         });
     }
-    if expect_str(document, "content_widget")? != SETTINGS_LIVE_CONFIG_WIDGET {
+    if expect_str(document, "content_widget")? != SETTINGS_STUDIO_JSON_WIDGET {
         return Err(BindingError::Field {
             field: "content_widget".to_owned(),
-            message: format!("expected {SETTINGS_LIVE_CONFIG_WIDGET:?}"),
+            message: format!("expected {SETTINGS_STUDIO_JSON_WIDGET:?}"),
         });
     }
     let categories: Vec<&str> = document
@@ -360,7 +361,8 @@ fn verify_settings_page_contract(document: &Value) -> Result<(), BindingError> {
 
 fn resolve_shell_document_path(relative: &str) -> Option<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    let exe_opt = std::env::current_exe().ok();
+    if let Some(ref exe) = exe_opt {
         if let Some(dir) = exe.parent() {
             roots.push(dir.to_path_buf());
             if let Some(parent) = dir.parent() {
@@ -374,7 +376,14 @@ fn resolve_shell_document_path(relative: &str) -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if !roots.iter().any(|existing| existing == &manifest) {
+    let in_build_tree = exe_opt.as_ref().is_some_and(|exe| {
+        exe.starts_with(&manifest)
+            || std::fs::canonicalize(exe)
+                .ok()
+                .zip(std::fs::canonicalize(&manifest).ok())
+                .is_some_and(|(ce, cm)| ce.starts_with(&cm))
+    });
+    if in_build_tree && !roots.iter().any(|existing| existing == &manifest) {
         roots.push(manifest);
     }
     let rel = Path::new(relative);
@@ -440,10 +449,10 @@ pub fn validate_shipped_studio_shell() -> Result<(), BindingError> {
         &PRO_STUDIO_WORKSPACE_COMMANDS,
     )?;
     load_shipped_widget(
-        SETTINGS_LIVE_CONFIG_PATH,
-        settings_live_config_declaration,
-        SETTINGS_LIVE_CONFIG_WIDGET,
-        &SETTINGS_LIVE_CONFIG_COMMANDS,
+        SETTINGS_STUDIO_JSON_PATH,
+        settings_studio_json_declaration,
+        SETTINGS_STUDIO_JSON_WIDGET,
+        &SETTINGS_STUDIO_JSON_COMMANDS,
     )?;
     load_shipped_page(
         STUDIO_PAGE_PATH,

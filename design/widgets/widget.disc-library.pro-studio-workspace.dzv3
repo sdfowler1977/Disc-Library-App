@@ -123,7 +123,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:c96d45622048b8eb7fa075d3c54291b1c6155eefb8931a8c12ce1995d45e8d48",
+  "content_digest": "sha256:a8fdb689dbb3aa04369c059da484862c130aa15515f6b775f94c34751e057d74",
   "data_contracts": [
     "product.mode",
     "studio.workspace",
@@ -1112,7 +1112,7 @@
   "title": "Broadcast Studio Workspace",
   "web_policy": "policy_required",
   "widget_contract": {
-    "authority": "the operator owns mode, layout and live config edits; the engine validates every value",
+    "authority": "the operator owns mode, layout and studio.json setting edits; the engine validates every value",
     "fallback": "refuses malformed changes with an explicit diagnostic and leaves the previous state standing",
     "inputs": [
       "layout_change",

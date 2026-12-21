@@ -1129,8 +1129,8 @@ fn live_config_sits_only_in_the_settings_tab() {
     assert!(
         page["description"]
             .as_str()
-            .is_some_and(|d| d.contains("Live Config")),
-        "the settings page description must name Live Config"
+            .is_some_and(|d| d.contains("Settings") && !d.to_ascii_lowercase().contains(concat!("live", " config"))),
+        "the settings page description must describe Settings neutrally"
     );
     assert_eq!(
         page["host_contract"]["surface_identity"],

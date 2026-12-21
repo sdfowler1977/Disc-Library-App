@@ -165,6 +165,8 @@ struct App {
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
+    pro_scene_frame_cache: std::collections::HashMap<(usize, usize), crate::screen_capture::frame::Frame>,
+    pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -304,6 +306,8 @@ impl App {
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),
+            pro_scene_frame_cache: std::collections::HashMap::new(),
+            pro_gui_transition: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -312,6 +316,13 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
+        a.pro_preview_scene = init_scenes
+            .iter()
+            .enumerate()
+            .find(|(idx, s)| *idx != init_active && s.3 > 0)
+            .map(|(idx, _)| idx)
+            .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
         Ok(a)
     }
     #[cfg(test)]
@@ -569,6 +580,9 @@ impl App {
         if let Some(c) = self.mcp.changed() {
             self.cfg = c.clone();
             self.edit = c;
+            if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                self.studio_settings = reg;
+            }
             self.status = "Encoding preferences updated by paired harness.".into();
             change = true
         }
@@ -1013,27 +1027,8 @@ impl App {
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
         c.fill_rect(0, 0, w, header_h, CHROME);
         c.fill_rect(0, header_h, w, 1, LINE);
-        let brand_hot = self.hit(c, 8, 6, 166, 36, "nav_home");
-        c.disc(26, 24, 13, false);
-        c.txt(46, 13, 126, "Disc Library", 16, true, if brand_hot { CYAN } else { WHITE });
-        c.fill_rect(178, 11, 1, 26, LINE);
-
         let recording_or_streaming =
             self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
-        if professional {
-            self.tab_btn(c, 186, 6, 82, 42, "capture_page", "Studio", self.page == Page::Capture, recording_or_streaming);
-            self.tab_btn(c, 268, 6, 98, 42, "nav_home", "Disc & Media", self.page == Page::Main, false);
-            self.tab_btn(c, 366, 6, 72, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
-            self.tab_btn(c, 438, 6, 88, 42, "operations_page", "Operations", self.page == Page::Operations, false);
-            self.tab_btn(c, 526, 6, 78, 42, "settings_page", "Settings", self.page == Page::Settings, false);
-        } else {
-            self.tab_btn(c, 186, 6, 90, 42, "nav_home", "Disc Intake", self.page == Page::Main, false);
-            self.tab_btn(c, 276, 6, 72, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
-            self.tab_btn(c, 348, 6, 82, 42, "capture_page", "Capture", self.page == Page::Capture, recording_or_streaming);
-            self.tab_btn(c, 430, 6, 78, 42, "settings_page", "Settings", self.page == Page::Settings, false);
-            self.tab_btn(c, 508, 6, 88, 42, "operations_page", "Operations", self.page == Page::Operations, false);
-        }
-
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -1042,60 +1037,142 @@ impl App {
             a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
         };
 
-        // Right-aligned integrated mode switcher + compact utility strip (zero dangling pills).
-        let util_x = w - 294;
-        let mode_x = util_x - 210;
-        if mode_x > 630 {
-            let badge_col = if recording_or_streaming {
-                RED
-            } else if active > 0 {
-                CYAN
+        if w < 1140 {
+            // Compact layout for narrow 920px viewports so zero controls overlap.
+            let brand_hot = self.hit(c, 6, 6, 124, 36, "nav_home");
+            c.disc(20, 24, 11, false);
+            c.txt(36, 14, 92, "Disc Library", 14, true, if brand_hot { CYAN } else { WHITE });
+            c.fill_rect(133, 11, 1, 26, LINE);
+            if professional {
+                self.tab_btn(c, 137, 6, 62, 42, "capture_page", "Studio", self.page == Page::Capture, recording_or_streaming);
+                self.tab_btn(c, 199, 6, 84, 42, "nav_home", "Disc & Media", self.page == Page::Main, false);
+                self.tab_btn(c, 283, 6, 58, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+                self.tab_btn(c, 341, 6, 76, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+                self.tab_btn(c, 417, 6, 64, 42, "settings_page", "Settings", self.page == Page::Settings, false);
             } else {
-                GREEN
-            };
-            let badge_txt = if recording_or_streaming {
-                "ON AIR".to_owned()
-            } else if active > 0 {
-                format!("{active} ACTIVE")
+                self.tab_btn(c, 137, 6, 78, 42, "nav_home", "Disc Intake", self.page == Page::Main, false);
+                self.tab_btn(c, 215, 6, 58, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+                self.tab_btn(c, 273, 6, 64, 42, "capture_page", "Capture", self.page == Page::Capture, recording_or_streaming);
+                self.tab_btn(c, 337, 6, 64, 42, "settings_page", "Settings", self.page == Page::Settings, false);
+                self.tab_btn(c, 401, 6, 76, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+            }
+            let util_x = w - 216;
+            let mode_w = (util_x - 490).clamp(206, 248);
+            let mode_x = util_x - mode_w - 6;
+            c.seg_track(mode_x, 9, mode_w, 30);
+            let basic_w = (mode_w * 43) / 100;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            self.seg_btn(
+                c,
+                mode_x + basic_w,
+                9,
+                mode_w - basic_w,
+                30,
+                "capmode:professional",
+                "Professional Mode",
+                professional,
+                false,
+            );
+            c.fill_rect(util_x - 3, 11, 1, 26, LINE);
+            self.btn(c, util_x, 10, 58, 28, "disc_log", "Disc log", 3);
+            self.btn(
+                c,
+                util_x + 62,
+                10,
+                74,
+                28,
+                "connections",
+                design::CONNECTIONS,
+                if self.page == Page::Connections { 2 } else { 3 },
+            );
+            self.btn(
+                c,
+                util_x + 140,
+                10,
+                70,
+                28,
+                "destination",
+                "Movie folder",
+                if self.cfg.dest.is_empty() { 3 } else { 0 },
+            );
+        } else {
+            let brand_hot = self.hit(c, 8, 6, 158, 36, "nav_home");
+            c.disc(25, 24, 13, false);
+            c.txt(44, 13, 120, "Disc Library", 16, true, if brand_hot { CYAN } else { WHITE });
+            c.fill_rect(170, 11, 1, 26, LINE);
+            if professional {
+                self.tab_btn(c, 176, 6, 78, 42, "capture_page", "Studio", self.page == Page::Capture, recording_or_streaming);
+                self.tab_btn(c, 254, 6, 96, 42, "nav_home", "Disc & Media", self.page == Page::Main, false);
+                self.tab_btn(c, 350, 6, 70, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+                self.tab_btn(c, 420, 6, 86, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+                self.tab_btn(c, 506, 6, 76, 42, "settings_page", "Settings", self.page == Page::Settings, false);
             } else {
-                "READY".to_owned()
-            };
-            c.dot(mode_x - 68, 24, 4, badge_col);
-            c.txt(mode_x - 58, 16, 54, &badge_txt, 11, true, SOFT);
+                self.tab_btn(c, 176, 6, 88, 42, "nav_home", "Disc Intake", self.page == Page::Main, false);
+                self.tab_btn(c, 264, 6, 70, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+                self.tab_btn(c, 334, 6, 78, 42, "capture_page", "Capture", self.page == Page::Capture, recording_or_streaming);
+                self.tab_btn(c, 412, 6, 76, 42, "settings_page", "Settings", self.page == Page::Settings, false);
+                self.tab_btn(c, 488, 6, 86, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+            }
+
+            // Right-aligned integrated mode switcher ("Basic Mode" | "Professional Mode") + utility strip.
+            let util_x = w - 286;
+            let mode_w = 256;
+            let mode_x = util_x - mode_w - 10;
+            if mode_x > 646 {
+                let badge_col = if recording_or_streaming {
+                    RED
+                } else if active > 0 {
+                    CYAN
+                } else {
+                    GREEN
+                };
+                let badge_txt = if recording_or_streaming {
+                    "ON AIR".to_owned()
+                } else if active > 0 {
+                    format!("{active} ACTIVE")
+                } else {
+                    "READY".to_owned()
+                };
+                c.dot(mode_x - 66, 24, 4, badge_col);
+                c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
+            }
+            c.seg_track(mode_x, 9, mode_w, 30);
+            let basic_w = 112;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            self.seg_btn(
+                c,
+                mode_x + basic_w,
+                9,
+                mode_w - basic_w,
+                30,
+                "capmode:professional",
+                "Professional Mode",
+                professional,
+                false,
+            );
+            c.fill_rect(util_x - 4, 11, 1, 26, LINE);
+            self.btn(c, util_x + 4, 10, 72, 28, "disc_log", "Disc log", 3);
+            self.btn(
+                c,
+                util_x + 80,
+                10,
+                94,
+                28,
+                "connections",
+                design::CONNECTIONS,
+                if self.page == Page::Connections { 2 } else { 3 },
+            );
+            self.btn(
+                c,
+                util_x + 178,
+                10,
+                98,
+                28,
+                "destination",
+                "Movie folder",
+                if self.cfg.dest.is_empty() { 3 } else { 0 },
+            );
         }
-        self.seg_row(
-            c,
-            mode_x,
-            9,
-            198,
-            30,
-            &[
-                ("capmode:basic", "Basic", !professional),
-                ("capmode:professional", "Professional", professional),
-            ],
-        );
-        c.fill_rect(util_x - 4, 11, 1, 26, LINE);
-        self.btn(c, util_x + 4, 10, 74, 28, "disc_log", "Disc log", 3);
-        self.btn(
-            c,
-            util_x + 82,
-            10,
-            96,
-            28,
-            "connections",
-            design::CONNECTIONS,
-            if self.page == Page::Connections { 2 } else { 3 },
-        );
-        self.btn(
-            c,
-            util_x + 182,
-            10,
-            100,
-            28,
-            "destination",
-            "Movie folder",
-            if self.cfg.dest.is_empty() { 3 } else { 0 },
-        );
 
         // Full-page tabs (Settings, Capture/Pro Studio, Operations) replace the drive + queue body.
         if !is_full_page {
@@ -1425,8 +1502,8 @@ impl App {
         c.fill_rect(0, h - 28, w, 28, CHROME);
         c.fill_rect(0, h - 28, w, 1, LINE);
         c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
-        c.txt(32, h - 22, w - 340, &self.status, 12, false, SOFT);
-        let mode_tag = if professional { "PRO STUDIO" } else { "BASIC MODE" };
+        c.txt(32, h - 22, (w - 392).max(160), &self.status, 12, false, SOFT);
+        let mode_tag = if professional { "Professional Mode" } else { "Basic Mode" };
         let container_tag = self
             .studio_settings
             .get_text("output.container")
@@ -1434,9 +1511,9 @@ impl App {
             .replace('_', " ")
             .to_uppercase();
         c.text(
-            w - 300,
+            w - 352,
             h - 23,
-            282,
+            334,
             20,
             &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
             11,
@@ -2427,19 +2504,19 @@ mod ui_tests {
     }
 
     #[test]
-    fn settings_live_config_full_roundtrip_e2e() {
+    fn settings_studio_json_full_roundtrip_e2e() {
         let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("settings-live-config-e2e");
+        let data = crate::overrides::TestDataDir::new("settings-studio-json-e2e");
         let mut app = App::try_new(start(true)).expect("load fresh app");
         let mut canvas = Canvas::new(1200, 750);
 
-        // Live Config MUST stay completely off the Main page.
+        // Settings controls MUST stay completely off the Main page.
         app.page = Page::Main;
         app.draw(&mut canvas);
         for forbidden in ["cfg:save", "cfg:validate", "cfg:reload", "cfg:tab:0", "adv:open"] {
             assert!(
                 !app.hits.iter().any(|h| h.action == forbidden),
-                "Main page must not render Live Config control {forbidden}"
+                "Main page must not render settings control {forbidden}"
             );
         }
 
@@ -2455,7 +2532,7 @@ mod ui_tests {
             }
         }
 
-        // Search filter narrows Live Config settings and lets the user edit, validate,
+        // Search filter narrows studio.json settings and lets the user edit, validate,
         // save to studio.json, and reload cleanly.
         app.action("cfg:tab:1").unwrap();
         app.action("cfg:search").unwrap();

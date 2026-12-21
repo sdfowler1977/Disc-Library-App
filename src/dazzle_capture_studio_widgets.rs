@@ -1034,7 +1034,8 @@ pub fn stream_deck_pad_declaration() -> Result<Value, BindingError> {
 /// compile-time manifest directory.
 fn candidate_widget_roots() -> Vec<std::path::PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    let exe_opt = std::env::current_exe().ok();
+    if let Some(ref exe) = exe_opt {
         if let Some(dir) = exe.parent() {
             roots.push(dir.to_path_buf());
             if let Some(parent) = dir.parent() {
@@ -1048,7 +1049,14 @@ fn candidate_widget_roots() -> Vec<std::path::PathBuf> {
         }
     }
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if !roots.iter().any(|existing| existing == &manifest) {
+    let in_build_tree = exe_opt.as_ref().is_some_and(|exe| {
+        exe.starts_with(&manifest)
+            || std::fs::canonicalize(exe)
+                .ok()
+                .zip(std::fs::canonicalize(&manifest).ok())
+                .is_some_and(|(ce, cm)| ce.starts_with(&cm))
+    });
+    if in_build_tree && !roots.iter().any(|existing| existing == &manifest) {
         roots.push(manifest);
     }
     roots

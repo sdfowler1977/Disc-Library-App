@@ -1,5 +1,5 @@
 // The Settings tab: Live Config moved off the main page into its own tab.
-// Houses Live Config (studio.json live read/edit/validate/persist) plus complete
+// Houses Settings overview (studio.json read/edit/validate/persist) plus complete
 // Broadcast & Output, Audio & Video, NLE & Color, Disc/Tape/Compute and Studio JSON
 // editors in one cohesive pro studio design language (zero blocky pill buttons).
 // Included inside ui.rs.
@@ -77,7 +77,7 @@ impl App {
         items
     }
 
-    fn apply_live_config_setting(&mut self, key: &str, raw: &str) -> R<()> {
+    fn apply_studio_json_setting(&mut self, key: &str, raw: &str) -> R<()> {
         if self.locked("apply") {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -104,7 +104,7 @@ impl App {
         }
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         self.refresh_settings_validation();
-        self.status = format!("Live Config updated: {key} = {raw}");
+        self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
     }
 
@@ -121,7 +121,7 @@ impl App {
         }
     }
 
-    fn commit_live_config_edit(&mut self) -> R<()> {
+    fn commit_studio_json_edit(&mut self) -> R<()> {
         let Some((key, draft)) = self.settings_editing.take() else {
             return Ok(());
         };
@@ -130,7 +130,7 @@ impl App {
             self.settings_page = 0;
             return Ok(());
         }
-        let res = self.apply_live_config_setting(&key, draft.trim());
+        let res = self.apply_studio_json_setting(&key, draft.trim());
         self.all = false;
         res
     }
@@ -156,7 +156,7 @@ impl App {
         c.txt(left + 28, bar_y + 3, 96, "Settings", 18, true, WHITE);
 
         let tabs_x = left + 124;
-        let tabs_w = (full_w - 436).max(560);
+        let tabs_w = (full_w - 446).max(540);
         self.seg_row(
             c,
             tabs_x,
@@ -164,7 +164,7 @@ impl App {
             tabs_w,
             26,
             &[
-                ("cfg:tab:0", "Live Config", self.settings_tab == 0),
+                ("cfg:tab:0", "Overview", self.settings_tab == 0),
                 ("cfg:tab:1", "Broadcast & Output", self.settings_tab == 1),
                 ("cfg:tab:2", "Audio & Video", self.settings_tab == 2),
                 ("cfg:tab:3", "NLE & Color", self.settings_tab == 3),
@@ -181,7 +181,7 @@ impl App {
             "Settings saved".into()
         };
         c.text(
-            w - left - 300,
+            w - left - 310,
             bar_y + 5,
             152,
             20,
@@ -199,12 +199,12 @@ impl App {
         );
         self.btn(
             c,
-            w - left - 140,
+            w - left - 150,
             bar_y + 2,
-            140,
+            150,
             26,
             "adv:open",
-            "System Overrides",
+            "Professional Mode",
             if self.adv_open { 2 } else { 0 },
         );
 
@@ -214,8 +214,8 @@ impl App {
 
         if self.settings_tab == 0 {
             // =================================================================
-            // TAB 0: LIVE CONFIG (Core Output, Picture Engine, Automation,
-            // Enhancement + Prominent Live studio.json Inspector & Quick Edit)
+            // TAB 0: OVERVIEW (Core Output, Picture Engine, Automation,
+            // Enhancement + studio.json Summary & Quick Edit)
             // =================================================================
             let gap = 12;
             let lw = (full_w - gap) / 2;
@@ -223,7 +223,7 @@ impl App {
             let rw = full_w - lw - gap;
 
             // Left Dock: Output & Picture Engine
-            let lb = c.dock_pane(left, top, lw, ph, "OUTPUT & PICTURE ENGINE", "LIVE CONFIG", CYAN);
+            let lb = c.dock_pane(left, top, lw, ph, "OUTPUT & PICTURE ENGINE", "OVERVIEW", CYAN);
             let x = left + 16;
             let sw = lw - 32;
 
@@ -410,7 +410,7 @@ impl App {
                 );
             }
 
-            // Right Bottom Dock: Prominent Live Config Runtime Inspector (studio.json)
+            // Right Bottom Dock: Runtime Settings Summary (studio.json)
             let lc_y = top + top_rh + 10;
             let lc_h = (top + ph - lc_y).max(168);
             let lb2 = c.dock_pane(
@@ -418,7 +418,7 @@ impl App {
                 lc_y,
                 rw,
                 lc_h,
-                "LIVE CONFIG · studio.json",
+                "SETTINGS SUMMARY · studio.json",
                 if self.settings_validation.starts_with("Valid") { "VALID" } else { "CHECK" },
                 if self.settings_validation.starts_with("Valid") { GREEN } else { AMBER },
             );
@@ -500,7 +500,7 @@ impl App {
             );
         } else {
             // =================================================================
-            // TABS 1..5: FULL LIVE CONFIG CATEGORY EDITOR & STUDIO JSON VIEW
+            // TABS 1..5: FULL SETTINGS CATEGORY EDITOR & STUDIO JSON VIEW
             // Exposes every Broadcast/Studio, Audio/Video, NLE/Color,
             // Disc/Tape/Compute and studio.json registry key with live editing,
             // validation, origin provenance, and atomic persistence.
@@ -508,7 +508,7 @@ impl App {
             self.draw_settings_registry_browser(c, left, top, full_w, ph);
         }
 
-        // Settings Footer Row: Reset, Export, Validate Live Config, Save studio.json, Apply.
+        // Settings Footer Row: Reset, Export, Validate Settings, Save studio.json, Apply.
         self.btn(c, left, footer_y, 88, 34, "reset", "Reset", 0);
         self.btn(c, left + 96, footer_y, 92, 34, "export", design::EXPORT, 0);
         self.btn(c, left + 196, footer_y, 136, 34, "cfg:validate", "Validate Config", 0);
@@ -533,7 +533,7 @@ impl App {
             2 => "AUDIO MIXER · FILTERS · VIDEO CANVAS · COLOR",
             3 => "NLE INTERCHANGE · TIMECODE · COLOR · PROXIES",
             4 => "OPTICAL DISC · MULTI-LANGUAGE · VHS/TBC · COMPUTE",
-            _ => "LIVE CONFIG · ALL STUDIO.JSON SETTINGS",
+            _ => "ALL SETTINGS · STUDIO.JSON",
         };
         let list_w = if is_json_tab { (w * 60) / 100 } else { w };
         let views = self.settings_category_keys(self.settings_tab);
@@ -759,10 +759,10 @@ impl App {
         }
     }
 
-    fn handle_settings_live_config_action(&mut self, key: &str) -> Option<R<()>> {
+    fn handle_settings_studio_json_action(&mut self, key: &str) -> Option<R<()>> {
         if let Some(tab_str) = key.strip_prefix("cfg:tab:") {
             if let Ok(tab) = tab_str.parse::<usize>() {
-                let _ = self.commit_live_config_edit();
+                let _ = self.commit_studio_json_edit();
                 self.settings_tab = tab.min(5);
                 self.settings_page = 0;
                 return Some(Ok(()));
@@ -796,7 +796,7 @@ impl App {
                 return Some(Ok(()));
             }
             "cfg:search" => {
-                let _ = self.commit_live_config_edit();
+                let _ = self.commit_studio_json_edit();
                 self.settings_editing = Some(("@search".into(), self.settings_search.clone()));
                 self.all = true;
                 return Some(Ok(()));
@@ -808,17 +808,17 @@ impl App {
                 return Some(Ok(()));
             }
             "cfg:validate" => {
-                if let Err(e) = self.commit_live_config_edit() {
+                if let Err(e) = self.commit_studio_json_edit() {
                     return Some(Err(e));
                 }
                 self.refresh_settings_validation();
                 let findings = self.studio_settings.audit();
                 if findings.is_empty() {
-                    self.status = format!("Live Config validated cleanly ({}).", self.settings_validation);
+                    self.status = format!("Settings validated cleanly ({}).", self.settings_validation);
                     return Some(Ok(()));
                 }
                 return Some(Err(format!(
-                    "Live Config validation found {}: {}",
+                    "Settings validation found {}: {}",
                     findings[0].key, findings[0].reason
                 )));
             }
@@ -831,7 +831,7 @@ impl App {
                 }));
             }
             "cfg:save" => {
-                if let Err(e) = self.commit_live_config_edit() {
+                if let Err(e) = self.commit_studio_json_edit() {
                     return Some(Err(e));
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
@@ -857,7 +857,7 @@ impl App {
         }
         if let Some(setting_key) = key.strip_prefix("cfg:toggle:") {
             let cur = self.studio_settings.get_bool(setting_key).unwrap_or(false);
-            return Some(self.apply_live_config_setting(setting_key, if cur { "false" } else { "true" }));
+            return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
             let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
@@ -867,7 +867,7 @@ impl App {
             let cur = self.studio_settings.get_text(setting_key).unwrap_or_default();
             let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
             let next = choices[(pos + 1) % choices.len()];
-            return Some(self.apply_live_config_setting(setting_key, next));
+            return Some(self.apply_studio_json_setting(setting_key, next));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {
             let inc = key.starts_with("cfg:inc:");
@@ -920,13 +920,13 @@ impl App {
                 }
                 _ => return Some(Err(format!("Cannot step setting {setting_key}"))),
             };
-            return Some(self.apply_live_config_setting(setting_key, &next_str));
+            return Some(self.apply_studio_json_setting(setting_key, &next_str));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:edit:") {
             if self.settings_editing.as_ref().is_some_and(|(k, _)| k == setting_key) {
-                return Some(self.commit_live_config_edit());
+                return Some(self.commit_studio_json_edit());
             }
-            if let Err(e) = self.commit_live_config_edit() {
+            if let Err(e) = self.commit_studio_json_edit() {
                 return Some(Err(e));
             }
             let cur = match self.studio_settings.get(setting_key) {

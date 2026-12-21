@@ -1462,6 +1462,29 @@ mod queue {
     }
 }
 
+pub use disc_library::settings_registry;
+
+#[path = "../src/hevc_av1.rs"]
+mod hevc_av1;
+#[path = "../src/crash_safe_mp4.rs"]
+mod crash_safe_mp4;
+#[path = "../src/container_recording.rs"]
+mod container_recording;
+
+mod engine_cli {
+    pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
+        let path = crate::queue::home().join("studio.json");
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            disc_library::settings_registry::SettingsRegistry::from_json_value(&doc)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(disc_library::settings_registry::SettingsRegistry::new())
+        }
+    }
+}
+
 /// The capture leaf modules the multi-monitor geometry lives in.
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]

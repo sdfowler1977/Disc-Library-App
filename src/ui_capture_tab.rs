@@ -191,13 +191,22 @@ impl App {
         );
 
         // Right top pane: Recording Settings (Standard MP4 default, zero text overlap).
+        let active_basic_container = self
+            .studio_settings
+            .get_text("output.container")
+            .unwrap_or_else(|_| "mp4".into());
+        let basic_badge = if active_basic_container == "mp4" {
+            "STANDARD MP4".to_owned()
+        } else {
+            active_basic_container.replace('_', " ").to_uppercase()
+        };
         let rbody_y = c.dock_pane(
             rx,
             top,
             rw,
             top_h,
             "RECORDING SETTINGS · BASIC MODE",
-            "STANDARD MP4",
+            &basic_badge,
             CYAN,
         );
         let rix = rx + 12;
@@ -228,7 +237,8 @@ impl App {
                 ("captiming:vfr", "VFR", timing_sel == "vfr"),
             ],
         );
-        self.btn(c, rix + 332, rbody_y + 22, (riw - 332).max(66), 26, "capcontainer:mp4", "MP4", 2);
+        let btn_container_lbl = active_basic_container.replace('_', " ").to_uppercase();
+        self.btn(c, rix + 332, rbody_y + 22, (riw - 332).max(66), 26, "capcontainer:mp4", &btn_container_lbl, 2);
 
         // Row 2: Rate control + Codec (unified segmented tracks)
         let r2 = rbody_y + 56;
@@ -272,7 +282,7 @@ impl App {
             rix,
             r3 + 50,
             riw,
-            "Hands-free MP4 capture. Switch to Professional in the top bar for multi-pane studio controls.",
+            "Hands-free MP4 capture. Switch to Professional Mode in the top bar for multi-pane studio controls.",
             11,
             false,
             MUTED,
@@ -307,12 +317,17 @@ impl App {
         let cs_bitrate = self.capture_studio.bitrate_kbps();
         let cs_last_clip = self.capture_studio.last_clip().cloned();
 
+        let cs_mode_full = if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+            "Professional Mode"
+        } else {
+            "Basic Mode"
+        };
         let cs_badge = if cs_recording {
             "REC"
         } else if cs_streaming {
             "STREAM"
         } else {
-            cs_mode.label()
+            cs_mode_full
         };
         let cs_body = c.dock_pane(
             left,
@@ -330,7 +345,7 @@ impl App {
         self.btn(c, cs_ix, cs_body + 6, 26, 24, "cs_src_prev", "<", 0);
         self.btn(c, cs_ix + 30, cs_body + 6, 26, 24, "cs_src_next", ">", 0);
         self.btn(c, cs_ix + 60, cs_body + 6, 68, 24, "cs_rescan", "Rescan", 0);
-        let mode_w = 112;
+        let mode_w = 136;
         let mode_x = cs_ix + cs_iw - mode_w;
         self.btn(
             c,
@@ -339,7 +354,7 @@ impl App {
             mode_w,
             24,
             "cs_mode",
-            cs_mode.label(),
+            cs_mode_full,
             if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
         c.txt(
@@ -482,7 +497,7 @@ impl App {
             strip_y,
             gw,
             strip_h,
-            "AI ASSISTANCE · LOCAL WHEN OFF",
+            "AI ASSISTANCE",
             if self.edit.extra.ai_assist { "ON" } else { "LOCAL ONLY" },
             if self.edit.extra.ai_assist { CYAN } else { SOFT },
         );
@@ -505,12 +520,16 @@ impl App {
             x2 + 12,
             b2 + 65,
             iw2,
-            [
-                "Resize without extra sharpening.",
-                "Learn a detail filter from the current film.",
-                "Uses your selected worker in Connections.",
-                "DVD Play / configured AI",
-            ][mode],
+            if self.edit.extra.ai_assist {
+                [
+                    "Resize without extra sharpening.",
+                    "Learn a detail filter from the current film.",
+                    "Uses your selected worker in Connections.",
+                    "DVD Play / configured AI",
+                ][mode]
+            } else {
+                "Everything runs locally when AI is off."
+            },
             11,
             false,
             SOFT,
@@ -624,7 +643,12 @@ impl App {
         let inner_w = (pad_w - 20).max(200);
 
         // Top control row: grid page + mode toggle (never truncated).
-        let mode_w = 104;
+        let pad_mode_full = if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+            "Professional Mode"
+        } else {
+            "Basic Mode"
+        };
+        let mode_w = 136;
         let mode_x = inner_x + inner_w - mode_w;
         self.btn(
             c,
@@ -633,7 +657,7 @@ impl App {
             mode_w,
             24,
             "pad_mode",
-            pad_mode.label(),
+            pad_mode_full,
             if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
 

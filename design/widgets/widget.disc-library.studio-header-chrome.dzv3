@@ -123,7 +123,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:c4ce765f43fc28bbd1067a3d1e26818206f6f13b151f7a58d2bc45f44c6a2e12",
+  "content_digest": "sha256:6c239ee54023603e7fb908744d25396f80680f4645fd7b349aba8832b71169d3",
   "data_contracts": [
     "product.mode",
     "shell.navigation",
@@ -555,7 +555,7 @@
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Open Settings and Live Config.",
+          "description": "Open Settings and studio.json controls.",
           "focusable": true,
           "keyboard_operation": "complete",
           "name": "Settings",
@@ -831,7 +831,7 @@
   "title": "Studio Header Chrome",
   "web_policy": "policy_required",
   "widget_contract": {
-    "authority": "the operator owns mode, layout and live config edits; the engine validates every value",
+    "authority": "the operator owns mode, layout and studio.json setting edits; the engine validates every value",
     "fallback": "refuses malformed changes with an explicit diagnostic and leaves the previous state standing",
     "inputs": [
       "navigation_selection",

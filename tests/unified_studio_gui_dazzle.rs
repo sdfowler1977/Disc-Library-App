@@ -12,13 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::dazzle_capture_studio_widgets::{validate_declaration, BindingError};
 use disc_library::dazzle_studio_shell::{
-    pro_studio_workspace_declaration, settings_live_config_declaration, settings_page_declaration,
+    pro_studio_workspace_declaration, settings_page_declaration, settings_studio_json_declaration,
     studio_header_chrome_declaration, studio_page_declaration, validate_page_declaration,
     validate_shipped_studio_shell, PRO_STUDIO_WORKSPACE_COMMANDS, PRO_STUDIO_WORKSPACE_SOURCE,
-    PRO_STUDIO_WORKSPACE_WIDGET, PRO_WORKSPACE_LAYOUTS, SETTINGS_CATEGORIES,
-    SETTINGS_LIVE_CONFIG_COMMANDS, SETTINGS_LIVE_CONFIG_SOURCE, SETTINGS_LIVE_CONFIG_WIDGET,
-    SETTINGS_PAGE_ID, SETTINGS_PAGE_SOURCE, STUDIO_HEADER_CHROME_COMMANDS,
-    STUDIO_HEADER_CHROME_SOURCE, STUDIO_HEADER_CHROME_WIDGET, STUDIO_PAGE_ID, STUDIO_PAGE_SOURCE,
+    PRO_STUDIO_WORKSPACE_WIDGET, PRO_WORKSPACE_LAYOUTS, SETTINGS_CATEGORIES, SETTINGS_PAGE_ID,
+    SETTINGS_PAGE_SOURCE, SETTINGS_STUDIO_JSON_COMMANDS, SETTINGS_STUDIO_JSON_SOURCE,
+    SETTINGS_STUDIO_JSON_WIDGET, STUDIO_HEADER_CHROME_COMMANDS, STUDIO_HEADER_CHROME_SOURCE,
+    STUDIO_HEADER_CHROME_WIDGET, STUDIO_PAGE_ID, STUDIO_PAGE_SOURCE,
 };
 use disc_library::settings_registry::{
     setting_category, Mode, Origin, SettingValue, SettingsRegistry, MODE_KEY,
@@ -70,8 +70,8 @@ fn shipped_studio_shell_widgets_and_pages_validate_cleanly() {
     assert_eq!(pro["id"], PRO_STUDIO_WORKSPACE_WIDGET);
     assert_eq!(pro["declaration_kind"], "widget");
 
-    let settings = settings_live_config_declaration().expect("settings live config widget");
-    assert_eq!(settings["id"], SETTINGS_LIVE_CONFIG_WIDGET);
+    let settings = settings_studio_json_declaration().expect("studio settings widget");
+    assert_eq!(settings["id"], SETTINGS_STUDIO_JSON_WIDGET);
     assert_eq!(settings["declaration_kind"], "widget");
 
     let studio_page = studio_page_declaration().expect("studio page");
@@ -88,10 +88,9 @@ fn shipped_studio_shell_widgets_and_pages_validate_cleanly() {
     let settings_page = settings_page_declaration().expect("settings page");
     assert_eq!(settings_page["id"], SETTINGS_PAGE_ID);
     assert_eq!(settings_page["title"], "Settings");
-    assert!(settings_page["description"]
-        .as_str()
-        .unwrap()
-        .contains("Live Config"));
+    let settings_desc = settings_page["description"].as_str().unwrap();
+    assert!(settings_desc.contains("studio.json"));
+    assert!(!settings_desc.to_ascii_lowercase().contains(concat!("live", " config")));
     for category in SETTINGS_CATEGORIES {
         let cats = settings_page["layout"]["categories"].as_array().unwrap();
         assert!(
@@ -116,9 +115,9 @@ fn studio_shell_declarations_refuse_tampering_and_web_projection() {
             &PRO_STUDIO_WORKSPACE_COMMANDS[..],
         ),
         (
-            SETTINGS_LIVE_CONFIG_SOURCE,
-            SETTINGS_LIVE_CONFIG_WIDGET,
-            &SETTINGS_LIVE_CONFIG_COMMANDS[..],
+            SETTINGS_STUDIO_JSON_SOURCE,
+            SETTINGS_STUDIO_JSON_WIDGET,
+            &SETTINGS_STUDIO_JSON_COMMANDS[..],
         ),
     ] {
         let mut doc: Value = serde_json::from_str(source).unwrap();

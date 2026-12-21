@@ -830,7 +830,7 @@ mod platform {
     }
 
     fn symbol<T>(handle: P, name: &str) -> Option<T> {
-        let cname = std::ffi::CString::new(format!("{name}\0")).ok()?;
+        let cname = std::ffi::CString::new(name).ok()?;
         // SAFETY: handle is a live dlopen result and cname is NUL-terminated;
         // dlsym returns either null or a procedure pointer of the expected shape.
         let proc = unsafe { crate::platform_linux::symbol(handle, cname.as_ptr() as *const u8) };

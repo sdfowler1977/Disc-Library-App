@@ -1,8 +1,8 @@
 {
-  "content_digest": "sha256:d987ed06b7b2d07a849b6013f0e38cab3ec46920f9e75bafe33b89aeabca70be",
-  "content_widget": "widget.disc-library.settings-live-config",
+  "content_digest": "sha256:38233ee9cde2158cfc8ec9675b3a024d8657727b737f42d4d4f6a57f188a664a",
+  "content_widget": "widget.disc-library.settings-studio-json",
   "declaration_kind": "main_page",
-  "description": "Live Config: output, automation, enhancement, broadcast, audio, video, NLE interchange, disc, tape, compute and live studio.json settings.",
+  "description": "Settings: output, automation, enhancement, broadcast, audio, video, NLE interchange, disc, tape, compute and studio.json settings.",
   "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
@@ -29,7 +29,7 @@
   "id": "page.disc-library.settings",
   "layout": {
     "categories": [
-      "live_config",
+      "overview",
       "broadcast_output",
       "audio_video",
       "nle_color",
@@ -38,7 +38,7 @@
     ],
     "chrome": "unified_header_tabs_segmented_mode",
     "controls": "segmented_tracks_and_paged_registry",
-    "live_config_file": "studio.json"
+    "settings_file": "studio.json"
   },
   "stable_id": "9a1f6c2e-7b43-4d18-9f2a-5c6e8a0b1d27",
   "surface_class": "main_page",

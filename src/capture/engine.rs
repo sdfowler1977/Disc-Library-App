@@ -170,25 +170,20 @@ mod tests {
 
     #[test]
     fn a_capture_reports_the_mode_it_ran() {
-        // Neither mode can record on a platform without a video encoder, so
-        // the entry point refuses honestly - and refuses before it claims
-        // to have started anything.
         let settings = EngineSettings::default();
-        let dir = std::env::temp_dir().join("capture-engine-mode");
+        let dir = std::env::temp_dir().join(format!("capture-engine-mode-{}", std::process::id()));
         let outcome = start_capture(EngineMode::Basic, &settings, &dir, "mode");
-        #[cfg(not(windows))]
-        {
-            let error = outcome.err().expect("no encoder on this platform");
+        if super::super::basic::recording_supported() {
+            let handle = outcome.expect("the capture starts when a display is present");
+            assert_eq!(handle.mode(), EngineMode::Basic);
+            let _ = handle.stop();
+        } else {
+            let error = outcome.err().expect("no display on this headless platform");
             assert!(
-                error.contains("Windows") || error.contains("encoder"),
+                error.contains("display") || error.contains("Windows") || error.contains("encoder"),
                 "unexpected error: {error}"
             );
         }
-        #[cfg(windows)]
-        {
-            let handle = outcome.expect("the capture starts");
-            assert_eq!(handle.mode(), EngineMode::Basic);
-            let _ = handle.stop();
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

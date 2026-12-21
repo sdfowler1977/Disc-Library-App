@@ -91,7 +91,7 @@ impl App {
             return
         }
         if matches!(self.page, Page::Connections | Page::Details) {
-            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "System Overrides", if self.adv_open { 2 } else { 0 });
+            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
             let paired = home().join("worker.peer").is_file();
@@ -607,7 +607,7 @@ impl App {
                     if ch == '\u{8}' {
                         draft.pop();
                     } else if ch == '\r' || ch == '\n' {
-                        if let Err(error) = self.commit_live_config_edit() {
+                        if let Err(error) = self.commit_studio_json_edit() {
                             self.status = error;
                         }
                         return;
@@ -767,7 +767,7 @@ impl App {
     }
     fn apply(&mut self) -> R<()> {
         self.commit_accelerator_edit()?;
-        self.commit_live_config_edit()?;
+        self.commit_studio_json_edit()?;
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -847,7 +847,7 @@ impl App {
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
-        if let Some(res) = self.handle_settings_live_config_action(key) {
+        if let Some(res) = self.handle_settings_studio_json_action(key) {
             return res;
         }
         if let Some(res) = self.handle_pro_studio_action(key) {
@@ -1085,7 +1085,26 @@ impl App {
             "capcodec:av1" => self.edit.extra.capture_codec = "av1".into(),
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
-            "capcontainer:mp4" => self.edit.extra.capture_container = "mp4".into(),
+            "capcontainer:mp4" => {
+                // Cycle operational recording containers in Basic Capture (MP4 default -> MKV -> MOV -> TS -> Hybrid MP4)
+                // or keep studio_settings + edit.extra.capture_container in sync.
+                let cur = self
+                    .studio_settings
+                    .get_text("output.container")
+                    .unwrap_or_else(|_| "mp4".into());
+                let ring = ["mp4", "mkv", "mov", "ts", "hybrid_mp4"];
+                let pos = ring.iter().position(|c| *c == cur).unwrap_or(0);
+                let next = ring[(pos + 1) % ring.len()];
+                self.edit.extra.capture_container = next.into();
+                self.apply_studio_json_setting("output.container", next)?;
+            }
+            k if k.starts_with("capcontainer:") => {
+                let target = &k["capcontainer:".len()..];
+                if let Some(parsed) = crate::container_recording::RecordingContainer::parse(target) {
+                    self.edit.extra.capture_container = parsed.key().into();
+                    self.apply_studio_json_setting("output.container", parsed.key())?;
+                }
+            }
             k if k.starts_with("capedit:") => {
                 self.cap_editing = k["capedit:".len()..].into();
             }
@@ -1139,12 +1158,25 @@ impl App {
                     match self.cap_mode {
                         crate::capture::CaptureMode::Window => {
                             let mut settings = capture_engine_settings();
+                            let runtime_reg = crate::engine_cli::runtime_settings()?;
                             self.apply_capture_studio_to_engine_settings(&mut settings)?;
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
-                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
+                            crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             settings.validate()?;
-                            let ext = "mp4";
+                            let active_container_str = if self.is_professional() {
+                                &settings.studio.container
+                            } else {
+                                &settings.basic.container
+                            };
+                            let resolved_container =
+                                crate::container_recording::RecordingContainer::parse(active_container_str)
+                                    .unwrap_or(if self.is_professional() {
+                                        crate::container_recording::RecordingContainer::HybridMp4
+                                    } else {
+                                        crate::container_recording::RecordingContainer::Mp4
+                                    });
+                            let ext = resolved_container.extension();
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
                                 out_dir.join(format!("{base_name}-{}.{ext}", id()))
@@ -1172,12 +1204,14 @@ impl App {
                                 crate::screen_capture::engine::EngineMode::Basic,
                             );
                             let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-                            let handle = crate::capture::start_capture_with(
+                            let handle = crate::capture::start_capture_with_container(
                                 &src,
                                 out_file,
                                 video,
                                 audio,
                                 cfr,
+                                resolved_container,
+                                Some(&runtime_reg),
                             )?;
                             self.capture = Some(crate::capture::ActiveCapture::Window(handle));
                             if !self.capture_studio.recording() {
@@ -1342,6 +1376,13 @@ impl App {
                 match crate::dazzle_capture_studio_widgets::SceneTransition::parse(name) {
                     Some(transition) => match self.capture_studio.set_transition(transition) {
                         Ok(()) => {
+                            let _ = self.studio_settings.set_user(
+                                "video.transition_kind",
+                                crate::settings_registry::SettingValue::Text(
+                                    transition.label().to_owned(),
+                                ),
+                            );
+                            let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
                             let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
                             self.persist_capture_studio_widgets();
                             self.status = format!("Scenes switch with {}.", transition.label());

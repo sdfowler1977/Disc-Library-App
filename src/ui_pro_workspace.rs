@@ -117,6 +117,9 @@ impl App {
         // Live snapshots from the real Studio engine.
         let (scenes, active_scene_idx, layers) = self.mcp.studio_scenes_snapshot();
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
+        self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
+        let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
+            self.mcp.studio_live_telemetry();
         if self.pro_preview_scene >= scenes.len() {
             self.pro_preview_scene = active_scene_idx.min(scenes.len().saturating_sub(1));
         }
@@ -150,13 +153,16 @@ impl App {
                 mon_w,
                 stage_h,
                 false,
+                self.pro_preview_scene,
                 &preview_scene.0,
                 preview_scene.1,
                 preview_scene.2,
+                preview_scene.3,
                 &layers,
                 false,
                 false,
                 &tc_start,
+                None,
             );
             // Program Monitor (On-Air Crimson / Ready Emerald tally)
             self.draw_studio_monitor(
@@ -166,13 +172,16 @@ impl App {
                 monitors_w - mon_w - gap,
                 stage_h,
                 true,
+                active_scene_idx,
                 &program_scene.0,
                 program_scene.1,
                 program_scene.2,
+                program_scene.3,
                 &layers,
                 recording,
                 streaming,
                 &tc_start,
+                live_program_frame.as_ref(),
             );
         } else {
             self.draw_studio_monitor(
@@ -182,13 +191,16 @@ impl App {
                 monitors_w,
                 stage_h,
                 true,
+                active_scene_idx,
                 &program_scene.0,
                 program_scene.1,
                 program_scene.2,
+                program_scene.3,
                 &layers,
                 recording,
                 streaming,
                 &tc_start,
+                live_program_frame.as_ref(),
             );
         }
 
@@ -206,21 +218,16 @@ impl App {
         let iix = insp_x + 10;
         let iiw = inspector_w - 20;
 
-        // Live calibrated IRE waveform / audio scope driven by real capture/audio state
-        let audio_peak = self
-            .preview_audio
-            .recent_peak
-            .load(std::sync::atomic::Ordering::Relaxed) as f32
-            / 32768.0;
+        // Live calibrated IRE waveform / audio scope driven strictly by real measured frame/audio data (0.0 when idle)
         let scope_h = if layout == "compact" { 34 } else { 44 };
         c.signal_scope(
             iix,
             ib + 4,
             iiw,
             scope_h,
-            if recording || streaming { 0.82 } else { 0.42 },
-            if recording || streaming { 0.64 } else { 0.30 },
-            audio_peak.max(if recording || streaming { 0.56 } else { 0.18 }),
+            &scope_luma,
+            &scope_chroma,
+            &scope_audio,
             recording || streaming,
         );
         let f_y = ib + scope_h + 8;
@@ -309,7 +316,7 @@ impl App {
             let right_w = full_w - pad_w - gap;
             self.draw_macro_pad_pane(c, left, dock_y, pad_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks);
+            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
             self.draw_pro_controls_dock(
                 c,
                 left + pad_w + gap,
@@ -331,7 +338,7 @@ impl App {
             let right_w = full_w - nle_w - gap;
             self.draw_pro_nle_color_dock(c, left, dock_y, nle_w, dock_total_h);
             let mix_h = (dock_total_h - gap) / 2;
-            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks);
+            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks, &track_levels);
             self.draw_pro_controls_dock(
                 c,
                 left + nle_w + gap,
@@ -368,7 +375,7 @@ impl App {
         // Dock 2: SOURCES & LAYERS
         self.draw_pro_sources_dock(c, x_sources, dock_y, w_sources, docks_h, &layers);
         // Dock 3: AUDIO MIXER (with live broadcast PPM meters)
-        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks);
+        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks, &track_levels);
         // Dock 4: TRANSITIONS, ENCODE & BROADCAST CONTROLS
         self.draw_pro_controls_dock(
             c,
@@ -511,6 +518,27 @@ impl App {
         self.btn(c, after_keys + half_rem + 6, qb + 40, rem_w - half_rem - 6, 26, "pad_instant_clip", "Instant clip", 1);
     }
 
+    fn cached_or_render_scene_frame(
+        &mut self,
+        scene_index: usize,
+        layer_sig: usize,
+    ) -> Option<crate::screen_capture::frame::Frame> {
+        let key = (scene_index, layer_sig);
+        if let Some(frame) = self.pro_scene_frame_cache.get(&key) {
+            return Some(frame.clone());
+        }
+        let rendered = crate::screen_capture::studio::recorder::render_preview_scene_snapshot(
+            &crate::screen_capture::config::EngineSettings::default(),
+            scene_index,
+        )?;
+        if self.pro_scene_frame_cache.len() >= 16 {
+            self.pro_scene_frame_cache.clear();
+        }
+        self.pro_scene_frame_cache.insert(key, rendered.clone());
+        Some(rendered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_studio_monitor(
         &mut self,
         c: &mut Canvas,
@@ -519,13 +547,16 @@ impl App {
         w: i32,
         h: i32,
         is_program: bool,
+        scene_index: usize,
         scene_name: &str,
         canvas_w: u32,
         canvas_h: u32,
+        scene_layer_count: usize,
         layers: &[(String, String, bool)],
         recording: bool,
         streaming: bool,
         tc_start: &str,
+        live_program_frame: Option<&crate::screen_capture::frame::Frame>,
     ) {
         let title = if is_program { "PROGRAM" } else { "PREVIEW" };
         let badge = if is_program {
@@ -569,8 +600,74 @@ impl App {
                 crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
             );
             presented_picture = p.picture;
+            if !presented_picture {
+                if let Some(live_frame) = live_program_frame {
+                    presented_picture = c.blit_bgra_fit(
+                        vp_x + 1,
+                        vp_y + 1,
+                        vp_w - 2,
+                        vp_h - 2,
+                        live_frame.width,
+                        live_frame.height,
+                        &live_frame.bgra,
+                    );
+                }
+            }
+            if !presented_picture {
+                // Animate real GUI standby transition if one is in flight, else render the active Program scene frame.
+                let mut standby_frame = None;
+                if let Some((from_idx, to_idx, tr_kind, dur_ms, started)) = self.pro_gui_transition.clone() {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    if elapsed < dur_ms {
+                        if let (Some(f0), Some(f1)) = (
+                            self.cached_or_render_scene_frame(from_idx, scene_layer_count),
+                            self.cached_or_render_scene_frame(to_idx, scene_layer_count),
+                        ) {
+                            standby_frame = crate::screen_capture::studio::blend_transition_frames(
+                                &f0, &f1, &tr_kind, dur_ms, elapsed,
+                            )
+                            .ok();
+                        }
+                    } else {
+                        self.pro_gui_transition = None;
+                    }
+                }
+                let frame_to_blit = standby_frame
+                    .or_else(|| self.cached_or_render_scene_frame(scene_index, scene_layer_count + layers.iter().filter(|l| l.2).count() * 17));
+                if let Some(frame) = frame_to_blit {
+                    presented_picture = c.blit_bgra_fit(
+                        vp_x + 1,
+                        vp_y + 1,
+                        vp_w - 2,
+                        vp_h - 2,
+                        frame.width,
+                        frame.height,
+                        &frame.bgra,
+                    );
+                }
+            }
+        } else {
+            // Preview Monitor: always render the real cued Preview scene frame!
+            if let Some(preview_frame) = self.cached_or_render_scene_frame(scene_index, scene_layer_count) {
+                presented_picture = c.blit_bgra_fit(
+                    vp_x + 1,
+                    vp_y + 1,
+                    vp_w - 2,
+                    vp_h - 2,
+                    preview_frame.width,
+                    preview_frame.height,
+                    &preview_frame.bgra,
+                );
+            }
         }
-        if !presented_picture {
+        if presented_picture {
+            // Overlay crisp lower-left scene & canvas tally tag over the live scene picture.
+            let tag = format!("{scene_name} · {canvas_w}×{canvas_h}");
+            let tag_w = (tag.len() as i32 * 7 + 16).min(vp_w - 12).max(80);
+            c.fill_rect(vp_x + 6, vp_y + vp_h - 24, tag_w, 18, 0x0b0f17);
+            c.stroke_rect(vp_x + 6, vp_y + vp_h - 24, tag_w, 18, LINE);
+            c.txt(vp_x + 12, vp_y + vp_h - 23, tag_w - 10, &tag, 10, true, WHITE);
+        } else {
             // Draw crisp calibrated broadcast safe-area guides (action-safe 90%, title-safe 80%)
             let ax = vp_x + vp_w / 20;
             let ay = vp_y + vp_h / 20;
@@ -582,13 +679,11 @@ impl App {
             let tw = vp_w - vp_w / 5;
             let th = vp_h - vp_h / 5;
             c.stroke_rect(tx, ty, tw, th, 0x131b27);
-            // Center crosshair
             let cx = vp_x + vp_w / 2;
             let cy = vp_y + vp_h / 2;
             c.fill_rect(cx - 8, cy, 17, 1, 0x263247);
             c.fill_rect(cx, cy - 8, 1, 17, 0x263247);
 
-            // Active scene composition preview readout
             c.center(vp_x + 12, cy - 22, vp_w - 24, 20, scene_name, 15, true, WHITE);
             let active_layers = layers.iter().filter(|l| l.2).count();
             let detail = format!(
@@ -750,6 +845,7 @@ impl App {
         self.btn(c, ix + iw - 26, fy, 26, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_pro_audio_mixer_dock(
         &mut self,
         c: &mut Canvas,
@@ -759,16 +855,24 @@ impl App {
         h: i32,
         track_count: u64,
         tracks: &[(u64, bool, f64)],
+        track_levels: &std::collections::BTreeMap<u64, (f32, f32)>,
     ) {
         let target_lufs = self.studio_settings.get_float("audio.target_lufs").unwrap_or(-23.0);
+        let (lufs_badge, lufs_col) = match track_levels.get(&1).copied() {
+            Some((lvl, _)) if lvl > 0.0001 => {
+                let db = (20.0 * lvl.log10()).clamp(-60.0, 0.0);
+                (format!("{db:+.1} LUFS"), GREEN)
+            }
+            _ => (format!("TARGET {target_lufs:.0} LUFS"), SOFT),
+        };
         let body = c.dock_pane(
             x,
             y,
             w,
             h,
             "AUDIO MIXER",
-            &format!("{:.0} LUFS", target_lufs),
-            GREEN,
+            &lufs_badge,
+            lufs_col,
         );
         let ix = x + 8;
         let iw = w - 16;
@@ -779,12 +883,13 @@ impl App {
         let pages = tracks.len().div_ceil(visible_rows).max(1);
         self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
         let start = self.pro_mixer_page * visible_rows;
-        let live_peak = self
+        let preview_peak = self
             .preview_audio
             .recent_peak
             .load(std::sync::atomic::Ordering::Relaxed) as f32
             / 32768.0;
         let any_solo = !self.pro_solo_tracks.is_empty();
+        let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
 
         for (slot, &(track_id, muted, gain_db)) in tracks
             .iter()
@@ -794,7 +899,15 @@ impl App {
         {
             let ry = body + 4 + slot as i32 * row_h;
             let solo = self.pro_solo_tracks.contains(&track_id);
-            let eff_muted = muted || (any_solo && !solo);
+            let solo_gated = any_solo
+                && if track_id == 1 {
+                    false
+                } else if any_input_solo {
+                    !solo
+                } else {
+                    true
+                };
+            let eff_muted = muted || solo_gated;
             let track_name = match track_id {
                 1 => "Master / Desktop",
                 2 => "Mic / Aux 1",
@@ -806,17 +919,20 @@ impl App {
             c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
             c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
 
-            // Real segmented broadcast PPM meter bar
-            let gain_norm = (((gain_db as f32) + 48.0) / 60.0).clamp(0.05, 0.96);
-            let sig = if eff_muted {
-                0.0
-            } else if live_peak > 0.01 {
-                (live_peak * gain_norm).clamp(0.05, 1.0)
+            // Real segmented broadcast PPM meter bar: strictly measured signal only (0.0 when idle).
+            let (lvl, pk) = if eff_muted {
+                (0.0f32, 0.0f32)
+            } else if let Some(&(ml, mp)) = track_levels.get(&track_id) {
+                (ml.clamp(0.0, 1.0), mp.clamp(0.0, 1.0))
+            } else if track_id == 1 && preview_peak > 0.0 {
+                let scale = 10.0_f32.powf((gain_db as f32) / 20.0);
+                let scaled = (preview_peak * scale).clamp(0.0, 1.0);
+                (scaled, scaled)
             } else {
-                (gain_norm * if self.capture.is_some() { 0.78 } else { 0.34 }).clamp(0.04, 0.94)
+                (0.0f32, 0.0f32)
             };
             let meter_w = (iw - 116).max(60);
-            c.meter_h(ix, ry + 17, meter_w, 18, sig, (sig + 0.08).min(1.0), eff_muted);
+            c.meter_h(ix, ry + 17, meter_w, 18, lvl, pk, eff_muted);
 
             // Precision dB steppers + Mute / Solo controls (>= 24x24)
             let bx = ix + meter_w + 4;
@@ -947,6 +1063,14 @@ impl App {
         );
         self.btn(c, ix + bw + 8, ty + step, bw, bh, "cs_clip", "Save Replay Clip", 0);
 
+        let vcam_os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+        let vcam_label = if !vcam {
+            "Virtual Camera"
+        } else if vcam_os_dev.is_some() {
+            "VCam: V4L2 Live"
+        } else {
+            "VCam: Internal"
+        };
         self.btn(
             c,
             ix,
@@ -954,7 +1078,7 @@ impl App {
             bw,
             bh,
             "pro:vcam_toggle",
-            if vcam { "Virtual Cam: On" } else { "Virtual Camera" },
+            vcam_label,
             if vcam { 2 } else { 0 },
         );
         self.btn(c, ix + bw + 8, ty + step * 2, bw, bh, "cfg:open_broadcast", "All Studio Settings", 0);
@@ -971,7 +1095,7 @@ impl App {
         let primaries = self.studio_settings.get_text("nle.color_primaries").unwrap_or_else(|_| "bt709".into());
         let transfer = self.studio_settings.get_text("nle.transfer_function").unwrap_or_else(|_| "bt709".into());
         let proxy_on = self.studio_settings.get_bool("nle.proxy_enabled").unwrap_or(false);
-        let proxy_codec = self.studio_settings.get_text("nle.proxy_codec").unwrap_or_else(|_| "prores_proxy".into());
+        let proxy_codec = self.studio_settings.get_text("nle.proxy_codec").unwrap_or_else(|_| "h264_intra".into());
         let interchange = self.studio_settings.get_text("nle.interchange_format").unwrap_or_else(|_| "edl_cmx3600".into());
         let audio_codec = self.studio_settings.get_text("nle.audio_codec").unwrap_or_else(|_| "pcm_s24le".into());
         let chapters = self.studio_settings.get_bool("nle.chapter_markers").unwrap_or(true);
@@ -1073,9 +1197,8 @@ impl App {
             half,
             26,
             &[
-                ("pro:set:nle.proxy_codec:prores_proxy", "ProRes Proxy", proxy_codec == "prores_proxy"),
-                ("pro:set:nle.proxy_codec:dnxhr_lb", "DNxHR LB", proxy_codec == "dnxhr_lb"),
                 ("pro:set:nle.proxy_codec:h264_intra", "H.264 Intra", proxy_codec == "h264_intra"),
+                ("pro:set:nle.proxy_codec:hevc_intra", "HEVC Intra", proxy_codec == "hevc_intra"),
             ],
         );
         let b3 = (half - 8) / 3;
@@ -1132,6 +1255,7 @@ impl App {
             if let Err(e) = self.studio_settings.set_user("output.container", val) {
                 return Some(Err(e.to_string()));
             }
+            self.edit.extra.capture_container = container.to_owned();
             if let Err(e) = crate::engine_cli::save_runtime_settings(&self.studio_settings) {
                 return Some(Err(e));
             }
@@ -1140,7 +1264,7 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("pro:set:") {
             if let Some((setting_key, raw_val)) = rest.split_once(':') {
-                let res = self.apply_live_config_setting(setting_key, raw_val);
+                let res = self.apply_studio_json_setting(setting_key, raw_val);
                 return Some(res);
             }
             return Some(Err("Malformed studio setting action".into()));
@@ -1159,6 +1283,7 @@ impl App {
         }
         if let Some(idx_str) = key.strip_prefix("pro:layer_vis:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
+                self.pro_scene_frame_cache.clear();
                 return Some(self.mcp.studio_toggle_layer_visible(idx).map(|on| {
                     self.status = format!("Layer {} is now {}.", idx + 1, if on { "visible" } else { "hidden" });
                 }));
@@ -1174,11 +1299,14 @@ impl App {
         }
         if let Some(track_str) = key.strip_prefix("pro:solo:") {
             if let Ok(track) = track_str.parse::<u64>() {
-                if !self.pro_solo_tracks.remove(&track) {
-                    self.pro_solo_tracks.insert(track);
-                }
-                self.status = format!("Audio track {track} solo updated.");
-                return Some(Ok(()));
+                return Some(self.mcp.studio_audio_solo(track, None).map(|v| {
+                    let s = v["solo"].as_bool().unwrap_or(false);
+                    self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
+                    self.status = format!(
+                        "Audio track {track} solo {} in live mixer.",
+                        if s { "enabled" } else { "disabled" }
+                    );
+                }));
             }
         }
         if let Some(track_str) = key.strip_prefix("pro:gain_up:") {
@@ -1216,19 +1344,44 @@ impl App {
         match key {
             "pro:studio_mode" => {
                 let next = !self.pro_studio_mode_enabled();
-                Some(self.apply_live_config_setting("studio.studio_mode", if next { "true" } else { "false" }))
+                Some(self.apply_studio_json_setting("studio.studio_mode", if next { "true" } else { "false" }))
             }
             "pro:transition_exec" => {
-                let target = self.pro_preview_scene.to_string();
+                let (_, prev_active, _) = self.mcp.studio_scenes_snapshot();
+                let target_idx = self.pro_preview_scene;
+                let target = target_idx.to_string();
                 let tr = self.capture_studio.transition().label();
-                Some(self.mcp.studio_scene_switch(&target).map(|v| {
-                    let name = v["name"].as_str().unwrap_or("Scene");
-                    self.status = format!("Transitioned ({tr}) -> Program: {name}.");
-                }))
+                let dur_ms = self
+                    .studio_settings
+                    .get_int("video.transition_duration_ms")
+                    .unwrap_or(300)
+                    .max(0) as u64;
+                Some(
+                    self.mcp
+                        .studio_scene_transition(&target, Some(tr), Some(dur_ms))
+                        .map(|v| {
+                            let name = v["name"].as_str().unwrap_or("Scene");
+                            if tr != "cut" && dur_ms > 0 && prev_active != target_idx {
+                                self.pro_gui_transition = Some((
+                                    prev_active,
+                                    target_idx,
+                                    tr.to_owned(),
+                                    dur_ms,
+                                    std::time::Instant::now(),
+                                ));
+                            } else {
+                                self.pro_gui_transition = None;
+                            }
+                            self.status = format!(
+                                "Transitioned ({tr}, {dur_ms} ms) -> Program: {name}."
+                            );
+                        }),
+                )
             }
             "pro:scene_add" => {
                 let (scenes, _, _) = self.mcp.studio_scenes_snapshot();
                 let name = format!("Scene_{}", scenes.len() + 1);
+                self.pro_scene_frame_cache.clear();
                 Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
                     self.pro_preview_scene = scenes.len();
                     self.status = format!("Created studio scene '{name}'.");
@@ -1255,7 +1408,7 @@ impl App {
                     .studio_settings
                     .get_bool("output.replay_buffer_enabled")
                     .unwrap_or(true);
-                Some(self.apply_live_config_setting(
+                Some(self.apply_studio_json_setting(
                     "output.replay_buffer_enabled",
                     if next { "true" } else { "false" },
                 ))
@@ -1265,10 +1418,21 @@ impl App {
                     .studio_settings
                     .get_bool("output.virtual_camera_enabled")
                     .unwrap_or(false);
-                Some(self.apply_live_config_setting(
+                let os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+                let res = self.apply_studio_json_setting(
                     "output.virtual_camera_enabled",
                     if next { "true" } else { "false" },
-                ))
+                );
+                if res.is_ok() {
+                    self.status = if !next {
+                        "Virtual camera disabled.".into()
+                    } else if let Some(dev) = os_dev {
+                        format!("Virtual camera enabled on OS loopback {}.", dev.display())
+                    } else {
+                        "Virtual camera internal frame ring armed (no OS v4l2loopback kernel device detected).".into()
+                    };
+                }
+                Some(res)
             }
             "pro:export" => Some(self.mcp.studio_export_bundle().map(|v| {
                 let path = v["exported"].as_str().unwrap_or("studio-export.json");

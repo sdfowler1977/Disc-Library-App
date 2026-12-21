@@ -388,10 +388,10 @@ impl ExtraSettings {
                 "adv.capture_lookahead" => self.capture_lookahead = v.to_owned(),
                 "adv.capture_timing" => self.capture_timing = v.to_owned(),
                 "adv.capture_container" => {
-                    self.capture_container = if v.eq_ignore_ascii_case("wmv")
-                        || v.eq_ignore_ascii_case("mp4")
-                    {
+                    self.capture_container = if v.eq_ignore_ascii_case("wmv") {
                         "mp4".to_owned()
+                    } else if let Some(c) = disc_library::settings_registry::normalize_recording_container(v) {
+                        c.to_owned()
                     } else {
                         v.to_owned()
                     }
@@ -507,13 +507,12 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_lookahead", &self.capture_lookahead);
         push_str(&mut out, "adv.capture_timing", &self.capture_timing);
         let held_container = self.capture_container.trim();
-        let container = if held_container.eq_ignore_ascii_case("wmv")
-            || held_container.eq_ignore_ascii_case("mp4")
-        {
-            "mp4"
+        let norm_container = if held_container.eq_ignore_ascii_case("wmv") {
+            Some("mp4")
         } else {
-            self.capture_container.as_str()
+            disc_library::settings_registry::normalize_recording_container(held_container)
         };
+        let container = norm_container.unwrap_or(self.capture_container.as_str());
         push_str(&mut out, "adv.capture_container", container);
         push_str(&mut out, "adv.capture_audio_tracks", &self.capture_audio_tracks);
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
@@ -533,11 +532,13 @@ fn cli_store() -> &'static Mutex<BTreeMap<String, (String, String)>> {
 }
 
 pub fn set_cli_override(key: &str, flag: &str, value: &str) {
-    if key == "capture_container" && !value.trim().eq_ignore_ascii_case("mp4") {
-        return;
-    }
+    let owned_norm;
     let value = if key == "capture_container" {
-        "mp4"
+        let Some(c) = disc_library::settings_registry::normalize_recording_container(value) else {
+            return;
+        };
+        owned_norm = c.to_owned();
+        owned_norm.as_str()
     } else {
         value
     };

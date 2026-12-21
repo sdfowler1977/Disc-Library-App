@@ -581,9 +581,9 @@ fn validate_encode_choices(
             "The {mode} timing must be cfr or vfr, not {timing:?}"
         ));
     }
-    if container != "mp4" {
+    if crate::container_recording::RecordingContainer::parse(container).is_none() {
         return Err(format!(
-            "The {mode} container must be mp4, not {container:?}"
+            "The {mode} container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
         ));
     }
     Ok(())
@@ -725,7 +725,11 @@ mod tests {
         assert!(s.validate().is_err());
         s.studio.timing = "vfr".into();
         assert!(s.validate().is_ok());
-        s.studio.container = "mkv".into();
+        for valid_c in ["mp4", "hybrid_mp4", "fmp4", "mkv", "mov", "ts", "flv"] {
+            s.studio.container = valid_c.into();
+            assert!(s.validate().is_ok(), "{valid_c} must validate");
+        }
+        s.studio.container = "avi".into();
         assert!(s.validate().is_err());
         s.studio.container = "wmv".into();
         assert!(s.validate().is_err());
