@@ -1352,6 +1352,16 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             1,
         ),
         descriptor(
+            "replay.retention_seconds",
+            "Replay window (seconds)",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(30),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
             "replay.budget_bytes",
             "Replay memory budget",
             ValueType::Int,
@@ -1615,6 +1625,11 @@ impl SettingsRegistry {
     pub fn clear_user_override(&mut self, key: &str) {
         if key != MODE_KEY {
             self.overrides.remove(key);
+            if key == "replay.retention_seconds" {
+                self.overrides.remove("replay.retention_ms");
+            } else if key == "replay.retention_ms" {
+                self.overrides.remove("replay.retention_seconds");
+            }
         }
     }
 
@@ -1832,6 +1847,23 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
                 mode: owner,
             });
+        }
+        if key == "replay.retention_seconds" {
+            let secs = value.as_int().unwrap_or(0);
+            let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "replay retention overflows milliseconds".into(),
+            })?;
+            self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
+            self.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+            return Ok(());
+        }
+        if key == "replay.retention_ms" {
+            let ms = value.as_int().unwrap_or(0);
+            let secs = ((ms - 1) / 1000) + 1;
+            self.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+            self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
+            return Ok(());
         }
         self.write_layer(key, value, origin);
         Ok(())
@@ -2140,6 +2172,31 @@ impl SettingsRegistry {
                 let parsed = SettingValue::from_json(value, descriptor.kind)?;
                 registry.check_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
+            }
+            if values.contains_key("replay.retention_seconds")
+                && !values.contains_key("replay.retention_ms")
+            {
+                if let Some(secs) = values
+                    .get("replay.retention_seconds")
+                    .and_then(Value::as_i64)
+                {
+                    let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
+                        key: "replay.retention_seconds".to_owned(),
+                        reason: "replay retention overflows milliseconds".into(),
+                    })?;
+                    registry.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+                }
+            } else if values.contains_key("replay.retention_ms")
+                && !values.contains_key("replay.retention_seconds")
+            {
+                if let Some(ms) = values.get("replay.retention_ms").and_then(Value::as_i64) {
+                    let secs = ((ms - 1) / 1000) + 1;
+                    registry.write_layer(
+                        "replay.retention_seconds",
+                        SettingValue::Int(secs),
+                        origin,
+                    );
+                }
             }
         }
 

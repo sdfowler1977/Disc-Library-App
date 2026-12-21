@@ -228,12 +228,22 @@ impl StudioSession {
         let mut session = Self::new(settings, scenes)?;
         if let Ok(reg) = crate::engine_cli::runtime_settings() {
             let proc = StudioVideoProcessing::from_registry(&reg);
+            let key_interval_secs = reg
+                .get_int("output.keyframe_interval_sec")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(KEY_INTERVAL_SECONDS);
             if let Some((ow, oh)) = proc.output_size {
                 if let Ok(enc) = EncoderConfig::from_settings(&settings.studio, ow, oh) {
-                    if let Ok(pkt) = Packetizer::new(enc, KEY_INTERVAL_SECONDS) {
+                    if let Ok(pkt) = Packetizer::new(enc, key_interval_secs) {
                         session.encoder = enc;
                         session.packetizer = pkt;
                     }
+                }
+            } else if key_interval_secs != KEY_INTERVAL_SECONDS {
+                if let Ok(pkt) = Packetizer::new(session.encoder, key_interval_secs) {
+                    session.packetizer = pkt;
                 }
             }
             session.video_processing = proc;

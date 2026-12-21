@@ -1153,12 +1153,29 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
 /// request about that file. A recording that already holds no fragment is
 /// reported as not recovered: `recover` leaves it exactly as it is.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    let requested = input
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| "crash_safe_recover requires a path".to_owned())?;
+    let map = input
+        .as_object()
+        .ok_or_else(|| "crash_safe_recover: expected a JSON object".to_owned())?;
+    for key in map.keys() {
+        if key != "path" {
+            return Err(format!("crash_safe_recover: unknown field {key:?}"));
+        }
+    }
+    let requested = match map.get("path") {
+        None | Some(Value::Null) => {
+            return Err("crash_safe_recover requires a path".to_owned());
+        }
+        Some(Value::String(path)) => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err("crash_safe_recover requires a path".to_owned());
+            }
+            trimmed
+        }
+        Some(_) => {
+            return Err("crash_safe_recover: path must be text".to_owned());
+        }
+    };
     let path = Path::new(requested);
     let metadata = std::fs::metadata(path)
         .map_err(|e| format!("crash_safe_recover: {}: {e}", path.display()))?;
@@ -2615,6 +2632,16 @@ mod tests {
 
         let missing = dir.join("missing.mp4");
         assert!(operation(&json!({"path": missing.to_string_lossy()})).is_err());
+
+        // Unknown fields and non-string path types are rejected cleanly.
+        let unknown = operation(&json!({"path": notes.to_string_lossy(), "bogus": 1}))
+            .expect_err("unknown fields must fail");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+        let unknown_only = operation(&json!({"bogus": 1}))
+            .expect_err("unknown field without path must fail");
+        assert!(unknown_only.contains("unknown field"), "{unknown_only}");
+        assert!(operation(&json!({"path": 42})).is_err());
+        assert!(operation(&json!("not-an-object")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
