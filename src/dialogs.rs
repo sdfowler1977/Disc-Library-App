@@ -535,10 +535,36 @@ impl App {
             }
             return;
         }
+        if self.page == Page::Capture && self.cap_editing == "pad_clip_window" {
+            for ch in s.chars() {
+                if ch == '\u{8}' {
+                    self.pad_clip_window_buf.pop();
+                    continue;
+                }
+                if ch.is_control() {
+                    continue;
+                }
+                if ch.is_ascii_digit() {
+                    self.pad_clip_window_buf.push(ch);
+                    if let Some(secs) = self
+                        .pad_clip_window_buf
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                    {
+                        match self.stream_deck.set_clip_window(secs) {
+                            Ok(()) => self.persist_capture_studio_widgets(),
+                            Err(e) => self.status = format!("Macro pad error: {e}"),
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if self.page == Page::Capture && self.capture.is_none() {
-            // The Capture Studio's two text controls carry digits and write each
-            // parsed value straight through to the widget state, so the buffer is
-            // only the in-flight text and the state holds the committed number.
+            // The Capture Studio's two text controls carry digits with no artificial
+            // digit cap and write each parsed value straight through to the widget
+            // state, the live capture engine settings, and the persisted store.
             if self.cap_editing == "cs_frame_rate" || self.cap_editing == "cs_bitrate" {
                 let is_rate = self.cap_editing == "cs_frame_rate";
                 for ch in s.chars() {
@@ -554,7 +580,7 @@ impl App {
                         continue;
                     }
                     if is_rate {
-                        if ch.is_ascii_digit() && self.cs_frame_rate_buf.len() < 120 {
+                        if ch.is_ascii_digit() {
                             self.cs_frame_rate_buf.push(ch);
                             let rate = self
                                 .cs_frame_rate_buf
@@ -562,12 +588,19 @@ impl App {
                                 .ok()
                                 .filter(|&r| r > 0);
                             if let Some(rate) = rate {
-                                if let Err(e) = self.capture_studio.set_frame_rate(rate) {
-                                    self.status = format!("Capture error: {e}");
+                                match self.capture_studio.set_frame_rate(rate) {
+                                    Ok(()) => {
+                                        self.edit.extra.capture_fps = rate.to_string();
+                                        let _ = self
+                                            .mcp
+                                            .studio_apply_widget_settings(&self.capture_studio);
+                                        self.persist_capture_studio_widgets();
+                                    }
+                                    Err(e) => self.status = format!("Capture error: {e}"),
                                 }
                             }
                         }
-                    } else if ch.is_ascii_digit() && self.cs_bitrate_buf.len() < 120 {
+                    } else if ch.is_ascii_digit() {
                         self.cs_bitrate_buf.push(ch);
                         let kbps = self
                             .cs_bitrate_buf
@@ -575,8 +608,15 @@ impl App {
                             .ok()
                             .filter(|&k| k > 0);
                         if let Some(kbps) = kbps {
-                            if let Err(e) = self.capture_studio.set_bitrate_kbps(kbps) {
-                                self.status = format!("Capture error: {e}");
+                            match self.capture_studio.set_bitrate_kbps(kbps) {
+                                Ok(()) => {
+                                    self.edit.extra.capture_video_bitrate_kbps = kbps.to_string();
+                                    let _ = self
+                                        .mcp
+                                        .studio_apply_widget_settings(&self.capture_studio);
+                                    self.persist_capture_studio_widgets();
+                                }
+                                Err(e) => self.status = format!("Capture error: {e}"),
                             }
                         }
                     }
@@ -598,7 +638,7 @@ impl App {
             for ch in s.chars() {
                 if ch == '\u{8}' {
                     field.pop();
-                } else if !ch.is_control() && field.len() < 120 {
+                } else if !ch.is_control() {
                     field.push(ch);
                 }
             }
@@ -780,6 +820,24 @@ impl App {
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
                 }
+                self.cap_src_page = 0;
+                if self.capture.is_none() {
+                    match crate::engine_cli::load_capture_studio_widgets() {
+                        Ok((studio, mut pad)) => {
+                            pad.sync_playbooks(&self.mcp.studio_playbooks());
+                            self.cs_frame_rate_buf = studio.frame_rate().to_string();
+                            self.cs_bitrate_buf = studio.bitrate_kbps().to_string();
+                            self.pad_clip_window_buf = pad.clip_window_seconds().to_string();
+                            self.capture_studio = studio;
+                            self.stream_deck = pad;
+                        }
+                        Err(e) => {
+                            self.status = format!("Widget state error: {e}");
+                        }
+                    }
+                } else {
+                    self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
+                }
                 self.page = Page::Capture;
             }
             "capmode:basic" => {
@@ -827,6 +885,16 @@ impl App {
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
                 }
+                self.cap_src_page = 0;
+            }
+            "cap_src_prev" => {
+                self.cap_src_page = self.cap_src_page.saturating_sub(1);
+            }
+            "cap_src_next" => {
+                let pages = self.cap_sources.len().div_ceil(4).max(1);
+                if self.cap_src_page + 1 < pages {
+                    self.cap_src_page += 1;
+                }
             }
             "cap_cat:movie" => {
                 self.cap_is_tv = false;
@@ -844,66 +912,16 @@ impl App {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
             }
             "capture_toggle" => {
-                if let Some(handle) = self.capture.take() {
-                    let finished = match handle {
-                        crate::capture::ActiveCapture::Window(handle) => {
-                            handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
-                        }
-                        crate::capture::ActiveCapture::Engine(handle) => {
-                            handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
-                        }
-                    };
-                    match finished {
-                        Ok((output, frames, duration_ms, backend)) => {
-                            let title = {
-                                let t = self.cap_title.trim();
-                                if t.is_empty() { "Stream Capture".to_string() } else { t.to_string() }
-                            };
-                            let mut j = Job::new(output.clone(), None);
-                            j.name = title;
-                            j.phase = "Saved".into();
-                            j.pct = 1.0;
-                            j.saved = output.clone();
-                            j.note = format!(
-                                "Stream capture ({} frames, {:.1}s, {})",
-                                frames,
-                                duration_ms as f64 / 1000.0,
-                                backend
-                            );
-                            let _ = j.persist();
-                            self.jobs.insert(0, j);
-                            self.status = format!(
-                                "Saved capture {} ({} frames, {:.1}s)",
-                                output.display(),
-                                frames,
-                                duration_ms as f64 / 1000.0
-                            );
-                        }
-                        Err(e) => {
-                            self.status = format!("Capture error: {e}");
-                        }
-                    }
+                if self.capture.is_some() {
+                    self.stop_real_capture();
                 } else {
-                    // A new capture starts its own replay window: the rings are
-                    // fed from the first picture of this capture.
-                    self.cs_ring_frames = 0;
-                    let out_dir = if !self.cfg.dest.is_empty() {
-                        let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
-                        if self.cap_is_tv { lib.tv } else { lib.movies }
-                    } else {
-                        home()
-                    };
+                    let out_dir = self.capture_output_dir();
                     fs::create_dir_all(&out_dir).msg()?;
-                    let raw_title = self.cap_title.trim();
-                    let safe_title = clean(if raw_title.is_empty() { "Stream Capture" } else { raw_title });
-                    let base_name = if safe_title.is_empty() { "Stream Capture".to_string() } else { safe_title };
+                    let base_name = self.capture_base_name();
                     match self.cap_mode {
                         crate::capture::CaptureMode::Window => {
-                            // The recording runs on the resolved runtime
-                            // settings: the GUI's choices promoted over the
-                            // persisted settings, then the command line and
-                            // the environment over those - all uncapped.
-                            let mut settings = crate::screen_capture::config::EngineSettings::load();
+                            let mut settings = capture_engine_settings();
+                            self.apply_capture_studio_to_engine_settings(&mut settings)?;
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
                             crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
@@ -924,10 +942,6 @@ impl App {
                                     label: "Primary Display".into(),
                                     hwnd: 0,
                                 });
-                            let mut settings = capture_engine_settings();
-                            crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
-                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
-                            crate::screen_capture::settings::apply_overrides(&mut settings);
                             let video = crate::screen_capture::settings::video_settings(
                                 &settings,
                                 crate::screen_capture::engine::EngineMode::Basic,
@@ -948,31 +962,18 @@ impl App {
                                 cfr,
                             )?;
                             self.capture = Some(crate::capture::ActiveCapture::Window(handle));
+                            if !self.capture_studio.recording() {
+                                let _ = self.capture_studio.start_recording();
+                            }
+                            crate::dazzle_capture_studio_widgets::sync_tallies(
+                                &self.capture_studio,
+                                &mut self.stream_deck,
+                            );
                             self.status = format!("Capturing {} [{}]...", src.label, src.id);
                         }
                         mode => {
                             let engine_mode = mode.engine_mode().ok_or("This capture mode has no engine mode")?;
-                            let rows = crate::overrides::load_capture_rows();
-                            let mut settings = capture_engine_settings_from(&rows);
-                            let _ = crate::overrides::save_capture_rows(&rows);
-                            crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
-                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
-                            crate::screen_capture::settings::apply_overrides(&mut settings);
-                            let (replay, control) = self.mcp.capture_bindings()?;
-                            let handle = crate::screen_capture::engine::start_capture_with_replay(
-                                engine_mode,
-                                &settings,
-                                &out_dir,
-                                &base_name,
-                                Some(replay),
-                                Some(control),
-                            )?;
-                            self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
-                            self.status = format!(
-                                "{} capture running. Studio settings: {}",
-                                mode.label(),
-                                home().join("settings").display()
-                            );
+                            self.start_real_engine_capture(engine_mode, mode.label())?;
                         }
                     }
                 }
@@ -984,9 +985,10 @@ impl App {
                     }
                 }
             }
-            // The Capture Studio widget: every control drives the live widget
-            // state, so the workspace is the product's binding to it.
-            "cs_mode" => {
+            // The Capture Studio and Macro Pad widgets: every control drives the
+            // real engine settings, live capture/stream/replay/playbook paths,
+            // and persisted state.
+            "cs_mode" | "pad_mode" => {
                 let next = match self.capture_studio.mode() {
                     crate::dazzle_capture_studio_widgets::ProductMode::Basic => {
                         crate::dazzle_capture_studio_widgets::ProductMode::Professional
@@ -997,28 +999,25 @@ impl App {
                 };
                 self.capture_studio.set_mode(next);
                 self.stream_deck.set_mode(next);
-                self.status = format!("The capture studio switched to {} mode.", next.label());
+                let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
+                self.persist_capture_studio_widgets();
+                self.status = format!("Capture studio and macro pad switched to {} mode.", next.label());
             }
             "cs_src_prev" => {
                 match self.capture_studio.select_previous_source() {
-                    Ok(()) => self.status = format!(
-                        "Capture source: {}.",
-                        self.capture_studio.selected_source().name
-                    ),
+                    Ok(()) => self.sync_selected_widget_source(),
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
             "cs_src_next" => {
                 match self.capture_studio.select_next_source() {
-                    Ok(()) => self.status = format!(
-                        "Capture source: {}.",
-                        self.capture_studio.selected_source().name
-                    ),
+                    Ok(()) => self.sync_selected_widget_source(),
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
             "cs_rescan" => {
-                let discovered: Vec<crate::dazzle_capture_studio_widgets::SourceEntry> = self
+                self.cap_sources = crate::capture::list_sources();
+                let mut discovered: Vec<crate::dazzle_capture_studio_widgets::SourceEntry> = self
                     .cap_sources
                     .iter()
                     .map(|source| crate::dazzle_capture_studio_widgets::SourceEntry {
@@ -1029,15 +1028,21 @@ impl App {
                         name: source.label.clone(),
                     })
                     .collect();
+                if !discovered.iter().any(|s| s.kind == crate::dazzle_capture_studio_widgets::SourceKind::Color) {
+                    discovered.push(crate::dazzle_capture_studio_widgets::SourceEntry {
+                        kind: crate::dazzle_capture_studio_widgets::SourceKind::Color,
+                        name: "Color".into(),
+                    });
+                }
                 match self.capture_studio.rescan_sources(discovered) {
                     Ok(()) => {
-                        // Keep the studio on the source the capture workspace holds.
                         let count = self.capture_studio.source_count();
-                        if count > 0 {
+                        if count > 0 && self.capture_studio.mode() == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
                             let _ = self
                                 .capture_studio
                                 .select_source(self.cap_idx.min(count - 1));
                         }
+                        self.sync_selected_widget_source();
                         self.status =
                             "The capture sources were rescanned from the live inputs.".into();
                     }
@@ -1047,85 +1052,65 @@ impl App {
             "cs_cfr" => {
                 let on = !self.capture_studio.constant_frame_rate();
                 match self.capture_studio.set_constant_frame_rate(on) {
-                    Ok(()) => self.status = format!(
-                        "Constant frame rate is {}.",
-                        if on { "on" } else { "off" }
-                    ),
+                    Ok(()) => {
+                        self.edit.extra.capture_timing = if on { "cfr" } else { "vfr" }.into();
+                        let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
+                        self.persist_capture_studio_widgets();
+                        self.status = format!(
+                            "Constant frame rate is {}.",
+                            if on { "on" } else { "off" }
+                        );
+                    }
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
             "cs_multi" => {
                 let on = !self.capture_studio.multi_track_audio();
                 match self.capture_studio.set_multi_track_audio(on) {
-                    Ok(()) => self.status = format!(
-                        "Multi-track audio is {}.",
-                        if on { "on" } else { "off" }
-                    ),
+                    Ok(()) => {
+                        self.edit.extra.capture_audio_tracks = if on {
+                            "aac:48000:2:16:192;aac:48000:2:16:192"
+                        } else {
+                            "aac:48000:2:16:192"
+                        }
+                        .into();
+                        let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
+                        self.persist_capture_studio_widgets();
+                        self.status = format!(
+                            "Multi-track audio is {}.",
+                            if on { "on" } else { "off" }
+                        );
+                    }
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
             "cs_record" => {
-                if self.capture_studio.recording() {
-                    match self.capture_studio.stop_recording() {
-                        Ok(receipt) => self.status = format!(
-                            "Recording stopped — {} at {} fps, {}.",
-                            receipt.source, receipt.frame_rate, receipt.codec.label()
-                        ),
-                        Err(e) => self.status = format!("Capture error: {e}"),
-                    }
-                } else {
-                    match self.capture_studio.start_recording() {
-                        Ok(()) => self.status = "Recording.".into(),
-                        Err(e) => self.status = format!("Capture error: {e}"),
-                    }
+                if self.capture.is_some() || self.capture_studio.recording() {
+                    self.stop_real_capture();
+                } else if let Err(e) = self.start_real_studio_capture() {
+                    self.status = format!("Capture error: {e}");
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
-                    &self.capture_studio,
-                    &mut self.stream_deck,
-                );
             }
             "cs_stream" => {
-                if self.capture_studio.streaming() {
-                    match self.capture_studio.stop_streaming() {
-                        Ok(receipt) => self.status = format!(
-                            "Stream stopped — {} at {} fps, {}.",
-                            receipt.source, receipt.frame_rate, receipt.codec.label()
-                        ),
-                        Err(e) => self.status = format!("Capture error: {e}"),
-                    }
+                if self.mcp.studio_streaming() || self.capture_studio.streaming() {
+                    self.stop_real_stream();
                 } else {
-                    match self.capture_studio.start_streaming() {
-                        Ok(()) => self.status = "Streaming.".into(),
-                        Err(e) => self.status = format!("Capture error: {e}"),
-                    }
+                    self.start_real_stream();
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
-                    &self.capture_studio,
-                    &mut self.stream_deck,
-                );
             }
             "cs_clip" => {
-                match self
-                    .capture_studio
-                    .save_replay_clip(crate::dazzle_capture_studio_widgets::REPLAY_WINDOW_DEFAULT_SECONDS)
-                {
-                    Ok(receipt) => self.status = if receipt.empty {
-                        "The replay window was empty; an empty clip was saved.".into()
-                    } else {
-                        format!(
-                            "Replay clip saved — {} packets, {} bytes.",
-                            receipt.packet_count, receipt.byte_count
-                        )
-                    },
-                    Err(e) => self.status = format!("Capture error: {e}"),
-                }
+                let window = self.stream_deck.clip_window_seconds();
+                self.save_real_replay_clip(window);
             }
             k if k.starts_with("cs_codec:") => {
                 let name = &k["cs_codec:".len()..];
                 match crate::dazzle_capture_studio_widgets::VideoCodec::parse(name) {
                     Some(codec) => match self.capture_studio.set_codec(codec) {
                         Ok(()) => {
-                            self.status = format!("The capture is encoded with {}.", codec.label())
+                            self.edit.extra.capture_codec = codec.label().into();
+                            let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
+                            self.persist_capture_studio_widgets();
+                            self.status = format!("The capture is encoded with {}.", codec.label());
                         }
                         Err(e) => self.status = format!("Capture error: {e}"),
                     },
@@ -1139,7 +1124,9 @@ impl App {
                 match crate::dazzle_capture_studio_widgets::SceneTransition::parse(name) {
                     Some(transition) => match self.capture_studio.set_transition(transition) {
                         Ok(()) => {
-                            self.status = format!("Scenes switch with {}.", transition.label())
+                            let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
+                            self.persist_capture_studio_widgets();
+                            self.status = format!("Scenes switch with {}.", transition.label());
                         }
                         Err(e) => self.status = format!("Capture error: {e}"),
                     },
@@ -1149,23 +1136,158 @@ impl App {
                     }
                 }
             }
+            "pad_page_prev" => {
+                self.pad_key_page = self.pad_key_page.saturating_sub(1);
+            }
+            "pad_page_next" => {
+                self.pad_key_page = self.pad_key_page.saturating_add(1);
+            }
+            "pad_sel_prev" => {
+                let count = self.stream_deck.key_count().max(1);
+                self.pad_selected_key = (self.pad_selected_key + count - 1) % count;
+            }
+            "pad_sel_next" => {
+                let count = self.stream_deck.key_count().max(1);
+                self.pad_selected_key = (self.pad_selected_key + 1) % count;
+            }
+            "pad_cmd_prev" => {
+                let count = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS.len();
+                self.pad_cmd_idx = (self.pad_cmd_idx + count - 1) % count;
+            }
+            "pad_cmd_next" => {
+                let count = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS.len();
+                self.pad_cmd_idx = (self.pad_cmd_idx + 1) % count;
+            }
+            "pad_assign" => {
+                let count = self.stream_deck.key_count();
+                if count == 0 {
+                    self.status = "Macro pad holds no keys.".into();
+                } else {
+                    let index = self.pad_selected_key.min(count - 1);
+                    let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+                    let cmd = cmds[self.pad_cmd_idx % cmds.len()];
+                    let label = Self::pad_command_label(cmd);
+                    match self.stream_deck.assign(index, label, cmd) {
+                        Ok(()) => {
+                            crate::dazzle_capture_studio_widgets::sync_tallies(
+                                &self.capture_studio,
+                                &mut self.stream_deck,
+                            );
+                            self.persist_capture_studio_widgets();
+                            self.status = format!(
+                                "Assigned Key {} ({label}) to {cmd}.",
+                                index + 1
+                            );
+                        }
+                        Err(e) => self.status = format!("Macro pad error: {e}"),
+                    }
+                }
+            }
+            "pad_pb_prev" | "pad_pb_next" => {
+                self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
+                let list: Vec<String> = self.stream_deck.playbooks().to_vec();
+                if list.is_empty() {
+                    self.status = "No playbooks found in capture-playbooks.".into();
+                } else {
+                    let current = self
+                        .stream_deck
+                        .selected_playbook()
+                        .and_then(|name| list.iter().position(|entry| entry == name))
+                        .unwrap_or(0);
+                    let next = if key == "pad_pb_prev" {
+                        (current + list.len() - 1) % list.len()
+                    } else {
+                        (current + 1) % list.len()
+                    };
+                    let chosen = list[next].clone();
+                    match self.stream_deck.select_playbook(&chosen) {
+                        Ok(()) => {
+                            self.persist_capture_studio_widgets();
+                            self.status = format!("Selected playbook: {chosen}.");
+                        }
+                        Err(e) => self.status = format!("Macro pad error: {e}"),
+                    }
+                }
+            }
+            "pad_run_playbook" => {
+                self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
+                match self.stream_deck.run_command("run_playbook", None) {
+                    Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookRun {
+                        receipt,
+                    }) => {
+                        self.run_real_playbook(&receipt.name);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.status = format!("Macro pad error: {e}"),
+                }
+            }
+            "pad_clip_less" => {
+                let current = self.stream_deck.clip_window_seconds();
+                let step = if current <= 10 { 1 } else { 5 };
+                let next = current.saturating_sub(step).max(1);
+                match self.stream_deck.set_clip_window(next) {
+                    Ok(()) => {
+                        self.pad_clip_window_buf = next.to_string();
+                        self.persist_capture_studio_widgets();
+                        self.status = format!("Clip window set to {next} s.");
+                    }
+                    Err(e) => self.status = format!("Macro pad error: {e}"),
+                }
+            }
+            "pad_clip_more" => {
+                let current = self.stream_deck.clip_window_seconds();
+                let step = if current < 10 { 1 } else { 5 };
+                let next = current.saturating_add(step);
+                match self.stream_deck.set_clip_window(next) {
+                    Ok(()) => {
+                        self.pad_clip_window_buf = next.to_string();
+                        self.persist_capture_studio_widgets();
+                        self.status = format!("Clip window set to {next} s.");
+                    }
+                    Err(e) => self.status = format!("Macro pad error: {e}"),
+                }
+            }
+            "pad_instant_clip" => {
+                let window = self.stream_deck.clip_window_seconds();
+                self.save_real_replay_clip(window);
+            }
             k if k.starts_with("pad_key:") => {
                 match k["pad_key:".len()..].parse::<usize>() {
-                    Ok(index) => match self.stream_deck.press(index) {
-                        Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::CommandForwarded {
-                            command,
-                        }) => {
-                            // The pad forwarded the command to the studio; the
-                            // studio runs it and the tally mirrors the result.
-                            match self.capture_studio.run_command(&command, None) {
-                                Ok(_) => self.status = format!("The pad ran {command}."),
-                                Err(e) => self.status = format!("Capture error: {e}"),
+                    Ok(index) => {
+                        if index < self.stream_deck.key_count() {
+                            self.pad_selected_key = index;
+                        }
+                        match self.stream_deck.press(index) {
+                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::CommandForwarded {
+                                command,
+                            }) => {
+                                self.execute_forwarded_pad_command(&command);
+                            }
+                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::ClipSaved {
+                                receipt,
+                            }) => {
+                                self.save_real_replay_clip(receipt.requested_seconds);
+                            }
+                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookRun {
+                                receipt,
+                            }) => {
+                                self.run_real_playbook(&receipt.name);
+                            }
+                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookSelected {
+                                name,
+                            }) => {
+                                self.persist_capture_studio_widgets();
+                                self.status = format!("Selected playbook: {name}.");
+                            }
+                            Err(e) => {
+                                self.status = format!(
+                                    "Key {} — {e}. Choose a command and press Assign.",
+                                    index + 1
+                                );
                             }
                         }
-                        Ok(_) => self.status = format!("The pad key {} ran.", index + 1),
-                        Err(e) => self.status = format!("The pad error: {e}"),
-                    },
-                    Err(_) => self.status = "The pad holds no key at that position.".into(),
+                    }
+                    Err(_) => self.status = "The macro pad holds no key at that position.".into(),
                 }
                 crate::dazzle_capture_studio_widgets::sync_tallies(
                     &self.capture_studio,
@@ -1345,6 +1467,393 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn pad_command_label(command: &str) -> &'static str {
+        match command {
+            "start_capture" => "Record",
+            "stop_capture" => "Stop rec",
+            "start_stream" => "Stream",
+            "stop_stream" => "Stop str",
+            "save_replay_clip" => "Save clip",
+            "run_playbook" => "Playbook",
+            "select_playbook" => "Pick book",
+            "select_source" => "Source",
+            "select_previous_source" => "Prev src",
+            "select_next_source" => "Next src",
+            "rescan_sources" => "Rescan",
+            "select_codec" => "Codec",
+            "set_constant_frame_rate" => "CFR",
+            "set_multi_track_audio" => "Multi aud",
+            "select_transition" => "Transition",
+            _ => "Macro",
+        }
+    }
+
+    fn persist_capture_studio_widgets(&mut self) {
+        if let Err(e) =
+            crate::engine_cli::save_capture_studio_widgets(&self.capture_studio, &self.stream_deck)
+        {
+            self.status = format!("Save widget state error: {e}");
+        }
+    }
+
+    fn sync_selected_widget_source(&mut self) {
+        let src = self.capture_studio.selected_source().clone();
+        if let Some(pos) = self.cap_sources.iter().position(|s| s.label == src.name) {
+            self.cap_idx = pos;
+        }
+        let _ = self
+            .mcp
+            .studio_select_widget_source(src.kind.label(), &src.name);
+        self.persist_capture_studio_widgets();
+        self.status = format!("Capture source: {}.", src.name);
+    }
+
+    fn apply_capture_studio_to_engine_settings(
+        &self,
+        settings: &mut crate::screen_capture::config::EngineSettings,
+    ) -> R<()> {
+        let fps = self.capture_studio.frame_rate();
+        let kbps = u32::try_from(self.capture_studio.bitrate_kbps())
+            .map_err(|_| "Bitrate exceeds the encoder field range".to_owned())?;
+        let codec = self.capture_studio.codec().label().to_owned();
+        let timing = if self.capture_studio.constant_frame_rate() {
+            "cfr"
+        } else {
+            "vfr"
+        }
+        .to_owned();
+        settings.basic.fps = fps;
+        settings.studio.fps = fps;
+        settings.basic.video_bitrate_kbps = kbps;
+        settings.studio.video_bitrate_kbps = kbps;
+        settings.basic.video_codec = codec.clone();
+        settings.studio.video_codec = codec;
+        settings.basic.timing = timing.clone();
+        settings.studio.timing = timing;
+        if self.capture_studio.multi_track_audio() {
+            let two = vec![
+                crate::screen_capture::config::default_audio_track(),
+                crate::screen_capture::config::default_audio_track(),
+            ];
+            settings.basic.audio_tracks = two.clone();
+            settings.studio.audio_tracks = two;
+        }
+        Ok(())
+    }
+
+    fn capture_output_dir(&self) -> PathBuf {
+        if !self.cfg.dest.is_empty() {
+            let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
+            if self.cap_is_tv {
+                lib.tv
+            } else {
+                lib.movies
+            }
+        } else {
+            home()
+        }
+    }
+
+    fn capture_base_name(&self) -> String {
+        let raw_title = self.cap_title.trim();
+        let safe_title = clean(if raw_title.is_empty() {
+            "Stream Capture"
+        } else {
+            raw_title
+        });
+        if safe_title.is_empty() {
+            "Stream Capture".to_string()
+        } else {
+            safe_title
+        }
+    }
+
+    fn start_real_engine_capture(
+        &mut self,
+        engine_mode: crate::screen_capture::engine::EngineMode,
+        mode_label: &str,
+    ) -> R<()> {
+        let out_dir = self.capture_output_dir();
+        fs::create_dir_all(&out_dir).msg()?;
+        let base_name = self.capture_base_name();
+        let rows = crate::overrides::load_capture_rows();
+        let mut settings = capture_engine_settings_from(&rows);
+        let _ = crate::overrides::save_capture_rows(&rows);
+        crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+        self.apply_capture_studio_to_engine_settings(&mut settings)?;
+        crate::screen_capture::settings::apply_studio(
+            &mut settings,
+            &crate::engine_cli::runtime_settings()?,
+        )?;
+        crate::screen_capture::settings::apply_overrides(&mut settings);
+        settings.validate()?;
+        let (replay, control) = self.mcp.capture_bindings()?;
+        let handle = crate::screen_capture::engine::start_capture_with_replay(
+            engine_mode,
+            &settings,
+            &out_dir,
+            &base_name,
+            Some(replay),
+            Some(control),
+        )?;
+        self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
+        if !self.capture_studio.recording() {
+            let _ = self.capture_studio.start_recording();
+        }
+        crate::dazzle_capture_studio_widgets::sync_tallies(
+            &self.capture_studio,
+            &mut self.stream_deck,
+        );
+        self.status = format!(
+            "{mode_label} capture running ({} at {} fps, {} kbps).",
+            settings.studio.video_codec, settings.studio.fps, settings.studio.video_bitrate_kbps
+        );
+        Ok(())
+    }
+
+    fn start_real_studio_capture(&mut self) -> R<()> {
+        if self.capture.is_some() {
+            return Err("A capture is already running".into());
+        }
+        self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
+        let src = self.capture_studio.selected_source().clone();
+        self.mcp
+            .studio_select_widget_source(src.kind.label(), &src.name)?;
+        self.start_real_engine_capture(
+            crate::screen_capture::engine::EngineMode::Studio,
+            "Studio",
+        )
+    }
+
+    fn stop_real_capture(&mut self) {
+        if let Some(handle) = self.capture.take() {
+            let finished = match handle {
+                crate::capture::ActiveCapture::Window(handle) => {
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                }
+                crate::capture::ActiveCapture::Engine(handle) => {
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                }
+            };
+            if let Ok((packets, bytes)) = self.mcp.replay_stats() {
+                self.capture_studio.set_retained(packets, bytes);
+                self.stream_deck.set_retained(packets, bytes);
+            }
+            if self.capture_studio.recording() {
+                let _ = self.capture_studio.stop_recording();
+            }
+            crate::dazzle_capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+            match finished {
+                Ok((output, frames, duration_ms, backend)) => {
+                    let title = {
+                        let t = self.cap_title.trim();
+                        if t.is_empty() {
+                            "Stream Capture".to_string()
+                        } else {
+                            t.to_string()
+                        }
+                    };
+                    let mut j = Job::new(output.clone(), None);
+                    j.name = title;
+                    j.phase = "Saved".into();
+                    j.pct = 1.0;
+                    j.saved = output.clone();
+                    j.note = format!(
+                        "Stream capture ({} frames, {:.1}s, {})",
+                        frames,
+                        duration_ms as f64 / 1000.0,
+                        backend
+                    );
+                    let _ = j.persist();
+                    self.jobs.insert(0, j);
+                    self.status = format!(
+                        "Saved capture {} ({} frames, {:.1}s)",
+                        output.display(),
+                        frames,
+                        duration_ms as f64 / 1000.0
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("Capture error: {e}");
+                }
+            }
+        } else if self.capture_studio.recording() {
+            let _ = self.capture_studio.stop_recording();
+            crate::dazzle_capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+            self.status = "No live capture was running.".into();
+        }
+    }
+
+    fn start_real_stream(&mut self) {
+        if let Err(e) = self.mcp.studio_apply_widget_settings(&self.capture_studio) {
+            self.status = format!("Stream error: {e}");
+            return;
+        }
+        let src = self.capture_studio.selected_source().clone();
+        if let Err(e) = self
+            .mcp
+            .studio_select_widget_source(src.kind.label(), &src.name)
+        {
+            self.status = format!("Stream error: {e}");
+            return;
+        }
+        let endpoint = Some(self.edit.extra.capture_stream.trim()).filter(|s| !s.is_empty());
+        match self.mcp.studio_stream_start(endpoint) {
+            Ok(val) => {
+                if !self.capture_studio.streaming() {
+                    let _ = self.capture_studio.start_streaming();
+                }
+                crate::dazzle_capture_studio_widgets::sync_tallies(
+                    &self.capture_studio,
+                    &mut self.stream_deck,
+                );
+                let name = val["name"].as_str().unwrap_or("stream");
+                self.status = format!("Streaming ({name}).");
+            }
+            Err(e) => {
+                self.status = format!("Stream error: {e}");
+            }
+        }
+    }
+
+    fn stop_real_stream(&mut self) {
+        match self.mcp.studio_stream_stop() {
+            Ok(val) => {
+                if self.capture_studio.streaming() {
+                    let _ = self.capture_studio.stop_streaming();
+                }
+                crate::dazzle_capture_studio_widgets::sync_tallies(
+                    &self.capture_studio,
+                    &mut self.stream_deck,
+                );
+                let frames = val["frames"].as_u64().unwrap_or(0);
+                self.status = format!("Stream stopped ({frames} frames).");
+            }
+            Err(e) => {
+                if self.capture_studio.streaming() {
+                    let _ = self.capture_studio.stop_streaming();
+                }
+                crate::dazzle_capture_studio_widgets::sync_tallies(
+                    &self.capture_studio,
+                    &mut self.stream_deck,
+                );
+                self.status = format!("Stream error: {e}");
+            }
+        }
+    }
+
+    fn save_real_replay_clip(&mut self, window_seconds: u32) {
+        if window_seconds == 0 {
+            self.status = "Replay save failed: clip window must be at least one second.".into();
+            return;
+        }
+        if let Ok((packets, bytes)) = self.mcp.replay_stats() {
+            self.capture_studio.set_retained(packets, bytes);
+            self.stream_deck.set_retained(packets, bytes);
+        }
+        match self.mcp.replay_save(u64::from(window_seconds), None) {
+            Ok(val) => {
+                let saved = val["saved"].as_str().map(str::to_owned);
+                let packet_count = val["packet_count"].as_u64().unwrap_or(0);
+                let byte_count = val["byte_count"].as_u64().unwrap_or(0);
+                let retention_grown = val["retention_grown"].as_bool().unwrap_or(false);
+                let receipt = crate::dazzle_capture_studio_widgets::ClipReceipt {
+                    requested_seconds: window_seconds,
+                    retention_grown,
+                    packet_count,
+                    byte_count,
+                    empty: packet_count == 0,
+                    saved_path: saved.clone(),
+                };
+                self.capture_studio.record_clip(receipt.clone());
+                self.stream_deck.record_clip(receipt);
+                self.status = format!(
+                    "Replay clip saved: {} ({} packets, {} bytes).",
+                    saved.as_deref().unwrap_or("replay clip"),
+                    packet_count,
+                    byte_count
+                );
+            }
+            Err(e) => {
+                self.status = format!("Replay save failed: {e}");
+            }
+        }
+    }
+
+    fn run_real_playbook(&mut self, name: &str) {
+        match self.mcp.studio_playbook_run(name) {
+            Ok(val) => {
+                let actions = val["actions_run"].as_u64().unwrap_or(0);
+                self.status = format!("Playbook '{name}' ran ({actions} actions).");
+            }
+            Err(e) => {
+                self.status = format!("Playbook error: {e}");
+            }
+        }
+    }
+
+    fn execute_forwarded_pad_command(&mut self, command: &str) {
+        match command {
+            "start_capture" => {
+                if let Err(e) = self.start_real_studio_capture() {
+                    self.status = format!("Capture error: {e}");
+                }
+            }
+            "stop_capture" => self.stop_real_capture(),
+            "start_stream" => self.start_real_stream(),
+            "stop_stream" => self.stop_real_stream(),
+            "select_next_source" | "select_source" => {
+                let _ = self.action("cs_src_next");
+            }
+            "select_previous_source" => {
+                let _ = self.action("cs_src_prev");
+            }
+            "rescan_sources" => {
+                let _ = self.action("cs_rescan");
+            }
+            "set_constant_frame_rate" => {
+                let _ = self.action("cs_cfr");
+            }
+            "set_multi_track_audio" => {
+                let _ = self.action("cs_multi");
+            }
+            "select_codec" => {
+                let next = match self.capture_studio.codec() {
+                    crate::dazzle_capture_studio_widgets::VideoCodec::H264 => "cs_codec:hevc",
+                    crate::dazzle_capture_studio_widgets::VideoCodec::Hevc => "cs_codec:av1",
+                    crate::dazzle_capture_studio_widgets::VideoCodec::Av1 => "cs_codec:h264",
+                };
+                let _ = self.action(next);
+            }
+            "select_transition" => {
+                let next = match self.capture_studio.transition() {
+                    crate::dazzle_capture_studio_widgets::SceneTransition::Cut => {
+                        "cs_transition:fade"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::Fade => {
+                        "cs_transition:swipe"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::Swipe => {
+                        "cs_transition:luma_wipe"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe => {
+                        "cs_transition:cut"
+                    }
+                };
+                let _ = self.action(next);
+            }
+            other => {
+                self.status = format!("Unsupported macro command: {other}.");
+            }
+        }
     }
 }
 

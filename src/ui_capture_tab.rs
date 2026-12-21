@@ -98,13 +98,29 @@ impl App {
             1,
         );
         let top = 118;
-        let ph = 210;
+        let ph = 204;
         let lw = 552;
         let rx = 24 + lw + 48;
         let rw = w - rx - 24;
         // Left column: capture source, title, library and the record control (both modes).
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        c.txt(48, top + 8, 300, "Capture source", 15, true, WHITE);
+        c.txt(48, top + 8, 220, "Capture source", 15, true, WHITE);
+        let src_pages = self.cap_sources.len().div_ceil(4).max(1);
+        self.cap_src_page = self.cap_src_page.min(src_pages - 1);
+        if src_pages > 1 {
+            self.btn(c, 24 + lw - 216, top + 4, 24, 24, "cap_src_prev", "<", 0);
+            c.center(
+                24 + lw - 190,
+                top + 4,
+                40,
+                24,
+                &format!("{}/{}", self.cap_src_page + 1, src_pages),
+                11,
+                false,
+                SOFT,
+            );
+            self.btn(c, 24 + lw - 148, top + 4, 24, 24, "cap_src_next", ">", 0);
+        }
         self.btn(
             c,
             24 + lw - 120,
@@ -115,25 +131,29 @@ impl App {
             "Refresh",
             0,
         );
-        let show_n = self.cap_sources.len().min(3);
-        for i in 0..show_n {
+        let page_start = self.cap_src_page * 4;
+        let page_end = (page_start + 4).min(self.cap_sources.len());
+        let src_bw = (lw - 56) / 2;
+        for (slot, i) in (page_start..page_end).enumerate() {
             let src = &self.cap_sources[i];
-            let label: String = src.label.chars().take(52).collect();
+            let label: String = src.label.chars().take(28).collect();
+            let col = (slot % 2) as i32;
+            let row = (slot / 2) as i32;
             self.btn(
                 c,
-                48,
-                top + 30 + i as i32 * 22,
-                lw - 48,
-                20,
+                48 + col * (src_bw + 8),
+                top + 32 + row * 28,
+                src_bw,
+                24,
                 &format!("cap_src:{i}"),
                 &label,
                 if i == self.cap_idx { 2 } else { 0 },
             );
         }
-        if show_n == 0 {
+        if self.cap_sources.is_empty() {
             c.txt(
                 48,
-                top + 34,
+                top + 36,
                 lw - 48,
                 "No capture sources found. Press Refresh.",
                 13,
@@ -143,12 +163,12 @@ impl App {
         }
         // Capture-engine mode: what the recording engine follows. It sits beside the source
         // list because it decides how the selected source is captured.
-        c.txt(48, top + 98, 90, "Mode", 13, true, WHITE);
+        c.txt(48, top + 92, 90, "Mode", 13, true, WHITE);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
             self.btn(
                 c,
                 150 + i as i32 * 136,
-                top + 96,
+                top + 90,
                 130,
                 22,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
@@ -156,23 +176,23 @@ impl App {
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(48, top + 120, 90, "Title", 13, true, WHITE);
+        c.txt(48, top + 116, 90, "Title", 13, true, WHITE);
         let title = self.cap_title.clone();
         self.cap_field(
             c,
             150,
-            top + 118,
+            top + 114,
             lw - 150,
             22,
             "capedit:",
             &title,
             "Stream Capture",
         );
-        c.txt(48, top + 142, 90, "Library", 13, true, WHITE);
+        c.txt(48, top + 140, 90, "Library", 13, true, WHITE);
         self.btn(
             c,
             150,
-            top + 140,
+            top + 138,
             120,
             22,
             "cap_cat:movie",
@@ -182,7 +202,7 @@ impl App {
         self.btn(
             c,
             278,
-            top + 140,
+            top + 138,
             120,
             22,
             "cap_cat:tv",
@@ -210,7 +230,7 @@ impl App {
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(48, top + 164, lw - 48, &status_line, 11, false, SOFT);
+        c.txt(48, top + 162, lw - 48, &status_line, 11, false, SOFT);
         self.btn(
             c,
             48,
@@ -286,7 +306,7 @@ impl App {
             self.toggle(
                 c,
                 lx,
-                top + 114,
+                top + 112,
                 col,
                 "cap_camfx",
                 "AI camera effects",
@@ -295,13 +315,13 @@ impl App {
             self.toggle(
                 c,
                 mx,
-                top + 114,
+                top + 112,
                 col,
                 "cap_micfx",
                 "AI microphone effects",
                 mic_fx,
             );
-            c.txt(lx, top + 158, 200, "Encoder tuning", 13, true, WHITE);
+            c.txt(lx, top + 154, 200, "Encoder tuning", 13, true, WHITE);
             let bw = (fw - 18) / 4;
             for (i, s) in ["Auto", "Speed", "Quality", "Low latency"]
                 .iter()
@@ -310,9 +330,9 @@ impl App {
                 self.btn(
                     c,
                     lx + i as i32 * (bw + 6),
-                    top + 174,
+                    top + 170,
                     bw,
-                    26,
+                    24,
                     &format!("tune{i}"),
                     s,
                     if tune_sel == i { 2 } else { 0 },
@@ -354,7 +374,7 @@ impl App {
         // through uncapped, and the command line outranks whatever is chosen
         // here.
         let band_y = top + ph + 4;
-        let band_h = 64;
+        let band_h = 62;
         c.panel(24, band_y, w - 48, band_h, 14, PANEL, LINE);
         c.txt(
             40,
@@ -374,7 +394,7 @@ impl App {
         let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
         let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
         let container_sel = "mp4";
-        let row_y = band_y + 34;
+        let row_y = band_y + 32;
         c.txt(40, band_y + 20, 130, "Bitrate (kbps)", 12, true, WHITE);
         let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
         self.cap_field(c, 40, row_y, 120, 28, "capedit:bitrate", &bitrate, "8000");
@@ -498,13 +518,14 @@ impl App {
             "aac:48000:2:16:192",
         );
 
-        // The Capture Studio and Macro Pad widgets: the two Dazzle widgets this
-        // product owns, drawn live from the state the workspace drives. They sit
-        // in the band between the recording settings and the shared strip.
+        // The Capture Studio and Macro Pad widgets, drawn live from the state
+        // the workspace drives. They sit between the recording settings band
+        // and the shared control strip.
+        let strip_y = h - 200;
         let ws_y = band_y + band_h + 4;
-        let ws_h = (h - 212) - ws_y - 4;
+        let ws_h = (strip_y - ws_y - 4).max(120);
         let ws_gap = 12;
-        let cs_w = ((w - 48 - ws_gap) * 58) / 100;
+        let cs_w = ((w - 48 - ws_gap) * 56) / 100;
         let pad_x = 24 + cs_w + ws_gap;
         let pad_w = (w - 24) - pad_x;
 
@@ -531,7 +552,7 @@ impl App {
         let cs_last_clip = self.capture_studio.last_clip().cloned();
 
         c.panel(24, ws_y, cs_w, ws_h, 14, PANEL, LINE);
-        c.txt(40, ws_y + 6, 190, "Capture studio", 14, true, WHITE);
+        c.txt(40, ws_y + 6, 190, "Capture Studio", 14, true, WHITE);
         let cs_live = if cs_recording {
             "● REC      "
         } else if cs_streaming {
@@ -558,7 +579,7 @@ impl App {
         self.btn(c, 40, src_y, 28, 24, "cs_src_prev", "<", 0);
         self.btn(c, 72, src_y, 28, 24, "cs_src_next", ">", 0);
         self.btn(c, 104, src_y, 70, 24, "cs_rescan", "Rescan", 0);
-        let mode_w = 130;
+        let mode_w = 120;
         let mode_x = 24 + cs_w - 16 - mode_w;
         self.btn(
             c,
@@ -577,7 +598,7 @@ impl App {
         c.txt(
             182,
             src_y + 5,
-            mode_x - 190,
+            (mode_x - 190).max(40),
             &format!("{cs_sel_name}   ·   {cs_count} sources"),
             12,
             false,
@@ -597,8 +618,8 @@ impl App {
                 _ => String::new(),
             };
             let (placeholder, fw) = match field {
-                "frame_rate" => ("30", 64),
-                "bitrate" => ("8000", 76),
+                "frame_rate" => ("30", 58),
+                "bitrate" => ("8000", 70),
                 _ => ("", 60),
             };
             self.cap_field(
@@ -617,7 +638,7 @@ impl App {
             c,
             field_x,
             field_y,
-            46,
+            44,
             22,
             "cs_cfr",
             "CFR",
@@ -625,20 +646,20 @@ impl App {
         );
         self.btn(
             c,
-            field_x + 52,
+            field_x + 48,
             field_y,
-            90,
+            84,
             22,
             "cs_multi",
             "Multi audio",
             if cs_multi { 2 } else { 0 },
         );
-        let rec_x = 24 + cs_w - 16 - 232;
+        let rec_x = 24 + cs_w - 16 - 224;
         self.btn(
             c,
             rec_x,
             field_y,
-            74,
+            70,
             22,
             "cs_record",
             if cs_recording { "Stop rec" } else { "Record" },
@@ -646,15 +667,15 @@ impl App {
         );
         self.btn(
             c,
-            rec_x + 80,
+            rec_x + 76,
             field_y,
-            74,
+            70,
             22,
             "cs_stream",
             if cs_streaming { "Stop str" } else { "Stream" },
             if cs_streaming { 1 } else { 0 },
         );
-        self.btn(c, rec_x + 160, field_y, 72, 22, "cs_clip", "Save clip", 0);
+        self.btn(c, rec_x + 152, field_y, 72, 22, "cs_clip", "Save clip", 0);
         // The codec and the scene transition.
         let enc_y = ws_y + 84;
         let mut cx = 40;
@@ -681,7 +702,7 @@ impl App {
             );
             cx += 54;
         }
-        cx += 12;
+        cx += 10;
         for (transition, label) in [
             (
                 crate::dazzle_capture_studio_widgets::SceneTransition::Cut,
@@ -714,12 +735,15 @@ impl App {
             cx += tw + 4;
         }
         let cs_clip_note = match &cs_last_clip {
-            Some(receipt) => format!("last clip {} s", receipt.requested_seconds),
+            Some(receipt) => format!(
+                "last clip {} s ({} pkts)",
+                receipt.requested_seconds, receipt.packet_count
+            ),
             None => "no clip saved".to_string(),
         };
         c.txt(
             40,
-            ws_y + 112,
+            ws_y + ws_h - 18,
             cs_w - 56,
             &format!(
                 "{} · {} fps · {} kbps · {} s replay · {} audio tracks · {}",
@@ -743,51 +767,101 @@ impl App {
             .stream_deck
             .tallies()
             .iter()
-            .filter(|t| {
-                **t == crate::dazzle_capture_studio_widgets::TallyState::OnAir
-            })
+            .filter(|t| **t == crate::dazzle_capture_studio_widgets::TallyState::OnAir)
             .count();
-        let pad_playbooks: Vec<String> = self.stream_deck.playbooks().to_vec();
-        let pad_clip_window = self.stream_deck.clip_window_seconds();
-        let pad_last_clip = self.stream_deck.last_clip().cloned();
+        let pad_selected_pb = self
+            .stream_deck
+            .selected_playbook()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "No playbooks".to_owned());
+        let pad_clip_buf = self.pad_clip_window_buf.clone();
+        let pad_selected_key = self
+            .pad_selected_key
+            .min(pad_keys.len().saturating_sub(1));
+        self.pad_selected_key = pad_selected_key;
+        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let selected_cmd = cmds[self.pad_cmd_idx % cmds.len()];
 
         c.panel(pad_x, ws_y, pad_w, ws_h, 14, PANEL, LINE);
+        let pad_inner_x = pad_x + 12;
+        let pad_inner_w = (pad_w - 24).max(160);
+        let pad_mode_w = 88;
+        let pad_mode_x = pad_x + pad_w - 12 - pad_mode_w;
+        self.btn(
+            c,
+            pad_mode_x,
+            ws_y + 4,
+            pad_mode_w,
+            22,
+            "pad_mode",
+            pad_mode.label(),
+            if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+                2
+            } else {
+                0
+            },
+        );
+        // Compute grid pagination so every key in any grid dimension is reachable.
+        let ctrl_block_h = 72;
+        let grid_top = ws_y + 28;
+        let grid_avail_h = (ws_h - 30 - ctrl_block_h).max(22);
+        let key_gap = 4;
+        let key_h = 22;
+        let visible_rows = ((grid_avail_h + key_gap) / (key_h + key_gap)).max(1) as usize;
+        let max_cols_fit = ((pad_inner_w + key_gap) / (56 + key_gap)).max(1) as usize;
+        let visible_cols = pad_grid.1.max(1).min(max_cols_fit);
+        let per_page = (visible_rows * visible_cols).max(1);
+        let key_pages = pad_keys.len().div_ceil(per_page).max(1);
+        self.pad_key_page = self.pad_key_page.min(key_pages - 1);
+        let page_x = pad_mode_x - 84;
+        if key_pages > 1 {
+            self.btn(c, page_x, ws_y + 4, 22, 22, "pad_page_prev", "<", 0);
+            c.center(
+                page_x + 24,
+                ws_y + 4,
+                32,
+                22,
+                &format!("{}/{}", self.pad_key_page + 1, key_pages),
+                11,
+                false,
+                SOFT,
+            );
+            self.btn(c, page_x + 58, ws_y + 4, 22, 22, "pad_page_next", ">", 0);
+        }
         c.txt(
-            pad_x + 16,
+            pad_inner_x,
             ws_y + 6,
-            pad_w - 32,
-            &format!(
-                "Macro pad · {} · {}×{} grid",
-                pad_mode.label(),
-                pad_grid.0,
-                pad_grid.1
-            ),
+            (page_x - pad_inner_x - 4).max(80),
+            &format!("Macro Pad · {}×{}", pad_grid.0, pad_grid.1),
             14,
             true,
             WHITE,
         );
-        let pad_cols = pad_grid.1.max(1);
-        let key_gap = 4;
-        let key_h = 22;
-        let key_w = (pad_w - 32 - (pad_cols as i32 - 1) * key_gap) / pad_cols as i32;
-        for key in &pad_keys {
-            let row = key.index / pad_cols;
-            let col = key.index % pad_cols;
-            let kx = pad_x + 16 + col as i32 * (key_w + key_gap);
-            let ky = ws_y + 26 + row as i32 * (key_h + key_gap);
-            if ky + key_h > ws_y + ws_h {
-                break;
-            }
+        let key_w = ((pad_inner_w - (visible_cols as i32 - 1) * key_gap) / visible_cols as i32)
+            .max(24);
+        let key_start = self.pad_key_page * per_page;
+        for (slot, key) in pad_keys.iter().skip(key_start).take(per_page).enumerate() {
+            let row = slot / visible_cols;
+            let col = slot % visible_cols;
+            let kx = pad_inner_x + col as i32 * (key_w + key_gap);
+            let ky = grid_top + row as i32 * (key_h + key_gap);
             let tally = self
                 .stream_deck
                 .tally(key.index)
                 .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
-            let hot =
-                self.hit(c, kx, ky, key_w, key_h, &format!("pad_key:{}", key.index));
+            let hot = self.hit(c, kx, ky, key_w, key_h, &format!("pad_key:{}", key.index));
+            let selected = key.index == pad_selected_key;
             let bg = match tally {
                 crate::dazzle_capture_studio_widgets::TallyState::OnAir => 0x6e2430,
                 crate::dazzle_capture_studio_widgets::TallyState::Preview => 0x5e4322,
                 crate::dazzle_capture_studio_widgets::TallyState::Off => FIELD,
+            };
+            let border = if hot {
+                CYAN
+            } else if selected {
+                AMBER
+            } else {
+                0x2b4056
             };
             c.panel(
                 kx,
@@ -795,12 +869,8 @@ impl App {
                 key_w,
                 key_h,
                 6,
-                if hot {
-                    mix(bg, 0x99fbff, 0.18)
-                } else {
-                    bg
-                },
-                if hot { CYAN } else { 0x2b4056 },
+                if hot { mix(bg, 0x99fbff, 0.18) } else { bg },
+                border,
             );
             c.center(
                 kx + 3,
@@ -817,23 +887,103 @@ impl App {
                 },
             );
         }
-        let pad_pb_note = if pad_playbooks.is_empty() {
-            "no playbooks".to_string()
-        } else {
-            pad_playbooks.join(", ")
-        };
-        let pad_clip_note = match &pad_last_clip {
-            Some(receipt) => format!("{} s clip", receipt.requested_seconds),
-            None => "no clip".to_string(),
+        // Row A: Key command assignment (select key, pick command, assign).
+        let ctrl_y = ws_y + ws_h - ctrl_block_h;
+        let assign_w = 58;
+        let assign_x = pad_x + pad_w - 12 - assign_w;
+        self.btn(c, pad_inner_x, ctrl_y, 20, 20, "pad_sel_prev", "<", 0);
+        c.center(
+            pad_inner_x + 22,
+            ctrl_y,
+            34,
+            20,
+            &format!("K{}", pad_selected_key + 1),
+            11,
+            true,
+            WHITE,
+        );
+        self.btn(c, pad_inner_x + 58, ctrl_y, 20, 20, "pad_sel_next", ">", 0);
+        let cmd_x = pad_inner_x + 84;
+        self.btn(c, cmd_x, ctrl_y, 20, 20, "pad_cmd_prev", "<", 0);
+        let cmd_next_x = assign_x - 26;
+        c.center(
+            cmd_x + 22,
+            ctrl_y,
+            (cmd_next_x - (cmd_x + 24)).max(40),
+            20,
+            selected_cmd,
+            11,
+            false,
+            SOFT,
+        );
+        self.btn(c, cmd_next_x, ctrl_y, 20, 20, "pad_cmd_next", ">", 0);
+        self.btn(c, assign_x, ctrl_y, assign_w, 20, "pad_assign", "Assign", 2);
+
+        // Row B: Declared playbook list selector and Run Playbook trigger.
+        let pb_y = ctrl_y + 24;
+        let run_pb_w = 96;
+        let run_pb_x = pad_x + pad_w - 12 - run_pb_w;
+        c.txt(pad_inner_x, pb_y + 3, 58, "Playbook", 11, true, SOFT);
+        let pb_prev_x = pad_inner_x + 60;
+        let pb_next_x = run_pb_x - 26;
+        self.btn(c, pb_prev_x, pb_y, 20, 20, "pad_pb_prev", "<", 0);
+        c.center(
+            pb_prev_x + 22,
+            pb_y,
+            (pb_next_x - (pb_prev_x + 24)).max(40),
+            20,
+            &pad_selected_pb,
+            11,
+            false,
+            WHITE,
+        );
+        self.btn(c, pb_next_x, pb_y, 20, 20, "pad_pb_next", ">", 0);
+        self.btn(
+            c,
+            run_pb_x,
+            pb_y,
+            run_pb_w,
+            20,
+            "pad_run_playbook",
+            "Run playbook",
+            0,
+        );
+
+        // Row C: Clip-window stepper (uncapped positive seconds), Instant Clip,
+        // and live tally count.
+        let clip_y = ctrl_y + 48;
+        c.txt(pad_inner_x, clip_y + 3, 30, "Clip", 11, true, SOFT);
+        self.btn(c, pad_inner_x + 32, clip_y, 20, 20, "pad_clip_less", "-", 0);
+        self.cap_field(
+            c,
+            pad_inner_x + 56,
+            clip_y,
+            58,
+            20,
+            "capedit:pad_clip_window",
+            &pad_clip_buf,
+            "60",
+        );
+        self.btn(c, pad_inner_x + 118, clip_y, 20, 20, "pad_clip_more", "+", 0);
+        self.btn(
+            c,
+            pad_inner_x + 144,
+            clip_y,
+            88,
+            20,
+            "pad_instant_clip",
+            "Instant clip",
+            1,
+        );
+        let pad_clip_note = match self.stream_deck.last_clip() {
+            Some(receipt) => format!(" · {}s", receipt.requested_seconds),
+            None => String::new(),
         };
         c.txt(
-            pad_x + 16,
-            ws_y + 106,
-            pad_w - 32,
-            &format!(
-                "{pad_pb_note} · {} s window · {} on air · {}",
-                pad_clip_window, pad_on_air, pad_clip_note
-            ),
+            pad_inner_x + 238,
+            clip_y + 3,
+            (pad_x + pad_w - 12 - (pad_inner_x + 238)).max(40),
+            &format!("{pad_on_air} on air{pad_clip_note}"),
             11,
             false,
             SOFT,
@@ -841,18 +991,17 @@ impl App {
 
         // Shared control strip: automation, AI assistance and the upscaling pipeline.
         // Anchored above the status bar, below the widget band.
-        let strip_y = h - 212;
         let gw = (w - 96) / 3;
         let iw = gw - 32;
         for gx in [24, 24 + gw + 24, 24 + 2 * (gw + 24)] {
-            c.panel(gx, strip_y, gw, 160, 14, PANEL, LINE);
+            c.panel(gx, strip_y, gw, 150, 14, PANEL, LINE);
         }
         let ix = 24 + 16;
-        c.txt(ix, strip_y + 10, iw, "Automation", 14, true, WHITE);
+        c.txt(ix, strip_y + 8, iw, "Automation", 14, true, WHITE);
         self.toggle(
             c,
             ix,
-            strip_y + 34,
+            strip_y + 30,
             iw,
             "capautorec",
             "Start recording automatically",
@@ -861,7 +1010,7 @@ impl App {
         self.toggle(
             c,
             ix,
-            strip_y + 76,
+            strip_y + 68,
             iw,
             "auto",
             design::AUTO_START_ON_INSERT,
@@ -870,7 +1019,7 @@ impl App {
         self.toggle(
             c,
             ix,
-            strip_y + 118,
+            strip_y + 106,
             iw,
             "eject",
             if self.edit.queen {
@@ -881,11 +1030,11 @@ impl App {
             self.edit.eject,
         );
         let ix = 24 + (gw + 24) + 16;
-        c.txt(ix, strip_y + 10, iw, "AI assistance", 14, true, WHITE);
+        c.txt(ix, strip_y + 8, iw, "AI assistance", 14, true, WHITE);
         self.toggle(
             c,
             ix,
-            strip_y + 34,
+            strip_y + 30,
             iw,
             "aifx",
             "Enable AI assistance",
@@ -893,7 +1042,7 @@ impl App {
         );
         c.txt(
             ix,
-            strip_y + 80,
+            strip_y + 70,
             iw,
             "Everything runs locally when AI is off.",
             12,
@@ -908,9 +1057,9 @@ impl App {
             self.btn(
                 c,
                 ix + i as i32 * (bw + 6),
-                strip_y + 102,
+                strip_y + 92,
                 bw,
-                30,
+                28,
                 &format!("mode{i}"),
                 s,
                 if mode == i { 2 } else { 0 },
@@ -918,7 +1067,7 @@ impl App {
         }
         c.txt(
             ix,
-            strip_y + 140,
+            strip_y + 126,
             iw,
             [
                 "Resize without extra sharpening.",
@@ -931,7 +1080,7 @@ impl App {
             SOFT,
         );
         let ix = 24 + 2 * (gw + 24) + 16;
-        c.txt(ix, strip_y + 10, iw, "Upscaling pipeline", 14, true, WHITE);
+        c.txt(ix, strip_y + 8, iw, "Upscaling pipeline", 14, true, WHITE);
         let bw = (iw - 16) / 3;
         for (i, (s, n)) in [("Source", 0), ("1080p", 1080), ("4K", 2160)]
             .iter()
@@ -940,9 +1089,9 @@ impl App {
             self.btn(
                 c,
                 ix + i as i32 * (bw + 8),
-                strip_y + 34,
+                strip_y + 30,
                 bw,
-                32,
+                30,
                 &format!("size{n}"),
                 s,
                 if self.edit.height == *n { 2 } else { 0 },
@@ -951,7 +1100,7 @@ impl App {
         self.toggle(
             c,
             ix,
-            strip_y + 80,
+            strip_y + 74,
             iw,
             "hw",
             "Prefer hardware encoding",

@@ -794,6 +794,7 @@ impl App {
                 .iter()
                 .any(|entry| entry.0 == name)
                 || name == "hotkey_macros"
+                || name == "capture_studio_widgets"
             {
                 let input =
                     serde_json::from_str::<OperationValue>(&payload).map_err(|e| e.to_string())?;

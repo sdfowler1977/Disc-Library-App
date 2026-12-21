@@ -430,10 +430,21 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 /// The first forbidden token a drawn label carries, if any.
 pub fn forbidden_label(label: &str) -> Option<&'static str> {
     let low = label.to_lowercase();
-    FORBIDDEN_USER_TOKENS
+    if let Some(token) = FORBIDDEN_USER_TOKENS
         .iter()
         .copied()
         .find(|token| contains_word(&low, token))
+    {
+        return Some(token);
+    }
+    const FORBIDDEN_BRAND_PHRASES: [&str; 2] = [
+        concat!("stream ", "deck"),
+        concat!("el", "gato"),
+    ];
+    FORBIDDEN_BRAND_PHRASES
+        .iter()
+        .copied()
+        .find(|phrase| contains_word(&low, phrase))
 }
 
 /// Scan the version digits at `cursor` and return them.
@@ -1017,35 +1028,82 @@ pub fn stream_deck_pad_declaration() -> Result<Value, BindingError> {
     )
 }
 
-/// The path one widget document is shipped at, relative to the manifest.
-fn widget_document_path(relative: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
+/// Candidate roots searched when locating shipped widget declarations on disk:
+/// beside the running executable (and its sibling `share/disc-library` folder
+/// for installed layouts), the current working directory, and finally the
+/// compile-time manifest directory.
+fn candidate_widget_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.join("share").join("disc-library"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !roots.iter().any(|existing| existing == &cwd) {
+            roots.push(cwd);
+        }
+    }
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if !roots.iter().any(|existing| existing == &manifest) {
+        roots.push(manifest);
+    }
+    roots
 }
 
-/// Reads one shipped declaration from the work tree and validates it exactly
-/// the way the embedded copy is validated on load, so a declaration that has
-/// drifted from its file is refused here too.
-fn load_shipped(document_path: &str, widget: &str, commands: &[&str]) -> Result<Value, BindingError> {
-    let path = widget_document_path(document_path);
-    let text = std::fs::read_to_string(&path).map_err(|error| {
-        BindingError::Parse(format!(
-            "{} could not be read: {error}",
-            path.display()
-        ))
-    })?;
-    validate_declaration(&text, widget, commands)
+/// Resolve one shipped widget document path across relocated executable,
+/// current working directory, and manifest roots. Returns `None` only when no
+/// `design/widgets` directory or document exists at any candidate root (e.g. a
+/// standalone relocated single-file binary), allowing fallback to the embedded
+/// declaration.
+pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf> {
+    let widgets_dir = std::path::Path::new("design").join("widgets");
+    for root in candidate_widget_roots() {
+        let candidate = root.join(relative);
+        if candidate.exists() || root.join(&widgets_dir).is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
-/// Validates both shipped declarations as they sit in the work tree, the proof
-/// the product runs before it lets the capture workspace draw them.
+/// Reads one shipped declaration from disk when a widget directory is present
+/// (failing explicitly if the file is missing or corrupt), or falls back to
+/// validating the embedded copy via `embedded_validator` for standalone
+/// relocated binaries.
+fn load_shipped(
+    document_path: &str,
+    embedded_validator: fn() -> Result<Value, BindingError>,
+    widget: &str,
+    commands: &[&str],
+) -> Result<Value, BindingError> {
+    match resolve_widget_document_path(document_path) {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
+                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
+            })?;
+            validate_declaration(&text, widget, commands)
+        }
+        None => embedded_validator(),
+    }
+}
+
+/// Validates both shipped declarations on disk (or embedded fallback when no
+/// on-disk widget directory is shipped beside a relocated binary), the proof
+/// the product runs before CLI, `--serve`, or GUI startup proceeds.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,
+        capture_studio_declaration,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
     )?;
     load_shipped(
         STREAM_DECK_PAD_DOCUMENT_PATH,
+        stream_deck_pad_declaration,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
     )?;
@@ -1232,10 +1290,8 @@ impl TallyState {
     }
 }
 
-/// The shortest replay window the studio accepts, in seconds.
-pub const REPLAY_WINDOW_MIN_SECONDS: u32 = 30;
-/// The longest replay window the studio accepts, in seconds.
-pub const REPLAY_WINDOW_MAX_SECONDS: u32 = 86_400;
+/// The initial replay retention window before a longer save grows it, in seconds.
+pub const REPLAY_INITIAL_RETENTION_SECONDS: u32 = 30;
 /// The window an instant clip saves when no window is configured.
 pub const REPLAY_WINDOW_DEFAULT_SECONDS: u32 = 60;
 
@@ -1269,6 +1325,8 @@ pub struct ClipReceipt {
     pub byte_count: u64,
     /// Whether the ring was empty at the save.
     pub empty: bool,
+    /// The media file path written on disk, when produced by the live studio.
+    pub saved_path: Option<String>,
 }
 
 /// What a playbook run executed.
@@ -1362,7 +1420,7 @@ impl CaptureStudioState {
             transition: SceneTransition::Cut,
             recording: false,
             streaming: false,
-            retention_window_seconds: REPLAY_WINDOW_MIN_SECONDS,
+            retention_window_seconds: REPLAY_INITIAL_RETENTION_SECONDS,
             retained_packets: 0,
             retained_bytes: 0,
             last_clip: None,
@@ -1687,21 +1745,48 @@ impl CaptureStudioState {
         self.retained_bytes += bytes;
     }
 
+    /// Mirror the real replay buffer packet and byte counts from the live studio.
+    pub fn set_retained(&mut self, packets: u64, bytes: u64) {
+        self.retained_packets = 0;
+        self.retained_bytes = 0;
+        self.retain(packets, bytes);
+    }
+
+    /// Mirror the live recording, streaming and replay ring state from the
+    /// running studio process before executing commands against the widget.
+    pub fn sync_live_state(
+        &mut self,
+        recording: bool,
+        streaming: bool,
+        retained_packets: u64,
+        retained_bytes: u64,
+    ) {
+        self.recording = recording;
+        self.streaming = streaming;
+        self.retained_packets = retained_packets;
+        self.retained_bytes = retained_bytes;
+    }
+
+    /// Record a completed clip receipt produced by the live studio writer.
+    pub fn record_clip(&mut self, receipt: ClipReceipt) {
+        if receipt.requested_seconds > self.retention_window_seconds {
+            self.retention_window_seconds = receipt.requested_seconds;
+        }
+        self.last_clip = Some(receipt);
+    }
+
     /// The window the ring keeps resident, in seconds.
     pub fn retention_window_seconds(&self) -> u32 {
         self.retention_window_seconds
     }
 
-    /// Save the window the ring holds as a clip. A press on an empty ring
-    /// saves an empty clip and says so honestly; it does not fail.
+    /// Save the window the ring holds as a clip. Any positive number of
+    /// seconds is accepted with no artificial floor or ceiling; a press on an
+    /// empty ring saves an empty receipt and says so honestly.
     pub fn save_replay_clip(&mut self, window_seconds: u32) -> Result<ClipReceipt, BindingError> {
-        if window_seconds < REPLAY_WINDOW_MIN_SECONDS
-            || window_seconds > REPLAY_WINDOW_MAX_SECONDS
-        {
+        if window_seconds == 0 {
             return Err(BindingError::Engine {
-                message: format!(
-                    "the replay window must be between {REPLAY_WINDOW_MIN_SECONDS} and {REPLAY_WINDOW_MAX_SECONDS} seconds"
-                ),
+                message: "the replay window must be at least one second".to_owned(),
             });
         }
         let retention_grown = window_seconds > self.retention_window_seconds;
@@ -1714,6 +1799,7 @@ impl CaptureStudioState {
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
             empty: self.retained_packets == 0,
+            saved_path: None,
         };
         self.last_clip = Some(receipt.clone());
         Ok(receipt)
@@ -1931,7 +2017,7 @@ impl StreamDeckPadState {
             playbooks: Vec::new(),
             selected_playbook: None,
             clip_window_seconds: REPLAY_WINDOW_DEFAULT_SECONDS,
-            retention_window_seconds: REPLAY_WINDOW_MIN_SECONDS,
+            retention_window_seconds: REPLAY_INITIAL_RETENTION_SECONDS,
             retained_packets: 0,
             retained_bytes: 0,
             last_clip: None,
@@ -2025,6 +2111,20 @@ impl StreamDeckPadState {
         Ok(())
     }
 
+    /// Rename a key without changing its assigned command.
+    pub fn set_key_label(&mut self, index: usize, label: &str) -> Result<(), BindingError> {
+        let key = self.keys.get_mut(index).ok_or_else(|| BindingError::Engine {
+            message: format!("the pad holds no key at index {index}"),
+        })?;
+        if label.trim().is_empty() {
+            return Err(BindingError::Engine {
+                message: "the key needs a label".to_owned(),
+            });
+        }
+        key.label = label.to_owned();
+        Ok(())
+    }
+
     /// Fire the key at a position and report what it did.
     pub fn press(&mut self, index: usize) -> Result<PadCommandOutcome, BindingError> {
         let key = self.keys.get(index).ok_or_else(|| BindingError::Engine {
@@ -2073,6 +2173,18 @@ impl StreamDeckPadState {
         Ok(())
     }
 
+    /// Merge discovered playbook names into the pad without failing on duplicates.
+    pub fn sync_playbooks(&mut self, names: &[String]) {
+        for name in names {
+            if !name.trim().is_empty() && !self.playbooks.iter().any(|known| known == name) {
+                self.playbooks.push(name.clone());
+            }
+        }
+        if self.selected_playbook.is_none() && !self.playbooks.is_empty() {
+            self.selected_playbook = Some(0);
+        }
+    }
+
     /// The playbooks the pad holds.
     pub fn playbooks(&self) -> &[String] {
         &self.playbooks
@@ -2115,13 +2227,12 @@ impl StreamDeckPadState {
         self.clip_window_seconds
     }
 
-    /// Set the window an instant clip saves.
+    /// Set the window an instant clip saves. Any positive duration of one
+    /// second or more is accepted with no artificial floor or ceiling.
     pub fn set_clip_window(&mut self, seconds: u32) -> Result<(), BindingError> {
-        if seconds < REPLAY_WINDOW_MIN_SECONDS || seconds > REPLAY_WINDOW_MAX_SECONDS {
+        if seconds == 0 {
             return Err(BindingError::Engine {
-                message: format!(
-                    "the clip window must be between {REPLAY_WINDOW_MIN_SECONDS} and {REPLAY_WINDOW_MAX_SECONDS} seconds"
-                ),
+                message: "the clip window must be at least one second".to_owned(),
             });
         }
         self.clip_window_seconds = seconds;
@@ -2134,8 +2245,23 @@ impl StreamDeckPadState {
         self.retained_bytes += bytes;
     }
 
+    /// Mirror the real replay buffer packet and byte counts from the live studio.
+    pub fn set_retained(&mut self, packets: u64, bytes: u64) {
+        self.retained_packets = 0;
+        self.retained_bytes = 0;
+        self.retain(packets, bytes);
+    }
+
+    /// Record a completed clip receipt produced by the live studio writer.
+    pub fn record_clip(&mut self, receipt: ClipReceipt) {
+        if receipt.requested_seconds > self.retention_window_seconds {
+            self.retention_window_seconds = receipt.requested_seconds;
+        }
+        self.last_clip = Some(receipt);
+    }
+
     /// Save the configured window as an instant clip. A press on an empty
-    /// ring saves an empty clip and says so honestly; it does not fail.
+    /// ring saves an empty receipt and says so honestly; it does not fail.
     pub fn instant_clip(&mut self) -> Result<ClipReceipt, BindingError> {
         let window = self.clip_window_seconds;
         let retention_grown = window > self.retention_window_seconds;
@@ -2148,6 +2274,7 @@ impl StreamDeckPadState {
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
             empty: self.retained_packets == 0,
+            saved_path: None,
         };
         self.last_clip = Some(receipt.clone());
         Ok(receipt)
@@ -2191,11 +2318,9 @@ impl StreamDeckPadState {
                         message: format!("the clip window {text:?} is not a number of seconds"),
                     })?,
                 };
-                if window < REPLAY_WINDOW_MIN_SECONDS || window > REPLAY_WINDOW_MAX_SECONDS {
+                if window == 0 {
                     return Err(BindingError::Engine {
-                        message: format!(
-                            "the clip window must be between {REPLAY_WINDOW_MIN_SECONDS} and {REPLAY_WINDOW_MAX_SECONDS} seconds"
-                        ),
+                        message: "the clip window must be at least one second".to_owned(),
                     });
                 }
                 let receipt = if window == self.clip_window_seconds {
@@ -2211,6 +2336,7 @@ impl StreamDeckPadState {
                         packet_count: self.retained_packets,
                         byte_count: self.retained_bytes,
                         empty: self.retained_packets == 0,
+                        saved_path: None,
                     }
                 };
                 self.last_clip = Some(receipt.clone());
@@ -2250,13 +2376,81 @@ pub enum PadCommandOutcome {
 // command line and the headless server drive
 // ---------------------------------------------------------------------------
 
-/// The state document one widget holds in an operation input. A caller that
-/// carries no state at all leaves the widgets at their defaults.
-fn widget_document<'a>(input: &'a Value, widget: &str) -> &'a Value {
-    input
-        .get("state")
-        .and_then(|state| state.get(widget))
-        .unwrap_or(&Value::Null)
+/// Live runtime state seeded from a running studio process before widget
+/// commands execute, so live flags (recording, streaming) and real replay
+/// ring counts stay consistent across consecutive calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveRuntimeState {
+    /// Whether the real studio capture is currently running.
+    pub recording: bool,
+    /// Whether the real studio stream is currently running.
+    pub streaming: bool,
+    /// Real packets currently resident in the studio replay buffer.
+    pub retained_packets: u64,
+    /// Real bytes currently resident in the studio replay buffer.
+    pub retained_bytes: u64,
+}
+
+/// Extract the `"state"` map from an operation or saved settings document,
+/// rejecting non-object values instead of silently falling back to defaults.
+fn state_map<'a>(document: &'a Value) -> Result<Option<&'a serde_json::Map<String, Value>>, String> {
+    match document.get("state") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            for key in map.keys() {
+                if key != CAPTURE_STUDIO_WIDGET && key != STREAM_DECK_PAD_WIDGET {
+                    return Err(format!("the saved widget state names unknown widget {key:?}"));
+                }
+            }
+            Ok(Some(map))
+        }
+        Some(other) => Err(format!("the widget state is not an object: {other}")),
+    }
+}
+
+/// Parse and strictly validate both widget states from an operation or saved
+/// settings document. Any corrupt field, wrong type, or unknown widget fails
+/// explicitly.
+pub fn states_from_document(
+    document: &Value,
+) -> Result<(CaptureStudioState, StreamDeckPadState), String> {
+    let map = state_map(document)?;
+    let studio_doc = map
+        .and_then(|m| m.get(CAPTURE_STUDIO_WIDGET))
+        .unwrap_or(&Value::Null);
+    let pad_doc = map
+        .and_then(|m| m.get(STREAM_DECK_PAD_WIDGET))
+        .unwrap_or(&Value::Null);
+    let studio = CaptureStudioState::from_state(studio_doc)?;
+    let pad = StreamDeckPadState::from_state(pad_doc)?;
+    Ok((studio, pad))
+}
+
+/// Validate a persisted `capture_studio_widgets` settings document stored in
+/// `studio.json`. Unlike an empty explicit request, a persisted document must
+/// carry a valid `"state"` object and no unexpected top-level keys.
+pub fn validate_persisted_document(
+    document: &Value,
+) -> Result<(CaptureStudioState, StreamDeckPadState), String> {
+    let object = document
+        .as_object()
+        .ok_or_else(|| format!("the persisted widget state is not an object: {document}"))?;
+    for key in object.keys() {
+        if key != "state" && key != "commands" {
+            return Err(format!(
+                "the persisted widget state carries unexpected field {key:?}"
+            ));
+        }
+    }
+    if !object.get("state").is_some_and(Value::is_object) {
+        return Err("the persisted widget state is missing its \"state\" object".to_owned());
+    }
+    if let Some(commands) = object.get("commands") {
+        if !commands.is_array() {
+            return Err("the persisted widget commands field is not a list".to_owned());
+        }
+    }
+    states_from_document(document)
 }
 
 /// The whole number a command parameter carries.
@@ -2279,13 +2473,17 @@ fn capture_receipt_json(receipt: &CaptureReceipt) -> Value {
 
 /// The receipt a saved clip carries.
 fn clip_receipt_json(receipt: &ClipReceipt) -> Value {
-    json!({
+    let mut value = json!({
         "requested_seconds": receipt.requested_seconds,
         "retention_grown": receipt.retention_grown,
         "packet_count": receipt.packet_count,
         "byte_count": receipt.byte_count,
         "empty": receipt.empty,
-    })
+    });
+    if let Some(path) = &receipt.saved_path {
+        value["saved_path"] = json!(path);
+    }
+    value
 }
 
 /// The outcome one capture studio command left behind.
@@ -2340,9 +2538,45 @@ fn pad_outcome_json(outcome: &PadCommandOutcome) -> Value {
             "receipt": clip_receipt_json(receipt),
         }),
         PadCommandOutcome::CommandForwarded { command } => {
-            json!({"outcome": "command_forwarded", "command": command})
+            json!({"outcome": "command_forwarded", "command": command, "forwarded_command": command})
         }
     }
+}
+
+/// Apply a command forwarded from the macro pad to the in-memory capture
+/// studio state so recording, streaming, source selection, and tallies stay
+/// synchronized when forwarded through `press_key` or direct pad commands.
+fn apply_forwarded_to_studio(
+    studio: &mut CaptureStudioState,
+    command: &str,
+    parameter: Option<&str>,
+) -> Result<(), String> {
+    match command {
+        "start_capture"
+        | "stop_capture"
+        | "start_stream"
+        | "stop_stream"
+        | "select_previous_source"
+        | "select_next_source"
+        | "rescan_sources" => {
+            studio
+                .run_command(command, parameter)
+                .map_err(|e| e.to_string())?;
+        }
+        "select_source"
+        | "select_codec"
+        | "set_constant_frame_rate"
+        | "set_multi_track_audio"
+        | "select_transition" => {
+            if let Some(param) = parameter {
+                studio
+                    .run_command(command, Some(param))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Mirror the live tally state: a key that fires the capture or the stream
@@ -2385,6 +2619,7 @@ fn run_widget_command(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "the command carries no command name".to_owned())?;
     let parameter = object.get("parameter").and_then(|v| v.as_str());
+    let endpoint = object.get("endpoint").and_then(|v| v.as_str());
     let outcome = match widget {
         CAPTURE_STUDIO_WIDGET => match name {
             "set_mode" => {
@@ -2394,19 +2629,23 @@ fn run_widget_command(
                     .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
                 studio.set_mode(mode);
                 pad.set_mode(mode);
-                json!({"command": name, "mode": mode.label().to_ascii_lowercase()})
+                json!({
+                    "outcome": "mode_set",
+                    "command": name,
+                    "mode": mode.label().to_ascii_lowercase()
+                })
             }
             "set_frame_rate" => {
                 let rate = parse_count(parameter, "the frame rate")?;
                 let rate = u32::try_from(rate)
                     .map_err(|_| "the frame rate does not fit the engine".to_owned())?;
                 studio.set_frame_rate(rate).map_err(|e| e.to_string())?;
-                json!({"command": name, "frame_rate": rate})
+                json!({"outcome": "frame_rate_set", "command": name, "frame_rate": rate})
             }
             "set_bitrate_kbps" => {
                 let kbps = parse_count(parameter, "the bitrate")?;
                 studio.set_bitrate_kbps(kbps).map_err(|e| e.to_string())?;
-                json!({"command": name, "bitrate_kbps": kbps})
+                json!({"outcome": "bitrate_set", "command": name, "bitrate_kbps": kbps})
             }
             _ => studio
                 .run_command(name, parameter)
@@ -2414,10 +2653,28 @@ fn run_widget_command(
                 .map(|outcome| {
                     let mut value = studio_outcome_json(&outcome);
                     value["command"] = json!(name);
+                    if name == "start_stream" {
+                        if let Some(ep) = endpoint.or(parameter) {
+                            value["endpoint"] = json!(ep);
+                        }
+                    }
                     value
                 })?,
         },
         STREAM_DECK_PAD_WIDGET => match name {
+            "set_mode" => {
+                let mode = parameter
+                    .ok_or_else(|| "the command needs the mode".to_owned())?;
+                let mode = ProductMode::parse(mode)
+                    .ok_or_else(|| format!("the widgets hold no mode named {mode:?}"))?;
+                studio.set_mode(mode);
+                pad.set_mode(mode);
+                json!({
+                    "outcome": "mode_set",
+                    "command": name,
+                    "mode": mode.label().to_ascii_lowercase()
+                })
+            }
             "configure_grid" => {
                 let rows = object
                     .get("rows")
@@ -2430,7 +2687,7 @@ fn run_widget_command(
                     .ok_or_else(|| "the command needs the grid columns".to_owned())?
                     as usize;
                 pad.configure_grid(rows, columns).map_err(|e| e.to_string())?;
-                json!({"command": name, "rows": rows, "columns": columns})
+                json!({"outcome": "grid_configured", "command": name, "rows": rows, "columns": columns})
             }
             "assign_key" => {
                 let index = object
@@ -2447,7 +2704,27 @@ fn run_widget_command(
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "the command needs the command the key runs".to_owned())?;
                 pad.assign(index, label, runs).map_err(|e| e.to_string())?;
-                json!({"command": name, "index": index, "label": label, "runs": runs})
+                json!({
+                    "outcome": "key_assigned",
+                    "command": name,
+                    "index": index,
+                    "label": label,
+                    "runs": runs
+                })
+            }
+            "register_playbook" => {
+                let pb_name = parameter
+                    .or_else(|| object.get("name").and_then(|v| v.as_str()))
+                    .ok_or_else(|| "the command needs the playbook name".to_owned())?;
+                pad.register_playbook(pb_name).map_err(|e| e.to_string())?;
+                json!({"outcome": "playbook_registered", "command": name, "name": pb_name})
+            }
+            "set_clip_window" => {
+                let seconds = parse_count(parameter, "the clip window")?;
+                let seconds = u32::try_from(seconds)
+                    .map_err(|_| "the clip window does not fit the engine".to_owned())?;
+                pad.set_clip_window(seconds).map_err(|e| e.to_string())?;
+                json!({"outcome": "clip_window_set", "command": name, "clip_window_seconds": seconds})
             }
             "press_key" => {
                 let index = object
@@ -2456,19 +2733,42 @@ fn run_widget_command(
                     .ok_or_else(|| "the command needs the key index".to_owned())?
                     as usize;
                 let outcome = pad.press(index).map_err(|e| e.to_string())?;
+                if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
+                    apply_forwarded_to_studio(studio, command, parameter)?;
+                }
                 let mut value = pad_outcome_json(&outcome);
-                value["command"] = json!(name);
+                match outcome {
+                    PadCommandOutcome::CommandForwarded { .. } => {
+                        value["trigger"] = json!(name);
+                        if let Some(ep) = endpoint {
+                            value["endpoint"] = json!(ep);
+                        }
+                    }
+                    _ => {
+                        value["command"] = json!(name);
+                    }
+                }
                 value["index"] = json!(index);
                 value
             }
-            _ => pad
-                .run_command(name, parameter)
-                .map_err(|e| e.to_string())
-                .map(|outcome| {
-                    let mut value = pad_outcome_json(&outcome);
-                    value["command"] = json!(name);
-                    value
-                })?,
+            _ => {
+                let outcome = pad.run_command(name, parameter).map_err(|e| e.to_string())?;
+                if let PadCommandOutcome::CommandForwarded { ref command } = outcome {
+                    apply_forwarded_to_studio(studio, command, parameter)?;
+                }
+                let mut value = pad_outcome_json(&outcome);
+                match outcome {
+                    PadCommandOutcome::CommandForwarded { .. } => {
+                        if let Some(ep) = endpoint {
+                            value["endpoint"] = json!(ep);
+                        }
+                    }
+                    _ => {
+                        value["command"] = json!(name);
+                    }
+                }
+                value
+            }
         },
         other => return Err(format!("the widgets hold no widget named {other:?}")),
     };
@@ -2498,10 +2798,11 @@ impl CaptureStudioState {
     }
 
     /// Rebuild the state from a persisted document. A field the document does
-    /// not carry keeps its default; a field it carries with a value the engine
-    /// refuses is named rather than guessed at. The controls are applied while
-    /// the state still holds Professional mode, because Basic mode holds the
-    /// controls; the persisted mode is taken last.
+    /// not carry keeps its default; a field it carries with a wrong type or a
+    /// value the engine refuses fails explicitly rather than falling back to
+    /// defaults. The controls are applied while the state still holds
+    /// Professional mode, because Basic mode holds the controls; the persisted
+    /// mode is taken last.
     pub fn from_state(document: &Value) -> Result<Self, String> {
         let mut state = Self::new();
         if document.is_null() {
@@ -2555,26 +2856,44 @@ impl CaptureStudioState {
                 .ok_or_else(|| "the bitrate is not a whole number".to_owned())?;
             state.set_bitrate_kbps(kbps).map_err(|e| e.to_string())?;
         }
-        if let Some(codec) = object.get("codec").and_then(|v| v.as_str()) {
+        if let Some(value) = object.get("codec") {
+            let codec = value
+                .as_str()
+                .ok_or_else(|| "the codec is not text".to_owned())?;
             let codec = VideoCodec::parse(codec)
                 .ok_or_else(|| format!("the state carries no codec named {codec:?}"))?;
             state.set_codec(codec).map_err(|e| e.to_string())?;
         }
-        if let Some(on) = object.get("constant_frame_rate").and_then(|v| v.as_bool()) {
+        if let Some(value) = object.get("constant_frame_rate") {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| "constant_frame_rate is not a boolean".to_owned())?;
             state.set_constant_frame_rate(on).map_err(|e| e.to_string())?;
         }
-        if let Some(on) = object.get("multi_track_audio").and_then(|v| v.as_bool()) {
+        if let Some(value) = object.get("multi_track_audio") {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| "multi_track_audio is not a boolean".to_owned())?;
             state.set_multi_track_audio(on).map_err(|e| e.to_string())?;
         }
-        if let Some(transition) = object.get("transition").and_then(|v| v.as_str()) {
+        if let Some(value) = object.get("transition") {
+            let transition = value
+                .as_str()
+                .ok_or_else(|| "the transition is not text".to_owned())?;
             let transition = SceneTransition::parse(transition)
                 .ok_or_else(|| format!("the state carries no transition named {transition:?}"))?;
             state.set_transition(transition).map_err(|e| e.to_string())?;
         }
-        if let Some(source) = object.get("source").and_then(|v| v.as_str()) {
+        if let Some(value) = object.get("source") {
+            let source = value
+                .as_str()
+                .ok_or_else(|| "the source is not text".to_owned())?;
             state.select_source_named(source).map_err(|e| e.to_string())?;
         }
-        if let Some(mode) = object.get("mode").and_then(|v| v.as_str()) {
+        if let Some(value) = object.get("mode") {
+            let mode = value
+                .as_str()
+                .ok_or_else(|| "the mode is not text".to_owned())?;
             let mode = ProductMode::parse(mode)
                 .ok_or_else(|| format!("the state carries no mode named {mode:?}"))?;
             state.set_mode(mode);
@@ -2610,9 +2929,9 @@ impl StreamDeckPadState {
     }
 
     /// Rebuild the state from a persisted document. A field the document does
-    /// not carry keeps its default; a field it carries with a value the engine
-    /// refuses is named rather than guessed at. The mode is taken last,
-    /// because Basic mode holds the controls.
+    /// not carry keeps its default; a field it carries with a wrong type or a
+    /// value the engine refuses fails explicitly rather than falling back to
+    /// defaults. The mode is taken last, because Basic mode holds the controls.
     pub fn from_state(document: &Value) -> Result<Self, String> {
         let mut state = Self::new();
         if document.is_null() {
@@ -2621,20 +2940,27 @@ impl StreamDeckPadState {
         let object = document
             .as_object()
             .ok_or_else(|| format!("the macro pad state is not an object: {document}"))?;
-        if let Some(rows) = object.get("rows") {
-            let rows = rows
-                .as_u64()
+        if object.contains_key("rows") || object.contains_key("columns") {
+            let rows = object
+                .get("rows")
+                .and_then(|v| v.as_u64())
                 .ok_or_else(|| "the grid rows are not a whole number".to_owned())?
                 as usize;
             let columns = object
                 .get("columns")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| "the grid carries no columns".to_owned())?
+                .ok_or_else(|| "the grid columns are not a whole number".to_owned())?
                 as usize;
             state.configure_grid(rows, columns).map_err(|e| e.to_string())?;
         }
-        if let Some(keys) = object.get("keys").and_then(|v| v.as_array()) {
+        if let Some(value) = object.get("keys") {
+            let keys = value
+                .as_array()
+                .ok_or_else(|| "the pad keys are not a list".to_owned())?;
             for key in keys {
+                let key = key
+                    .as_object()
+                    .ok_or_else(|| "a pad key entry is not an object".to_owned())?;
                 let index = key
                     .get("index")
                     .and_then(|v| v.as_u64())
@@ -2652,19 +2978,29 @@ impl StreamDeckPadState {
                             .ok_or_else(|| "a key's command is not text".to_owned())?,
                     ),
                 };
-                let tally = match key.get("tally").and_then(|v| v.as_str()) {
-                    None => TallyState::Off,
-                    Some(label) => TallyState::parse(label).ok_or_else(|| {
-                        format!("a key carries no tally state named {label:?}")
-                    })?,
+                let tally = match key.get("tally") {
+                    None | Some(Value::Null) => TallyState::Off,
+                    Some(value) => {
+                        let label = value
+                            .as_str()
+                            .ok_or_else(|| "a key's tally is not text".to_owned())?;
+                        TallyState::parse(label).ok_or_else(|| {
+                            format!("a key carries no tally state named {label:?}")
+                        })?
+                    }
                 };
                 if let Some(command) = command {
                     state.assign(index, label, command).map_err(|e| e.to_string())?;
+                } else {
+                    state.set_key_label(index, label).map_err(|e| e.to_string())?;
                 }
-                let _ = state.set_tally(index, tally);
+                state.set_tally(index, tally).map_err(|e| e.to_string())?;
             }
         }
-        if let Some(playbooks) = object.get("playbooks").and_then(|v| v.as_array()) {
+        if let Some(value) = object.get("playbooks") {
+            let playbooks = value
+                .as_array()
+                .ok_or_else(|| "the playbook list is not a list".to_owned())?;
             for playbook in playbooks {
                 let name = playbook
                     .as_str()
@@ -2672,8 +3008,13 @@ impl StreamDeckPadState {
                 state.register_playbook(name).map_err(|e| e.to_string())?;
             }
         }
-        if let Some(name) = object.get("selected_playbook").and_then(|v| v.as_str()) {
-            state.select_playbook(name).map_err(|e| e.to_string())?;
+        if let Some(value) = object.get("selected_playbook") {
+            if !value.is_null() {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| "selected_playbook is not text".to_owned())?;
+                state.select_playbook(name).map_err(|e| e.to_string())?;
+            }
         }
         if let Some(window) = object.get("clip_window_seconds") {
             let window = window
@@ -2683,7 +3024,10 @@ impl StreamDeckPadState {
                 .map_err(|_| "the clip window does not fit the engine".to_owned())?;
             state.set_clip_window(window).map_err(|e| e.to_string())?;
         }
-        if let Some(mode) = object.get("mode").and_then(|v| v.as_str()) {
+        if let Some(value) = object.get("mode") {
+            let mode = value
+                .as_str()
+                .ok_or_else(|| "the mode is not text".to_owned())?;
             let mode = ProductMode::parse(mode)
                 .ok_or_else(|| format!("the state carries no mode named {mode:?}"))?;
             state.set_mode(mode);
@@ -2692,25 +3036,34 @@ impl StreamDeckPadState {
     }
 }
 
-/// The operation the command line and the headless server drive.
-///
-/// The input carries the state the two widgets hold and the commands to run
-/// against them. The state is seeded from what the caller merged into the
-/// input - the built-in defaults, the state the program persisted and the
-/// explicit state this call carries - and every command runs against the
-/// widget engines. The result carries the state the widgets hold afterwards
-/// and the outcome of every command; the caller persists that state, so the
-/// widgets hold their state across calls.
-pub fn operation(input: &Value) -> Result<Value, String> {
-    capture_studio_declaration().map_err(|e| e.to_string())?;
-    stream_deck_pad_declaration().map_err(|e| e.to_string())?;
-    let mut studio = CaptureStudioState::from_state(widget_document(input, CAPTURE_STUDIO_WIDGET))?;
-    let mut pad = StreamDeckPadState::from_state(widget_document(input, STREAM_DECK_PAD_WIDGET))?;
+/// The operation the command line and the headless server drive, seeded with
+/// live runtime state from the running studio process.
+pub fn operation_with_live(
+    input: &Value,
+    live: LiveRuntimeState,
+    extra_playbooks: &[String],
+) -> Result<Value, String> {
+    validate_shipped_declarations().map_err(|e| e.to_string())?;
+    let (mut studio, mut pad) = states_from_document(input)?;
+    studio.sync_live_state(
+        live.recording,
+        live.streaming,
+        live.retained_packets,
+        live.retained_bytes,
+    );
+    pad.set_retained(live.retained_packets, live.retained_bytes);
+    if !extra_playbooks.is_empty() {
+        pad.sync_playbooks(extra_playbooks);
+    }
     let mut outcomes = Vec::new();
-    if let Some(commands) = input.get("commands").and_then(|v| v.as_array()) {
-        for command in commands {
-            outcomes.push(run_widget_command(&mut studio, &mut pad, command)?);
+    match input.get("commands") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(commands)) => {
+            for command in commands {
+                outcomes.push(run_widget_command(&mut studio, &mut pad, command)?);
+            }
         }
+        Some(other) => return Err(format!("commands must be a list, found {other}")),
     }
     sync_tallies(&studio, &mut pad);
     Ok(json!({
@@ -2718,6 +3071,17 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),
             STREAM_DECK_PAD_WIDGET: pad.to_state(),
         },
+        "live": {
+            "recording": studio.recording(),
+            "streaming": studio.streaming(),
+            "retained_packets": live.retained_packets,
+            "retained_bytes": live.retained_bytes,
+        },
         "outcomes": outcomes,
     }))
+}
+
+/// The operation the command line drives against persisted widget state.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    operation_with_live(input, LiveRuntimeState::default(), &[])
 }

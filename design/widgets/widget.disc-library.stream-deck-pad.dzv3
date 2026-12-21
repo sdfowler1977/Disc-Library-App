@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:4c236383e2eebdff0bbc8e90cbfbb4e8a9d0652d2dd8434dd8a4c9d00432f3b0",
+  "content_digest": "sha256:88e1135c2acb31eee6db0f8215cb0a1e065e8256e495d57aa43f61944977ae5d",
   "data_contracts": [
     "stream-deck.pad",
     "stream-deck.pad.status",
@@ -237,7 +237,7 @@
           "enabled": true,
           "gap_dip": 8,
           "row_height_dip": 34,
-          "title": "Stream Deck Pad Panel",
+          "title": "Macro Pad Panel",
           "visible": true
         },
         "semantics": {
@@ -245,7 +245,7 @@
           "description": "The frame that carries the macro pad.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Stream Deck Pad Panel",
+          "name": "Macro Pad Panel",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "group",
@@ -557,9 +557,9 @@
               "control": "stepper",
               "field": "clip_window_seconds",
               "label": "Clip Window",
-              "maximum": 86400,
-              "minimum": 30,
-              "title": "Clip Window"
+              "summary": "The window an instant clip saves in seconds. Any positive duration of one second or more is accepted.",
+              "title": "Clip Window",
+              "unit": "s"
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
@@ -591,7 +591,7 @@
         },
         "properties": {
           "enabled": true,
-          "title": "Stream Deck Pad",
+          "title": "Macro Pad",
           "visible": true
         },
         "semantics": {
@@ -599,7 +599,7 @@
           "description": "The macro keys, the playbook and the clip window the pad carries.",
           "focusable": false,
           "keyboard_operation": "not_applicable",
-          "name": "Stream Deck Pad",
+          "name": "Macro Pad",
           "non_drag_alternative": "not_applicable",
           "protected": false,
           "role": "group",
@@ -736,7 +736,7 @@
     },
     "properties": {
       "enabled": true,
-      "title": "Stream Deck Pad",
+      "title": "Macro Pad",
       "visible": true
     },
     "semantics": {
@@ -744,7 +744,7 @@
       "description": "The macro pad that drives the capture studio.",
       "focusable": false,
       "keyboard_operation": "not_applicable",
-      "name": "Stream Deck Pad",
+      "name": "Macro Pad",
       "non_drag_alternative": "not_applicable",
       "protected": false,
       "role": "group",
@@ -852,7 +852,7 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
     "revision": "SOTA Baseline 8.0",
     "runtime_authority": false
   },
@@ -949,7 +949,7 @@
     "sdr_companion_required": true,
     "status": "declared_not_runtime_evidence"
   },
-  "title": "Stream Deck Pad",
+  "title": "Macro Pad",
   "web_policy": "policy_required",
   "widget_contract": {
     "authority": "the pad triggers the studio; the engine holds the capture",

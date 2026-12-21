@@ -149,6 +149,10 @@ struct StudioState {
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
     track_count: u64,
     profile: EncodeProfile,
+    transition: String,
+    mode: String,
+    selected_playbook: Option<String>,
+    pad_grid: (usize, usize),
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
@@ -197,24 +201,91 @@ fn save_profile(profile: &EncodeProfile) -> R<()> {
 }
 
 impl StudioState {
-    fn load(limits: crate::settings_registry::SettingsRegistry) -> Self {
+    fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
         let config = ReplayConfig::default_for(CaptureMode::Professional);
         let track_count = limits.get_int("studio.audio_tracks").unwrap() as u64;
-        Self {
+        let mut settings = EngineSettings::load();
+        let mut profile = load_profile();
+        let mut transition = "cut".to_owned();
+        let mut mode = "professional".to_owned();
+        let mut selected_playbook = None;
+        let mut pad_grid = (3usize, 5usize);
+        let mut replay_config = config;
+        let (widget_val, origin) = limits
+            .get_with_origin("capture_studio_widgets")
+            .map_err(|e| e.to_string())?;
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            let raw = widget_val
+                .as_text()
+                .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
+            let doc: V = serde_json::from_str(raw)
+                .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
+            let (studio_widget, pad_widget) =
+                crate::dazzle_capture_studio_widgets::validate_persisted_document(&doc)
+                    .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
+            settings.studio.fps = studio_widget.frame_rate();
+            settings.basic.fps = studio_widget.frame_rate();
+            if let Ok(kbps) = u32::try_from(studio_widget.bitrate_kbps()) {
+                settings.studio.video_bitrate_kbps = kbps;
+                settings.basic.video_bitrate_kbps = kbps;
+            }
+            let codec = studio_widget.codec().label().to_owned();
+            settings.studio.video_codec = codec.clone();
+            settings.basic.video_codec = codec.clone();
+            if !profile_path().exists() {
+                profile.codec = codec;
+            }
+            let timing = if studio_widget.constant_frame_rate() {
+                "cfr"
+            } else {
+                "vfr"
+            };
+            settings.studio.timing = timing.to_owned();
+            settings.basic.timing = timing.to_owned();
+            if studio_widget.multi_track_audio() {
+                let two = vec![
+                    crate::screen_capture::config::default_audio_track(),
+                    crate::screen_capture::config::default_audio_track(),
+                ];
+                settings.studio.audio_tracks = two.clone();
+                settings.basic.audio_tracks = two;
+            }
+            transition = studio_widget.transition().label().to_owned();
+            mode = studio_widget.mode().label().to_ascii_lowercase();
+            let replay_mode = if mode == "basic" {
+                CaptureMode::Basic
+            } else {
+                CaptureMode::Professional
+            };
+            if let Ok(cfg) = ReplayConfig::new(
+                replay_mode,
+                replay_config.retention_ms(),
+                replay_config.budget_bytes(),
+            ) {
+                replay_config = cfg;
+            }
+            selected_playbook = pad_widget.selected_playbook().map(str::to_owned);
+            pad_grid = pad_widget.grid_size();
+        }
+        Ok(Self {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
-            settings: EngineSettings::load(),
+            settings,
             capture: None,
             stream: None,
             audio: Default::default(),
             track_count,
             limits,
-            profile: load_profile(),
-            replay_config: config,
-            replay: Arc::new(Mutex::new(ReplayBuffer::new(config))),
+            profile,
+            transition,
+            mode,
+            selected_playbook,
+            pad_grid,
+            replay_config,
+            replay: Arc::new(Mutex::new(ReplayBuffer::new(replay_config))),
             control: Arc::new(Mutex::new(Default::default())),
             events: std::collections::VecDeque::new(),
             next_seq: 1,
-        }
+        })
     }
 }
 
@@ -460,12 +531,21 @@ fn widget_source(state: &V, name: &str) -> Option<(String, String)> {
     })
 }
 
-/// Report what the studio did with one bound widget outcome: the value the
-/// studio returned when it applied, or the error that stopped it.
-fn studio_applied(result: R<V>) -> V {
-    match result {
-        Ok(value) => json!({"applied": true, "result": value}),
-        Err(error) => json!({"applied": false, "error": error}),
+/// Normalize a widget source label into an identifier safe for scene layers.
+fn safe_source_token(text: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -475,7 +555,10 @@ impl Studio {
         let tracks = limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
         if tracks < 0 { return Err("Studio audio track count cannot be negative".into()); }
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() { *guard = Some(StudioState::load(limits)); return Ok(()); }
+        if guard.is_none() {
+            *guard = Some(StudioState::load(limits)?);
+            return Ok(());
+        }
         let st = guard.as_mut().unwrap();
         st.track_count = if tracks == 0 {
             let inputs = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
@@ -523,13 +606,27 @@ impl Studio {
                 "name": st.scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
                 "count": st.scenes.scenes.len(),
                 "scenes": scenes_json(&st.scenes),
+                "transition": st.transition,
             },
             "audio_tracks": audio_json(&st, offset),
             "source_tracks": crate::screen_capture::studio::recorder::audio_sources(&st.scenes)
                 .into_iter().enumerate().map(|(i, id)| json!({"track":i+2,"source":id})).collect::<Vec<_>>(),
             "track_count": st.track_count,
             "track_offset": offset,
-            "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
+            "encoder": {
+                "codec": st.profile.codec,
+                "preference": st.profile.preference,
+            },
+            "capture_settings": {
+                "mode": st.mode,
+                "fps": st.settings.studio.fps,
+                "bitrate_kbps": st.settings.studio.video_bitrate_kbps,
+                "codec": st.settings.studio.video_codec,
+                "timing": st.settings.studio.timing,
+                "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
+                "multi_track_audio": st.settings.studio.audio_tracks.len() > 1,
+                "transition": st.transition,
+            },
             "replay": replay_json(&st),
             "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             "events": {"count": st.events.len(), "next_seq": st.next_seq},
@@ -564,6 +661,7 @@ impl Studio {
             "hardware" => EncoderPreference::Hardware,
             _ => EncoderPreference::Auto,
         };
+        settings.studio.video_codec = st.profile.codec.clone();
         crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
         crate::screen_capture::settings::apply_overrides(&mut settings);
         st.settings.studio.fps = settings.studio.fps;
@@ -626,27 +724,72 @@ impl Studio {
         }
     }
 
-    fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
+    fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
         let mut st = self.lock();
-        if let Some(running) = st.stream.take() {
-            let summary = running.handle.stop()?;
-            self.log(&mut st,"stream_stopped",&format!("name={} frames={}",running.name,summary.frames));
-            return Ok(json!({"running":false,"frames":summary.frames,"output":summary.output.display().to_string()}));
+        if st.stream.is_some() {
+            return Err("A stream is already running".into());
         }
         let mut settings = st.settings.clone();
-        crate::screen_capture::settings::apply_studio(&mut settings,&st.limits)?;
+        settings.studio.encoder = match st.profile.preference.as_str() {
+            "software" => EncoderPreference::Software,
+            "hardware" => EncoderPreference::Hardware,
+            _ => EncoderPreference::Auto,
+        };
+        settings.studio.video_codec = st.profile.codec.clone();
+        crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
         crate::screen_capture::settings::apply_overrides(&mut settings);
-        if let Some(endpoint) = endpoint { settings.studio.stream_endpoint = endpoint.to_string(); }
-        if settings.studio.stream_endpoint.trim().is_empty() { return Err("Configure a stream endpoint before starting streaming".into()); }
+        if let Some(endpoint) = endpoint.filter(|e| !e.trim().is_empty()) {
+            settings.studio.stream_endpoint = endpoint.to_string();
+        }
+        if settings.studio.stream_endpoint.trim().is_empty() {
+            return Err("Configure a stream endpoint before starting streaming".into());
+        }
         crate::screen_capture::studio::stream::Endpoint::parse(&settings.studio.stream_endpoint)
             .map_err(|_| "Invalid stream endpoint")?;
-        let name = format!("stream-{}",now_ms());
+        let name = format!("stream-{}", now_ms());
         let dir = home().join("captures");
         fs::create_dir_all(&dir).s()?;
-        let handle = capture_engine::start_capture_with_replay(EngineMode::Studio,&settings,&dir,&name,None,Some(st.control.clone()))?;
-        st.stream = Some(RunningCapture {handle,name:name.clone()});
-        self.log(&mut st,"stream_started",&format!("name={name}"));
-        Ok(json!({"running":true,"name":name}))
+        let handle = capture_engine::start_capture_with_replay(
+            EngineMode::Studio,
+            &settings,
+            &dir,
+            &name,
+            None,
+            Some(st.control.clone()),
+        )?;
+        st.stream = Some(RunningCapture {
+            handle,
+            name: name.clone(),
+        });
+        self.log(&mut st, "stream_started", &format!("name={name}"));
+        Ok(json!({"running": true, "name": name}))
+    }
+
+    fn stream_stop(&self) -> R<V> {
+        let mut st = self.lock();
+        let running = st.stream.take().ok_or("No stream is running")?;
+        let summary = running.handle.stop()?;
+        self.log(
+            &mut st,
+            "stream_stopped",
+            &format!("name={} frames={}", running.name, summary.frames),
+        );
+        Ok(json!({
+            "running": false,
+            "stopped": true,
+            "name": running.name,
+            "frames": summary.frames,
+            "output": summary.output.display().to_string(),
+        }))
+    }
+
+    fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
+        let running = self.lock().stream.is_some();
+        if running {
+            self.stream_stop()
+        } else {
+            self.stream_start(endpoint)
+        }
     }
 
     fn scene_switch(&self, target: &str) -> R<V> {
@@ -830,6 +973,8 @@ impl Studio {
             codec: codec.clone(),
             preference: preference.clone(),
         };
+        st.settings.studio.video_codec = codec.clone();
+        st.settings.basic.video_codec = codec.clone();
         save_profile(&st.profile)?;
         self.log(
             &mut st,
@@ -1106,12 +1251,230 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
+    fn live_runtime_state(&self) -> crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+        let st = self.lock();
+        let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
+        crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+            recording: st.capture.is_some(),
+            streaming: st.stream.is_some(),
+            retained_packets: window.packet_count as u64,
+            retained_bytes: window.resident_bytes,
+        }
+    }
+
+    fn playbook_stems(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(entries) = fs::read_dir(playbook_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(stem) = name.strip_suffix(".md") {
+                    names.push(stem.to_owned());
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn set_mode(&self, mode: &str) -> R<V> {
+        let replay_mode = match mode {
+            "basic" => CaptureMode::Basic,
+            "professional" => CaptureMode::Professional,
+            other => return Err(format!("The studio holds no mode named '{other}'")),
+        };
+        let mut st = self.lock();
+        st.mode = mode.to_owned();
+        if st.replay_config.mode() != replay_mode {
+            let drained = st.replay.lock().unwrap_or_else(|p| p.into_inner()).flush_all();
+            let config = ReplayConfig::new(
+                replay_mode,
+                st.replay_config.retention_ms(),
+                st.replay_config.budget_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut ring = ReplayBuffer::new(config);
+            for packet in drained.packets {
+                let _ = ring.push(packet);
+            }
+            *st.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+            st.replay_config = config;
+        }
+        self.log(&mut st, "mode_set", &format!("mode={mode}"));
+        Ok(json!({"mode": mode}))
+    }
+
+    fn set_frame_rate(&self, fps: u32) -> R<V> {
+        if fps == 0 {
+            return Err("Frame rate must be at least one frame per second".into());
+        }
+        let mut st = self.lock();
+        st.settings.studio.fps = fps;
+        st.settings.basic.fps = fps;
+        self.log(&mut st, "frame_rate_set", &format!("fps={fps}"));
+        Ok(json!({"frame_rate": fps}))
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u64) -> R<V> {
+        if kbps == 0 {
+            return Err("Bitrate must be at least one kilobit per second".into());
+        }
+        let kbps_u32 =
+            u32::try_from(kbps).map_err(|_| "Bitrate exceeds the encoder field range".to_owned())?;
+        let mut st = self.lock();
+        st.settings.studio.video_bitrate_kbps = kbps_u32;
+        st.settings.basic.video_bitrate_kbps = kbps_u32;
+        self.log(&mut st, "bitrate_set", &format!("bitrate_kbps={kbps_u32}"));
+        Ok(json!({"bitrate_kbps": kbps_u32}))
+    }
+
+    fn set_constant_frame_rate(&self, on: bool) -> R<V> {
+        let timing = if on { "cfr" } else { "vfr" };
+        let mut st = self.lock();
+        st.settings.studio.timing = timing.to_owned();
+        st.settings.basic.timing = timing.to_owned();
+        self.log(
+            &mut st,
+            "constant_frame_rate_set",
+            &format!("on={on} timing={timing}"),
+        );
+        Ok(json!({"constant_frame_rate": on, "timing": timing}))
+    }
+
+    fn set_multi_track_audio(&self, on: bool) -> R<V> {
+        let tracks = if on {
+            vec![
+                crate::screen_capture::config::default_audio_track(),
+                crate::screen_capture::config::default_audio_track(),
+            ]
+        } else {
+            vec![crate::screen_capture::config::default_audio_track()]
+        };
+        let mut st = self.lock();
+        st.settings.studio.audio_tracks = tracks.clone();
+        st.settings.basic.audio_tracks = tracks;
+        if on && st.track_count < 2 {
+            st.track_count = 2;
+        }
+        let track_len = st.settings.studio.audio_tracks.len();
+        self.log(
+            &mut st,
+            "multi_track_audio_set",
+            &format!("on={on} tracks={track_len}"),
+        );
+        Ok(json!({
+            "multi_track_audio": on,
+            "audio_tracks": track_len,
+        }))
+    }
+
+    fn select_transition(&self, transition: &str) -> R<V> {
+        if !matches!(transition, "cut" | "fade" | "swipe" | "luma_wipe") {
+            return Err(format!(
+                "The transition '{transition}' is not one of cut, fade, swipe or luma_wipe"
+            ));
+        }
+        let mut st = self.lock();
+        st.transition = transition.to_owned();
+        self.log(
+            &mut st,
+            "transition_selected",
+            &format!("transition={transition}"),
+        );
+        Ok(json!({"transition": transition}))
+    }
+
+    fn rescan_sources(&self) -> R<V> {
+        let discovered = crate::capture::list_sources();
+        let sources: Vec<V> = discovered
+            .iter()
+            .map(|src| json!({"id": src.id, "label": src.label}))
+            .collect();
+        let mut st = self.lock();
+        self.log(
+            &mut st,
+            "sources_rescanned",
+            &format!("count={}", sources.len()),
+        );
+        Ok(json!({"count": sources.len(), "sources": sources}))
+    }
+
+    fn select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+        let id_arg = if kind == "media" {
+            if Path::new(name).is_file() {
+                Some(name.to_owned())
+            } else {
+                None
+            }
+        } else if kind == "srt" {
+            Some(name.to_owned())
+        } else {
+            Some(safe_source_token(name, kind))
+        };
+        let layer_arg = Some(safe_source_token(name, kind));
+        {
+            // Hide previously active layers on the scene so cycling through
+            // widget sources (e.g. Screen -> Media -> Color) leaves only the
+            // newly selected source active for the studio capture session.
+            let mut st = self.lock();
+            if let Some(scene) = st.scenes.active_scene_mut() {
+                for layer in &mut scene.layers {
+                    layer.visible = false;
+                }
+            }
+        }
+        self.source_switch(kind, id_arg.as_deref(), layer_arg.as_deref(), None)
+    }
+
+    fn select_playbook(&self, name: &str) -> R<V> {
+        let mut st = self.lock();
+        st.selected_playbook = Some(name.to_owned());
+        self.log(&mut st, "playbook_selected", &format!("name={name}"));
+        Ok(json!({"selected_playbook": name}))
+    }
+
+    fn configure_pad_grid(&self, rows: usize, columns: usize) -> R<V> {
+        if rows == 0 || columns == 0 {
+            return Err("Grid requires at least one row and one column".into());
+        }
+        let mut st = self.lock();
+        st.pad_grid = (rows, columns);
+        self.log(
+            &mut st,
+            "pad_grid_configured",
+            &format!("rows={rows} columns={columns}"),
+        );
+        Ok(json!({"rows": rows, "columns": columns}))
+    }
+
+    fn assign_pad_key(&self, index: usize, label: &str, runs: &str) -> R<V> {
+        let mut st = self.lock();
+        self.log(
+            &mut st,
+            "pad_key_assigned",
+            &format!("index={index} label={label} runs={runs}"),
+        );
+        Ok(json!({"index": index, "label": label, "runs": runs}))
+    }
+
+    fn apply_widget_settings(
+        &self,
+        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    ) -> R<()> {
+        self.refresh_settings()?;
+        self.set_mode(&studio.mode().label().to_ascii_lowercase())?;
+        self.set_frame_rate(studio.frame_rate())?;
+        self.set_bitrate_kbps(studio.bitrate_kbps())?;
+        self.encode_profile_select(studio.codec().label(), None)?;
+        self.set_constant_frame_rate(studio.constant_frame_rate())?;
+        self.set_multi_track_audio(studio.multi_track_audio())?;
+        self.select_transition(studio.transition().label())?;
+        Ok(())
+    }
+
     /// Bind the widget operation to the live studio. Every outcome the
-    /// widgets left behind runs against the real studio, and the report names
-    /// what the studio did for each outcome. An outcome the studio holds no
-    /// binding for is reported as unbound rather than dropped, so nothing is
-    /// silent.
-    fn sync_widget_studio(&self, result: &V) -> V {
+    /// widgets left behind runs against the real studio, and any failed or
+    /// unbound outcome fails the operation so callers receive `isError: true`.
+    fn sync_widget_studio(&self, result: &V) -> R<V> {
         let state = result
             .get("state")
             .and_then(|state| {
@@ -1130,90 +1493,180 @@ impl Studio {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string();
-                let applied = self.bind_widget_outcome(&state, &name, outcome);
-                bound.push(json!({"outcome": name, "studio": applied}));
+                let applied = self
+                    .bind_widget_outcome(&state, &name, outcome)
+                    .map_err(|error| format!("{name}: {error}"))?;
+                bound.push(json!({
+                    "outcome": name,
+                    "studio": {"applied": true, "result": applied}
+                }));
             }
         }
-        json!({"bound": bound})
+        Ok(json!({"bound": bound}))
     }
 
-    /// Run one widget outcome against the real studio and report what it did.
-    fn bind_widget_outcome(&self, state: &V, name: &str, outcome: &V) -> V {
+    /// Run one widget outcome against the real studio and return the applied
+    /// result or an explicit error.
+    fn bind_widget_outcome(&self, state: &V, name: &str, outcome: &V) -> R<V> {
         match name {
-            "recording_started" => studio_applied(self.command("capture_start", &[])),
-            "recording_stopped" => studio_applied(self.command("capture_stop", &[])),
+            "mode_set" => {
+                let mode = outcome["mode"].as_str().unwrap_or_default();
+                self.set_mode(mode)
+            }
+            "frame_rate_set" => {
+                let fps = outcome["frame_rate"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("Missing or invalid frame_rate")?;
+                self.set_frame_rate(fps)
+            }
+            "bitrate_set" => {
+                let kbps = outcome["bitrate_kbps"]
+                    .as_u64()
+                    .ok_or("Missing or invalid bitrate_kbps")?;
+                self.set_bitrate_kbps(kbps)
+            }
+            "recording_started" => self.command("capture_start", &[]),
+            "recording_stopped" => self.command("capture_stop", &[]),
+            "streaming_started" => {
+                let endpoint = outcome.get("endpoint").and_then(|v| v.as_str());
+                self.stream_start(endpoint)
+            }
+            "streaming_stopped" => self.stream_stop(),
             "clip_saved" => {
-                let seconds = outcome["receipt"]["requested_seconds"].as_u64().unwrap_or(0);
-                studio_applied(self.command(
+                let seconds = outcome["receipt"]["requested_seconds"]
+                    .as_u64()
+                    .ok_or("Missing requested_seconds")?;
+                self.command(
                     "replay_save",
                     &[("duration_seconds".to_string(), seconds.to_string())],
-                ))
+                )
+            }
+            "playbook_registered" => {
+                let playbook = outcome["name"].as_str().unwrap_or_default();
+                Ok(json!({"registered": playbook}))
+            }
+            "playbook_selected" => {
+                let playbook = outcome["name"].as_str().unwrap_or_default();
+                self.select_playbook(playbook)
             }
             "playbook_run" => {
                 let playbook = outcome["receipt"]["name"].as_str().unwrap_or_default();
-                studio_applied(self.command(
+                self.command(
                     "playbook_run",
                     &[("name".to_string(), playbook.to_string())],
-                ))
+                )
+            }
+            "clip_window_set" => {
+                let seconds = outcome["clip_window_seconds"]
+                    .as_u64()
+                    .ok_or("Missing clip_window_seconds")?;
+                Ok(json!({"clip_window_seconds": seconds}))
+            }
+            "grid_configured" => {
+                let rows = outcome["rows"].as_u64().ok_or("Missing rows")? as usize;
+                let columns = outcome["columns"].as_u64().ok_or("Missing columns")? as usize;
+                self.configure_pad_grid(rows, columns)
+            }
+            "key_assigned" => {
+                let index = outcome["index"].as_u64().ok_or("Missing index")? as usize;
+                let label = outcome["label"].as_str().unwrap_or_default();
+                let runs = outcome["runs"].as_str().unwrap_or_default();
+                self.assign_pad_key(index, label, runs)
             }
             "source_selected" => {
                 let source = outcome["source"].as_str().unwrap_or_default();
-                match widget_source(state, source) {
-                    Some((kind, id)) => studio_applied(self.command(
-                        "source_switch",
-                        &[("kind".to_string(), kind), ("id".to_string(), id)],
-                    )),
-                    None => json!({
-                        "applied": false,
-                        "error": format!("the widget carries no source named {source:?}")
-                    }),
-                }
+                let (kind, id) = widget_source(state, source).ok_or_else(|| {
+                    format!("the widget carries no source named {source:?}")
+                })?;
+                self.select_widget_source(&kind, &id)
             }
+            "sources_rescanned" => self.rescan_sources(),
             "codec_selected" => {
                 let codec = outcome["codec"].as_str().unwrap_or_default();
-                studio_applied(self.command(
+                self.command(
                     "encode_profile",
                     &[("codec".to_string(), codec.to_string())],
-                ))
+                )
+            }
+            "constant_frame_rate_set" => {
+                let on = outcome["on"]
+                    .as_bool()
+                    .ok_or("Missing constant_frame_rate flag")?;
+                self.set_constant_frame_rate(on)
+            }
+            "multi_track_audio_set" => {
+                let on = outcome["on"]
+                    .as_bool()
+                    .ok_or("Missing multi_track_audio flag")?;
+                self.set_multi_track_audio(on)
+            }
+            "transition_selected" => {
+                let transition = outcome["transition"].as_str().unwrap_or_default();
+                self.select_transition(transition)
             }
             "command_forwarded" => {
-                let command = outcome["command"].as_str().unwrap_or_default();
+                let command = outcome
+                    .get("forwarded_command")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| outcome.get("command").and_then(|v| v.as_str()))
+                    .unwrap_or_default();
                 match command {
-                    "start_capture" => studio_applied(self.command("capture_start", &[])),
-                    "stop_capture" => studio_applied(self.command("capture_stop", &[])),
-                    "select_source" => {
+                    "start_capture" => self.command("capture_start", &[]),
+                    "stop_capture" => self.command("capture_stop", &[]),
+                    "start_stream" => {
+                        let endpoint = outcome.get("endpoint").and_then(|v| v.as_str());
+                        self.stream_start(endpoint)
+                    }
+                    "stop_stream" => self.stream_stop(),
+                    "select_source" | "select_previous_source" | "select_next_source" => {
                         let source = state
                             .get("source")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        match widget_source(state, source) {
-                            Some((kind, id)) => studio_applied(self.command(
-                                "source_switch",
-                                &[("kind".to_string(), kind), ("id".to_string(), id)],
-                            )),
-                            None => json!({
-                                "applied": false,
-                                "error": format!("the widget carries no source named {source:?}")
-                            }),
-                        }
+                        let (kind, id) = widget_source(state, source).ok_or_else(|| {
+                            format!("the widget carries no source named {source:?}")
+                        })?;
+                        self.select_widget_source(&kind, &id)
                     }
+                    "rescan_sources" => self.rescan_sources(),
                     "select_codec" => {
                         let codec = state
                             .get("codec")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        studio_applied(self.command(
+                        self.command(
                             "encode_profile",
                             &[("codec".to_string(), codec.to_string())],
-                        ))
+                        )
                     }
-                    other => studio_applied(self.command(other, &[])),
+                    "set_constant_frame_rate" => {
+                        let on = state
+                            .get("constant_frame_rate")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.set_constant_frame_rate(on)
+                    }
+                    "set_multi_track_audio" => {
+                        let on = state
+                            .get("multi_track_audio")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        self.set_multi_track_audio(on)
+                    }
+                    "select_transition" => {
+                        let transition = state
+                            .get("transition")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cut");
+                        self.select_transition(transition)
+                    }
+                    other => self.command(other, &[]),
                 }
             }
-            _ => json!({
-                "applied": false,
-                "error": "the studio holds no binding for this outcome"
-            }),
+            other => Err(format!(
+                "the studio holds no binding for outcome {other:?}"
+            )),
         }
     }
 
@@ -1241,6 +1694,8 @@ impl Studio {
         match name {
             "capture_start" => self.capture_start(find("name"), find("scene")),
             "capture_stop" => self.capture_stop(),
+            "stream_start" => self.stream_start(find("endpoint")),
+            "stream_stop" => self.stream_stop(),
             "scene_switch" => self.scene_switch(required("scene")?),
             "scene_new" => self.scene_new(
                 required("name")?,
@@ -1248,6 +1703,31 @@ impl Studio {
                 find("height").and_then(|v| v.parse().ok()),
             ),
             "source_switch" => self.source_switch(required("kind")?, find("id"), find("layer"), find("scene")),
+            "rescan_sources" => self.rescan_sources(),
+            "set_mode" => self.set_mode(required("mode")?),
+            "set_frame_rate" => {
+                let fps = u32::try_from(count("frame_rate")?)
+                    .map_err(|_| "Frame rate exceeds the encoder field range".to_owned())?;
+                self.set_frame_rate(fps)
+            }
+            "set_bitrate_kbps" => self.set_bitrate_kbps(count("bitrate_kbps")?),
+            "set_constant_frame_rate" => {
+                let on = match required("on")? {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    other => return Err(format!("The CFR flag '{other}' is not true or false")),
+                };
+                self.set_constant_frame_rate(on)
+            }
+            "set_multi_track_audio" => {
+                let on = match required("on")? {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    other => return Err(format!("The multi-track flag '{other}' is not true or false")),
+                };
+                self.set_multi_track_audio(on)
+            }
+            "select_transition" => self.select_transition(required("transition")?),
             "audio_mute" => {
                 let mute = match find("mute") {
                     None => None,
@@ -1273,6 +1753,7 @@ impl Studio {
                 find("name"),
                 find("source_wav"),
             ),
+            "playbook_run" => self.run_playbook(required("name")?),
             "studio_export" => self.export(),
             "studio_status" => self.status(0),
             "studio_events" => self.events_after(
@@ -1312,6 +1793,49 @@ impl State {
         self.shared.studio.refresh_settings()?;
         let state = self.shared.studio.lock();
         Ok((state.replay.clone(), state.control.clone()))
+    }
+    pub(crate) fn replay_stats(&self) -> R<(u64, u64)> {
+        self.shared.studio.refresh_settings()?;
+        let live = self.shared.studio.live_runtime_state();
+        Ok((live.retained_packets, live.retained_bytes))
+    }
+    pub(crate) fn replay_save(&self, duration_seconds: u64, name: Option<&str>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.replay_save(duration_seconds, None, None, name, None)
+    }
+    pub(crate) fn studio_stream_start(&self, endpoint: Option<&str>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.stream_start(endpoint)
+    }
+    pub(crate) fn studio_stream_stop(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.stream_stop()
+    }
+    pub(crate) fn studio_streaming(&self) -> bool {
+        self.shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|st| st.stream.is_some())
+    }
+    pub(crate) fn studio_playbook_run(&self, name: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.run_playbook(name)
+    }
+    pub(crate) fn studio_playbooks(&self) -> Vec<String> {
+        self.shared.studio.playbook_stems()
+    }
+    pub(crate) fn studio_apply_widget_settings(
+        &self,
+        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    ) -> R<()> {
+        self.shared.studio.apply_widget_settings(studio)
+    }
+    pub(crate) fn studio_select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.select_widget_source(kind, name)
     }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
@@ -1686,14 +2210,48 @@ impl App for Desktop {
                 Some(V::Null) | None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
-            let mut result = crate::engine_cli::operation(k, &input)?;
             if k == "capture_studio_widgets" {
-                // The widget operation leaves the widgets holding state; bind
-                // the live studio to it and report what the studio applied.
-                let sync = self.studio.sync_widget_studio(&result);
+                self.studio.refresh_settings()?;
+                let merged = crate::engine_cli::operation_input(k, &input, false)?;
+                let live = self.studio.live_runtime_state();
+                let playbooks = self.studio.playbook_stems();
+                let mut result = crate::dazzle_capture_studio_widgets::operation_with_live(
+                    &merged,
+                    live,
+                    &playbooks,
+                )?;
+                let sync = self.studio.sync_widget_studio(&result)?;
+                let after = self.studio.live_runtime_state();
+                // Rebuild tallies against actual post-apply live studio state.
+                if let Ok((mut studio_state, mut pad_state)) =
+                    crate::dazzle_capture_studio_widgets::states_from_document(&result)
+                {
+                    studio_state.sync_live_state(
+                        after.recording,
+                        after.streaming,
+                        after.retained_packets,
+                        after.retained_bytes,
+                    );
+                    crate::dazzle_capture_studio_widgets::sync_tallies(
+                        &studio_state,
+                        &mut pad_state,
+                    );
+                    result["state"] = json!({
+                        crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
+                        crate::dazzle_capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
+                    });
+                }
+                result["live"] = json!({
+                    "recording": after.recording,
+                    "streaming": after.streaming,
+                    "retained_packets": after.retained_packets,
+                    "retained_bytes": after.retained_bytes,
+                });
                 result["studio_sync"] = sync;
+                crate::engine_cli::persist_capture_studio_result(&result)?;
+                return Ok(result);
             }
-            return Ok(result);
+            return crate::engine_cli::operation(k, &input);
         }
         if k.starts_with("studio_") || matches!(k, "capture_start" | "capture_stop" | "scene_switch" | "scene_new" | "source_switch" | "audio_mute" | "audio_gain" | "encode_profile" | "replay_save" | "playbook_run") {
             self.studio.refresh_settings()?;

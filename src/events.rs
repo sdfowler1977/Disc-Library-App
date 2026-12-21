@@ -1,6 +1,8 @@
-pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
+pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
+    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
     let win = start(snapshot.is_some());
-    let mut a = App::new(win);
+    let mut a = App::try_new(win)?;
     let mut c = Canvas::new(1200, 750);
     if let Some(p) = snapshot {
         a.drives = drives();
@@ -111,7 +113,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
         }
         a.draw(&mut c);
         c.save_snapshot(p, screen);
-        return;
+        return Ok(());
     }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
@@ -204,7 +206,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if !matches!(a.page, Page::Main | Page::Settings) {
+                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
                             a.page = Page::Main
                         }
                     }
@@ -289,4 +291,5 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             16
         }));
     }
+    Ok(())
 }

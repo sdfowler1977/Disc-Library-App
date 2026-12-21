@@ -193,13 +193,19 @@ fn main() {
                 }
             }
         }
-        ui::run(
+        if let Err(e) = ui::run(
             None,
             a.get(2).map(String::as_str),
             a.get(3).map(String::as_str).unwrap_or(""),
-        );
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     } else if a.len() == 3 && a[1] == "--skip-disc" {
-        ui::run(Some(&a[2]), None, "")
+        if let Err(e) = ui::run(Some(&a[2]), None, "") {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     } else if a.len() > 1 && a[1] == "--vhs-restore" {
         match vhs_restore::run(&a) {
             Ok(s) => println!("{s}"),
@@ -216,8 +222,9 @@ fn main() {
                 std::process::exit(1)
             }
         }
-    } else {
-        ui::run(None, None, "")
+    } else if let Err(e) = ui::run(None, None, "") {
+        eprintln!("{e}");
+        std::process::exit(1);
     }
 }
 #[cfg(test)]

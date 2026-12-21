@@ -2847,7 +2847,39 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
             crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
         }
     }
+    if name == "capture_studio_widgets" {
+        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+            values.clone(),
+        ))?;
+    }
     Ok(values)
+}
+
+fn merge_widget_state_layer(
+    target: &mut serde_json::Map<String, Value>,
+    incoming: serde_json::Map<String, Value>,
+) {
+    for (key, value) in incoming {
+        if key == "state" {
+            if let (Some(Value::Object(dst_state)), Value::Object(src_state)) =
+                (target.get_mut("state"), &value)
+            {
+                for (widget, widget_val) in src_state {
+                    if let (Some(Value::Object(dst_widget)), Value::Object(src_widget)) =
+                        (dst_state.get_mut(widget), widget_val)
+                    {
+                        for (field, field_val) in src_widget {
+                            dst_widget.insert(field.clone(), field_val.clone());
+                        }
+                    } else {
+                        dst_state.insert(widget.clone(), widget_val.clone());
+                    }
+                }
+                continue;
+            }
+        }
+        target.insert(key, value);
+    }
 }
 
 /// Resolve only the local secret source. Request parameters cannot redirect
@@ -2897,7 +2929,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if gui && name != "dvd_nav" { fields.append(&mut explicit); }
+    if gui && name != "dvd_nav" {
+        if name == "capture_studio_widgets" {
+            merge_widget_state_layer(&mut fields, explicit.clone());
+        } else {
+            fields.append(&mut explicit);
+        }
+    }
     if !gui && explicit.contains_key("passphrase_file") {
         return Err("Configure the passphrase file locally in settings".into());
     }
@@ -2906,10 +2944,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
     if origin != Origin::BuiltInDefault {
         let saved = defaults.to_json();
-        fields.extend(
+        let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
-                .map_err(|e| format!("studio.json: {name}: {e}"))?,
-        );
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        if name == "capture_studio_widgets" {
+            merge_widget_state_layer(&mut fields, saved_map);
+        } else {
+            fields.extend(saved_map);
+        }
     }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
@@ -2946,7 +2988,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.insert(field.into(), value);
         }
     }
-    fields.append(&mut explicit);
+    if name == "capture_studio_widgets" {
+        merge_widget_state_layer(&mut fields, explicit);
+    } else {
+        fields.append(&mut explicit);
+    }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {
             fields.insert("passphrase".into(), Value::String(secret));
@@ -2990,7 +3036,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
 }
 
 /// Write the state a widget operation left behind into the settings store,
-/// under the operation's own key, and save the store to studio.json.
+/// wrapped under `"state"` so the next CLI, `--serve`, or GUI load restores
+/// every saved field cleanly, and save the store to studio.json.
 fn persist_widget_state(
     settings: &mut crate::settings_registry::SettingsRegistry,
     result: &Value,
@@ -2998,6 +3045,8 @@ fn persist_widget_state(
     let state = result
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
+    let wrapped = serde_json::json!({"state": state});
+    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lock = File::options()
@@ -3010,10 +3059,56 @@ fn persist_widget_state(
     settings
         .set_user(
             "capture_studio_widgets",
-            crate::settings_registry::SettingValue::Text(state.to_string()),
+            crate::settings_registry::SettingValue::Text(wrapped.to_string()),
         )
         .map_err(|e| e.to_string())?;
     save_settings_store(settings, &dir)
+}
+
+/// Persist the state produced by a capture studio widget operation result.
+pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
+    let mut settings = runtime_settings()?;
+    persist_widget_state(&mut settings, result)
+}
+
+/// Load persisted Capture Studio and Macro Pad states from `studio.json`,
+/// returning built-in defaults only when no override has been saved, and
+/// failing explicitly if saved state is corrupt.
+pub(crate) fn load_capture_studio_widgets() -> R<(
+    crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+)> {
+    use crate::settings_registry::Origin;
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("capture_studio_widgets")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
+    let document: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
+    if origin == Origin::BuiltInDefault {
+        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+    } else {
+        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+            .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
+    }
+}
+
+/// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
+pub(crate) fn save_capture_studio_widgets(
+    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+) -> R<()> {
+    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    let result = serde_json::json!({
+        "state": {
+            CAPTURE_STUDIO_WIDGET: studio.to_state(),
+            STREAM_DECK_PAD_WIDGET: pad.to_state(),
+        }
+    });
+    persist_capture_studio_result(&result)
 }
 
 /// Write the settings store to studio.json, retaining the older Studio values

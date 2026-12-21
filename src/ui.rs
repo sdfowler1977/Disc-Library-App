@@ -83,6 +83,8 @@ struct App {
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
     /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
     cap_editing: String,
+    /// Current page in the Capture source list (4 sources per page, no cap).
+    cap_src_page: usize,
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
@@ -98,27 +100,28 @@ struct App {
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
     stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
-    /// The live edit buffers for the Capture Studio's two text controls. They
-    /// carry the digits the operator is typing; each parsed value is written
-    /// straight through to the widget state, so the buffer is only ever the
-    /// in-flight text and the state holds the committed number.
+    /// The live edit buffers for the Capture Studio's two text controls and
+    /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
-    /// How many pictures the live capture has already fed into the capture
-    /// studio and macro pad replay rings. The rings are fed the pictures each
-    /// capture adds on top of this count, so an instant clip saves the window
-    /// the ring holds. Reset when a new capture starts.
-    cs_ring_frames: u64,
+    pad_clip_window_buf: String,
+    /// Macro Pad key pagination, selected key index for assignment, and
+    /// selected command index into `PAD_KEY_COMMANDS`.
+    pad_key_page: usize,
+    pad_selected_key: usize,
+    pad_cmd_idx: usize,
 }
 impl App {
-    fn new(win: H) -> Self {
+    fn try_new(win: H) -> R<Self> {
         let cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
-        let capture_studio = crate::dazzle_capture_studio_widgets::CaptureStudioState::new();
-        let stream_deck = crate::dazzle_capture_studio_widgets::StreamDeckPadState::new();
+        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let mcp = bridge::State::default();
+        stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -151,7 +154,7 @@ impl App {
             preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
-            mcp: Default::default(),
+            mcp,
             network: String::new(),
             notice_tx,
             notice_rx,
@@ -171,6 +174,7 @@ impl App {
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
+            cap_src_page: 0,
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
@@ -180,14 +184,21 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
-            cs_ring_frames: 0,
+            pad_clip_window_buf,
+            pad_key_page: 0,
+            pad_selected_key: 0,
+            pad_cmd_idx: 0,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
         }
         a.mcp.update(&a.jobs);
         a.connect();
-        a
+        Ok(a)
+    }
+    #[cfg(test)]
+    fn new(win: H) -> Self {
+        Self::try_new(win).expect("initialize app")
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -322,18 +333,12 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
-        // The live capture feeds the capture studio and macro pad replay rings,
-        // so an instant clip saves the window the ring holds. The rings are fed
-        // the pictures each capture adds on top of the count already fed.
-        if let Some(handle) = self.capture.as_ref() {
-            let frames = handle.frames();
-            if frames > self.cs_ring_frames {
-                let delta = frames - self.cs_ring_frames;
-                self.cs_ring_frames = frames;
-                let fps = u64::from(self.capture_studio.frame_rate().max(1));
-                let bytes_per_frame = (self.capture_studio.bitrate_kbps() * 1000) / (8 * fps);
-                self.capture_studio.retain(delta, delta * bytes_per_frame);
-                self.stream_deck.retain(delta, delta * bytes_per_frame);
+        // Sync real encoded packet and byte counts from the live replay ring
+        // into the Capture Studio and Macro Pad widgets (never estimated bytes).
+        if self.capture.is_some() {
+            if let Ok((packets, bytes)) = self.mcp.replay_stats() {
+                self.capture_studio.set_retained(packets, bytes);
+                self.stream_deck.set_retained(packets, bytes);
             }
         }
         if let Ok(m) = self.notice_rx.try_recv() {
@@ -1573,6 +1578,266 @@ mod ui_tests {
         a.action("capmode:basic").unwrap();
         assert_eq!(a.edit.extra.capture_mode, "basic");
         assert_eq!(a.edit.extra.capture_scene, "Main scene");
+    }
+
+    #[test]
+    fn capture_studio_and_macro_pad_gui_wire_real_engine_persistence_and_layout() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-e2e");
+        // Seed a real playbook on disk so the Macro Pad discovers and runs it.
+        let pb_dir = data.path.join("capture-playbooks");
+        fs::create_dir_all(&pb_dir).unwrap();
+        fs::write(
+            pb_dir.join("gui-check.md"),
+            "# Gui Check\n```action\naudio_mute track=1 mute=true\n```\n",
+        )
+        .unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        // Verify >= 4 capture sources render on page 0 and pagination reaches all sources.
+        app.cap_sources = (0..6)
+            .map(|i| crate::capture::CaptureSource {
+                id: format!("screen:{i}"),
+                label: format!("Display {i}"),
+                hwnd: 0,
+            })
+            .collect();
+        app.draw(&mut canvas);
+        let keys: Vec<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        for src_key in ["cap_src:0", "cap_src:1", "cap_src:2", "cap_src:3", "cap_src_next"] {
+            assert!(keys.iter().any(|k| k == src_key), "missing {src_key}");
+        }
+        app.action("cap_src_next").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "cap_src:4"));
+        assert!(app.hits.iter().any(|h| h.action == "cap_src:5"));
+
+        // Verify all declared Macro Pad configuration controls render in live GUI.
+        for pad_ctrl in [
+            "pad_mode",
+            "pad_sel_prev",
+            "pad_sel_next",
+            "pad_cmd_prev",
+            "pad_cmd_next",
+            "pad_assign",
+            "pad_pb_prev",
+            "pad_pb_next",
+            "pad_run_playbook",
+            "pad_clip_less",
+            "pad_clip_more",
+            "capedit:pad_clip_window",
+            "pad_instant_clip",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == pad_ctrl),
+                "missing Macro Pad control {pad_ctrl}"
+            );
+        }
+
+        // Verify EVERY key of a 5x5 grid is reachable via pagination (zero skipped keys).
+        app.stream_deck.configure_grid(5, 5).unwrap();
+        app.pad_key_page = 0;
+        let mut reached = HashSet::new();
+        for _ in 0..10 {
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("pad_key:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        reached.insert(idx);
+                    }
+                }
+            }
+            if reached.len() == 25 {
+                break;
+            }
+            app.action("pad_page_next").unwrap();
+        }
+        assert_eq!(reached.len(), 25, "all 25 pad keys must be reachable");
+
+        // Verify typed input has no 120-digit cap.
+        app.action("capedit:cs_bitrate").unwrap();
+        for _ in 0..app.cs_bitrate_buf.len() {
+            app.input("\u{8}");
+        }
+        let long_digits = "9".repeat(130);
+        app.input(&long_digits);
+        assert_eq!(app.cs_bitrate_buf.len(), 130, "120-digit cap must be gone");
+        for _ in 0..130 {
+            app.input("\u{8}");
+        }
+        app.input("9500");
+        assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
+
+        // Configure Capture Studio settings and Macro Pad controls in GUI.
+        app.action("capedit:cs_frame_rate").unwrap();
+        for _ in 0..app.cs_frame_rate_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input("30");
+        app.action("cs_codec:h264").unwrap();
+        app.action("cs_cfr").unwrap();
+        app.action("cs_multi").unwrap();
+        app.action("cs_transition:swipe").unwrap();
+        assert_eq!(app.capture_studio.frame_rate(), 30);
+        assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
+        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert!(app.capture_studio.constant_frame_rate());
+        assert!(app.capture_studio.multi_track_audio());
+        assert_eq!(
+            app.capture_studio.transition(),
+            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+        );
+
+        // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
+        app.action("pad_mode").unwrap();
+        assert_eq!(
+            app.stream_deck.mode(),
+            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+        );
+        app.action("pad_mode").unwrap();
+        assert_eq!(
+            app.stream_deck.mode(),
+            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+        );
+        app.action("capedit:pad_clip_window").unwrap();
+        for _ in 0..app.pad_clip_window_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input("100000");
+        assert_eq!(app.stream_deck.clip_window_seconds(), 100000);
+        for _ in 0..app.pad_clip_window_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input("2");
+        assert_eq!(app.stream_deck.clip_window_seconds(), 2);
+
+        // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
+        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
+            app.pad_selected_key = key_idx;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
+            app.action("pad_assign").unwrap();
+        };
+        assign_via_gui(&mut app, 0, "start_capture");
+        assign_via_gui(&mut app, 1, "stop_capture");
+        assign_via_gui(&mut app, 2, "save_replay_clip");
+
+        // Run real playbook from Macro Pad GUI.
+        app.action("pad_pb_next").unwrap();
+        assert_eq!(app.stream_deck.selected_playbook(), Some("gui-check"));
+        app.action("pad_run_playbook").unwrap();
+        assert!(
+            app.status.contains("gui-check") && app.status.contains("1 actions"),
+            "unexpected playbook status: {}",
+            app.status
+        );
+
+        // Stream without configured endpoint and Save clip on empty ring must fail honestly.
+        app.action("cs_stream").unwrap();
+        assert!(!app.capture_studio.streaming(), "stream must not fake running");
+        assert!(app.status.contains("Stream error"), "{}", app.status);
+        app.action("cs_clip").unwrap();
+        assert!(app.capture_studio.last_clip().is_none(), "empty ring must not fake saved clip");
+        assert!(app.status.contains("Replay save failed"), "{}", app.status);
+
+        // Relaunch GUI and prove ALL saved Capture Studio + Macro Pad state is restored.
+        drop(app);
+        // Save a compact 64x64 scene before relaunching so the live capture test
+        // encodes real H.264 frames quickly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+        let mut relaunched = App::try_new(start(true)).expect("relaunch GUI with saved state");
+        assert_eq!(relaunched.capture_studio.frame_rate(), 30);
+        assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
+        assert_eq!(
+            relaunched.capture_studio.codec(),
+            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+        );
+        assert!(relaunched.capture_studio.constant_frame_rate());
+        assert!(relaunched.capture_studio.multi_track_audio());
+        assert_eq!(
+            relaunched.capture_studio.transition(),
+            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+        );
+        assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
+        assert_eq!(
+            relaunched.stream_deck.key(0).and_then(|k| k.command.as_deref()),
+            Some("start_capture")
+        );
+        assert_eq!(
+            relaunched.stream_deck.key(2).and_then(|k| k.command.as_deref()),
+            Some("save_replay_clip")
+        );
+        assert_eq!(relaunched.stream_deck.clip_window_seconds(), 2);
+
+        // Real GUI recording + real ReplayBuffer packets + real Save clip & Instant clip MP4s.
+        relaunched.action("capture_page").unwrap();
+        while relaunched.capture_studio.selected_source().name != "Color" {
+            relaunched.action("cs_src_next").unwrap();
+        }
+        // Start real recording via Macro Pad key 0 (start_capture).
+        relaunched.action("pad_key:0").unwrap();
+        assert!(relaunched.capture.is_some(), "live capture did not start: {}", relaunched.status);
+        assert!(relaunched.capture_studio.recording());
+        assert_eq!(
+            relaunched.stream_deck.tally(0).unwrap(),
+            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            relaunched.poll();
+            if relaunched
+                .mcp
+                .replay_stats()
+                .is_ok_and(|(packets, bytes)| packets > 0 && bytes > 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Save real replay clip via Capture Studio Save clip button (cs_clip).
+        relaunched.action("cs_clip").unwrap();
+        let saved_clip = relaunched
+            .capture_studio
+            .last_clip()
+            .and_then(|r| r.saved_path.clone())
+            .unwrap_or_else(|| panic!("cs_clip did not save a real file: {}", relaunched.status));
+        let decoded = crate::footage::read(std::path::Path::new(&saved_clip))
+            .expect("GUI saved replay clip must decode as valid media");
+        assert!(!decoded.frames.is_empty(), "replay clip has zero decoded frames");
+
+        // Save another real replay clip via Macro Pad Instant clip button.
+        thread::sleep(Duration::from_millis(50));
+        relaunched.action("pad_instant_clip").unwrap();
+        let pad_clip = relaunched
+            .stream_deck
+            .last_clip()
+            .and_then(|r| r.saved_path.clone())
+            .unwrap_or_else(|| panic!("pad_instant_clip did not save a real file: {}", relaunched.status));
+        let pad_decoded = crate::footage::read(std::path::Path::new(&pad_clip))
+            .expect("Macro Pad instant clip must decode as valid media");
+        assert!(!pad_decoded.frames.is_empty(), "instant clip has zero decoded frames");
+
+        // Stop real capture via Macro Pad key 1 (stop_capture).
+        relaunched.action("pad_key:1").unwrap();
+        assert!(relaunched.capture.is_none());
+        assert!(!relaunched.capture_studio.recording());
+        assert_eq!(
+            relaunched.stream_deck.tally(0).unwrap(),
+            crate::dazzle_capture_studio_widgets::TallyState::Off
+        );
+
+        // Corrupt saved widget state MUST fail GUI startup explicitly.
+        let store_path = data.path.join("studio.json");
+        fs::write(&store_path, "{broken").unwrap();
+        assert!(
+            App::try_new(start(true)).is_err(),
+            "corrupt studio.json must fail GUI startup"
+        );
     }
 
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.

@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:7a0fbc55317b95492a601bfe397d7f930d04a5ec3d63c820092e24853ec563d5",
+  "content_digest": "sha256:74d4eeadab6c42771a7347ecca57e766ad581552ad720bb4fb7c088c50f772ba",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -962,7 +962,7 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
     "revision": "SOTA Baseline 8.0",
     "runtime_authority": false
   },
