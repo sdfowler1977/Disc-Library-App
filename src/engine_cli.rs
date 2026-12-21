@@ -5314,6 +5314,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "hevc_av1_upscale_sr" => hevc_av1_upscale_sr::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

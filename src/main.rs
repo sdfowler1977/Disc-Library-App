@@ -72,6 +72,7 @@ mod file_intake;
 mod file_convert;
 #[allow(dead_code)]
 mod hevc_av1;
+mod hevc_av1_upscale_sr;
 #[allow(dead_code)]
 mod hdr_color;
 mod hdr_dynamic_meta;
