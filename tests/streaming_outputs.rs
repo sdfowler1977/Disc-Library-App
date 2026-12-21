@@ -3,6 +3,10 @@
 //! that runs beside them, the camera the program hands pictures to, the keys
 //! that drive them and the numbers the program reports.
 
+// The operation layer of the module is wired through the library, the command
+// line and the served surface; this harness compiles the module on its own and
+// exercises the engine, so the operation side is dead here by construction.
+#[allow(dead_code)]
 #[path = "../src/streaming_outputs.rs"]
 mod streaming_outputs;
 
