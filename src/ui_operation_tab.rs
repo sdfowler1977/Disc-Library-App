@@ -1314,6 +1314,153 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("measure");
+    let workers = response["workers"].as_u64().unwrap_or(1);
+    match action {
+        "measure" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(1);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Colour scopes  ·  Action: measure  ·  Picture: {width}x{height} ({frames} frame)  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(scopes) = response.get("scopes").and_then(OperationValue::as_object) {
+                if let Some(parade) = scopes.get("parade").and_then(OperationValue::as_object) {
+                    let mut parts = Vec::new();
+                    for (label, key) in [("Red", "red"), ("Green", "green"), ("Blue", "blue")] {
+                        if let Some(stats) = parade
+                            .get(key)
+                            .and_then(|c| c.get("statistics"))
+                            .and_then(OperationValue::as_object)
+                        {
+                            let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                            let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                            parts.push(format!(
+                                "{label} {low}..{high} (mean {mean:.1}, out {below}/{above})"
+                            ));
+                        }
+                    }
+                    if !parts.is_empty() {
+                        push_wrapped(&mut lines, format!("Parade: {}", parts.join("  ·  ")));
+                    }
+                }
+                if let Some(waveform) = scopes.get("waveform").and_then(OperationValue::as_object) {
+                    if let Some(stats) = waveform
+                        .get("statistics")
+                        .and_then(OperationValue::as_object)
+                    {
+                        let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                        let median = stats.get("median").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                        let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let cols = waveform
+                            .get("traces")
+                            .and_then(OperationValue::as_array)
+                            .map_or(0, Vec::len);
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Waveform luma: {low}..{high}  ·  mean {mean:.1}  ·  median {median:.0}  ·  excursions {below} low / {above} high  ·  {cols} columns"
+                            ),
+                        );
+                    }
+                }
+                if let Some(vec_scope) = scopes.get("vectorscope").and_then(OperationValue::as_object) {
+                    let cells = vec_scope.get("cells").and_then(OperationValue::as_u64).unwrap_or(0);
+                    let stats = vec_scope.get("statistics");
+                    let count = stats.and_then(|s| s["count"].as_u64()).unwrap_or(0);
+                    let hue = stats.and_then(|s| s["hue"].as_f64()).unwrap_or(0.0);
+                    let chroma = stats.and_then(|s| s["chroma"].as_f64()).unwrap_or(0.0);
+                    let peak = stats.and_then(|s| s["peak"].as_f64()).unwrap_or(0.0);
+                    let outside = stats.and_then(|s| s["outside"].as_u64()).unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Vectorscope ({cells}x{cells}): {count} samples  ·  hue {hue:.1} deg  ·  chroma {chroma:.3}  ·  peak {peak:.3}  ·  outside {outside}"
+                        ),
+                    );
+                }
+                if let Some(hist) = scopes.get("histogram").and_then(OperationValue::as_object) {
+                    let bins = hist.get("bins").and_then(OperationValue::as_u64).unwrap_or(0);
+                    let samples: u64 = hist
+                        .get("luma")
+                        .and_then(OperationValue::as_array)
+                        .map(|arr| arr.iter().filter_map(OperationValue::as_u64).sum())
+                        .unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Histogram: {bins} bins across red, green, blue, and luma  ·  {samples} samples per channel"
+                        ),
+                    );
+                }
+            }
+        }
+        "grade" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(1);
+            let intensity = response["lut_intensity"].as_f64().unwrap_or(1.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Colour grading  ·  Action: grade  ·  Picture: {width}x{height} ({frames} frame)  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            if let Some(lut) = response["lut"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(
+                    &mut lines,
+                    format!("Cube LUT: {lut}  ·  Strength: {intensity:.2}"),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Cube LUT: none  ·  Strength: {intensity:.2}"),
+                );
+            }
+        }
+        "export_lut" => {
+            let edge = response["lut_edge"].as_u64().unwrap_or(0);
+            let samples = response["samples"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Cube LUT export  ·  Action: export_lut  ·  Grid: {edge}x{edge}x{edge} ({samples} samples)  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => {
+            push_wrapped(
+                &mut lines,
+                format!("Colour grading  ·  Action: {other}  ·  Workers: {workers}"),
+            );
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1383,6 +1530,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "color_scopes" {
+            let lines = format_color_scopes_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Scopes"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1426,6 +1579,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "color_scopes"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1558,6 +1712,14 @@ impl OperationPanel {
                 }
             });
         }
+        if self.kind == "color_scopes" {
+            if let Ok(allowed) = crate::color_scopes::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_bool(&self, key: &str) -> bool {
@@ -1612,7 +1774,13 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "color_scopes"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1703,6 +1871,12 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "color_scopes"
+                && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -2031,6 +2205,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "color_scopes" {
+                "measure"
             } else {
                 "render"
             };
@@ -2184,6 +2360,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "measure" => "measure",
+                "grade" => "grade",
+                "export_lut" => "export_lut",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2249,6 +2428,10 @@ impl App {
             return Ok(());
         }
         if key == "op:execute" {
+            self.operation.preview = None;
+            self.operation.last_response = None;
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -2258,13 +2441,10 @@ impl App {
             };
             let name = self.operation.kind.to_string();
             let (tx, rx) = mpsc::channel();
-            self.operation.preview = None;
-            self.operation.last_response = None;
             self.operation.receiver = Some(rx);
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            self.operation.menu_frame = None;
             if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
                 self.operation.menu_result = Some(frame_rx);
@@ -2702,7 +2882,7 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", "measure" => "Measure", "grade" => "Grade", "export_lut" => "Export LUT", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -3121,6 +3301,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "color_scopes"
                             )
                         {
                             CYAN
@@ -4521,5 +4702,237 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn color_scopes_ui_controls_and_readable_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-scopes-ui");
+        let src = data.path.join("bars.ppm");
+        let graded_out = data.path.join("graded.ppm");
+        let lut_out = data.path.join("baked.cube");
+        let mut ppm = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (255u8, 0u8, 0u8),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 255),
+            (0, 0, 0),
+            (10, 20, 30),
+            (200, 100, 50),
+            (250, 250, 250),
+        ] {
+            ppm.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&src, ppm).unwrap();
+
+        // Persist saved defaults in studio.json to verify live GUI selections override them.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"color_scopes":"{\"vectorscope_cells\":4,\"histogram_bins\":8}"}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:color_scopes").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "measure");
+        for action in ["op:action:measure", "op:action:grade", "op:action:export_lut"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing action button {action}"
+            );
+        }
+
+        // Measure honors live GUI selections (scopes=vectorscope, vectorscope_cells=16)
+        // overriding saved vectorscope_cells=4 from studio.json.
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:choice:scopes:vectorscope").unwrap();
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("16");
+        let measure_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(measure_payload["action"], "measure");
+        assert_eq!(measure_payload["scopes"], "vectorscope");
+        assert_eq!(measure_payload["vectorscope_cells"], 16);
+        execute(&mut app, &mut canvas);
+
+        let (measure_lines, label) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("measure formats readable lines");
+        assert_eq!(label, "Scopes");
+        assert!(measure_lines[0].starts_with("Colour scopes"), "{measure_lines:?}");
+        assert!(
+            measure_lines.iter().any(|l| l.contains("Vectorscope (16x16)")),
+            "live GUI vectorscope_cells=16 must override saved 4: {measure_lines:?}"
+        );
+        assert!(
+            measure_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never render raw JSON: {measure_lines:?}"
+        );
+
+        // Switching to grade strips measure-only fields (scopes, vectorscope_cells)
+        // from the payload and writes the real graded picture.
+        app.action("op:action:grade").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(graded_out.to_str().unwrap());
+        app.action("op:field:shadow_red").unwrap();
+        app.input("0.25");
+        let grade_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(grade_payload["action"], "grade");
+        assert!(grade_payload.get("scopes").is_none());
+        assert!(grade_payload.get("vectorscope_cells").is_none());
+        assert_eq!(grade_payload["shadow_red"], 0.25);
+        execute(&mut app, &mut canvas);
+        assert!(graded_out.is_file(), "graded output written to disk");
+
+        let (grade_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("grade formats readable lines");
+        assert!(grade_lines[0].starts_with("Colour grading"), "{grade_lines:?}");
+        assert!(grade_lines.iter().any(|l| l.starts_with("Output:")), "{grade_lines:?}");
+        assert!(
+            grade_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{grade_lines:?}"
+        );
+
+        // Switching to export_lut strips source/lut/scopes and bakes a real .cube table.
+        app.action("op:action:export_lut").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(lut_out.to_str().unwrap());
+        app.action("op:field:lut_edge").unwrap();
+        app.input("3");
+        let export_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(export_payload["action"], "export_lut");
+        assert!(export_payload.get("source").is_none());
+        assert!(export_payload.get("scopes").is_none());
+        assert_eq!(export_payload["lut_edge"], 3);
+        execute(&mut app, &mut canvas);
+        assert!(lut_out.is_file(), "exported .cube written to disk");
+
+        let (export_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("export_lut formats readable lines");
+        assert!(export_lines[0].starts_with("Cube LUT export"), "{export_lines:?}");
+        assert!(export_lines[0].contains("3x3x3 (27 samples)"), "{export_lines:?}");
+        assert!(
+            export_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{export_lines:?}"
+        );
+
+        // Error formatting renders wrapped human-readable error lines with zero raw JSON.
+        let (err_lines, _) = operation_result_lines(
+            "color_scopes",
+            None,
+            "Error: The request carries bogus, which the colour grading operation does not read.",
+        )
+        .expect("color_scopes error formats wrapped lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn color_scopes_execute_payload_parse_error_and_traversal_clear_stale_success() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-scopes-ui-stale-clear");
+        let src = data.path.join("bars.ppm");
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        fs::write(&src, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:color_scopes").unwrap();
+        app.draw(&mut canvas);
+
+        // 1. Run a valid measure first so last_response holds a real success receipt.
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("16");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.operation.preview = Some(data.path.join("prior.mp4"));
+        let (ok_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("initial measure succeeds");
+        assert!(ok_lines[0].starts_with("Colour scopes"), "{ok_lines:?}");
+
+        // 2. Enter non-numeric "abc" into vectorscope_cells and click Run:
+        //    prior last_response and preview MUST be cleared before payload() returns early.
+        app.operation.fields.insert("vectorscope_cells".into(), String::new());
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "last_response must clear on payload parse failure"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "preview must clear on payload parse failure"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("vectorscope_cells"),
+            "expected parse error in result, got {:?}",
+            app.operation.result
+        );
+        let (err_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("parse error formats clean Error lines");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines[0].contains("vectorscope_cells"),
+            "stale success text was not cleared: {err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.starts_with("Colour scopes")),
+            "stale Colour scopes header remained visible: {err_lines:?}"
+        );
+
+        // 3. GUI export_lut also refuses parent-directory traversal paths before writing.
+        app.action("op:action:export_lut").unwrap();
+        for bad_out in ["../../evil.cube", "/tmp/foo/../../evil2.cube"] {
+            app.operation.output.clear();
+            app.action("op:field:output").unwrap();
+            app.input(bad_out);
+            execute(&mut app, &mut canvas);
+            assert!(app.operation.last_response.is_none());
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains(".."),
+                "GUI must refuse {bad_out}: {}",
+                app.operation.result
+            );
+            assert!(!std::path::Path::new(bad_out).exists());
+        }
     }
 }

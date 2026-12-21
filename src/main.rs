@@ -26,6 +26,7 @@ mod replay_buffer;
 mod live_replay;
 mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
+mod color_scopes;
 mod command;
 mod content_match;
 mod crash_safe_mp4;
