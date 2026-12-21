@@ -44,8 +44,15 @@ pub fn default_action(name: &str) -> &'static str {
 /// command line, so a path that carries one is reached through the JSON
 /// form.
 pub fn build(name: &str, args: &[String]) -> R<String> {
-    if args.len() == 1 && args[0].trim_start().starts_with('{') {
-        return Ok(args[0].clone());
+    if let Some(first) = args.first() {
+        if first.trim_start().starts_with('{') {
+            if args.len() > 1 {
+                return Err(format!(
+                    "{name}: a JSON request cannot be combined with extra command line arguments."
+                ));
+            }
+            return Ok(first.clone());
+        }
     }
     let mut action = default_action(name).to_owned();
     let mut rest = args;
@@ -62,42 +69,43 @@ pub fn build(name: &str, args: &[String]) -> R<String> {
     let mut index = 0;
     while index < rest.len() {
         let flag = rest[index].as_str();
-        let value = |index: &mut usize| -> Option<String> {
+        let next_value = |index: &mut usize, flag: &str| -> R<String> {
             *index += 1;
-            rest.get(*index).cloned()
+            match rest.get(*index) {
+                Some(value) if !value.starts_with("--") && !value.trim().is_empty() => {
+                    Ok(value.clone())
+                }
+                _ => Err(format!("{flag} requires a value.")),
+            }
         };
-        match flag {
-            "--recursive" => document["recursive"] = json!(true),
-            "--no-recursive" => document["recursive"] = json!(false),
-            "--include" => {
-                if let Some(value) = value(&mut index) {
-                    include.push(json!(value));
-                }
+        match (name, flag) {
+            ("file_intake", "--recursive") => document["recursive"] = json!(true),
+            ("file_intake", "--no-recursive") => document["recursive"] = json!(false),
+            ("file_intake", "--hidden") => document["hidden"] = json!(true),
+            ("file_intake", "--no-hidden") => document["hidden"] = json!(false),
+            ("file_intake", "--include") => {
+                include.push(json!(next_value(&mut index, flag)?));
             }
-            "--exclude" => {
-                if let Some(value) = value(&mut index) {
-                    exclude.push(json!(value));
-                }
+            ("file_intake", "--exclude") => {
+                exclude.push(json!(next_value(&mut index, flag)?));
             }
-            "--output" => {
-                if let Some(value) = value(&mut index) {
-                    document["output"] = json!(value);
-                }
+            ("file_intake" | "legacy_intake" | "delivery_profiles", "--output") => {
+                document["output"] = json!(next_value(&mut index, flag)?);
             }
-            "--profile" => {
-                if let Some(value) = value(&mut index) {
-                    document["profile"] = json!(value);
-                }
+            ("delivery_profiles", "--profile") => {
+                document["profile"] = json!(next_value(&mut index, flag)?);
             }
-            "--reserve-bytes" => {
-                if let Some(value) = value(&mut index) {
-                    let bytes = value
-                        .parse::<u64>()
-                        .map_err(|_| "The reserve must be a whole number of bytes.".to_owned())?;
-                    document["reserve_bytes"] = json!(bytes);
-                }
+            ("delivery_profiles", "--reserve-bytes") => {
+                let value = next_value(&mut index, flag)?;
+                let bytes = value
+                    .parse::<u64>()
+                    .map_err(|_| "The reserve must be a whole number of bytes.".to_owned())?;
+                document["reserve_bytes"] = json!(bytes);
             }
-            path => source.push(json!(path)),
+            (_, flag) if flag.starts_with("--") => {
+                return Err(format!("{name}: unknown flag {flag}."));
+            }
+            (_, path) => source.push(json!(path)),
         }
         index += 1;
     }
@@ -113,6 +121,19 @@ pub fn build(name: &str, args: &[String]) -> R<String> {
     Ok(document.to_string())
 }
 
+/// Refuse a request that is not a JSON object or that carries an unknown field.
+pub fn reject_unknown_fields(x: &Value, operation: &str, allowed: &[&str]) -> R<()> {
+    let map = x
+        .as_object()
+        .ok_or_else(|| format!("{operation}: expected a JSON object."))?;
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{operation}: unknown field {key:?}."));
+        }
+    }
+    Ok(())
+}
+
 /// The action the request named, or the one the operation runs by default.
 pub fn action_of(x: &Value, fallback: &str) -> R<String> {
     match x.get("action") {
@@ -125,13 +146,17 @@ pub fn action_of(x: &Value, fallback: &str) -> R<String> {
 /// The paths the request named.
 pub fn sources(x: &Value) -> R<Vec<PathBuf>> {
     match x.get("source") {
-        Some(Value::String(path)) => Ok(vec![PathBuf::from(path)]),
+        Some(Value::String(path)) if !path.trim().is_empty() => Ok(vec![PathBuf::from(path)]),
+        Some(Value::String(_)) => Err("Every source must be named by a non-empty path.".into()),
         Some(Value::Array(paths)) => {
             let mut named = Vec::with_capacity(paths.len());
             for path in paths {
                 let Value::String(path) = path else {
                     return Err("Every source must be named by a path.".into());
                 };
+                if path.trim().is_empty() {
+                    return Err("Every source must be named by a non-empty path.".into());
+                }
                 named.push(PathBuf::from(path));
             }
             if named.is_empty() {
@@ -156,7 +181,8 @@ pub fn one_source(x: &Value) -> R<PathBuf> {
 /// The path the request writes to.
 pub fn output_path(x: &Value) -> R<PathBuf> {
     match x.get("output") {
-        Some(Value::String(path)) => Ok(PathBuf::from(path)),
+        Some(Value::String(path)) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
+        Some(Value::String(_)) => Err("The output path must not be empty.".into()),
         Some(_) => Err("The output must be named by a path.".into()),
         None => Err("Give the file to write.".into()),
     }
