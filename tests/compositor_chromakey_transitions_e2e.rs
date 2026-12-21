@@ -1671,3 +1671,646 @@ fn the_settings_of_the_compositor_persist() {
         "the saved blend mode is used",
     );
 }
+
+fn run_cli_expect_err(flag: &str, request: &Value) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg(flag)
+        .arg(request.to_string())
+        .output()
+        .expect("the program runs");
+    assert!(
+        !output.status.success(),
+        "expected {flag} to fail for {request}, but succeeded with: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn external_tools_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        && Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+fn ffprobe_json(path: &Path) -> Value {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffprobe runs");
+    assert!(
+        output.status.success(),
+        "ffprobe failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("ffprobe JSON")
+}
+
+fn ffmpeg_decode_clean(path: &Path) {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            path.to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg decode check runs");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "ffmpeg failed decoding {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_no_temp_leftovers(dir: &Path) {
+    for entry in fs::read_dir(dir).expect("read dir") {
+        let name = entry.expect("dir entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains(".compositor-tmp-"),
+            "leftover temp file in {}: {name}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn ordinary_h264_pframe_non_faststart_audio_mp4_decodes_cleanly_with_zero_lavc_leak() {
+    if !external_tools_available() {
+        return;
+    }
+    let folder = scratch("h264-pframe-lavc");
+    let subject_baseline = folder.join("subject_baseline.mp4");
+    let subject_main = folder.join("subject_main.mp4");
+    let bg_mp4 = folder.join("bg_audio.mp4");
+
+    // Non-faststart H.264 MP4s with P-frames (both baseline and Main CABAC!) + AAC audio
+    // carrying external encoder signatures ("Lavc...") inside AAC fill elements.
+    for (path, profile_args) in [
+        (
+            &subject_baseline,
+            vec!["-profile:v", "baseline", "-g", "10"],
+        ),
+        (
+            &subject_main,
+            vec!["-profile:v", "main", "-bf", "0", "-g", "10"],
+        ),
+    ] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x00ff00:s=64x64:r=10:d=0.6,drawbox=x=20:y=20:w=24:h=24:color=0xc82828:t=fill",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .args(&profile_args)
+            .args(["-c:a", "aac", "-b:a", "96k", path.to_str().unwrap()])
+            .status()
+            .expect("ffmpeg generates subject MP4");
+        assert!(status.success(), "ffmpeg failed generating {}", path.display());
+    }
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e3cc8:s=64x64:r=10:d=0.6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=0.6",
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            bg_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg generates bg MP4");
+    assert!(status.success());
+
+    // Confirm input is genuinely non-faststart (mdat before moov) and carries Lavc audio signature.
+    let raw_in = fs::read(&subject_baseline).unwrap();
+    let mdat_pos = raw_in.windows(4).position(|w| w == b"mdat").unwrap();
+    let moov_pos = raw_in.windows(4).position(|w| w == b"moov").unwrap();
+    assert!(mdat_pos < moov_pos, "fixture must be non-faststart");
+    assert!(
+        raw_in.windows(4).any(|w| w == b"Lavc"),
+        "fixture audio must contain Lavc signature to verify scrubbing"
+    );
+
+    // 1. Chroma-key composite with Baseline P-frame non-faststart MP4 + audio
+    let out_baseline = folder.join("out_baseline.mp4");
+    let report = run_cli(
+        "--composite",
+        &json!({
+            "output": out_baseline.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 10,
+            "background": bg_mp4.to_string_lossy(),
+            "layers": [{
+                "id": "subject",
+                "source": subject_baseline.to_string_lossy(),
+                "key": green_key(0.5, 0.1),
+            }],
+        }),
+    );
+    assert_eq!(report["frames"], 6);
+    assert_eq!(report["audio"].as_array().unwrap().len(), 1);
+    let out_bytes = fs::read(&out_baseline).unwrap();
+    assert!(
+        !out_bytes.windows(4).any(|w| w == b"Lavc"),
+        "output MP4 must never leak Lavc from copied audio"
+    );
+    media_pipeline::metadata::verify_clean_metadata(&out_bytes).expect("clean metadata");
+    ffmpeg_decode_clean(&out_baseline);
+    let probe = ffprobe_json(&out_baseline);
+    let streams = probe["streams"].as_array().unwrap();
+    assert!(streams.iter().any(|s| s["codec_name"] == "h264"));
+    assert!(streams.iter().any(|s| s["codec_name"] == "aac"));
+
+    let (pics, _) = decode(&out_baseline);
+    assert!(pics[0].at(2, 2)[2] > 150 && pics[0].at(2, 2)[1] < 100);
+    assert!(pics[0].at(32, 32)[0] > 150 && pics[0].at(32, 32)[2] < 100);
+
+    // 2. Chroma-key composite with Main-profile CABAC P-frame MP4 + audio
+    let out_main = folder.join("out_main.mp4");
+    let report_main = run_cli(
+        "--composite",
+        &json!({
+            "output": out_main.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 10,
+            "background": bg_mp4.to_string_lossy(),
+            "layers": [{
+                "id": "subject",
+                "source": subject_main.to_string_lossy(),
+                "key": green_key(0.5, 0.1),
+            }],
+        }),
+    );
+    assert_eq!(report_main["frames"], 6);
+    let out_main_bytes = fs::read(&out_main).unwrap();
+    assert!(!out_main_bytes.windows(4).any(|w| w == b"Lavc"));
+    media_pipeline::metadata::verify_clean_metadata(&out_main_bytes).expect("clean metadata");
+    ffmpeg_decode_clean(&out_main);
+
+    // 3. Transition between two audio-bearing ffmpeg MP4s with zero Lavc leak
+    let out_trans = folder.join("out_transition.mp4");
+    let report_trans = run_cli(
+        "--transition",
+        &json!({
+            "first": subject_baseline.to_string_lossy(),
+            "second": bg_mp4.to_string_lossy(),
+            "output": out_trans.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 10,
+            "kind": "wipe",
+            "direction": "right",
+            "duration_ms": 300,
+        }),
+    );
+    assert!(report_trans["frames"].as_u64().unwrap() >= 6);
+    let out_trans_bytes = fs::read(&out_trans).unwrap();
+    assert!(!out_trans_bytes.windows(4).any(|w| w == b"Lavc"));
+    media_pipeline::metadata::verify_clean_metadata(&out_trans_bytes).expect("clean metadata");
+    ffmpeg_decode_clean(&out_trans);
+    assert_no_temp_leftovers(&folder);
+}
+
+#[test]
+fn vob_mpeg2_and_still_images_composite_as_layers_and_decode_externally() {
+    if !external_tools_available() {
+        return;
+    }
+    let folder = scratch("vob-and-stills");
+    let vob_path = folder.join("clip.vob");
+    let png_overlay = folder.join("overlay.png");
+    let bmp_bg = folder.join("bg.bmp");
+    let ppm_bg = folder.join("bg.ppm");
+
+    // 1. Real MPEG-2 Program Stream VOB with AC-3 audio
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e3cc8:s=352x288:r=25:d=0.24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.24",
+            "-c:v",
+            "mpeg2video",
+            "-q:v",
+            "3",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "192k",
+            "-f",
+            "vob",
+            vob_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg generates VOB");
+    assert!(status.success(), "ffmpeg failed generating VOB");
+
+    // 2. Real compressed RGBA PNG with transparent outer area and opaque yellow center square
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x00000000:s=64x64:d=0.1,format=rgba,drawbox=x=20:y=20:w=24:h=24:color=0xffff00ff:t=fill:replace=1",
+            "-frames:v",
+            "1",
+            png_overlay.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg generates RGBA PNG");
+    assert!(status.success(), "ffmpeg failed generating PNG");
+
+    // 3. Real 24-bit BMP and P6 PPM still images
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2850c8:s=64x64:d=0.1",
+            "-frames:v",
+            "1",
+            bmp_bg.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg generates BMP");
+    assert!(status.success());
+
+    let mut ppm_bytes = b"P6\n64 64\n255\n".to_vec();
+    for _ in 0..64 * 64 {
+        ppm_bytes.extend_from_slice(&[30, 60, 200]);
+    }
+    fs::write(&ppm_bg, ppm_bytes).unwrap();
+
+    // Composite transparent PNG over VOB/MPEG-2 video!
+    let vob_out = folder.join("vob_with_png.mp4");
+    let report = run_cli(
+        "--composite",
+        &json!({
+            "output": vob_out.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 25,
+            "background": vob_path.to_string_lossy(),
+            "layers": [{
+                "id": "badge",
+                "source": png_overlay.to_string_lossy(),
+            }],
+        }),
+    );
+    let frames = report["frames"].as_u64().unwrap();
+    assert!(frames >= 4, "VOB frame count must be preserved (got {frames})");
+    assert_eq!(report["audio"].as_array().unwrap().len(), 1);
+    let out_bytes = fs::read(&vob_out).unwrap();
+    media_pipeline::metadata::verify_clean_metadata(&out_bytes).expect("clean metadata");
+    ffmpeg_decode_clean(&vob_out);
+    let (pics, _) = decode(&vob_out);
+    // Corner is transparent in PNG -> blue VOB shows through; center is yellow PNG overlay!
+    assert!(pics[0].at(4, 4)[2] > 150 && pics[0].at(4, 4)[0] < 80);
+    assert!(pics[0].at(32, 32)[0] > 190 && pics[0].at(32, 32)[1] > 190 && pics[0].at(32, 32)[2] < 80);
+
+    // Chroma-key video over still BMP background, and still PNG over still PPM background
+    let subject = folder.join("subject.mp4");
+    write_clip(&subject, 4, paint_subject, &[]);
+    let bmp_out = folder.join("key_over_bmp.mp4");
+    let bmp_rep = run_cli(
+        "--chroma-key",
+        &json!({
+            "source": subject.to_string_lossy(),
+            "background": bmp_bg.to_string_lossy(),
+            "output": bmp_out.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 10,
+            "key.color": "green",
+            "key.similarity": 0.5,
+            "key.smoothness": 0.1,
+        }),
+    );
+    assert_eq!(bmp_rep["frames"], 4, "video layer frame count survives still BMP background");
+    ffmpeg_decode_clean(&bmp_out);
+    let (bmp_pics, _) = decode(&bmp_out);
+    assert!(bmp_pics[0].at(2, 2)[2] > 150 && bmp_pics[0].at(2, 2)[1] < 110);
+    assert!(bmp_pics[0].at(32, 32)[0] > 150 && bmp_pics[0].at(32, 32)[2] < 100);
+
+    let stills_out = folder.join("png_over_ppm.mp4");
+    let stills_rep = run_cli(
+        "--composite",
+        &json!({
+            "output": stills_out.to_string_lossy(),
+            "width": 64,
+            "height": 64,
+            "fps": 10,
+            "background": ppm_bg.to_string_lossy(),
+            "layers": [{"id": "overlay", "source": png_overlay.to_string_lossy()}],
+        }),
+    );
+    assert_eq!(stills_rep["frames"], 1);
+    ffmpeg_decode_clean(&stills_out);
+}
+
+#[test]
+fn output_containers_write_genuine_mp4_mkv_mov_and_reject_unsupported_extensions() {
+    let sources = sources("containers");
+    let folder = Path::new(&sources.folder);
+    let spoken = folder.join("spoken.mp4");
+    write_clip(&spoken, 6, paint_subject, &[("eng", 440)]);
+
+    let mp4_out = folder.join("out.mp4");
+    let mov_out = folder.join("out.mov");
+    let mkv_out = folder.join("out.mkv");
+
+    for out in [&mp4_out, &mov_out, &mkv_out] {
+        let report = run_cli(
+            "--composite",
+            &json!({
+                "output": out.to_string_lossy(),
+                "width": SIDE,
+                "height": SIDE,
+                "fps": 10,
+                "background": sources.background,
+                "layers": [{
+                    "id": "subject",
+                    "source": spoken.to_string_lossy(),
+                    "key": green_key(0.5, 0.1),
+                }],
+            }),
+        );
+        assert_eq!(report["frames"], 6);
+        assert_eq!(report["audio"].as_array().unwrap().len(), 1);
+    }
+
+    let mp4_bytes = fs::read(&mp4_out).unwrap();
+    let mov_bytes = fs::read(&mov_out).unwrap();
+    let mkv_bytes = fs::read(&mkv_out).unwrap();
+
+    // Anti-spoofing byte header checks: genuinely distinct container formats!
+    assert_eq!(&mp4_bytes[4..12], b"ftypisom", "MP4 must carry ISO MP4 ftyp");
+    assert_eq!(&mov_bytes[4..12], b"ftypqt  ", "MOV must carry QuickTime qt ftyp, never MP4 isom");
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "MKV must carry EBML header, never MP4");
+    assert!(mkv_bytes[..64].windows(8).any(|w| w == b"matroska"));
+
+    for bytes in [&mp4_bytes, &mov_bytes, &mkv_bytes] {
+        media_pipeline::metadata::verify_clean_metadata(bytes).expect("clean playback-only metadata");
+    }
+
+    if external_tools_available() {
+        for (path, expected_format_substr, expected_brand) in [
+            (&mp4_out, "mp4", Some("isom")),
+            (&mov_out, "mov", Some("qt  ")),
+            (&mkv_out, "matroska", None),
+        ] {
+            ffmpeg_decode_clean(path);
+            let probe = ffprobe_json(path);
+            let format_name = probe["format"]["format_name"].as_str().unwrap();
+            assert!(
+                format_name.contains(expected_format_substr),
+                "{}: unexpected format_name {format_name}",
+                path.display()
+            );
+            if let Some(brand) = expected_brand {
+                assert_eq!(
+                    probe["format"]["tags"]["major_brand"].as_str(),
+                    Some(brand),
+                    "{}: unexpected major_brand",
+                    path.display()
+                );
+            }
+            let streams = probe["streams"].as_array().unwrap();
+            assert!(streams.iter().any(|s| s["codec_name"] == "h264"));
+            assert!(streams.iter().any(|s| s["codec_name"] == "aac"));
+        }
+    }
+
+    // Unsupported extensions and missing extensions must fail cleanly without creating any file!
+    for bad_name in ["out.avi", "out.webm", "out.flv", "out.txt", "no_extension"] {
+        let bad_path = folder.join(bad_name);
+        let err = run_cli_expect_err(
+            "--composite",
+            &json!({
+                "output": bad_path.to_string_lossy(),
+                "width": SIDE,
+                "height": SIDE,
+                "fps": 10,
+                "layers": [{"id": "subject", "source": sources.subject}],
+            }),
+        );
+        assert!(
+            err.to_lowercase().contains("unsupported") || err.to_lowercase().contains("extension"),
+            "clear extension error for {bad_name}: {err}"
+        );
+        assert!(!bad_path.exists(), "must not create unsupported file {bad_name}");
+    }
+    assert_no_temp_leftovers(folder);
+}
+
+#[test]
+fn unknown_fields_and_failed_renders_are_rejected_atomically_without_partial_files() {
+    let sources = sources("strict-atomic");
+    let folder = Path::new(&sources.folder);
+
+    // 1. Unknown top-level and nested JSON fields rejected across all compositor operations
+    let unknown_cases = [
+        (
+            "--composite",
+            json!({
+                "output": folder.join("bad1.mp4").to_string_lossy(),
+                "width": SIDE, "height": SIDE, "fps": 10,
+                "layers": [{"id": "s", "source": sources.subject}],
+                "bogus_top_field": true,
+            }),
+            folder.join("bad1.mp4"),
+        ),
+        (
+            "--composite",
+            json!({
+                "output": folder.join("bad2.mp4").to_string_lossy(),
+                "width": SIDE, "height": SIDE, "fps": 10,
+                "layers": [{"id": "s", "source": sources.subject, "unknown_layer_key": 1}],
+            }),
+            folder.join("bad2.mp4"),
+        ),
+        (
+            "--composite",
+            json!({
+                "output": folder.join("bad3.mp4").to_string_lossy(),
+                "width": SIDE, "height": SIDE, "fps": 10,
+                "layers": [{
+                    "id": "s",
+                    "source": sources.subject,
+                    "key": {"type": "chroma", "color": "green", "unknown_key_opt": 0.5},
+                }],
+            }),
+            folder.join("bad3.mp4"),
+        ),
+        (
+            "--chroma-key",
+            json!({
+                "source": sources.subject,
+                "output": folder.join("bad4.mp4").to_string_lossy(),
+                "chroma_threshold": 0.5,
+            }),
+            folder.join("bad4.mp4"),
+        ),
+        (
+            "--transition",
+            json!({
+                "first": sources.first,
+                "second": sources.second,
+                "output": folder.join("bad5.mp4").to_string_lossy(),
+                "unknown_transition_field": 123,
+            }),
+            folder.join("bad5.mp4"),
+        ),
+        (
+            "--compositor-describe",
+            json!({"unexpected": 1}),
+            folder.join("never.mp4"),
+        ),
+        (
+            "--compositor-widgets",
+            json!({
+                "output": folder.join("bad6.mp4").to_string_lossy(),
+                "layers": [{"id": "s", "source": sources.subject}],
+                "commands": [{"command": "select_key_mode", "arguments": {"mode": "chroma", "extra": 1}}],
+            }),
+            folder.join("bad6.mp4"),
+        ),
+    ];
+    for (flag, req, out_path) in unknown_cases {
+        let err = run_cli_expect_err(flag, &req);
+        assert!(
+            err.to_lowercase().contains("unknown"),
+            "{flag} must name unknown field: {err}"
+        );
+        assert!(!out_path.exists(), "must not leave file {}", out_path.display());
+    }
+
+    // 2. Atomic safety: corrupt input or mid-pipeline failure must never publish or overwrite target
+    let existing = folder.join("protected.mp4");
+    let sentinel = b"EXISTING-VALID-SENTINEL".to_vec();
+    fs::write(&existing, &sentinel).unwrap();
+    let corrupt_src = folder.join("corrupt.mp4");
+    fs::write(&corrupt_src, b"not a valid media file").unwrap();
+
+    let err = run_cli_expect_err(
+        "--composite",
+        &json!({
+            "output": existing.to_string_lossy(),
+            "width": SIDE,
+            "height": SIDE,
+            "fps": 10,
+            "layers": [
+                {"id": "ok", "source": sources.subject},
+                {"id": "bad", "source": corrupt_src.to_string_lossy()},
+            ],
+        }),
+    );
+    assert!(!err.is_empty());
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        sentinel,
+        "failed render must never corrupt or replace existing target"
+    );
+
+    // 3. Verify --serve JSON-RPC also rejects unknown fields and unsupported containers cleanly
+    let server = Server::start("strict-rpc");
+    for (tool, args) in [
+        (
+            "compositor.render",
+            json!({"input": {
+                "output": folder.join("rpc_bad.avi").to_string_lossy(),
+                "width": SIDE, "height": SIDE, "fps": 10,
+                "layers": [{"id": "s", "source": sources.subject}],
+            }}),
+        ),
+        (
+            "chroma_key.apply",
+            json!({"input": {
+                "source": sources.subject,
+                "output": folder.join("rpc_bad2.mp4").to_string_lossy(),
+                "unknown_rpc_key": 42,
+            }}),
+        ),
+    ] {
+        let reply = server.post(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        }));
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "{tool} must return isError:true: {reply}"
+        );
+    }
+    assert!(!folder.join("rpc_bad.avi").exists());
+    assert!(!folder.join("rpc_bad2.mp4").exists());
+    assert_no_temp_leftovers(folder);
+}

@@ -160,15 +160,8 @@ impl JobHandler for CompositorRender {
         if report.frames == 0 {
             return Err("the compositor wrote no pictures".into());
         }
-        let tracks = crate::media_pipeline::mp4::read_tracks(&output_path)?;
-        let frames = tracks
-            .iter()
-            .find(|track| track.is_video() && track.codec == "avc1")
-            .map(|track| track.sizes.len())
-            .unwrap_or(0);
-        if frames == 0 {
-            return Err("rendered MP4 has no decodable video samples".into());
-        }
+        let frames =
+            crate::compositor::validate_output_file(&output_path, Some(report.frames as usize))?;
         let output = fs::read(&output_path).map_err(|e| e.to_string())?;
         let manifest_path = crate::render_queue::manifest_path(&output_path);
         let manifest = crate::render_queue::manifest_text(job, &output_path, &output, frames);
@@ -1233,14 +1226,24 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             } else if plan.is_none() && crate::footage::read(&source)?.frames.is_empty() {
                 return Err("source has no decodable pictures".into());
             }
-            let expected = if audio { "wav" } else { "mp4" };
-            if output
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_none_or(|x| !x.eq_ignore_ascii_case(expected))
-            {
-                return Err(format!("output must have a .{expected} extension"));
-            }
+            let ext = if plan.is_some() {
+                crate::compositor::OutputContainer::from_path(&output)?;
+                output
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("mp4")
+                    .to_ascii_lowercase()
+            } else {
+                let expected = if audio { "wav" } else { "mp4" };
+                if output
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_none_or(|x| !x.eq_ignore_ascii_case(expected))
+                {
+                    return Err(format!("output must have a .{expected} extension"));
+                }
+                expected.to_string()
+            };
             let height = number(input, "height", 0)?;
             let bitrate = number(input, "bitrate_kbps", 6000)?;
             if bitrate == 0 || bitrate > u32::MAX as u64 || height > u32::MAX as u64 {
@@ -1257,7 +1260,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 } else {
                     "video"
                 },
-                format!(".{expected}"),
+                format!(".{ext}"),
             );
             preset
                 .settings

@@ -168,6 +168,20 @@ impl CompositorSurface {
         });
     }
 
+    /// Remove a layer by index.
+    pub fn remove_layer(&mut self, index: usize) {
+        if index < self.layers.len() {
+            self.layers.remove(index);
+        }
+    }
+
+    /// Reorder two adjacent layers in the stack.
+    pub fn swap_layers(&mut self, a: usize, b: usize) {
+        if a < self.layers.len() && b < self.layers.len() {
+            self.layers.swap(a, b);
+        }
+    }
+
     /// The file the background of the plan plays.
     pub fn set_background(&mut self, path: &str) {
         self.background = path.to_owned();
@@ -190,9 +204,71 @@ impl CompositorSurface {
 
     /// The size of the canvas the panel draws on.
     pub fn set_canvas(&mut self, width: u32, height: u32, fps: u32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
+        self.width = width.max(16);
+        self.height = height.max(16);
         self.fps = fps.max(1);
+    }
+
+    /// Update only the frame rate of the canvas.
+    pub fn set_fps(&mut self, fps: u32) {
+        self.fps = fps.max(1);
+    }
+
+    pub fn background(&self) -> &str {
+        &self.background
+    }
+    pub fn first(&self) -> &str {
+        &self.first
+    }
+    pub fn second(&self) -> &str {
+        &self.second
+    }
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+    pub fn canvas(&self) -> (u32, u32, u32) {
+        (self.width, self.height, self.fps)
+    }
+    pub fn key_mode(&self) -> &str {
+        &self.key_mode
+    }
+    pub fn key_colour(&self) -> &str {
+        &self.key_colour
+    }
+    pub fn similarity(&self) -> f32 {
+        self.similarity
+    }
+    pub fn smoothness(&self) -> f32 {
+        self.smoothness
+    }
+    pub fn spill(&self) -> f32 {
+        self.spill
+    }
+    pub fn layout(&self) -> &str {
+        &self.layout
+    }
+    pub fn border_width(&self) -> f32 {
+        self.border_width
+    }
+    pub fn shadow_opacity(&self) -> f32 {
+        self.shadow_opacity
+    }
+    pub fn transition(&self) -> &str {
+        &self.transition
+    }
+    pub fn direction(&self) -> &str {
+        &self.direction
+    }
+    pub fn duration_ms(&self) -> u32 {
+        self.duration_ms
+    }
+    pub fn easing(&self) -> &str {
+        &self.easing
+    }
+
+    /// Store the report of an asynchronous render run.
+    pub fn set_report(&mut self, report: Value) {
+        self.report = Some(report);
     }
 
     /// Choose the kind of key the layers carry.
@@ -206,10 +282,14 @@ impl CompositorSurface {
 
     /// Name the colour the key takes out.
     pub fn set_key_colour(&mut self, colour: &str) -> R<()> {
-        if colour.trim().is_empty() {
+        let trimmed = colour.trim();
+        if trimmed.is_empty() {
             return Err("The key names no colour".to_string());
         }
-        self.key_colour = colour.trim().to_owned();
+        if compositor::named_colour(trimmed).is_none() {
+            return Err(format!("Unknown key colour '{trimmed}'"));
+        }
+        self.key_colour = trimmed.to_owned();
         Ok(())
     }
 
@@ -251,13 +331,16 @@ impl CompositorSurface {
 
     /// Set the value a stepper of the declaration carries.
     pub fn set_field(&mut self, field: &str, value: f64) -> R<()> {
+        if !value.is_finite() {
+            return Err(format!("Field '{field}' must be finite"));
+        }
         match field {
-            "key_similarity" => self.similarity = value as f32,
-            "key_smoothness" => self.smoothness = value as f32,
-            "key_spill" => self.spill = value as f32,
-            "border_width" => self.border_width = value as f32,
-            "shadow_opacity" => self.shadow_opacity = value as f32,
-            "transition_duration" => self.duration_ms = value.max(0.0) as u32,
+            "key_similarity" => self.similarity = (value as f32).clamp(0.0, 1.0),
+            "key_smoothness" => self.smoothness = (value as f32).clamp(0.0, 1.0),
+            "key_spill" => self.spill = (value as f32).clamp(0.0, 1.0),
+            "border_width" => self.border_width = (value as f32).max(0.0),
+            "shadow_opacity" => self.shadow_opacity = (value as f32).clamp(0.0, 1.0),
+            "transition_duration" => self.duration_ms = value.max(1.0) as u32,
             other => return Err(format!("The compositor panel carries no field {other}")),
         }
         Ok(())
@@ -305,13 +388,10 @@ impl CompositorSurface {
         (border, shadow)
     }
 
-    /// The request that draws the whole plan.
-    pub fn plan_request(&self) -> R<Value> {
+    /// The request that previews the whole plan without requiring an output path.
+    pub fn preview_plan_request(&self) -> R<Value> {
         if self.layers.is_empty() {
             return Err("The plan holds no layer".to_string());
-        }
-        if self.output.is_empty() {
-            return Err("The plan names no output".to_string());
         }
         let (border, shadow) = self.finish();
         let key = self.key();
@@ -338,7 +418,6 @@ impl CompositorSurface {
             })
             .collect::<Vec<Value>>();
         let mut request = json!({
-            "output": self.output,
             "width": self.width,
             "height": self.height,
             "fps": self.fps,
@@ -351,18 +430,24 @@ impl CompositorSurface {
         Ok(request)
     }
 
-    /// The request that draws the change between the two pictures.
-    pub fn change_request(&self) -> R<Value> {
+    /// The request that draws the whole plan.
+    pub fn plan_request(&self) -> R<Value> {
+        if self.output.is_empty() {
+            return Err("The plan names no output".to_string());
+        }
+        let mut request = self.preview_plan_request()?;
+        request["output"] = Value::String(self.output.clone());
+        Ok(request)
+    }
+
+    /// The request that previews a transition without requiring an output path.
+    pub fn preview_change_request(&self) -> R<Value> {
         if self.first.is_empty() || self.second.is_empty() {
             return Err("The change names no picture to come from or go to".to_string());
-        }
-        if self.output.is_empty() {
-            return Err("The change names no output".to_string());
         }
         Ok(json!({
             "first": self.first,
             "second": self.second,
-            "output": self.output,
             "width": self.width,
             "height": self.height,
             "fps": self.fps,
@@ -371,6 +456,16 @@ impl CompositorSurface {
             "transition.duration_ms": self.duration_ms,
             "transition.easing": self.easing,
         }))
+    }
+
+    /// The request that draws the change between the two pictures.
+    pub fn change_request(&self) -> R<Value> {
+        if self.output.is_empty() {
+            return Err("The change names no output".to_string());
+        }
+        let mut request = self.preview_change_request()?;
+        request["output"] = Value::String(self.output.clone());
+        Ok(request)
     }
 
     /// Draw the whole plan and keep the report.
@@ -451,12 +546,25 @@ impl CompositorSurface {
 
     /// Dispatch one command the widget declares.
     pub fn run(&mut self, command: &str, args: Option<&str>) -> R<Option<String>> {
-        let arguments = args
-            .map(|text| {
-                serde_json::from_str::<Value>(text)
-                    .unwrap_or_else(|_| json!({"value": text}))
-            })
-            .unwrap_or(Value::Null);
+        let arguments = match args {
+            None => Value::Null,
+            Some(text) => serde_json::from_str::<Value>(text)
+                .map_err(|error| format!("Invalid arguments for '{command}': {error}"))?,
+        };
+        let check_keys = |allowed: &[&str]| -> R<()> {
+            if arguments.is_null() {
+                return Ok(());
+            }
+            let Some(map) = arguments.as_object() else {
+                return Err(format!("Arguments for '{command}' must be a JSON object"));
+            };
+            for key in map.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown argument '{key}' for command '{command}'"));
+                }
+            }
+            Ok(())
+        };
         let text = |name: &str| -> String {
             arguments
                 .get(name)
@@ -465,28 +573,65 @@ impl CompositorSurface {
                 .to_owned()
         };
         match command {
-            "select_key_mode" => self.select_key_mode(&text("mode")).map(|_| None),
-            "set_key_colour" => self.set_key_colour(&text("colour")).map(|_| None),
-            "select_layout" => self.select_layout(&text("layout")).map(|_| None),
-            "select_transition" => self.select_transition(&text("transition")).map(|_| None),
-            "select_direction" => self.select_direction(&text("direction")).map(|_| None),
-            "select_easing" => self.select_easing(&text("easing")).map(|_| None),
+            "select_key_mode" => {
+                check_keys(&["mode"])?;
+                self.select_key_mode(&text("mode")).map(|_| None)
+            }
+            "set_key_colour" => {
+                check_keys(&["colour", "color"])?;
+                let c = arguments
+                    .get("colour")
+                    .or_else(|| arguments.get("color"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.set_key_colour(c).map(|_| None)
+            }
+            "select_layout" => {
+                check_keys(&["layout"])?;
+                self.select_layout(&text("layout")).map(|_| None)
+            }
+            "select_transition" => {
+                check_keys(&["transition"])?;
+                self.select_transition(&text("transition")).map(|_| None)
+            }
+            "select_direction" => {
+                check_keys(&["direction"])?;
+                self.select_direction(&text("direction")).map(|_| None)
+            }
+            "select_easing" => {
+                check_keys(&["easing"])?;
+                self.select_easing(&text("easing")).map(|_| None)
+            }
             "set_output_path" => {
+                check_keys(&["path"])?;
                 self.set_output_path(&text("path"));
                 Ok(None)
             }
             "set_field" => {
+                check_keys(&["field", "value"])?;
                 let field = text("field");
                 let value = arguments
                     .get("value")
                     .and_then(Value::as_f64)
-                    .unwrap_or_default();
+                    .ok_or_else(|| "Command 'set_field' requires a numeric 'value'".to_string())?;
                 self.set_field(&field, value).map(|_| None)
             }
-            "apply_key" => self.apply_key().map(|report| Some(report.to_string())),
-            "apply_layout" => self.apply_layout().map(|report| Some(report.to_string())),
-            "apply_change" => self.apply_change().map(|report| Some(report.to_string())),
-            "render" => self.render().map(|report| Some(report.to_string())),
+            "apply_key" => {
+                check_keys(&[])?;
+                self.apply_key().map(|report| Some(report.to_string()))
+            }
+            "apply_layout" => {
+                check_keys(&[])?;
+                self.apply_layout().map(|report| Some(report.to_string()))
+            }
+            "apply_change" => {
+                check_keys(&[])?;
+                self.apply_change().map(|report| Some(report.to_string()))
+            }
+            "render" => {
+                check_keys(&[])?;
+                self.render().map(|report| Some(report.to_string()))
+            }
             other => Err(format!("The compositor panel does not dispatch {other}")),
         }
     }
@@ -552,6 +697,14 @@ mod tests {
         assert_eq!(declaration.id, COMPOSITOR_ID);
         assert!(declaration.nodes.iter().any(|node| node.id == LAYERS_NODE_ID));
         assert!(declaration.nodes.iter().any(|node| node.id == OUTPUT_GROUP_ID));
+        // Clean upstreamable .dzv3: zero host paths and zero stale telemetry contracts.
+        for forbidden in ["/home/", "/Users/", "C:\\", "/mnt/", "disc_condition", "retry_histogram"]
+        {
+            assert!(
+                !COMPOSITOR_SOURCE.contains(forbidden),
+                "compositor.dzv3 must not contain '{forbidden}'"
+            );
+        }
     }
 
     #[test]

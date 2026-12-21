@@ -510,6 +510,7 @@ impl App {
         self.focus = usize::MAX;
         self.cap_editing.clear();
         self.page = match self.page {
+            Page::Preview if self.compositor.previewing => { self.compositor.previewing = false; Page::Compositor },
             Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
             _ => Page::Main,
@@ -517,6 +518,7 @@ impl App {
     }
     fn input(&mut self, s: &str) {
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Compositor {self.compositor_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
             if let Some((_, draft)) = self.accelerator_editing.as_mut() {
@@ -646,6 +648,7 @@ impl App {
     fn action(&mut self, key: &str) -> R<()> {
         if key == "reset" { self.accelerator_editing = None; }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if key.starts_with("comp:") {return self.compositor_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }

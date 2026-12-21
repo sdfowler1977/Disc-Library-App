@@ -24,6 +24,7 @@ enum Page {
     Capture,
     Settings,
     Operations,
+    Compositor,
 }
 #[derive(Default)]
 struct Hit {
@@ -89,6 +90,7 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    compositor: CompositorPanel,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -152,6 +154,7 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            compositor: CompositorPanel::default(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -292,7 +295,7 @@ impl App {
         self.drives.get(self.di)
     }
     fn poll(&mut self) -> bool {
-        let mut change = self.poll_library();
+        let mut change = self.poll_library() || self.poll_compositor();
         if let Ok(m) = self.notice_rx.try_recv() {
             self.peer_status = m;
             change = true
@@ -426,7 +429,10 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
-        let path = if self.operation.previewing {
+        let path = if self.compositor.previewing {
+            let Some(path) = self.compositor.last_output.clone() else {return};
+            path
+        } else if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
         } else {
@@ -628,7 +634,10 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
+        let is_full_page = matches!(
+            self.page,
+            Page::Settings | Page::Capture | Page::Operations | Page::Compositor
+        );
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -636,7 +645,7 @@ impl App {
             Page::Preview => design::PAGE_PREVIEW,
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
-            Page::Operations => design::PAGE_OPERATIONS,
+            Page::Operations | Page::Compositor => design::PAGE_OPERATIONS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -1004,6 +1013,8 @@ impl App {
             self.draw_settings_tab(c, w, h);
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
+        } else if self.page == Page::Compositor {
+            self.draw_compositor_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
         }
@@ -1032,6 +1043,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("ui_compositor_tab.rs");
 include!("ui_capture_tab.rs");
 include!("events.rs");
 

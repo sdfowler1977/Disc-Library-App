@@ -336,6 +336,7 @@ const UI_MODULES: &[&str] = &[
     "src/paint.rs",
     "src/ui.rs",
     "src/ui_capture_tab.rs",
+    "src/ui_compositor_tab.rs",
     "src/ui_settings_tab.rs",
 ];
 

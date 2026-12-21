@@ -154,7 +154,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:2bee3a982349f33bf4889430e5138bd5604b0ea14968cb66eca2333261fb3f7e",
+  "content_digest": "sha256:7abe63cd39b853060834c274c6c740da458c005fbcbf7f0d00a05632d3aab334",
   "data_contracts": [
     "compositor.plan"
   ],
@@ -622,7 +622,6 @@
                   "control": "stepper",
                   "field": "border_width",
                   "label": "Border",
-                  "maximum": 16,
                   "minimum": 0,
                   "parameters": [
                     "field",
@@ -825,8 +824,7 @@
                   "control": "stepper",
                   "field": "transition_duration",
                   "label": "Duration",
-                  "maximum": 5000,
-                  "minimum": 100,
+                  "minimum": 1,
                   "parameters": [
                     "field",
                     "value"
@@ -1379,14 +1377,14 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
     "revision": "SOTA Baseline 8.0",
     "runtime_authority": false
   },
   "state_matrix": [
     "empty",
-    "measured",
-    "reported"
+    "configured",
+    "rendered"
   ],
   "surface_class": "widget",
   "target_contract": {
@@ -1476,28 +1474,28 @@
   "title": "Compositor",
   "web_policy": "policy_required",
   "widget_contract": {
-    "authority": "host_records_the_observations_and_the_engine_derives_every_figure",
-    "fallback": "an empty measurement reports no readings and derives no condition",
+    "authority": "host_binds_declared_controls_and_the_compositor_engine_renders_every_frame",
+    "fallback": "an empty plan lists no layers and writes no output file",
     "inputs": [
-      "read_observation_record",
-      "rate_sample_record",
-      "report_request",
-      "measurement_clear"
+      "layer_list",
+      "background_source",
+      "key_settings",
+      "layout_settings",
+      "transition_settings",
+      "output_path"
     ],
     "outputs": [
-      "disc_condition",
-      "retry_histogram",
-      "rate_profile",
-      "region_heatmap",
-      "splice_gaps",
-      "care_advice",
-      "health_report"
+      "render_report",
+      "key_report",
+      "layout_report",
+      "change_report",
+      "preview_frame"
     ],
     "performance_evidence": "workload_bound_receipts",
-    "purpose": "Records disc read telemetry and reports the condition, the retry profile, the region heatmap, the splice gaps and the care advice the measurement supports.",
-    "risk": "bounded_by_recorded_telemetry",
+    "purpose": "Configures layered compositing, chroma and luma keying, layouts, and transitions, previews frames live, and renders validated media files.",
+    "risk": "bounded_by_declared_controls_and_validated_outputs",
     "side_effects": [
-      "appends the recorded readings to the measurement session"
+      "writes validated media files to the chosen output path on explicit render actions"
     ]
   }
 }

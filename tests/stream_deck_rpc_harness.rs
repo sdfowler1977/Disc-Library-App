@@ -328,14 +328,7 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio and picture tools plus registered file operations
     // and dotted compositor aliases.
     let operations = disc_library::settings_registry::OPERATIONS;
-    let compositor_aliases = [
-        "chroma_key.apply",
-        "matte.composite",
-        "compositor.render",
-        "transition.render",
-        "compositor.describe",
-        "compositor.panel",
-    ];
+    let compositor_aliases = disc_library::settings_registry::COMPOSITOR_ALIASES;
     assert_eq!(
         tools.len(),
         13 + 14 + 13 + 4 + operations.len() + compositor_aliases.len(),
@@ -343,6 +336,7 @@ fn stream_deck_rpc_harness() {
     );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
+    for (alias, _) in compositor_aliases { assert!(names.contains(alias), "missing {alias}"); }
     for expected in [
         "accelerator.probe",
         "accelerator.select",

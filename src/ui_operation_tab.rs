@@ -1165,6 +1165,16 @@ impl App {
         }
         self.btn(
             c,
+            x + width - 296,
+            106,
+            164,
+            34,
+            "comp:page",
+            "Compositor",
+            0,
+        );
+        self.btn(
+            c,
             x + width - 120,
             106,
             42,

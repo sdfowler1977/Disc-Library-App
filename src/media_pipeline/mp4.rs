@@ -152,6 +152,7 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
+    quicktime: bool,
 }
 
 impl Mp4Writer {
@@ -194,7 +195,13 @@ impl Mp4Writer {
             audio: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
+            quicktime: false,
         })
+    }
+
+    /// Write a QuickTime Movie (`.mov`) header and box layout instead of ISO MP4.
+    pub fn set_quicktime(&mut self) {
+        self.quicktime = true;
     }
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
@@ -419,7 +426,11 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = if self.quicktime {
+            build_ftyp_quicktime()
+        } else {
+            build_ftyp()
+        };
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -705,9 +716,17 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"vide", "");
+        let hdlr = if self.quicktime {
+            write_hdlr_quicktime(b"mhlr", b"vide", "")
+        } else {
+            write_hdlr(b"vide", "")
+        };
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
-        let dinf = write_dinf();
+        let dinf = if self.quicktime {
+            write_dinf_quicktime()
+        } else {
+            write_dinf()
+        };
 
         let avcc = box_wrap(b"avcC", &self.avcc_record);
         let mut avc1_body = Vec::with_capacity(78 + avcc.len());
@@ -760,6 +779,9 @@ impl Mp4Writer {
 
         let mut minf_body = Vec::new();
         minf_body.extend_from_slice(&vmhd);
+        if self.quicktime {
+            minf_body.extend_from_slice(&write_hdlr_quicktime(b"dhlr", b"alis", ""));
+        }
         minf_body.extend_from_slice(&dinf);
         minf_body.extend_from_slice(&stbl);
         let minf = box_wrap(b"minf", &minf_body);
@@ -833,32 +855,81 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"soun", &spec.name);
+        let hdlr = if self.quicktime {
+            write_hdlr_quicktime(b"mhlr", b"soun", &spec.name)
+        } else {
+            write_hdlr(b"soun", &spec.name)
+        };
         let smhd = full_box(b"smhd", 0, 0, &[0u8; 4]);
-        let dinf = write_dinf();
+        let dinf = if self.quicktime {
+            write_dinf_quicktime()
+        } else {
+            write_dinf()
+        };
 
         let total_audio_bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
         let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
 
-        let (fourcc, codec_cfg) = match &spec.codec {
+        let sample_entry = match &spec.codec {
             AudioCodec::Aac {
                 audio_specific_config,
-            } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+            } if self.quicktime => {
+                let esds = write_esds_aac(audio_specific_config, avg_bps);
+                let mut wave_body = Vec::with_capacity(24 + esds.len());
+                wave_body.extend_from_slice(&box_wrap(b"frma", b"mp4a"));
+                wave_body.extend_from_slice(&box_wrap(b"mp4a", &[0u8; 4]));
+                wave_body.extend_from_slice(&esds);
+                wave_body.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 0]);
+                let wave = box_wrap(b"wave", &wave_body);
+                let mut entry_body = Vec::with_capacity(44 + wave.len());
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&1u16.to_be_bytes());
+                entry_body.extend_from_slice(&1u16.to_be_bytes()); // version 1
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+                entry_body.extend_from_slice(&16u16.to_be_bytes());
+                entry_body.extend_from_slice(&0xFFFEu16.to_be_bytes());
+                entry_body.extend_from_slice(&0u16.to_be_bytes());
+                entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
+                entry_body.extend_from_slice(&spf.to_be_bytes());
+                entry_body.extend_from_slice(&0u32.to_be_bytes());
+                entry_body.extend_from_slice(&0u32.to_be_bytes());
+                entry_body.extend_from_slice(&2u32.to_be_bytes());
+                entry_body.extend_from_slice(&wave);
+                box_wrap(b"mp4a", &entry_body)
+            }
+            AudioCodec::Aac {
+                audio_specific_config,
+            } => {
+                let codec_cfg = write_esds_aac(audio_specific_config, avg_bps);
+                let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&1u16.to_be_bytes());
+                entry_body.extend_from_slice(&[0u8; 8]);
+                entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+                entry_body.extend_from_slice(&16u16.to_be_bytes());
+                entry_body.extend_from_slice(&0u16.to_be_bytes());
+                entry_body.extend_from_slice(&0u16.to_be_bytes());
+                entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
+                entry_body.extend_from_slice(&codec_cfg);
+                box_wrap(b"mp4a", &entry_body)
+            }
+            AudioCodec::Ac3 => {
+                let codec_cfg = write_dac3(&state.header);
+                let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+                entry_body.extend_from_slice(&[0u8; 6]);
+                entry_body.extend_from_slice(&1u16.to_be_bytes());
+                entry_body.extend_from_slice(&[0u8; 8]);
+                entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+                entry_body.extend_from_slice(&16u16.to_be_bytes());
+                entry_body.extend_from_slice(&0u16.to_be_bytes());
+                entry_body.extend_from_slice(&0u16.to_be_bytes());
+                entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
+                entry_body.extend_from_slice(&codec_cfg);
+                box_wrap(b"ac-3", &entry_body)
+            }
         };
-
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&16u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
 
         let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
@@ -904,6 +975,9 @@ impl Mp4Writer {
 
         let mut minf_body = Vec::new();
         minf_body.extend_from_slice(&smhd);
+        if self.quicktime {
+            minf_body.extend_from_slice(&write_hdlr_quicktime(b"dhlr", b"alis", ""));
+        }
         minf_body.extend_from_slice(&dinf);
         minf_body.extend_from_slice(&stbl);
         let minf = box_wrap(b"minf", &minf_body);
@@ -1070,6 +1144,14 @@ fn build_ftyp() -> Vec<u8> {
     box_wrap(b"ftyp", &body)
 }
 
+fn build_ftyp_quicktime() -> Vec<u8> {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(b"qt  ");
+    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+    body.extend_from_slice(b"qt  ");
+    box_wrap(b"ftyp", &body)
+}
+
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
 fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
@@ -1199,9 +1281,28 @@ fn write_dinf() -> Vec<u8> {
     box_wrap(b"dinf", &dref)
 }
 
+fn write_dinf_quicktime() -> Vec<u8> {
+    let alias = full_box(b"alis", 0, 1, &[]);
+    let mut dref_body = Vec::with_capacity(4 + alias.len());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&alias);
+    let dref = full_box(b"dref", 0, 0, &dref_body);
+    box_wrap(b"dinf", &dref)
+}
+
 fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     let mut body = Vec::with_capacity(24 + name.len());
     body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(handler_type);
+    body.extend_from_slice(&[0u8; 12]);
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    full_box(b"hdlr", 0, 0, &body)
+}
+
+fn write_hdlr_quicktime(component_type: &[u8; 4], handler_type: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(24 + name.len());
+    body.extend_from_slice(component_type);
     body.extend_from_slice(handler_type);
     body.extend_from_slice(&[0u8; 12]);
     body.extend_from_slice(name.as_bytes());
@@ -1719,9 +1820,19 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     } else if &code == b"mp4a" || &code == b"ac-3" {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
+        let version = u16::from_be_bytes([body[8], body[9]]);
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_child_box(body, 28, b"esds") {
+        let child_offset = match version {
+            1 => 44,
+            2 => 64,
+            _ => 28,
+        };
+        let esds = find_child_box(body, child_offset, b"esds").or_else(|| {
+            find_child_box(body, child_offset, b"wave")
+                .and_then(|wave| find_box(wave, b"esds"))
+        });
+        if let Some(esds) = esds {
             if let Some(asc) = find_audio_specific_config(esds) {
                 audio_specific_config = asc;
                 // MP4 sample entries often say stereo even for a mono AAC stream.

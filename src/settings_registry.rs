@@ -2342,6 +2342,15 @@ fn rpc_error(reason: &str) -> String {
 
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
+pub const COMPOSITOR_ALIASES: &[(&str, &str)] = &[
+    ("chroma_key.apply", "chroma_key"),
+    ("matte.composite", "composite"),
+    ("compositor.render", "composite"),
+    ("transition.render", "transition"),
+    ("compositor.describe", "compositor_describe"),
+    ("compositor.panel", "compositor_widgets"),
+];
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
