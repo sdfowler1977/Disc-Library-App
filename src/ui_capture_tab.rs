@@ -773,11 +773,30 @@ impl App {
         c.txt(
             am_inner_x,
             ws_y + 6,
-            (am_inner_w - 68).max(40),
+            (am_inner_w - 124).max(40),
             "Audio Mastering",
             13,
             true,
             WHITE,
+        );
+        let am_fmt_label = if self.audio_mastering.output_format() == "auto" {
+            "Auto".to_owned()
+        } else {
+            self.audio_mastering.output_format().to_ascii_uppercase()
+        };
+        self.btn(
+            c,
+            am_x + am_w - 12 - 56 - 4 - 58,
+            ws_y + 4,
+            58,
+            22,
+            "am_format",
+            &am_fmt_label,
+            if self.audio_mastering.output_format() != "auto" {
+                2
+            } else {
+                0
+            },
         );
         self.btn(
             c,
@@ -798,7 +817,7 @@ impl App {
             22,
             "capedit:am_source",
             &am_source_buf,
-            "soundtrack.wav",
+            "soundtrack.flac",
         );
         self.btn(
             c,

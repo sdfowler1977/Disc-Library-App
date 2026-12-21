@@ -853,7 +853,10 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
-            if matches!(value, "audio_restoration" | "audio_loudness" | "audio_mastering") {
+            if matches!(
+                value,
+                "audio_restoration" | "audio_loudness" | "audio_mastering" | "audio_route"
+            ) {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
@@ -861,13 +864,36 @@ impl App {
                 let bools: &[&str] = match value {
                     "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
                     "audio_loudness" => &["dialogue", "limit"],
-                    _ => &["limit", "cleanup"],
+                    "audio_mastering" => &["limit", "cleanup"],
+                    _ => &[],
                 };
                 for &key in bools {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                }
+                if matches!(value, "audio_loudness" | "audio_mastering" | "audio_route") {
+                    let (fmt_val, fmt_origin) = settings
+                        .get_with_origin("audio.format")
+                        .map_err(|e| e.to_string())?;
+                    let fmt = if fmt_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        fmt_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("format".into(), fmt);
+                }
+                if value == "audio_route" {
+                    let (stem_val, stem_origin) = settings
+                        .get_with_origin("audio.stem_format")
+                        .map_err(|e| e.to_string())?;
+                    let stem_fmt = if stem_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        stem_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["stem_format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("stem_format".into(), stem_fmt);
                 }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
@@ -876,6 +902,7 @@ impl App {
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
             self.operation.height.clear();
+            self.operation.bitrate.clear();
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;

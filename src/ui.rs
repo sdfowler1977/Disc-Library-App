@@ -2076,6 +2076,7 @@ mod ui_tests {
         // and the mastering panel carries the whole control set.
         for action in [
             "am_load",
+            "am_format",
             "am_measure",
             "am_master",
             "am_save",
@@ -2151,12 +2152,25 @@ mod ui_tests {
         assert!(read_back.frames() > 0);
         assert_eq!(read_back.channels, 1);
 
+        // Cycle format (auto -> wav -> flac) and save a verified FLAC master.
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "wav");
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "flac");
+        app.action("am_save").unwrap();
+        let mastered_flac = data.path.join("tone_mastered.flac");
+        assert!(mastered_flac.is_file(), "{}", app.status);
+        let flac_back = crate::audio_io::read_media(&mastered_flac).unwrap();
+        assert_eq!(flac_back.audio.len(), 1);
+        assert!(flac_back.audio[0].frames() > 0);
+        assert_eq!(flac_back.audio[0].channels, 1);
+
         // The report exports into the data home.
         app.action("am_export").unwrap();
         let report = fs::read_to_string(data.path.join("mastering_report.json")).unwrap();
         assert!(report.contains("mastering_report"));
 
-        // The target, arrangement and routing survive a relaunch.
+        // The target, arrangement, routing and output format survive a relaunch.
         drop(app);
         drop(canvas);
         let app = App::try_new(start(true)).unwrap();
@@ -2164,6 +2178,7 @@ mod ui_tests {
         assert_eq!(app.audio_mastering.target().target_loudness, -23.0);
         assert_eq!(app.audio_mastering.arrangement_name(), "mono");
         assert_eq!(app.audio_mastering.low_frequency_name(), "to_front");
+        assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.

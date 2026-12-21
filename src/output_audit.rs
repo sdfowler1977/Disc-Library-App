@@ -208,8 +208,10 @@ fn audit_track(path: &Path, track: &mp4::Mp4Track, findings: &mut Vec<String>) {
         };
         match mp4::read_sample(&mut file, track, 0) {
             Ok(sample) => {
-                if let Err(fault) = h264::verify_avcc_sample_clean(&sample) {
-                    findings.push(format!("video sample 0: {fault}"));
+                if matches!(track.codec.as_str(), "avc1" | "avc3") {
+                    if let Err(fault) = h264::verify_avcc_sample_clean(&sample) {
+                        findings.push(format!("video sample 0: {fault}"));
+                    }
                 }
             }
             Err(e) => {

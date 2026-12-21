@@ -1477,13 +1477,30 @@ impl App {
                     self.status = "Enter the soundtrack file to load.".into();
                 } else {
                     let path = std::path::PathBuf::from(&path);
-                    match self.audio_mastering.load_wav(&path) {
+                    match self.audio_mastering.load_media(&path) {
                         Ok(()) => {
                             let frames = self.audio_mastering.soundtrack().frames();
                             self.status = format!("Loaded {frames} frames from {}.", path.display());
                         }
                         Err(e) => self.status = format!("Mastering error: {e}"),
                     }
+                }
+            }
+            "am_format" => {
+                let cycle = disc_library::audio_codecs::FORMAT_CYCLE;
+                let current = self.audio_mastering.output_format();
+                let next_idx = cycle
+                    .iter()
+                    .position(|&item| item == current)
+                    .map(|idx| (idx + 1) % cycle.len())
+                    .unwrap_or(0);
+                let next = cycle[next_idx];
+                match self.audio_mastering.set_output_format(next) {
+                    Ok(()) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Mastering output format set to {next}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
                 }
             }
             "am_measure" => match self.audio_mastering.run("measure_loudness", None) {
@@ -1512,8 +1529,18 @@ impl App {
                         .file_stem()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "mastered".to_owned());
-                    let mastered = source.with_file_name(format!("{stem}_mastered.wav"));
-                    match self.audio_mastering.save_mastered_wav(&mastered) {
+                    let ext = if self.audio_mastering.output_format() != "auto" {
+                        self.audio_mastering.output_format().to_owned()
+                    } else {
+                        source
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(disc_library::audio_codecs::AudioFormat::from_extension)
+                            .map(|fmt| fmt.extension().to_owned())
+                            .unwrap_or_else(|| "flac".to_owned())
+                    };
+                    let mastered = source.with_file_name(format!("{stem}_mastered.{ext}"));
+                    match self.audio_mastering.save_mastered(&mastered) {
                         Ok(()) => {
                             self.status = format!("Mastered soundtrack saved to {}.", mastered.display());
                         }
@@ -1778,7 +1805,9 @@ impl App {
         let target = self.audio_mastering.target().target_loudness;
         let arrangement = self.audio_mastering.arrangement_name();
         let routing = self.audio_mastering.low_frequency_name();
-        if let Err(e) = crate::engine_cli::save_audio_mastering_target(target, arrangement, routing)
+        let format = self.audio_mastering.output_format();
+        if let Err(e) =
+            crate::engine_cli::save_audio_mastering_target(target, arrangement, routing, format)
         {
             self.status = format!("Save mastering target error: {e}");
         }
@@ -1787,7 +1816,7 @@ impl App {
     /// Re-apply the persisted mastering target when the capture workspace
     /// opens, so changes made through the CLI or the RPC reach the widget.
     fn reload_audio_mastering_target(&mut self) {
-        let (target_lufs, arrangement, low_frequency) =
+        let (target_lufs, arrangement, low_frequency, format) =
             match crate::engine_cli::load_audio_mastering_target() {
                 Ok(values) => values,
                 Err(e) => {
@@ -1807,6 +1836,7 @@ impl App {
             "select_low_frequency",
             Some(&serde_json::json!({"routing": low_frequency}).to_string()),
         );
+        let _ = self.audio_mastering.set_output_format(&format);
         self.am_target_buf = target_lufs.to_string();
     }
 

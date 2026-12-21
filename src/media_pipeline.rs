@@ -25,6 +25,7 @@ mod h264_cabac;
 mod h264_deblock;
 pub mod legacy;
 pub mod metadata;
+pub mod mkv;
 pub mod mp4;
 pub mod mpeg2;
 pub mod mux;

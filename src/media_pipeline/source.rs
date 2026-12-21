@@ -67,8 +67,16 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+pub const AUDIO_FLAC: u32 = 0x4341_4C46; // 'FLAC'
+pub const AUDIO_OPUS: u32 = 0x5355_504F; // 'OPUS'
+pub const AUDIO_VORBIS: u32 = 0x4252_4F56; // 'VORB'
+pub const AUDIO_ALAC: u32 = 0x4341_4C41; // 'ALAC'
+pub const AUDIO_MP3: u32 = 0x0000_0055;
+pub const AUDIO_MP2: u32 = 0x0000_0050;
+pub const AUDIO_PCM: u32 = 0x0000_0001;
 
 // The codes of the older codecs the library still holds. Each one is written
 // the same way as the codes above, so the little-endian bytes of the number
