@@ -1095,7 +1095,6 @@ impl App {
         let advisor = crate::capture_select::ContentAdvisor::new(&luma, frame.width as usize);
         let detect_state = picker::PickerState {
             crop: None,
-            assist: true,
             ..self.cap_picker
         };
         let verified =
@@ -1945,6 +1944,68 @@ impl App {
             "cap_region_mode:ai" => {
                 self.cap_region_mode = crate::capture_select::RegionMode::Ai;
                 self.apply_cap_selection();
+            }
+            "cap_assist_toggle" => {
+                let prev_mode = self.cap_region_mode;
+                let prev_picker = self.cap_picker;
+                let next_assist = !self.cap_picker.assist;
+                if let Ok(next) = crate::dazzle_monitor_picker::set_assist(
+                    &self.cap_picker,
+                    next_assist,
+                    self.cap_picker.max_shrink_percent,
+                ) {
+                    self.cap_picker = next;
+                }
+                self.cap_region_mode = if next_assist {
+                    crate::capture_select::RegionMode::Ai
+                } else {
+                    crate::capture_select::RegionMode::Manual
+                };
+                match self.try_apply_cap_selection() {
+                    Ok(()) => {
+                        self.status = if next_assist {
+                            "Assisted crop bounds on.".into()
+                        } else {
+                            "Assisted crop bounds off.".into()
+                        };
+                    }
+                    Err(e) => {
+                        self.cap_region_mode = prev_mode;
+                        self.cap_picker = prev_picker;
+                        self.sync_cap_picker_state();
+                        self.status = e;
+                    }
+                }
+            }
+            "cap_assist_share_dec" | "cap_assist_share_inc" => {
+                let share_node = self
+                    .cap_picker_decl
+                    .node("control.disc-library.capture-monitor-picker.assist-share");
+                let min_share = share_node
+                    .and_then(|n| n.number("minimum"))
+                    .unwrap_or(0)
+                    .clamp(0, 100) as u32;
+                let max_share = share_node
+                    .and_then(|n| n.number("maximum"))
+                    .unwrap_or(50)
+                    .clamp(i64::from(min_share), 100) as u32;
+                let current = self.cap_picker.max_shrink_percent.clamp(min_share, max_share);
+                let next_share = if key == "cap_assist_share_dec" {
+                    current.saturating_sub(5).max(min_share)
+                } else {
+                    current.saturating_add(5).min(max_share)
+                };
+                match crate::dazzle_monitor_picker::set_assist(
+                    &self.cap_picker,
+                    self.cap_picker.assist,
+                    next_share,
+                ) {
+                    Ok(next) => {
+                        self.cap_picker = next;
+                        self.status = format!("Maximum adviser share {next_share}%.");
+                    }
+                    Err(e) => self.status = e,
+                }
             }
             "cap_cat:movie" => {
                 self.cap_is_tv = false;

@@ -1024,140 +1024,51 @@ fn rect_contained_in(inner: &CaptureRect, outer: &picker::Bounds) -> bool {
     in_l >= out_l && in_t >= out_t && in_r <= out_r && in_b <= out_b
 }
 
-/// Deterministically render the virtual-desktop region `grab` for an explicit
-/// `--layout` topology when the described displays extend outside the physically
-/// attached live desktop (such as negative-origin or virtual multi-monitor spans).
-/// Never used unless `--layout` was explicitly supplied by the caller.
-pub fn synthesize_layout_frame(
-    grab: &CaptureRect,
-    displays: &[DisplayRecord],
-    dpi_framing: bool,
-) -> R<GrabbedFrame> {
-    let width = grab.width & !1;
-    let height = grab.height & !1;
-    if width < 2 || height < 2 {
-        return Err("The layout capture region is too small".to_owned());
-    }
-    let phys: Vec<(usize, picker::Bounds)> = displays
-        .iter()
-        .filter_map(|d| d.picker(dpi_framing).physical().map(|b| (d.index, b)))
-        .collect();
-    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-    for py in 0..height {
-        let vy = i64::from(grab.y) + i64::from(py);
-        for px in 0..width {
-            let vx = i64::from(grab.x) + i64::from(px);
-            let dst = ((py as usize) * (width as usize) + (px as usize)) * 4;
-            if let Some(&(idx, ref b)) = phys.iter().find(|(_, b)| {
-                let bl = i64::from(b.x);
-                let bt = i64::from(b.y);
-                vx >= bl
-                    && vy >= bt
-                    && vx < bl + i64::from(b.width)
-                    && vy < bt + i64::from(b.height)
-            }) {
-                let lx = (vx - i64::from(b.x)) as u32;
-                let ly = (vy - i64::from(b.y)) as u32;
-                let bw = b.width.max(1);
-                let bh = b.height.max(1);
-                let gx = (lx * 132 / bw) as u8;
-                let gy = (ly * 116 / bh) as u8;
-                let grid = if lx % 64 == 0 || ly % 64 == 0 { 24u8 } else { 0u8 };
-                let (base_b, base_g, base_r): (u8, u8, u8) = match idx % 4 {
-                    0 => (78, 64, 52),
-                    1 => (54, 82, 62),
-                    2 => (58, 62, 88),
-                    _ => (76, 74, 54),
-                };
-                bgra[dst] = base_b.saturating_add(gx / 2).saturating_add(grid).clamp(48, 238);
-                bgra[dst + 1] = base_g.saturating_add(gy / 2).saturating_add(grid).clamp(48, 238);
-                bgra[dst + 2] = base_r
-                    .saturating_add(((u16::from(gx) + u16::from(gy)) / 3) as u8)
-                    .saturating_add(grid)
-                    .clamp(48, 238);
-                bgra[dst + 3] = 255;
-            } else {
-                // Gap between non-coextensive monitors in an `all` union: keep
-                // non-black neutral slate so virtual-span borders are unclipped.
-                bgra[dst] = 52;
-                bgra[dst + 1] = 48;
-                bgra[dst + 2] = 44;
-                bgra[dst + 3] = 255;
-            }
-        }
-    }
-    Ok(GrabbedFrame {
-        width,
-        height,
-        bgra,
-    })
-}
-
-/// Grab `grab` from the live desktop, or when `layout_displays` is `Some` and
-/// the requested layout region extends outside the live desktop's physical
-/// bounds, deterministically render the unattached virtual layout regions while
-/// compositing real live desktop pixels onto any overlapping live sub-rectangle
-/// (without ever swallowing live grab errors or fabricating live-screen pixels).
-/// Returns `(frame, layout_synthesized)`.
-pub fn grab_frame_for_desktop_with_provenance(
-    grab: &CaptureRect,
-    layout_displays: Option<(&[DisplayRecord], bool)>,
-) -> R<(GrabbedFrame, bool)> {
-    let Some((displays, dpi_framing)) = layout_displays else {
-        return grab_frame(grab).map(|frame| (frame, false));
-    };
-    let live = list_displays();
-    let live_bounds: Vec<picker::Bounds> = live
-        .iter()
-        .filter_map(|d| d.picker(true).physical())
-        .collect();
-    let live_union = union_bounds(&live_bounds)
-        .map_err(|_| "No live display is available for capture".to_owned())?;
-    if rect_contained_in(grab, &live_union) {
-        return grab_frame(grab).map(|frame| (frame, false));
-    }
-    let mut frame = synthesize_layout_frame(grab, displays, dpi_framing)?;
-    let gx0 = i64::from(grab.x);
-    let gy0 = i64::from(grab.y);
-    let gx1 = gx0 + i64::from(frame.width);
-    let gy1 = gy0 + i64::from(frame.height);
-    let lx0 = i64::from(live_union.x);
-    let ly0 = i64::from(live_union.y);
-    let lx1 = lx0 + i64::from(live_union.width);
-    let ly1 = ly0 + i64::from(live_union.height);
-    let ox0 = gx0.max(lx0);
-    let oy0 = gy0.max(ly0);
-    let ox1 = gx1.min(lx1);
-    let oy1 = gy1.min(ly1);
-    let ow = ((ox1 - ox0).max(0) as u32) & !1;
-    let oh = ((oy1 - oy0).max(0) as u32) & !1;
-    if ow >= 2 && oh >= 2 {
-        let live_rect = CaptureRect::new(ox0 as i32, oy0 as i32, ow, oh);
-        let live_sub = grab_frame(&live_rect)?;
-        let dst_x = (ox0 - gx0) as usize;
-        let dst_y = (oy0 - gy0) as usize;
-        let copy_w = (live_sub.width as usize).min((frame.width as usize).saturating_sub(dst_x));
-        let copy_h =
-            (live_sub.height as usize).min((frame.height as usize).saturating_sub(dst_y));
-        for row in 0..copy_h {
-            let src_off = row * (live_sub.width as usize) * 4;
-            let dst_off = ((dst_y + row) * (frame.width as usize) + dst_x) * 4;
-            let byte_len = copy_w * 4;
-            frame.bgra[dst_off..dst_off + byte_len]
-                .copy_from_slice(&live_sub.bgra[src_off..src_off + byte_len]);
-        }
-    }
-    Ok((frame, true))
-}
-
-/// Grab `grab` from the live desktop, or when `layout_displays` is `Some` and
-/// the layout region extends beyond the live desktop's physical bounds,
-/// deterministically render the layout topology at its exact dimensions.
+/// Grab `grab` from the real live desktop framebuffer. When `from_layout` is
+/// true (an explicit `--layout` topology was supplied), verify that the entire
+/// requested rectangle lies inside the live desktop before grabbing. When
+/// `!allow_partial_clip` (all monitor/layout grabs), refuse honestly if the
+/// live framebuffer had to clip the requested rectangle (for example, a virtual
+/// RandR monitor extending outside the X11 root drawable).
 pub fn grab_frame_for_desktop(
     grab: &CaptureRect,
-    layout_displays: Option<(&[DisplayRecord], bool)>,
+    from_layout: bool,
+    allow_partial_clip: bool,
 ) -> R<GrabbedFrame> {
-    grab_frame_for_desktop_with_provenance(grab, layout_displays).map(|(frame, _)| frame)
+    if from_layout {
+        let live = list_displays();
+        let live_bounds: Vec<picker::Bounds> = live
+            .iter()
+            .filter_map(|d| d.picker(true).physical())
+            .collect();
+        let live_union = union_bounds(&live_bounds)
+            .map_err(|_| "No live display is available for capture".to_owned())?;
+        if !rect_contained_in(grab, &live_union) {
+            return Err(format!(
+                "Layout capture region ({},{},{}x{}) lies outside the live desktop ({},{},{}x{})",
+                grab.x,
+                grab.y,
+                grab.width,
+                grab.height,
+                live_union.x,
+                live_union.y,
+                live_union.width,
+                live_union.height
+            ));
+        }
+    }
+    let frame = grab_frame(grab)?;
+    if !allow_partial_clip {
+        let expected_w = grab.width & !1;
+        let expected_h = grab.height & !1;
+        if frame.width != expected_w || frame.height != expected_h {
+            return Err(format!(
+                "Capture region ({},{},{}x{}) lies outside the live framebuffer (captured {}x{})",
+                grab.x, grab.y, expected_w, expected_h, frame.width, frame.height
+            ));
+        }
+    }
+    Ok(frame)
 }
 
 /// Strictly supported output formats for display capture. Any extension not
@@ -2084,10 +1995,6 @@ pub struct CaptureOutcome {
     pub resolved: ResolvedCapture,
     /// The detection that framed the region, when the AI region stood.
     pub detection: Option<RegionDetection>,
-    /// True when an explicit `--layout` file extended beyond live physical
-    /// displays and off-hardware virtual layout regions were deterministically
-    /// rendered.
-    pub layout_synthesized: bool,
 }
 
 /// Run one capture using either a layout description file or the live desktop,
@@ -2111,11 +2018,12 @@ pub fn capture_one_shot_with_layout(
     } else {
         Vec::new()
     };
-    let layout_ctx = layout.map(|_| (displays.as_slice(), dpi_framing));
+    let from_layout = layout.is_some();
+    let allow_partial_clip = selection.is_window();
     let mut resolved = resolve_selection(selection, &displays, &windows, region, dpi_framing)?;
     let mut detection = None;
     if resolved.crop.is_none() && ai_region {
-        let (frame, _) = grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
+        let frame = grab_frame_for_desktop(&resolved.grab, from_layout, allow_partial_clip)?;
         detection = Some(detect_region(&frame, true)?);
         let proposed = detection.as_ref().unwrap().proposed;
         let grab = CaptureRect::new(
@@ -2129,8 +2037,7 @@ pub fn capture_one_shot_with_layout(
         resolved.width = grab.width;
         resolved.height = grab.height;
     }
-    let (frame, layout_synthesized) =
-        grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
+    let frame = grab_frame_for_desktop(&resolved.grab, from_layout, allow_partial_clip)?;
     resolved.width = frame.width;
     resolved.height = frame.height;
     resolved.grab.width = frame.width;
@@ -2153,7 +2060,6 @@ pub fn capture_one_shot_with_layout(
         format,
         resolved,
         detection,
-        layout_synthesized,
     })
 }
 
@@ -2396,9 +2302,6 @@ pub fn cli_capture(a: &[String]) -> R<String> {
         outcome.format,
         outcome.out.display()
     );
-    if outcome.layout_synthesized {
-        summary.push_str(" [layout-synthesized]");
-    }
     if let Some(detection) = &outcome.detection {
         summary.push_str(&format!(
             " (AI region: {}, proposed {})",
@@ -2444,13 +2347,9 @@ pub fn cli_detect_region(a: &[String]) -> R<String> {
     };
     let resolved = resolve_selection(&selection, &displays, &windows, region, dpi_framing)?;
     let assist = parsed.has("--ai-region");
-    let layout_ctx = layout_path.map(|_| (displays.as_slice(), dpi_framing));
-    let (frame, layout_synthesized) =
-        grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
+    let frame = grab_frame_for_desktop(&resolved.grab, layout_path.is_some(), selection.is_window())?;
     let detection = detect_region(&frame, assist)?;
-    let mut value = detection.to_json();
-    value["layout_synthesized"] = serde_json::Value::Bool(layout_synthesized);
-    Ok(value.to_string())
+    Ok(detection.to_json().to_string())
 }
 
 /// `--capture-source`, `--capture-region`, `--capture-region-mode` and

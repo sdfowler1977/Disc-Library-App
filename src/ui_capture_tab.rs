@@ -28,15 +28,60 @@ impl App {
             FIELD,
             if hot || editing { CYAN } else { 0x30485e },
         );
-        c.txt(
+        let font_size = if h <= 20 { 11 } else { 13 };
+        c.text(
             x + 10,
-            y + (h - 14) / 2,
+            y,
             w - 20,
+            h,
             if value.is_empty() { placeholder } else { value },
-            13,
+            font_size,
             false,
             if value.is_empty() { MUTED } else { WHITE },
+            0,
         );
+    }
+
+    /// A compact button for the Capture monitor picker's 16–20px rows so
+    /// labels fit crisply without vertical crowding or ellipsis clipping.
+    fn cap_btn(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        key: &str,
+        label: &str,
+        style: i32,
+    ) {
+        let on = self.hit(c, x, y, w, h, key);
+        let (mut bg, mut fg, mut edge) = match style {
+            1 => (CYAN, DARK, CYAN),
+            2 => (0x13303e, CYAN, 0x275567),
+            3 => (PANEL, SOFT, PANEL),
+            _ => (FIELD, WHITE, 0x2b4056),
+        };
+        if on {
+            bg = mix(bg, 0x99fbff, 0.15);
+            edge = CYAN;
+        }
+        if key.is_empty() {
+            bg = 0x142031;
+            fg = 0x72859b;
+            edge = LINE;
+        } else if self.locked(key) {
+            bg = mix(bg, PANEL, 0.62);
+            fg = if style == 2 { CYAN } else { MUTED };
+            edge = if style == 2 { 0x275567 } else { LINE };
+        }
+        c.panel(x, y, w, h, 6, bg, edge);
+        if label.starts_with('@') {
+            c.icon(x + w / 2, y + h / 2, &label[1..], fg);
+        } else {
+            let font_size = if h <= 20 { 12 } else { 14 };
+            c.center(x + 4, y, w - 8, h, label, font_size, true, fg);
+        }
     }
 
     /// Render the capture monitor picker directly from the validated `.dzv3`
@@ -54,6 +99,8 @@ impl App {
         const DPI_SWITCH_ID: &str = "control.disc-library.capture-monitor-picker.dpi-framing";
         const MODE_MANUAL_ID: &str = "control.disc-library.capture-monitor-picker.mode-manual";
         const MODE_AI_ID: &str = "control.disc-library.capture-monitor-picker.mode-ai";
+        const ASSIST_TOGGLE_ID: &str = "control.disc-library.capture-monitor-picker.assist-toggle";
+        const ASSIST_SHARE_ID: &str = "control.disc-library.capture-monitor-picker.assist-share";
         const OVERLAY_ID: &str = "overlays.disc-library.capture-monitor-picker.crop";
         const STATUS_ID: &str = "status.disc-library.capture-monitor-picker.state";
 
@@ -112,7 +159,7 @@ impl App {
                         && self.cap_picks.iter().all(|on| *on)
                         && self.cap_win_idx.is_none();
                     c.txt(left_x, top + 27, 64, header_label, 12, true, SOFT);
-                    self.btn(
+                    self.cap_btn(
                         c,
                         left_x + 68,
                         top + 26,
@@ -125,7 +172,7 @@ impl App {
                     if total_displays > displays_per_page {
                         let page_text =
                             format!("{}/{}", self.cap_display_page + 1, display_pages);
-                        self.btn(
+                        self.cap_btn(
                             c,
                             left_x + left_w - 82,
                             top + 26,
@@ -136,7 +183,7 @@ impl App {
                             0,
                         );
                         c.txt(left_x + left_w - 58, top + 28, 34, &page_text, 11, false, MUTED);
-                        self.btn(
+                        self.cap_btn(
                             c,
                             left_x + left_w - 20,
                             top + 26,
@@ -167,7 +214,7 @@ impl App {
                         .collect();
                     for (slot, (index, label, on)) in rows.iter().enumerate() {
                         let row_y = top + 44 + slot as i32 * (row_h + 1);
-                        self.btn(
+                        self.cap_btn(
                             c,
                             left_x,
                             row_y,
@@ -204,7 +251,7 @@ impl App {
                         c.txt(left_x, top + 97, 110, src_label, 12, true, SOFT);
                         if total_sources > sources_per_page {
                             let page_text = format!("{}/{}", self.cap_src_page + 1, src_pages);
-                            self.btn(
+                            self.cap_btn(
                                 c,
                                 left_x + left_w - 82,
                                 top + 96,
@@ -215,7 +262,7 @@ impl App {
                                 0,
                             );
                             c.txt(left_x + left_w - 58, top + 98, 34, &page_text, 11, false, MUTED);
-                            self.btn(
+                            self.cap_btn(
                                 c,
                                 left_x + left_w - 20,
                                 top + 96,
@@ -245,7 +292,7 @@ impl App {
                             for (slot, (idx, label)) in visible_sources.iter().enumerate() {
                                 let col = (slot % 2) as i32;
                                 let row = (slot / 2) as i32;
-                                self.btn(
+                                self.cap_btn(
                                     c,
                                     left_x + col * (btn_w + 4),
                                     top + 114 + row * (row_h + 1),
@@ -271,11 +318,11 @@ impl App {
                             .map(|window| window.title.as_str())
                             .unwrap_or(win_empty)
                             .chars()
-                            .take(24)
+                            .take(30)
                             .collect();
                         let row_win = top + 26;
-                        self.btn(c, right_x, row_win, 24, ctrl_h, prev_binding, "@back", 0);
-                        self.btn(
+                        self.cap_btn(c, right_x, row_win, 24, ctrl_h, prev_binding, "@back", 0);
+                        self.cap_btn(
                             c,
                             right_x + 28,
                             row_win,
@@ -285,7 +332,7 @@ impl App {
                             &title,
                             if self.cap_win_idx.is_some() { 2 } else { 0 },
                         );
-                        self.btn(
+                        self.cap_btn(
                             c,
                             right_x + right_w - 24,
                             row_win,
@@ -327,7 +374,7 @@ impl App {
                         &region,
                         region_hint,
                     );
-                    self.btn(
+                    self.cap_btn(
                         c,
                         right_x + right_w - reset_w,
                         region_y,
@@ -339,13 +386,15 @@ impl App {
                     );
 
                     let ai_y = region_y + ctrl_h + row_gap;
-                    let third_w = (right_w - 8) / 3;
+                    let accept_w = ((right_w - 8) * 36 / 100).max(118);
+                    let side_w = (right_w - 8 - accept_w) / 2;
+                    let apply_w = right_w - 8 - accept_w - side_w;
                     if let Some(detect_node) = decl.action_node("detect_crop") {
-                        self.btn(
+                        self.cap_btn(
                             c,
                             right_x,
                             ai_y,
-                            third_w,
+                            side_w,
                             ctrl_h,
                             detect_node.text("binding").unwrap_or("cap_ai_detect"),
                             detect_node.text("label").unwrap_or("Detect crop"),
@@ -353,11 +402,11 @@ impl App {
                         );
                     }
                     if let Some(accept_node) = decl.action_node("accept_crop") {
-                        self.btn(
+                        self.cap_btn(
                             c,
-                            right_x + third_w + 4,
+                            right_x + side_w + 4,
                             ai_y,
-                            third_w,
+                            accept_w,
                             ctrl_h,
                             accept_node.text("binding").unwrap_or("cap_ai_accept"),
                             accept_node.text("label").unwrap_or("Use proposed"),
@@ -365,11 +414,11 @@ impl App {
                         );
                     }
                     if let Some(apply_node) = decl.action_node("apply_crop") {
-                        self.btn(
+                        self.cap_btn(
                             c,
-                            right_x + (third_w + 4) * 2,
+                            right_x + side_w + 4 + accept_w + 4,
                             ai_y,
-                            right_w - (third_w + 4) * 2,
+                            apply_w,
                             ctrl_h,
                             apply_node.text("binding").unwrap_or("cap_crop_apply"),
                             apply_node.text("label").unwrap_or("Apply crop"),
@@ -378,7 +427,7 @@ impl App {
                     }
 
                     let opts_y = ai_y + ctrl_h + row_gap;
-                    let dpi_w = decl.token(DPI_SWITCH_ID, "minimum_width_dip", 132) as i32;
+                    let dpi_w = (decl.token(DPI_SWITCH_ID, "minimum_width_dip", 132) as i32).max(144);
                     let mode_w = (right_w - dpi_w - 8) / 2;
                     if let Some(dpi_node) = decl.node(DPI_SWITCH_ID) {
                         let dpi_label = if self.cap_dpi_framing {
@@ -386,7 +435,7 @@ impl App {
                         } else {
                             dpi_node.text("off_state").unwrap_or("DPI framing: Off")
                         };
-                        self.btn(
+                        self.cap_btn(
                             c,
                             right_x,
                             opts_y,
@@ -398,7 +447,7 @@ impl App {
                         );
                     }
                     if let Some(manual_node) = decl.node(MODE_MANUAL_ID) {
-                        self.btn(
+                        self.cap_btn(
                             c,
                             right_x + dpi_w + 4,
                             opts_y,
@@ -416,7 +465,7 @@ impl App {
                         );
                     }
                     if let Some(ai_node) = decl.node(MODE_AI_ID) {
-                        self.btn(
+                        self.cap_btn(
                             c,
                             right_x + dpi_w + 4 + mode_w + 4,
                             opts_y,
@@ -479,6 +528,88 @@ impl App {
                             10,
                             false,
                             if hot { CYAN } else { MUTED },
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.assist" => {
+                    let assist_y = top + 149;
+                    if let Some(assist_node) = decl.node(ASSIST_TOGGLE_ID) {
+                        let assist_label = if self.cap_picker.assist {
+                            assist_node.text("on_state").unwrap_or("Assisted bounds on")
+                        } else {
+                            assist_node.text("off_state").unwrap_or("Assisted bounds off")
+                        };
+                        self.cap_btn(
+                            c,
+                            left_x,
+                            assist_y,
+                            left_w,
+                            ctrl_h,
+                            "cap_assist_toggle",
+                            assist_label,
+                            if self.cap_picker.assist { 2 } else { 0 },
+                        );
+                    }
+                    if let Some(share_node) = decl.node(ASSIST_SHARE_ID) {
+                        let share_label = share_node.text("label").unwrap_or("Maximum share");
+                        let min_share = share_node.number("minimum").unwrap_or(0).clamp(0, 100);
+                        let max_share = share_node
+                            .number("maximum")
+                            .unwrap_or(50)
+                            .clamp(min_share, 100);
+                        let share_pct = self.cap_picker.max_shrink_percent;
+                        c.text(right_x, assist_y, 108, ctrl_h, share_label, 11, true, SOFT, 0);
+                        self.cap_btn(
+                            c,
+                            right_x + 112,
+                            assist_y,
+                            24,
+                            ctrl_h,
+                            "cap_assist_share_dec",
+                            "-",
+                            0,
+                        );
+                        c.panel(
+                            right_x + 140,
+                            assist_y,
+                            46,
+                            ctrl_h,
+                            6,
+                            FIELD,
+                            if self.cap_picker.assist { 0x275567 } else { 0x30485e },
+                        );
+                        c.center(
+                            right_x + 140,
+                            assist_y,
+                            46,
+                            ctrl_h,
+                            &format!("{share_pct}%"),
+                            12,
+                            true,
+                            if self.cap_picker.assist { CYAN } else { WHITE },
+                        );
+                        self.cap_btn(
+                            c,
+                            right_x + 190,
+                            assist_y,
+                            24,
+                            ctrl_h,
+                            "cap_assist_share_inc",
+                            "+",
+                            0,
+                        );
+                        let hint_x = right_x + 220;
+                        let hint_w = (right_x + right_w - hint_x).max(40);
+                        c.text(
+                            hint_x,
+                            assist_y,
+                            hint_w,
+                            ctrl_h,
+                            &format!("{min_share}–{max_share}% adviser cap"),
+                            10,
+                            false,
+                            MUTED,
+                            0,
                         );
                     }
                 }
@@ -747,7 +878,7 @@ impl App {
         );
         let top = 118;
         let ph = 232;
-        let lw = 576;
+        let lw = 640;
         let rx = 24 + lw + 16;
         let rw = w - rx - 24;
         // Left column: the monitor picker, capture sources, title, library and record control.
@@ -768,7 +899,7 @@ impl App {
                 )
             })
             .unwrap_or_else(|| ("capture_refresh".to_owned(), "Refresh".to_owned(), 76, 20));
-        self.btn(
+        self.cap_btn(
             c,
             24 + lw - 16 - refresh_w,
             top + 4,
@@ -780,47 +911,47 @@ impl App {
         );
         self.draw_monitor_picker(c, top, lw);
         // Capture-engine mode: what the recording engine follows.
-        c.txt(40, top + 152, 86, "Mode", 13, true, WHITE);
+        c.txt(40, top + 172, 64, "Mode", 13, true, WHITE);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
-            self.btn(
+            self.cap_btn(
                 c,
-                134 + i as i32 * 150,
-                top + 150,
-                144,
+                110 + i as i32 * 146,
+                top + 170,
+                140,
                 18,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
                 engine_mode.label(),
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(40, top + 172, 86, "Title", 13, true, WHITE);
+        c.txt(40, top + 192, 64, "Title", 13, true, WHITE);
         let title = self.cap_title.clone();
         self.cap_field(
             c,
-            134,
-            top + 170,
-            lw - 126,
+            110,
+            top + 190,
+            lw - 102,
             18,
             "capedit:",
             &title,
             "Stream Capture",
         );
-        c.txt(40, top + 192, 86, "Library", 13, true, WHITE);
-        self.btn(
+        c.txt(40, top + 212, 64, "Library", 13, true, WHITE);
+        self.cap_btn(
             c,
-            134,
-            top + 190,
-            96,
+            110,
+            top + 210,
+            78,
             18,
             "cap_cat:movie",
             "Movies",
             if !self.cap_is_tv { 2 } else { 0 },
         );
-        self.btn(
+        self.cap_btn(
             c,
-            234,
-            top + 190,
-            96,
+            192,
+            top + 210,
+            88,
             18,
             "cap_cat:tv",
             "TV Shows",
@@ -847,12 +978,14 @@ impl App {
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(338, top + 193, lw - 330, &status_line, 11, false, SOFT);
-        self.btn(
+        let start_w = 136;
+        let start_x = 24 + lw - 16 - start_w;
+        c.txt(286, top + 213, (start_x - 292).max(40), &status_line, 11, false, SOFT);
+        self.cap_btn(
             c,
-            40,
+            start_x,
             top + 210,
-            lw - 32,
+            start_w,
             18,
             "capture_toggle",
             if self.capture.is_some() {
@@ -865,11 +998,11 @@ impl App {
         // Right column: mode information (Basic) or the studio controls (Professional Mode).
         c.panel(rx, top, rw, ph, 14, PANEL, LINE);
         if professional {
-            let fw = rw - 48;
+            let fw = rw - 32;
             // The compressed panel leaves the studio controls two fields per
             // row; every control stays above the recording settings band.
             let col = (fw - 8) / 2;
-            let lx = rx + 24;
+            let lx = rx + 16;
             let mx = lx + col + 8;
             c.txt(lx, top + 8, fw, "Studio", 15, true, WHITE);
             c.txt(lx, top + 28, col, "Scene", 13, true, WHITE);
@@ -1789,14 +1922,17 @@ impl App {
     ) {
         let hot = self.hit(c, x, y, w, h, action);
         c.panel(x, y, w, h, 8, FIELD, if hot || active { CYAN } else { 0x30485e });
-        c.txt(
+        let font_size = if h <= 20 { 11 } else { 13 };
+        c.text(
             x + 10,
-            y + (h - 14) / 2,
+            y,
             w - 20,
+            h,
             if value.is_empty() { placeholder } else { value },
-            13,
+            font_size,
             false,
             if value.is_empty() { MUTED } else { WHITE },
+            0,
         );
     }
 

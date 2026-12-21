@@ -1745,10 +1745,11 @@ fn out_of_bounds_regions_refused_everywhere_and_partial_overlap_clamps() {
     assert_eq!(updated["region"], "10,10,320,240");
 }
 
-/// Gap #30 G4: negative-origin and beyond-primary multi-monitor layouts capture
-/// their full unclipped dimensions (`1920x1080` for `monitor:LEFT-150`,
-/// `1920x1080` for `monitor:RIGHT-125`, and `5120x1080` for `all`) with 0 black
-/// clipped borders.
+/// Bar #42 / Gap #42: `--layout` captures real live framebuffer pixels when the
+/// requested monitor exists on the live desktop (`monitor:PRIMARY`), and refuses
+/// honestly (exit non-zero on CLI, `isError: true` on RPC, zero output file,
+/// zero synthesized fallback pixels) when a layout monitor or virtual span lies
+/// outside the live desktop (`monitor:LEFT-150`, `monitor:RIGHT-125`, `all`).
 #[test]
 fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() {
     let data = scratch("g4-negative-origin-layout");
@@ -1790,8 +1791,8 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
     fs::write(&layout_path, layout.to_string()).unwrap();
 
     // `monitor:PRIMARY` lies inside the live physical desktop (0,0,1920,1080), so
-    // `--layout` must grab real live framebuffer pixels (never synthesize!) and
-    // must fail honestly if the live display is unreachable.
+    // `--layout` must grab real live framebuffer pixels and must fail honestly
+    // if the live display is unreachable.
     let center_path = data.join("center-live.png");
     let center_summary = run_cli(
         &data,
@@ -1807,7 +1808,7 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
     );
     assert!(
         !center_summary.contains("[layout-synthesized]"),
-        "live monitor inside live_union must capture real pixels, got: {center_summary}"
+        "live monitor capture must never fabricate synthetic pixels, got: {center_summary}"
     );
     let center_pic = read_picture(&center_path);
     assert_eq!((center_pic.width, center_pic.height), (1920, 1080));
@@ -1830,13 +1831,15 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
         "live-monitor --layout capture on an unreadable display must fail honestly without fabricating pixels"
     );
 
-    for (source, out_name, exp_w, exp_h) in [
-        ("monitor:LEFT-150", "left-150.png", 1920u32, 1080u32),
-        ("monitor:RIGHT-125", "right-125.png", 1920u32, 1080u32),
-        ("all", "all-span.png", 5120u32, 1080u32),
+    // Off-hardware `--layout` monitors and spans outside the live desktop must
+    // fail honestly on CLI (exit non-zero, NO output file) and never fabricate pixels.
+    for (source, out_name) in [
+        ("monitor:LEFT-150", "left-150.png"),
+        ("monitor:RIGHT-125", "right-125.png"),
+        ("all", "all-span.png"),
     ] {
         let out_path = data.join(out_name);
-        let summary = run_cli(
+        let output = run_cli_raw(
             &data,
             &[
                 "--capture-display",
@@ -1848,62 +1851,183 @@ fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() 
             ],
             &[],
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            summary.contains("[layout-synthesized]"),
-            "off-hardware virtual layout capture {source} must disclose [layout-synthesized]: {summary}"
+            !output.status.success(),
+            "off-hardware layout capture {source} must fail honestly, got exit 0: stdout={stdout} stderr={stderr}"
         );
-        let pic = read_picture(&out_path);
-        assert_eq!(
-            (pic.width, pic.height),
-            (exp_w, exp_h),
-            "{source} must capture full {exp_w}x{exp_h} without negative-origin or root clipping"
+        assert!(
+            !out_path.exists(),
+            "off-hardware layout capture {source} must write NO output file"
         );
-        // Verify 0 black border pixels on all 4 edges!
-        let mut black_border_px = 0usize;
-        let w = pic.width as usize;
-        let h = pic.height as usize;
-        for x in 0..w {
-            for y in [0, h - 1] {
-                let p = (y * w + x) * 3;
-                if pic.pixels[p..p + 3] == [0, 0, 0] {
-                    black_border_px += 1;
-                }
-            }
-        }
-        for y in 1..h.saturating_sub(1) {
-            for x in [0, w - 1] {
-                let p = (y * w + x) * 3;
-                if pic.pixels[p..p + 3] == [0, 0, 0] {
-                    black_border_px += 1;
-                }
-            }
-        }
-        assert_eq!(
-            black_border_px, 0,
-            "{source} ({exp_w}x{exp_h}) must have 0 clipped black border pixels"
+        assert!(
+            !stdout.contains("[layout-synthesized]") && !stderr.contains("[layout-synthesized]"),
+            "synthetic layout fallback must never appear: stdout={stdout} stderr={stderr}"
         );
 
-        if let Ok(probe) = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=p=0",
-                out_path.to_str().unwrap(),
-            ])
-            .output()
-        {
-            assert!(probe.status.success());
-            assert_eq!(
-                String::from_utf8_lossy(&probe.stdout).trim(),
-                format!("{exp_w},{exp_h}")
-            );
-        }
+        let detect_out = run_cli_raw(
+            &data,
+            &[
+                "--detect-region",
+                source,
+                "--layout",
+                layout_path.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !detect_out.status.success(),
+            "off-hardware layout --detect-region {source} must fail honestly"
+        );
     }
+
+    // Same honest refusal via --serve RPC (`isError: true`, zero output file).
+    let server = Server::start(&data, &[]);
+    for (source, out_name) in [
+        ("monitor:LEFT-150", "rpc-left-150.png"),
+        ("monitor:RIGHT-125", "rpc-right-125.png"),
+        ("all", "rpc-all-span.png"),
+    ] {
+        let out_path = data.join(out_name);
+        let err = server.err(
+            "capture_display",
+            json!({
+                "source": source,
+                "layout": layout_path.to_str().unwrap(),
+                "out": out_path.to_str().unwrap(),
+            }),
+        );
+        assert!(
+            !err.is_empty() && !out_path.exists(),
+            "RPC capture_display for off-hardware {source} must return isError and write NO file: {err}"
+        );
+        let detect_err = server.err(
+            "capture_region_detect",
+            json!({
+                "source": source,
+                "layout": layout_path.to_str().unwrap(),
+            }),
+        );
+        assert!(
+            !detect_err.is_empty(),
+            "RPC capture_region_detect for off-hardware {source} must return isError"
+        );
+    }
+}
+
+/// Bar #42 / Gap #42: adding a negative-origin RandR virtual monitor
+/// (`xrandr --setmonitor gapleft 1920x1080+-1920+0 none`) alongside the real
+/// `(0,0)` X11 monitor must NOT shift root capture coordinates: capturing the
+/// real `(0,0)` monitor succeeds with real pixels, while capturing `gapleft`
+/// (or `all` spanning `gapleft`) refuses honestly with no output file.
+#[cfg(target_os = "linux")]
+#[test]
+fn negative_origin_randr_monitor_keeps_primary_capturing_and_refuses_virtual_left() {
+    let Some(iso) = test_x11_fixture::IsolatedTestDisplay::start() else {
+        panic!("isolated Xvfb display is required for negative-origin RandR regression test");
+    };
+    let setmon = Command::new("xrandr")
+        .env("DISPLAY", &iso.display)
+        .args(["--setmonitor", "gapleft", "1920/508x1080/285+-1920+0", "none"])
+        .output()
+        .expect("xrandr is available");
+    assert!(
+        setmon.status.success(),
+        "xrandr --setmonitor gapleft failed: {}",
+        String::from_utf8_lossy(&setmon.stderr)
+    );
+
+    let data = scratch("b42-neg-randr");
+    let env_disp = [("DISPLAY", iso.display.as_str())];
+
+    let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &env_disp));
+    let real_mon = displays
+        .iter()
+        .find(|d| d["x"].as_i64() == Some(0) && d["y"].as_i64() == Some(0))
+        .unwrap_or_else(|| panic!("expected real (0,0) monitor alongside gapleft: {displays:?}"));
+    let real_id = real_mon["id"].as_str().expect("real monitor id").to_owned();
+    let gap_mon = displays
+        .iter()
+        .find(|d| d["name"].as_str() == Some("gapleft") && d["x"].as_i64() == Some(-1920))
+        .unwrap_or_else(|| panic!("expected negative-origin gapleft monitor: {displays:?}"));
+    let gap_id = gap_mon["id"].as_str().expect("gapleft monitor id").to_owned();
+
+    // 1. Real (0,0) monitor MUST capture cleanly at full 1920x1080 with real pixels.
+    let real_out = data.join("real-screen.png");
+    run_cli(
+        &data,
+        &[
+            "--capture-display",
+            &real_id,
+            "--out",
+            real_out.to_str().unwrap(),
+        ],
+        &env_disp,
+    );
+    let real_pic = read_picture(&real_out);
+    assert_eq!((real_pic.width, real_pic.height), (1920, 1080));
+    assert!(
+        nonzero_pixels(&real_pic.pixels) * 20 >= (real_pic.width * real_pic.height) as usize,
+        "real (0,0) monitor capture must carry real painted Xvfb pixels"
+    );
+
+    // 2. Virtual negative-origin RandR monitor `gapleft` MUST be refused honestly (no file).
+    let gap_out = data.join("gapleft-should-not-exist.png");
+    let gap_cli = run_cli_raw(
+        &data,
+        &[
+            "--capture-display",
+            &gap_id,
+            "--out",
+            gap_out.to_str().unwrap(),
+        ],
+        &env_disp,
+    );
+    assert!(
+        !gap_cli.status.success() && !gap_out.exists(),
+        "virtual negative-origin RandR monitor {gap_id} must fail honestly with no file: stdout={} stderr={}",
+        String::from_utf8_lossy(&gap_cli.stdout),
+        String::from_utf8_lossy(&gap_cli.stderr)
+    );
+
+    // 3. `all` spanning off-root `gapleft` + real monitor MUST also refuse honestly (no file).
+    let all_out = data.join("all-with-gapleft-should-not-exist.png");
+    let all_cli = run_cli_raw(
+        &data,
+        &[
+            "--capture-display",
+            "all",
+            "--out",
+            all_out.to_str().unwrap(),
+        ],
+        &env_disp,
+    );
+    assert!(
+        !all_cli.status.success() && !all_out.exists(),
+        "capturing `all` with an off-root negative RandR monitor must fail honestly with no file"
+    );
+
+    // 4. Verify the same contract via --serve RPC.
+    let server = Server::start(&data, &env_disp);
+    let rpc_real_out = data.join("rpc-real-screen.png");
+    let rpc_real = server.ok(
+        "capture_display",
+        json!({"source": real_id, "out": rpc_real_out.to_str().unwrap()}),
+    );
+    assert_eq!(rpc_real["width"], json!(1920));
+    assert_eq!(rpc_real["height"], json!(1080));
+    assert!(rpc_real_out.is_file());
+
+    let rpc_gap_out = data.join("rpc-gapleft-should-not-exist.png");
+    let rpc_gap_err = server.err(
+        "capture_display",
+        json!({"source": gap_id, "out": rpc_gap_out.to_str().unwrap()}),
+    );
+    assert!(
+        !rpc_gap_err.is_empty() && !rpc_gap_out.exists(),
+        "RPC capture_display for negative-origin RandR monitor must fail with no file: {rpc_gap_err}"
+    );
 }
 
 /// Pure-Rust ISO-BMFF MP4 track inspector so video dimensions, `avcC` presence,

@@ -2150,6 +2150,9 @@ mod ui_tests {
                         "cap_dpi_framing",
                         "cap_region_mode:manual",
                         "cap_region_mode:ai",
+                        "cap_assist_toggle",
+                        "cap_assist_share_dec",
+                        "cap_assist_share_inc",
                         "cap_ai_detect",
                         "cap_ai_accept",
                         "cap_crop_apply",
@@ -2182,7 +2185,28 @@ mod ui_tests {
         a.action("cap_dpi_framing").unwrap();
         assert!(a.cap_dpi_framing);
 
-        // Live region mode switch updates PickerState::assist and persists to studio.json.
+        // Live region mode switch and declared assist-toggle / assist-share controls
+        // drive PickerState::{assist, max_shrink_percent} via dazzle_monitor_picker::set_assist
+        // and persist to studio.json.
+        assert!(!a.cap_picker.assist);
+        assert_eq!(a.cap_picker.max_shrink_percent, 50);
+        a.action("cap_assist_toggle").unwrap();
+        assert!(a.cap_picker.assist);
+        assert_eq!(a.cap_region_mode, crate::capture_select::RegionMode::Ai);
+        a.action("cap_assist_toggle").unwrap();
+        assert!(!a.cap_picker.assist);
+        assert_eq!(a.cap_region_mode, crate::capture_select::RegionMode::Manual);
+        a.action("cap_assist_share_dec").unwrap();
+        assert_eq!(a.cap_picker.max_shrink_percent, 45);
+        for _ in 0..12 {
+            a.action("cap_assist_share_dec").unwrap();
+        }
+        assert_eq!(a.cap_picker.max_shrink_percent, 0);
+        for _ in 0..12 {
+            a.action("cap_assist_share_inc").unwrap();
+        }
+        assert_eq!(a.cap_picker.max_shrink_percent, 50);
+
         a.action("cap_region_mode:ai").unwrap();
         assert_eq!(a.cap_region_mode, crate::capture_select::RegionMode::Ai);
         assert!(a.cap_picker.assist);
@@ -2237,7 +2261,16 @@ mod ui_tests {
             .unwrap();
             assert_eq!(resolved.scope.x, expected_origin_x);
             let frame = make_letterboxed_frame(resolved.width, resolved.height, 80, 60);
-            let (proposed, _) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
+            // With assist-toggle off, propose_crop_for_frame stays deterministic (measured only).
+            a.action("cap_assist_toggle").unwrap();
+            assert!(!a.cap_picker.assist);
+            let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
+            assert_eq!(det_src, crate::dazzle_monitor_picker::DecisionSource::Deterministic);
+            // With assist-toggle back on, the adviser refines within max_shrink_percent.
+            a.action("cap_assist_toggle").unwrap();
+            assert!(a.cap_picker.assist);
+            let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
+            assert_eq!(ref_src, crate::dazzle_monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);

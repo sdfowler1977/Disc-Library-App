@@ -130,6 +130,14 @@ pub fn clamp_rect_to_screen(rect: CaptureRect, screen: CaptureRect) -> Option<Ca
     Some(CaptureRect::new(intersected.x, intersected.y, width, height))
 }
 
+/// Map a requested capture rectangle onto the X11 root drawable `(0,0)..(root_w,root_h)`
+/// at its true root coordinates without shifting by negative virtual monitor origins.
+/// Returns `None` when the requested rectangle lies outside the root drawable (such as
+/// a virtual RandR monitor placed at `x = -1920`) or collapses below 2x2 pixels.
+pub fn x11_root_capture_rect(rect: CaptureRect, root_w: u32, root_h: u32) -> Option<CaptureRect> {
+    clamp_rect_to_screen(rect, CaptureRect::new(0, 0, root_w, root_h))
+}
+
 /// Derive a stable, non-numeric display identifier (prefixed with `monitor:`)
 /// from an OS output/device name (e.g. `HDMI-0`, `\\.\DISPLAY1`). Falls back
 /// to `fallback_tag` when the name is empty or purely numeric, and appends a
@@ -1672,17 +1680,18 @@ mod platform {
         })
     }
 
-    /// Grab one virtual-screen region as top-down opaque BGRA through XGetImage.
-    /// Clamps against the full virtual-desktop geometry across all RandR/Xinerama
-    /// monitors (including negative origins and outputs beyond the primary screen)
-    /// and sets opaque alpha (255) on every BGRX pixel.
+    /// Grab one root-framebuffer region as top-down opaque BGRA through XGetImage.
+    /// The X11 root drawable always starts at `(0,0)` with size `(root_w, root_h)`:
+    /// requests are mapped at their true root coordinates (never shifted by
+    /// negative virtual RandR monitor origins), refused honestly when outside the
+    /// root drawable, and given opaque alpha (255) on every BGRX pixel.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
         let Some(x) = xlib() else {
             return Err("X11 library not available".to_string());
         };
         // SAFETY: the display and image pointers are null-checked and every
         // allocation is freed before returning; the requested rect is clamped
-        // into the virtual desktop and root drawable before XGetImage is invoked.
+        // into the root drawable `(0,0)..(root_w,root_h)` before XGetImage is invoked.
         unsafe {
             let display = (x.open_display)(std::ptr::null_mut());
             if display.is_null() {
@@ -1692,59 +1701,22 @@ mod platform {
             let screen = (x.default_screen)(display);
             let root = (x.root_window)(display, screen);
             let mut root_attr = XWindowAttributes::default();
-            let (root_x, root_y, root_w, root_h) =
+            let (root_w, root_h) =
                 if (x.get_window_attributes)(display, root as u64, &mut root_attr) != 0
                     && root_attr.width > 0
                     && root_attr.height > 0
                 {
-                    (
-                        root_attr.x,
-                        root_attr.y,
-                        root_attr.width as u32,
-                        root_attr.height as u32,
-                    )
+                    (root_attr.width as u32, root_attr.height as u32)
                 } else {
                     (
-                        0,
-                        0,
                         (x.display_width)(display, screen).max(0) as u32,
                         (x.display_height)(display, screen).max(0) as u32,
                     )
                 };
-            let root_rect = CaptureRect::new(root_x, root_y, root_w, root_h);
-            let monitors = enumerate_monitors_open(display, x);
-            let virtual_rect = super::virtual_desktop_bounds(&monitors, root_rect);
-            let Some(clamped) = super::clamp_rect_to_screen(rect, virtual_rect) else {
+            let Some(drawable_rect) = super::x11_root_capture_rect(rect, root_w, root_h) else {
                 (x.close_display)(display);
                 return Err(format!(
-                    "Capture region ({},{},{}x{}) lies outside virtual desktop ({},{},{}x{})",
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    virtual_rect.x,
-                    virtual_rect.y,
-                    virtual_rect.width,
-                    virtual_rect.height
-                ));
-            };
-            // Translate virtual-desktop coordinates into root-drawable coordinates
-            // when a multi-monitor layout carries negative virtual origins, then
-            // clamp against the root drawable dimensions so XGetImage never sees BadMatch.
-            let offset_x = if virtual_rect.x < 0 { -virtual_rect.x } else { 0 };
-            let offset_y = if virtual_rect.y < 0 { -virtual_rect.y } else { 0 };
-            let drawable_req = CaptureRect::new(
-                clamped.x.saturating_add(offset_x),
-                clamped.y.saturating_add(offset_y),
-                clamped.width,
-                clamped.height,
-            );
-            let drawable_bounds = CaptureRect::new(0, 0, root_w, root_h);
-            let Some(drawable_rect) = super::clamp_rect_to_screen(drawable_req, drawable_bounds)
-            else {
-                (x.close_display)(display);
-                return Err(format!(
-                    "Capture region ({},{},{}x{}) lies outside root framebuffer ({}x{})",
+                    "Capture region ({},{},{}x{}) lies outside root framebuffer (0,0,{}x{})",
                     rect.x, rect.y, rect.width, rect.height, root_w, root_h
                 ));
             };
@@ -2324,6 +2296,28 @@ mod tests {
         assert_eq!(
             clamp_rect_to_screen(CaptureRect::new(1920, 0, 1920, 1080), full),
             Some(CaptureRect::new(1920, 0, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn x11_root_capture_rect_keeps_true_root_coordinates_with_negative_randr_monitor() {
+        // Real X11 root drawable is (0,0)..(1920,1080) even when a virtual RandR monitor
+        // (`xrandr --setmonitor gapleft 1920x1080+-1920+0 none`) exists at negative x.
+        // monitor:screen at (0,0,1920x1080) MUST NOT be shifted off-root.
+        assert_eq!(
+            x11_root_capture_rect(CaptureRect::new(0, 0, 1920, 1080), 1920, 1080),
+            Some(CaptureRect::new(0, 0, 1920, 1080))
+        );
+        // Virtual negative-origin RandR monitor at (-1920,0,1920x1080) MUST be refused
+        // instead of shifting onto primary's (0,0) pixels.
+        assert_eq!(
+            x11_root_capture_rect(CaptureRect::new(-1920, 0, 1920, 1080), 1920, 1080),
+            None
+        );
+        // Partial off-edge request still clamps honestly against root (0,0)..(1920,1080).
+        assert_eq!(
+            x11_root_capture_rect(CaptureRect::new(-40, 20, 400, 300), 1920, 1080),
+            Some(CaptureRect::new(0, 20, 360, 300))
         );
     }
 

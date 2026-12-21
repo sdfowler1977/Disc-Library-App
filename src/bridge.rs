@@ -4218,16 +4218,14 @@ impl App for Desktop {
                     settings.region,
                     settings.dpi_framing,
                 )?;
-                let layout_ctx = layout_path.map(|_| (displays.as_slice(), settings.dpi_framing));
-                let (frame, layout_synthesized) =
-                    crate::capture_select::grab_frame_for_desktop_with_provenance(
-                        &resolved.grab,
-                        layout_ctx,
-                    )?;
+                let frame = crate::capture_select::grab_frame_for_desktop(
+                    &resolved.grab,
+                    layout_path.is_some(),
+                    selection.is_window(),
+                )?;
                 let detection = crate::capture_select::detect_region(&frame, assist)?;
                 let mut value = detection.to_json();
                 value["resolved"] = resolved.to_json();
-                value["layout_synthesized"] = serde_json::Value::Bool(layout_synthesized);
                 Ok(value)
             }
             "capture_region_set" => {
@@ -4301,7 +4299,6 @@ impl App for Desktop {
                     "width": outcome.resolved.width,
                     "height": outcome.resolved.height,
                     "dpi_framing": dpi_framing,
-                    "layout_synthesized": outcome.layout_synthesized,
                     "resolved": outcome.resolved.to_json(),
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))
