@@ -759,8 +759,7 @@ impl App {
         let scene_name = self.edit.extra.capture_scene.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:scene", &scene_name, "Active scene name");
 
-        let collection_dir = crate::queue::home()
-            .join(crate::scene_collections::COLLECTIONS_FOLDER);
+        let collection_dir = crate::engine_cli::configured_scene_collections_dir();
         let names: Vec<String> = crate::scene_collections::list(&collection_dir)
             .unwrap_or_default()
             .into_iter()
@@ -1450,8 +1449,7 @@ impl App {
                 }))
             }
             "pro:collection_next" => {
-                let collection_dir = crate::queue::home()
-                    .join(crate::scene_collections::COLLECTIONS_FOLDER);
+                let collection_dir = crate::engine_cli::configured_scene_collections_dir();
                 let names: Vec<String> = match crate::scene_collections::list(&collection_dir) {
                     Ok(collections) => collections
                         .into_iter()
@@ -1485,6 +1483,9 @@ impl App {
                 match result {
                     Ok(_) => {
                         let _ = self.mcp.studio_reload_scenes();
+                        if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
+                            self.studio_settings = refreshed;
+                        }
                         let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;
