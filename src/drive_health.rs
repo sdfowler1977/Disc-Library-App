@@ -920,6 +920,268 @@ impl DriveHealth {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live drive telemetry
+// ---------------------------------------------------------------------------
+
+/// The number of bytes one logical sector of an optical disc holds.
+pub const SECTOR_BYTES: u64 = 2048;
+
+/// The number of sectors one health read covers. A read is the unit the
+/// drive is asked for at once, so a read error names the sectors the drive
+/// refused together.
+pub const HEALTH_WINDOW_SECTORS: u32 = 32;
+
+/// The number of sectors one rate sample covers.
+pub const RATE_WINDOW_SECTORS: u32 = 512;
+
+/// The number of attempts one read is given before it counts as failed.
+pub const DEFAULT_READ_ATTEMPTS: u8 = 3;
+
+/// One optical drive the product can measure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveDevice {
+    /// The drive's platform name.
+    pub name: String,
+    /// The path the drive is reached through.
+    pub root: std::path::PathBuf,
+    /// The label the platform reports for the medium in the drive.
+    pub label: String,
+    /// The kind of disc the platform reports, when it reports one.
+    pub kind: String,
+}
+
+/// One optical drive the platform reports.
+///
+/// The drives are the real optical drives the operating system knows about;
+/// no drive is invented and none is reported when the machine has none.
+pub fn drive_devices() -> Vec<DriveDevice> {
+    crate::disc::drives()
+        .into_iter()
+        .map(|drive| DriveDevice {
+            name: drive.root.display().to_string(),
+            root: drive.root,
+            label: drive.label,
+            kind: drive.kind,
+        })
+        .collect()
+}
+
+/// The outcome of one attempt to read real sectors from a drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectorRead {
+    /// The sectors the attempt covered.
+    pub sectors: u32,
+    /// The bytes the attempt returned.
+    pub bytes: u64,
+    /// The wall time the attempt took, in microseconds.
+    pub elapsed_micros: u64,
+}
+
+/// What one measured drive produced.
+#[derive(Clone, Debug)]
+pub struct DriveScan {
+    /// The drive that was measured.
+    pub device: DriveDevice,
+    /// The telemetry the measurement produced.
+    pub health: DriveHealth,
+    /// The sectors the measurement read.
+    pub sectors: u64,
+    /// The bytes the measurement read.
+    pub bytes: u64,
+    /// The attempts the measurement spent.
+    pub attempts: u64,
+    /// The fault that stopped the measurement, when one did.
+    pub fault: Option<String>,
+}
+
+impl DriveScan {
+    /// A deterministic plain-text rendering of the measurement.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("drive {}\n", self.device.name));
+        if !self.device.label.is_empty() {
+            out.push_str(&format!("  label {}\n", self.device.label));
+        }
+        if !self.device.kind.is_empty() {
+            out.push_str(&format!("  kind {}\n", self.device.kind));
+        }
+        match &self.fault {
+            Some(fault) => out.push_str(&format!("  fault {fault}\n")),
+            None => out.push_str("  fault none\n"),
+        }
+        out.push_str(&format!(
+            "  read {} sectors  {} bytes  {} attempts\n",
+            self.sectors, self.bytes, self.attempts
+        ));
+        out.push_str(&self.health.render_report());
+        out
+    }
+}
+
+/// Measures one optical drive by reading its real sectors.
+///
+/// The drive is opened through the platform's own optical device, so the
+/// measurement exercises the drive, its firmware and the medium in it.
+/// Every read is given the attempt budget the caller chose: a read that
+/// fails and then succeeds is a retried read, and a read that fails on
+/// every attempt is a failed read. No outcome is invented, and a drive
+/// that cannot be read reports the fault the platform raised rather than a
+/// figure standing in for one.
+pub fn scan_drive(device: &DriveDevice, attempts: u8) -> R<DriveScan> {
+    let budget = attempts.max(1);
+    let mut health = DriveHealth::new();
+    let mut scan = DriveScan {
+        device: device.clone(),
+        health: DriveHealth::new(),
+        sectors: 0,
+        bytes: 0,
+        attempts: 0,
+        fault: None,
+    };
+    let io = match disc_os_ffi::dvd_css_io::DvdDriveIo::open(&device.root) {
+        Ok(io) => io,
+        Err(fault) => {
+            scan.fault = Some(format!(
+                "the drive {} could not be opened: {fault}",
+                device.root.display()
+            ));
+            return Ok(scan);
+        }
+    };
+    let capacity = match disc_os_ffi::dvd_css_io::drive_capacity(&device.root) {
+        Ok(bytes) => bytes,
+        Err(fault) => {
+            scan.fault = Some(format!(
+                "the drive {} holds no readable medium: {fault}",
+                device.root.display()
+            ));
+            return Ok(scan);
+        }
+    };
+    let total_sectors = capacity / SECTOR_BYTES;
+    if total_sectors == 0 {
+        scan.fault = Some(format!(
+            "the drive {} holds no readable medium",
+            device.root.display()
+        ));
+        return Ok(scan);
+    }
+    let mut sector = 0u64;
+    let mut rate_sector = 0u64;
+    let mut rate_sectors = 0u32;
+    let mut rate_micros = 0u64;
+    while sector < total_sectors {
+        let count = HEALTH_WINDOW_SECTORS.min((total_sectors - sector) as u32);
+        let started = std::time::Instant::now();
+        let mut attempt = 0u8;
+        let mut read = None;
+        while attempt < budget {
+            attempt += 1;
+            let mut buffer = vec![0u8; count as usize * SECTOR_BYTES as usize];
+            match io.read_raw_sectors(sector, &mut buffer) {
+                Ok(got) if got >= SECTOR_BYTES as usize => {
+                    let elapsed = started.elapsed().as_micros().max(1) as u64;
+                    read = Some(SectorRead {
+                        sectors: count,
+                        bytes: (got / SECTOR_BYTES as usize * SECTOR_BYTES as usize) as u64,
+                        elapsed_micros: elapsed,
+                    });
+                    break;
+                }
+                Ok(_) => {
+                    // A short read is an unreadable range: the drive gave
+                    // back less than the sectors asked for.
+                    if attempt == budget {
+                        read = Some(SectorRead {
+                            sectors: count,
+                            bytes: 0,
+                            elapsed_micros: started.elapsed().as_micros().max(1) as u64,
+                        });
+                    }
+                }
+                Err(_) => {
+                    if attempt == budget {
+                        read = Some(SectorRead {
+                            sectors: count,
+                            bytes: 0,
+                            elapsed_micros: started.elapsed().as_micros().max(1) as u64,
+                        });
+                    }
+                }
+            }
+        }
+        let Some(read) = read else {
+            scan.fault = Some(format!(
+                "the drive {} stopped answering at sector {sector}",
+                device.root.display()
+            ));
+            break;
+        };
+        let outcome = if read.bytes == 0 {
+            ReadOutcome::Failed
+        } else if attempt > 1 {
+            ReadOutcome::Retried
+        } else {
+            ReadOutcome::FirstPass
+        };
+        health
+            .record_read(ReadObservation {
+                sector,
+                sectors: count,
+                attempts: attempt,
+                outcome,
+            })
+            .map_err(|e| e)?;
+        scan.attempts += u64::from(attempt);
+        scan.sectors += u64::from(count);
+        scan.bytes += read.bytes;
+        rate_sectors += count;
+        rate_micros += read.elapsed_micros;
+        if rate_sectors >= RATE_WINDOW_SECTORS {
+            health
+                .record_rate_sample(RateSample {
+                    sector: rate_sector,
+                    sectors: rate_sectors,
+                    elapsed_micros: rate_micros,
+                })
+                .map_err(|e| e)?;
+            rate_sector += u64::from(rate_sectors);
+            rate_sectors = 0;
+            rate_micros = 0;
+        }
+        sector += u64::from(count);
+    }
+    if rate_sectors > 0 {
+        health
+            .record_rate_sample(RateSample {
+                sector: rate_sector,
+                sectors: rate_sectors,
+                elapsed_micros: rate_micros,
+            })
+            .map_err(|e| e)?;
+    }
+    scan.health = health;
+    Ok(scan)
+}
+
+/// Measures every optical drive the platform reports.
+///
+/// A machine with no optical drive reports so plainly: the measurement
+/// fails with the fact that no drive is attached rather than with a figure
+/// that stands in for one.
+pub fn scan_attached_drives(attempts: u8) -> R<Vec<DriveScan>> {
+    let devices = drive_devices();
+    if devices.is_empty() {
+        return Err("no optical drive is attached to this machine".into());
+    }
+    let mut scans = Vec::new();
+    for device in &devices {
+        scans.push(scan_drive(device, attempts)?);
+    }
+    Ok(scans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

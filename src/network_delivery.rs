@@ -89,6 +89,13 @@ struct MountRow {
 /// Elsewhere the mount that contains the path decides: a network filesystem
 /// type marks the path as a network share, anything else is local.
 pub fn classify(path: &Path) -> DestinationKind {
+    classify_with_mounts(path, &read_mount_table())
+}
+
+/// Classifies a destination path against a mount table instead of the live
+/// one, keeping the path-shape rules (UNC and Windows drive letters) that
+/// never depend on a mount table.
+pub fn classify_with_mounts(path: &Path, mounts: &str) -> DestinationKind {
     let raw = path.to_string_lossy().to_string();
     if raw.starts_with("\\\\") {
         return DestinationKind::Network;
@@ -97,7 +104,13 @@ pub fn classify(path: &Path) -> DestinationKind {
     if let Some(kind) = drive_kind(&raw) {
         return kind;
     }
-    classify_mounts(path, &read_mount_table())
+    classify_mounts(path, mounts)
+}
+
+/// The live system mount table, for callers that classify several paths
+/// against the same snapshot.
+pub(crate) fn mount_table() -> String {
+    read_mount_table()
 }
 
 /// The kind a Windows drive letter names: a mapped share is a network

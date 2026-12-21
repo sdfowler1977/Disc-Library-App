@@ -72,6 +72,13 @@ pub fn volume_label_from_pvd(sector: &[u8]) -> Option<String> {
 /// The image must carry an ISO9660 primary volume descriptor; an image
 /// without one reports so rather than guessing.
 pub fn read_volume_label(image: &Path) -> R<String> {
+    let sector = read_pvd_sector(image)?;
+    volume_label_from_pvd(&sector)
+        .ok_or_else(|| format!("{}: no ISO9660 volume descriptor", image.display()))
+}
+
+/// Reads one image's ISO9660 primary volume descriptor sector.
+fn read_pvd_sector(image: &Path) -> R<[u8; 2048]> {
     let mut file =
         File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
     file.seek(SeekFrom::Start(PVD_OFFSET))
@@ -79,8 +86,135 @@ pub fn read_volume_label(image: &Path) -> R<String> {
     let mut sector = [0u8; 2048];
     file.read_exact(&mut sector)
         .map_err(|e| format!("Read {}: {e}", image.display()))?;
-    volume_label_from_pvd(&sector)
-        .ok_or_else(|| format!("{}: no ISO9660 volume descriptor", image.display()))
+    Ok(sector)
+}
+
+/// The metadata one ISO9660 volume states.
+///
+/// The label is what a player draws. The provenance keys name the fields
+/// that state who made the disc and with what; only the names are kept,
+/// because the values are dropped with the fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeMetadata {
+    /// The volume label the disc states.
+    pub label: String,
+    /// The provenance keys the volume states, in the order the descriptor
+    /// carries them.
+    pub provenance: Vec<String>,
+}
+
+/// Reads the metadata one disc image's primary volume descriptor states.
+///
+/// The descriptor must be a primary volume descriptor; an image without one
+/// reports so rather than guessing.
+pub fn read_volume_metadata(image: &Path) -> R<VolumeMetadata> {
+    let label = read_volume_label(image)?;
+    let sector = read_pvd_sector(image)?;
+    let provenance = provenance_keys(&volume_descriptor_fields(&sector));
+    Ok(VolumeMetadata { label, provenance })
+}
+
+/// The named fields one ISO9660 primary volume descriptor states.
+///
+/// The publisher, the data preparer and the application state who made the
+/// disc and with what. Their values are read here only so that the names
+/// can be reported; the values themselves are dropped.
+fn volume_descriptor_fields(sector: &[u8]) -> Vec<(String, String)> {
+    let field = |start: usize, len: usize| -> String {
+        let bytes = sector.get(start..start + len).unwrap_or(&[]);
+        String::from_utf8_lossy(bytes)
+            .trim_end_matches(|c| c == ' ' || c == '\0')
+            .to_owned()
+    };
+    let mut fields = Vec::new();
+    for (key, (start, len)) in [
+        ("publisher", (120usize, 128usize)),
+        ("preparer", (248, 128)),
+        ("application", (376, 128)),
+    ] {
+        fields.push((key.to_owned(), field(start, len)));
+    }
+    fields
+}
+
+/// The provenance keys one metadata set carries.
+///
+/// A key that states how the file was made rather than what it plays is
+/// named here so that the caller can show it was seen and dropped. Only the
+/// key is reported: the value states the maker of the file and is dropped
+/// with the field.
+pub fn provenance_keys(pairs: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (key, _) in pairs {
+        let key = key.trim().to_ascii_lowercase();
+        if is_provenance_key(&key) && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// The metadata tag pairs one tag set states.
+///
+/// A field the tag set leaves unset contributes no pair, so an unset tag
+/// stays unset.
+pub fn tag_pairs(tags: &MediaTags) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if !tags.title.is_empty() {
+        pairs.push(("title".to_owned(), tags.title.clone()));
+    }
+    if let Some(value) = &tags.show {
+        pairs.push(("show".to_owned(), value.clone()));
+    }
+    if let Some(value) = tags.season {
+        pairs.push(("season".to_owned(), value.to_string()));
+    }
+    if let Some(value) = tags.episode {
+        pairs.push(("episode".to_owned(), value.to_string()));
+    }
+    if let Some(value) = &tags.episode_title {
+        pairs.push(("episode_title".to_owned(), value.clone()));
+    }
+    if let Some(value) = tags.year {
+        pairs.push(("year".to_owned(), value.to_string()));
+    }
+    if let Some(value) = &tags.genre {
+        pairs.push(("genre".to_owned(), value.clone()));
+    }
+    if let Some(value) = &tags.description {
+        pairs.push(("description".to_owned(), value.clone()));
+    }
+    pairs
+}
+
+/// The playback-only tags one tag set contributes to an output container.
+///
+/// Every field is filtered through the playback-only rule, so the tags that
+/// reach the output state what the work plays and never how it was made.
+pub fn playback_tags(tags: &MediaTags) -> Vec<PlaybackTag> {
+    filter_playback_tags(&tag_pairs(tags))
+}
+
+/// The fingerprint of one disc image: the digest of the image's bytes.
+///
+/// The digest is taken over the whole image, so two images of the same disc
+/// state the same fingerprint and an image that differs anywhere states a
+/// different one.
+pub fn image_fingerprint(image: &Path) -> R<String> {
+    let mut file =
+        File::open(image).map_err(|e| format!("Open {}: {e}", image.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Read {}: {e}", image.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +362,27 @@ pub enum DiscTitle {
         /// The episode's own title when the label states one.
         episode_title: Option<String>,
     },
+}
+
+impl DiscTitle {
+    /// The plain display name of the title.
+    pub fn display(&self) -> String {
+        match self {
+            Self::Movie { name, year } => match year {
+                Some(year) => format!("{name} ({year})"),
+                None => name.clone(),
+            },
+            Self::Episode {
+                show,
+                season,
+                episode,
+                episode_title,
+            } => match episode_title {
+                Some(title) => format!("{show} S{season:02}E{episode:02} - {title}"),
+                None => format!("{show} S{season:02}E{episode:02}"),
+            },
+        }
+    }
 }
 
 /// The tokens that state the pressing rather than the work: the medium,
@@ -678,8 +833,9 @@ const MARK: &str = concat!("water", "mark");
 
 /// The keys that state how the file was made rather than what it plays:
 /// the encoder, the host, the user, the tool, the writing application and
-/// the writing time.
-const PROVENANCE_KEYS: [&str; 20] = [
+/// the writing time, and the publisher, preparer and application a disc
+/// volume states.
+const PROVENANCE_KEYS: [&str; 23] = [
     "encoder",
     "encoded_by",
     "encoding_tool",
@@ -700,6 +856,9 @@ const PROVENANCE_KEYS: [&str; 20] = [
     "date_created",
     "creation_date",
     "timestamp",
+    "publisher",
+    "preparer",
+    "application",
 ];
 
 /// True when a key states how the file was made rather than what it plays.
@@ -725,6 +884,11 @@ pub fn filter_playback_tags(pairs: &[(String, String)]) -> Vec<PlaybackTag> {
     let mut seen: Vec<String> = Vec::new();
     for (key, value) in pairs {
         let key = key.trim().to_ascii_lowercase();
+        // A key that states how the file was made is dropped first, before
+        // the key is weighed against the playback set.
+        if is_provenance_key(&key) {
+            continue;
+        }
         if !PLAYBACK_KEYS.contains(&key.as_str()) || seen.contains(&key) {
             continue;
         }

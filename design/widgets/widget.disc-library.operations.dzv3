@@ -36,6 +36,9 @@
       "roles": ["caller", "listener", "rendezvous"],
       "fields": ["source:path", "output:path", "peer:text", "bind:text", "passphrase:secret", "timeout_ms:uint", "latency_ms:uint", "mtu:uint", "window_packets:uint", "count:uint", "packets:list:kind.uint|pts_ms.uint|payload_base64.text"]
     },
+    "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
+    "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint"]},
+    "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],

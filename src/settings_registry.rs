@@ -2410,6 +2410,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "drive_health",
+        "Optical drive health (path, attempts, report)",
+        r#"{}"#,
+    ),
+    (
+        "drive_watch",
+        "Optical drive hotplug watcher (poll_interval_ms, confirmations, auto_eject, paused, cancel_job)",
+        r#"{}"#,
+    ),
+    (
+        "disc_identify",
+        "Disc identity from a mounted disc or an image (path, volume_label)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
