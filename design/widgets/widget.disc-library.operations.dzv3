@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0adf2dd81368e3ec98277823f04b8fbf78ef8a004cc1a3e07141851cd1460511",
+  "content_digest": "sha256:b8a36fcfb5d44390322f5cd2756441d555970fa3a9045634fb4f2e7427d74e4b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -28,6 +28,7 @@
     "layout_scaling": {"label":"Display scale","fields":["action:choice:profile|restore_default_scale|fit_window_to_screen|focus_order","scale_preference:text","display_dpi:float","window_width:uint","window_height:uint","screen_width:uint","screen_height:uint","margin:uint","displays:list:width.uint|height.uint|dpi.float"]},
     "motion_graphics": {"label":"Motion graphics","fields":["source:path","output:path","title:text","font_size:uint","title_x:int","title_y:int","title_color:text","start_frame:uint","end_frame:uint","template_file:path","layers:list:title.text|start_frame.uint|end_frame.uint|font_size.uint|title_x.int|title_y.int|title_color.text|start_x.float|start_y.float|end_x.float|end_y.float|start_opacity.float|end_opacity.float"]},
     "audio_restoration": {"label":"Audio restoration","fields":["source:path","output:path","de_click:bool","de_hum:bool","denoise:bool","de_esser:bool","leveler:bool","noise_learning:choice:quietest|leading","noise_share:float","noise_leading_samples:uint","denoise_method:choice:wiener|spectral_subtraction","impulse_detector:choice:median|linear_prediction|both","level_measure:choice:rms|loudness","hum_hz:float","target_level:float"]},
+    "audio_waveform": {"label":"Audio waveform","fields":["source:path","output:path","action:choice:analyze|regions|trim_silence|cut|ringtone|export","start_seconds:float","end_seconds:float","ringtone_seconds:float","output_format:choice:wav|mp3|m4a|m4r|flac|ogg"]},
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "crash_safe_recover": {"label":"Crash-safe recover","fields":["path:path"]},
