@@ -3396,12 +3396,14 @@ mod tests {
         assert_eq!(with_npu[1].vector_bytes, 0);
 
         let with_gpu = capability_scan(&[gpu.clone()]);
-        assert_eq!(with_gpu.len(), 2);
+        // Windows also carries the DirectML engine for a GPU, so the scan
+        // reports one extra entry there.
+        assert_eq!(with_gpu.len(), 2 + usize::from(cfg!(windows)));
         assert_eq!(with_gpu[1].engine, Engine::Vulkan);
         assert!(with_gpu[1].eligible());
 
         let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
-        assert_eq!(with_both.len(), 3);
+        assert_eq!(with_both.len(), 3 + usize::from(cfg!(windows)));
         assert_eq!(with_both[1].engine, Engine::HexagonNpu);
         assert_eq!(with_both[2].engine, Engine::Vulkan);
 

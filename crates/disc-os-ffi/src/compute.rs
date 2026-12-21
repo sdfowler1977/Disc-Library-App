@@ -1,9 +1,51 @@
 //! Operating-system compute discovery and tile execution.
 
+/// QNN SDK `QnnLog_Level_t` error-only log level.
+pub const QNN_LOG_LEVEL_ERROR: u32 = 1;
+/// QNN SDK `QnnLog_Level_t` verbose log level.
+pub const QNN_LOG_LEVEL_VERBOSE: u32 = 4;
+/// Environment variable that opts into verbose QNN diagnostics on stderr.
+pub const QNN_LOG_ENV: &str = "DISC_LIBRARY_QNN_LOG";
+
+/// Resolve the QNN callback log level from an optional `DISC_LIBRARY_QNN_LOG`
+/// value.
+///
+/// Defaults to `QNN_LOG_LEVEL_ERROR` so callers piping stderr (including
+/// Windows anonymous pipes with a 4 KB buffer) do not deadlock on verbose QNN
+/// runtime output. Only an explicit `verbose` opt-in enables
+/// `QNN_LOG_LEVEL_VERBOSE`.
+pub fn qnn_log_level_for(value: Option<&str>) -> u32 {
+    match value {
+        Some(v) if v.trim().eq_ignore_ascii_case("verbose") => QNN_LOG_LEVEL_VERBOSE,
+        _ => QNN_LOG_LEVEL_ERROR,
+    }
+}
+
+/// Active QNN callback log level derived from `DISC_LIBRARY_QNN_LOG`.
+pub fn qnn_log_level() -> u32 {
+    let value = std::env::var(QNN_LOG_ENV).ok();
+    qnn_log_level_for(value.as_deref())
+}
+
+/// Whether native C/OS stdout must be silenced during QNN/HTP calls for an
+/// optional `DISC_LIBRARY_QNN_LOG` value.
+///
+/// Defaults to `true` so `QnnHtpPrepare` graph-preparation stage summaries
+/// written directly to C `stdout` cannot corrupt JSON output on stdout. Only
+/// an explicit `DISC_LIBRARY_QNN_LOG=verbose` opt-in leaves stdout unsilenced.
+pub fn qnn_stdout_silence_for(value: Option<&str>) -> bool {
+    qnn_log_level_for(value) != QNN_LOG_LEVEL_VERBOSE
+}
+
 thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
     pub static JOB_DEVICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    #[cfg(windows)]
+    static NPU_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    #[cfg(windows)]
+    static SCOPED_NPU_DEVICE: std::cell::RefCell<Option<(Option<String>, DeviceInfo)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +76,27 @@ mod execution;
 mod graph;
 #[cfg(windows)]
 pub(crate) mod half;
+#[cfg(all(test, not(windows)))]
+pub(crate) mod half;
 #[cfg(windows)]
 pub(crate) mod interpolation;
+#[cfg(all(test, not(windows)))]
+pub(crate) mod interpolation;
+#[cfg(any(windows, test))]
+mod npu_graph;
+mod npu_lock;
+#[cfg(any(windows, test))]
+mod npu_package;
+#[cfg(windows)]
+mod npu_power;
+#[cfg(any(windows, test))]
+mod npu_provider;
+#[cfg(any(windows, test))]
+mod npu_tiles;
+mod stdout_silence;
+
+pub use npu_lock::is_htp_contention_error;
+pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
 pub(super) struct Device {
@@ -63,72 +124,383 @@ impl Drop for Device {
     }
 }
 
-pub fn probe() -> Report {
-    #[cfg(windows)]
+/// Thread-bound RAII scope that batches consecutive Hexagon HTP tile dispatches
+/// on the calling thread into one minimal cross-process HTP session (lazily
+/// opened on the first NPU execution and deterministically torn down when the
+/// outermost scope closes or unwinds).
+///
+/// If no NPU tile executes inside the scope (e.g., CPU or GPU routing), the
+/// cross-process HTP mutex is never acquired.
+pub struct NpuSessionScope {
+    closed: bool,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+/// Enter a bounded NPU session batch scope on the calling thread.
+pub fn npu_session_scope() -> NpuSessionScope {
+    #[cfg(any(windows, test))]
     {
-        let mut report = adapters::probe();
-        let verify_adapter = |npu: bool, device_id: &str| -> Result<(), String> {
-            let prev = JOB_DEVICE.with_borrow(|c| c.clone());
-            JOB_DEVICE.set(Some(format!("{}:{}", if npu { "npu" } else { "gpu" }, device_id)));
-            let outcome = (|| {
-                let mut impulse = [0.0f32; 25];
-                impulse[18] = 1.0;
-                let one = dispatch(npu, &impulse, 5, 5, 1)
-                    .map_err(|error| format!("device execution probe failed: {error}"))?;
-                if one.len() != 25
-                    || (one[12] - 0.015625).abs() > 0.01
-                    || (one[18] - 0.5625).abs() > 0.02
-                {
-                    return Err("device returned incorrect denoise impulse response".into());
-                }
-                let constant = [0.5f32; 25];
-                let values = dispatch(npu, &constant, 5, 5, 2)
-                    .map_err(|error| format!("device bicubic probe failed: {error}"))?;
-                if values.len() != 100 || !values.iter().all(|v| (*v - 0.5).abs() <= 0.02) {
-                    return Err("device bicubic constant-field probe failed".into());
-                }
-                let mut impulse2 = [0.0f32; 25];
-                impulse2[12] = 1.0;
-                let output = dispatch(npu, &impulse2, 5, 5, 2)
-                    .map_err(|error| format!("device bicubic impulse failed: {error}"))?;
-                if output.len() != 100
-                    || ![44, 45, 54, 55]
-                        .iter()
-                        .all(|&i| (output[i] - 0.75201416).abs() < 0.003)
-                    || (output[43] - 0.19647217).abs() >= 0.003
-                {
-                    return Err("device bicubic impulse phases failed".into());
-                }
-                Ok(())
-            })();
-            JOB_DEVICE.set(prev);
-            outcome
-        };
-        let mut verified = Vec::with_capacity(report.devices.len());
-        let mut npu_err: Option<String> = None;
-        let mut gpu_err: Option<String> = None;
-        for device in report.devices {
-            let npu = device.backend == "npu";
-            match verify_adapter(npu, &device.id) {
-                Ok(()) => verified.push(device),
-                Err(error) => {
-                    if npu { npu_err = Some(error); } else { gpu_err = Some(error); }
+        if npu_graph::session_scope_depth() == 0 {
+            #[cfg(windows)]
+            SCOPED_NPU_DEVICE.set(None);
+        }
+        npu_graph::enter_session_scope();
+    }
+    NpuSessionScope {
+        closed: false,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl NpuSessionScope {
+    /// Tear down any active HTP session opened inside this scope and release
+    /// `Local\DiscLibraryHexagonHtpMutex` immediately, returning any teardown
+    /// trace emitted by the outermost session close.
+    pub fn close(mut self) -> Result<Option<String>, String> {
+        self.closed = true;
+        #[cfg(any(windows, test))]
+        {
+            let trace = npu_graph::exit_session_scope_checked();
+            if npu_graph::session_scope_depth() == 0 {
+                #[cfg(windows)]
+                SCOPED_NPU_DEVICE.set(None);
+            }
+            trace
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for NpuSessionScope {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            #[cfg(any(windows, test))]
+            {
+                npu_graph::exit_session_scope_abort();
+                if npu_graph::session_scope_depth() == 0 {
+                    #[cfg(windows)]
+                    SCOPED_NPU_DEVICE.set(None);
                 }
             }
         }
-        report.npu = verified
-            .iter()
-            .find(|d| d.backend == "npu")
-            .map(|d| d.name.clone())
-            .ok_or_else(|| npu_err.unwrap_or_else(|| report.npu.err().unwrap_or_else(|| "NPU unavailable".into())));
+    }
+}
+
+#[cfg(windows)]
+fn select_npu_for_dispatch() -> Result<DeviceInfo, String> {
+    if npu_graph::session_scope_depth() > 0 {
+        let job = JOB_DEVICE.with_borrow(|c| c.clone());
+        if let Some(device) = SCOPED_NPU_DEVICE.with_borrow(|slot| {
+            slot.as_ref()
+                .filter(|(cached_job, _)| *cached_job == job)
+                .map(|(_, dev)| dev.clone())
+        }) {
+            return Ok(device);
+        }
+        let selected = adapters::select_npu()?;
+        SCOPED_NPU_DEVICE.set(Some((job, selected.clone())));
+        Ok(selected)
+    } else {
+        adapters::select_npu()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeFingerprint {
+    #[cfg(windows)]
+    adapters: Vec<(String, String, String)>,
+    #[cfg(windows)]
+    provider: npu_package::ProviderFingerprint,
+    #[cfg(target_os = "linux")]
+    cuda_visible: Option<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    drm_cards: Vec<(String, Option<std::path::PathBuf>)>,
+}
+
+fn current_probe_fingerprint() -> ProbeFingerprint {
+    #[cfg(windows)]
+    {
+        ProbeFingerprint {
+            adapters: adapters::hardware_fingerprint(),
+            provider: npu_package::current_fingerprint(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut drm_cards = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("card") && !name.contains('-') {
+                    let driver = std::fs::read_link(entry.path().join("device/driver")).ok();
+                    drm_cards.push((name, driver));
+                }
+            }
+            drm_cards.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        ProbeFingerprint {
+            cuda_visible: std::env::var_os("CUDA_VISIBLE_DEVICES"),
+            drm_cards,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        ProbeFingerprint {}
+    }
+}
+
+fn report_has_htp_contention(report: &Report) -> bool {
+    report
+        .npu
+        .as_ref()
+        .err()
+        .is_some_and(|err| is_htp_contention_error(err))
+}
+
+fn probe_entry_is_reusable<F: PartialEq>(cached_fp: &F, current_fp: &F, report: &Report) -> bool {
+    cached_fp == current_fp && !report_has_htp_contention(report)
+}
+
+static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
+    std::sync::Mutex::new(None);
+
+/// Return `true` when the process already holds a non-contended compute probe
+/// report whose device/driver fingerprint matches the current host state (so
+/// calling [`probe`] will return immediately without opening an HTP session).
+pub fn has_reusable_probe() -> bool {
+    let current_fp = current_probe_fingerprint();
+    let guard = PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|(cached_fp, report)| probe_entry_is_reusable(cached_fp, &current_fp, report))
+}
+
+/// Return the most recent in-process compute probe report if one has already
+/// executed and the live device/driver fingerprint has not changed. Never
+/// initiates a hardware probe.
+pub fn cached_probe() -> Option<Report> {
+    let current_fp = current_probe_fingerprint();
+    let guard = PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .filter(|(cached_fp, _)| *cached_fp == current_fp)
+        .map(|(_, report)| report.clone())
+}
+
+/// Fast OS adapter identity check for whether an explicit `npu:<device_id>`
+/// exists on the current host before opening any QNN HTP session.
+pub fn has_npu_adapter_id(device_id: &str) -> bool {
+    #[cfg(windows)]
+    {
+        adapters::has_npu_id(device_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_id;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
+    let prev = JOB_DEVICE.with_borrow(|c| c.clone());
+    JOB_DEVICE.set(Some(format!(
+        "{}:{}",
+        if npu { "npu" } else { "gpu" },
+        device_id
+    )));
+    let outcome = (|| {
+        // Batch all three real HTP verification dispatches into one scoped
+        // session (1 mutex acquisition, 2 compiled graphs with scale-2 reused,
+        // 3 real HTP executions) and release the HTP mutex immediately on exit.
+        let npu_scope = npu.then(npu_session_scope);
+        let mut impulse = [0.0f32; 25];
+        impulse[18] = 1.0;
+        let one = dispatch(npu, &impulse, 5, 5, 1)
+            .map_err(|error| format!("device execution probe failed: {error}"))?;
+        if one.len() != 25
+            || (one[12] - 0.015625).abs() > 0.01
+            || (one[18] - 0.5625).abs() > 0.02
+        {
+            return Err("device returned incorrect denoise impulse response".into());
+        }
+        let constant = [0.5f32; 25];
+        let values = dispatch(npu, &constant, 5, 5, 2)
+            .map_err(|error| format!("device bicubic probe failed: {error}"))?;
+        if values.len() != 100 || !values.iter().all(|v| (*v - 0.5).abs() <= 0.02) {
+            return Err("device bicubic constant-field probe failed".into());
+        }
+        let mut impulse2 = [0.0f32; 25];
+        impulse2[12] = 1.0;
+        let output = dispatch(npu, &impulse2, 5, 5, 2)
+            .map_err(|error| format!("device bicubic impulse failed: {error}"))?;
+        if output.len() != 100
+            || ![44, 45, 54, 55]
+                .iter()
+                .all(|&i| (output[i] - 0.75201416).abs() < 0.003)
+            || (output[43] - 0.19647217).abs() >= 0.003
+        {
+            return Err("device bicubic impulse phases failed".into());
+        }
+        if let Some(scope) = npu_scope {
+            if let Some(close_trace) = scope
+                .close()
+                .map_err(|error| format!("device teardown failed: {error}"))?
+            {
+                NPU_DETAIL.with_borrow_mut(|detail| {
+                    if let Some(existing) = detail.as_mut() {
+                        existing.push_str(&close_trace);
+                    }
+                });
+            }
+        }
+        Ok(())
+    })();
+    JOB_DEVICE.set(prev);
+    outcome
+}
+
+/// Probe and verify GPU compute availability without opening a QNN HTP session
+/// when only GPU routing or non-NPU device validation is requested.
+pub fn probe_gpu_only() -> Report {
+    let current_fp = current_probe_fingerprint();
+    {
+        let guard = PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_fp, report)) = guard.as_ref() {
+            if cached_fp == &current_fp {
+                return report.clone();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut report = adapters::probe_gpu();
+        let mut verified = Vec::with_capacity(report.devices.len());
+        let mut gpu_err = Vec::new();
+        for device in report.devices {
+            if device.backend != "gpu" {
+                continue;
+            }
+            match verify_compute_adapter(false, &device.id) {
+                Ok(()) => verified.push(device),
+                Err(error) => gpu_err.push(format!("{}: {error}", device.name)),
+            }
+        }
         report.gpu = verified
             .iter()
             .find(|d| d.backend == "gpu")
             .map(|d| d.name.clone())
-            .ok_or_else(|| gpu_err.unwrap_or_else(|| report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())));
+            .ok_or_else(|| {
+                if gpu_err.is_empty() {
+                    report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())
+                } else {
+                    gpu_err.join("; ")
+                }
+            });
         report.adapters = verified.iter().map(|d| d.name.clone()).collect();
         report.devices = verified;
-        if report.npu.is_ok() || report.gpu.is_ok() {
+        if report.gpu.is_ok() {
+            report.direct_ml = Ok("graph execution verified by impulse readback".into());
+        }
+        report
+    }
+    #[cfg(not(windows))]
+    {
+        probe()
+    }
+}
+
+pub fn probe() -> Report {
+    let fp_before = current_probe_fingerprint();
+    {
+        let guard = PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_fp, report)) = guard.as_ref() {
+            if probe_entry_is_reusable(cached_fp, &fp_before, report) {
+                return report.clone();
+            }
+        }
+    }
+    let fresh = probe_uncached();
+    let fp_after = current_probe_fingerprint();
+    let mut guard = PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some((fp_after, fresh.clone()));
+    fresh
+}
+
+fn probe_uncached() -> Report {
+    #[cfg(windows)]
+    {
+        let mut report = adapters::probe();
+        let mut verified = Vec::with_capacity(report.devices.len());
+        let mut npu_verified: Option<String> = None;
+        let mut npu_err: Vec<String> = Vec::new();
+        let mut gpu_err: Vec<String> = Vec::new();
+        for device in report.devices {
+            let npu = device.backend == "npu";
+            match verify_compute_adapter(npu, &device.id) {
+                Ok(()) => {
+                    if npu {
+                        let status = if let Some(detail) = NPU_DETAIL.with_borrow(|d| d.clone()) {
+                            format!("{}: {detail}", device.name)
+                        } else {
+                            device.name.clone()
+                        };
+                        npu_verified = Some(status);
+                    }
+                    verified.push(device)
+                }
+                Err(error) => {
+                    if npu {
+                        let summary = format!("{}: {error}", device.name);
+                        if is_htp_contention_error(&error) {
+                            // Keep a discovered NPU in `devices` when only the
+                            // bounded contention wait was exceeded so transient
+                            // contention is reported truthfully rather than
+                            // turning a present NPU into hardware absence.
+                            verified.push(device);
+                        }
+                        npu_err.push(summary);
+                    } else {
+                        gpu_err.push(format!("{}: {error}", device.name));
+                    }
+                }
+            }
+        }
+        report.npu = npu_verified.ok_or_else(|| {
+            if npu_err.is_empty() {
+                report.npu.err().unwrap_or_else(|| "NPU unavailable".into())
+            } else {
+                npu_err.join("; ")
+            }
+        });
+        report.gpu = verified
+            .iter()
+            .find(|d| d.backend == "gpu")
+            .map(|d| d.name.clone())
+            .ok_or_else(|| {
+                if gpu_err.is_empty() {
+                    report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())
+                } else {
+                    gpu_err.join("; ")
+                }
+            });
+        report.adapters = verified.iter().map(|d| d.name.clone()).collect();
+        report.devices = verified;
+        if report.gpu.is_ok() {
             report.direct_ml = Ok("graph execution verified by impulse readback".into());
         }
         report
@@ -180,7 +552,14 @@ pub fn dispatch(
     }
     #[cfg(windows)]
     {
-        execution::dispatch(npu, pixels, width, height, scale)
+        if npu {
+            let device = select_npu_for_dispatch()?;
+            let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
+            NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+            Ok(values)
+        } else {
+            execution::dispatch(false, pixels, width, height, scale)
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -232,15 +611,29 @@ pub fn convolve(
     }
     #[cfg(windows)]
     {
-        execution::convolve(
-            npu,
-            pixels,
-            width,
-            height,
-            input_channels,
-            output_channels,
-            weights,
-        )
+        if npu {
+            let device = select_npu_for_dispatch()?;
+            let (values, detail) = npu_tiles::convolve(
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            )?;
+            NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+            Ok(values)
+        } else {
+            execution::convolve(
+                npu,
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            )
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -261,5 +654,75 @@ pub fn convolve(
     {
         let _ = npu;
         Err("DirectML convolution requires Windows; use CPU fallback".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report(npu: Result<&str, &str>) -> Report {
+        Report {
+            adapters: vec!["Neural Processing Unit".into()],
+            devices: vec![DeviceInfo {
+                id: "0000000000012c88".into(),
+                name: "Neural Processing Unit".into(),
+                backend: "npu".into(),
+                dedicated_bytes: None,
+                shared_bytes: Some(16 << 30),
+            }],
+            npu: npu.map(str::to_owned).map_err(str::to_owned),
+            gpu: Err("GPU unavailable".into()),
+            direct_ml: Err("GPU unavailable".into()),
+        }
+    }
+
+    #[test]
+    fn probe_cache_reuses_verified_report_until_fingerprint_changes_or_contention_occurs() {
+        let verified = sample_report(Ok("Neural Processing Unit: backend_id=6"));
+        assert!(probe_entry_is_reusable(&10u32, &10u32, &verified));
+        assert!(
+            !probe_entry_is_reusable(&10u32, &11u32, &verified),
+            "device/driver fingerprint change must invalidate cached probe"
+        );
+
+        let absent = sample_report(Err("NPU unavailable"));
+        assert!(
+            probe_entry_is_reusable(&10u32, &10u32, &absent),
+            "non-contention absence is reusable while device/driver fingerprint is unchanged"
+        );
+
+        let contended = sample_report(Err(
+            "Neural Processing Unit: HTP contention after 7 attempts: graphExecute=0x178f",
+        ));
+        assert!(
+            !probe_entry_is_reusable(&10u32, &10u32, &contended),
+            "contended probe must never stick as permanently unavailable"
+        );
+    }
+
+    #[test]
+    fn npu_session_scope_handles_nested_close_and_panic_unwind() {
+        assert_eq!(npu_graph::session_scope_depth(), 0);
+        {
+            let outer = npu_session_scope();
+            assert_eq!(npu_graph::session_scope_depth(), 1);
+            {
+                let inner = npu_session_scope();
+                assert_eq!(npu_graph::session_scope_depth(), 2);
+                assert_eq!(inner.close().unwrap(), None);
+                assert_eq!(npu_graph::session_scope_depth(), 1);
+            }
+            assert_eq!(outer.close().unwrap(), None);
+            assert_eq!(npu_graph::session_scope_depth(), 0);
+        }
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _scope = npu_session_scope();
+            assert_eq!(npu_graph::session_scope_depth(), 1);
+            panic!("simulated tile panic");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(npu_graph::session_scope_depth(), 0);
     }
 }

@@ -6,7 +6,8 @@ mod settings_registry;
 
 use serde_json::{json, Value};
 use settings_registry::{
-    built_in_descriptors, cli_dispatch, rpc_dispatch, AuditFinding, CliOutcome, Mode, Origin,
+    built_in_descriptors, cli_dispatch, discover_compute_devices, is_valid_compute_device_id,
+    rpc_dispatch, validate_compute_device, AuditFinding, CliOutcome, ComputeDevice, Mode, Origin,
     Rule, SettingDescriptor, SettingValue, SettingsRegistry, Unit, UpperBound, ValueType,
     ASSISTANT_KEY, MODE_KEY,
 };
@@ -755,4 +756,254 @@ fn the_request_surface_describes_gets_and_sets() {
     let parsed: Value = serde_json::from_str(&answered).unwrap();
     assert_eq!(parsed["ok"], json!(true));
     assert!(parsed["result"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
+    let descriptor = SettingsRegistry::new()
+        .descriptor("enc.device")
+        .cloned()
+        .expect("enc.device descriptor");
+    assert_eq!(descriptor.default, SettingValue::Text("cpu".to_owned()));
+    assert_eq!(descriptor.rule, Rule::ComputeDevice);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Live OS discovery always exposes at least the CPU baseline.
+    let live = discover_compute_devices();
+    assert!(live.iter().any(|d| d.id == "cpu" && d.available));
+
+    // Syntax helper allows uncapped CUDA indices, NPU, DirectML, Vulkan, DSP, CPU, and auto,
+    // while rejecting malformed or bare class tokens.
+    for valid in [
+        "cpu",
+        "auto",
+        "dsp",
+        "npu:0000000000012c88",
+        "gpu:0000000000012c87",
+        "directml:0",
+        "dml:1",
+        "vulkan:0",
+        "cuda:0",
+        "cuda:1",
+        "cuda:2",
+        "cuda:16",
+    ] {
+        assert!(is_valid_compute_device_id(valid), "expected valid syntax: {valid}");
+    }
+    for invalid in ["", "bogus", "gpu", "npu", "npu:", "gpu:", "cuda:", "cuda:abc", "cuda:-1", "opencl:0"] {
+        assert!(!is_valid_compute_device_id(invalid), "expected invalid syntax: {invalid}");
+    }
+
+    // Dynamic inventory with NPU, non-CUDA GPUs (DirectML + Vulkan), uncapped CUDA (>1),
+    // DSP, CPU, and an unavailable/offline NPU.
+    let inventory = vec![
+        ComputeDevice {
+            id: "cpu".to_owned(),
+            name: "CPU".to_owned(),
+            backend: "cpu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "npu:0000000000012c88".to_owned(),
+            name: "Neural Processing Unit".to_owned(),
+            backend: "npu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "gpu:0000000000012c87".to_owned(),
+            name: "DirectML GPU".to_owned(),
+            backend: "gpu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "vulkan:0".to_owned(),
+            name: "Vulkan GPU".to_owned(),
+            backend: "vulkan".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "directml:0".to_owned(),
+            name: "DirectML Adapter 0".to_owned(),
+            backend: "directml".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "cuda:2".to_owned(),
+            name: "Compute GPU 2".to_owned(),
+            backend: "cuda".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "dsp".to_owned(),
+            name: "Signal processor".to_owned(),
+            backend: "dsp".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "npu:offline".to_owned(),
+            name: "Offline NPU".to_owned(),
+            backend: "npu".to_owned(),
+            available: false,
+        },
+    ];
+
+    for accepted in [
+        "cpu",
+        "auto",
+        "npu:0000000000012c88",
+        "gpu:0000000000012c87",
+        "vulkan:0",
+        "directml:0",
+        "cuda:2",
+        "dsp",
+    ] {
+        assert!(
+            validate_compute_device(accepted, &inventory).is_ok(),
+            "discovered device {accepted} must be accepted"
+        );
+    }
+    for rejected in [
+        "npu:offline",
+        "npu:absent",
+        "gpu:absent",
+        "vulkan:9",
+        "directml:9",
+        "cuda:0",
+        "cuda:99",
+        "bogus",
+        "gpu",
+        "",
+    ] {
+        assert!(
+            validate_compute_device(rejected, &inventory).is_err(),
+            "unavailable or unknown device {rejected:?} must be rejected"
+        );
+    }
+
+    let mut registry = SettingsRegistry::new().with_compute_devices(inventory.clone());
+    assert_eq!(registry.compute_devices(), inventory);
+
+    // Registry direct set, CLI dispatch, and RPC dispatch all accept discovered NPU,
+    // non-CUDA GPUs, and uncapped CUDA devices.
+    registry
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:0000000000012c88".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+
+    // Round-trip through JSON with the discovered inventory preserves the uncapped NPU id.
+    let saved = registry.to_json();
+    let reloaded =
+        SettingsRegistry::from_json_value_with_devices(&saved, Some(inventory.clone())).unwrap();
+    assert_eq!(
+        reloaded.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+
+    // CLI dispatch accepts a non-CUDA GPU (vulkan:0) and uncapped cuda:2, and rejects unavailable ids.
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "enc.device=vulkan:0".to_owned(),
+        ],
+        &mut registry,
+    ) {
+        CliOutcome::Set(row) => assert_eq!(row.value, SettingValue::Text("vulkan:0".to_owned())),
+        other => panic!("expected vulkan:0 accepted via cli_dispatch, got {other:?}"),
+    }
+    match cli_dispatch(
+        &["--settings-set".to_owned(), "enc.device=cuda:2".to_owned()],
+        &mut registry,
+    ) {
+        CliOutcome::Set(row) => assert_eq!(row.value, SettingValue::Text("cuda:2".to_owned())),
+        other => panic!("expected cuda:2 accepted via cli_dispatch, got {other:?}"),
+    }
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "enc.device=npu:offline".to_owned(),
+        ],
+        &mut registry,
+    ) {
+        CliOutcome::Failed(reason) => assert!(reason.contains("unavailable"), "{reason}"),
+        other => panic!("expected npu:offline rejected via cli_dispatch, got {other:?}"),
+    }
+    assert_eq!(registry.get_text("enc.device").unwrap(), "cuda:2");
+
+    // RPC dispatch writes Origin::UserOverride; verify on a registry without a
+    // higher-precedence CLI session override shadowing the user layer.
+    let mut rpc_registry = SettingsRegistry::new().with_compute_devices(inventory.clone());
+    let ok_dml: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "directml:0"}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_dml["ok"], json!(true), "{ok_dml}");
+    assert_eq!(ok_dml["result"]["value"], json!("directml:0"));
+
+    let ok_npu: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "npu:0000000000012c88"}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_npu["ok"], json!(true), "{ok_npu}");
+    assert_eq!(ok_npu["result"]["value"], json!("npu:0000000000012c88"));
+
+    let rejected_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "npu:missing"}"#,
+    ))
+    .unwrap();
+    assert_eq!(rejected_rpc["ok"], json!(false), "{rejected_rpc}");
+    assert!(
+        rejected_rpc["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"),
+        "{rejected_rpc}"
+    );
+    assert_eq!(
+        rpc_registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+    rpc_registry.clear_compute_devices();
+    assert_eq!(
+        rpc_registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+    assert!(rpc_registry
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:definitely-unavailable-device".to_owned())
+        )
+        .is_err());
+
+    // Live default registry (without injected devices) accepts cpu and auto and rejects
+    // unavailable explicit device ids against real OS discovery.
+    let mut live_reg = SettingsRegistry::new();
+    live_reg
+        .set_user("enc.device", SettingValue::Text("auto".to_owned()))
+        .unwrap();
+    assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
+    assert!(live_reg
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:definitely-unavailable-device".to_owned())
+        )
+        .is_err());
+    assert!(live_reg
+        .set_user(
+            "enc.device",
+            SettingValue::Text("vulkan:definitely-unavailable".to_owned())
+        )
+        .is_err());
+    assert!(live_reg
+        .set_user("enc.device", SettingValue::Text("cuda:999".to_owned()))
+        .is_err());
+    assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
 }

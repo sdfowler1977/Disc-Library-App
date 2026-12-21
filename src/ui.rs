@@ -71,8 +71,9 @@ struct App {
     mcp: bridge::State,
     network: String,
     peer_status: String,
-    notice_tx: Sender<String>,
-    notice_rx: Receiver<String>,
+    peer_devices: Vec<(String, String)>,
+    notice_tx: Sender<(String, Option<Vec<(String, String)>>)>,
+    notice_rx: Receiver<(String, Option<Vec<(String, String)>>)>,
     search: String,
     capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
@@ -228,6 +229,7 @@ impl App {
             network: String::new(),
             notice_tx,
             notice_rx,
+            peer_devices: vec![("cpu".into(), "CPU".into())],
             peer_status: crate::net::Client::load(&home().join("worker.peer"))
                 .map(|p| {
                     format!(
@@ -577,8 +579,11 @@ impl App {
                 self.stream_deck.set_retained(packets, bytes);
             }
         }
-        if let Ok(m) = self.notice_rx.try_recv() {
-            self.peer_status = m;
+        if let Ok((message, devices)) = self.notice_rx.try_recv() {
+            self.peer_status = message;
+            if let Some(devices) = devices {
+                self.peer_devices = devices;
+            }
             change = true
         }
         if let Some(c) = self.mcp.changed() {
@@ -811,9 +816,9 @@ impl App {
         if key.starts_with("lib:")&&key!="lib:open"&&(self.lib.waiting.is_some()||self.lib.queen.is_some()){return true}
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
-            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
+            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)

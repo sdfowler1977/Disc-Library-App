@@ -113,6 +113,9 @@ pub trait App: Send + Sync + 'static {
     fn root(&self) -> PathBuf;
     fn queue(&self) -> V;
     fn tools(&self) -> Vec<V>;
+    fn tools_for_command(&self, _method: &str, _args: &V) -> Vec<V> {
+        self.tools()
+    }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
     /// The structured event log of the app's live surfaces. An app without
@@ -122,6 +125,12 @@ pub trait App: Send + Sync + 'static {
     }
 }
 fn catalog(a: &dyn App) -> Vec<V> {
+    catalog_with(a.tools())
+}
+fn catalog_for_command(a: &dyn App, method: &str, args: &V) -> Vec<V> {
+    catalog_with(a.tools_for_command(method, args))
+}
+fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     let mut t=vec![
  tool("get_capabilities","Negotiate server roles, transfer limits, transports and supported media.",""),
  tool("begin_upload","Reserve an immutable video by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v upload_id?"),
@@ -137,7 +146,7 @@ fn catalog(a: &dyn App) -> Vec<V> {
  tool("list_upscalers","Enumerate supported and available processing engines.",""),
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
-    t.extend(a.tools());
+    t.extend(app_tools);
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
@@ -284,7 +293,7 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     Ok((data, n))
 }
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
-    let t = catalog(a)
+    let t = catalog_for_command(a, k, x)
         .into_iter()
         .find(|t| t["name"] == k)
         .ok_or("Unknown tool")?;
@@ -354,7 +363,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     match k {
         "get_capabilities" => Ok(
-            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog_for_command(a, k, x).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
@@ -425,8 +434,20 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
-        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+        "accelerator.probe"
+        | "accelerator.select"
+        | "accelerator.bench"
+        | "denoise_grain.process" => {
             match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
+        "settings.describe" | "settings.get" | "settings.set" => {
+            if !p.is_object() {
+                return Some(err(-32602, "Expected JSON object"));
+            }
+            match a.dispatch(b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),
             }
@@ -457,7 +478,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }
-        method if a.tools().iter().any(|tool| {
+        method if a.tools_for_command(method, p).iter().any(|tool| {
             tool["name"] == method
                 && (tool["inputSchema"]["additionalProperties"] == true
                     || matches!(method, "network_delivery" | "memory_budget"))
@@ -975,26 +996,74 @@ impl Client {
     }
 }
 
-// Adapter IDs are host-local. Prefer an exact match, then a verified device
-// of the same class. Earlier peers expose only a list of optional GPU slots.
-fn peer_device<'a>(capabilities: &'a V, requested: &str) -> &'a str {
-    if requested == "cpu" { return "cpu"; }
-    let class = requested.split(':').next().unwrap_or(requested);
-    let class = if class == "cuda" { "gpu" } else { class };
+// Adapter IDs are host-local. An explicit ID must exist and be available on
+// the peer; a class-only preference can use any available device of that class.
+pub(crate) fn peer_device<'a>(capabilities: &'a V, requested: &str) -> R<&'a str> {
+    if requested == "cpu" {
+        return Ok("cpu");
+    }
+    if requested == "auto" {
+        if let Some(entries) = capabilities["devices"].as_array() {
+            for class in ["npu", "gpu", "dsp"] {
+                if let Some(id) = entries.iter().find(|d| d["available"] == true && d["backend"] == class)
+                    .and_then(|d| d["id"].as_str()) { return Ok(id); }
+            }
+        }
+        if let Some(id) = capabilities["optional_devices"].as_array()
+            .and_then(|slots| slots.iter().filter_map(V::as_str).find(|id| id.starts_with("cuda:"))) {
+            return Ok(id);
+        }
+        return Ok("cpu");
+    }
+    if !matches!(
+        requested.split(':').next(),
+        Some("gpu" | "npu" | "dsp" | "cuda" | "directml" | "dml" | "vulkan")
+    ) {
+        return Err(format!("Unknown paired worker device {requested}"));
+    }
+    let explicit = requested.contains(':');
+    let raw_class = requested.split(':').next().unwrap_or(requested);
+    let class = if matches!(raw_class, "cuda" | "directml" | "dml" | "vulkan") {
+        "gpu"
+    } else {
+        raw_class
+    };
     if let Some(entries) = capabilities["devices"].as_array() {
-        let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
+        let eligible = entries
+            .iter()
+            .filter(|d| {
+                d["available"] == true
+                    && (d["backend"] == class || d["backend"] == raw_class)
+            })
             .filter_map(|d| d["id"].as_str());
-        return eligible.clone().find(|id| *id == requested)
-            .or_else(|| eligible.into_iter().next()).unwrap_or("cpu");
+        if let Some(id) = eligible.clone().find(|id| *id == requested) {
+            return Ok(id);
+        }
+        if explicit {
+            return Err(format!("Paired worker device {requested} is unavailable"));
+        }
+        return Ok(eligible.into_iter().next().unwrap_or("cpu"));
     }
     if class == "gpu" {
         if let Some(slots) = capabilities["optional_devices"].as_array() {
-            let ids = slots.iter().filter_map(V::as_str).filter(|id| id.starts_with("cuda:"));
-            return ids.clone().find(|id| *id == requested)
-                .or_else(|| ids.into_iter().next()).unwrap_or("cpu");
+            let ids = slots
+                .iter()
+                .filter_map(V::as_str)
+                .filter(|id| id.starts_with("cuda:"));
+            if let Some(id) = ids.clone().find(|id| *id == requested) {
+                return Ok(id);
+            }
+            if explicit {
+                return Err(format!("Paired worker device {requested} is unavailable"));
+            }
+            return Ok(ids.into_iter().next().unwrap_or("cpu"));
         }
     }
-    "cpu"
+    if explicit {
+        Err(format!("Paired worker device {requested} is unavailable"))
+    } else {
+        Ok("cpu")
+    }
 }
 
 impl Client {
@@ -1012,7 +1081,7 @@ impl Client {
     ) -> R<()> {
         let engines = self.negotiate()?;
         let requested = device;
-        let device = peer_device(&engines, requested);
+        let device = peer_device(&engines, requested)?;
         if requested != device {
             tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
         }
@@ -1213,12 +1282,40 @@ mod checks {
         let peer = json!({"devices":[
             {"id":"gpu:offline","backend":"gpu","available":false},
             {"id":"gpu:local","backend":"gpu","available":true},
-            {"id":"gpu:second","backend":"gpu","available":true}]});
-        assert_eq!(peer_device(&peer, "gpu:other"), "gpu:local");
-        assert_eq!(peer_device(&peer, "gpu:second"), "gpu:second");
-        assert_eq!(peer_device(&peer, "npu:absent"), "cpu");
-        assert_eq!(peer_device(&peer, "cpu"), "cpu");
-        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local"), "cuda:0");
+            {"id":"gpu:second","backend":"gpu","available":true},
+            {"id":"directml:0","backend":"directml","available":true},
+            {"id":"directml:offline","backend":"directml","available":false},
+            {"id":"vulkan:0","backend":"vulkan","available":true},
+            {"id":"cuda:2","backend":"gpu","available":true},
+            {"id":"npu:offline","backend":"npu","available":false},
+            {"id":"npu:ready","backend":"npu","available":true}]});
+        assert!(peer_device(&peer, "gpu:other").is_err());
+        assert_eq!(peer_device(&peer, "gpu:second").unwrap(), "gpu:second");
+        assert!(peer_device(&peer, "gpu:offline").is_err());
+        assert_eq!(peer_device(&peer, "directml:0").unwrap(), "directml:0");
+        assert!(peer_device(&peer, "directml:offline").is_err());
+        assert!(peer_device(&peer, "directml:absent").is_err());
+        assert_eq!(peer_device(&peer, "vulkan:0").unwrap(), "vulkan:0");
+        assert!(peer_device(&peer, "vulkan:absent").is_err());
+        assert_eq!(peer_device(&peer, "cuda:2").unwrap(), "cuda:2");
+        assert!(peer_device(&peer, "cuda:9").is_err());
+        assert!(peer_device(&peer, "npu:absent").is_err());
+        assert!(peer_device(&peer, "npu:offline").is_err());
+        assert_eq!(peer_device(&peer, "npu:ready").unwrap(), "npu:ready");
+        assert_eq!(peer_device(&peer, "cpu").unwrap(), "cpu");
+        assert_eq!(peer_device(&peer, "auto").unwrap(), "npu:ready");
+        assert_eq!(peer_device(&json!({"devices":[{"id":"gpu:ready","backend":"gpu","available":true}]}), "auto").unwrap(), "gpu:ready");
+        assert_eq!(peer_device(&json!({"devices":[{"id":"dsp","backend":"dsp","available":true}]}), "auto").unwrap(), "dsp");
+        assert_eq!(peer_device(&json!({"devices":[]}), "auto").unwrap(), "cpu");
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "auto").unwrap(), "cuda:0");
+        assert!(peer_device(&peer, "bogus").is_err());
+        assert!(peer_device(&peer, "").is_err());
+        assert_eq!(peer_device(&peer, "gpu").unwrap(), "gpu:local");
+        assert!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local").is_err());
+        assert_eq!(
+            peer_device(&json!({"optional_devices":["cuda:0"]}), "cuda:0").unwrap(),
+            "cuda:0"
+        );
     }
     struct Test(PathBuf);
     impl App for Test {
