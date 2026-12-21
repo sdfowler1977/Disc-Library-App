@@ -123,14 +123,6 @@ impl App {
                 self.studio_settings
                     .set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw));
             }
-            let set_res = self
-                .studio_settings
-                .set_user(key, parsed)
-                .map_err(|e| e.to_string());
-            if changing_encode_device {
-                self.studio_settings.clear_compute_devices();
-            }
-            set_res?;
             if key == "pipeline.steps" {
                 crate::planner::pipeline_steps(Some(raw))?;
             }
@@ -140,6 +132,14 @@ impl App {
             {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
+            let set_res = self
+                .studio_settings
+                .set_user(key, parsed)
+                .map_err(|e| e.to_string());
+            if changing_encode_device {
+                self.studio_settings.clear_compute_devices();
+            }
+            set_res?;
         }
         let encode_device = changing_encode_device
             .then(|| self.studio_settings.get_text("enc.device").ok())

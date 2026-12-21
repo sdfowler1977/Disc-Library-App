@@ -2134,6 +2134,9 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -4345,11 +4348,45 @@ mod operation_tests {
         assert!(restore_lines.iter().any(|l| l.contains("Default scale restored")), "{restore_lines:?}");
         assert!(restore_lines.iter().all(|l| !l.contains('{')), "{restore_lines:?}");
 
-        // 5. Out-of-range DPI fails cleanly in Operations GUI with an Error line (no raw JSON).
+        // 5. Out-of-range DPI fails cleanly in Operations GUI, clears stale last_response, and shows an Error line.
         app.action("op:choice:action:profile").unwrap();
         app.operation.fields.insert("display_dpi".into(), "600".into());
         execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
         assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
         assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (err_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("error renders cleanly");
+        assert!(err_lines.iter().any(|l| l.starts_with("Error:")), "{err_lines:?}");
+
+        // 6. Invalid field syntax (failing payload() before execution) also clears stale last_response and shows Error.
+        app.operation.fields.insert("display_dpi".into(), "144".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.operation.fields.insert("display_dpi".into(), "not-a-number".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale last_response must be cleared on invalid input"
+        );
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        let (syntax_err_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("payload parse error renders cleanly");
+        assert!(
+            syntax_err_lines.iter().any(|l| l.starts_with("Error:")),
+            "{syntax_err_lines:?}"
+        );
+        assert!(
+            syntax_err_lines.iter().all(|l| !l.starts_with("Display scale profile")),
+            "stale profile must not be rendered on invalid input: {syntax_err_lines:?}"
+        );
     }
 }

@@ -1336,7 +1336,7 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     let home = scratch_home("strict-cli-mcp");
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").expect("enable mcp");
 
-    // 2. CLI rejects invalid layout.* settings and invalid operation_defaults without poisoning studio.json.
+    // 2. CLI rejects invalid layout.* settings and invalid operation defaults without poisoning studio.json.
     for bad_setting in [
         "layout.scale_preference=bogus",
         "layout.scale_preference=",
@@ -1345,13 +1345,20 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
         "layout.display_dpi=24",
         "layout.display_dpi=600",
         "layout.display_dpi=0",
-        r#"operation_defaults.layout_scaling={"bogus":1}"#,
-        r#"operation_defaults.layout_scaling={"display_dpi":600}"#,
-        r#"operation_defaults.layout_scaling={"scale_preference":"bad"}"#,
+        r#"layout_scaling={"bogus":1}"#,
+        r#"layout_scaling={"action":"profile"}"#,
+        r#"layout_scaling={"display_dpi":600}"#,
+        r#"layout_scaling={"scale_preference":"bad"}"#,
+        r#"layout_scaling={"window_width":0}"#,
+        r#"layout_scaling={"displays":[]}"#,
+        r#"network_delivery={"bogus":1}"#,
+        r#"memory_budget={"bogus":1}"#,
     ] {
+        let err = settings(&home, &["--settings-set", bad_setting])
+            .expect_err(&format!("CLI --settings-set should reject {bad_setting}"));
         assert!(
-            settings(&home, &["--settings-set", bad_setting]).is_err(),
-            "CLI --settings-set should reject {bad_setting}"
+            !err.to_ascii_lowercase().contains("unknown setting"),
+            "CLI --settings-set rejected {bad_setting} for wrong reason: {err}"
         );
     }
     assert!(
@@ -1433,19 +1440,25 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
         );
     }
 
-    // 6. MCP settings_set rejects invalid layout.* and operation_defaults without poisoning studio.json.
-    for (setting_key, setting_val) in [
-        ("layout.scale_preference", "bogus"),
-        ("layout.scale_preference", ""),
-        ("layout.scale_preference", "9"),
-        ("layout.display_dpi", "24"),
-        ("layout.display_dpi", "600"),
-        ("operation_defaults.layout_scaling", r#"{"bogus":1}"#),
-        ("operation_defaults.layout_scaling", r#"{"display_dpi":600}"#),
-        ("operation_defaults.layout_scaling", r#"{"scale_preference":"bad"}"#),
-    ] {
+    // 6. MCP settings_set AND dotted settings.set reject invalid layout.* and saved operation defaults identically without poisoning studio.json.
+    let bad_settings: &[(&str, Value)] = &[
+        ("layout.scale_preference", json!("bogus")),
+        ("layout.scale_preference", json!("")),
+        ("layout.scale_preference", json!("9")),
+        ("layout.display_dpi", json!(24)),
+        ("layout.display_dpi", json!(600)),
+        ("layout_scaling", json!(r#"{"bogus":1}"#)),
+        ("layout_scaling", json!(r#"{"action":"profile"}"#)),
+        ("layout_scaling", json!(r#"{"display_dpi":600}"#)),
+        ("layout_scaling", json!(r#"{"scale_preference":"bad"}"#)),
+        ("layout_scaling", json!(r#"{"window_width":0}"#)),
+        ("layout_scaling", json!(r#"{"displays":[]}"#)),
+        ("network_delivery", json!(r#"{"bogus":1}"#)),
+        ("memory_budget", json!(r#"{"bogus":1}"#)),
+    ];
+    for (setting_key, setting_val) in bad_settings {
         rpc_id += 1;
-        let resp = Serve::call(server.address(), key.trim(), json!({
+        let mcp_resp = Serve::call(server.address(), key.trim(), json!({
             "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
             "params": {
                 "name": "settings_set",
@@ -1453,12 +1466,57 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
             }
         }));
         assert_eq!(
-            resp["result"]["isError"], true,
-            "MCP settings_set should reject {setting_key}={setting_val}: {resp}"
+            mcp_resp["result"]["isError"], true,
+            "MCP settings_set should reject {setting_key}={setting_val}: {mcp_resp}"
+        );
+        let mcp_msg = mcp_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !mcp_msg.to_ascii_lowercase().contains("unknown setting"),
+            "MCP settings_set rejected {setting_key}={setting_val} for wrong reason: {mcp_msg}"
+        );
+
+        rpc_id += 1;
+        let dotted_resp = Serve::call(server.address(), key.trim(), json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
+            "params": {"key": setting_key, "value": setting_val}
+        }));
+        assert!(
+            dotted_resp.get("error").is_some(),
+            "dotted settings.set should reject {setting_key}={setting_val}: {dotted_resp}"
+        );
+        let dotted_msg = dotted_resp["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !dotted_msg.to_ascii_lowercase().contains("unknown setting"),
+            "dotted settings.set rejected {setting_key}={setting_val} for wrong reason: {dotted_msg}"
+        );
+        assert_eq!(
+            mcp_msg, dotted_msg,
+            "MCP settings_set and dotted settings.set should produce identical validation errors for {setting_key}={setting_val}"
         );
     }
     assert!(
         !home.join("studio.json").exists(),
-        "rejected MCP settings_set calls must never create/poison studio.json"
+        "rejected MCP/dotted settings calls must never create/poison studio.json"
     );
+
+    // 7. Valid saved layout_scaling defaults succeed across CLI, MCP settings_set, and dotted settings.set.
+    let valid_defaults = r#"{"display_dpi":144,"window_width":1400}"#;
+    rpc_id += 1;
+    let mcp_ok = Serve::call(server.address(), key.trim(), json!({
+        "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+        "params": {
+            "name": "settings_set",
+            "arguments": {"key": "layout_scaling", "value": valid_defaults}
+        }
+    }));
+    assert_ne!(mcp_ok["result"]["isError"], true, "MCP settings_set valid defaults failed: {mcp_ok}");
+
+    rpc_id += 1;
+    let dotted_ok = Serve::call(server.address(), key.trim(), json!({
+        "jsonrpc": "2.0", "id": rpc_id, "method": "settings.set",
+        "params": {"key": "layout_scaling", "value": valid_defaults}
+    }));
+    assert!(dotted_ok.get("result").is_some(), "dotted settings.set valid defaults failed: {dotted_ok}");
 }

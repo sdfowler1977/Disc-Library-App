@@ -5300,7 +5300,6 @@ impl App for Desktop {
                 {
                     reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
                 }
-                reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 if key == "pipeline.steps" {
                     crate::planner::pipeline_steps(Some(&raw_val))?;
                 }
@@ -5310,6 +5309,7 @@ impl App for Desktop {
                 {
                     crate::engine_cli::validate_operation_defaults(key, &raw_val)?;
                 }
+                reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 }
                 let (applied, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
                 let encode_device = changing_encode_device
