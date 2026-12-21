@@ -128,6 +128,14 @@ pub fn classify_mounts(path: &Path, mounts: &str) -> DestinationKind {
 /// The network mount row containing `path`, if any: the longest mount point
 /// that contains the path and whose filesystem type is a network type.
 fn network_row(path: &Path, mounts: &str) -> Option<MountRow> {
+    mount_row(path, mounts, true)
+}
+
+/// The mount row holding `path`: the longest mount point that contains the
+/// path. The deepest mount always wins, so a local bind mount nested inside
+/// a network share stays local. With `network_only` set, the deepest mount
+/// itself must be a network filesystem type.
+fn mount_row(path: &Path, mounts: &str, network_only: bool) -> Option<MountRow> {
     let target = path.to_string_lossy().to_string();
     let mut best: Option<(usize, MountRow)> = None;
     for line in mounts.lines() {
@@ -137,14 +145,11 @@ fn network_row(path: &Path, mounts: &str) -> Option<MountRow> {
         else {
             continue;
         };
-        if !NETWORK_FSTYPES.contains(&fstype) {
-            continue;
-        }
         if !path_under(&target, mount) {
             continue;
         }
         let depth = mount.trim_end_matches('/').len();
-        if best.as_ref().is_none_or(|(longer, _)| depth > *longer) {
+        if best.as_ref().is_none_or(|(longer, _)| depth >= *longer) {
             best = Some((
                 depth,
                 MountRow {
@@ -154,7 +159,18 @@ fn network_row(path: &Path, mounts: &str) -> Option<MountRow> {
             ));
         }
     }
-    best.map(|(_, row)| row)
+    let (_, row) = best?;
+    if network_only && !NETWORK_FSTYPES.contains(&row.fstype.as_str()) {
+        return None;
+    }
+    Some(row)
+}
+
+/// The filesystem type of the mount holding a path: the type the volume is
+/// actually formatted with, such as `nfs4` for a network share. None when
+/// the mount table names no mount for the path.
+pub fn mount_fstype(path: &Path) -> Option<String> {
+    mount_row(path, &read_mount_table(), false).map(|row| row.fstype)
 }
 
 /// True when `target` is `mount` or lies under it, by path components.
@@ -380,6 +396,199 @@ pub struct RecoveryOutcome {
     pub action: RecoveryAction,
     /// The reason behind the outcome.
     pub note: String,
+}
+
+// ---------------------------------------------------------------------------
+// The target verification
+// ---------------------------------------------------------------------------
+
+/// The proof one file in a delivery target carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetFile {
+    /// The file name inside the target.
+    pub name: String,
+    /// The size of the file in bytes.
+    pub size: u64,
+    /// The SHA-256 of the bytes read from the target.
+    pub digest: String,
+    /// The delivery job that delivered the file, when the journal names it.
+    pub job: Option<String>,
+    /// Whether the bytes match the digest the delivery recorded.
+    pub verified: bool,
+    /// The reason the file did or did not verify.
+    pub note: String,
+}
+
+/// The report a target verification returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetReport {
+    /// The verified target root.
+    pub root: String,
+    /// "local" or "network": where the target sits.
+    pub kind: String,
+    /// The resolved share root when the target is a network mount.
+    pub network_root: Option<String>,
+    /// The filesystem type of the mount holding the target.
+    pub fstype: Option<String>,
+    /// The free bytes on the volume holding the target.
+    pub free_bytes: u64,
+    /// The files proven in the target.
+    pub files: Vec<TargetFile>,
+    /// The files whose bytes match the digest the delivery recorded.
+    pub verified: usize,
+    /// The files that failed their proof.
+    pub failed: usize,
+    /// The files the delivery journal does not name.
+    pub untracked: usize,
+}
+
+/// Verifies a delivery target.
+///
+/// The files the delivery journal names are read back from the target and
+/// hashed against the digest the delivery recorded; every other file in the
+/// target is hashed and reported as untracked. The report names the
+/// destination kind, the share root, the filesystem type and the free
+/// bytes, so an operator can tell a local folder from a network share
+/// without leaving the tool.
+///
+/// The target must be present: a disconnected share is an error, never an
+/// empty report.
+pub fn verify_target(dest_root: &Path) -> R<TargetReport> {
+    if !dest_root.is_dir() {
+        return Err(format!(
+            "The target {} is not a present folder.",
+            dest_root.display()
+        ));
+    }
+    let kind = classify(dest_root);
+    let root = network_root(dest_root);
+    let fstype = mount_fstype(dest_root);
+    let free = free_bytes(dest_root).unwrap_or(0);
+    let mut files = Vec::new();
+    let mut verified = 0usize;
+    let mut failed = 0usize;
+    let mut untracked = 0usize;
+    let mut named: Vec<String> = Vec::new();
+
+    // The delivered files first: the journal names them, and the digest it
+    // recorded is the truth the delivery proved.
+    for (job, destination, digest, size) in journaled_files(dest_root)? {
+        let path = PathBuf::from(&destination);
+        let name = file_name_of(&path);
+        named.push(name.clone());
+        if !path.is_file() {
+            failed += 1;
+            files.push(TargetFile {
+                name,
+                size,
+                digest: String::new(),
+                job: Some(job),
+                verified: false,
+                note: "The target does not hold the delivered file.".to_owned(),
+            });
+            continue;
+        }
+        let meta = fs::metadata(&path).msg()?;
+        let actual = crate::library_catalog::content_digest(&path)?;
+        let matched = actual == digest;
+        if matched {
+            verified += 1;
+        } else {
+            failed += 1;
+        }
+        files.push(TargetFile {
+            name,
+            size: meta.len(),
+            digest: actual,
+            job: Some(job),
+            verified: matched,
+            note: if matched {
+                "The bytes match the delivered digest.".to_owned()
+            } else {
+                "The bytes do not match the delivered digest.".to_owned()
+            },
+        });
+    }
+
+    // Then the rest of the target: every file in every folder of the target
+    // is hashed so the report covers the whole target, not only the
+    // deliveries the journal names. The staging folder holds the journal and
+    // leftover parts, never delivered content, so it is left out.
+    let mut pending = vec![(dest_root.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = pending.pop() {
+        for entry in fs::read_dir(&folder).msg()? {
+            let entry = entry.msg()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if prefix.is_empty() && name == STAGING_DIR {
+                continue;
+            }
+            let file_type = entry.file_type().msg()?;
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if file_type.is_dir() {
+                pending.push((entry.path(), relative));
+                continue;
+            }
+            if !file_type.is_file() || named.contains(&relative) {
+                continue;
+            }
+            let meta = entry.metadata().msg()?;
+            let digest = crate::library_catalog::content_digest(&entry.path())?;
+            untracked += 1;
+            files.push(TargetFile {
+                name: relative,
+                size: meta.len(),
+                digest,
+                job: None,
+                verified: false,
+                note: "The delivery journal does not name this file.".to_owned(),
+            });
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(TargetReport {
+        root: dest_root.display().to_string(),
+        kind: kind.label().to_owned(),
+        network_root: root,
+        fstype,
+        free_bytes: free,
+        files,
+        verified,
+        failed,
+        untracked,
+    })
+}
+
+/// The delivered files the delivery journal under a target names: the job,
+/// the destination path, the digest and the size the delivery recorded.
+fn journaled_files(dest_root: &Path) -> R<Vec<(String, String, String, u64)>> {
+    let journal = dest_root.join(STAGING_DIR).join(JOURNAL_NAME);
+    if !journal.is_file() {
+        return Ok(Vec::new());
+    }
+    let (records, _) = read_journal(&journal)?;
+    Ok(job_views(&records)
+        .into_iter()
+        .filter(|view| view.state == State::Committed && !view.digest.is_empty())
+        .map(|view| {
+            (
+                view.id,
+                view.destination.display().to_string(),
+                view.digest,
+                view.size,
+            )
+        })
+        .collect())
+}
+
+/// The plain file name of a path.
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,6 +2210,19 @@ mod tests {
         );
         // An empty table classifies nothing as a network share.
         assert_eq!(classify_mounts(Path::new("/mnt/nas/a.mkv"), ""), DestinationKind::Local);
+        // A local mount nested inside a network share classifies as local
+        // and resolves no share root, because the deepest mount wins.
+        let nested = "//server/share /mnt/nas nfs4 0 0\n\
+                      /dev/sdb /mnt/nas/local ext4 0 0\n";
+        assert_eq!(
+            classify_mounts(Path::new("/mnt/nas/local/a.mkv"), nested),
+            DestinationKind::Local
+        );
+        assert_eq!(network_root_with_mounts(Path::new("/mnt/nas/local/a.mkv"), nested), None);
+        assert_eq!(
+            classify_mounts(Path::new("/mnt/nas/other/a.mkv"), nested),
+            DestinationKind::Network
+        );
         // A UNC path is a network share on any platform.
         assert_eq!(
             classify(Path::new("\\\\server\\share\\a.mkv")),

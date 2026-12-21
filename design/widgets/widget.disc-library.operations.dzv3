@@ -40,6 +40,16 @@
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
       "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
+    },
+    "network_delivery": {
+      "label": "Network delivery",
+      "actions": ["deliver", "verify", "recover"],
+      "fields": ["source:path", "output:path", "file_name:text", "chunk_bytes:uint", "max_attempts:uint", "retry_backoff_ms:uint", "reserve_bytes:uint"]
+    },
+    "memory_budget": {
+      "label": "Memory budget",
+      "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
+      "fields": ["mode:choice:standard|performance", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
     }
   }
 }

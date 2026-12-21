@@ -2410,6 +2410,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "network_delivery",
+        "Deliver a file to a network or local destination (deliver, verify, recover; source, output, file_name, chunk_bytes, max_attempts, retry_backoff_ms, reserve_bytes)",
+        r#"{}"#,
+    ),
+    (
+        "memory_budget",
+        "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2497,6 +2507,85 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The network delivery: how a file is staged, verified and moved into
+    // place on the destination volume.
+    for (key, label, value, unit, rule) in [
+        (
+            "network_delivery.chunk_bytes",
+            "Delivery chunk size in bytes",
+            1 << 20,
+            Unit::Bytes,
+            Rule::Positive,
+        ),
+        (
+            "network_delivery.max_attempts",
+            "Delivery attempts before the job is refused",
+            5,
+            Unit::None,
+            Rule::Positive,
+        ),
+        (
+            "network_delivery.retry_backoff_ms",
+            "Delivery retry backoff in milliseconds",
+            250,
+            Unit::Milliseconds,
+            Rule::NonNegative,
+        ),
+        (
+            "network_delivery.reserve_bytes",
+            "Free bytes kept on the destination volume beyond the file",
+            64 << 20,
+            Unit::Bytes,
+            Rule::NonNegative,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The runtime memory budget: the ceiling the program runs under and the
+    // reservation kept for the operating system, the drivers, the device
+    // and safety needs.
+    entries.push(descriptor(
+        "memory_budget.mode",
+        "Memory resource mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(&["standard", "performance"]),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        (
+            "memory_budget.ceiling_bytes",
+            "Resident system-memory ceiling in bytes (zero follows the host)",
+            0,
+        ),
+        (
+            "memory_budget.reserve_bytes",
+            "Bytes reserved for the operating system, drivers and device",
+            2 << 30,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(value),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
