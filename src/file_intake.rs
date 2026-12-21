@@ -1159,8 +1159,7 @@ fn mpeg_sequence(data: &[u8]) -> Option<VideoTrack> {
             // generations: twelve bits of width, twelve of height, four of
             // aspect and four of frame rate.
             let horizontal = (u16::from(header[0]) << 4) | (u16::from(header[1]) >> 4);
-            let vertical =
-                ((u16::from(header[1]) & 0x0F) << 8) | (u16::from(header[2]) << 4) | (u16::from(header[3]) >> 4);
+            let vertical = ((u16::from(header[1]) & 0x0F) << 8) | u16::from(header[2]);
             let rate_code = header[4] >> 4;
             // The second generation repeats a marker bit at bit sixty-four;
             // the first generation has quantiser matrix data there instead.
@@ -2786,7 +2785,7 @@ mod tests {
         let mut out = vec![0x00, 0x00, 0x01, 0xB3];
         out.push((width >> 4) as u8);
         out.push((((width & 0x0F) << 4) | (height >> 8)) as u8);
-        out.push((height >> 4) as u8);
+        out.push((height & 0xFF) as u8);
         out.push((((height & 0x0F) << 4) | 0x01) as u8);
         out.push(rate_code << 4);
         out.push(0x00);
