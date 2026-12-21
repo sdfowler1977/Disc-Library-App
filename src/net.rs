@@ -171,6 +171,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "accel_kernels"
                 | "layout_scaling"
                 | "recording_pause"
+                | "audio_monitor"
         ) {
             continue;
         }
@@ -597,6 +598,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "audio_monitor"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

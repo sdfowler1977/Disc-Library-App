@@ -931,6 +931,22 @@ impl App {
                 .load(std::sync::atomic::Ordering::Relaxed) as f32
                 / 32768.0
         };
+        if self.pro_monitor_modes.is_none() {
+            let mut modes = std::collections::BTreeMap::new();
+            if let Ok(receipt) = crate::engine_cli::gui_operation("audio_monitor", "{}") {
+                if let Some(entries) = receipt.get("tracks").and_then(serde_json::Value::as_array) {
+                    for entry in entries {
+                        if let (Some(id), Some(mode)) = (
+                            entry.get("track").and_then(serde_json::Value::as_u64),
+                            entry.get("mode").and_then(serde_json::Value::as_str),
+                        ) {
+                            modes.insert(id, mode.to_owned());
+                        }
+                    }
+                }
+            }
+            self.pro_monitor_modes = Some(modes);
+        }
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
 
@@ -974,15 +990,27 @@ impl App {
             } else {
                 (0.0f32, 0.0f32)
             };
-            let meter_w = (iw - 116).max(60);
+            let meter_w = (iw - 146).max(60);
             c.meter_h(ix, ry + 17, meter_w, 18, lvl, pk, eff_muted);
 
-            // Precision dB steppers + Mute / Solo controls (>= 24x24)
+            // Precision dB steppers + Mute / Solo / monitor cue controls (>= 24x24)
             let bx = ix + meter_w + 4;
             self.btn(c, bx, ry + 14, 24, 24, &format!("pro:gain_dn:{track_id}"), "-", 0);
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
             self.btn(c, bx + 86, ry + 14, 26, 24, &format!("pro:solo:{track_id}"), "S", if solo { 2 } else { 0 });
+            let monitor_mode = self
+                .pro_monitor_modes
+                .as_ref()
+                .and_then(|modes| modes.get(&track_id))
+                .map(String::as_str)
+                .unwrap_or("off");
+            let monitor_style = match monitor_mode {
+                "monitor_only" => 2,
+                "monitor_and_output" => 1,
+                _ => 0,
+            };
+            self.btn(c, bx + 116, ry + 14, 26, 24, &format!("pro:monitor:{track_id}"), "C", monitor_style);
         }
 
         let fy = y + h - foot_h + 2;
@@ -1459,6 +1487,37 @@ impl App {
                         "Audio track {track} solo {} in live mixer.",
                         if s { "enabled" } else { "disabled" }
                     );
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:monitor:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let current = self
+                    .pro_monitor_modes
+                    .as_ref()
+                    .and_then(|modes| modes.get(&track))
+                    .map(String::as_str)
+                    .unwrap_or("off");
+                let next = match current {
+                    "monitor_only" => "monitor_and_output",
+                    "monitor_and_output" => "off",
+                    _ => "monitor_only",
+                };
+                let payload = format!(r#"{{"action":"set_track_mode","track":{track},"mode":"{next}"}}"#);
+                return Some(crate::engine_cli::gui_operation("audio_monitor", &payload).map(|receipt| {
+                    let mut modes = std::collections::BTreeMap::new();
+                    if let Some(entries) = receipt.get("tracks").and_then(serde_json::Value::as_array) {
+                        for entry in entries {
+                            if let (Some(id), Some(mode)) = (
+                                entry.get("track").and_then(serde_json::Value::as_u64),
+                                entry.get("mode").and_then(serde_json::Value::as_str),
+                            ) {
+                                modes.insert(id, mode.to_owned());
+                            }
+                        }
+                    }
+                    self.pro_monitor_modes = Some(modes);
+                    self.status = format!("Audio track {track} monitor: {next}.");
                 }));
             }
         }

@@ -5046,6 +5046,65 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "audio_monitor" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "devices",
+                            "start",
+                            "stop",
+                            "set_track_mode",
+                            "set_volume",
+                            "status",
+                            "render_monitor"
+                        ]
+                    },
+                    "device": {"type": "string"},
+                    "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 192000},
+                    "channels": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "buffer_ms": {"type": "integer", "minimum": 1, "maximum": 4000},
+                    "volume_db": {"type": "number", "minimum": -96.0, "maximum": 24.0},
+                    "muted": {"type": "boolean"},
+                    "default_mode": {
+                        "type": "string",
+                        "enum": ["off", "monitor_only", "monitor_and_output"]
+                    },
+                    "track": {"type": "integer", "minimum": 0},
+                    "mode": {"type": "string", "enum": ["off", "monitor_only", "monitor_and_output"]},
+                    "output": {"type": "string"},
+                    "bus": {"type": "string", "enum": ["monitor", "program"]},
+                    "duration_ms": {"type": "integer", "minimum": 10, "maximum": 60000},
+                    "overwrite": {"type": "boolean"},
+                    "tracks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "track": {"type": "integer", "minimum": 0},
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["off", "monitor_only", "monitor_and_output"]
+                                },
+                                "gain_db": {"type": "number", "minimum": -96.0, "maximum": 24.0},
+                                "muted": {"type": "boolean"},
+                                "source": {
+                                    "type": "object",
+                                    "properties": {
+                                        "tone_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                                        "file": {"type": "string"},
+                                        "silence": {"type": "boolean"}
+                                    },
+                                    "additionalProperties": false
+                                }
+                            },
+                            "required": ["track"],
+                            "additionalProperties": false
+                        }
+                    }
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5193,6 +5252,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "audio_monitor"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

@@ -197,6 +197,9 @@ struct App {
     pro_scene_page: usize,
     pro_preview_scene: usize,
     pro_solo_tracks: HashSet<u64>,
+    /// Per-track monitor routing the mixer dock draws, seeded from the audio
+    /// monitor's status receipt and kept current by its cue buttons.
+    pro_monitor_modes: Option<std::collections::BTreeMap<u64, String>>,
     pro_scene_frame_cache: std::collections::HashMap<(usize, usize), crate::screen_capture::frame::Frame>,
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
     pro_confirm_stream: bool,
@@ -370,6 +373,7 @@ impl App {
             pro_scene_page: 0,
             pro_preview_scene: 0,
             pro_solo_tracks: HashSet::new(),
+            pro_monitor_modes: None,
             pro_scene_frame_cache: std::collections::HashMap::new(),
             pro_gui_transition: None,
             pro_confirm_stream: false,
