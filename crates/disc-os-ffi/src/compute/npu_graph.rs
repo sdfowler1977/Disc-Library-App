@@ -4,6 +4,7 @@ use std::io::Write;
 use std::ptr::{null, null_mut};
 
 type Raw = *mut c_void;
+#[cfg(windows)]
 type GetProviders = unsafe extern "C" fn(*mut *const *const ProviderHeader, *mut u32) -> u64;
 type CreateBackend = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
 type Free = unsafe extern "C" fn(Raw) -> u64;
@@ -220,6 +221,7 @@ unsafe extern "C" fn log_to_stderr(
     let _ = writeln!(std::io::stderr(), "[qnn level={level} ts={timestamp}] {text}");
 }
 
+#[cfg(windows)]
 struct Handles {
     backend: Raw,
     device: Raw,
@@ -232,6 +234,7 @@ struct Handles {
     // logFree, so a non-null logger always carries its free function.
     log_free: Option<Free>,
 }
+#[cfg(windows)]
 impl Handles {
     fn close(&mut self, trace: &mut String) -> Result<(), String> {
         let mut failed = false;
@@ -276,6 +279,7 @@ impl Handles {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for Handles {
     fn drop(&mut self) {
         // SAFETY: error paths retain only successfully created handles. The
@@ -298,6 +302,7 @@ impl Drop for Handles {
         }
     }
 }
+#[cfg(windows)]
 fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
     trace.push_str(&format!("; {name}={code:#x}"));
     if code == 0 {
@@ -306,12 +311,14 @@ fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
         Err(format!("{trace}; {name} failed with {code:#x}"))
     }
 }
+#[cfg(windows)]
 fn count(dims: &[u32]) -> Result<usize, String> {
     dims.iter().try_fold(1usize, |n, &d| {
         n.checked_mul(d as usize)
             .ok_or("tensor dimension overflow".to_string())
     })
 }
+#[cfg(windows)]
 fn tensor(
     name: &'static [u8],
     kind: u32,
@@ -341,6 +348,7 @@ fn tensor(
         tail: [0; 24],
     }
 }
+#[cfg(windows)]
 fn op(
     name: &'static [u8],
     kind: &'static [u8],
@@ -364,6 +372,37 @@ fn op(
     }
 }
 
+/// Resolves the negotiated provider's entry from the DLL's list.
+///
+/// `QnnInterface_getProviders` returns an array of pointers; each slot
+/// holds the address of one provider entry, and the entry itself is the
+/// `QnnInterface_t` whose header and function table this layer reads.
+/// Casting the slot address to a `Provider` reads the struct from the slot
+/// array instead of the entry it points at, so every function pointer comes
+/// from adjacent list memory and the first vtable call jumps into it: that
+/// is the 0xC00000AA / 0xC0000005 crash this layer had on Windows ARM64.
+///
+/// The returned reference is valid for as long as the provider DLL stays
+/// loaded, which every caller here holds for the whole execution.
+///
+/// # Safety
+/// `list` must point at `selected` valid provider slots returned by
+/// `QnnInterface_getProviders`, and every slot must point at a live
+/// `Provider`-shaped `QnnInterface_t` that stays loaded for the lifetime
+/// the caller gives the returned reference.
+unsafe fn provider_entry<'a>(
+    list: *const *const ProviderHeader,
+    selected: usize,
+) -> &'a Provider {
+    // SAFETY: the caller guarantees `list` holds `selected` live provider
+    // slots; the slot holds the selected provider's entry pointer.
+    let entry = unsafe { *list.add(selected) };
+    // SAFETY: the entry points at the Provider-shaped QnnInterface_t the
+    // provider DLL owns and keeps loaded through this execution.
+    unsafe { &*entry.cast::<Provider>() }
+}
+
+#[cfg(windows)]
 pub(super) fn execute(
     input: &[u16],
     shape: [u32; 4],
@@ -456,8 +495,9 @@ pub(super) fn execute(
     }
     let selected = super::npu_provider::negotiate(&candidates, len)
         .ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
-    // SAFETY: selected is the DLL list position of a live provider entry.
-    let p = unsafe { &*list.add(selected).cast::<Provider>() };
+    // SAFETY: `selected` is a position `negotiate` returned for this list,
+    // and every slot it named holds a live provider entry.
+    let p = unsafe { provider_entry(list, selected) };
     trace.push_str(&format!(
         "; backend_id={}; core={}.{}.{}; backend={}.{}.{}",
         p.backend_id,
@@ -790,4 +830,133 @@ pub(super) fn execute(
     drop(h);
     drop(library);
     Ok((output, trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn probe_backend_create(
+        _logger: Raw,
+        _config: *const Raw,
+        backend: *mut Raw,
+    ) -> u64 {
+        // SAFETY: backend is the writable output slot of the call.
+        unsafe { *backend = 7 as Raw };
+        0
+    }
+
+    #[test]
+    fn the_provider_layout_matches_qnn_interface_t() {
+        // QnnInterface_t is backendId, providerName, apiVersion, then the
+        // QNN_INTERFACE_VER_TYPE table: the stable header is 40 bytes and
+        // the function table begins immediately after it.
+        assert_eq!(std::mem::offset_of!(ProviderHeader, backend_id), 0);
+        assert_eq!(std::mem::offset_of!(ProviderHeader, name), 8);
+        assert_eq!(std::mem::offset_of!(ProviderHeader, versions), 16);
+        assert_eq!(std::mem::size_of::<ProviderHeader>(), 40);
+        assert_eq!(std::mem::offset_of!(Provider, functions), 40);
+        assert_eq!(
+            std::mem::size_of::<Provider>(),
+            40 + std::mem::size_of::<Functions>()
+        );
+        // The interface table this layer reads is 44 pointer slots.
+        assert_eq!(
+            std::mem::size_of::<Functions>(),
+            44 * std::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn the_api_version_block_is_core_then_backend_major_minor_patch() {
+        // Qnn_ApiVersion_t holds coreApiVersion then backendApiVersion,
+        // each {major, minor, patch} as u32, so the block is 24 bytes and
+        // sits at offset 16 immediately after the provider name pointer.
+        // The negotiation reads the core major from versions[0] and the
+        // backend major from versions[3].
+        assert_eq!(std::mem::size_of::<[u32; 6]>(), 24);
+        assert_eq!(std::mem::offset_of!(ProviderHeader, versions), 16);
+        let header = ProviderHeader {
+            backend_id: 6,
+            name: null(),
+            versions: [2, 40, 0, 2, 51, 0],
+        };
+        assert_eq!(header.versions[0], 2);
+        assert_eq!(header.versions[3], 2);
+    }
+
+    #[test]
+    fn the_selected_entry_is_resolved_through_the_list_pointer() {
+        // Regression: reading the Provider from the list slot address
+        // instead of the entry the slot points at made every vtable call
+        // jump into adjacent list memory (0xC00000AA / 0xC0000005 on
+        // Windows ARM64).
+        let mut provider: Provider = unsafe { std::mem::zeroed() };
+        provider.backend_id = 6;
+        provider.versions = [2, 40, 0, 2, 51, 0];
+        provider.functions.backend_create = Some(probe_backend_create);
+        let list = [(&provider as *const Provider).cast::<ProviderHeader>()];
+        let p = unsafe { provider_entry(list.as_ptr(), 0) };
+        assert!(std::ptr::eq(p, &provider));
+        assert_eq!(p.backend_id, 6);
+        assert_eq!(p.versions, [2, 40, 0, 2, 51, 0]);
+        assert!(p.functions.backend_create.is_some());
+    }
+
+    #[test]
+    fn the_log_trio_occupies_vtable_slots_25_through_27() {
+        // QnnLog_Callback_t is a plain C callback: pointer sized and
+        // pointer aligned. The interface table carries the log trio at
+        // slots 25, 26 and 27.
+        assert_eq!(
+            std::mem::size_of::<LogCallback>(),
+            std::mem::size_of::<*mut c_void>()
+        );
+        assert_eq!(
+            std::mem::align_of::<LogCallback>(),
+            std::mem::align_of::<*mut c_void>()
+        );
+        assert_eq!(std::mem::offset_of!(Functions, log_create), 25 * 8);
+        assert_eq!(std::mem::offset_of!(Functions, log_set_level), 26 * 8);
+        assert_eq!(std::mem::offset_of!(Functions, log_free), 27 * 8);
+    }
+
+    #[test]
+    fn log_create_is_called_with_callback_level_and_logger_out() {
+        // QnnLog_create(callback, maxLogLevel, &logger): the callback is
+        // passed by value, the level is a plain u32, and the logger comes
+        // back through a caller-owned pointer.
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "C" fn probe_create(
+            callback: LogCallback,
+            level: u32,
+            logger: *mut Raw,
+        ) -> u64 {
+            // SAFETY: the runtime contract supplies the format string; here
+            // the test supplies a literal.
+            unsafe { callback(c"qnn".as_ptr(), level, 1, null_mut()) };
+            // SAFETY: logger is the writable output slot of the call.
+            unsafe { *logger = 9 as Raw };
+            CALLS.store(level, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        let create: LogCreate = probe_create;
+        let mut logger: Raw = null_mut();
+        // SAFETY: the callback, level and output slot satisfy the
+        // QnnLog_create contract this test pins.
+        assert_eq!(unsafe { create(log_to_stderr, 4, &mut logger) }, 0);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(logger, 9 as Raw);
+    }
+
+    #[test]
+    fn the_graph_config_wrappers_match_the_sdk_configs() {
+        // QnnGraph_Config_t is {option, union}: 16 bytes with the custom
+        // config pointer at offset 8. QnnHtpGraph_CustomConfig_t is
+        // {option, union}: 56 bytes with the union at offset 8.
+        assert_eq!(std::mem::size_of::<GraphConfig>(), 16);
+        assert_eq!(std::mem::offset_of!(GraphConfig, custom), 8);
+        assert_eq!(std::mem::size_of::<HtpConfig>(), 56);
+        assert_eq!(std::mem::offset_of!(HtpConfig, value), 8);
+    }
 }

@@ -7,14 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
+use std::ffi::c_void;
 #[cfg(windows)]
-use std::ffi::{c_void, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
 use std::ptr::null_mut;
 
-#[cfg(windows)]
 type Handle = *mut c_void;
 
 /// The package match is a case-insensitive vendor and technology token
@@ -95,7 +95,6 @@ const ERROR_MORE_DATA: i32 = 234;
 const REG_SZ: u32 = 1;
 #[cfg(windows)]
 const REG_EXPAND_SZ: u32 = 2;
-#[cfg(windows)]
 const HKLM: Handle = (i32::MIN + 2) as Handle;
 #[cfg(windows)]
 const KEY_READ: u32 = 0x0002_0019;
@@ -773,6 +772,19 @@ mod tests {
             ordered[1],
             "WindowsWorkload.EP.Qualcomm.QNN.2.0_2.0.0.0_x64__8wekyb3d8bbwe"
         );
+    }
+
+    #[test]
+    fn the_win32_pseudo_handles_have_the_documented_values() {
+        // Win32 passes registry keys and module handles as pointer-sized
+        // values, and the HKLM pseudo-handle is the documented
+        // HKEY_LOCAL_MACHINE value 0x80000002; the cast must survive on
+        // every pointer width.
+        assert_eq!(
+            std::mem::size_of::<Handle>(),
+            std::mem::size_of::<*mut std::ffi::c_void>()
+        );
+        assert_eq!((HKLM as usize) as u32, 0x8000_0002);
     }
 
     #[test]

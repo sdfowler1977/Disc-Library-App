@@ -42,7 +42,7 @@ pub(crate) mod half;
 pub(crate) mod interpolation;
 #[cfg(all(test, not(windows)))]
 pub(crate) mod interpolation;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod npu_graph;
 #[cfg(any(windows, test))]
 mod npu_package;
