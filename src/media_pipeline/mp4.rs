@@ -1265,6 +1265,7 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub audio_specific_config: [u8; 2],
+    pub audio_specific_config_raw: Vec<u8>,
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
@@ -1292,6 +1293,16 @@ impl Mp4Track {
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
+    }
+
+    /// Raw AudioSpecificConfig bytes from `esds` (preserving any trailing
+    /// sync extension such as explicit backward-compatible SBR/PS signaling).
+    pub fn aac_config(&self) -> &[u8] {
+        if !self.audio_specific_config_raw.is_empty() {
+            &self.audio_specific_config_raw
+        } else {
+            &self.audio_specific_config
+        }
     }
 
     /// The composition offset of one sample in frames.
@@ -1471,8 +1482,17 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
-        read_stsd(stsd)?;
+    let (
+        codec,
+        width,
+        height,
+        avcc_record,
+        audio_specific_config,
+        audio_specific_config_raw,
+        is_ac3,
+        channels,
+        sample_rate,
+    ) = read_stsd(stsd)?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -1635,6 +1655,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         audio_specific_config,
+        audio_specific_config_raw,
         is_ac3,
         timescale,
         sample_delta,
@@ -1689,6 +1710,7 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     [u8; 2],
+    Vec<u8>,
     bool,
     u16,
     u32,
@@ -1700,11 +1722,12 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     // The entry sits behind the version, the flags and the entry count, so
     // its own range is offset by those eight bytes.
     let body = stsd.get(8 + start..8 + end)?;
-    let codec = String::from_utf8_lossy(&code).into_owned();
+    let mut codec = String::from_utf8_lossy(&code).into_owned();
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut audio_specific_config = [0u8; 2];
+    let mut audio_specific_config_raw = Vec::new();
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
@@ -1716,21 +1739,47 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }
-    } else if &code == b"mp4a" || &code == b"ac-3" {
+    } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
+        let sound_version = u16::from_be_bytes([body[8], body[9]]);
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_child_box(body, 28, b"esds") {
-            if let Some(asc) = find_audio_specific_config(esds) {
+        let child_offset = match sound_version {
+            1 if body.len() >= 44 => 44,
+            2 if body.len() >= 64 => {
+                let rate_f64 = f64::from_be_bytes(body[32..40].try_into().unwrap_or([0; 8]));
+                if rate_f64 > 0.0 {
+                    sample_rate = rate_f64.round() as u32;
+                }
+                let ch_u32 = u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4]));
+                if ch_u32 > 0 && ch_u32 <= u32::from(u16::MAX) {
+                    channels = ch_u32 as u16;
+                }
+                64
+            }
+            _ => 28,
+        };
+        let esds = find_child_box(body, child_offset, b"esds")
+            .or_else(|| {
+                find_child_box(body, child_offset, b"wave")
+                    .and_then(|wave| find_box(wave, b"esds"))
+            })
+            .or_else(|| find_child_box(body, 28, b"esds"));
+        if let Some(esds) = esds {
+            if let Some(oti) = find_esds_object_type(esds) {
+                if matches!(oti, 0x69 | 0x6B) {
+                    codec = ".mp2".into();
+                }
+            }
+            if let Some((asc, asc_raw, asc_rate, asc_channels)) = parse_esds_audio_config(esds) {
                 audio_specific_config = asc;
-                // MP4 sample entries often say stereo even for a mono AAC stream.
-                if asc[0] >> 3 == 2 {
-                    channels = match (asc[1] >> 3) & 15 {
-                        n @ 1..=6 => u16::from(n),
-                        7 => 8,
-                        _ => channels,
-                    };
+                audio_specific_config_raw = asc_raw;
+                if asc_rate > 0 {
+                    sample_rate = asc_rate;
+                }
+                if asc_channels > 0 {
+                    channels = asc_channels;
                 }
             }
         }
@@ -1741,6 +1790,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         audio_specific_config,
+        audio_specific_config_raw,
         is_ac3,
         channels,
         sample_rate,
@@ -1763,7 +1813,7 @@ fn descriptor(data: &[u8], tag: u8) -> Option<&[u8]> {
     None
 }
 
-fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
+fn find_esds_decoder_config(esds: &[u8]) -> Option<&[u8]> {
     let body = esds.get(4..)?;
     let decoder = if body.first() == Some(&3) {
         let stream = descriptor(body, 3)?;
@@ -1782,12 +1832,101 @@ fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
     } else {
         body
     };
-    let specific = if decoder.first() == Some(&4) {
-        descriptor(decoder, 4)?.get(13..)?
+    if decoder.first() == Some(&4) {
+        descriptor(decoder, 4)
     } else {
-        decoder
+        Some(decoder)
+    }
+}
+
+fn find_esds_object_type(esds: &[u8]) -> Option<u8> {
+    let body = esds.get(4..)?;
+    let decoder = if body.first() == Some(&3) {
+        let stream = descriptor(body, 3)?;
+        let flags = *stream.get(2)?;
+        let mut pos = 3;
+        if flags & 0x80 != 0 {
+            pos += 2;
+        }
+        if flags & 0x40 != 0 {
+            pos += 1 + usize::from(*stream.get(pos)?);
+        }
+        if flags & 0x20 != 0 {
+            pos += 2;
+        }
+        stream.get(pos..)?
+    } else {
+        body
     };
-    descriptor(specific, 5)?.get(..2)?.try_into().ok()
+    if decoder.first() == Some(&4) {
+        descriptor(decoder, 4)?.first().copied()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn find_audio_specific_config(esds: &[u8]) -> Option<[u8; 2]> {
+    parse_esds_audio_config(esds).map(|(asc, _, _, _)| asc)
+}
+
+fn parse_esds_audio_config(esds: &[u8]) -> Option<([u8; 2], Vec<u8>, u32, u16)> {
+    const AAC_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    fn read_bits(bytes: &[u8], bit: &mut usize, count: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..count {
+            let b = *bytes.get(*bit >> 3)?;
+            v = (v << 1) | u32::from((b >> (7 - (*bit & 7))) & 1);
+            *bit += 1;
+        }
+        Some(v)
+    }
+
+    let dec = find_esds_decoder_config(esds)?;
+    let specific = if dec.len() >= 13 && dec.get(13).is_some_and(|&t| t == 5) {
+        &dec[13..]
+    } else {
+        dec
+    };
+    let dsi = descriptor(specific, 5)?;
+    let raw_asc: [u8; 2] = dsi.get(..2)?.try_into().ok()?;
+
+    let mut bit = 0usize;
+    let mut aot = read_bits(dsi, &mut bit, 5)?;
+    if aot == 31 {
+        aot = 32 + read_bits(dsi, &mut bit, 6)?;
+    }
+    let freq_idx = read_bits(dsi, &mut bit, 4)?;
+    let rate = if freq_idx == 15 {
+        read_bits(dsi, &mut bit, 24)?
+    } else {
+        AAC_RATES.get(freq_idx as usize).copied().unwrap_or(0)
+    };
+    let ch_cfg = read_bits(dsi, &mut bit, 4)?;
+    let channels = match ch_cfg {
+        n @ 1..=6 => n as u16,
+        7 => 8,
+        _ => 0,
+    };
+    let asc = if aot == 2 && freq_idx == 15 && rate > 0 {
+        if let Some(idx) = AAC_RATES.iter().position(|&r| r == rate) {
+            let mapped_idx = idx as u8;
+            let ch_nibble = (ch_cfg as u8) & 0x0F;
+            [
+                (2u8 << 3) | ((mapped_idx >> 1) & 0x07),
+                ((mapped_idx & 1) << 7) | (ch_nibble << 3),
+            ]
+        } else {
+            raw_asc
+        }
+    } else {
+        // Preserve the true AudioSpecificConfig object type (never rewrite SBR AOT 5 or PS AOT 29 to AAC-LC).
+        raw_asc
+    };
+    Some((asc, dsi.to_vec(), rate, channels))
 }
 
 /// Blank ancillary padding in leading AAC fill elements without shifting any
@@ -1875,6 +2014,36 @@ mod tests {
         nested.extend_from_slice(&short[14..]);
         assert_eq!(find_audio_specific_config(&nested), Some([0x11, 0x88]));
         assert_eq!(find_audio_specific_config(&nested[..nested.len()-1]), None);
+    }
+
+    #[test]
+    fn parse_esds_preserves_sbr_and_ps_object_types_and_extension_bytes() {
+        fn wrap_dsi(dsi: &[u8]) -> Vec<u8> {
+            let mut dec = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, dsi.len() as u8];
+            dec.extend_from_slice(dsi);
+            let mut es = vec![0, 1, 0, 4, dec.len() as u8];
+            es.extend_from_slice(&dec);
+            let mut body = vec![0, 0, 0, 0, 3, es.len() as u8];
+            body.extend_from_slice(&es);
+            body
+        }
+        // AOT 5 (SBR) must NOT be rewritten to AOT 2.
+        let sbr_esds = wrap_dsi(&[0x2b, 0x92, 0x08, 0x00]);
+        let (asc, raw, _, _) = parse_esds_audio_config(&sbr_esds).expect("parse AOT 5");
+        assert_eq!(asc[0] >> 3, 5);
+        assert_eq!(raw, vec![0x2b, 0x92, 0x08, 0x00]);
+
+        // AOT 29 (PS) must NOT be rewritten to AOT 2.
+        let ps_esds = wrap_dsi(&[0xeb, 0x8a, 0x08, 0x00]);
+        let (asc, raw, _, _) = parse_esds_audio_config(&ps_esds).expect("parse AOT 29");
+        assert_eq!(asc[0] >> 3, 29);
+        assert_eq!(raw, vec![0xeb, 0x8a, 0x08, 0x00]);
+
+        // Explicit backward-compatible SBR extension bytes must be retained verbatim.
+        let bc_esds = wrap_dsi(&[0x13, 0x90, 0x56, 0xe5, 0xa0]);
+        let (asc, raw, _, _) = parse_esds_audio_config(&bc_esds).expect("parse backcompat");
+        assert_eq!(asc, [0x13, 0x90]);
+        assert_eq!(raw, vec![0x13, 0x90, 0x56, 0xe5, 0xa0]);
     }
 
     #[test]

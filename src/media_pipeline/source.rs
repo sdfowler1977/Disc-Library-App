@@ -67,6 +67,7 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const AUDIO_MP2: u32 = 0x0000_0050;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
 
@@ -106,6 +107,7 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_VC1 => "vc1",
         VIDEO_CINEPAK => "cvid",
         VIDEO_INDEO => "iv32",
+        AUDIO_MP2 => "mp2",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
         _ => "",
@@ -136,8 +138,16 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     if super::transport::packet_layout(&bytes).is_some() {
         return Ok(SourceKind::TransportStream);
     }
-    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        return Ok(SourceKind::Mp4);
+    if bytes.len() >= 8
+        && matches!(
+            &bytes[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"
+        )
+    {
+        let first_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if first_size == 1 || first_size >= 8 || (&bytes[4..8] == b"mdat" && first_size == 0) {
+            return Ok(SourceKind::Mp4);
+        }
     }
     if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Ok(SourceKind::Matroska);
@@ -176,25 +186,92 @@ pub fn detect(path: &Path) -> R<SourceKind> {
 pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
     use super::transport::{demux, Codec};
     let tracks = demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    let video = tracks.iter().find(|track| track.codec == Codec::Video)
-        .ok_or("Transport stream has no MPEG-2 picture track")?;
-    let sequence = super::mpeg2::find_sequence_header(&video.bytes)
-        .ok_or("Transport stream has no MPEG-2 sequence header")?;
-    let count = tracks.iter().filter(|track| track.codec != Codec::Video).count();
-    let audio = tracks.iter().filter(|track| track.codec != Codec::Video)
+    let is_video = |codec: Codec| matches!(codec, Codec::Video | Codec::H264);
+    let count = tracks.iter().filter(|track| !is_video(track.codec)).count();
+    let audio = tracks
+        .iter()
+        .filter(|track| !is_video(track.codec))
         .min_by_key(|track| !track.language.eq_ignore_ascii_case(b"eng"));
-    let info = Info {
-        size: (sequence.width as u32, sequence.height as u32),
-        fps: (sequence.frame_rate_num, sequence.frame_rate_den),
-        video: VIDEO_MPEG2,
-        audio: match audio.map(|track| track.codec) {
-            Some(Codec::Ac3) => AUDIO_AC3,
-            Some(Codec::Aac) => AUDIO_AAC,
-            _ => 0,
-        },
-        ..Info::default()
+    let audio_code = match audio.map(|track| track.codec) {
+        Some(Codec::Ac3) => AUDIO_AC3,
+        Some(Codec::Aac) => AUDIO_AAC,
+        Some(Codec::MpegAudio) => AUDIO_MP2,
+        _ => 0,
     };
-    Ok((info, count as u64))
+    if let Some(video) = tracks.iter().find(|track| track.codec == Codec::Video) {
+        let sequence = super::mpeg2::find_sequence_header(&video.bytes)
+            .ok_or("Transport stream has no MPEG-2 sequence header")?;
+        let video_code = if super::legacy::has_sequence_extension(&video.bytes) {
+            VIDEO_MPEG2
+        } else {
+            VIDEO_MPEG1
+        };
+        let info = Info {
+            size: (sequence.width as u32, sequence.height as u32),
+            fps: (sequence.frame_rate_num, sequence.frame_rate_den),
+            video: video_code,
+            audio: audio_code,
+            ..Info::default()
+        };
+        Ok((info, count as u64))
+    } else if let Some(video) = tracks.iter().find(|track| track.codec == Codec::H264) {
+        let (width, height) = probe_annexb_h264_size(&video.bytes).unwrap_or((0, 0));
+        let info = Info {
+            size: (width, height),
+            fps: (25, 1),
+            video: VIDEO_H264,
+            audio: audio_code,
+            ..Info::default()
+        };
+        Ok((info, count as u64))
+    } else if count > 0 {
+        let info = Info {
+            size: (0, 0),
+            fps: (25, 1),
+            video: 0,
+            audio: audio_code,
+            ..Info::default()
+        };
+        Ok((info, count as u64))
+    } else {
+        Err("Transport stream has no media tracks".into())
+    }
+}
+
+fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        let start_len = if bytes[i..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if bytes[i..].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + start_len;
+        let mut nal_end = bytes.len();
+        let mut j = nal_start;
+        while j + 3 < bytes.len() {
+            if bytes[j..].starts_with(&[0, 0, 0, 1]) || bytes[j..].starts_with(&[0, 0, 1]) {
+                nal_end = j;
+                break;
+            }
+            j += 1;
+        }
+        let nal = &bytes[nal_start..nal_end];
+        if !nal.is_empty() && (nal[0] & 0x1F) == 7 && nal.len() >= 4 {
+            let mut avcc = vec![1, nal[1], nal[2], nal[3], 0xFF, 0xE1];
+            avcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            avcc.extend_from_slice(nal);
+            avcc.push(0);
+            if let Ok(dec) = super::h264::BaselineH264Decoder::from_avcc(&avcc) {
+                return Some((dec.width() as u32, dec.height() as u32));
+            }
+        }
+        i = nal_end;
+    }
+    None
 }
 
 /// Read what the pipeline needs to know about a source.
@@ -223,7 +300,10 @@ pub fn probe(path: &Path) -> R<Info> {
 fn probe_mp4(path: &Path) -> R<Info> {
     let tracks = super::mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
-    let audio = tracks.iter().find(|t| !t.is_video());
+    let audio = tracks
+        .iter()
+        .find(|t| t.handler == *b"soun")
+        .or_else(|| tracks.iter().find(|t| !t.is_video()));
     let (width, height) = video
         .map(|t| (t.width, t.height))
         .unwrap_or((0, 0));
@@ -236,13 +316,25 @@ fn probe_mp4(path: &Path) -> R<Info> {
             }
         })
         .unwrap_or((25, 1));
-    let ticks = video
-        .map(|t| {
+    let ticks = if let Some(t) = video {
+        let seconds = if t.duration_ticks > 0 && t.timescale > 0 {
+            t.duration_ticks as f64 / f64::from(t.timescale)
+        } else {
             let frames = t.sizes.len() as u64;
-            let seconds = frames as f64 * f64::from(t.sample_delta.max(1)) / f64::from(t.timescale.max(1));
-            (seconds * 10_000_000.0) as u64
-        })
-        .unwrap_or(0);
+            frames as f64 * f64::from(t.sample_delta.max(1)) / f64::from(t.timescale.max(1))
+        };
+        (seconds * 10_000_000.0) as u64
+    } else if let Some(t) = audio {
+        let seconds = if t.duration_ticks > 0 && t.timescale > 0 {
+            t.duration_ticks as f64 / f64::from(t.timescale)
+        } else {
+            let frames = t.sizes.len() as u64;
+            frames as f64 * f64::from(t.sample_delta.max(1)) / f64::from(t.timescale.max(1))
+        };
+        (seconds * 10_000_000.0) as u64
+    } else {
+        0
+    };
     Ok(Info {
         size: (width, height),
         par: (1, 1),
@@ -253,6 +345,8 @@ fn probe_mp4(path: &Path) -> R<Info> {
             .map(|t| {
                 if t.is_ac3 {
                     AUDIO_AC3
+                } else if matches!(t.codec.as_str(), ".mp2" | ".mp3") {
+                    AUDIO_MP2
                 } else {
                     AUDIO_AAC
                 }
@@ -264,7 +358,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
 /// Read the geometry and frame rate of a program stream.
 fn probe_program_stream(path: &Path) -> R<Info> {
     let info = super::ps::PsDemuxer::probe(path)?;
-    if !info.has_video {
+    if !info.has_video && !info.has_ac3 && !info.has_mp2 {
         return Err("The program stream has no video".into());
     }
     let fps = if info.fps.0 == 0 {
@@ -273,13 +367,24 @@ fn probe_program_stream(path: &Path) -> R<Info> {
         info.fps
     };
     let ticks = super::ps::duration_ticks(path)?;
+    let audio = if info.has_ac3 {
+        AUDIO_AC3
+    } else if info.has_mp2 {
+        AUDIO_MP2
+    } else {
+        0
+    };
     Ok(Info {
-        size: (info.width, info.height),
+        size: if info.has_video {
+            (info.width, info.height)
+        } else {
+            (0, 0)
+        },
         par: (1, 1),
         fps,
         ticks,
-        video: VIDEO_MPEG2,
-        audio: if info.has_ac3 { AUDIO_AC3 } else { 0 },
+        video: if info.has_video { VIDEO_MPEG2 } else { 0 },
+        audio,
     })
 }
 

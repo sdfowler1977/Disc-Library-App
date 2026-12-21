@@ -249,6 +249,9 @@ fn copy_spans(x: &Value, spans: &[Value]) -> Result<Option<Value>, String> {
     let mut audio = Vec::new();
     for sound in tracks.iter().filter(|t| t.handler == *b"soun") {
         if !matches!(sound.codec.as_str(), "mp4a" | "ac-3")
+            || (sound.codec == "mp4a"
+                && crate::media_pipeline::aac_lc::validate_aac_lc_config(sound.aac_config())
+                    .is_err())
             || sound.sample_delta == 0
             || sound.timescale == 0
             || sound

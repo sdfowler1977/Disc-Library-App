@@ -139,6 +139,13 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
     if video.codec != "avc1" {
         return Err("The encoded file does not hold H.264 video".into());
     }
+    if !request.replace_sound {
+        for track in tracks.iter().filter(|t| !t.is_video()) {
+            if track.codec == "mp4a" {
+                super::aac_lc::validate_aac_lc_config(track.aac_config())?;
+            }
+        }
+    }
     let fps = if video.sample_delta == 0 {
         25
     } else {
@@ -261,6 +268,11 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
         return Err("The part does not hold H.264 video".into());
     }
     let sound = tracks.iter().find(|t| !t.is_video());
+    if let Some(track) = sound {
+        if track.codec == "mp4a" {
+            super::aac_lc::validate_aac_lc_config(track.aac_config())?;
+        }
+    }
     let fps = if video.sample_delta == 0 {
         25
     } else {

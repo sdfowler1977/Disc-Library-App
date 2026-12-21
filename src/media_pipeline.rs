@@ -11,8 +11,7 @@
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
 pub mod aac;
-mod aac_lc;
-pub(crate) use aac_lc::decode_audio;
+pub mod aac_lc;
 pub mod ac3;
 pub mod analysis;
 pub mod cleanup;
@@ -25,6 +24,7 @@ mod h264_cabac;
 mod h264_deblock;
 pub mod legacy;
 pub mod metadata;
+pub mod mp2;
 pub mod mp4;
 pub mod mpeg2;
 pub mod mux;
@@ -441,7 +441,7 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if video.codec != "avc1" {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The file does not hold H.264 video".into());
     }
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -747,15 +747,46 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
-    let audio_track = if stream_info.has_ac3 {
-        Some(writer.add_audio(AudioTrackSpec::ac3(
+    let (audio_track, mut mp2_transcode) = if stream_info.has_ac3 {
+        (
+            Some(writer.add_audio(AudioTrackSpec::ac3(
+                "English",
+                *b"eng",
+                stream_info.sample_rate.max(1),
+                stream_info.channels.max(1),
+            ))),
+            None,
+        )
+    } else if stream_info.has_mp2 {
+        let out_channels = if stream_info.channels == 1 { 1 } else { 2 };
+        let out_rate = if matches!(
+            stream_info.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            stream_info.sample_rate
+        } else {
+            48_000
+        };
+        let aac_enc = aac::AacEncoder::new(out_rate, out_channels, 192);
+        let track_idx = writer.add_audio(AudioTrackSpec::aac(
             "English",
             *b"eng",
-            stream_info.sample_rate.max(1),
-            stream_info.channels.max(1),
-        )))
+            aac_enc.sample_rate,
+            aac_enc.channels,
+            aac_enc.audio_specific_config(),
+        ));
+        (
+            Some(track_idx),
+            Some((
+                mp2::Mp2Decoder::new(),
+                aac::AacPcmStream::new(aac_enc),
+                out_rate,
+                usize::from(out_channels),
+                Vec::<f32>::new(),
+            )),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let mut reader = Mpeg2Reader::new();
@@ -818,18 +849,64 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
                     continue;
                 };
                 audio_pending.extend_from_slice(&chunk.data);
-                let split = ac3::split_syncframes(&audio_pending);
-                for frame in &split.frames {
-                    writer.set_audio_frame_samples(track, 1536);
-                    writer.write_audio_sample(track, frame)?;
-                    if let Some(file) = audio_file.as_mut() {
-                        use std::io::Write;
-                        file.write_all(frame)
-                            .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                    mp2_transcode.as_mut()
+                {
+                    let split = mp2::split_syncframes(&audio_pending);
+                    for frame in &split.frames {
+                        if let Some(file) = audio_file.as_mut() {
+                            use std::io::Write;
+                            file.write_all(frame)
+                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                        }
+                        pcm_buf.clear();
+                        let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                        let in_ch = usize::from(info.channels).max(1);
+                        let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                        for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                            if in_ch == *out_ch {
+                                for &s in sample_frame {
+                                    pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                                }
+                            } else if in_ch == 1 && *out_ch == 2 {
+                                let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                pcm_i16.push(v);
+                                pcm_i16.push(v);
+                            } else {
+                                let avg = sample_frame.iter().copied().sum::<f32>() / in_ch as f32;
+                                pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                            }
+                        }
+                        if info.sample_rate != *out_rate {
+                            pcm_i16 = aac::resample_pcm_i16(
+                                &pcm_i16,
+                                *out_ch,
+                                info.sample_rate,
+                                *out_rate,
+                            );
+                        }
+                        for encoded in aac_stream.push(&pcm_i16) {
+                            writer.set_audio_frame_samples(track, encoded.samples_per_channel);
+                            writer.write_audio_sample(track, &encoded.data)?;
+                        }
                     }
-                }
-                if split.consumed > 0 {
-                    audio_pending.drain(..split.consumed);
+                    if split.consumed > 0 {
+                        audio_pending.drain(..split.consumed);
+                    }
+                } else {
+                    let split = ac3::split_syncframes(&audio_pending);
+                    for frame in &split.frames {
+                        writer.set_audio_frame_samples(track, 1536);
+                        writer.write_audio_sample(track, frame)?;
+                        if let Some(file) = audio_file.as_mut() {
+                            use std::io::Write;
+                            file.write_all(frame)
+                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                        }
+                    }
+                    if split.consumed > 0 {
+                        audio_pending.drain(..split.consumed);
+                    }
                 }
             }
         }
@@ -869,13 +946,73 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         }
     }
 
+    if let (Some(track), Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf))) =
+        (audio_track, mp2_transcode.as_mut())
+    {
+        while let Some(pos) = (0..audio_pending.len().saturating_sub(3))
+            .find(|&p| mp2::parse_frame_header(&audio_pending[p..]).is_some())
+        {
+            let Some(info_hdr) = mp2::parse_frame_header(&audio_pending[pos..]) else {
+                break;
+            };
+            if pos + info_hdr.frame_bytes > audio_pending.len() {
+                break;
+            }
+            let frame = &audio_pending[pos..pos + info_hdr.frame_bytes];
+            if let Some(file) = audio_file.as_mut() {
+                use std::io::Write;
+                file.write_all(frame)
+                    .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+            }
+            pcm_buf.clear();
+            if let Ok(info) = mp2_dec.decode_frame(frame, pcm_buf) {
+                let in_ch = usize::from(info.channels).max(1);
+                let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                    if in_ch == *out_ch {
+                        for &s in sample_frame {
+                            pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        }
+                    } else if in_ch == 1 && *out_ch == 2 {
+                        let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        pcm_i16.push(v);
+                        pcm_i16.push(v);
+                    } else {
+                        let avg = sample_frame.iter().copied().sum::<f32>() / in_ch as f32;
+                        pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                    }
+                }
+                if info.sample_rate != *out_rate {
+                    pcm_i16 =
+                        aac::resample_pcm_i16(&pcm_i16, *out_ch, info.sample_rate, *out_rate);
+                }
+                for encoded in aac_stream.push(&pcm_i16) {
+                    writer.set_audio_frame_samples(track, encoded.samples_per_channel);
+                    writer.write_audio_sample(track, &encoded.data)?;
+                }
+            }
+            audio_pending.drain(..pos + info_hdr.frame_bytes);
+        }
+        for encoded in aac_stream.finish() {
+            writer.set_audio_frame_samples(track, encoded.samples_per_channel);
+            writer.write_audio_sample(track, &encoded.data)?;
+        }
+    }
+
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
     writer.finish()?;
     request.progress(1.0)?;
+    let audio_label = if stream_info.has_ac3 {
+        "H.264 / AC-3"
+    } else if stream_info.has_mp2 {
+        "H.264 / AAC"
+    } else {
+        "H.264"
+    };
     Ok(format!(
-        "{width} × {height}   ·   H.264 / AC-3   ·   {} pictures",
+        "{width} × {height}   ·   {audio_label}   ·   {} pictures",
         pictures_written
     ))
 }
@@ -999,8 +1136,14 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         .iter()
         .find(|t| t.is_video())
         .ok_or("The movie has no video track")?;
-    if video.codec != "avc1" {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The movie does not hold H.264 video".into());
+    }
+    let sound = tracks.iter().find(|t| t.handler == *b"soun");
+    if let Some(track) = sound {
+        if track.codec == "mp4a" {
+            aac_lc::validate_aac_lc_config(track.aac_config())?;
+        }
     }
     let fps = frame_rate((
         video.timescale.max(1),
@@ -1026,7 +1169,7 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let sound = tracks.iter().find(|t| t.handler == *b"soun");
+    let mut mp2_aac_encoder = None;
     let audio_track = sound.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
@@ -1035,6 +1178,20 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
+        } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+            let out_ch = if track.channels == 1 { 1 } else { 2 };
+            let out_rate = if matches!(
+                track.sample_rate,
+                32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+            ) {
+                track.sample_rate
+            } else {
+                48_000
+            };
+            let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
+            let asc = enc.audio_specific_config();
+            mp2_aac_encoder = Some(enc);
+            AudioTrackSpec::aac("Stereo", *b"eng", out_rate, out_ch, asc)
         } else {
             AudioTrackSpec::aac(
                 "Stereo",
@@ -1046,15 +1203,14 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         };
         writer.add_audio(spec)
     });
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
-    for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    let cleanup = request.cleanup;
+    let resampler = request.resampler;
+    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -1065,8 +1221,8 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
             scaled_height as usize,
             pad,
             &topology,
-            &request.cleanup,
-            request.resampler,
+            &cleanup,
+            resampler,
             &mut state,
         )?;
         let keyframe = index % 48 == 0;
@@ -1076,20 +1232,61 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
         request.progress(index as f32 / total)?;
-    }
+        Ok(true)
+    })?;
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
     if let (Some(track_index), Some(track)) = (audio_track, sound) {
-        let samples_per_frame = if track.is_ac3 {
-            1536
+        if let Some(aac_enc) = mp2_aac_encoder {
+            let mut bytes = Vec::new();
+            for index in 0..track.sizes.len() {
+                bytes.extend(mp4::read_sample(&mut file, track, index)?);
+            }
+            let decoded = mp2::decode_pcm(&bytes)?;
+            let out_ch = usize::from(aac_enc.channels).max(1);
+            let mut pcm_i16 = Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * out_ch);
+            for sample_frame in decoded.samples.chunks_exact(decoded.channels.max(1)) {
+                if decoded.channels == out_ch {
+                    for &s in sample_frame {
+                        pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                    }
+                } else if decoded.channels == 1 && out_ch == 2 {
+                    let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    pcm_i16.push(v);
+                    pcm_i16.push(v);
+                } else {
+                    let avg = sample_frame.iter().copied().sum::<f32>() / decoded.channels as f32;
+                    pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                }
+            }
+            if decoded.sample_rate != aac_enc.sample_rate {
+                pcm_i16 = aac::resample_pcm_i16(
+                    &pcm_i16,
+                    out_ch,
+                    decoded.sample_rate,
+                    aac_enc.sample_rate,
+                );
+            }
+            let frame_len = 1024 * out_ch;
+            if pcm_i16.len() % frame_len != 0 {
+                pcm_i16.resize(pcm_i16.len().div_ceil(frame_len) * frame_len, 0);
+            }
+            for sample in aac_enc.encode_pcm(&pcm_i16, 0) {
+                writer.set_audio_frame_samples(track_index, sample.samples_per_channel);
+                writer.write_audio_sample(track_index, &sample.data)?;
+            }
         } else {
-            track.sample_delta.max(1)
-        };
-        for index in 0..track.sizes.len() {
-            let sample = mp4::read_sample(&mut file, track, index)?;
-            writer.set_audio_frame_samples(track_index, samples_per_frame);
-            writer.write_audio_sample(track_index, &sample)?;
+            let samples_per_frame = if track.is_ac3 {
+                1536
+            } else {
+                track.sample_delta.max(1)
+            };
+            for index in 0..track.sizes.len() {
+                let sample = mp4::read_sample(&mut file, track, index)?;
+                writer.set_audio_frame_samples(track_index, samples_per_frame);
+                writer.write_audio_sample(track_index, &sample)?;
+            }
         }
     }
     writer.finish()?;
@@ -1110,6 +1307,11 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
     let audio = tracks.iter().find(|t| !t.is_video());
+    if let Some(track) = audio {
+        if track.codec == "mp4a" {
+            aac_lc::validate_aac_lc_config(track.aac_config())?;
+        }
+    }
     let fps = if video.sample_delta == 0 {
         25
     } else {
@@ -1192,17 +1394,16 @@ pub fn preview_stream(
 ) -> R<()> {
     if matches!(source::detect(source)?, SourceKind::Mp4) {
         let tracks = mp4::read_tracks(source)?;
-        let video = tracks.iter().find(|t| t.is_video() && t.codec == "avc1")
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
             .ok_or("Preview requires an AVC picture track")?;
         if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
             return Err("The movie has no timed pictures".into());
         }
-        let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-        for index in 0..video.sizes.len() {
-            let sample = mp4::read_sample(&mut file, video, index)?;
-            let picture = decoder.decode_avcc_sample(&sample)?;
+        analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)
@@ -1212,14 +1413,11 @@ pub fn preview_stream(
                     picture.width, picture.height, w, h,
                 )
             };
-            let ticks = index as i128 * i128::from(video.sample_delta)
-                + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            let ticks = index as i128 * i128::from(video.sample_delta);
             let ms = i64::try_from(ticks * 1000 / i128::from(video.timescale))
                 .map_err(|_| "Picture time exceeds the preview clock")?;
-            if !frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms) {
-                break;
-            }
-        }
+            Ok(frame(to_rgba(&y, &u, &v, w, h), (w as u32, h as u32), ms))
+        })?;
         return Ok(());
     }
     let es = read_video(source)?;

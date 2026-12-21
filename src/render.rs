@@ -32,17 +32,40 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
             .ok_or("source has no audio track")?;
         let mut file = File::open(source).map_err(|e| e.to_string())?;
         if track.codec == "mp4a" {
+            let (rate, channels) =
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
             let mut samples = Vec::with_capacity(track.sizes.len());
             for index in 0..track.sizes.len() {
                 samples.push(crate::media_pipeline::mp4::read_sample(
                     &mut file, track, index,
                 )?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(track.channels))?;
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &samples,
+                usize::from(channels),
+                rate,
+            )?;
             let mut sound = crate::audio_mastering::Soundtrack::new(
-                track.sample_rate,
-                usize::from(track.channels),
+                rate,
+                usize::from(channels),
                 pcm,
+            );
+            sound.language = track.language;
+            sound.name = track.name.clone();
+            return Ok(sound);
+        }
+        if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+            let mut bytes = Vec::new();
+            for index in 0..track.sizes.len() {
+                bytes.extend(crate::media_pipeline::mp4::read_sample(
+                    &mut file, track, index,
+                )?);
+            }
+            let decoded = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+            let mut sound = crate::audio_mastering::Soundtrack::new(
+                decoded.sample_rate,
+                decoded.channels,
+                decoded.samples,
             );
             sound.language = track.language;
             sound.name = track.name.clone();
