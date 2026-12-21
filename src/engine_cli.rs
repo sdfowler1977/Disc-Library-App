@@ -1212,7 +1212,8 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         &pictures,
         &settings,
         report,
-    );
+    )
+    .with_audio(&crate::scene_qc::clipping_of(path), &settings);
     Ok(json!({
         "source": path.display().to_string(),
         "label": facts.label,
@@ -1228,6 +1229,7 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
             .iter()
             .map(crate::scene_qc::Finding::to_value)
             .collect::<Vec<_>>(),
+        "clipping": facts.clipping.to_value(),
         "scene_starts": facts.scene_starts,
         "title_cards": facts
             .title_cards
@@ -3627,6 +3629,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "scene_chapters" => crate::scene_chapters::operation(&x),
+        "scene_qc" => crate::scene_qc::operation(&x),
+        "subtitles_chapters" => crate::subtitles_chapters::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

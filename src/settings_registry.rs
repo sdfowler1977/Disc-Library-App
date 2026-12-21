@@ -2444,6 +2444,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"shape":"equal_power"}"#,
     ),
     (
+        "scene_chapters",
+        "Scene cut detection and the chapter list of a recording (source, frames, output)",
+        r#"{"frames":600}"#,
+    ),
+    (
+        "scene_qc",
+        "Scene picture and sound quality control (source, frames, reference)",
+        r#"{"frames":600}"#,
+    ),
+    (
+        "subtitles_chapters",
+        "Subtitle and chapter surfaces (action subtitles, render, chapters or closed_captions, source, format, output)",
+        r#"{"format":"srt"}"#,
+    ),
+    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,

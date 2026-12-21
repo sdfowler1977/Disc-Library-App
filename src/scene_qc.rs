@@ -21,6 +21,7 @@
 use crate::ai_providers;
 use crate::autopilot::{Advisor, AiRouter, DecisionSource, Receipt, VerifiedProposal};
 use crate::disc::R;
+use crate::media_pipeline::ac3::FRAME_SAMPLES;
 use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::quality::{measure_sequence, SceneFrame};
@@ -192,6 +193,16 @@ pub struct Settings {
     /// unit is smaller than the product's own group of pictures so that a
     /// re-encode stays targeted at the frames that sit below the floor.
     pub micro_gop_frames: u32,
+    /// The sample magnitude at or above which a decoded sample counts as
+    /// driven to the ceiling. Full scale of a signed sixteen bit sample is
+    /// 32767, so a sample at that magnitude has no headroom left.
+    pub clip_ceiling: i32,
+    /// The share of a decoded frame's samples that must sit at the ceiling
+    /// before the frame counts as clipped.
+    pub clip_percent: u32,
+    /// The decoded frames in a row that must clip before the clipping is
+    /// reported rather than counted as a single over.
+    pub clip_frames: u32,
 }
 
 impl Default for Settings {
@@ -219,6 +230,9 @@ impl Default for Settings {
             title_frames: 3,
             title_edge_pixels: 64,
             micro_gop_frames: 8,
+            clip_ceiling: CLIP_CEILING,
+            clip_percent: 1,
+            clip_frames: 2,
         }
     }
 }
@@ -948,17 +962,20 @@ pub enum Defect {
     ColorBanding,
     /// Black borders around the picture content.
     CropBounds,
+    /// Sound that was driven past full scale and held at the ceiling.
+    Clipping,
 }
 
 impl Defect {
     /// Every kind of defect, in a fixed order, so reports are stable.
-    pub const ALL: [Defect; 6] = [
+    pub const ALL: [Defect; 7] = [
         Self::BlackFrames,
         Self::FrozenFrames,
         Self::Combing,
         Self::Macroblocking,
         Self::ColorBanding,
         Self::CropBounds,
+        Self::Clipping,
     ];
 
     /// The name the product uses for the defect.
@@ -970,6 +987,7 @@ impl Defect {
             Self::Macroblocking => "macroblocking",
             Self::ColorBanding => "color-banding",
             Self::CropBounds => "crop-bounds",
+            Self::Clipping => "clipping",
         }
     }
 
@@ -983,6 +1001,7 @@ impl Defect {
             "macroblocking" | "blocking" | "blocks" => Self::Macroblocking,
             "color-banding" | "banding" => Self::ColorBanding,
             "crop-bounds" | "crop" | "borders" => Self::CropBounds,
+            "clipping" | "clip" | "over" => Self::Clipping,
             _ => return None,
         })
     }
@@ -1019,6 +1038,13 @@ pub enum Finding {
         content_width: u32,
         content_height: u32,
     },
+    /// A run of decoded frames whose sound reached the ceiling.
+    AudioClipping {
+        run: Run,
+        peak: i32,
+        clipped: u64,
+        samples: u64,
+    },
 }
 
 impl Finding {
@@ -1031,6 +1057,7 @@ impl Finding {
             Self::Macroblocking { .. } => Defect::Macroblocking,
             Self::ColorBanding { .. } => Defect::ColorBanding,
             Self::CropBounds { .. } => Defect::CropBounds,
+            Self::AudioClipping { .. } => Defect::Clipping,
         }
     }
 
@@ -1041,7 +1068,8 @@ impl Finding {
             | Self::FrozenFrames { run, .. }
             | Self::Combing { run, .. }
             | Self::Macroblocking { run, .. }
-            | Self::ColorBanding { run, .. } => Some(*run),
+            | Self::ColorBanding { run, .. }
+            | Self::AudioClipping { run, .. } => Some(*run),
             Self::CropBounds { .. } => None,
         }
     }
@@ -1092,6 +1120,16 @@ impl Finding {
                 borders.bottom,
                 borders.left,
                 borders.right
+            ),
+            Self::AudioClipping {
+                run,
+                peak,
+                clipped,
+                samples,
+            } => format!(
+                "The sound from decoded frame {} to {} is driven to the ceiling: the peak holds at {peak} and {clipped} of {samples} samples sit at full scale.",
+                run.first,
+                run.last(),
             ),
         })
     }
@@ -1154,6 +1192,19 @@ impl Finding {
                 "kind": borders.kind().name(),
                 "content_width": content_width,
                 "content_height": content_height,
+            }),
+            Self::AudioClipping {
+                run,
+                peak,
+                clipped,
+                samples,
+            } => json!({
+                "defect": self.defect().name(),
+                "first": run.first,
+                "frames": run.frames,
+                "peak": peak,
+                "clipped": clipped,
+                "samples": samples,
             }),
         };
         value["receipt"] = json!(self.receipt().line());
@@ -1219,6 +1270,7 @@ fn describe_defect(defect: Defect, found: &[&Finding]) -> String {
         Defect::Macroblocking => format!("block edges over {pictures} pictures"),
         Defect::ColorBanding => format!("bands over {pictures} pictures"),
         Defect::CropBounds => "borders around the content".to_owned(),
+        Defect::Clipping => format!("clipping over {pictures} decoded frames"),
     }
 }
 
@@ -1666,6 +1718,257 @@ fn plan_segments(
     segments
 }
 
+// ---------------------------------------------------------------------------
+// clipping
+// ---------------------------------------------------------------------------
+
+/// One decoded frame of sound and what it did at the ceiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipFrame {
+    /// The decoded frame this measures, counting from the first.
+    pub frame: u32,
+    /// The largest magnitude any sample of the frame reaches.
+    pub peak: i32,
+    /// How many samples of the frame sit at or above the ceiling.
+    pub clipped: u64,
+    /// How many samples the frame holds across every channel.
+    pub samples: u64,
+}
+
+impl ClipFrame {
+    /// The share of the frame's samples that sit at the ceiling, in percent.
+    pub fn clipped_percent(&self) -> u32 {
+        round_div(self.clipped.saturating_mul(100), self.samples)
+    }
+}
+
+/// The clipping measurement of one soundtrack.
+///
+/// The measurement runs on the samples the pipeline's own decoder produces, so
+/// it says what the delivered sound actually did at full scale rather than
+/// what a level meter was asked to estimate.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipMeasurement {
+    /// How many channels the sound carries.
+    pub channels: usize,
+    /// The rate the sound was decoded at, in hertz.
+    pub sample_rate: u32,
+    /// How many samples the whole soundtrack holds across every channel.
+    pub samples: u64,
+    /// The largest magnitude any sample of the soundtrack reaches.
+    pub peak: i32,
+    /// How many samples of the whole soundtrack sit at or above the ceiling.
+    pub clipped: u64,
+    /// The per-frame measurement, one entry per decoded frame.
+    pub frames: Vec<ClipFrame>,
+    /// Why the sound could not be measured, when it could not.
+    pub note: Option<String>,
+}
+
+impl ClipMeasurement {
+    /// The headroom the soundtrack kept, in decibels below full scale.
+    ///
+    /// A soundtrack that reached the ceiling has no headroom left and reads
+    /// zero, because a sample cannot exceed full scale in a delivered file.
+    pub fn headroom_db(&self) -> f64 {
+        if self.peak <= 0 {
+            return f64::INFINITY;
+        }
+        let peak = f64::from(self.peak);
+        let ceiling = f64::from(CLIP_CEILING);
+        if peak >= ceiling {
+            return 0.0;
+        }
+        20.0 * (ceiling / peak).log10()
+    }
+
+    /// The measurement as JSON.
+    pub fn to_value(&self) -> Value {
+        json!({
+            "channels": self.channels,
+            "sample_rate": self.sample_rate,
+            "samples": self.samples,
+            "peak": self.peak,
+            "clipped": self.clipped,
+            "headroom_db": self.headroom_db(),
+            "frames": self.frames.iter().map(|frame| json!({
+                "frame": frame.frame,
+                "peak": frame.peak,
+                "clipped": frame.clipped,
+                "samples": frame.samples,
+                "clipped_percent": frame.clipped_percent(),
+            })).collect::<Vec<_>>(),
+            "note": self.note,
+        })
+    }
+}
+
+/// Measure how much of a soundtrack was driven to the ceiling.
+///
+/// The sound is measured one decoded frame at a time, a frame being the
+/// [`FRAME_SAMPLES`](crate::media_pipeline::ac3::FRAME_SAMPLES) samples the
+/// codec carries per channel. A sample counts as clipped at or above `ceiling`,
+/// which is the sample magnitude a delivered file holds at full scale.
+pub fn measure_clipping(planes: &[Vec<i16>], sample_rate: u32, ceiling: i32) -> ClipMeasurement {
+    let mut measurement = ClipMeasurement {
+        channels: planes.len(),
+        sample_rate,
+        ..Default::default()
+    };
+    if planes.is_empty() {
+        measurement.note = Some("The soundtrack carries no channels".to_owned());
+        return measurement;
+    }
+    let shortest = planes.iter().map(Vec::len).min().unwrap_or(0);
+    let per_frame = FRAME_SAMPLES;
+    if per_frame == 0 || shortest == 0 {
+        measurement.note = Some("The soundtrack carries no sound".to_owned());
+        return measurement;
+    }
+    let frames = shortest / per_frame;
+    for index in 0..frames {
+        let from = index * per_frame;
+        let to = from + per_frame;
+        let mut peak = 0i32;
+        let mut clipped = 0u64;
+        let mut samples = 0u64;
+        for plane in planes {
+            for &sample in &plane[from..to] {
+                let magnitude = i32::from(sample).abs();
+                peak = peak.max(magnitude);
+                samples += 1;
+                if magnitude >= ceiling {
+                    clipped += 1;
+                }
+            }
+        }
+        measurement.peak = measurement.peak.max(peak);
+        measurement.clipped += clipped;
+        measurement.samples += samples;
+        measurement.frames.push(ClipFrame {
+            frame: index as u32,
+            peak,
+            clipped,
+            samples,
+        });
+    }
+    if measurement.samples == 0 {
+        measurement.note = Some("The soundtrack is shorter than one frame".to_owned());
+    }
+    measurement
+}
+
+/// The magnitude a sample must reach to count as driven to the ceiling.
+///
+/// This is the ceiling of the signed sixteen bit sound the decoder hands over,
+/// so a sample at it has no headroom left whatever the level meter said.
+const CLIP_CEILING: i32 = 32767;
+
+/// The clipping findings a measurement raises.
+///
+/// Consecutive clipped frames group into one run, and a run is reported only
+/// when it holds at least `settings.clip_frames` frames, so a single over on
+/// one frame is counted rather than raised.
+pub fn clip_findings(clip: &ClipMeasurement, settings: &Settings) -> Vec<Finding> {
+    let flags: Vec<bool> = clip
+        .frames
+        .iter()
+        .map(|frame| frame.clipped_percent() >= settings.clip_percent)
+        .collect();
+    let mut findings = Vec::new();
+    for (first, frames) in group_runs(&flags) {
+        if frames < settings.clip_frames {
+            continue;
+        }
+        let last = (first + frames - 1) as usize;
+        let mut peak = 0i32;
+        let mut clipped = 0u64;
+        let mut samples = 0u64;
+        for frame in &clip.frames[first as usize..=last] {
+            peak = peak.max(frame.peak);
+            clipped += frame.clipped;
+            samples += frame.samples;
+        }
+        findings.push(Finding::AudioClipping {
+            run: Run { first, frames },
+            peak,
+            clipped,
+            samples,
+        });
+    }
+    findings
+}
+
+/// The decoded sound of a source.
+///
+/// The audio track is read through the pipeline's own demuxer and decoded with
+/// the pipeline's own decoder, so no external program is asked for anything. A
+/// source that carries no decoded audio yields an empty measurement with a note
+/// that says why, and the quality control then runs on the pictures alone.
+pub fn clipping_of(path: &Path) -> ClipMeasurement {
+    let stream = match audio_stream_of(path) {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            return ClipMeasurement {
+                note: Some("The source carries no decoded audio".to_owned()),
+                ..Default::default()
+            }
+        }
+        Err(fault) => {
+            return ClipMeasurement {
+                note: Some(fault),
+                ..Default::default()
+            }
+        }
+    };
+    match crate::media_pipeline::ac3::decode_pcm(&stream) {
+        Ok(pcm) => measure_clipping(&pcm.planes, pcm.sample_rate, Settings::default().clip_ceiling),
+        Err(fault) => ClipMeasurement {
+            note: Some(format!("The audio could not be decoded: {fault}")),
+            ..Default::default()
+        },
+    }
+}
+
+/// The audio elementary stream of a source, up to eight megabytes.
+fn audio_stream_of(path: &Path) -> R<Option<Vec<u8>>> {
+    match source::detect(path)? {
+        SourceKind::ProgramStream => {
+            let mut demuxer = PsDemuxer::open(path)?;
+            let mut audio = Vec::new();
+            while let Some(chunk) = demuxer.next_chunk()? {
+                if chunk.kind == EsKind::Audio {
+                    audio.extend_from_slice(&chunk.data);
+                    if audio.len() > 8 << 20 {
+                        break;
+                    }
+                }
+            }
+            Ok(if audio.is_empty() { None } else { Some(audio) })
+        }
+        SourceKind::Ac3Elementary => {
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+            let mut buffer = Vec::new();
+            let mut block = vec![0u8; 4 << 20];
+            loop {
+                let read = file
+                    .read(&mut block)
+                    .map_err(|e| format!("Cannot read the source: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&block[..read]);
+                if buffer.len() > 8 << 20 {
+                    break;
+                }
+            }
+            Ok(if buffer.is_empty() { None } else { Some(buffer) })
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The measured facts a review is asked about. They carry no local path.
 pub struct ReviewFacts {
     /// The name the review files under.
@@ -1684,6 +1987,8 @@ pub struct ReviewFacts {
     pub title_cards: Vec<TitleCard>,
     /// The borders the measurement found, when there are any.
     pub borders: Option<Borders>,
+    /// The clipping measurement of the soundtrack, when the source carries one.
+    pub clipping: ClipMeasurement,
 }
 
 impl ReviewFacts {
@@ -1713,7 +2018,19 @@ impl ReviewFacts {
             scene_starts: scene_starts(pictures, settings),
             title_cards: title_cards(pictures, settings),
             borders,
+            clipping: ClipMeasurement::default(),
         }
+    }
+
+    /// Fold the clipping measurement of the soundtrack into the facts.
+    ///
+    /// The picture findings stay as they are; the sound adds its own findings,
+    /// so a review of a source without decoded audio is unchanged and says so
+    /// through the measurement's note.
+    pub fn with_audio(mut self, clip: &ClipMeasurement, settings: &Settings) -> Self {
+        self.findings.extend(clip_findings(clip, settings));
+        self.clipping = clip.clone();
+        self
     }
 }
 
@@ -2972,6 +3289,233 @@ mod tests {
         assert_eq!(first.targets, 11);
         assert_eq!(first.segments, vec![Segment { start: 0, frames: 12 }]);
     }
+
+    // -- clipping -----------------------------------------------------------
+
+    /// One frame of sound holding `clipped` samples at the ceiling and the
+    /// rest of the frame below it. Two channels of one frame hold
+    /// `FRAME_SAMPLES * 2` samples.
+    fn clip_frame(frame: u32, peak: i32, clipped: u32) -> ClipFrame {
+        ClipFrame {
+            frame,
+            peak,
+            clipped: clipped as u64,
+            samples: (FRAME_SAMPLES * 2) as u64,
+        }
+    }
+
+    /// A measurement over the given per-frame ceilings.
+    fn clip_measurement(frames: Vec<ClipFrame>) -> ClipMeasurement {
+        let peak = frames.iter().map(|frame| frame.peak).max().unwrap_or(0);
+        let clipped = frames.iter().map(|frame| frame.clipped).sum();
+        let samples = frames.iter().map(|frame| frame.samples).sum();
+        ClipMeasurement {
+            channels: 2,
+            sample_rate: 48_000,
+            samples,
+            peak,
+            clipped,
+            frames,
+            note: None,
+        }
+    }
+
+    /// The number of samples of one frame that clear the product's own
+    /// one percent threshold.
+    const CLIPPED_ENOUGH: u32 = 64;
+
+    /// A soundtrack whose samples never reach the ceiling measures no clipping,
+    /// and the headroom it kept is the distance to the ceiling.
+    #[test]
+    fn a_soundtrack_that_never_reaches_the_ceiling_reports_no_clipping() {
+        let clip = clip_measurement((0..8).map(|frame| clip_frame(frame, 15_725, 0)).collect());
+        let findings = clip_findings(&clip, &Settings::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(clip.clipped, 0);
+        assert!(clip.headroom_db() > 6.0, "{}", clip.headroom_db());
+        assert_eq!(clip.to_value()["clipped"], json!(0));
+    }
+
+    /// A run of clipped frames is one finding, and the finding names the run.
+    #[test]
+    fn a_run_of_clipped_frames_is_one_finding() {
+        let mut frames: Vec<ClipFrame> =
+            (0..8).map(|frame| clip_frame(frame, 20_000, 0)).collect();
+        for frame in frames.iter_mut().take(4) {
+            frame.peak = 32_767;
+            frame.clipped = CLIPPED_ENOUGH as u64;
+        }
+        let clip = clip_measurement(frames);
+        let findings = clip_findings(&clip, &Settings::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let Finding::AudioClipping {
+            run,
+            peak,
+            clipped,
+            samples,
+        } = findings[0]
+        else {
+            panic!("the finding is a clipping finding");
+        };
+        assert_eq!(run, Run { first: 0, frames: 4 });
+        assert_eq!(peak, 32_767);
+        assert_eq!(clipped, 4 * CLIPPED_ENOUGH as u64);
+        assert_eq!(samples, 4 * (FRAME_SAMPLES * 2) as u64);
+        assert!(
+            findings[0].receipt().line().contains("full scale"),
+            "{}",
+            findings[0].receipt().line()
+        );
+        assert_eq!(findings[0].defect(), Defect::Clipping);
+        assert_eq!(findings[0].run(), Some(run));
+    }
+
+    /// Two clipped frames that are not consecutive are two findings, and one
+    /// clipped frame is below the product's own threshold and reported as none.
+    #[test]
+    fn separate_and_single_over_runs_are_not_one_finding() {
+        let mut frames: Vec<ClipFrame> =
+            (0..8).map(|frame| clip_frame(frame, 20_000, 0)).collect();
+        for index in [1usize, 3] {
+            frames[index].peak = 32_767;
+            frames[index].clipped = CLIPPED_ENOUGH as u64;
+        }
+        let clip = clip_measurement(frames);
+        let findings = clip_findings(&clip, &Settings::default());
+        assert!(findings.is_empty(), "{findings:?}");
+        // Lowering the run threshold to one frame reports both over runs.
+        let settings = Settings {
+            clip_frames: 1,
+            ..Settings::default()
+        };
+        let findings = clip_findings(&clip, &settings);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert_eq!(findings[0].run(), Some(Run { first: 1, frames: 1 }));
+        assert_eq!(findings[1].run(), Some(Run { first: 3, frames: 1 }));
+    }
+
+    /// A single clipped frame of a loud soundtrack is measured and counted even
+    /// while the findings hold none, and the headroom reads zero.
+    #[test]
+    fn the_measurement_counts_every_sample_at_the_ceiling() {
+        let mut planes = vec![vec![1_000i16; FRAME_SAMPLES * 3]; 2];
+        for (index, plane) in planes.iter_mut().enumerate() {
+            for sample in plane.iter_mut().take(CLIPPED_ENOUGH as usize / 2) {
+                *sample = if index == 0 { 32_767 } else { -32_767 };
+            }
+        }
+        let clip = measure_clipping(&planes, 48_000, Settings::default().clip_ceiling);
+        assert_eq!(clip.channels, 2);
+        assert_eq!(clip.sample_rate, 48_000);
+        assert_eq!(clip.peak, 32_767);
+        assert_eq!(clip.clipped, CLIPPED_ENOUGH as u64);
+        assert_eq!(clip.samples, (FRAME_SAMPLES * 3 * 2) as u64);
+        assert_eq!(clip.frames.len(), 3);
+        assert_eq!(clip.frames[0].clipped, CLIPPED_ENOUGH as u64);
+        assert_eq!(clip.frames[1].clipped, 0);
+        assert_eq!(clip.headroom_db(), 0.0);
+        // One clipped frame of a three-frame soundtrack is under the run
+        // threshold, so the measurement counts it and the findings hold none.
+        assert!(clip_findings(&clip, &Settings::default()).is_empty());
+        let settings = Settings {
+            clip_frames: 1,
+            ..Settings::default()
+        };
+        let findings = clip_findings(&clip, &settings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].run(), Some(Run { first: 0, frames: 1 }));
+    }
+
+    /// The share of a frame's samples at the ceiling decides whether the frame
+    /// counts as clipped, so a threshold above the share reports nothing.
+    #[test]
+    fn the_clip_threshold_decides_what_counts_as_a_clipped_frame() {
+        let mut planes = vec![vec![1_000i16; FRAME_SAMPLES]; 2];
+        for (index, plane) in planes.iter_mut().enumerate() {
+            for sample in plane.iter_mut().take(FRAME_SAMPLES / 4) {
+                *sample = if index == 0 { 32_767 } else { -32_767 };
+            }
+        }
+        let clip = measure_clipping(&planes, 48_000, Settings::default().clip_ceiling);
+        assert_eq!(clip.frames[0].clipped_percent(), 25);
+        let settings = Settings {
+            clip_percent: 50,
+            ..Settings::default()
+        };
+        assert!(clip_findings(&clip, &settings).is_empty());
+        let settings = Settings {
+            clip_percent: 25,
+            clip_frames: 1,
+            ..Settings::default()
+        };
+        assert_eq!(clip_findings(&clip, &settings).len(), 1);
+    }
+
+    /// A ceiling below full scale counts samples that never reached the
+    /// ceiling, so the same soundtrack clips against a lower ceiling.
+    #[test]
+    fn a_lower_ceiling_counts_more_samples_as_clipped() {
+        let planes = vec![vec![20_000i16; FRAME_SAMPLES * 2]; 2];
+        let at_full_scale = measure_clipping(&planes, 48_000, Settings::default().clip_ceiling);
+        assert_eq!(at_full_scale.clipped, 0);
+        let lowered = measure_clipping(&planes, 48_000, 19_000);
+        assert_eq!(lowered.clipped, (FRAME_SAMPLES * 2 * 2) as u64);
+        assert_eq!(lowered.frames[0].clipped_percent(), 100);
+    }
+
+    /// A soundtrack with no channels, or shorter than one frame, says why
+    /// rather than reporting a measurement.
+    #[test]
+    fn a_soundtrack_that_cannot_be_measured_says_why() {
+        let empty = measure_clipping(&[], 48_000, Settings::default().clip_ceiling);
+        assert_eq!(
+            empty.note.as_deref(),
+            Some("The soundtrack carries no channels")
+        );
+        let short = measure_clipping(&[vec![0i16; 64]], 48_000, Settings::default().clip_ceiling);
+        assert_eq!(
+            short.note.as_deref(),
+            Some("The soundtrack is shorter than one frame")
+        );
+        assert_eq!(short.frames.len(), 0);
+    }
+
+    /// The clipping findings fold into the review facts beside the picture
+    /// findings, and a source without sound leaves the facts unchanged.
+    #[test]
+    fn the_clipping_findings_fold_into_the_review() {
+        let pictures = sequence(160, 8);
+        let settings = Settings::default();
+        let report = scan(&pictures, &settings);
+        let plain = ReviewFacts::from_report("Test", &pictures, &settings, report.clone());
+        assert_eq!(plain.clipping.note, None);
+        let clipping_of = |facts: &ReviewFacts| {
+            facts
+                .findings
+                .iter()
+                .filter(|finding| finding.defect() == Defect::Clipping)
+                .count()
+        };
+        assert_eq!(clipping_of(&plain), 0);
+        let mut frames: Vec<ClipFrame> =
+            (0..4).map(|frame| clip_frame(frame, 20_000, 0)).collect();
+        for frame in frames.iter_mut() {
+            frame.peak = 32_767;
+            frame.clipped = CLIPPED_ENOUGH as u64;
+        }
+        let clip = clip_measurement(frames);
+        let measured = ReviewFacts::from_report("Test", &pictures, &settings, report)
+            .with_audio(&clip, &settings);
+        assert_eq!(measured.clipping, clip);
+        assert_eq!(clipping_of(&measured), 1);
+        assert_eq!(measured.frames, 8);
+        let finding = measured
+            .findings
+            .iter()
+            .find(|finding| finding.defect() == Defect::Clipping)
+            .expect("the clipping finding is in the facts");
+        assert_eq!(finding.run(), Some(Run { first: 0, frames: 4 }));
+    }
 }
 
 /// The pictures of a source, up to a bound. The pictures are decoded with
@@ -3063,21 +3607,20 @@ pub fn cli(a: &[String]) -> Option<String> {
         Some(path) => PathBuf::from(path),
         None => return Some(json!({"error": "Name a source"}).to_string()),
     };
-    let mut limit = 600;
-    let mut reference_path = None;
+    let mut request = json!({ "source": path.display().to_string() });
     let mut index = 3;
     while index < a.len() {
         match a[index].as_str() {
             "--frames" => {
-                limit = match a.get(index + 1).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(count) if count > 0 => count,
+                request["frames"] = match a.get(index + 1).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(count) if count > 0 => json!(count),
                     _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
                 };
                 index += 2;
             }
             "--re-encode-plan" => {
-                reference_path = match a.get(index + 1) {
-                    Some(path) => Some(PathBuf::from(path)),
+                request["reference"] = match a.get(index + 1) {
+                    Some(reference) => json!(reference.clone()),
                     None => {
                         return Some(json!({"error": "--re-encode-plan needs a reference"}).to_string())
                     }
@@ -3087,14 +3630,39 @@ pub fn cli(a: &[String]) -> Option<String> {
             _ => index += 1,
         }
     }
-    let pictures = match pictures_of(&path, limit) {
-        Ok(pictures) => pictures,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
+    Some(
+        match operation(&request) {
+            Ok(value) => value.to_string(),
+            Err(fault) => json!({"error": fault}).to_string(),
+        },
+    )
+}
+
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `source`, and may bound the pictures it scans with
+/// `frames` and name a `reference` the re-encode plan is measured against. It
+/// answers with the same object the `--scene-qc` command line answers with.
+pub fn operation(request: &Value) -> R<Value> {
+    let path = PathBuf::from(
+        request
+            .get("source")
+            .and_then(Value::as_str)
+            .ok_or("Name a source")?,
+    );
+    let limit = match request.get("frames") {
+        None | Some(Value::Null) => 600,
+        Some(count) => count
+            .as_u64()
+            .filter(|count| *count > 0)
+            .ok_or("frames needs a count")?,
+    } as usize;
+    let pictures = pictures_of(&path, limit)?;
     let settings = Settings::default();
     let report = scan(&pictures, &settings);
     let receipt = report.receipt().line().to_owned();
-    let facts = ReviewFacts::from_report(&label_of(&path), &pictures, &settings, report);
+    let facts = ReviewFacts::from_report(&label_of(&path), &pictures, &settings, report)
+        .with_audio(&clipping_of(&path), &settings);
     let home = crate::queue::home();
     let verified = match ai_providers::Registry::read(&ai_providers::config_path(&home)) {
         Ok(registry) => {
@@ -3117,6 +3685,7 @@ pub fn cli(a: &[String]) -> Option<String> {
         "size": [facts.width, facts.height],
         "findings": facts.findings.iter().map(Finding::to_value).collect::<Vec<_>>(),
         "receipt": receipt,
+        "clipping": facts.clipping.to_value(),
         "review": verified.proposal.to_value(),
         "review_receipt": verified.receipt().line(),
         "source": match verified.source {
@@ -3125,19 +3694,12 @@ pub fn cli(a: &[String]) -> Option<String> {
         },
         "fallback": verified.fallback,
     });
-    if let Some(reference_path) = reference_path {
-        let reference = match pictures_of(&reference_path, limit) {
-            Ok(pictures) => pictures,
-            Err(fault) => return Some(json!({"error": fault}).to_string()),
-        };
-        match re_encode_plan(&reference, &pictures, &settings, &Floor::default()) {
-            Ok(plan) => {
-                let plan_receipt = plan.receipt().line().to_owned();
-                value["re_encode_plan"] = plan.to_value();
-                value["re_encode_plan_receipt"] = json!(plan_receipt);
-            }
-            Err(fault) => return Some(json!({"error": fault}).to_string()),
-        }
+    if let Some(reference) = request.get("reference").and_then(Value::as_str) {
+        let reference = pictures_of(Path::new(reference), limit)?;
+        let plan = re_encode_plan(&reference, &pictures, &settings, &Floor::default())?;
+        let plan_receipt = plan.receipt().line().to_owned();
+        value["re_encode_plan"] = plan.to_value();
+        value["re_encode_plan_receipt"] = json!(plan_receipt);
     }
-    Some(value.to_string())
+    Ok(value)
 }

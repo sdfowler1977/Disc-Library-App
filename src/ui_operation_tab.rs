@@ -480,7 +480,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "subtitles_chapters"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +850,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "subtitles_chapters" {
+                "subtitles"
             } else {
                 "render"
             };
@@ -962,6 +967,11 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "subtitles" if self.operation.kind == "subtitles_chapters" => "subtitles",
+                "chapters" if self.operation.kind == "subtitles_chapters" => "chapters",
+                "closed_captions" if self.operation.kind == "subtitles_chapters" => {
+                    "closed_captions"
+                }
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
@@ -1464,7 +1474,17 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a {
+                    "watch_start" => "Start watch",
+                    "watch_status" => "Watch status",
+                    "watch_stop" => "Stop watch",
+                    "play" => "Play DVD",
+                    "menu_picture" => "DVD menu",
+                    "subtitles" => "Subtitles",
+                    "chapters" => "Chapters",
+                    "closed_captions" => "Closed captions",
+                    _ => a,
+                },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
