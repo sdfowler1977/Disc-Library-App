@@ -773,7 +773,7 @@ fn synthesis(spectrum: &[f64; 1024], overlap: &mut [f64; 1024], out: &mut [f32],
     }
 }
 
-pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
     let layout: &[usize] = match channels {
         1 => &[0],
         2 => &[0, 1],

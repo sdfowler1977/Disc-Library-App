@@ -480,7 +480,15 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "subtitles_chapters"
+                | "chapter_rescue"
+                | "chapter_audio"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +855,12 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "subtitles_chapters" {
+                "attach"
+            } else if value == "chapter_rescue" {
+                "rescue"
+            } else if value == "chapter_audio" {
+                "extract"
             } else {
                 "render"
             };
@@ -961,6 +975,10 @@ impl App {
                 "watch_status" => "watch_status",
                 "watch_stop" => "watch_stop",
                 "play" => "play",
+                "attach" => "attach",
+                "read" => "read",
+                "rescue" => "rescue",
+                "extract" => "extract",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
@@ -1013,6 +1031,7 @@ impl App {
             }
             let folder = matches!(field, "directory" | "source_folder")
                 || (self.operation.kind == "dvd_nav" && field == "source")
+                || (self.operation.kind == "chapter_rescue" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {
@@ -2149,6 +2168,82 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn the_subtitle_and_chapter_operations_carry_their_fields_to_the_engine() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("subtitle-chapter-operations");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        app.action("op:kind:subtitles_chapters").unwrap();
+        assert_eq!(app.operation.action, "attach");
+        set_field(&mut app, "source", "/media/movie.mp4");
+        set_field(&mut app, "output", "/media/movie.subbed.mp4");
+        app.action("op:list:subtitles").unwrap();
+        for (key, value) in [
+            ("path", "/media/movie.en.srt"),
+            ("language", "eng"),
+            ("name", "English"),
+        ] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:list:chapters").unwrap();
+        for (key, value) in [("start_ms", "0"), ("label", "Opening")] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "attach");
+        assert_eq!(payload["source"], "/media/movie.mp4");
+        assert_eq!(payload["output"], "/media/movie.subbed.mp4");
+        assert_eq!(payload["subtitles"][0]["path"], "/media/movie.en.srt");
+        assert_eq!(payload["subtitles"][0]["language"], "eng");
+        assert_eq!(payload["subtitles"][0]["name"], "English");
+        assert_eq!(payload["chapters"][0]["start_ms"], 0);
+        assert_eq!(payload["chapters"][0]["label"], "Opening");
+
+        app.action("op:action:read").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "read");
+
+        app.action("op:kind:chapter_rescue").unwrap();
+        assert_eq!(app.operation.action, "rescue");
+        set_field(&mut app, "source", "/media/disc");
+        set_field(&mut app, "title", "1");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "rescue");
+        assert_eq!(payload["source"], "/media/disc");
+        assert_eq!(payload["title"], 1);
+
+        app.action("op:kind:chapter_audio").unwrap();
+        assert_eq!(app.operation.action, "extract");
+        set_field(&mut app, "program", "/media/title.ac3");
+        set_field(&mut app, "output", "/media/chapter.ac3");
+        set_field(&mut app, "start_ms", "64");
+        set_field(&mut app, "end_ms", "160");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "extract");
+        assert_eq!(payload["program"], "/media/title.ac3");
+        assert_eq!(payload["output"], "/media/chapter.ac3");
+        assert_eq!(payload["start_ms"], 64);
+        assert_eq!(payload["end_ms"], 160);
+    }
+
+    fn set_field(app: &mut App, field: &str, value: &str) {
+        app.action(&format!("op:field:{field}")).unwrap();
+        app.input(&"\u{8}".repeat(80));
+        app.input(value);
     }
 
     #[test]

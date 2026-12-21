@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8f65b932a7958e34755f59bafa1ef582d506489992c8fca214b68233a651c45a",
+  "content_digest": "sha256:50237a080dd3fa87efeaf2398aeaaedebb56c9ae572407692519c4a2c4fcbb0c",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -22,6 +22,21 @@
     "capture_studio_widgets": {"label":"Capture studio widgets","fields":["commands:list:widget.text|command.text|parameter.text|rows.uint|columns.uint|index.uint|label.text|runs.text"]},
     "motion_graphics": {"label":"Motion graphics","fields":["source:path","output:path","title:text","font_size:uint","title_x:int","title_y:int","title_color:text","start_frame:uint","end_frame:uint","template_file:path","layers:list:title.text|start_frame.uint|end_frame.uint|font_size.uint|title_x.int|title_y.int|title_color.text|start_x.float|start_y.float|end_x.float|end_y.float|start_opacity.float|end_opacity.float"]},
     "audio_restoration": {"label":"Audio restoration","fields":["source:path","output:path","de_click:bool","de_hum:bool","denoise:bool","de_esser:bool","leveler:bool","noise_learning:choice:quietest|leading","noise_share:float","noise_leading_samples:uint","denoise_method:choice:wiener|spectral_subtraction","impulse_detector:choice:median|linear_prediction|both","level_measure:choice:rms|loudness","hum_hz:float","target_level:float"]},
+    "subtitles_chapters": {
+      "label": "Subtitles and chapters",
+      "actions": ["attach", "read"],
+      "fields": ["source:path", "output:path", "subtitles:list:path.path|language.text|name.text", "chapters:list:start_ms.uint|label.text"]
+    },
+    "chapter_rescue": {
+      "label": "Chapter rescue",
+      "actions": ["rescue"],
+      "fields": ["source:path", "title:uint"]
+    },
+    "chapter_audio": {
+      "label": "Chapter audio",
+      "actions": ["extract"],
+      "fields": ["program:path", "output:path", "start_ms:uint", "end_ms:uint"]
+    },
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "capture_start": {"label":"Recording start","fields":["name:text","scene:text"]},

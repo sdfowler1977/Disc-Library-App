@@ -11,8 +11,8 @@
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
 pub mod aac;
-mod aac_lc;
-pub(crate) use aac_lc::decode_audio;
+pub mod aac_lc;
+pub use aac_lc::decode_audio;
 pub mod ac3;
 pub mod analysis;
 pub mod cleanup;
@@ -21,7 +21,7 @@ pub mod compute;
 pub mod containers;
 pub mod deinterlace;
 pub mod h264;
-mod h264_cabac;
+pub mod h264_cabac;
 mod h264_deblock;
 pub mod legacy;
 pub mod metadata;

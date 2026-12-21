@@ -39,6 +39,18 @@ pub struct AudioTrackSpec {
     pub codec: AudioCodec,
 }
 
+/// Everything the writer needs to know about one timed-text track.
+///
+/// A text track carries the subtitles of one language. The language code is
+/// the ISO 639-2 three-letter code that goes into the media header, so a
+/// player can offer the track in the right language without guessing from the
+/// name.
+#[derive(Debug, Clone)]
+pub struct TextTrackSpec {
+    pub name: String,
+    pub language_iso639_2: [u8; 3],
+}
+
 impl AudioTrackSpec {
     pub fn aac(
         name: impl Into<String>,
@@ -92,6 +104,15 @@ struct AudioState {
     lead: u32,
 }
 
+struct TextState {
+    spec: TextTrackSpec,
+    sizes: Vec<u32>,
+    /// The time every sample is shown at, in milliseconds from the start of
+    /// the movie. The samples of a track arrive in time order.
+    times: Vec<u64>,
+    len_rel: u64,
+}
+
 /// Preserve the rational picture rate while making an edit-list start
 /// exactly representable on the track clock.
 pub fn delayed_rate(numerator: u32, denominator: u32, delay_ms: u64) -> R<(u32, u32)> {
@@ -143,6 +164,8 @@ pub struct Mp4Writer {
     video_file: Option<BufWriter<File>>,
     audio_scratch: Vec<PathBuf>,
     audio_files: Vec<Option<BufWriter<File>>>,
+    text_scratch: Vec<PathBuf>,
+    text_files: Vec<Option<BufWriter<File>>>,
     width: u32,
     height: u32,
     fps: u32,
@@ -150,6 +173,7 @@ pub struct Mp4Writer {
     avcc_record: Vec<u8>,
     video: VideoState,
     audio: Vec<AudioState>,
+    text: Vec<TextState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
 }
@@ -179,6 +203,8 @@ impl Mp4Writer {
             video_file: Some(BufWriter::new(scratch_file)),
             audio_scratch: Vec::new(),
             audio_files: Vec::new(),
+            text_scratch: Vec::new(),
+            text_files: Vec::new(),
             width,
             height,
             fps: fps.max(1),
@@ -192,6 +218,7 @@ impl Mp4Writer {
                 composition_offsets: Vec::new(),
             },
             audio: Vec::new(),
+            text: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
         })
@@ -247,6 +274,96 @@ impl Mp4Writer {
             lead: 0,
         });
         index
+    }
+
+    /// Add a timed-text track and return its number.
+    ///
+    /// The track carries the subtitles of one language. The samples are
+    /// written with [`Mp4Writer::write_text_sample_at`], which places each one
+    /// on the movie clock.
+    pub fn add_text(&mut self, spec: TextTrackSpec) -> usize {
+        let index = self.text.len();
+        let scratch = scratch_path(&self.target, &format!("text{index}"));
+        match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&scratch)
+        {
+            Ok(file) => {
+                self.text_files.push(Some(BufWriter::new(file)));
+                self.text_scratch.push(scratch.clone());
+                self.scratches.push(scratch);
+            }
+            Err(_) => {
+                // The track cannot be written, so it is left empty and the
+                // write of its samples reports the failure.
+                self.text_files.push(None);
+                self.text_scratch.push(scratch.clone());
+                self.scratches.push(scratch);
+            }
+        }
+        self.text.push(TextState {
+            spec,
+            sizes: Vec::new(),
+            times: Vec::new(),
+            len_rel: 0,
+        });
+        index
+    }
+
+    /// Append one text sample to the given track and place it on the movie
+    /// clock.
+    ///
+    /// The payload is the sample as it goes into the file. A timed-text
+    /// sample holds the text records of the cue that is shown from this
+    /// moment; an empty payload clears the text that was on screen.
+    ///
+    /// The samples of a track follow one another, so the time of a sample is
+    /// decided by the sample before it. A track whose first sample is shown
+    /// later than the start of the movie therefore opens with an empty
+    /// sample that holds the silence up to that moment.
+    ///
+    /// The samples of a track must arrive in the order they are shown, so a
+    /// sample that would move backwards is refused.
+    pub fn write_text_sample_at(
+        &mut self,
+        track: usize,
+        at_ms: u64,
+        payload: &[u8],
+    ) -> R<()> {
+        {
+            let state = self.text.get(track).ok_or("Unknown text track")?;
+            if let Some(&last) = state.times.last() {
+                if at_ms < last {
+                    return Err("The text samples of a track must arrive in time order".into());
+                }
+            }
+        }
+        let leading = {
+            let state = self.text.get(track).ok_or("Unknown text track")?;
+            state.times.is_empty() && at_ms > 0
+        };
+        let file = self
+            .text_files
+            .get_mut(track)
+            .and_then(|f| f.as_mut())
+            .ok_or("Unknown text track")?;
+        if leading {
+            // The silence before the first cue is carried by an empty
+            // sample, because a track's first sample always starts at the
+            // beginning of the track.
+            let state = self.text.get_mut(track).ok_or("Unknown text track")?;
+            state.sizes.push(0);
+            state.times.push(0);
+        }
+        file.write_all(payload)
+            .map_err(|e| format!("Cannot write the text sample: {e}"))?;
+        let state = self.text.get_mut(track).ok_or("Unknown text track")?;
+        state.sizes.push(payload.len() as u32);
+        state.times.push(at_ms);
+        state.len_rel += payload.len() as u64;
+        Ok(())
     }
 
     /// Hold the track back by the given number of milliseconds.
@@ -418,16 +535,31 @@ impl Mp4Writer {
                 drop(file);
             }
         }
+        for index in 0..self.text_files.len() {
+            if let Some(mut file) = self.text_files[index].take() {
+                file.flush()
+                    .map_err(|e| format!("Cannot flush the scratch file: {e}"))?;
+                let file = file
+                    .into_inner()
+                    .map_err(|e| format!("Cannot close the scratch file: {e}"))?;
+                drop(file);
+            }
+        }
 
         let ftyp = build_ftyp();
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
-        // track in the order it was declared.
+        // track in the order it was declared, then each text track.
         let mut cursor: u64 = self.video.sizes.iter().map(|s| u64::from(*s)).sum();
         let mut audio_rel = Vec::with_capacity(self.audio.len());
         for state in &self.audio {
             audio_rel.push(cursor);
+            cursor += state.len_rel;
+        }
+        let mut text_rel = Vec::with_capacity(self.text.len());
+        for state in &self.text {
+            text_rel.push(cursor);
             cursor += state.len_rel;
         }
         let payload_len = cursor;
@@ -437,10 +569,12 @@ impl Mp4Writer {
         let use_co64 = payload_len + 1_048_576 > u64::from(u32::MAX);
 
         let zero_audio = vec![0u64; self.audio.len()];
-        let moov_pass1 = self.build_moov(&order, &zero_audio, 0, use_co64);
+        let zero_text = vec![0u64; self.text.len()];
+        let moov_pass1 = self.build_moov(&order, &zero_audio, &zero_text, 0, use_co64);
         let mdat_data_start = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
         let audio_abs: Vec<u64> = audio_rel.iter().map(|r| mdat_data_start + r).collect();
-        let moov = self.build_moov(&order, &audio_abs, mdat_data_start, use_co64);
+        let text_abs: Vec<u64> = text_rel.iter().map(|r| mdat_data_start + r).collect();
+        let moov = self.build_moov(&order, &audio_abs, &text_abs, mdat_data_start, use_co64);
         if moov.len() != moov_pass1.len() {
             return Err("The movie header changed size between passes".into());
         }
@@ -489,6 +623,9 @@ impl Mp4Writer {
         for scratch in &self.audio_scratch {
             copy(scratch, &mut out)?;
         }
+        for scratch in &self.text_scratch {
+            copy(scratch, &mut out)?;
+        }
         out.flush()
             .map_err(|e| format!("Cannot flush the output file: {e}"))?;
         drop(out);
@@ -500,6 +637,19 @@ impl Mp4Writer {
             std::fs::read(&self.target).map_err(|e| format!("Cannot read the finished file: {e}"))?;
         verify_clean_metadata(&written)?;
         Ok(())
+    }
+
+    /// The timed-text tracks that carry samples.
+    ///
+    /// A track that was declared but never written carries nothing, so it is
+    /// left out of the file rather than written as an empty track.
+    fn text_tracks(&self) -> Vec<usize> {
+        self.text
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| !state.sizes.is_empty())
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Put a main English track first, followed by the other English tracks
@@ -555,9 +705,17 @@ impl Mp4Writer {
         order
     }
 
-    fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
+    fn build_moov(
+        &self,
+        order: &[usize],
+        audio_offsets: &[u64],
+        text_offsets: &[u64],
+        video_offset: u64,
+        use_co64: bool,
+    ) -> Vec<u8> {
         let movie_dur_ms = self.picture_duration_ms().saturating_add(self.video.delay_ms);
-        let next_track_id = (2 + order.len()) as u32;
+        let text_tracks = self.text_tracks();
+        let next_track_id = (2 + order.len() + text_tracks.len()) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -586,6 +744,16 @@ impl Mp4Writer {
                 // The offsets are held in the order the tracks were declared,
                 // which is not the order they are played in.
                 audio_offsets[track],
+                use_co64,
+            ));
+        }
+        for (position, &track) in text_tracks.iter().enumerate() {
+            let track_id = (2 + order.len() + position) as u32;
+            moov_body.extend_from_slice(&self.build_text_trak(
+                track,
+                track_id,
+                movie_dur_ms,
+                text_offsets[track],
                 use_co64,
             ));
         }
@@ -928,6 +1096,124 @@ impl Mp4Writer {
         box_wrap(b"trak", &trak_body)
     }
 
+    /// Build the track box of one timed-text track.
+    ///
+    /// The track carries the subtitles of one language in the `tx3g` sample
+    /// entry. Its clock runs in milliseconds, so a cue sits on the movie
+    /// clock without a conversion.
+    fn build_text_trak(
+        &self,
+        track: usize,
+        track_id: u32,
+        movie_dur_ms: u32,
+        chunk_offset: u64,
+        use_co64: bool,
+    ) -> Vec<u8> {
+        let state = &self.text[track];
+        let spec = &state.spec;
+        let sample_count = state.sizes.len() as u32;
+        let timescale = 1000u32;
+
+        // The samples of a track follow one another, so the time of a sample
+        // is the sum of the times of the samples before it. The last sample
+        // runs to the end of the movie, which keeps the track alive while
+        // the picture is still on screen.
+        let mut durations: Vec<u32> = Vec::with_capacity(state.times.len());
+        for index in 0..state.times.len() {
+            let next = state
+                .times
+                .get(index + 1)
+                .copied()
+                .unwrap_or(u64::from(movie_dur_ms));
+            durations.push(next.saturating_sub(state.times[index]).min(u64::from(u32::MAX)) as u32);
+        }
+        let media_dur: u32 = durations.iter().copied().fold(0u32, u32::saturating_add);
+
+        let mut tkhd_body = Vec::with_capacity(80);
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&track_id.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        tkhd_body.extend_from_slice(&[0u8; 8]);
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&identity_matrix());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
+
+        let mut mdhd_body = Vec::with_capacity(20);
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&timescale.to_be_bytes());
+        mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        mdhd_body.extend_from_slice(&pack_iso639_2(&spec.language_iso639_2).to_be_bytes());
+        mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+        let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+
+        let hdlr = write_hdlr(b"text", &spec.name);
+        // Graphics mode box: copy mode, black op colour, centred balance.
+        let mut gmin_body = Vec::with_capacity(12);
+        gmin_body.extend_from_slice(&0x0040u16.to_be_bytes());
+        gmin_body.extend_from_slice(&[0u8; 6]);
+        gmin_body.extend_from_slice(&0x8000u16.to_be_bytes());
+        gmin_body.extend_from_slice(&0u16.to_be_bytes());
+        let gmhd = box_wrap(b"gmhd", &full_box(b"gmin", 0, 0, &gmin_body));
+        let dinf = write_dinf();
+
+        let mut stsd_body = Vec::with_capacity(4 + write_tx3g().len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&write_tx3g());
+        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+
+        let mut stts_body = Vec::with_capacity(8 + durations.len() * 8);
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for duration in &durations {
+            match runs.last_mut() {
+                Some(last) if last.1 == *duration => last.0 += 1,
+                _ => runs.push((1, *duration)),
+            }
+        }
+        stts_body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for (count, duration) in &runs {
+            stts_body.extend_from_slice(&count.to_be_bytes());
+            stts_body.extend_from_slice(&duration.to_be_bytes());
+        }
+        let stts = full_box(b"stts", 0, 0, &stts_body);
+
+        let stsc = write_stsc_single_chunk(sample_count);
+        let stsz = write_stsz(&state.sizes);
+        let stco = write_stco_or_co64(chunk_offset, use_co64);
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stts);
+        stbl_body.extend_from_slice(&stsc);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = box_wrap(b"stbl", &stbl_body);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&gmhd);
+        minf_body.extend_from_slice(&dinf);
+        minf_body.extend_from_slice(&stbl);
+        let minf = box_wrap(b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = box_wrap(b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        box_wrap(b"trak", &trak_body)
+    }
+
     /// Build the user data box: chapters first, then the playback-only tags.
     fn build_udta(&self) -> Option<Vec<u8>> {
         let mut children: Vec<Vec<u8>> = Vec::new();
@@ -1207,6 +1493,29 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     body.extend_from_slice(name.as_bytes());
     body.push(0);
     full_box(b"hdlr", 0, 0, &body)
+}
+
+/// Build the `tx3g` sample entry of a timed-text track.
+///
+/// The entry carries the display flags of the track and the font table that
+/// says every sample of the track lasts as long as it is shown.
+fn write_tx3g() -> Vec<u8> {
+    let mut body = Vec::with_capacity(46);
+    body.extend_from_slice(&[0u8; 6]); // reserved
+    body.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+    body.extend_from_slice(&0u32.to_be_bytes()); // display flags
+    body.push(0); // horizontal justification
+    body.push(0); // vertical justification
+    body.extend_from_slice(&[0u8; 4]); // background colour
+    body.extend_from_slice(&0u16.to_be_bytes()); // default text box top
+    body.extend_from_slice(&0u16.to_be_bytes()); // default text box left
+    body.extend_from_slice(&0u16.to_be_bytes()); // default text box bottom
+    body.extend_from_slice(&0u16.to_be_bytes()); // default text box right
+    let mut ftab = Vec::with_capacity(4);
+    ftab.extend_from_slice(&1u16.to_be_bytes()); // one font
+    ftab.extend_from_slice(&0xFFFFu16.to_be_bytes()); // the font has no end
+    body.extend_from_slice(&box_wrap(b"ftab", &ftab));
+    box_wrap(b"tx3g", &body)
 }
 
 fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
