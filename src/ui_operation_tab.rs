@@ -482,7 +482,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -884,7 +884,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" {
+            } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
             } else {
                 "render"
