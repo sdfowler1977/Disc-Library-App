@@ -3564,6 +3564,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "dvd_remote" => Some("dvd_remote."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3613,6 +3614,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     let x = operation_input(name, input, gui)?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
+        "dvd_remote" => dvd_remote::operation(&x),
         "render_queue" => render::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
