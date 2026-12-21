@@ -2896,6 +2896,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
+        "layout_scaling",
+        "Display scale profile, layout metrics, typography ladder and keyboard focus order (action, displays)",
+        "{}",
+    ),
+    (
         "motion_graphics",
         "Timeline composition (timed layers, animation or template)",
         "{}",
@@ -3122,6 +3127,49 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Bytes,
             SettingValue::Int(value),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The layout scaling preferences. Every one of them is a field of the
+    // `layout_scaling` operation, so the CLI, the Operations panel and the
+    // RPC bridge all read the values the user persisted here.
+    entries.push(descriptor(
+        "layout.scale_preference",
+        "Layout scale (auto follows the display report)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "layout.display_dpi",
+        "Display resolution the layout scales from",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(96.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        ("layout.window_width", "Window width in logical pixels", 1200),
+        ("layout.window_height", "Window height in logical pixels", 750),
+        (
+            "layout.margin",
+            "Margin a fit leaves around the window",
+            24,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(value),
+            Rule::Positive,
             BOTH_MODES,
             1,
         ));
