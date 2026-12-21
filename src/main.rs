@@ -80,6 +80,7 @@ mod memory_budget;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod network_delivery;
+mod nle_export;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
