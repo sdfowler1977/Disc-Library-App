@@ -1,14 +1,20 @@
 use crate::native::Canvas;
-pub const WHITE: u32 = 0xf2f7ff;
-pub const SOFT: u32 = 0xa6b9cd;
-pub const MUTED: u32 = 0x849ab3;
-pub const CYAN: u32 = 0x61dfe8;
-pub const DARK: u32 = 0x061825;
-pub const LINE: u32 = 0x243649;
-pub const PANEL: u32 = 0x0e1927;
-pub const FIELD: u32 = 0x142437;
-pub const GREEN: u32 = 0x61dfaf;
-pub const AMBER: u32 = 0xffc684;
+pub const BG: u32 = 0x0b0e14;
+pub const CHROME: u32 = 0x11151e;
+pub const PANEL: u32 = 0x141923;
+pub const PANEL_HEAD: u32 = 0x1a202d;
+pub const FIELD: u32 = 0x0e121a;
+pub const LINE: u32 = 0x252e3f;
+pub const LINE_HI: u32 = 0x35445d;
+pub const WHITE: u32 = 0xf0f4fa;
+pub const SOFT: u32 = 0xa5b4c8;
+pub const MUTED: u32 = 0x6f7f96;
+pub const CYAN: u32 = 0x3ad6e8;
+pub const CYAN_DIM: u32 = 0x143342;
+pub const DARK: u32 = 0x07141d;
+pub const GREEN: u32 = 0x38ce8a;
+pub const AMBER: u32 = 0xf0b048;
+pub const RED: u32 = 0xe54d58;
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = (t.clamp(0., 1.) * 256.) as u32;
     let k = |n: u32| ((((a >> n) & 255) * (256 - t) + ((b >> n) & 255) * t) >> 8) << n;
@@ -58,9 +64,160 @@ impl Canvas {
             }
             if a.fract() > 0. {
                 for i in [0, count - 1] {
-                    row[i] = mix(row[i], 0x09121e, a.fract())
+                    row[i] = mix(row[i], BG, a.fract())
                 }
             }
+        }
+    }
+    /// Sharp pixel-aligned fill for hairlines, active tab indicators, meters and docks.
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = self.px(x).max(0);
+        let y0 = self.px(y).max(0);
+        let x1 = self.px(x + w).min(self.w);
+        let y1 = self.px(y + h).min(self.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let width = self.w;
+        let data = self.data();
+        for py in y0..y1 {
+            let start = (py * width + x0) as usize;
+            let end = (py * width + x1) as usize;
+            data[start..end].fill(color);
+        }
+    }
+    /// Sharp 1-logical-pixel frame for broadcast monitors, safe guides and dock borders.
+    pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        self.fill_rect(x, y, w, 1, color);
+        self.fill_rect(x, y + h - 1, w, 1, color);
+        self.fill_rect(x, y, 1, h, color);
+        self.fill_rect(x + w - 1, y, 1, h, color);
+    }
+    /// Recessed track that holds flush segmented controls without blocky pills.
+    pub fn seg_track(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.panel(x, y, w, h, 4, FIELD, LINE);
+    }
+    /// Pro studio dockable pane with integrated header strip and bottom hairline.
+    /// Returns the `y` coordinate where pane body content begins.
+    pub fn dock_pane(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        title: &str,
+        badge: &str,
+        badge_color: u32,
+    ) -> i32 {
+        let head_h = 24;
+        self.panel(x, y, w, h, 4, PANEL, LINE);
+        self.fill_rect(x + 1, y + 1, w - 2, head_h - 1, PANEL_HEAD);
+        self.fill_rect(x + 1, y + head_h, w - 2, 1, LINE);
+        let title_w = if badge.is_empty() { w - 16 } else { (w - 116).max(60) };
+        self.txt(x + 10, y + 4, title_w, title, 12, true, WHITE);
+        if !badge.is_empty() {
+            self.text(
+                x + w - 110,
+                y + 3,
+                100,
+                18,
+                badge,
+                11,
+                true,
+                badge_color,
+                2,
+            );
+        }
+        y + head_h + 1
+    }
+    /// Broadcast PPM horizontal level meter with nominal green, caution amber,
+    /// peak crimson zones and crisp peak-hold indicator.
+    pub fn meter_h(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        level: f32,
+        peak: f32,
+        muted: bool,
+    ) {
+        self.fill_rect(x, y, w, h, FIELD);
+        self.stroke_rect(x, y, w, h, LINE);
+        let inner_w = (w - 4).max(2);
+        let inner_h = (h - 4).max(2);
+        let segments = (inner_w / 5).clamp(8, 36);
+        let seg_w = (inner_w - (segments - 1)) / segments;
+        let lvl = level.clamp(0.0, 1.0);
+        let pk = peak.clamp(0.0, 1.0);
+        let lit = (lvl * segments as f32).round() as i32;
+        let peak_seg = ((pk * segments as f32).round() as i32 - 1).clamp(0, segments - 1);
+        for i in 0..segments {
+            let frac = (i + 1) as f32 / segments as f32;
+            let active_col = if muted {
+                MUTED
+            } else if frac > 0.90 {
+                RED
+            } else if frac > 0.70 {
+                AMBER
+            } else {
+                GREEN
+            };
+            let col = if i < lit || (pk > 0.02 && i == peak_seg) {
+                active_col
+            } else {
+                mix(active_col, FIELD, 0.84)
+            };
+            let sx = x + 2 + i * (seg_w + 1);
+            self.fill_rect(sx, y + 2, seg_w.max(2), inner_h, col);
+        }
+    }
+    /// Compact broadcast waveform / signal scope strip with IRE graticule ticks.
+    pub fn signal_scope(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        luma: f32,
+        chroma: f32,
+        audio: f32,
+        live: bool,
+    ) {
+        self.fill_rect(x, y, w, h, 0x07090e);
+        self.stroke_rect(x, y, w, h, LINE);
+        // Calibrated graticule lines at 25%, 50%, 75% IRE.
+        for frac in [0.25f32, 0.50, 0.75] {
+            let gy = y + ((h as f32) * frac) as i32;
+            self.fill_rect(x + 1, gy, w - 2, 1, 0x161d29);
+        }
+        let cols = ((w - 8) / 4).clamp(12, 72);
+        let base_y = y + h - 3;
+        let max_h = (h - 6).max(4) as f32;
+        for i in 0..cols {
+            let t = i as f32 / cols as f32;
+            let wave_l = (luma * (0.45 + 0.35 * (t * 11.0).sin().abs() + 0.20 * (t * 23.0).cos().abs()))
+                .clamp(0.06, 0.96);
+            let wave_c = (chroma * (0.35 + 0.45 * (t * 7.5 + 1.2).sin().abs()))
+                .clamp(0.04, 0.88);
+            let wave_a = (audio * (0.30 + 0.55 * (t * 17.0 + 0.5).cos().abs()))
+                .clamp(0.04, 0.92);
+            let bx = x + 4 + i * 4;
+            let hl = (wave_l * max_h) as i32;
+            let hc = (wave_c * max_h) as i32;
+            let ha = (wave_a * max_h) as i32;
+            let l_col = if live { CYAN } else { mix(CYAN, MUTED, 0.55) };
+            let c_col = if live { GREEN } else { mix(GREEN, MUTED, 0.60) };
+            let a_col = if live { AMBER } else { mix(AMBER, MUTED, 0.60) };
+            self.fill_rect(bx, base_y - hl, 2, hl.max(1), mix(l_col, 0x07090e, 0.35));
+            self.fill_rect(bx, base_y - hc, 2, 2, c_col);
+            self.fill_rect(bx + 2, base_y - ha, 1, ha.max(1), mix(a_col, 0x07090e, 0.45));
         }
     }
     pub fn txt(&mut self, x: i32, y: i32, w: i32, s: &str, n: i32, b: bool, c: u32) {
@@ -240,6 +397,21 @@ impl Canvas {
                 (-2, 6, 8, 6),
             ],
             "play" => &[(-4, -6, 5, 0), (5, 0, -4, 6), (-4, 6, -4, -6)],
+            "studio" => &[
+                (-8, -5, 8, -5),
+                (8, -5, 8, 5),
+                (8, 5, -8, 5),
+                (-8, 5, -8, -5),
+                (0, -5, 0, 5),
+            ],
+            "mixer" => &[
+                (-6, -6, -6, 6),
+                (0, -6, 0, 6),
+                (6, -6, 6, 6),
+                (-8, -2, -4, -2),
+                (-2, 2, 2, 2),
+                (4, -3, 8, -3),
+            ],
             _ => &[],
         };
         for (a, b, d, e) in lines {

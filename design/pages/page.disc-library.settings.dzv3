@@ -1,6 +1,8 @@
 {
+  "content_digest": "sha256:d987ed06b7b2d07a849b6013f0e38cab3ec46920f9e75bafe33b89aeabca70be",
+  "content_widget": "widget.disc-library.settings-live-config",
   "declaration_kind": "main_page",
-  "description": "Live Config: output, automation, enhancement and capture mode settings.",
+  "description": "Live Config: output, automation, enhancement, broadcast, audio, video, NLE interchange, disc, tape, compute and live studio.json settings.",
   "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
@@ -25,6 +27,19 @@
     "surface_identity": "page.disc-library.settings"
   },
   "id": "page.disc-library.settings",
+  "layout": {
+    "categories": [
+      "live_config",
+      "broadcast_output",
+      "audio_video",
+      "nle_color",
+      "disc_tape_compute",
+      "studio_json"
+    ],
+    "chrome": "unified_header_tabs_segmented_mode",
+    "controls": "segmented_tracks_and_paged_registry",
+    "live_config_file": "studio.json"
+  },
   "stable_id": "9a1f6c2e-7b43-4d18-9f2a-5c6e8a0b1d27",
   "surface_class": "main_page",
   "title": "Settings",

@@ -152,12 +152,36 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// Shared `studio.json` settings registry across Settings,
+    /// Professional Mode workspace docks, CLI and RPC.
+    studio_settings: crate::settings_registry::SettingsRegistry,
+    settings_tab: usize,
+    settings_page: usize,
+    settings_search: String,
+    settings_editing: Option<(String, String)>,
+    settings_validation: String,
+    /// Professional Mode Studio Workspace dock states.
+    pro_mixer_page: usize,
+    pro_scene_page: usize,
+    pro_preview_scene: usize,
+    pro_solo_tracks: HashSet<u64>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
-        let cfg = Config::load();
+        let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
+        let studio_settings = crate::engine_cli::runtime_settings()?;
+        if cfg.extra.capture_mode.is_empty()
+            && studio_settings.mode() == crate::settings_registry::Mode::Professional
+        {
+            cfg.extra.capture_mode = "professional".into();
+        }
+        let settings_validation = format!(
+            "Valid · {} settings · {} overrides",
+            studio_settings.descriptors().len(),
+            studio_settings.override_count()
+        );
         let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
         let mcp = bridge::State::default();
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -248,7 +272,7 @@ impl App {
             hk_open: false,
             hk_tab: 0,
             hk_scroll: 0,
-            hk_rule_scroll: 0,
+            hk_rule_scroll: usize::default(),
             hk_profile: crate::hotkey_macros::Profile::default(),
             hk_path: home().join("hotkey-profile.json").display().to_string(),
             hk_stroke: "control+shift+m".into(),
@@ -270,6 +294,16 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            studio_settings,
+            settings_tab: 0,
+            settings_page: 0,
+            settings_search: String::new(),
+            settings_editing: None,
+            settings_validation,
+            pro_mixer_page: 0,
+            pro_scene_page: 0,
+            pro_preview_scene: 0,
+            pro_solo_tracks: HashSet::new(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -288,7 +322,8 @@ impl App {
         self.page == Page::Operations
             || self.page == Page::Batch
             || (self.page == Page::Library && self.lib.formats_view && !self.lib.field.is_empty())
-            || (self.page == Page::Settings && self.accelerator_editing.is_some())
+            || (self.page == Page::Settings
+                && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
             || (self.page == Page::Capture && !self.cap_editing.is_empty())
             || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
             || (self.pb_open && !self.pb_editing.is_empty())
@@ -759,8 +794,8 @@ impl App {
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
-            | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:"]
+            | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -782,6 +817,105 @@ impl App {
         }
         self.at() == Some(n) || self.focus == n
     }
+    fn is_professional(&self) -> bool {
+        crate::overrides::capture_mode_is_advanced(&self.edit.extra)
+            || self.studio_settings.mode() == crate::settings_registry::Mode::Professional
+    }
+    fn tab_btn(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        key: &str,
+        label: &str,
+        active: bool,
+        alert: bool,
+    ) {
+        let on = self.hit(c, x, y, w, h, key);
+        if active {
+            c.fill_rect(x, y, w, h, PANEL);
+            c.fill_rect(x + 2, y + h - 2, w - 4, 2, if alert { RED } else { CYAN });
+        } else if on {
+            c.fill_rect(x, y, w, h, mix(CHROME, PANEL_HEAD, 0.7));
+        }
+        let fg = if active {
+            WHITE
+        } else if on {
+            CYAN
+        } else {
+            SOFT
+        };
+        if alert {
+            c.dot(x + 12, y + h / 2, 4, RED);
+            c.center(x + 18, y, w - 22, h - 2, label, 13, active, fg);
+        } else {
+            c.center(x + 4, y, w - 8, h - 2, label, 13, active, fg);
+        }
+    }
+    fn seg_btn(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        key: &str,
+        label: &str,
+        selected: bool,
+        first: bool,
+    ) {
+        let on = self.hit(c, x, y, w, h, key);
+        if !first {
+            c.fill_rect(x, y + 4, 1, (h - 8).max(4), LINE);
+        }
+        let locked = self.locked(key);
+        let fill = if selected {
+            CYAN_DIM
+        } else if on && !locked {
+            mix(FIELD, PANEL_HEAD, 0.85)
+        } else {
+            FIELD
+        };
+        c.fill_rect(x + if first { 1 } else { 1 }, y + 1, w - 2, h - 2, fill);
+        if selected {
+            c.fill_rect(x + 2, y + h - 3, w - 4, 2, CYAN);
+        } else if on && !locked {
+            c.fill_rect(x + 2, y + h - 2, w - 4, 1, LINE_HI);
+        }
+        let fg = if locked {
+            if selected { CYAN } else { MUTED }
+        } else if selected {
+            WHITE
+        } else if on {
+            CYAN
+        } else {
+            SOFT
+        };
+        let sz = if h >= 32 { 13 } else { 12 };
+        c.center(x + 3, y, w - 6, h - 1, label, sz, selected, fg);
+    }
+    fn seg_row(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        items: &[(&str, &str, bool)],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        c.seg_track(x, y, w, h);
+        let count = items.len() as i32;
+        for (i, &(key, label, selected)) in items.iter().enumerate() {
+            let sx = x + (i as i32 * w) / count;
+            let nx = x + ((i as i32 + 1) * w) / count;
+            self.seg_btn(c, sx, y, nx - sx, h, key, label, selected, i == 0);
+        }
+    }
     fn btn(
         &mut self,
         c: &mut Canvas,
@@ -796,24 +930,25 @@ impl App {
         let on = self.hit(c, x, y, w, h, key);
         let (mut bg, mut fg, mut edge) = match style {
             1 => (CYAN, DARK, CYAN),
-            2 => (0x13303e, CYAN, 0x275567),
-            3 => (PANEL, SOFT, PANEL),
-            _ => (FIELD, WHITE, 0x2b4056),
+            2 => (CYAN_DIM, WHITE, CYAN),
+            3 => (CHROME, SOFT, CHROME),
+            4 => (RED, WHITE, RED),
+            _ => (PANEL_HEAD, WHITE, LINE_HI),
         };
         if on {
-            bg = mix(bg, 0x99fbff, 0.15);
-            edge = CYAN
+            bg = mix(bg, WHITE, 0.12);
+            edge = if style == 4 { AMBER } else { CYAN };
         }
         if key.is_empty() {
-            bg = 0x142031;
-            fg = 0x72859b;
-            edge = LINE
+            bg = FIELD;
+            fg = MUTED;
+            edge = LINE;
         } else if self.locked(key) {
-            bg = mix(bg, PANEL, 0.62);
+            bg = mix(bg, PANEL, 0.65);
             fg = if style == 2 { CYAN } else { MUTED };
-            edge = if style == 2 { 0x275567 } else { LINE };
+            edge = LINE;
         }
-        c.panel(x, y, w, h, 8, bg, edge);
+        c.panel(x, y, w, h, 4, bg, edge);
         if label.starts_with('@') {
             c.icon(x + w / 2, y + h / 2, &label[1..], fg)
         } else {
@@ -823,66 +958,82 @@ impl App {
                 w - 8,
                 h,
                 label,
-                if h > 40 { 16 } else { 14 },
+                if h >= 40 { 14 } else if h >= 30 { 13 } else { 12 },
                 true,
                 fg,
             )
         }
     }
     fn toggle(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, key: &str, s: &str, on: bool) {
-        let hover = self.hit(c, x, y, w, 38, key);
+        let hover = self.hit(c, x, y, w, 30, key);
         c.txt(
             x,
-            y + 7,
-            w - 60,
+            y + 5,
+            w - 50,
             s,
-            15,
+            13,
             true,
             if self.locked(key) { MUTED } else if hover { CYAN } else { WHITE },
         );
-        let bg = if on { CYAN } else { 0x2b4056 };
-        c.panel(x + w - 42, y + 8, 42, 23, 11, bg, bg);
+        let bg = if on { CYAN } else { LINE_HI };
+        c.panel(x + w - 38, y + 6, 38, 19, 9, bg, bg);
         c.dot(
-            x + w - if on { 12 } else { 30 },
-            y + 19,
-            8,
-            if on { DARK } else { 0xb7c6da },
+            x + w - if on { 10 } else { 28 },
+            y + 15,
+            6,
+            if on { DARK } else { SOFT },
         )
     }
     fn draw(&mut self, c: &mut Canvas) {
         let w = (c.w as f32 / c.scale) as i32;
         let h = (c.h as f32 / c.scale) as i32;
-        let left = 24;
-        let side = 386;
-        let right = w - 24 - side;
+        let left = 18;
+        let wide = w - left * 2;
+        let header_h = 48;
+        let top = 62;
+        let bottom = h - 32;
+        let professional = self.is_professional();
         // The Settings / Live Config panel moved off the main page into its own Settings tab, so
         // the main body (drive + import queue) now uses the full width instead of leaving a gap.
-        let wide = w - left - 24;
-        let top = 88;
-        let bottom = h - 56;
-        // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
-        // layered over the dimmed main body.
         let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
             Page::Details | Page::Library | Page::Batch => design::PAGE_REVIEW,
             Page::Preview => design::PAGE_PREVIEW,
+            Page::Capture if professional => design::PAGE_STUDIO,
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
-        c.data().fill(0x080f1a);
-        c.disc(44, 43, 20, false);
-        c.txt(78, 24, 240, "Disc Library", 25, true, WHITE);
-        c.line(246, 29, 246, 57, 1., LINE);
-        self.btn(c,261,24,92,38,"disc_log","Disc log",0);
-        self.btn(c,361,24,92,38,"lib:open","Library",if self.page==Page::Library{2}else{0});
-        self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
-        self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
-        if right >= 790 { self.btn(c, right - 120, 24, 110, 38, "operations_page", "Operations", if self.page==Page::Operations{2}else{0}); }
+        c.data().fill(BG);
+
+        // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
+        c.fill_rect(0, 0, w, header_h, CHROME);
+        c.fill_rect(0, header_h, w, 1, LINE);
+        let brand_hot = self.hit(c, 8, 6, 166, 36, "nav_home");
+        c.disc(26, 24, 13, false);
+        c.txt(46, 13, 126, "Disc Library", 16, true, if brand_hot { CYAN } else { WHITE });
+        c.fill_rect(178, 11, 1, 26, LINE);
+
+        let recording_or_streaming =
+            self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
+        if professional {
+            self.tab_btn(c, 186, 6, 82, 42, "capture_page", "Studio", self.page == Page::Capture, recording_or_streaming);
+            self.tab_btn(c, 268, 6, 98, 42, "nav_home", "Disc & Media", self.page == Page::Main, false);
+            self.tab_btn(c, 366, 6, 72, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+            self.tab_btn(c, 438, 6, 88, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+            self.tab_btn(c, 526, 6, 78, 42, "settings_page", "Settings", self.page == Page::Settings, false);
+        } else {
+            self.tab_btn(c, 186, 6, 90, 42, "nav_home", "Disc Intake", self.page == Page::Main, false);
+            self.tab_btn(c, 276, 6, 72, 42, "lib:open", "Library", matches!(self.page, Page::Library | Page::Batch), false);
+            self.tab_btn(c, 348, 6, 82, 42, "capture_page", "Capture", self.page == Page::Capture, recording_or_streaming);
+            self.tab_btn(c, 430, 6, 78, 42, "settings_page", "Settings", self.page == Page::Settings, false);
+            self.tab_btn(c, 508, 6, 88, 42, "operations_page", "Operations", self.page == Page::Operations, false);
+        }
+
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -890,49 +1041,79 @@ impl App {
             let b = self.edit.data();
             a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
         };
-        if right>=610 && right<790 {c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
-        c.txt(
-            right - 101,
-            32,
-            100,
-            &if active > 0 {
-                format!("{active} active")
+
+        // Right-aligned integrated mode switcher + compact utility strip (zero dangling pills).
+        let util_x = w - 294;
+        let mode_x = util_x - 210;
+        if mode_x > 630 {
+            let badge_col = if recording_or_streaming {
+                RED
+            } else if active > 0 {
+                CYAN
             } else {
-                "Local engine".into()
-            },
-            14,
-            true,
-            SOFT,
-        );
+                GREEN
+            };
+            let badge_txt = if recording_or_streaming {
+                "ON AIR".to_owned()
+            } else if active > 0 {
+                format!("{active} ACTIVE")
+            } else {
+                "READY".to_owned()
+            };
+            c.dot(mode_x - 68, 24, 4, badge_col);
+            c.txt(mode_x - 58, 16, 54, &badge_txt, 11, true, SOFT);
         }
-        self.btn(c, right, 24, 185, 38, "connections", design::CONNECTIONS, 0);
+        self.seg_row(
+            c,
+            mode_x,
+            9,
+            198,
+            30,
+            &[
+                ("capmode:basic", "Basic", !professional),
+                ("capmode:professional", "Professional", professional),
+            ],
+        );
+        c.fill_rect(util_x - 4, 11, 1, 26, LINE);
+        self.btn(c, util_x + 4, 10, 74, 28, "disc_log", "Disc log", 3);
         self.btn(
             c,
-            right + 195,
-            24,
-            191,
-            38,
+            util_x + 82,
+            10,
+            96,
+            28,
+            "connections",
+            design::CONNECTIONS,
+            if self.page == Page::Connections { 2 } else { 3 },
+        );
+        self.btn(
+            c,
+            util_x + 182,
+            10,
+            100,
+            28,
             "destination",
-            "Open movie folder",
+            "Movie folder",
             if self.cfg.dest.is_empty() { 3 } else { 0 },
         );
-        // Full-page tabs (Settings, Capture) replace the drive + import queue body.
+
+        // Full-page tabs (Settings, Capture/Pro Studio, Operations) replace the drive + queue body.
         if !is_full_page {
-        c.panel(left, top, wide, 248, 19, 0x101f30, 0x2a425b);
-        let cx = left + wide - 153;
-        let cy = top + 124;
+        c.panel(left, top, wide, 224, 6, PANEL, LINE);
+        let cx = left + wide - 140;
+        let cy = top + 112;
         for i in 0..9 {
-            let d = 120 - i * 10;
+            let d = 110 - i * 9;
             c.line(
                 cx - d,
-                cy + i * 11 - 46,
+                cy + i * 10 - 42,
                 cx + d,
-                cy + i * 11 - 46,
+                cy + i * 10 - 42,
                 0.6,
-                0x19334b,
+                0x1b2434,
             )
         }
-        c.disc(cx, cy, 97, true);
+        c.disc(cx, cy, 88, true);
         let drive = self.drive().cloned().unwrap_or_default();
         let loaded = !drive.key.is_empty();
         let heading = if self.drives.is_empty() {
@@ -948,26 +1129,26 @@ impl App {
                 }
             )
         };
-        let ax = left + 27;
-        c.dot(ax + 5, top + 34, 4, if loaded { GREEN } else { MUTED });
+        let ax = left + 24;
+        c.dot(ax + 5, top + 28, 4, if loaded { GREEN } else { MUTED });
         c.txt(
-            ax + 20,
-            top + 23,
-            if self.drives.len()>1 {155}else{260},
+            ax + 18,
+            top + 18,
+            if self.drives.len()>1 {155}else{280},
             &heading,
-            14,
+            12,
             true,
             if loaded { GREEN } else { SOFT },
         );
         if self.drives.len() > 1 {
-            self.btn(c, ax + 179, top + 17, 100, 32, "nextdrive", "Next drive", 2)
+            self.btn(c, ax + 178, top + 13, 98, 28, "nextdrive", "Next drive", 2)
         }
         if self.cfg.queen {
             let busy=self.menu_job(&drive).map(|i|&self.jobs[i]);
             let taking=busy.is_some_and(|j|j.manual.load(Ordering::Relaxed) && matches!(j.phase.as_str(),"Selecting"|"DVD menu"));
             let next=drive.kind!="DVD" || busy.is_some_and(|j|!Self::can_take_over(j));
             let label=if taking {"Menu open"}else if next && self.menu_next {"Next DVD  ✓"}else if next {"Menu next DVD"}else{"DVD menu"};
-            self.btn(c,ax+288,top+17,134,34,if taking{""}else{"dvd_menu"},label,if next && !self.menu_next{0}else{2});
+            self.btn(c,ax+284,top+13,132,28,if taking{""}else{"dvd_menu"},label,if next && !self.menu_next{0}else{2});
         }
         let title = if loaded {
             let t = lookup(&drive.label);
@@ -981,13 +1162,13 @@ impl App {
         } else {
             "Insert a movie disc".into()
         };
-        let max = wide - 302;
+        let max = wide - 280;
         c.txt(
             ax,
-            top + 59,
+            top + 50,
             max,
             &title,
-            if title.chars().count() > 25 { 21 } else { 31 },
+            if title.chars().count() > 25 { 20 } else { 28 },
             true,
             WHITE,
         );
@@ -998,12 +1179,12 @@ impl App {
         } else if !drive.kind.is_empty() {
             "Check for readable VIDEO_TS or BDMV files."
         } else {
-            "DVD or Blu-ray  •  Automatic drive speed"
+            "DVD or Blu-ray  ·  Automatic drive speed  ·  Standard MP4"
         };
-        c.txt(ax, top + 106, max, caption, 16, false, SOFT);
+        c.txt(ax, top + 92, max, caption, 14, false, SOFT);
         c.txt(
             ax,
-            top + 134,
+            top + 116,
             max,
             &if self.menu_next && self.cfg.queen {
                 "Manual menu selected for the next DVD."
@@ -1014,7 +1195,7 @@ impl App {
             } else {
                 "Ready for manual import."
             },
-            14,
+            13,
             false,
             MUTED,
         );
@@ -1022,9 +1203,9 @@ impl App {
         self.btn(
             c,
             ax,
-            top + 178,
-            139,
-            44,
+            top + 158,
+            136,
+            38,
             if enabled && loaded {
                 "disc"
             } else if !enabled {
@@ -1045,53 +1226,50 @@ impl App {
         );
         self.btn(
             c,
-            ax + 151,
-            top + 178,
-            127,
-            44,
+            ax + 146,
+            top + 158,
+            124,
+            38,
             "file",
             design::ADD_VIDEO,
             0,
         );
         self.btn(
             c,
-            ax + 290,
-            top + 178,
-            127,
-            44,
+            ax + 280,
+            top + 158,
+            124,
+            38,
             "folder",
             design::DISC_FOLDER,
             0,
         );
-        let yy = 354;
-        c.panel(left, yy, wide, bottom - yy, 17, PANEL, LINE);
-        c.icon(ax + 8, yy + 34, "queue", CYAN);
-        c.txt(ax + 31, yy + 17, 162, "Import queue", 21, true, WHITE);
+        let yy = top + 236;
+        c.panel(left, yy, wide, bottom - yy, 6, PANEL, LINE);
+        c.fill_rect(left + 1, yy + 1, wide - 2, 46, PANEL_HEAD);
+        c.fill_rect(left + 1, yy + 47, wide - 2, 1, LINE);
+        c.icon(ax + 8, yy + 24, "queue", CYAN);
+        c.txt(ax + 28, yy + 11, 180, "Import queue", 16, true, WHITE);
         let review = self
             .jobs
             .iter()
             .filter(|j| j.needs_review(&self.jobs))
             .count();
-        for (i, label) in [
-            format!("All   {}", self.jobs.len()),
-            format!("Review   {review}"),
-            format!("Saved   {saved}"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            self.btn(
-                c,
-                left + wide - 332 + i as i32 * 103,
-                yy + 16,
-                99,
-                36,
-                &format!("tab{i}"),
-                label,
-                if self.tab == i { 2 } else { 3 },
-            )
-        }
-        c.line(ax, yy + 68, left + wide - 25, yy + 68, 1., LINE);
+        let l0 = format!("All  {}", self.jobs.len());
+        let l1 = format!("Review  {review}");
+        let l2 = format!("Saved  {saved}");
+        self.seg_row(
+            c,
+            left + wide - 318,
+            yy + 9,
+            302,
+            30,
+            &[
+                ("tab0", &l0, self.tab == 0),
+                ("tab1", &l1, self.tab == 1),
+                ("tab2", &l2, self.tab == 2),
+            ],
+        );
         let list: Vec<_> = self
             .jobs
             .iter()
@@ -1102,54 +1280,54 @@ impl App {
             })
             .cloned()
             .collect();
-        let rows = ((bottom - yy - 126) / 68).max(1) as usize;
+        let rows = ((bottom - yy - 102) / 64).max(1) as usize;
         let pages = list.len().div_ceil(rows).max(1);
         self.offset = self.offset.min(pages - 1);
         if list.is_empty() {
             let center = left + wide / 2;
-            let y = (yy + 68 + bottom) / 2 - 31;
-            c.panel(center - 29, y - 41, 58, 49, 12, 0x13283a, 0x254157);
+            let y = (yy + 48 + bottom) / 2 - 24;
+            c.panel(center - 26, y - 38, 52, 44, 6, FIELD, LINE);
             for i in 0..3 {
                 c.line(
-                    center - 12,
-                    y - 25 + 8 * i,
-                    center + 12 - 4 * i,
-                    y - 25 + 8 * i,
-                    2.,
+                    center - 11,
+                    y - 23 + 7 * i,
+                    center + 11 - 4 * i,
+                    y - 23 + 7 * i,
+                    1.8,
                     CYAN,
                 )
             }
             c.center(
                 ax,
-                y + 23,
-                wide - 54,
-                28,
+                y + 18,
+                wide - 48,
+                26,
                 [
                     "Your queue is empty",
                     "Nothing needs review",
                     "No movies saved yet",
                 ][self.tab],
-                19,
+                17,
                 true,
                 WHITE,
             );
             c.center(
                 ax,
-                y + 55,
-                wide - 54,
-                26,
+                y + 46,
+                wide - 48,
+                24,
                 [
                     "Read a disc or add a video to start your library.",
                     "Ambiguous titles and interrupted jobs will appear here.",
                     "Finished movies will be listed here with a preview.",
                 ][self.tab],
-                15,
+                14,
                 false,
                 SOFT,
             )
         } else {
             for (n, j) in list.iter().skip(self.offset * rows).take(rows).enumerate() {
-                let y = yy + 78 + n as i32 * 68;
+                let y = yy + 58 + n as i32 * 64;
                 let resolved = j.resolved_menu(&self.jobs).map(|s| format!("Saved later as {}", s.title()));
                 let color = if resolved.is_some() || j.phase=="Bonus disc" { SOFT } else if j.phase == "Saved" {
                     GREEN
@@ -1158,24 +1336,24 @@ impl App {
                 } else {
                     AMBER
                 };
-                let hot = self.hit(c, ax - 9, y, wide - 36, 62, &format!("job{}", &j.id));
+                let hot = self.hit(c, ax - 8, y, wide - 32, 58, &format!("job{}", &j.id));
                 c.panel(
-                    ax - 9,
+                    ax - 8,
                     y,
-                    wide - 36,
-                    62,
-                    9,
-                    if hot { 0x192c41 } else { 0x101e2e },
-                    if hot { 0x345778 } else { 0x152738 },
+                    wide - 32,
+                    58,
+                    4,
+                    if hot { PANEL_HEAD } else { FIELD },
+                    if hot { LINE_HI } else { LINE },
                 );
-                c.dot(ax + 9, y + 31, 5, color);
-                c.txt(ax + 27, y + 4, wide - 237, &j.title(), 16, true, WHITE);
-                c.txt(ax + 27, y + 30, wide - 226, resolved.as_deref().unwrap_or(&j.note), 13, false, SOFT);
+                c.dot(ax + 10, y + 29, 4, color);
+                c.txt(ax + 26, y + 6, wide - 230, &j.title(), 15, true, WHITE);
+                c.txt(ax + 26, y + 30, wide - 220, resolved.as_deref().unwrap_or(&j.note), 12, false, SOFT);
                 c.text(
-                    left + wide - 180,
-                    y + 15,
-                    126,
-                    30,
+                    left + wide - 176,
+                    y + 14,
+                    124,
+                    28,
                     &if resolved.is_some() {
                         "Resolved".into()
                     } else if j.paused.load(Ordering::Relaxed) && j.active() {
@@ -1185,49 +1363,47 @@ impl App {
                     } else {
                         j.phase.clone()
                     },
-                    14,
+                    13,
                     true,
                     color,
                     2,
                 );
-                c.icon(left + wide - 35, y + 31, "go", SOFT);
+                c.icon(left + wide - 32, y + 29, "go", SOFT);
                 if j.active() {
-                    c.panel(
-                        ax + 27,
-                        y + 54,
-                        ((wide - 238) as f32 * j.pct) as i32,
+                    c.fill_rect(
+                        ax + 26,
+                        y + 52,
+                        ((wide - 234) as f32 * j.pct) as i32,
                         2,
-                        0,
-                        CYAN,
                         CYAN,
                     )
                 }
             }
             c.txt(
                 ax,
-                bottom - 42,
+                bottom - 36,
                 220,
                 &format!("Page {} of {}", self.offset + 1, pages),
-                14,
+                13,
                 false,
                 MUTED,
             );
             self.btn(
                 c,
-                left + wide - 109,
-                bottom - 45,
-                37,
-                32,
+                left + wide - 96,
+                bottom - 38,
+                34,
+                28,
                 if self.offset > 0 { "prev" } else { "" },
                 "@back",
                 0,
             );
             self.btn(
                 c,
-                left + wide - 65,
-                bottom - 45,
-                37,
-                32,
+                left + wide - 56,
+                bottom - 38,
+                34,
+                28,
                 if self.offset + 1 < pages { "next" } else { "" },
                 "@go",
                 0,
@@ -1239,17 +1415,31 @@ impl App {
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
         } else if self.page == Page::Capture {
-            self.draw_capture_workspace(c, w, h);
+            if professional {
+                self.draw_pro_studio_workspace(c, w, h);
+            } else {
+                self.draw_capture_workspace(c, w, h);
+            }
         }
-        c.dot(34, h - 27, 4, if changes > 0 { AMBER } else { CYAN });
-        c.txt(51, h - 39, w - 220, &self.status, 14, false, SOFT);
+        // Bottom Studio Telemetry & Status Bar.
+        c.fill_rect(0, h - 28, w, 28, CHROME);
+        c.fill_rect(0, h - 28, w, 1, LINE);
+        c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
+        c.txt(32, h - 22, w - 340, &self.status, 12, false, SOFT);
+        let mode_tag = if professional { "PRO STUDIO" } else { "BASIC MODE" };
+        let container_tag = self
+            .studio_settings
+            .get_text("output.container")
+            .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
+            .replace('_', " ")
+            .to_uppercase();
         c.text(
-            w - 175,
-            h - 43,
-            146,
-            30,
-            "DISC LIBRARY",
-            12,
+            w - 300,
+            h - 23,
+            282,
+            20,
+            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            11,
             true,
             MUTED,
             2,
@@ -1272,6 +1462,7 @@ include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_pro_workspace.rs");
 include!("events.rs");
 
 #[cfg(test)]
@@ -2031,6 +2222,317 @@ mod ui_tests {
         );
     }
 
+    fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
+        assert!(!app.hits.is_empty(), "{context}: no hit targets rendered");
+        for (i, a) in app.hits.iter().enumerate() {
+            assert!(
+                a.w >= 24 && a.h >= 24,
+                "{context}: hit {:?} too small ({}x{}) at ({},{})",
+                a.action,
+                a.w,
+                a.h,
+                a.x,
+                a.y
+            );
+            assert!(
+                a.x >= 0 && a.y >= 0 && a.x + a.w <= w && a.y + a.h <= h,
+                "{context}: hit {:?} ({},{},{}x{}) exceeds canvas {}x{}",
+                a.action,
+                a.x,
+                a.y,
+                a.w,
+                a.h,
+                w,
+                h
+            );
+            for b in app.hits.iter().skip(i + 1) {
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "{context}: hits {:?} ({},{},{}x{}) and {:?} ({},{},{}x{}) overlap",
+                    a.action,
+                    a.x,
+                    a.y,
+                    a.w,
+                    a.h,
+                    b.action,
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unified_pro_studio_mode_switch_and_layouts_e2e() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("unified-pro-studio-e2e");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+
+        // Starts in Basic Mode with standard MP4 default and integrated header chrome.
+        assert!(!app.is_professional());
+        assert_eq!(
+            app.studio_settings.get_text("output.container").unwrap(),
+            "mp4"
+        );
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1200, 750, "basic-main-1200x750");
+
+        // Mode switch lives directly inside the 48px top header bar (no dangling second-row pill).
+        let basic_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "capmode:basic")
+            .expect("header missing capmode:basic");
+        let pro_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "capmode:professional")
+            .expect("header missing capmode:professional");
+        assert!(
+            basic_hit.y + basic_hit.h <= 48 && pro_hit.y + pro_hit.h <= 48,
+            "mode switcher must stay inside the 48px header bar"
+        );
+
+        // Switching to Professional Mode from Main switches the ENTIRE window into the
+        // multi-pane studio workspace and selects Hybrid MP4 default.
+        app.action("capmode:professional").unwrap();
+        assert!(app.is_professional());
+        assert!(app.page == Page::Capture);
+        assert_eq!(
+            app.studio_settings.get_text("output.container").unwrap(),
+            "hybrid_mp4"
+        );
+        assert!(app.studio_settings.get_bool("studio.studio_mode").unwrap());
+
+        // Validate clean non-overlapping geometry across all 4 Pro Studio dock layouts
+        // and standard workstation viewports.
+        for layout in ["broadcast", "edit_color", "macros", "compact"] {
+            app.action(&format!("pro:layout:{layout}")).unwrap();
+            for &(w, h) in &[(1200, 750), (1600, 1100), (1920, 1080)] {
+                let mut c = Canvas::new(w, h);
+                app.draw(&mut c);
+                assert_clean_hit_geometry(&app, w, h, &format!("pro-{layout}-{w}x{h}"));
+            }
+        }
+
+        // Exercise Broadcast workspace docks: scenes, layers, audio mixer, transitions,
+        // container picker, replay buffer, and virtual camera.
+        app.action("pro:layout:broadcast").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "pro:transition_exec",
+            "pro:studio_mode",
+            "pro:scene_add",
+            "pro:container:hybrid_mp4",
+            "pro:container:mkv",
+            "pro:container:mov",
+            "pro:replay_toggle",
+            "pro:vcam_toggle",
+            "capture_toggle",
+            "cs_stream",
+            "pro:mute:1",
+            "pro:solo:1",
+            "pro:gain_up:1",
+            "pro:gain_dn:1",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == key),
+                "broadcast Pro Studio missing control {key}"
+            );
+        }
+
+        let before_scenes = app.mcp.studio_scenes_snapshot().0.len();
+        app.action("pro:scene_add").unwrap();
+        assert!(
+            app.mcp.studio_scenes_snapshot().0.len() > before_scenes,
+            "pro:scene_add must add a scene"
+        );
+        app.action("pro:transition_exec").unwrap();
+        app.action("pro:mute:1").unwrap();
+        assert!(
+            app.mcp.studio_audio_snapshot().1[0].1,
+            "pro:mute:1 must mute track 1"
+        );
+        app.action("pro:solo:1").unwrap();
+        assert!(app.pro_solo_tracks.contains(&1));
+        app.action("pro:gain_up:1").unwrap();
+        assert!(
+            app.mcp.studio_audio_snapshot().1[0].2 > 0.0,
+            "pro:gain_up:1 must raise track 1 gain"
+        );
+        app.action("pro:container:mov").unwrap();
+        assert_eq!(
+            app.studio_settings.get_text("output.container").unwrap(),
+            "mov"
+        );
+        app.action("pro:replay_toggle").unwrap();
+        app.action("pro:vcam_toggle").unwrap();
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+
+        // Exercise Edit & Color NLE dock.
+        app.action("pro:layout:edit_color").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "pro:set:nle.frame_timing:cfr",
+            "pro:set:nle.timecode_drop_frame:true",
+            "pro:set:nle.color_primaries:bt2020",
+            "pro:set:nle.transfer_function:pq_st2084",
+            "pro:set:nle.interchange_format:fcpxml",
+            "pro:set:nle.audio_codec:flac",
+            "pro:set:nle.proxy_enabled:true",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == key),
+                "edit_color Pro Studio missing NLE control {key}"
+            );
+        }
+        app.action("pro:set:nle.interchange_format:fcpxml").unwrap();
+        let after_interchange = app
+            .studio_settings
+            .get_text("nle.interchange_format")
+            .unwrap()
+            .to_owned();
+        assert_eq!(after_interchange, "fcpxml");
+
+        // Relaunch GUI and verify persisted Professional state and settings.
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch app");
+        assert!(relaunched.is_professional());
+        assert_eq!(
+            relaunched.studio_settings.get_text("pro.layout").unwrap(),
+            "edit_color"
+        );
+        assert_eq!(
+            relaunched
+                .studio_settings
+                .get_text("output.container")
+                .unwrap(),
+            "mov"
+        );
+        assert_eq!(
+            relaunched
+                .studio_settings
+                .get_text("nle.interchange_format")
+                .unwrap(),
+            after_interchange
+        );
+    }
+
+    #[test]
+    fn settings_live_config_full_roundtrip_e2e() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-live-config-e2e");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Live Config MUST stay completely off the Main page.
+        app.page = Page::Main;
+        app.draw(&mut canvas);
+        for forbidden in ["cfg:save", "cfg:validate", "cfg:reload", "cfg:tab:0", "adv:open"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == forbidden),
+                "Main page must not render Live Config control {forbidden}"
+            );
+        }
+
+        // Open Settings and verify all 6 tabs render cleanly with zero overlaps.
+        app.action("settings_page").unwrap();
+        assert!(app.page == Page::Settings);
+        for tab in 0..6 {
+            app.action(&format!("cfg:tab:{tab}")).unwrap();
+            for &(w, h) in &[(1200, 750), (1600, 1100)] {
+                let mut c = Canvas::new(w, h);
+                app.draw(&mut c);
+                assert_clean_hit_geometry(&app, w, h, &format!("settings-tab-{tab}-{w}x{h}"));
+            }
+        }
+
+        // Search filter narrows Live Config settings and lets the user edit, validate,
+        // save to studio.json, and reload cleanly.
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("output.container");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "cfg:cycle:output.container"),
+            "search must show output.container control"
+        );
+        app.action("cfg:cycle:output.container").unwrap();
+        let chosen_container = app
+            .studio_settings
+            .get_text("output.container")
+            .unwrap()
+            .to_owned();
+        assert_ne!(chosen_container, "mp4");
+
+        // Switch to NLE & Color tab, clear search, and edit an NLE setting.
+        app.action("cfg:search_clear").unwrap();
+        app.action("cfg:tab:3").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("nle.interchange_format");
+        app.draw(&mut canvas);
+        app.action("cfg:cycle:nle.interchange_format").unwrap();
+        let chosen_interchange = app
+            .studio_settings
+            .get_text("nle.interchange_format")
+            .unwrap()
+            .to_owned();
+
+        // Validate and persist to studio.json.
+        app.action("cfg:validate").unwrap();
+        assert!(
+            app.settings_validation.starts_with("Valid"),
+            "unexpected validation summary: {}",
+            app.settings_validation
+        );
+        app.action("cfg:save").unwrap();
+        let disk_json = fs::read_to_string(data.path.join("studio.json"))
+            .expect("studio.json must be written on cfg:save");
+        assert!(disk_json.contains(&chosen_container));
+        assert!(disk_json.contains(&chosen_interchange));
+
+        // Mutate in-memory then reload from studio.json to verify live reload.
+        app.studio_settings
+            .set_user(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("ts".into()),
+            )
+            .unwrap();
+        app.action("cfg:reload").unwrap();
+        assert_eq!(
+            app.studio_settings.get_text("output.container").unwrap(),
+            chosen_container
+        );
+
+        // Relaunch App and verify studio.json persistence across sessions.
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch app");
+        assert_eq!(
+            relaunched
+                .studio_settings
+                .get_text("output.container")
+                .unwrap(),
+            chosen_container
+        );
+        assert_eq!(
+            relaunched
+                .studio_settings
+                .get_text("nle.interchange_format")
+                .unwrap(),
+            chosen_interchange
+        );
+    }
+
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
@@ -2054,12 +2556,13 @@ mod ui_tests {
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
         // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 7] = [
+        let files: [(&str, &str); 8] = [
             ("ui.rs", include_str!("ui.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
+            ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
             ("library_ui.rs", include_str!("library_ui.rs")),
         ];

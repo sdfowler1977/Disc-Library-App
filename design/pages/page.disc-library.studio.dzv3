@@ -1,0 +1,60 @@
+{
+  "content_digest": "sha256:554a5fafe09857601506ddc21b7faa121adb85034cb4b18d1532cae719861255",
+  "content_widgets": [
+    "widget.disc-library.studio-header-chrome",
+    "widget.disc-library.pro-studio-workspace",
+    "widget.disc-library.capture-studio",
+    "widget.disc-library.stream-deck-pad",
+    "widget.disc-library.audio-mixer"
+  ],
+  "declaration_kind": "main_page",
+  "description": "Multi-pane Professional Mode studio workspace with dual preview and program monitors, scenes, sources, audio mixer, transitions, controls, macro pad and customizable dock layouts.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": [
+        "title_action",
+        "primary_work",
+        "live_config",
+        "evidence_status",
+        "overlay_stack",
+        "context_support",
+        "breakaway_registry"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.studio"
+  },
+  "id": "page.disc-library.studio",
+  "layout": {
+    "chrome": "unified_header_tabs_segmented_mode",
+    "docks": [
+      "scenes",
+      "sources",
+      "audio_mixer",
+      "transitions_controls",
+      "pipeline_macros"
+    ],
+    "layouts": [
+      "broadcast",
+      "edit_color",
+      "macros",
+      "compact"
+    ],
+    "stage": "dual_preview_program"
+  },
+  "stable_id": "80a5f444-f5cf-568a-a6fb-240edb3ed45f",
+  "surface_class": "main_page",
+  "title": "Broadcast Studio",
+  "web_policy": {
+    "authorizes_web": false,
+    "html_webview": false
+  }
+}

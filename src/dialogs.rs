@@ -91,7 +91,7 @@ impl App {
             return
         }
         if matches!(self.page, Page::Connections | Page::Details) {
-            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
+            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "System Overrides", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
             let paired = home().join("worker.peer").is_file();
@@ -597,6 +597,30 @@ impl App {
         if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
+            if let Some((active_key, draft)) = self.settings_editing.as_mut() {
+                let is_search = active_key == "@search";
+                for ch in s.chars() {
+                    if self.all && (ch == '\u{8}' || !ch.is_control()) {
+                        draft.clear();
+                        self.all = false;
+                    }
+                    if ch == '\u{8}' {
+                        draft.pop();
+                    } else if ch == '\r' || ch == '\n' {
+                        if let Err(error) = self.commit_live_config_edit() {
+                            self.status = error;
+                        }
+                        return;
+                    } else if !ch.is_control() {
+                        draft.push(ch);
+                    }
+                }
+                if is_search {
+                    self.settings_search = draft.clone();
+                    self.settings_page = 0;
+                }
+                return;
+            }
             if let Some((_, draft)) = self.accelerator_editing.as_mut() {
                 for ch in s.chars() {
                     if self.all && (ch == '\u{8}' || !ch.is_control()) {
@@ -743,6 +767,7 @@ impl App {
     }
     fn apply(&mut self) -> R<()> {
         self.commit_accelerator_edit()?;
+        self.commit_live_config_edit()?;
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -773,6 +798,7 @@ impl App {
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         crate::accelerator::configure(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
@@ -809,7 +835,10 @@ impl App {
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
-        if key == "reset" { self.accelerator_editing = None; }
+        if key == "reset" {
+            self.accelerator_editing = None;
+            self.settings_editing = None;
+        }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
@@ -817,6 +846,12 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(res) = self.handle_settings_live_config_action(key) {
+            return res;
+        }
+        if let Some(res) = self.handle_pro_studio_action(key) {
+            return res;
         }
         if let Some(action)=key.strip_prefix("lib:"){
             if let Err(e)=self.library_action(action){self.lib.note=e.clone();return Err(e)}
@@ -893,9 +928,20 @@ impl App {
                 clip(self.win, Some(&self.mcp.key));
                 self.peer_status = "Harness token copied to clipboard.".into()
             }
+            "nav_home" => {
+                self.cap_editing.clear();
+                self.settings_editing = None;
+                self.page = Page::Main;
+            }
             "destination" => self.open(self.cfg.dest.clone().into())?,
             "settings_page" => {
                 self.cap_editing.clear();
+                if self.settings_editing.is_none() {
+                    if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                        self.studio_settings = reg;
+                        self.refresh_settings_validation();
+                    }
+                }
                 self.page = Page::Settings;
             }
             "capture_page" => {
@@ -992,11 +1038,33 @@ impl App {
             }
             "capmode:basic" => {
                 self.edit.extra.capture_mode = "basic".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
+                self.capture_studio
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                self.stream_deck
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
+                let _ = self.mcp.studio_set_mode("basic");
+                self.refresh_settings_validation();
                 self.cap_editing.clear();
+                self.status = "Basic Mode active — streamlined disc intake and standard MP4 capture.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
+                self.capture_studio
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                self.stream_deck
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
+                let _ = self.mcp.studio_set_mode("professional");
+                self.refresh_settings_validation();
                 self.cap_editing.clear();
+                if self.page == Page::Main {
+                    self.cap_sources = crate::capture::list_sources();
+                    self.page = Page::Capture;
+                }
+                self.status = "Professional Mode active — full multi-pane studio workspace (Hybrid MP4 default).".into();
             }
             "capautorec" => {
                 self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;

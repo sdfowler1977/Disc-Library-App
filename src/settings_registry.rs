@@ -306,6 +306,14 @@ pub enum Unit {
     Folder,
     /// One of a fixed set of names.
     Choice,
+    /// Frequency in hertz.
+    Hertz,
+    /// Size in megabytes.
+    Megabytes,
+    /// Luminance in nits.
+    Nits,
+    /// A dimensionless ratio.
+    Ratio,
 }
 
 impl Unit {
@@ -327,6 +335,10 @@ impl Unit {
             Unit::Count => "count",
             Unit::Folder => "path",
             Unit::Choice => "choice",
+            Unit::Hertz => "hertz",
+            Unit::Megabytes => "megabytes",
+            Unit::Nits => "nits",
+            Unit::Ratio => "ratio",
         }
     }
 }
@@ -341,6 +353,8 @@ impl Unit {
 pub enum Rule {
     /// A switch.
     Boolean,
+    /// Any whole number, positive, negative or zero.
+    AnyInt,
     /// A number larger than zero.
     Positive,
     /// A number of zero or more.
@@ -374,7 +388,7 @@ impl Rule {
             ));
         }
         match self {
-            Rule::Boolean => Ok(()),
+            Rule::Boolean | Rule::AnyInt => Ok(()),
             Rule::Positive => match value {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
@@ -1457,6 +1471,13 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     );
     basic.insert("enc.target_height".to_owned(), SettingValue::Int(1080));
     basic.insert("audio.bitrate_kbps".to_owned(), SettingValue::Int(192));
+    basic.insert(
+        "output.container".to_owned(),
+        SettingValue::Text("mp4".to_owned()),
+    );
+    basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
+    basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
+    basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
     presets.insert(Mode::Basic, basic);
 
     let mut professional = BTreeMap::new();
@@ -1468,6 +1489,17 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     );
     professional.insert("enc.target_height".to_owned(), SettingValue::Int(1080));
     professional.insert("audio.bitrate_kbps".to_owned(), SettingValue::Int(192));
+    professional.insert(
+        "output.container".to_owned(),
+        SettingValue::Text("hybrid_mp4".to_owned()),
+    );
+    professional.insert("studio.studio_mode".to_owned(), SettingValue::Bool(true));
+    professional.insert("video.fps_num".to_owned(), SettingValue::Int(60));
+    professional.insert("audio.bit_depth".to_owned(), SettingValue::Int(24));
+    professional.insert(
+        "pro.layout".to_owned(),
+        SettingValue::Text("broadcast".to_owned()),
+    );
     presets.insert(Mode::Professional, professional);
 
     presets
@@ -1572,6 +1604,27 @@ impl SettingsRegistry {
     pub fn set_mode(&mut self, mode: Mode) {
         self.overrides
             .insert(MODE_KEY.to_owned(), SettingValue::Text(mode.key().to_owned()));
+    }
+
+    /// Count of persisted user overrides excluding the running mode key.
+    pub fn override_count(&self) -> usize {
+        self.overrides.keys().filter(|k| k.as_str() != MODE_KEY).count()
+    }
+
+    /// Remove a single user override so the key falls back to preset or default.
+    pub fn clear_user_override(&mut self, key: &str) {
+        if key != MODE_KEY {
+            self.overrides.remove(key);
+        }
+    }
+
+    /// Clear all user overrides while preserving the selected operating mode.
+    pub fn reset_user_overrides(&mut self) {
+        let mode = self.overrides.get(MODE_KEY).cloned();
+        self.overrides.clear();
+        if let Some(m) = mode {
+            self.overrides.insert(MODE_KEY.to_owned(), m);
+        }
     }
 
     /// The value a setting holds and the layer it came from.
@@ -2665,4 +2718,497 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+
+    // -----------------------------------------------------------------------
+    // Studio workspace, broadcast streaming, recording, audio & video controls
+    // -----------------------------------------------------------------------
+    let studio_choices: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "pro.layout",
+            "Studio workspace dock layout",
+            "broadcast",
+            &["broadcast", "edit_color", "macros", "compact"],
+        ),
+        (
+            "stream.protocol",
+            "Stream transport protocol",
+            "rtmps",
+            &["rtmp", "rtmps", "srt", "whip", "custom"],
+        ),
+        (
+            "output.container",
+            "Recording container format",
+            "mp4",
+            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4", "webm"],
+        ),
+        (
+            "output.video_encoder",
+            "Video encoder codec",
+            "h264",
+            &["auto", "h264", "hevc", "av1", "prores", "dnxhr", "vp9", "mpeg2"],
+        ),
+        (
+            "output.rate_control",
+            "Video rate control",
+            "vbr",
+            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+        ),
+        (
+            "output.encoder_preset",
+            "Encoder speed and quality preset",
+            "balanced",
+            &["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"],
+        ),
+        (
+            "output.profile",
+            "Video bitstream profile",
+            "high",
+            &["baseline", "main", "high", "main10", "high422", "high444"],
+        ),
+        (
+            "output.multipass",
+            "Multipass encoding mode",
+            "single",
+            &["single", "quarter_res", "full_res"],
+        ),
+        (
+            "output.split_mode",
+            "Automatic recording file split",
+            "none",
+            &["none", "time", "size", "manual"],
+        ),
+        (
+            "output.audio_encoder",
+            "Recording audio encoder",
+            "aac",
+            &["aac", "pcm", "flac", "opus", "ac3"],
+        ),
+        (
+            "output.virtual_camera_source",
+            "Virtual camera output feed",
+            "program",
+            &["program", "preview", "scene"],
+        ),
+        (
+            "audio.channels",
+            "Audio channel layout",
+            "stereo",
+            &["mono", "stereo", "surround_2_1", "surround_4_0", "surround_5_1", "surround_7_1"],
+        ),
+        (
+            "audio.meter_decay_rate",
+            "Audio meter decay rate",
+            "fast",
+            &["fast", "medium", "slow"],
+        ),
+        (
+            "audio.meter_type",
+            "Audio peak meter mode",
+            "true_peak",
+            &["sample_peak", "true_peak", "lufs_momentary"],
+        ),
+        (
+            "video.downscale_filter",
+            "Canvas downscale filter",
+            "lanczos",
+            &["bilinear", "area", "bicubic", "lanczos"],
+        ),
+        (
+            "video.fps_mode",
+            "Frame rate mode",
+            "common",
+            &["common", "integer", "fractional"],
+        ),
+        (
+            "video.color_format",
+            "Video pixel color format",
+            "nv12",
+            &["nv12", "i420", "i444", "p010", "p216", "rgba", "bgra"],
+        ),
+        (
+            "video.color_space",
+            "Video color space",
+            "rec709",
+            &["rec601", "rec709", "rec2020_pq", "rec2020_hlg", "srgb"],
+        ),
+        (
+            "video.color_range",
+            "Video luma range",
+            "limited",
+            &["limited", "full"],
+        ),
+        (
+            "video.transition_kind",
+            "Default scene transition",
+            "fade",
+            &["cut", "fade", "swipe", "luma_wipe"],
+        ),
+        (
+            "hotkeys.focus_behavior",
+            "Hotkey focus policy",
+            "never_disable",
+            &["never_disable", "disable_when_not_focused", "disable_when_focused"],
+        ),
+        // -------------------------------------------------------------------
+        // NLE interchange, timecode, color & proxy compatibility controls
+        // -------------------------------------------------------------------
+        (
+            "nle.frame_timing",
+            "Edit timeline frame timing",
+            "cfr",
+            &["cfr", "vfr"],
+        ),
+        (
+            "nle.timecode_source",
+            "Timecode generator mode",
+            "record_run",
+            &["free_run", "record_run", "sdi_vitc", "zero_start"],
+        ),
+        (
+            "nle.field_order",
+            "Field dominance order",
+            "progressive",
+            &["progressive", "tff", "bff"],
+        ),
+        (
+            "nle.pixel_aspect_ratio",
+            "Pixel aspect ratio",
+            "square_1_1",
+            &[
+                "square_1_1",
+                "dv_ntsc_4_3",
+                "dv_ntsc_16_9",
+                "dv_pal_4_3",
+                "dv_pal_16_9",
+                "anamorphic_2_1",
+            ],
+        ),
+        (
+            "nle.color_primaries",
+            "Interchange color primaries",
+            "bt709",
+            &["bt709", "bt2020", "bt601_ntsc", "bt601_pal", "dci_p3"],
+        ),
+        (
+            "nle.transfer_function",
+            "Interchange transfer curve",
+            "bt709",
+            &["bt709", "pq_st2084", "hlg", "srgb", "linear"],
+        ),
+        (
+            "nle.matrix_coefficients",
+            "Interchange color matrix",
+            "bt709",
+            &["bt709", "bt2020_ncl", "bt601"],
+        ),
+        (
+            "nle.proxy_codec",
+            "Proxy media codec",
+            "prores_proxy",
+            &["prores_proxy", "dnxhr_lb", "h264_intra", "hevc_intra"],
+        ),
+        (
+            "nle.proxy_resolution",
+            "Proxy media resolution",
+            "half",
+            &["half", "quarter", "720p", "1080p"],
+        ),
+        (
+            "nle.interchange_format",
+            "Timeline interchange export",
+            "edl_cmx3600",
+            &["none", "edl_cmx3600", "fcpxml", "aaf", "all"],
+        ),
+        (
+            "nle.chapter_source",
+            "Chapter marker source",
+            "all",
+            &["disc_chapters", "scene_cuts", "manual_markers", "all"],
+        ),
+        (
+            "nle.audio_codec",
+            "Edit-ready audio codec",
+            "pcm_s24le",
+            &["pcm_s24le", "pcm_s16le", "aac", "flac"],
+        ),
+        (
+            "nle.audio_track_layout",
+            "Edit-ready audio track routing",
+            "split_stems",
+            &["single_mix", "split_stems", "six_track_iso", "all_discrete"],
+        ),
+        (
+            "nle.delivery_preset",
+            "Delivery mastering preset",
+            "edit_master",
+            &[
+                "edit_master",
+                "broadcast_hd",
+                "broadcast_uhd_hdr",
+                "streaming_archive",
+                "living_room_1080p",
+                "living_room_4k",
+                "mobile_compact",
+            ],
+        ),
+        // -------------------------------------------------------------------
+        // Optical disc, multi-language, VHS/TBC & restoration controls
+        // -------------------------------------------------------------------
+        (
+            "disc.subtitle_mode",
+            "Subtitle delivery mode",
+            "embedded",
+            &["embedded", "burn_in", "sidecar_srt", "all"],
+        ),
+        (
+            "disc.dvd_menu_navigation",
+            "DVD title selection policy",
+            "auto_play",
+            &["auto_play", "manual_menu", "extract_all_titles"],
+        ),
+        (
+            "disc.bdmv_playlist_strategy",
+            "Blu-ray playlist selection",
+            "longest_feature",
+            &["longest_feature", "all_episodes", "manual"],
+        ),
+        (
+            "vhs.tbc_line_lock",
+            "Time base corrector line lock",
+            "standard",
+            &["off", "standard", "aggressive"],
+        ),
+        (
+            "vhs.deinterlace_mode",
+            "Field deinterlacer mode",
+            "auto",
+            &["auto", "bob", "yadif", "ivtc", "off"],
+        ),
+        (
+            "vhs.restore_preset",
+            "Media restoration profile",
+            "none",
+            &[
+                "none",
+                "clean_dvd",
+                "noisy_dvd",
+                "vhs_home",
+                "vhs_ep_lp",
+                "film_grain",
+                "animation",
+            ],
+        ),
+    ];
+    for &(key, label, default_val, choices) in studio_choices {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(default_val.to_owned()),
+            Rule::Choice(choices),
+            BOTH_MODES,
+            2,
+        ));
+    }
+
+    let studio_bools: &[(&str, &str, bool)] = &[
+        ("studio.studio_mode", "Dual Preview and Program studio mode", false),
+        ("studio.confirm_stream_start", "Confirm before starting stream", true),
+        ("studio.confirm_record_stop", "Confirm before stopping recording", false),
+        ("studio.auto_record_when_streaming", "Record automatically when streaming", false),
+        ("studio.keep_recording_when_stream_stops", "Keep recording when stream stops", true),
+        ("studio.snapping_enabled", "Snap sources to canvas guides", true),
+        ("studio.projectors_always_on_top", "Keep preview projectors on top", false),
+        ("studio.system_tray_enabled", "Enable system tray indicator", true),
+        ("studio.minimize_to_tray", "Minimize window to system tray", false),
+        ("stream.multitrack_video", "Multi-rendition broadcast video", false),
+        ("stream.auto_reconnect", "Reconnect automatically on drop", true),
+        ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
+        ("stream.low_latency_network", "Low-latency network pacing", true),
+        ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("output.auto_remux_mp4", "Remux finished recordings to MP4", true),
+        ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
+        ("output.replay_buffer_enabled", "Enable live replay buffer", true),
+        ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
+        ("audio.noise_gate_enabled", "Audio noise gate filter", false),
+        ("audio.compressor_enabled", "Audio downward compressor", false),
+        ("audio.limiter_enabled", "Master true-peak limiter", true),
+        ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
+        ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),
+        ("nle.write_nclx_colr_atom", "Write NCLX color and aspect atoms", true),
+        ("nle.write_clean_aperture", "Write clean aperture atom", true),
+        ("nle.proxy_enabled", "Generate edit-ready proxy media", false),
+        ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
+        ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
+        ("nle.chapter_markers", "Embed chapter markers and text track", true),
+        ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
+        ("disc.multi_language_audio", "Save multiple audio language tracks", true),
+        ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
+        ("vhs.tbc_enabled", "Analog tape time base corrector", false),
+        ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+    ];
+    for &(key, label, default_val) in studio_bools {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(default_val),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ));
+    }
+
+    let studio_ints: &[(&str, &str, i64, Unit, Rule)] = &[
+        ("studio.snap_distance_px", "Source snap distance", 10, Unit::Pixels, Rule::NonNegative),
+        ("stream.reconnect_delay_sec", "Stream reconnect delay", 2, Unit::Seconds, Rule::Positive),
+        ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
+        ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
+        ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
+        ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
+        ("output.qp_crf", "Constant quality QP / CRF level", 18, Unit::Level, Rule::NonNegative),
+        ("output.keyframe_interval_sec", "Keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
+        ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::NonNegative),
+        ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
+        ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
+        ("output.split_megabytes", "Split recording file size", 0, Unit::Megabytes, Rule::NonNegative),
+        ("output.audio_bitrate_kbps", "Recording audio bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
+        ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
+        ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
+        ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
+        ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
+        ("video.output_width", "Output scaled width", 1920, Unit::Pixels, Rule::PictureSize),
+        ("video.output_height", "Output scaled height", 1080, Unit::Pixels, Rule::PictureSize),
+        ("video.fps_num", "Frame rate numerator", 30, Unit::FramesPerSecond, Rule::Positive),
+        ("video.fps_den", "Frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("video.sdr_white_nits", "SDR reference white level", 300, Unit::Nits, Rule::Positive),
+        ("video.hdr_nominal_peak_nits", "HDR nominal peak luminance", 1000, Unit::Nits, Rule::Positive),
+        ("video.transition_duration_ms", "Scene transition duration", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
+        ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
+        ("vhs.chroma_shift_y", "Analog chroma vertical shift", 0, Unit::Pixels, Rule::AnyInt),
+        ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
+    ];
+    for &(key, label, value, unit, rule) in studio_ints {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+
+    let studio_floats: &[(&str, &str, f64, Unit, Rule)] = &[
+        ("audio.noise_gate_close_db", "Noise gate close threshold", -45.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+    ];
+    for &(key, label, value, unit, rule) in studio_floats {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            unit,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+
+    let studio_texts: &[(&str, &str, &str)] = &[
+        ("stream.service", "Streaming service preset", "Custom"),
+        ("stream.server", "Stream ingest URL", ""),
+        ("stream.key_ref", "Stream key secret reference", ""),
+        ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
+        ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
+        ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
+        ("audio.monitoring_device", "Audio monitoring output device", "Default"),
+        ("audio.desktop_device_1", "Desktop audio input 1", "Default"),
+        ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
+        ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
+        ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
+        ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
+        ("hotkeys.start_stream", "Hotkey: Start streaming", "Ctrl+Shift+L"),
+        ("hotkeys.stop_stream", "Hotkey: Stop streaming", "Ctrl+Shift+K"),
+        ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
+        ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
+        ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
+        ("automation.playbook_dir", "Playbook scripts folder", ""),
+        ("automation.startup_playbook", "Playbook to run on start", ""),
+        ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
+        ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+    ];
+    for &(key, label, default_val) in studio_texts {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(default_val.to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ));
+    }
+}
+
+/// Group any registered setting key into its Settings tab category.
+pub fn setting_category(key: &str) -> &'static str {
+    if key.starts_with("stream.")
+        || key.starts_with("output.")
+        || key.starts_with("srt.")
+        || key.starts_with("studio.")
+        || key.starts_with("pro.")
+        || key.starts_with("replay.")
+        || key.starts_with("hotkeys.")
+        || key.starts_with("playbooks.")
+        || key.starts_with("automation.")
+        || key.starts_with("cap.")
+        || key == MODE_KEY
+    {
+        "broadcast_output"
+    } else if key.starts_with("audio.") || key.starts_with("video.") {
+        "audio_video"
+    } else if key.starts_with("nle.")
+        || key == "interchange_atoms"
+        || key == "timeline_edl"
+        || key == "proxy_smartrender"
+        || key == "time_remap"
+        || key == "keyframe_motion"
+        || key == "motion_graphics"
+    {
+        "nle_color"
+    } else if key.starts_with("disc.")
+        || key.starts_with("vhs.")
+        || key.starts_with("organizer.")
+        || key.starts_with("compute.")
+        || key.starts_with("accelerator")
+        || key.starts_with("upscale.")
+        || key.starts_with("restore.")
+        || key.starts_with("denoise_grain")
+        || key.starts_with("enc.")
+        || key.starts_with("render.")
+        || key.starts_with("daemon.")
+    {
+        "disc_tape_compute"
+    } else {
+        "studio_json"
+    }
 }
