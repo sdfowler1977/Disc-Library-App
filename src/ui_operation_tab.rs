@@ -1006,6 +1006,411 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_file_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "probe" => {
+            let container = response["container"].as_str().unwrap_or("unknown");
+            push_wrapped(&mut lines, format!("File probe  ·  Container: {container}"));
+            if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Path: {path}"));
+            }
+            let mut meta = Vec::new();
+            if let Some(size) = response["size_bytes"].as_u64() {
+                meta.push(format!("Size: {}", format_byte_count(size)));
+            }
+            if let Some(duration_ms) = response["duration_ms"].as_u64() {
+                meta.push(format!("Duration: {}", format_duration_ms(duration_ms)));
+            }
+            if !meta.is_empty() {
+                push_wrapped(&mut lines, meta.join("  ·  "));
+            }
+            if let Some(video) = response.get("video").and_then(OperationValue::as_object) {
+                let codec = video.get("codec").and_then(OperationValue::as_str).unwrap_or("unknown");
+                let width = video.get("width").and_then(OperationValue::as_u64).unwrap_or(0);
+                let height = video.get("height").and_then(OperationValue::as_u64).unwrap_or(0);
+                let mut detail = format!("Video: {codec}  ·  {width}x{height}");
+                if let Some(rate) = video.get("frame_rate").and_then(OperationValue::as_f64) {
+                    detail.push_str(&format!("  ·  {rate:.3} fps"));
+                }
+                if let Some(interlaced) = video.get("interlaced").and_then(OperationValue::as_bool) {
+                    detail.push_str(if interlaced { "  ·  interlaced" } else { "  ·  progressive" });
+                }
+                push_wrapped(&mut lines, detail);
+            }
+            if let Some(audio) = response.get("audio").and_then(OperationValue::as_object) {
+                let codec = audio.get("codec").and_then(OperationValue::as_str).unwrap_or("unknown");
+                let mut parts = vec![format!("Audio: {codec}")];
+                if let Some(rate) = audio.get("sample_rate").and_then(OperationValue::as_u64) {
+                    parts.push(format!("{rate} Hz"));
+                }
+                if let Some(ch) = audio.get("channels").and_then(OperationValue::as_u64) {
+                    parts.push(format!("{ch} ch"));
+                }
+                push_wrapped(&mut lines, parts.join("  ·  "));
+            }
+            if let Some(restoration) = response.get("restoration").and_then(OperationValue::as_object) {
+                let mut notes = Vec::new();
+                if let Some(era) = restoration.get("era").and_then(OperationValue::as_str) {
+                    notes.push(format!("Era: {era}"));
+                }
+                let issues: Vec<&str> = restoration
+                    .get("issues")
+                    .and_then(OperationValue::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(OperationValue::as_str)
+                    .collect();
+                if !issues.is_empty() {
+                    notes.push(format!("Issues: {}", issues.join(", ")));
+                }
+                let steps: Vec<&str> = restoration
+                    .get("steps")
+                    .and_then(OperationValue::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(OperationValue::as_str)
+                    .collect();
+                if !steps.is_empty() {
+                    notes.push(format!("Steps: {}", steps.join(", ")));
+                }
+                if !notes.is_empty() {
+                    push_wrapped(&mut lines, notes.join("  ·  "));
+                }
+            }
+        }
+        "scan" => {
+            let files = response["files"].as_u64().unwrap_or(0);
+            let ready = response["ready"].as_u64().unwrap_or(0);
+            let duplicates = response["duplicates"].as_u64().unwrap_or(0);
+            let rejected = response["rejected"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Folder scan  ·  {files} file(s)  ·  {ready} ready  ·  {duplicates} duplicate(s)  ·  {rejected} rejected"
+                ),
+            );
+            if let Some(root) = response["root"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Root: {root}"));
+            }
+            let scanned = response["scanned"].as_u64().unwrap_or(0);
+            let skipped = response["skipped"].as_u64().unwrap_or(0);
+            let restoration = response["needing_restoration"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Scanned: {scanned}  ·  Skipped: {skipped}  ·  Needing restoration: {restoration}"
+                ),
+            );
+            for entry in response["entries"].as_array().into_iter().flatten() {
+                let path = entry["path"].as_str().unwrap_or("(unnamed)");
+                let state = entry["state"].as_str().unwrap_or("unknown");
+                let container = entry["container"].as_str().unwrap_or("unknown");
+                let mut detail = format!("{path}  ·  {state}  ·  {container}");
+                if let Some(video) = entry["video"].as_str() {
+                    detail.push_str(&format!("  ·  video {video}"));
+                }
+                if let Some(audio) = entry["audio"].as_str() {
+                    detail.push_str(&format!("  ·  audio {audio}"));
+                }
+                push_wrapped(&mut lines, detail);
+            }
+        }
+        "fingerprint" => {
+            lines.push("Content fingerprint".to_owned());
+            if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Path: {path}"));
+            }
+            if let Some(fp) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Fingerprint: {fp}"));
+            }
+        }
+        "report" => {
+            let files = response["files"].as_u64().unwrap_or(0);
+            let scanned = response["scanned"].as_u64().unwrap_or(0);
+            let skipped = response["skipped"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Intake report written  ·  {files} file(s)  ·  {scanned} scanned  ·  {skipped} skipped"),
+            );
+            if let Some(root) = response["root"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Root: {root}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("File intake action: {other}"));
+        }
+    }
+    lines
+}
+
+fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "survey" => {
+            let family = response["family"].as_str().unwrap_or("unknown");
+            let size = response["size"].as_u64().unwrap_or(0);
+            let count = response["sources"].as_array().map_or(1, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Legacy survey  ·  Family: {family}  ·  Size: {}  ·  {count} source(s)",
+                    format_byte_count(size)
+                ),
+            );
+            let mut timing = Vec::new();
+            if let Some(frames) = response["frames"].as_u64() {
+                timing.push(format!("Frames: {frames}"));
+            }
+            if let Some(duration_ms) = response["duration_ms"].as_u64() {
+                timing.push(format!("Duration: {}", format_duration_ms(duration_ms)));
+            }
+            if !timing.is_empty() {
+                push_wrapped(&mut lines, timing.join("  ·  "));
+            }
+            if let Some(video) = response.get("video").and_then(OperationValue::as_object) {
+                let codec = video.get("codec").and_then(OperationValue::as_str).unwrap_or("unknown");
+                let label = video.get("label").and_then(OperationValue::as_str).unwrap_or("");
+                let width = video.get("width").and_then(OperationValue::as_u64).unwrap_or(0);
+                let height = video.get("height").and_then(OperationValue::as_u64).unwrap_or(0);
+                let mut detail = if label.is_empty() {
+                    format!("Video: {codec}  ·  {width}x{height}")
+                } else {
+                    format!("Video: {codec} ({label})  ·  {width}x{height}")
+                };
+                if let Some(fps) = video.get("fps").and_then(OperationValue::as_str) {
+                    detail.push_str(&format!("  ·  {fps} fps"));
+                }
+                push_wrapped(&mut lines, detail);
+            }
+            for audio in response["audio"].as_array().into_iter().flatten() {
+                let codec = audio["codec"].as_str().unwrap_or("unknown");
+                let mut parts = vec![format!("Audio: {codec}")];
+                if let Some(rate) = audio["sample_rate"].as_u64() {
+                    parts.push(format!("{rate} Hz"));
+                }
+                if let Some(ch) = audio["channels"].as_u64() {
+                    parts.push(format!("{ch} ch"));
+                }
+                if let Some(bits) = audio["bits"].as_u64() {
+                    parts.push(format!("{bits}-bit"));
+                }
+                push_wrapped(&mut lines, parts.join("  ·  "));
+            }
+            if let Some(tc) = response.get("timecode").and_then(OperationValue::as_object) {
+                let hh = tc.get("hours").and_then(OperationValue::as_u64).unwrap_or(0);
+                let mm = tc.get("minutes").and_then(OperationValue::as_u64).unwrap_or(0);
+                let ss = tc.get("seconds").and_then(OperationValue::as_u64).unwrap_or(0);
+                let ff = tc.get("frames").and_then(OperationValue::as_u64).unwrap_or(0);
+                let drop_label = if tc.get("drop_frame").and_then(OperationValue::as_bool).unwrap_or(false) {
+                    "drop-frame"
+                } else {
+                    "non-drop"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Timecode: {hh:02}:{mm:02}:{ss:02}:{ff:02} ({drop_label})"),
+                );
+            }
+        }
+        "demux" => {
+            let family = response["family"].as_str().unwrap_or("unknown");
+            let packets = response["packets"].as_u64().unwrap_or(0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Legacy demux  ·  Family: {family}  ·  {packets} packet(s)  ·  {}",
+                    format_byte_count(bytes)
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        "report" => {
+            let sources = response["sources"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Legacy report written  ·  {sources} source(s) surveyed"),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Legacy survey action: {other}"));
+        }
+    }
+    lines
+}
+
+fn format_delivery_profiles_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "list" => {
+            let profiles = response["profiles"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!("Delivery profiles  ·  {} available", profiles.len()),
+            );
+            for profile in profiles {
+                let label = profile["label"].as_str().unwrap_or("Profile");
+                let id = profile["id"].as_str().unwrap_or("");
+                let height = profile["target_height"].as_u64().unwrap_or(0);
+                let gop = profile["group_of_pictures_seconds"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{label} ({id})  ·  Target height: {height}p  ·  GOP: {gop}s"),
+                );
+            }
+        }
+        "plan" => {
+            let profile = response["profile"].as_str().unwrap_or("unknown");
+            push_wrapped(&mut lines, format!("Delivery plan  ·  Profile: {profile}"));
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            let plan = &response["plan"];
+            let width = plan["width"].as_u64().unwrap_or(0);
+            let height = plan["height"].as_u64().unwrap_or(0);
+            let fps = plan["frame_rate"].as_str().unwrap_or("0/1");
+            let vkbps = plan["video_kbps"].as_u64().unwrap_or(0);
+            let gop = plan["group_of_pictures_frames"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Video: {width}x{height}  ·  {fps} fps  ·  {vkbps} kbps  ·  GOP {gop} frames"),
+            );
+            let audio = plan["audio"].as_str().unwrap_or("none");
+            let akbps = plan["audio_kbps"].as_u64().unwrap_or(0);
+            let ch = response["channels"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Audio: {audio}  ·  {akbps} kbps  ·  Source channels: {ch}"),
+            );
+        }
+        "estimate" => {
+            let profile = response["profile"].as_str().unwrap_or("unknown");
+            let est = &response["estimate"];
+            let total = est["total_bytes"].as_u64().unwrap_or(0);
+            let duration = est["duration_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Size estimate  ·  Profile: {profile}  ·  Total: {}  ·  {duration:.1}s",
+                    format_byte_count(total)
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            let plan = &response["plan"];
+            let width = plan["width"].as_u64().unwrap_or(0);
+            let height = plan["height"].as_u64().unwrap_or(0);
+            let vkbps = plan["video_kbps"].as_u64().unwrap_or(0);
+            let akbps = plan["audio_kbps"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Plan: {width}x{height}  ·  Video {vkbps} kbps  ·  Audio {akbps} kbps"),
+            );
+            let vbytes = est["video_bytes"].as_u64().unwrap_or(0);
+            let abytes = est["audio_bytes"].as_u64().unwrap_or(0);
+            let obytes = est["overhead_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Breakdown: Video {}  ·  Audio {}  ·  Overhead {}",
+                    format_byte_count(vbytes),
+                    format_byte_count(abytes),
+                    format_byte_count(obytes)
+                ),
+            );
+        }
+        "space_check" => {
+            let profile = response["profile"].as_str().unwrap_or("unknown");
+            let space = &response["space"];
+            let fits = space["fits"].as_bool().unwrap_or(false);
+            let verdict = if fits { "Fits" } else { "Insufficient space" };
+            push_wrapped(
+                &mut lines,
+                format!("Volume space check  ·  Profile: {profile}  ·  {verdict}"),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let required = space["required_bytes"].as_u64().unwrap_or(0);
+            let free = space["free_bytes"].as_u64().unwrap_or(0);
+            let reserve = space["reserve_bytes"].as_u64().unwrap_or(0);
+            let shortfall = space["shortfall_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Required: {}  ·  Free: {}  ·  Reserve: {}  ·  Shortfall: {}",
+                    format_byte_count(required),
+                    format_byte_count(free),
+                    format_byte_count(reserve),
+                    format_byte_count(shortfall)
+                ),
+            );
+        }
+        "deliver" => {
+            let profile = response["profile"].as_str().unwrap_or("unknown");
+            push_wrapped(&mut lines, format!("Delivery complete  ·  Profile: {profile}"));
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let del = &response["delivery"];
+            let width = del["width"].as_u64().unwrap_or(0);
+            let height = del["height"].as_u64().unwrap_or(0);
+            let fps = del["frame_rate"].as_str().unwrap_or("0/1");
+            let pictures = del["pictures"].as_u64().unwrap_or(0);
+            let vkbps = del["video_kbps"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Stream: {width}x{height}  ·  {fps} fps  ·  {pictures} frame(s)  ·  {vkbps} kbps"),
+            );
+            let vbytes = del["video_bytes"].as_u64().unwrap_or(0);
+            let abytes = del["audio_bytes"].as_u64().unwrap_or(0);
+            let tracks = del["container_tracks"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Media: Video {}  ·  Audio {}  ·  {tracks} track(s)",
+                    format_byte_count(vbytes),
+                    format_byte_count(abytes)
+                ),
+            );
+            let engine = del["engine"].as_str().unwrap_or("");
+            let encoder = del["encoder"].as_str().unwrap_or("");
+            let clean = if del["metadata_clean"].as_bool().unwrap_or(false) {
+                "clean"
+            } else {
+                "unverified"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Engine: {engine}  ·  Encoder: {encoder}  ·  Metadata: {clean}"),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Delivery profile action: {other}"));
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1069,6 +1474,34 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "file_intake" {
+            let lines = format_file_intake_lines(resp);
+            if !lines.is_empty() {
+                let label = if resp["action"].as_str() == Some("scan") {
+                    "Entries"
+                } else {
+                    "Details"
+                };
+                return Some((lines, label));
+            }
+        }
+        if kind == "legacy_intake" {
+            let lines = format_legacy_intake_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "delivery_profiles" {
+            let lines = format_delivery_profiles_lines(resp);
+            if !lines.is_empty() {
+                let label = if resp["action"].as_str() == Some("list") {
+                    "Profiles"
+                } else {
+                    "Details"
+                };
+                return Some((lines, label));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1111,6 +1544,9 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "file_intake"
+                | "legacy_intake"
+                | "delivery_profiles"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1233,6 +1669,16 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "file_intake" && self.action != "report" {
+            fields.retain(|field| *field != "output:path");
+        } else if self.kind == "legacy_intake" && self.action == "survey" {
+            fields.retain(|field| *field != "output:path");
+        } else if self.kind == "delivery_profiles" {
+            match self.action {
+                "list" => fields.clear(),
+                "plan" | "estimate" => fields.retain(|field| *field != "output:path"),
+                _ => {}
+            }
         }
         fields
     }
@@ -2376,7 +2822,7 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", "space_check" => "Space check", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -2791,6 +3237,9 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "file_intake"
+                                    | "legacy_intake"
+                                    | "delivery_profiles"
                             )
                         {
                             CYAN
@@ -4042,5 +4491,139 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn intake_and_delivery_operations_render_human_readable_lines_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("intake-delivery-gui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        let source_m2v = data.path.join("sample.m2v");
+        fs::write(
+            &source_m2v,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 25,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        let source_mp4 = data.path.join("sample.mp4");
+        let rendered = crate::engine_cli::gui_operation(
+            "render_queue",
+            &serde_json::json!({
+                "action": "render",
+                "source": source_m2v,
+                "output": source_mp4,
+                "workers": 1,
+                "bitrate_kbps": 600,
+                "height": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(rendered["frames"].as_u64().unwrap_or(0) > 0);
+
+        let assert_no_raw_json = |lines: &[String]| {
+            assert!(!lines.is_empty(), "expected formatted lines");
+            for line in lines {
+                let trimmed = line.trim();
+                assert!(!trimmed.starts_with('{') && !trimmed.starts_with('['), "raw json line: {line}");
+                assert!(!trimmed.contains("\"action\""), "raw json key in line: {line}");
+                assert!(!trimmed.contains("\"profiles\""), "raw json key in line: {line}");
+                assert!(!trimmed.contains("\"entries\""), "raw json key in line: {line}");
+            }
+        };
+
+        // 1. delivery_profiles list -> human-readable profile lines, zero raw JSON.
+        app.action("op:kind:delivery_profiles").unwrap();
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let (list_lines, list_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("delivery_profiles list formats lines");
+        assert_eq!(list_label, "Profiles");
+        assert_no_raw_json(&list_lines);
+        assert!(list_lines.iter().any(|l| l.contains("archival-master")), "{list_lines:?}");
+        app.draw(&mut canvas);
+
+        // 2. delivery_profiles space_check on a planned non-existent output path.
+        let planned_out = data.path.join("not-yet-created-gui.mp4");
+        assert!(!planned_out.exists());
+        app.action("op:action:space_check").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source_mp4.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(planned_out.to_str().unwrap());
+        app.action("op:choice:profile:archival-master").unwrap();
+        execute(&mut app, &mut canvas);
+        let (space_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("delivery_profiles space_check formats lines");
+        assert_no_raw_json(&space_lines);
+        assert!(space_lines.iter().any(|l| l.contains("Fits")), "{space_lines:?}");
+        app.draw(&mut canvas);
+
+        // 3. file_intake probe -> human-readable container/video lines, zero raw JSON.
+        app.action("op:kind:file_intake").unwrap();
+        app.action("op:action:probe").unwrap();
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(source_mp4.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (probe_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("file_intake probe formats lines");
+        assert_no_raw_json(&probe_lines);
+        assert!(probe_lines.iter().any(|l| l.contains("iso-base-media")), "{probe_lines:?}");
+        app.draw(&mut canvas);
+
+        // 3b. file_intake scan -> human-readable entry lines, zero raw JSON.
+        app.action("op:action:scan").unwrap();
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(data.path.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (scan_lines, scan_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("file_intake scan formats lines");
+        assert_eq!(scan_label, "Entries");
+        assert_no_raw_json(&scan_lines);
+        assert!(scan_lines.iter().any(|l| l.starts_with("Folder scan")), "{scan_lines:?}");
+        app.draw(&mut canvas);
+
+        // 4. legacy_intake error state -> clean Error line, zero raw JSON.
+        app.action("op:kind:legacy_intake").unwrap();
+        app.action("op:action:survey").unwrap();
+        app.operation.source.clear();
+        execute(&mut app, &mut canvas);
+        let (err_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("legacy_intake error formats lines");
+        assert_no_raw_json(&err_lines);
+        assert!(err_lines.iter().any(|l| l.starts_with("Error:")), "{err_lines:?}");
+        app.draw(&mut canvas);
     }
 }

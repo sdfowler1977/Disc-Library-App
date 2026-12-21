@@ -4196,6 +4196,15 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "file_intake" {
+        crate::file_intake::validate_options(&Value::Object(values.clone()))?;
+    }
+    if name == "legacy_intake" {
+        crate::legacy_intake::validate_input(&Value::Object(values.clone()))?;
+    }
+    if name == "delivery_profiles" {
+        crate::intake_delivery::validate_delivery_input(&Value::Object(values.clone()))?;
+    }
     Ok(values)
 }
 

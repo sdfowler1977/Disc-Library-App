@@ -1676,9 +1676,26 @@ pub fn report(survey: &LegacySurvey) -> Value {
     })
 }
 
+/// The JSON fields a legacy intake request or default object may carry.
+const ALLOWED_FIELDS: [&str; 3] = ["action", "source", "output"];
+
+/// Validate a legacy intake JSON request or saved defaults object.
+pub fn validate_input(x: &Value) -> R<()> {
+    crate::intake_cli::reject_unknown_fields(x, "legacy_intake", &ALLOWED_FIELDS)?;
+    if let Some(output) = x.get("output") {
+        match output {
+            Value::String(path) if !path.trim().is_empty() => {}
+            Value::String(_) => return Err("The output path must not be empty.".into()),
+            _ => return Err("The output must be named by a path.".into()),
+        }
+    }
+    Ok(())
+}
+
 /// The legacy survey the request names: read a tape file's own headers,
 /// locate the frame packets, or write the survey to a file.
 pub fn operation(x: &Value) -> R<Value> {
+    validate_input(x)?;
     let action = crate::intake_cli::action_of(x, crate::intake_cli::default_action("legacy_intake"))?;
     match action.as_str() {
         "survey" => {
