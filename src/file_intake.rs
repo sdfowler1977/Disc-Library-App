@@ -748,30 +748,25 @@ fn ebml_id(data: &[u8], at: usize) -> Option<(u64, usize)> {
     Some((id, length))
 }
 
-fn ebml_size(data: &[u8], at: usize) -> Option<(u64, usize)> {
+fn ebml_size(data: &[u8], at: usize) -> Option<(Option<u64>, usize)> {
     let first = *data.get(at)?;
-    let mut length = 0usize;
-    for index in 0..8 {
-        if first & (0x80 >> index) != 0 {
-            length = index + 1;
-            break;
-        }
-    }
-    if length == 0 || at + length > data.len() {
+    if first == 0 {
         return None;
     }
-    let mut value = u64::from(first & (0xFF >> length));
-    let mut all_ones = value == (0xFF >> length);
+    let length = first.leading_zeros() as usize + 1;
+    if length > 8 || at + length > data.len() {
+        return None;
+    }
+    let mask = if length == 8 { 0u8 } else { 0xFFu8 >> length };
+    let mut value = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
     for byte in &data[at + 1..at + length] {
         value = (value << 8) | u64::from(*byte);
         if *byte != 0xFF {
             all_ones = false;
         }
     }
-    if all_ones {
-        return None;
-    }
-    Some((value, length))
+    Some((if all_ones { None } else { Some(value) }, length))
 }
 
 fn ebml_children(data: &[u8], start: usize, end: usize) -> Vec<(u64, usize, usize)> {
@@ -790,12 +785,17 @@ fn ebml_children(data: &[u8], start: usize, end: usize) -> Vec<(u64, usize, usiz
         if payload > end {
             break;
         }
-        let stop = (payload + size as usize).min(end);
+        let stop = match size {
+            Some(bytes) => payload
+                .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX))
+                .min(end),
+            None => end,
+        };
         out.push((id, payload, stop));
-        at = stop;
-        if size == 0 {
+        if stop <= at {
             break;
         }
+        at = stop;
     }
     out
 }
@@ -885,6 +885,12 @@ fn probe_matroska(head: &[u8]) -> MediaInfo {
                         match field {
                             0x83 => track_type = ebml_uint(head, c, d).unwrap_or(0),
                             0x86 => codec = ebml_string(head, c, d),
+                            0x23E3_83 => {
+                                let nanos = ebml_uint(head, c, d).unwrap_or(0);
+                                if nanos > 0 {
+                                    track.fps = Some((1_000_000_000, nanos as u32));
+                                }
+                            }
                             0xE0 => {
                                 for (item, e, f) in ebml_children(head, c, d) {
                                     match item {
@@ -946,8 +952,10 @@ fn probe_matroska(head: &[u8]) -> MediaInfo {
             _ => {}
         }
     }
-    if let Some(seconds) = duration {
-        info.duration_ms = Some(((seconds * scale as f64) / 1000.0) as u64);
+    if let Some(ticks) = duration {
+        if ticks.is_finite() && ticks > 0.0 {
+            info.duration_ms = Some(((ticks * scale as f64) / 1_000_000.0).round() as u64);
+        }
     }
     info.video = video;
     info.audio = audio;
@@ -2486,9 +2494,21 @@ pub fn report(intake: &Intake) -> Value {
     })
 }
 
+/// The JSON fields a file intake request or default object may carry.
+const ALLOWED_FIELDS: [&str; 7] = [
+    "action",
+    "source",
+    "output",
+    "recursive",
+    "hidden",
+    "include",
+    "exclude",
+];
+
 /// The file intake survey the request names: read one file's header, survey
 /// a folder, read a file's fingerprint, or write the survey to a file.
 pub fn operation(x: &Value) -> R<Value> {
+    let options = validate_options(x)?;
     let action = crate::intake_cli::action_of(x, crate::intake_cli::default_action("file_intake"))?;
     match action.as_str() {
         "probe" => {
@@ -2523,7 +2543,7 @@ pub fn operation(x: &Value) -> R<Value> {
         }
         "scan" => {
             let root = crate::intake_cli::one_source(x)?;
-            let intake = scan(&root, &scan_options(x)?)?;
+            let intake = scan(&root, &options)?;
             Ok(crate::intake_cli::with_action(report(&intake), "scan"))
         }
         "fingerprint" => {
@@ -2536,7 +2556,7 @@ pub fn operation(x: &Value) -> R<Value> {
         }
         "report" => {
             let root = crate::intake_cli::one_source(x)?;
-            let intake = scan(&root, &scan_options(x)?)?;
+            let intake = scan(&root, &options)?;
             let report = report(&intake);
             let output = crate::intake_cli::output_path(x)?;
             write_json(&output, &report)?;
@@ -2553,28 +2573,55 @@ pub fn operation(x: &Value) -> R<Value> {
     }
 }
 
-/// The folder survey options the request named.
-fn scan_options(x: &Value) -> R<ScanOptions> {
+/// Validate a file intake JSON request or saved defaults object and return its
+/// folder survey options.
+pub fn validate_options(x: &Value) -> R<ScanOptions> {
+    crate::intake_cli::reject_unknown_fields(x, "file_intake", &ALLOWED_FIELDS)?;
     let mut options = ScanOptions::default();
-    if let Some(recursive) = x.get("recursive").and_then(Value::as_bool) {
-        options.recursive = recursive;
+    match x.get("recursive") {
+        None => {}
+        Some(Value::Bool(recursive)) => options.recursive = *recursive,
+        Some(_) => return Err("file_intake: recursive must be a boolean.".into()),
     }
-    if let Some(hidden) = x.get("hidden").and_then(Value::as_bool) {
-        options.hidden = hidden;
+    match x.get("hidden") {
+        None => {}
+        Some(Value::Bool(hidden)) => options.hidden = *hidden,
+        Some(_) => return Err("file_intake: hidden must be a boolean.".into()),
     }
-    if let Some(include) = x.get("include").and_then(Value::as_array) {
-        options.include = include
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+    match x.get("include") {
+        None => {}
+        Some(Value::Array(items)) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err("file_intake: every include entry must be a string.".into());
+                };
+                list.push(text.to_owned());
+            }
+            options.include = list;
+        }
+        Some(_) => return Err("file_intake: include must be an array of strings.".into()),
     }
-    if let Some(exclude) = x.get("exclude").and_then(Value::as_array) {
-        options.exclude = exclude
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+    match x.get("exclude") {
+        None => {}
+        Some(Value::Array(items)) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err("file_intake: every exclude entry must be a string.".into());
+                };
+                list.push(text.to_owned());
+            }
+            options.exclude = list;
+        }
+        Some(_) => return Err("file_intake: exclude must be an array of strings.".into()),
+    }
+    if let Some(output) = x.get("output") {
+        match output {
+            Value::String(path) if !path.trim().is_empty() => {}
+            Value::String(_) => return Err("The output path must not be empty.".into()),
+            _ => return Err("The output must be named by a path.".into()),
+        }
     }
     Ok(options)
 }
@@ -2687,7 +2734,87 @@ mod tests {
         let audio = info.audio.expect("the sound track");
         assert_eq!(audio.codec, AudioCodec::Aac);
         assert_eq!(audio.channels, Some(2));
-        assert!(info.duration_ms.unwrap() > 0);
+        assert_eq!(info.duration_ms, Some(5000));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_matroska_file_with_eight_byte_ebml_vint_parses_without_panicking() {
+        let dir = scratch("mkv-vint8");
+        let mut ebml_body = ebml_uint_value(&[0x42, 0x86], 1);
+        ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x82], b"matroska"));
+        let ebml_hdr = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+        let mut video = ebml_uint_value(&[0xB0], 1920);
+        video.extend_from_slice(&ebml_uint_value(&[0xBA], 1080));
+        video.extend_from_slice(&ebml_uint_value(&[0x9A], 2));
+        let mut video_track = ebml_uint_value(&[0xD7], 1);
+        video_track.extend_from_slice(&ebml_uint_value(&[0x83], 1));
+        video_track.extend_from_slice(&ebml_uint_value(&[0x23, 0xE3, 0x83], 40_000_000));
+        video_track.extend_from_slice(&ebml_element(&[0x86], b"V_MPEG4/ISO/AVC"));
+        video_track.extend_from_slice(&ebml_element(&[0xE0], &video));
+
+        let mut sound = ebml_uint_value(&[0x9F], 2);
+        sound.extend_from_slice(&ebml_float_value(&[0xB5], 48_000.0));
+        let mut audio_track = ebml_uint_value(&[0xD7], 2);
+        audio_track.extend_from_slice(&ebml_uint_value(&[0x83], 2));
+        audio_track.extend_from_slice(&ebml_element(&[0x86], b"A_AAC"));
+        audio_track.extend_from_slice(&ebml_element(&[0xE1], &sound));
+
+        let mut tracks_body = ebml_element(&[0xAE], &video_track);
+        tracks_body.extend_from_slice(&ebml_element(&[0xAE], &audio_track));
+        let tracks = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+
+        let mut info_body = ebml_uint_value(&[0x2A, 0xD7, 0xB1], 1_000_000);
+        // Empty MuxingApp / WritingApp elements precede Duration in Matroska v4.
+        info_body.extend_from_slice(&ebml_element(&[0x4D, 0x80], b""));
+        info_body.extend_from_slice(&ebml_element(&[0x57, 0x41], b""));
+        info_body.extend_from_slice(&ebml_float_value(&[0x44, 0x89], 12_500.0));
+        let info_elem = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+        let mut segment_payload = Vec::new();
+        segment_payload.extend_from_slice(&info_elem);
+        segment_payload.extend_from_slice(&tracks);
+
+        // 1. Standard 8-byte finite EBML VINT (first == 0x01) for Segment size.
+        let mut finite_vint8 = ebml_hdr.clone();
+        finite_vint8.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        let seg_len = segment_payload.len() as u64;
+        let mut size_bytes = seg_len.to_be_bytes();
+        size_bytes[0] = 0x01;
+        finite_vint8.extend_from_slice(&size_bytes);
+        finite_vint8.extend_from_slice(&segment_payload);
+
+        let finite_path = write(&dir, "finite-vint8.mkv", &finite_vint8);
+        let finite_info = probe(&finite_path).unwrap();
+        assert_eq!(finite_info.container, Container::Matroska);
+        let v = finite_info.video.expect("video track");
+        assert_eq!(v.codec, VideoCodec::H264);
+        assert_eq!((v.width, v.height), (1920, 1080));
+        assert_eq!(v.fps, Some((1_000_000_000, 40_000_000)));
+        let a = finite_info.audio.expect("audio track");
+        assert_eq!(a.codec, AudioCodec::Aac);
+        assert_eq!(a.channels, Some(2));
+        assert_eq!(a.sample_rate, Some(48_000));
+        assert_eq!(finite_info.duration_ms, Some(12_500));
+
+        // 2. Standard 8-byte unknown-size EBML VINT (0x01 FF..FF) for Segment size.
+        let mut unknown_vint8 = ebml_hdr;
+        unknown_vint8.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+        unknown_vint8.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        unknown_vint8.extend_from_slice(&segment_payload);
+
+        let unknown_path = write(&dir, "unknown-vint8.mkv", &unknown_vint8);
+        let unknown_info = probe(&unknown_path).unwrap();
+        assert_eq!(unknown_info.container, Container::Matroska);
+        let v2 = unknown_info.video.expect("video track for unknown-size segment");
+        assert_eq!(v2.codec, VideoCodec::H264);
+        assert_eq!((v2.width, v2.height), (1920, 1080));
+        let a2 = unknown_info.audio.expect("audio track for unknown-size segment");
+        assert_eq!(a2.codec, AudioCodec::Aac);
+        assert_eq!(a2.channels, Some(2));
+        assert_eq!(unknown_info.duration_ms, Some(12_500));
+
         fs::remove_dir_all(&dir).ok();
     }
 

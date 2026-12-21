@@ -58,18 +58,50 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
 // The delivery profiles
 // ---------------------------------------------------------------------------
 
+/// The JSON fields a delivery profile request or default object may carry.
+const DELIVERY_ALLOWED_FIELDS: [&str; 5] = [
+    "action",
+    "source",
+    "output",
+    "profile",
+    "reserve_bytes",
+];
+
+/// Validate a delivery profiles JSON request or saved defaults object.
+pub fn validate_delivery_input(x: &Value) -> R<(PlaybackProfile, u64)> {
+    crate::intake_cli::reject_unknown_fields(x, "delivery_profiles", &DELIVERY_ALLOWED_FIELDS)?;
+    let profile = named_profile(x)?;
+    let reserve = reserve_bytes(x)?;
+    if let Some(output) = x.get("output") {
+        match output {
+            Value::String(path) if !path.trim().is_empty() => {}
+            Value::String(_) => return Err("The output path must not be empty.".into()),
+            _ => return Err("The output must be named by a path.".into()),
+        }
+    }
+    Ok((profile, reserve))
+}
+
 /// The delivery profile plan: list the profiles, plan a delivery, predict
 /// its size, check the volume it is written to, or run the delivery.
 fn delivery_operation(x: &Value) -> R<Value> {
+    let (profile, reserve) = validate_delivery_input(x)?;
     let action = crate::intake_cli::action_of(x, crate::intake_cli::default_action("delivery_profiles"))?;
     match action.as_str() {
-        "list" => Ok(json!({
-            "action": "list",
-            "profiles": profile_catalog(),
-        })),
+        "list" => {
+            if x.get("source").is_some() {
+                return Err("delivery_profiles: list does not take a source path.".into());
+            }
+            if x.get("output").is_some() {
+                return Err("delivery_profiles: list does not take an output path.".into());
+            }
+            Ok(json!({
+                "action": "list",
+                "profiles": profile_catalog(),
+            }))
+        }
         "plan" => {
             let source = crate::intake_cli::one_source(x)?;
-            let profile = named_profile(x)?;
             let (plan, channels) = plan_for(&source, profile)?;
             Ok(json!({
                 "action": "plan",
@@ -81,7 +113,6 @@ fn delivery_operation(x: &Value) -> R<Value> {
         }
         "estimate" => {
             let source = crate::intake_cli::one_source(x)?;
-            let profile = named_profile(x)?;
             let (plan, channels) = plan_for(&source, profile)?;
             let duration = source_duration(&source)?;
             let estimate = plan.estimate(duration)?;
@@ -96,11 +127,9 @@ fn delivery_operation(x: &Value) -> R<Value> {
         }
         "space_check" => {
             let source = crate::intake_cli::one_source(x)?;
-            let profile = named_profile(x)?;
             let (plan, channels) = plan_for(&source, profile)?;
             let duration = source_duration(&source)?;
             let estimate = plan.estimate(duration)?;
-            let reserve = reserve_bytes(x)?;
             let output = crate::intake_cli::output_path(x)?;
             let verdict = delivery_profiles::check_volume(&output, estimate.total_bytes, reserve)?;
             Ok(json!({
@@ -117,7 +146,6 @@ fn delivery_operation(x: &Value) -> R<Value> {
         "deliver" => {
             let source = crate::intake_cli::one_source(x)?;
             let output = crate::intake_cli::output_path(x)?;
-            let profile = named_profile(x)?;
             let request = crate::unified_pipeline::Request::new(&source, &output, profile);
             let report = crate::unified_pipeline::run(&request, &mut quiet_progress)?;
             Ok(json!({
@@ -149,9 +177,10 @@ fn profile_catalog() -> Vec<Value> {
 
 /// The profile the request named, or the one the settings hold.
 fn named_profile(x: &Value) -> R<PlaybackProfile> {
-    let id = match x.get("profile").and_then(Value::as_str) {
-        Some(id) => id,
+    let id = match x.get("profile") {
         None => "living-room-1080p",
+        Some(Value::String(id)) => id.as_str(),
+        Some(_) => return Err("delivery_profiles: profile must be a string.".into()),
     };
     PlaybackProfile::from_id(id)
         .ok_or_else(|| format!("No delivery profile carries the name {id}."))

@@ -19,7 +19,7 @@
 //! writers. Nothing here starts a program and nothing here holds unsafe
 //! code: the estimates are arithmetic over the published ladder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The result a delivery plan reports with.
 pub type R<T> = Result<T, String>;
@@ -564,17 +564,104 @@ pub fn space_check(total_bytes: u64, free_bytes: u64, reserve_bytes: u64) -> R<S
     })
 }
 
+/// Locate the nearest existing directory holding a planned destination path.
+///
+/// Walks upward from `path` so a planned output file or nested directory that
+/// has not been created yet resolves to its existing parent volume, while
+/// rejecting empty paths, paths under regular files, and nonexistent root
+/// paths.
+fn resolve_volume_directory(path: &Path) -> R<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err("The destination path is empty.".into());
+    }
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Cannot resolve the working directory: {e}"))?
+            .join(path)
+    };
+    let mut current: &Path = candidate.as_path();
+    let mut at_target = true;
+    #[cfg(not(windows))]
+    let mut climbed_from_missing = false;
+    loop {
+        match std::fs::metadata(current) {
+            Ok(meta) if meta.is_dir() => {
+                #[cfg(not(windows))]
+                if climbed_from_missing && current.parent().is_none() {
+                    return Err(format!(
+                        "The destination {} has no existing parent directory.",
+                        path.display()
+                    ));
+                }
+                return Ok(current.to_path_buf());
+            }
+            Ok(_) if at_target => {
+                let Some(parent) = current.parent() else {
+                    return Err(format!(
+                        "The destination {} has no parent directory.",
+                        path.display()
+                    ));
+                };
+                if parent == current || parent.as_os_str().is_empty() {
+                    return Err(format!(
+                        "The destination {} has no parent directory.",
+                        path.display()
+                    ));
+                }
+                current = parent;
+                at_target = false;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "The destination {} sits beneath a regular file.",
+                    path.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent() else {
+                    return Err(format!(
+                        "The destination {} has no existing volume directory.",
+                        path.display()
+                    ));
+                };
+                if parent == current || parent.as_os_str().is_empty() {
+                    return Err(format!(
+                        "The destination {} has no existing volume directory.",
+                        path.display()
+                    ));
+                }
+                current = parent;
+                at_target = false;
+                #[cfg(not(windows))]
+                {
+                    climbed_from_missing = true;
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "The free space of {} cannot be read: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
 /// The free bytes on the volume holding a path, or an honest error.
 #[cfg(windows)]
 fn free_space(path: &Path) -> R<u64> {
-    disc_os_ffi::fs::available_disk_bytes(path)
+    let dir = resolve_volume_directory(path)?;
+    disc_os_ffi::fs::available_disk_bytes(&dir)
         .ok_or_else(|| format!("The free space of {} cannot be read.", path.display()))
 }
 
 /// The free bytes on the volume holding a path, or an honest error.
 #[cfg(not(windows))]
 fn free_space(path: &Path) -> R<u64> {
-    disc_os_ffi::fs::available_disk_bytes(path)
+    let dir = resolve_volume_directory(path)?;
+    disc_os_ffi::fs::available_disk_bytes(&dir)
 }
 
 /// Check a predicted delivery against the volume holding `path`, the
@@ -1063,6 +1150,51 @@ mod tests {
         assert!(huge.shortfall_bytes > 0);
         // The verdict is consistent with the bytes it reports.
         assert_eq!(verdict.fits, verdict.free_bytes >= verdict.required_bytes);
+    }
+
+    #[test]
+    fn check_volume_accepts_planned_nonexistent_output_paths_and_rejects_invalid_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "disc-delivery-space-check-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Planned non-existent file inside an existing directory succeeds.
+        let planned_file = base.join("not-yet-created.mp4");
+        assert!(!planned_file.exists());
+        let verdict = check_volume(&planned_file, 1_024, 0).unwrap();
+        assert!(verdict.fits);
+        assert!(verdict.free_bytes > 0);
+
+        // Planned nested non-existent subdirectories under an existing directory succeed.
+        let nested_planned = base.join("nested").join("deeper").join("not-yet-created.mp4");
+        assert!(!nested_planned.exists());
+        let nested_verdict = check_volume(&nested_planned, 1_024, 0).unwrap();
+        assert!(nested_verdict.fits);
+        assert!(nested_verdict.free_bytes > 0);
+
+        // Existing regular file succeeds, while a path beneath a regular file is rejected.
+        let existing_file = base.join("existing.mp4");
+        std::fs::write(&existing_file, b"placeholder").unwrap();
+        assert!(check_volume(&existing_file, 1_024, 0).is_ok());
+        assert!(check_volume(&existing_file.join("child.mp4"), 1_024, 0).is_err());
+
+        // Empty destination path and nonexistent root paths are rejected.
+        assert!(check_volume(Path::new(""), 1_024, 0).is_err());
+        #[cfg(not(windows))]
+        {
+            assert!(
+                check_volume(
+                    Path::new("/definitely-nonexistent-volume-root-4307295/out.mp4"),
+                    1_024,
+                    0
+                )
+                .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

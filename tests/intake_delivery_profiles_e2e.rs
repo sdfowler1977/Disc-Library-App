@@ -1364,8 +1364,8 @@ fn serve(dir: &Path) -> (Bridge, u16) {
     (server, port)
 }
 
-/// Call one operation over the served bridge.
-fn call(dir: &Path, port: u16, name: &str, input: Value) -> Value {
+/// Call one operation over the served bridge and return the full RPC result.
+fn call_raw(dir: &Path, port: u16, name: &str, input: Value) -> Value {
     let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
     let body = json!({
         "jsonrpc": "2.0",
@@ -1385,8 +1385,14 @@ fn call(dir: &Path, port: u16, name: &str, input: Value) -> Value {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
-    reply["result"]["structuredContent"].clone()
+    reply["result"].clone()
+}
+
+/// Call one operation over the served bridge.
+fn call(dir: &Path, port: u16, name: &str, input: Value) -> Value {
+    let result = call_raw(dir, port, name, input);
+    assert_eq!(result["isError"], false, "{result}");
+    result["structuredContent"].clone()
 }
 
 #[test]
@@ -1482,4 +1488,404 @@ fn the_registry_and_the_design_widget_carry_the_three_operations() {
             .collect();
         assert_eq!(listed, actions, "{kind}");
     }
+}
+
+/// Build a real Matroska `.mkv` using an 8-byte EBML VINT (`first == 0x01`) for
+/// the Segment size — the standard encoding emitted by libebml/Matroska muxers.
+fn build_matroska_vint8(unknown_segment_size: bool) -> Vec<u8> {
+    let mut ebml_body = ebml_uint(&[0x42, 0x86], 1);
+    ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF7], 1));
+    ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF2], 4));
+    ebml_body.extend_from_slice(&ebml_uint(&[0x42, 0xF3], 8));
+    ebml_body.extend_from_slice(&ebml_element(&[0x42, 0x82], b"matroska"));
+    let ebml_hdr = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+    let mut info_body = ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000);
+    info_body.extend_from_slice(&ebml_element(&[0x4D, 0x80], b""));
+    info_body.extend_from_slice(&ebml_element(&[0x57, 0x41], b""));
+    info_body.extend_from_slice(&ebml_float(&[0x44, 0x89], 10_000.0));
+    let info_elem = ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+    let mut video_box = ebml_uint(&[0xB0], 1280);
+    video_box.extend_from_slice(&ebml_uint(&[0xBA], 720));
+    video_box.extend_from_slice(&ebml_uint(&[0x9A], 2));
+    let mut video_track = ebml_uint(&[0xD7], 1);
+    video_track.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 1));
+    video_track.extend_from_slice(&ebml_uint(&[0x83], 1));
+    video_track.extend_from_slice(&ebml_uint(&[0x23, 0xE3, 0x83], 40_000_000));
+    video_track.extend_from_slice(&ebml_element(&[0x86], b"V_MPEG4/ISO/AVC"));
+    video_track.extend_from_slice(&ebml_element(&[0xE0], &video_box));
+
+    let mut sound_box = ebml_uint(&[0x9F], 2);
+    sound_box.extend_from_slice(&ebml_float(&[0xB5], 48_000.0));
+    let mut audio_track = ebml_uint(&[0xD7], 2);
+    audio_track.extend_from_slice(&ebml_uint(&[0x73, 0xC5], 2));
+    audio_track.extend_from_slice(&ebml_uint(&[0x83], 2));
+    audio_track.extend_from_slice(&ebml_element(&[0x86], b"A_AAC"));
+    audio_track.extend_from_slice(&ebml_element(&[0xE1], &sound_box));
+
+    let mut tracks_body = ebml_element(&[0xAE], &video_track);
+    tracks_body.extend_from_slice(&ebml_element(&[0xAE], &audio_track));
+    let tracks_elem = ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+
+    let mut segment_payload = Vec::new();
+    segment_payload.extend_from_slice(&info_elem);
+    segment_payload.extend_from_slice(&tracks_elem);
+
+    let mut out = ebml_hdr;
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    if unknown_segment_size {
+        out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    } else {
+        let mut size_bytes = (segment_payload.len() as u64).to_be_bytes();
+        size_bytes[0] = 0x01;
+        out.extend_from_slice(&size_bytes);
+    }
+    out.extend_from_slice(&segment_payload);
+    out
+}
+
+#[test]
+fn eight_byte_ebml_vint_matroska_succeeds_across_intake_report_and_delivery_profiles() {
+    let dir = Scratch::new("mkv-vint8-e2e");
+    let media_dir = dir.join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+    let finite_mkv = media_dir.join("clip-vint8.mkv");
+    let unknown_mkv = media_dir.join("stream-vint8.mkv");
+    fs::write(&finite_mkv, build_matroska_vint8(false)).unwrap();
+    fs::write(&unknown_mkv, build_matroska_vint8(true)).unwrap();
+
+    // --intake scans both 8-byte VINT MKVs without panicking.
+    let intake = cli(dir.path(), &["--intake", media_dir.to_str().unwrap()]);
+    assert_eq!(intake["files"], 2, "{intake}");
+    assert_eq!(intake["ready"], 2, "{intake}");
+
+    // --file-intake probe parses full video/audio/duration metadata.
+    for mkv in [&finite_mkv, &unknown_mkv] {
+        let probe = cli(
+            dir.path(),
+            &["--file-intake", "probe", mkv.to_str().unwrap()],
+        );
+        assert_eq!(probe["container"], "matroska", "{probe}");
+        assert_eq!(probe["video"]["codec"], "h264", "{probe}");
+        assert_eq!(probe["video"]["width"], 1280, "{probe}");
+        assert_eq!(probe["video"]["height"], 720, "{probe}");
+        assert_eq!(probe["audio"]["codec"], "aac", "{probe}");
+        assert_eq!(probe["audio"]["channels"], 2, "{probe}");
+        assert_eq!(probe["duration_ms"], 10_000, "{probe}");
+    }
+
+    // --file-intake report succeeds and writes valid JSON for both MKVs.
+    let report_path = dir.join("vint8-report.json");
+    let report = cli(
+        dir.path(),
+        &[
+            "--file-intake",
+            "report",
+            media_dir.to_str().unwrap(),
+            "--output",
+            report_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(report["files"], 2, "{report}");
+    let written: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(written["files"], 2, "{written}");
+
+    // --delivery-profiles plan, estimate, and space_check all succeed on the 8-byte VINT MKVs.
+    for mkv in [&finite_mkv, &unknown_mkv] {
+        let plan = cli(
+            dir.path(),
+            &[
+                "--delivery-profiles",
+                "plan",
+                mkv.to_str().unwrap(),
+                "--profile",
+                "living-room-1080p",
+            ],
+        );
+        assert_eq!(plan["profile"], "living-room-1080p", "{plan}");
+        assert_eq!(plan["channels"], 2, "{plan}");
+        assert_eq!(plan["plan"]["width"], 1280, "{plan}");
+        assert_eq!(plan["plan"]["height"], 720, "{plan}");
+
+        let estimate = cli(
+            dir.path(),
+            &[
+                "--delivery-profiles",
+                "estimate",
+                mkv.to_str().unwrap(),
+                "--profile",
+                "living-room-1080p",
+            ],
+        );
+        assert!(
+            estimate["estimate"]["total_bytes"].as_u64().unwrap_or(0) > 0,
+            "{estimate}"
+        );
+
+        let planned_output = dir.join("planned-vint8-output.mp4");
+        assert!(!planned_output.exists());
+        let space = cli(
+            dir.path(),
+            &[
+                "--delivery-profiles",
+                "space_check",
+                mkv.to_str().unwrap(),
+                "--profile",
+                "living-room-1080p",
+                "--output",
+                planned_output.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(space["space"]["fits"], true, "{space}");
+        assert!(
+            space["space"]["free_bytes"].as_u64().unwrap_or(0) > 0,
+            "{space}"
+        );
+    }
+}
+
+#[test]
+fn space_check_succeeds_on_planned_nonexistent_output_paths_and_rejects_invalid_roots() {
+    let dir = Scratch::new("space-check-planned");
+    let mkv = dir.write("clip.mkv", &build_matroska_vint8(false));
+
+    // Planned non-existent file inside existing directory succeeds.
+    let planned_file = dir.join("not-yet-created.mp4");
+    assert!(!planned_file.exists());
+    let space = cli(
+        dir.path(),
+        &[
+            "--delivery-profiles",
+            "space_check",
+            mkv.to_str().unwrap(),
+            "--profile",
+            "archival-master",
+            "--output",
+            planned_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(space["space"]["fits"], true, "{space}");
+    assert_eq!(space["space"]["shortfall_bytes"], 0, "{space}");
+    assert!(!planned_file.exists(), "space_check must not create the file");
+
+    // Planned non-existent file inside nested non-existent directories succeeds.
+    let nested_planned = dir.join("new-season").join("disc-one").join("not-yet-created.mp4");
+    assert!(!nested_planned.exists());
+    let nested = cli(
+        dir.path(),
+        &[
+            "--delivery-profiles",
+            "space_check",
+            mkv.to_str().unwrap(),
+            "--profile",
+            "portable",
+            "--output",
+            nested_planned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(nested["space"]["fits"], true, "{nested}");
+
+    // Nonexistent/invalid root path is rejected with rc=1.
+    let bad_root = cli_error(
+        dir.path(),
+        &[
+            "--delivery-profiles",
+            "space_check",
+            mkv.to_str().unwrap(),
+            "--profile",
+            "portable",
+            "--output",
+            "/definitely-nonexistent-root-4307295/not-yet-created.mp4",
+        ],
+    );
+    assert!(!bad_root.trim().is_empty(), "expected error message");
+}
+
+#[test]
+fn strict_cli_and_json_validation_rejects_dangling_flags_unknown_flags_and_wrong_types() {
+    let dir = Scratch::new("strict-validation");
+    let mkv = dir.write("clip.mkv", &build_matroska_vint8(false));
+    let tape = dir.write("tape.dv", &build_dv(1));
+    let mkv_str = mkv.to_str().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+    let tape_str = tape.to_str().unwrap();
+
+    // 1. Dangling value flags must fail cleanly with rc=1.
+    let dangling_cases: Vec<Vec<&str>> = vec![
+        vec!["--delivery-profiles", "plan", mkv_str, "--profile"],
+        vec!["--delivery-profiles", "space_check", mkv_str, "--output"],
+        vec!["--delivery-profiles", "space_check", mkv_str, "--reserve-bytes"],
+        vec!["--delivery-profiles", "plan", mkv_str, "--profile", "--output", "/tmp/out.mp4"],
+        vec!["--file-intake", "scan", dir_str, "--include"],
+        vec!["--file-intake", "scan", dir_str, "--exclude"],
+        vec!["--file-intake", "report", dir_str, "--output"],
+        vec!["--legacy-intake", "report", tape_str, "--output"],
+    ];
+    for case in &dangling_cases {
+        let err = cli_error(dir.path(), case);
+        assert!(
+            err.contains("requires a value"),
+            "expected dangling flag error for {case:?}, got: {err}"
+        );
+    }
+
+    // 2. Unknown --* flags and extraneous list args must fail cleanly with rc=1.
+    let unknown_flag_cases: Vec<Vec<&str>> = vec![
+        vec!["--delivery-profiles", "list", "--bogus-flag"],
+        vec!["--delivery-profiles", "--bogus-flag"],
+        vec!["--delivery-profiles", "list", "unexpected-arg"],
+        vec!["--file-intake", "scan", dir_str, "--bogus-flag"],
+        vec!["--file-intake", "scan", dir_str, "--profile", "portable"],
+        vec!["--legacy-intake", "survey", tape_str, "--bogus-flag"],
+    ];
+    for case in &unknown_flag_cases {
+        let err = cli_error(dir.path(), case);
+        assert!(!err.trim().is_empty(), "expected error for {case:?}");
+    }
+
+    // 3. Wrong-typed JSON fields and unknown JSON keys must fail via CLI (rc=1).
+    let bad_json_cli: Vec<(&str, Value)> = vec![
+        ("--delivery-profiles", json!({"profile": 123})),
+        (
+            "--delivery-profiles",
+            json!({"action": "plan", "source": mkv_str, "profile": 123}),
+        ),
+        (
+            "--delivery-profiles",
+            json!({"action": "list", "bogus_key": true}),
+        ),
+        (
+            "--delivery-profiles",
+            json!({"action": "space_check", "source": mkv_str, "output": dir.join("out.mp4"), "reserve_bytes": "not-a-number"}),
+        ),
+        (
+            "--file-intake",
+            json!({"action": "scan", "source": dir_str, "recursive": "yes"}),
+        ),
+        (
+            "--file-intake",
+            json!({"action": "scan", "source": dir_str, "hidden": 1}),
+        ),
+        (
+            "--file-intake",
+            json!({"action": "scan", "source": dir_str, "include": "mkv"}),
+        ),
+        (
+            "--file-intake",
+            json!({"action": "scan", "source": dir_str, "exclude": [42]}),
+        ),
+        (
+            "--file-intake",
+            json!({"action": "scan", "source": dir_str, "unknown_field": true}),
+        ),
+        (
+            "--legacy-intake",
+            json!({"action": "survey", "source": tape_str, "unknown_field": 1}),
+        ),
+    ];
+    for (flag, payload) in &bad_json_cli {
+        let text = payload.to_string();
+        let err = cli_error(dir.path(), &[flag, &text]);
+        assert!(
+            !err.trim().is_empty(),
+            "expected JSON validation error for {flag} {payload}"
+        );
+    }
+
+    // 4. Persisted settings reject wrong-typed defaults as well.
+    let bad_setting_profile = cli_error(
+        dir.path(),
+        &["--settings-set", r#"delivery_profiles={"profile":123}"#],
+    );
+    assert!(bad_setting_profile.contains("profile"), "{bad_setting_profile}");
+    let bad_setting_recursive = cli_error(
+        dir.path(),
+        &["--settings-set", r#"file_intake={"recursive":"yes"}"#],
+    );
+    assert!(bad_setting_recursive.contains("recursive"), "{bad_setting_recursive}");
+
+    // 5. Served MCP bridge returns isError: true on wrong-typed and unknown-key JSON.
+    write_settings(dir.path());
+    let (server, port) = serve(dir.path());
+    for (tool, payload) in [
+        ("delivery_profiles", json!({"profile": 123})),
+        ("delivery_profiles", json!({"action": "list", "bogus": 1})),
+        ("file_intake", json!({"action": "scan", "source": dir_str, "recursive": "yes"})),
+        ("file_intake", json!({"action": "scan", "source": dir_str, "hidden": 1})),
+        ("file_intake", json!({"action": "scan", "source": dir_str, "unknown_key": 1})),
+        ("legacy_intake", json!({"action": "survey", "source": tape_str, "unknown_key": 1})),
+    ] {
+        let result = call_raw(dir.path(), port, tool, payload.clone());
+        assert_eq!(
+            result["isError"], true,
+            "MCP {tool} with {payload} must set isError=true, got: {result}"
+        );
+    }
+    drop(server);
+}
+
+#[test]
+fn relocated_binary_without_design_tree_runs_intake_and_delivery_cleanly() {
+    let isolated = std::env::temp_dir().join(format!(
+        "disc-relocated-intake-delivery-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&isolated);
+    let bin_dir = isolated.join("bin");
+    let data_dir = isolated.join("data");
+    let media_dir = isolated.join("media");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&media_dir).unwrap();
+
+    // Ensure no design/ directory exists anywhere in the isolated directory.
+    assert!(!bin_dir.join("design").exists());
+    assert!(!isolated.join("design").exists());
+
+    let src_bin = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let relocated_bin = bin_dir.join(src_bin.file_name().unwrap());
+    fs::copy(src_bin, &relocated_bin).unwrap();
+
+    let mkv = media_dir.join("clip.mkv");
+    fs::write(&mkv, build_matroska_vint8(false)).unwrap();
+    let planned_output = isolated.join("planned-delivery.mp4");
+
+    let run = |args: &[&str]| -> Value {
+        let output = Command::new(&relocated_bin)
+            .current_dir(&bin_dir)
+            .env("DISC_LIBRARY_DATA", &data_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "relocated binary failed for {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let list = run(&["--delivery-profiles", "list"]);
+    assert_eq!(
+        list["profiles"].as_array().unwrap().len(),
+        delivery_profiles::PlaybackProfile::ALL.len()
+    );
+
+    let scan = run(&["--intake", media_dir.to_str().unwrap()]);
+    assert_eq!(scan["files"], 1, "{scan}");
+    assert_eq!(scan["ready"], 1, "{scan}");
+
+    let space = run(&[
+        "--delivery-profiles",
+        "space_check",
+        mkv.to_str().unwrap(),
+        "--profile",
+        "living-room-1080p",
+        "--output",
+        planned_output.to_str().unwrap(),
+    ]);
+    assert_eq!(space["space"]["fits"], true, "{space}");
+
+    let _ = fs::remove_dir_all(&isolated);
 }
