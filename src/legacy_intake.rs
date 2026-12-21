@@ -26,13 +26,15 @@
 //! Everything here is owned Rust over the standard library. There is no
 //! unsafe code and no runtime outside the program itself.
 
-use crate::disc::R;
 use serde_json::{json, Value};
 use std::{
-    fs::{File, metadata},
-    io::{Read, Seek, SeekFrom},
+    fs::{self, File, metadata},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
+
+/// The result the legacy intake reports with.
+pub type R<T> = Result<T, String>;
 
 /// The size of one DIF block of a tape stream.
 const DIF_BLOCK_SIZE: usize = 80;
@@ -663,7 +665,7 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
                 }
                 _ => {}
             },
-            AmfScalar::Text(_) | AmfScalar::Other => {}
+            AmfScalar::Text | AmfScalar::Other => {}
         }
     }
     Some(meta)
@@ -818,7 +820,7 @@ impl<'a> BitReader<'a> {
 /// One value of an action message, as far as this survey reads it.
 enum AmfScalar {
     Number(f64),
-    Text(String),
+    Text,
     Other,
 }
 
@@ -879,7 +881,12 @@ impl<'a> AmfReader<'a> {
                 self.u8()?;
                 Some(AmfScalar::Other)
             }
-            0x02 => Some(AmfScalar::Text(self.string()?)),
+            0x02 => {
+                // The survey reads the numbers of a metadata record; a text
+                // value is read past, not kept.
+                let _ = self.string()?;
+                Some(AmfScalar::Text)
+            }
             0x03 => {
                 // An object: properties until the empty key and the end marker.
                 loop {
@@ -1669,50 +1676,124 @@ pub fn report(survey: &LegacySurvey) -> Value {
     })
 }
 
-/// The command line entry for the legacy survey.
-pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--legacy-intake") {
-        return None;
-    }
-    let paths: Vec<String> = a.iter().skip(2).cloned().collect();
-    if paths.is_empty() {
-        return Some(json!({"error": "Give the file to survey"}).to_string());
-    }
-    let mut files = Vec::new();
-    for path in &paths {
-        let mut entry = json!({ "path": path });
-        match probe(Path::new(path)) {
-            Ok(survey) => {
-                if let (Some(target), Some(source)) =
-                    (entry.as_object_mut(), report(&survey).as_object())
-                {
-                    for (key, value) in source {
-                        target.insert(key.clone(), value.clone());
-                    }
-                }
-                match demux(Path::new(path)) {
-                    Ok(located) => {
-                        let keyframes = located
-                            .packets
-                            .iter()
-                            .filter(|p| p.kind == PacketKind::Video && p.keyframe)
-                            .count();
-                        entry["packets"] = json!(located.packets.len());
-                        entry["video_keyframes"] = json!(keyframes);
-                    }
-                    Err(error) => {
-                        entry["packets"] = json!(null);
-                        entry["packet_error"] = json!(error);
-                    }
-                }
-            }
-            Err(error) => {
-                entry["error"] = json!(error);
-            }
+/// The legacy survey the request names: read a tape file's own headers,
+/// locate the frame packets, or write the survey to a file.
+pub fn operation(x: &Value) -> R<Value> {
+    let action = crate::intake_cli::action_of(x, crate::intake_cli::default_action("legacy_intake"))?;
+    match action.as_str() {
+        "survey" => {
+            let surveys = surveys(x)?;
+            Ok(crate::intake_cli::with_action(survey_report(&surveys), "survey"))
         }
-        files.push(entry);
+        "demux" => {
+            let path = crate::intake_cli::one_source(x)?;
+            let output = crate::intake_cli::output_path(x)?;
+            let demux = demux(&path)?;
+            let written = write_elementary_stream(&path, &demux, &output)?;
+            Ok(json!({
+                "action": "demux",
+                "output": output.display().to_string(),
+                "source": path.display().to_string(),
+                "family": demux.family.name(),
+                "packets": written.packets,
+                "bytes": written.bytes,
+            }))
+        }
+        "report" => {
+            let surveys = surveys(x)?;
+            let report = survey_report(&surveys);
+            let output = crate::intake_cli::output_path(x)?;
+            write_json(&output, &report)?;
+            Ok(json!({
+                "action": "report",
+                "output": output.display().to_string(),
+                "sources": surveys.len(),
+            }))
+        }
+        other => Err(format!("The legacy survey runs no action named {other}.")),
     }
-    Some(json!({ "files": files }).to_string())
+}
+
+/// The surveys of the files the request named.
+fn surveys(x: &Value) -> R<Vec<LegacySurvey>> {
+    let mut surveys = Vec::new();
+    for path in crate::intake_cli::sources(x)? {
+        surveys.push(probe(&path)?);
+    }
+    Ok(surveys)
+}
+
+/// The surveys as a report document: the first survey's own headers, and
+/// every survey in the list.
+fn survey_report(surveys: &[LegacySurvey]) -> Value {
+    let first = surveys.first().cloned().unwrap_or_default();
+    let mut document = report(&first);
+    if let Value::Object(fields) = &mut document {
+        fields.insert(
+            "sources".into(),
+            json!(surveys.iter().map(report).collect::<Vec<_>>()),
+        );
+    }
+    document
+}
+
+/// The elementary stream a demux located, written to a file.
+struct WrittenStream {
+    /// The packets that were written.
+    packets: u64,
+    /// The bytes that were written.
+    bytes: u64,
+}
+
+/// Write the picture packets the demux located to a file.
+///
+/// The packets are written in the order they sit in the source, so the file
+/// holds the elementary stream the container carried.
+fn write_elementary_stream(
+    source: &Path,
+    demux: &LegacyDemux,
+    output: &Path,
+) -> R<WrittenStream> {
+    let mut input = File::open(source).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let mut out = File::create(output).map_err(|e| format!("Cannot write the file: {e}"))?;
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
+    for packet in demux.packets.iter().filter(|p| p.kind == PacketKind::Video) {
+        input
+            .seek(SeekFrom::Start(packet.offset))
+            .map_err(|e| format!("Cannot read the file: {e}"))?;
+        let mut buffer = vec![0u8; packet.size as usize];
+        input
+            .read_exact(&mut buffer)
+            .map_err(|e| format!("Cannot read the file: {e}"))?;
+        out.write_all(&buffer)
+            .map_err(|e| format!("Cannot write the file: {e}"))?;
+        packets += 1;
+        bytes += packet.size;
+    }
+    out.flush().map_err(|e| format!("Cannot write the file: {e}"))?;
+    Ok(WrittenStream { packets, bytes })
+}
+
+/// Write a report to a file, as the document the product publishes.
+fn write_json(output: &Path, document: &Value) -> R<()> {
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Cannot write the file: {e}"))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(document)
+        .map_err(|e| format!("Cannot write the report: {e}"))?;
+    fs::write(output, text).map_err(|e| format!("Cannot write the file: {e}"))
+}
+
+/// The command line the legacy survey is published with: the request its
+/// arguments carry, which the survey answers.
+pub fn request(a: &[String]) -> R<Option<String>> {
+    if a.get(1).map(String::as_str) != Some("--legacy-intake") {
+        return Ok(None);
+    }
+    crate::intake_cli::build("legacy_intake", &a[2..]).map(Some)
 }
 
 #[cfg(test)]
@@ -1722,8 +1803,20 @@ mod tests {
     use std::path::PathBuf;
 
     /// A scratch directory for one test.
+    ///
+    /// The name carries the process and a counter, so two tests that run at
+    /// the same time never share a directory.
     fn scratch(tag: &str) -> PathBuf {
-        crate::media_pipeline::scratch_dir("disc-legacy-intake", tag)
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let stamp = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "disc-legacy-intake-{}-{stamp}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
     }
 
     /// Write bytes to a file and return its path.
@@ -2549,16 +2642,23 @@ mod tests {
         let path = put(&dir, "movie.bik", &bytes);
         let entry = "--legacy-intake".to_owned();
         let target = path.display().to_string();
-        let answer = cli(&[String::new(), entry.clone(), target]).expect("cli");
-        let parsed: Value = serde_json::from_str(&answer).expect("json");
-        assert_eq!(parsed["files"][0]["family"], json!("bink"));
-        assert_eq!(parsed["files"][0]["packets"], json!(1));
-        assert_eq!(parsed["files"][0]["video_keyframes"], json!(1));
+        let text = request(&[String::new(), entry.clone(), target]).expect("cli").expect("the survey");
+        let value: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["action"], json!("survey"));
+        assert_eq!(value["source"][0], json!(path.display().to_string()));
+        let survey = operation(&value).expect("the survey");
+        assert_eq!(survey["family"], json!("bink"));
+        assert_eq!(survey["sources"][0]["family"], json!("bink"));
         // No file given.
-        let answer = cli(&[String::new(), entry]).expect("cli");
-        assert!(answer.contains("Give the file to survey"));
+        let text = request(&[String::new(), entry]).expect("cli").expect("the survey");
+        let value: Value = serde_json::from_str(&text).expect("json");
+        assert!(operation(&value)
+            .expect_err("no file")
+            .contains("Give the file to survey"));
         // Another entry point answers nothing.
-        assert!(cli(&[String::new(), "--intake".to_owned()]).is_none());
+        assert!(request(&[String::new(), "--intake".to_owned()])
+            .expect("cli")
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
