@@ -95,7 +95,248 @@ fn wrap_display_line(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 fn push_wrapped(out: &mut Vec<String>, text: impl AsRef<str>) {
-    out.extend(wrap_display_line(text.as_ref(), 136));
+    out.extend(wrap_display_line(text.as_ref(), 108));
+}
+
+fn format_byte_count(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB ({bytes} bytes)", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} MiB ({bytes} bytes)", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB ({bytes} bytes)", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn format_replay_save_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let format = response["format"]
+        .as_str()
+        .unwrap_or("mp4")
+        .to_ascii_uppercase();
+    let mut header = format!("Replay clip: saved ({format})");
+    if let Some(mode) = response["mode"].as_str().filter(|s| !s.is_empty()) {
+        header.push_str(&format!("  ·  {mode}"));
+    }
+    push_wrapped(&mut lines, header);
+    if let Some(saved) = response["saved"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Saved: {saved}"));
+    }
+    let requested = response["requested_duration_seconds"].as_u64();
+    let duration_ms = response["duration_ms"].as_u64();
+    let grown = response["retention_grown"].as_bool();
+    let mut window_parts = Vec::new();
+    if let Some(req) = requested {
+        window_parts.push(format!("requested {req} s"));
+    }
+    if let Some(ms) = duration_ms {
+        window_parts.push(format!("actual {:.3} s ({ms} ms)", ms as f64 / 1000.0));
+    }
+    if let Some(g) = grown {
+        window_parts.push(format!("retention grown: {}", if g { "yes" } else { "no" }));
+    }
+    if !window_parts.is_empty() {
+        push_wrapped(&mut lines, format!("Window: {}", window_parts.join("  ·  ")));
+    }
+    let mut media_parts = Vec::new();
+    if let (Some(w), Some(h)) = (
+        response["canvas_width"].as_u64(),
+        response["canvas_height"].as_u64(),
+    ) {
+        media_parts.push(format!("Canvas: {w}x{h}"));
+    }
+    if let Some(packets) = response["packet_count"].as_u64() {
+        let video = response["video_packet_count"].as_u64().unwrap_or(0);
+        let audio = response["audio_packet_count"].as_u64().unwrap_or(0);
+        media_parts.push(format!("Packets: {packets} ({video} video, {audio} audio)"));
+    }
+    if let Some(bytes) = response["byte_count"].as_u64() {
+        media_parts.push(format!("Size: {}", format_byte_count(bytes)));
+    }
+    if !media_parts.is_empty() {
+        push_wrapped(&mut lines, media_parts.join("  ·  "));
+    }
+    if let Some(enc) = response["audio_encoding"].as_str().filter(|s| !s.is_empty()) {
+        let mut audio_parts = vec![enc.to_ascii_uppercase()];
+        if let Some(rate) = response["audio_sample_rate"].as_u64() {
+            audio_parts.push(format!("{rate} Hz"));
+        }
+        if let Some(ch) = response["audio_channels"].as_u64() {
+            audio_parts.push(format!("{ch} ch"));
+        }
+        push_wrapped(&mut lines, format!("Audio: {}", audio_parts.join("  ·  ")));
+    }
+    if let Some(keyframe) = response["starts_at_keyframe"].as_bool() {
+        let trimmed = response["front_trimmed"].as_bool().unwrap_or(false);
+        let extended = response["extended_by_ms"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Alignment: keyframe start {}  ·  front trimmed {}  ·  extended {extended} ms",
+                if keyframe { "yes" } else { "no" },
+                if trimmed { "yes" } else { "no" }
+            ),
+        );
+    }
+    lines
+}
+
+fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let files = response["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let recovered = response["recovered"].as_u64().unwrap_or(0);
+    if files.is_empty() {
+        push_wrapped(&mut lines, "Recovery: no hybrid recordings found at target path");
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Recovery: {recovered} of {} recording(s) recovered",
+                files.len()
+            ),
+        );
+    }
+    if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Target: {path}"));
+    }
+    for file in files {
+        let file_path = file["path"].as_str().unwrap_or("(recording)");
+        let did_recover = file["recovered"].as_bool().unwrap_or(false);
+        let fragments = file["fragments"].as_u64().unwrap_or(0);
+        let file_bytes = file["file_bytes"].as_u64().unwrap_or(0);
+        let dropped_bytes = file["dropped_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(&mut lines, format!("File: {file_path}"));
+        push_wrapped(
+            &mut lines,
+            format!(
+                "State: {}  ·  Fragments: {fragments}  ·  Size: {}  ·  Dropped: {}",
+                if did_recover {
+                    "Recovered"
+                } else {
+                    "Already clean"
+                },
+                format_byte_count(file_bytes),
+                format_byte_count(dropped_bytes),
+            ),
+        );
+        if let Some(tracks) = file["tracks"].as_array() {
+            for (idx, track) in tracks.iter().enumerate() {
+                let samples = track["samples"].as_u64().unwrap_or(0);
+                let keyframes = track["keyframes"].as_u64().unwrap_or(0);
+                let dur_ms = track["duration_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Track {}: {samples} sample(s)  ·  {keyframes} keyframe(s)  ·  Duration: {} ({dur_ms} ms)",
+                        idx + 1,
+                        format_duration_ms(dur_ms),
+                    ),
+                );
+            }
+        }
+    }
+    lines
+}
+
+fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = response
+        .pointer("/workspace/mode")
+        .or_else(|| response.pointer("/capture_settings/mode"))
+        .and_then(OperationValue::as_str)
+        .unwrap_or("basic");
+    let capture_running = response
+        .pointer("/capture/running")
+        .and_then(OperationValue::as_bool)
+        .unwrap_or(false);
+    let capture_label = if capture_running {
+        let name = response
+            .pointer("/capture/name")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("recording");
+        let frames = response
+            .pointer("/capture/frames")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        format!("Recording ({name}, {frames} frames)")
+    } else {
+        "Idle".to_owned()
+    };
+    let stream_running = response
+        .pointer("/stream/running")
+        .and_then(OperationValue::as_bool)
+        .unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Studio: {mode} mode  ·  Capture: {capture_label}  ·  Stream: {}",
+            if stream_running { "Live" } else { "Off" }
+        ),
+    );
+    if let Some(replay) = response.get("replay").filter(|v| v.is_object()) {
+        let rmode = replay["mode"].as_str().unwrap_or("Replay");
+        let retention_ms = replay["retention_ms"].as_u64().unwrap_or(0);
+        let retention_s = replay["retention_seconds"]
+            .as_u64()
+            .unwrap_or_else(|| retention_ms.div_ceil(1000));
+        let budget = replay["budget_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Replay buffer: {rmode}  ·  Window: {retention_s} s ({retention_ms} ms)  ·  Budget: {}",
+                format_byte_count(budget)
+            ),
+        );
+        let packets = replay["packet_count"].as_u64().unwrap_or(0);
+        let resident = replay["resident_bytes"].as_u64().unwrap_or(0);
+        let headroom = replay["headroom"].as_u64().unwrap_or(0);
+        let mut occ = format!(
+            "Replay occupancy: {packets} packet(s)  ·  Resident: {}  ·  Headroom: {}",
+            format_byte_count(resident),
+            format_byte_count(headroom),
+        );
+        if let Some(span) = replay["span_ms"].as_u64() {
+            occ.push_str(&format!("  ·  Span: {:.3} s ({span} ms)", span as f64 / 1000.0));
+        }
+        push_wrapped(&mut lines, occ);
+    }
+    if let Some(scene) = response.get("scene").filter(|v| v.is_object()) {
+        let active = scene["name"].as_str().unwrap_or("(none)");
+        let count = scene["count"].as_u64().unwrap_or(0);
+        let transition = scene["transition"].as_str().unwrap_or("cut");
+        let codec = response
+            .pointer("/encoder/codec")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("h264");
+        let pref = response
+            .pointer("/encoder/preference")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("auto");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Scene: {active} ({count} total)  ·  Transition: {transition}  ·  Encoder: {codec} ({pref})"
+            ),
+        );
+    }
+    if let Some(ws) = response.get("workspace").filter(|v| v.is_object()) {
+        let container = ws["container"].as_str().unwrap_or("mp4");
+        let timing = ws["nle_frame_timing"].as_str().unwrap_or("cfr");
+        let color = ws["color_space"].as_str().unwrap_or("rec709");
+        push_wrapped(
+            &mut lines,
+            format!("Workspace: container {container}  ·  timing {timing}  ·  color {color}"),
+        );
+    }
+    lines
 }
 
 fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
@@ -274,6 +515,24 @@ fn operation_result_lines(
                 return Some((lines, "Events"));
             }
         }
+        if kind == "replay_save" {
+            let lines = format_replay_save_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "crash_safe_recover" {
+            let lines = format_crash_safe_recover_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "studio_status" {
+            let lines = format_studio_status_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -305,7 +564,10 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Fault: {detail}"));
             return Some((lines, "Details"));
         }
-        if matches!(kind, "disc_identify" | "drive_watch") {
+        if matches!(
+            kind,
+            "disc_identify" | "drive_watch" | "replay_save" | "crash_safe_recover" | "studio_status"
+        ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
@@ -1188,6 +1450,15 @@ impl App {
                                 .as_str()
                                 .or_else(|| job["output"].as_str())
                                 .or_else(|| job["saved"].as_str())
+                                .or_else(|| {
+                                    v["files"].as_array().and_then(|files| {
+                                        files
+                                            .iter()
+                                            .find(|f| f["recovered"] == true)
+                                            .or_else(|| files.first())
+                                            .and_then(|f| f["path"].as_str())
+                                    })
+                                })
                                 .map(PathBuf::from)
                                 .filter(|p| {
                                     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
@@ -1924,7 +2195,15 @@ impl App {
                         {
                             AMBER
                         } else if row == 0
-                            && matches!(self.operation.kind, "disc_identify" | "drive_watch" | "drive_health")
+                            && matches!(
+                                self.operation.kind,
+                                "disc_identify"
+                                    | "drive_watch"
+                                    | "drive_health"
+                                    | "replay_save"
+                                    | "crash_safe_recover"
+                                    | "studio_status"
+                            )
                         {
                             CYAN
                         } else {
@@ -2832,6 +3111,98 @@ mod operation_tests {
             crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
         )
         .unwrap();
+
+        // 4. Crash-safe recovery & replay clip & studio status render clean wrapped labeled lines with zero raw JSON.
+        let recover_sample = serde_json::json!({
+            "path": "/tmp/recordings/very-long-session-directory-name-for-wrapping-verification-check",
+            "recovered": 1,
+            "files": [{
+                "path": "/tmp/recordings/very-long-session-directory-name-for-wrapping-verification-check/interrupted-capture-001.mp4",
+                "recovered": true,
+                "fragments": 4,
+                "file_bytes": 2_097_152,
+                "dropped_bytes": 512,
+                "tracks": [{ "samples": 120, "keyframes": 4, "duration_ms": 4000 }]
+            }]
+        });
+        let (rec_lines, _) = operation_result_lines(
+            "crash_safe_recover",
+            Some(&recover_sample),
+            &recover_sample.to_string(),
+        )
+        .expect("crash_safe_recover formats labeled lines");
+        assert!(rec_lines.iter().any(|l| l.contains("Recovery: 1 of 1 recording(s) recovered")), "{rec_lines:?}");
+        assert!(rec_lines.iter().any(|l| l.contains("State: Recovered") && l.contains("Fragments: 4")), "{rec_lines:?}");
+        assert!(rec_lines.iter().any(|l| l.contains("Track 1: 120 sample(s)")), "{rec_lines:?}");
+        assert!(rec_lines.iter().all(|l| l.chars().count() <= 108), "{rec_lines:?}");
+        assert!(!rec_lines.iter().any(|l| l.trim() == "{" || l.contains("\"files\"")), "{rec_lines:?}");
+
+        let replay_sample = serde_json::json!({
+            "format": "mp4",
+            "mode": "Basic Mode",
+            "saved": "/tmp/replay-clips/very-long-replay-clip-name-for-wrapping-verification-check/clip-5s.mp4",
+            "requested_duration_seconds": 5,
+            "duration_ms": 4967,
+            "retention_grown": true,
+            "canvas_width": 1280,
+            "canvas_height": 720,
+            "packet_count": 152,
+            "video_packet_count": 150,
+            "audio_packet_count": 2,
+            "byte_count": 524_288,
+            "audio_encoding": "aac",
+            "audio_sample_rate": 48_000,
+            "audio_channels": 2,
+            "starts_at_keyframe": true,
+            "front_trimmed": false,
+            "extended_by_ms": 0
+        });
+        let (rep_lines, _) = operation_result_lines(
+            "replay_save",
+            Some(&replay_sample),
+            &replay_sample.to_string(),
+        )
+        .expect("replay_save formats labeled lines");
+        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Basic Mode")), "{rep_lines:?}");
+        assert!(rep_lines.iter().any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")), "{rep_lines:?}");
+        assert!(rep_lines.iter().all(|l| l.chars().count() <= 108), "{rep_lines:?}");
+        assert!(!rep_lines.iter().any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")), "{rep_lines:?}");
+
+        let status_sample = serde_json::json!({
+            "capture": {"running": false},
+            "stream": {"running": false},
+            "workspace": {"mode": "basic", "container": "mp4", "nle_frame_timing": "cfr", "color_space": "rec709"},
+            "scene": {"name": "Main", "count": 1, "transition": "cut"},
+            "encoder": {"codec": "h264", "preference": "auto"},
+            "replay": {
+                "mode": "Basic Mode",
+                "retention_ms": 12_000,
+                "retention_seconds": 12,
+                "budget_bytes": 8_388_608,
+                "packet_count": 48,
+                "resident_bytes": 131_072,
+                "headroom": 8_257_536,
+                "span_ms": 4_800
+            }
+        });
+        let (st_lines, _) = operation_result_lines(
+            "studio_status",
+            Some(&status_sample),
+            &status_sample.to_string(),
+        )
+        .expect("studio_status formats labeled lines");
+        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Basic Mode") && l.contains("12 s")), "{st_lines:?}");
+        assert!(st_lines.iter().all(|l| l.chars().count() <= 108), "{st_lines:?}");
+        assert!(!st_lines.iter().any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")), "{st_lines:?}");
+
+        // Error formatting for replay_save and crash_safe_recover wraps cleanly with zero raw JSON.
+        let (err_lines, _) = operation_result_lines(
+            "crash_safe_recover",
+            None,
+            "Error: crash_safe_recover: unknown field \"bogus\"",
+        )
+        .expect("crash_safe_recover error formats wrapped lines");
+        assert!(err_lines.iter().any(|l| l.starts_with("Error:") && l.contains("unknown field")), "{err_lines:?}");
     }
 
     #[test]

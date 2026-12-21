@@ -293,6 +293,17 @@ impl ReplayBuffer {
         &self.config
     }
 
+    /// Update the ring's configuration in place, keeping retained packets and
+    /// any waiting configuration while immediately enforcing the updated
+    /// retention window and byte budget.
+    pub fn reconfigure(&mut self, config: ReplayConfig) {
+        self.config = config;
+        if !self.retained.is_empty() {
+            self.window_trim();
+            self.budget_trim();
+        }
+    }
+
     /// Whether the ring holds no packet.
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
@@ -611,9 +622,21 @@ impl ReplayBuffer {
             self.resident = 0;
             return;
         };
+        let first_live_needs_governing_key = match self.retained[first_live].kind {
+            PacketKind::DeltaFrame => true,
+            PacketKind::Audio => self.retained[first_live..]
+                .iter()
+                .find(|p| matches!(p.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame))
+                .is_some_and(|p| p.kind == PacketKind::DeltaFrame),
+            PacketKind::KeyFrame | PacketKind::Config => false,
+        };
         let start = if first_live == 0 {
             0
-        } else if self.retained[first_live].kind != PacketKind::DeltaFrame {
+        } else if self.retained[first_live].kind == PacketKind::KeyFrame
+            && self.retained[first_live - 1].kind == PacketKind::Config
+        {
+            first_live - 1
+        } else if !first_live_needs_governing_key {
             first_live
         } else {
             // The live region begins with a difference: keep the key frame
@@ -1350,6 +1373,57 @@ mod tests {
         assert_eq!(clip.duration_ms, 500);
         assert!(!clip.front_trimmed);
         assert_eq!(clip.extended_by_ms, 0);
+    }
+
+    #[test]
+    fn reconfigure_preserves_packets_and_enforces_shrunk_window_and_budget() {
+        let mut ring = buffer(CaptureMode::Basic, 10_000, 1024);
+        ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 0, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 500, 100)).unwrap();
+        ring.push(packet(PacketKind::Config, 4_000, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 4_000, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 8_000, 100)).unwrap();
+        ring.push(packet(PacketKind::Config, 9_000, 8)).unwrap();
+
+        // Growing retention keeps mode, budget, packets, and pending config.
+        let grown = ReplayConfig::new(CaptureMode::Basic, 30_000, 1024).unwrap();
+        ring.reconfigure(grown);
+        let w = ring.inspect();
+        assert_eq!(w.mode, CaptureMode::Basic);
+        assert_eq!(w.budget_bytes, 1024);
+        assert_eq!(w.packet_count, 6);
+        assert!(w.pending_configuration);
+
+        // Shrinking retention immediately drops expired groups.
+        let shrunk = ReplayConfig::new(CaptureMode::Basic, 4_000, 1024).unwrap();
+        ring.reconfigure(shrunk);
+        let w = ring.inspect();
+        assert_eq!(w.oldest_pts_ms, Some(4_000));
+        assert_eq!(w.packet_count, 3);
+        assert!(w.starts_at_keyframe);
+
+        // Shrinking budget immediately enforces resident_bytes <= budget_bytes.
+        let tight = ReplayConfig::new(CaptureMode::Basic, 4_000, 120).unwrap();
+        ring.reconfigure(tight);
+        let w = ring.inspect();
+        assert!(w.resident_bytes <= 120);
+        assert_eq!(w.budget_bytes, 120);
+    }
+
+    #[test]
+    fn audio_interleaved_window_trim_preserves_governing_keyframe() {
+        let mut ring = buffer(CaptureMode::Basic, 2_000, 1 << 20);
+        ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
+        ring.push(packet(PacketKind::Audio, 1_500, 16)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_600, 16)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 3_500, 16)).unwrap();
+        // Anchor is 3500; first_live is Audio(1500), followed by DeltaFrame(1600).
+        // The governing KeyFrame(0) and Config(0) must remain so the delta frame is not orphaned.
+        let w = ring.inspect();
+        assert!(w.starts_at_keyframe);
+        assert_eq!(w.oldest_pts_ms, Some(0));
     }
 
     #[test]

@@ -4051,9 +4051,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
-    // The drive and disc operations work on one path, so a single path
-    // argument is taken as the path the operation works on.
-    if matches!(name, "drive_health" | "disc_identify") {
+    // The drive, disc and crash recovery operations work on one path, so a
+    // single path argument is taken as the path the operation works on.
+    if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
         return Ok(match args {
             [] => "{}".to_owned(),
             [value] if value.trim_start().starts_with('{') => value.clone(),
@@ -4179,6 +4179,14 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
+    }
+    if name == "crash_safe_recover" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "crash_safe_recover",
+            &["path"],
+        )?;
+        let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
     Ok(values)
 }

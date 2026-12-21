@@ -157,7 +157,7 @@ use crate::screen_capture::{
 use capture_playbooks::{
     Action, ActionExecutor, Playbook, VariableTable, Value as PlaybookValue,
 };
-use replay_buffer::{CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, DEFAULT_BUDGET_BYTES};
+use replay_buffer::{CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, ReplayPacket};
 use sha2::{Digest, Sha256};
 
 
@@ -216,6 +216,8 @@ struct StudioState {
     selected_playbook: Option<String>,
     pad_grid: (usize, usize),
     replay_resource_mode: Option<crate::memory_budget::ResourceMode>,
+    configured_replay_retention_ms: (u64, crate::settings_registry::Origin),
+    configured_replay_budget_bytes: (u64, crate::settings_registry::Origin),
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
@@ -300,6 +302,61 @@ fn save_profile(profile: &EncodeProfile) -> R<()> {
     Ok(())
 }
 
+fn configured_replay_retention_ms(
+    limits: &crate::settings_registry::SettingsRegistry,
+) -> R<(u64, crate::settings_registry::Origin)> {
+    use crate::settings_registry::Origin;
+    let (ms_val, ms_origin) = limits
+        .get_with_origin("replay.retention_ms")
+        .map_err(|e| format!("replay.retention_ms: {e}"))?;
+    let (sec_val, sec_origin) = limits
+        .get_with_origin("replay.retention_seconds")
+        .map_err(|e| format!("replay.retention_seconds: {e}"))?;
+    let ms = u64::try_from(
+        ms_val
+            .as_int()
+            .ok_or_else(|| "replay.retention_ms: expected a whole number".to_owned())?,
+    )
+    .map_err(|_| "replay.retention_ms: expected a whole number".to_owned())?;
+    let secs = u64::try_from(
+        sec_val
+            .as_int()
+            .ok_or_else(|| "replay.retention_seconds: expected a whole number".to_owned())?,
+    )
+    .map_err(|_| "replay.retention_seconds: expected a whole number".to_owned())?;
+    let secs_ms = secs
+        .checked_mul(1000)
+        .ok_or_else(|| "replay.retention_seconds: overflows milliseconds".to_owned())?;
+    if ms_origin == Origin::BuiltInDefault && sec_origin != Origin::BuiltInDefault {
+        Ok((secs_ms, sec_origin))
+    } else {
+        Ok((ms, ms_origin))
+    }
+}
+
+fn configured_replay_budget_bytes(
+    limits: &crate::settings_registry::SettingsRegistry,
+) -> R<(u64, crate::settings_registry::Origin)> {
+    let (budget_val, origin) = limits
+        .get_with_origin("replay.budget_bytes")
+        .map_err(|e| format!("replay.budget_bytes: {e}"))?;
+    let budget = u64::try_from(
+        budget_val
+            .as_int()
+            .ok_or_else(|| "replay.budget_bytes: expected a whole number".to_owned())?,
+    )
+    .map_err(|_| "replay.budget_bytes: expected a whole number".to_owned())?;
+    Ok((budget, origin))
+}
+
+fn replay_mode_for(mode: &str) -> CaptureMode {
+    if mode.eq_ignore_ascii_case("basic") {
+        CaptureMode::Basic
+    } else {
+        CaptureMode::Professional
+    }
+}
+
 impl StudioState {
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
@@ -309,9 +366,11 @@ impl StudioState {
     }
 
     fn sync_replay_budget(&mut self) {
+        // The ring's byte budget starts from the user's saved
+        // replay.budget_bytes and is then bounded by the memory budget policy.
         let target_budget = crate::memory_budget::capture_ring_budget(
             &self.replay_policy(),
-            DEFAULT_BUDGET_BYTES,
+            self.configured_replay_budget_bytes.0,
         );
         if self.replay_config.budget_bytes() != target_budget {
             if let Ok(config) = ReplayConfig::new(
@@ -336,19 +395,20 @@ impl StudioState {
 
     fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
         crate::engine_cli::sync_memory_budget_settings()?;
+        // The replay ring is seeded from the saved replay settings and the
+        // active capture mode: these are the product's readers for the window,
+        // the memory budget, and the Basic/Professional mode. The shared
+        // memory budget policy still bounds the ring's byte budget.
+        let configured_replay_retention_ms = configured_replay_retention_ms(&limits)?;
+        let configured_replay_budget_bytes = configured_replay_budget_bytes(&limits)?;
+        let mut mode = limits.mode().key().to_owned();
         let budget = crate::memory_budget::capture_ring_budget(
             &crate::memory_budget::shared_policy(),
-            u64::try_from(
-                limits
-                    .get_int("replay.budget_bytes")
-                    .map_err(|e| format!("replay.budget_bytes: {e}"))?,
-            )
-            .map_err(|_| "replay.budget_bytes: expected a whole number".to_owned())?,
+            configured_replay_budget_bytes.0,
         );
         let config = ReplayConfig::new(
-            CaptureMode::Professional,
-            u64::try_from(limits.get_int("replay.retention_ms").map_err(|e| format!("replay.retention_ms: {e}"))?)
-                .map_err(|_| "replay.retention_ms: expected a whole number".to_owned())?,
+            replay_mode_for(&mode),
+            configured_replay_retention_ms.0,
             budget,
         )
         .map_err(|e| e.to_string())?;
@@ -358,7 +418,6 @@ impl StudioState {
         let mut transition = limits
             .get_text("video.transition_kind")
             .unwrap_or_else(|_| "cut".to_owned());
-        let mut mode = limits.mode().key().to_owned();
         let mut selected_playbook = None;
         let mut pad_grid = (3usize, 5usize);
         let mut replay_config = config;
@@ -448,6 +507,8 @@ impl StudioState {
             selected_playbook,
             pad_grid,
             replay_resource_mode: None,
+            configured_replay_retention_ms,
+            configured_replay_budget_bytes,
             replay_config,
             replay: Arc::new(Mutex::new(ReplayBuffer::new(replay_config))),
             control,
@@ -571,6 +632,7 @@ fn replay_json(st: &StudioState) -> V {
         "mode": window.mode.label(),
         "resource_mode": st.replay_policy().mode.label(),
         "retention_ms": st.replay_config.retention_ms(),
+        "retention_seconds": st.replay_config.retention_ms().div_ceil(1000),
         "budget_bytes": st.replay_config.budget_bytes(),
         "packet_count": window.packet_count,
         "resident_bytes": window.resident_bytes,
@@ -961,6 +1023,262 @@ fn playbooks_detailed_json(
         .collect()
 }
 
+/// Recompute a clip receipt after trimming packets to the requested window.
+fn rebuild_flushed_clip(
+    mode: CaptureMode,
+    packets: Vec<ReplayPacket>,
+    requested_start_ms: u64,
+    requested_end_ms: u64,
+) -> FlushedClip {
+    let start_ms = packets
+        .iter()
+        .find(|p| p.kind != PacketKind::Config)
+        .or_else(|| packets.first())
+        .map(|p| p.pts_ms)
+        .unwrap_or(requested_start_ms);
+    let end_ms = if packets.is_empty() {
+        requested_end_ms
+    } else {
+        packets
+            .iter()
+            .map(|p| p.pts_ms)
+            .max()
+            .unwrap_or(requested_end_ms)
+    };
+    let duration_ms = if packets.is_empty() {
+        0
+    } else {
+        end_ms.saturating_sub(start_ms)
+    };
+    let byte_count: u64 = packets.iter().map(|p| p.bytes.len() as u64).sum();
+    let mut video_packet_count = 0u64;
+    let mut audio_packet_count = 0u64;
+    for packet in &packets {
+        match packet.kind {
+            PacketKind::Config => {}
+            PacketKind::KeyFrame | PacketKind::DeltaFrame => video_packet_count += 1,
+            PacketKind::Audio => audio_packet_count += 1,
+        }
+    }
+    let starts_at_keyframe = match packets
+        .iter()
+        .find(|p| matches!(p.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame))
+    {
+        Some(packet) => packet.kind == PacketKind::KeyFrame,
+        None => true,
+    };
+    let front_trimmed = !packets.is_empty() && start_ms > requested_start_ms;
+    let extended_by_ms = if packets.is_empty() {
+        0
+    } else {
+        requested_start_ms.saturating_sub(start_ms)
+    };
+    let packet_count = packets.len();
+    FlushedClip {
+        mode,
+        packets,
+        start_ms,
+        end_ms,
+        requested_start_ms,
+        requested_end_ms,
+        duration_ms,
+        byte_count,
+        packet_count,
+        video_packet_count,
+        audio_packet_count,
+        starts_at_keyframe,
+        front_trimmed,
+        extended_by_ms,
+    }
+}
+
+/// Align a flushed replay clip tightly to its requested window without
+/// doubling the clip duration when the governing key frame sits far before
+/// `requested_start_ms`.
+///
+/// If the first picture at or after `requested_start_ms` is already a key
+/// frame, the clip slices cleanly from there without re-encoding. Otherwise
+/// the leading partial group of pictures is decoded from its governing key
+/// frame and re-encoded starting with a fresh IDR key frame right at the
+/// window boundary, while every subsequent group of pictures is copied whole.
+fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<FlushedClip> {
+    let target = clip.requested_start_ms;
+    if clip.packets.is_empty() || clip.start_ms >= target {
+        return Ok(clip);
+    }
+    let Some(first_in_idx) = clip.packets.iter().position(|p| {
+        matches!(p.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame) && p.pts_ms >= target
+    }) else {
+        return Ok(clip);
+    };
+    let first_in_pts = clip.packets[first_in_idx].pts_ms;
+    let Some(gov_config) = clip.packets[..=first_in_idx]
+        .iter()
+        .rev()
+        .find(|p| p.kind == PacketKind::Config)
+        .cloned()
+    else {
+        return Ok(clip);
+    };
+    if clip.packets[first_in_idx].kind == PacketKind::KeyFrame {
+        let mut out = Vec::with_capacity(clip.packets.len().saturating_sub(first_in_idx) + 1);
+        out.push(ReplayPacket {
+            kind: PacketKind::Config,
+            pts_ms: first_in_pts,
+            bytes: gov_config.bytes,
+        });
+        for packet in &clip.packets[first_in_idx..] {
+            if packet.kind == PacketKind::Audio && packet.pts_ms < first_in_pts {
+                continue;
+            }
+            out.push(packet.clone());
+        }
+        return Ok(rebuild_flushed_clip(
+            clip.mode,
+            out,
+            clip.requested_start_ms,
+            clip.requested_end_ms,
+        ));
+    }
+    let Some(gov_key_idx) = clip.packets[..first_in_idx]
+        .iter()
+        .rposition(|p| p.kind == PacketKind::KeyFrame)
+    else {
+        return Ok(clip);
+    };
+    let next_key_idx = clip.packets[first_in_idx + 1..]
+        .iter()
+        .position(|p| p.kind == PacketKind::KeyFrame)
+        .map(|off| first_in_idx + 1 + off);
+    let boundary = next_key_idx.unwrap_or(clip.packets.len());
+
+    use crate::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, DecodedYuvFrame, RealH264Encoder},
+        types::MemoryPolicy,
+    };
+    let mut decoder = BaselineH264Decoder::from_avcc(&gov_config.bytes)?;
+    let mut dims: Option<(usize, usize)> = None;
+    let mut leading_frames: Vec<(u64, DecodedYuvFrame)> = Vec::new();
+    for (off, packet) in clip.packets[gov_key_idx..boundary].iter().enumerate() {
+        let abs_idx = gov_key_idx + off;
+        if !matches!(packet.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame) {
+            continue;
+        }
+        let decoded = decoder.decode_avcc_sample(&packet.bytes)?;
+        dims = Some((decoded.width, decoded.height));
+        if abs_idx >= first_in_idx {
+            leading_frames.push((packet.pts_ms, decoded));
+        }
+    }
+    let Some((width, height)) = dims else {
+        return Ok(clip);
+    };
+    if leading_frames.is_empty() {
+        return Ok(clip);
+    }
+
+    let safe_fps = fps.max(1);
+    let safe_br = bitrate_kbps.max(128);
+    let mut encoder = RealH264Encoder::new(width, height, safe_fps, safe_br);
+    let encoder_avcc = encoder.avcc_record();
+    let stream_copy_tail = encoder_avcc == gov_config.bytes;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+
+    if !stream_copy_tail {
+        for packet in &clip.packets[boundary..] {
+            if packet.kind == PacketKind::Config && packet.bytes != gov_config.bytes {
+                return Err("Video format changed inside the replay".into());
+            }
+            if !matches!(packet.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame) {
+                continue;
+            }
+            let decoded = decoder.decode_avcc_sample(&packet.bytes)?;
+            leading_frames.push((packet.pts_ms, decoded));
+        }
+    }
+
+    let mut reencoded_video: Vec<ReplayPacket> = Vec::with_capacity(leading_frames.len());
+    for (idx, (pts_ms, frame)) in leading_frames.into_iter().enumerate() {
+        let force_key = idx == 0;
+        let (compressed, _) = encoder.encode_yuv420p(
+            &topology,
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            pts_ms.saturating_mul(1000),
+            force_key,
+        );
+        reencoded_video.push(ReplayPacket {
+            kind: if compressed.keyframe {
+                PacketKind::KeyFrame
+            } else {
+                PacketKind::DeltaFrame
+            },
+            pts_ms,
+            bytes: compressed.avcc_sample,
+        });
+    }
+
+    let audio_end = if stream_copy_tail {
+        boundary
+    } else {
+        clip.packets.len()
+    };
+    let mut kept_audio: Vec<ReplayPacket> = clip.packets[..audio_end]
+        .iter()
+        .filter(|p| p.kind == PacketKind::Audio && p.pts_ms >= first_in_pts)
+        .cloned()
+        .collect();
+    kept_audio.sort_by_key(|p| p.pts_ms);
+
+    let mut out = Vec::with_capacity(
+        1 + reencoded_video.len()
+            + kept_audio.len()
+            + if stream_copy_tail {
+                clip.packets.len().saturating_sub(boundary)
+            } else {
+                0
+            },
+    );
+    out.push(ReplayPacket {
+        kind: PacketKind::Config,
+        pts_ms: first_in_pts,
+        bytes: encoder_avcc,
+    });
+    let mut vi = 0usize;
+    let mut ai = 0usize;
+    while vi < reencoded_video.len() || ai < kept_audio.len() {
+        let take_video = match (reencoded_video.get(vi), kept_audio.get(ai)) {
+            (Some(v), Some(a)) => v.pts_ms <= a.pts_ms,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_video {
+            out.push(reencoded_video[vi].clone());
+            vi += 1;
+        } else {
+            out.push(kept_audio[ai].clone());
+            ai += 1;
+        }
+    }
+    if stream_copy_tail {
+        for packet in &clip.packets[boundary..] {
+            if packet.kind == PacketKind::Audio && packet.pts_ms < first_in_pts {
+                continue;
+            }
+            out.push(packet.clone());
+        }
+    }
+    Ok(rebuild_flushed_clip(
+        clip.mode,
+        out,
+        clip.requested_start_ms,
+        clip.requested_end_ms,
+    ))
+}
+
 /// The receipt of one saved clip: what was asked for and what arrived.
 fn clip_receipt(
     clip: &FlushedClip,
@@ -1153,7 +1471,36 @@ impl Studio {
             return Ok(());
         }
         let st = guard.as_mut().unwrap();
-        st.mode = limits.mode().key().to_owned();
+        let new_mode = limits.mode().key().to_owned();
+        let new_configured_retention = configured_replay_retention_ms(&limits)?;
+        let new_configured_budget = configured_replay_budget_bytes(&limits)?;
+        let target_mode = if st.mode != new_mode {
+            replay_mode_for(&new_mode)
+        } else {
+            st.replay_config.mode()
+        };
+        let target_retention_ms = if st.configured_replay_retention_ms != new_configured_retention {
+            new_configured_retention.0
+        } else {
+            st.replay_config.retention_ms()
+        };
+        let target_budget_bytes = if st.configured_replay_budget_bytes != new_configured_budget {
+            new_configured_budget.0
+        } else {
+            st.replay_config.budget_bytes()
+        };
+        st.mode = new_mode;
+        st.configured_replay_retention_ms = new_configured_retention;
+        st.configured_replay_budget_bytes = new_configured_budget;
+        let next_replay = ReplayConfig::new(target_mode, target_retention_ms, target_budget_bytes)
+            .map_err(|e| e.to_string())?;
+        if next_replay != st.replay_config {
+            st.replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reconfigure(next_replay);
+            st.replay_config = next_replay;
+        }
         st.track_count = if tracks == 0 {
             let inputs = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
             st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
@@ -1180,6 +1527,42 @@ impl Studio {
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
         st.limits = limits;
         st.sync_replay_budget();
+        Ok(())
+    }
+
+    fn set_replay_retention_ms(&self, retention_ms: u64) -> R<()> {
+        let mut st = self.lock();
+        let config = ReplayConfig::new(
+            st.replay_config.mode(),
+            retention_ms,
+            st.replay_config.budget_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        if config != st.replay_config {
+            st.replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reconfigure(config);
+            st.replay_config = config;
+        }
+        Ok(())
+    }
+
+    fn set_replay_budget_bytes(&self, budget_bytes: u64) -> R<()> {
+        let mut st = self.lock();
+        let config = ReplayConfig::new(
+            st.replay_config.mode(),
+            st.replay_config.retention_ms(),
+            budget_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+        if config != st.replay_config {
+            st.replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reconfigure(config);
+            st.replay_config = config;
+        }
         Ok(())
     }
 
@@ -2308,21 +2691,20 @@ impl Studio {
         };
         if let Some(name) = name { sanitize_name(name)?; }
         let window_ms = duration_seconds.checked_mul(1000).ok_or("Replay duration overflows milliseconds")?;
-        // A clip longer than the ring's window grows the window first: the
-        // retained packets move to the larger ring untouched.
+        // A clip longer than the ring's window grows the window first while
+        // preserving the user's configured memory budget and current capture
+        // mode (Basic or Professional).
         let grown = if st.replay_config.retention_ms() < window_ms {
-            let drained = st.replay.lock().unwrap_or_else(|p| p.into_inner()).flush_all();
             let config = ReplayConfig::new(
                 st.replay_config.mode(),
                 window_ms,
                 st.replay_config.budget_bytes(),
             )
             .map_err(|e| e.to_string())?;
-            let mut ring = ReplayBuffer::new(config);
-            for packet in drained.packets {
-                let _ = ring.push(packet);
-            }
-            *st.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+            st.replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reconfigure(config);
             st.replay_config = config;
             true
         } else {
@@ -2350,7 +2732,7 @@ impl Studio {
             if path.try_exists().s()? { return Err("Replay output already exists".into()); }
             let (audio_packets,encoded_bytes)=write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps,&policy)?;
             let measured_canvas=canvas.unwrap_or((64,64));
-            let receipt=json!({"format":"mp4","saved":path.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
+            let receipt=json!({"format":"mp4","mode":st.replay_config.mode().label(),"saved":path.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
             let event = self.log(&mut st, "replay_saved", &format!("path={} frames={}",path.display(),track.frames()));
             drop(st);
             self.evaluate_event_playbooks(&event);
@@ -2362,6 +2744,11 @@ impl Studio {
         let end_ms = ring.newest_pts_ms();
         let clip = ring.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
         drop(ring);
+        let clip = trim_clip_to_window(
+            clip,
+            st.settings.studio.fps,
+            st.settings.studio.video_bitrate_kbps,
+        )?;
         if clip.packets.is_empty() { return Err("The replay window contains no media packets".into()); }
         let dir = home().join("replay-clips");
         fs::create_dir_all(&dir).s()?;
@@ -3316,18 +3703,16 @@ impl Studio {
             cfg.extra.capture_mode = normalized.clone();
             let _ = crate::queue::save(&home().join("settings"), &cfg.data());
             if st.replay_config.mode() != replay_mode {
-                let drained = st.replay.lock().unwrap_or_else(|p| p.into_inner()).flush_all();
                 let config = ReplayConfig::new(
                     replay_mode,
                     st.replay_config.retention_ms(),
                     st.replay_config.budget_bytes(),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut ring = ReplayBuffer::new(config);
-                for packet in drained.packets {
-                    let _ = ring.push(packet);
-                }
-                *st.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+                st.replay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reconfigure(config);
                 st.replay_config = config;
             }
             let container = st
@@ -4376,6 +4761,10 @@ impl App for Desktop {
                 props["dark_pct"] = json!({"type":"integer","minimum":0});
                 props["bright_pct"] = json!({"type":"integer","minimum":0});
             }
+            if entry["name"] == "settings_set" {
+                entry["inputSchema"]["properties"]["value"] =
+                    json!({"type":["string","number","boolean"]});
+            }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
             }
@@ -4751,6 +5140,13 @@ impl App for Desktop {
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 crate::engine_cli::save_runtime_settings(&reg)?;
                 self.studio.refresh_settings()?;
+                if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
+                    let (retention_ms, _) = configured_replay_retention_ms(&reg)?;
+                    self.studio.set_replay_retention_ms(retention_ms)?;
+                } else if key == "replay.budget_bytes" {
+                    let (budget_bytes, _) = configured_replay_budget_bytes(&reg)?;
+                    self.studio.set_replay_budget_bytes(budget_bytes)?;
+                }
                 let (applied, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
                 Ok(json!({
                     "key": key,
@@ -5620,5 +6016,76 @@ mod tests {
             assert!(d.dispatch("set_configuration",&json!({"height":2160})).is_err());
             assert_eq!(d.cfg.lock().unwrap().as_ref(),Some(&base));
         }
+    }
+
+    #[test]
+    fn trim_clip_to_window_cuts_single_long_gop_tightly_and_decodes_cleanly() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::{BaselineH264Decoder, RealH264Encoder},
+            types::MemoryPolicy,
+        };
+        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
+        let mut enc = RealH264Encoder::new(w, h, fps, br);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut ring = ReplayBuffer::new(
+            ReplayConfig::new(CaptureMode::Basic, 20_000, 16 << 20).unwrap(),
+        );
+        ring.push(ReplayPacket {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: avcc,
+        })
+        .unwrap();
+        // Simulate a 9.5 s single-GOP stream (one keyframe at t=0, deltas every 200 ms).
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        for i in 0..=47u64 {
+            let pts_ms = i * 200;
+            let luma = (32 + (i * 4) % 180) as u8;
+            let y = vec![luma; w * h];
+            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
+            ring.push(ReplayPacket {
+                kind: if frame.keyframe {
+                    PacketKind::KeyFrame
+                } else {
+                    PacketKind::DeltaFrame
+                },
+                pts_ms,
+                bytes: frame.avcc_sample,
+            })
+            .unwrap();
+        }
+        // Raw flush for 5 s covers the whole 9.4 s single GOP; trimming cuts it tightly to ~5 s.
+        let flushed = ring.flush(9_400, 5_000).unwrap();
+        assert_eq!(flushed.start_ms, 0);
+        assert_eq!(flushed.duration_ms, 9_400);
+
+        let trimmed = trim_clip_to_window(flushed, fps, br).unwrap();
+        assert!(trimmed.starts_at_keyframe);
+        assert!(
+            trimmed.duration_ms <= 5_000 && trimmed.duration_ms >= 4_800,
+            "expected ~5000 ms trimmed clip, got {} ms",
+            trimmed.duration_ms
+        );
+        assert_eq!(trimmed.extended_by_ms, 0);
+
+        // Every frame in the trimmed clip decodes cleanly from its fresh IDR keyframe.
+        let cfg = trimmed
+            .packets
+            .iter()
+            .find(|p| p.kind == PacketKind::Config)
+            .expect("config packet");
+        let mut dec = BaselineH264Decoder::from_avcc(&cfg.bytes).unwrap();
+        let mut decoded_count = 0u64;
+        for pkt in &trimmed.packets {
+            if matches!(pkt.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame) {
+                let pic = dec.decode_avcc_sample(&pkt.bytes).unwrap();
+                assert_eq!((pic.width, pic.height), (w, h));
+                decoded_count += 1;
+            }
+        }
+        assert_eq!(decoded_count, trimmed.video_packet_count);
+        assert!(decoded_count >= 25);
     }
 }

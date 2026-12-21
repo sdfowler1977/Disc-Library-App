@@ -458,7 +458,9 @@ pub fn audio_packet_bytes(chunk: &AudioChunk) -> Vec<u8> {
 pub struct Packetizer {
     config: EncoderConfig,
     key_interval_frames: u32,
+    key_interval_ms: u64,
     frames_since_key: u32,
+    last_key_pts: Option<u64>,
     config_emitted: bool,
     video_started: bool,
     audio_started: bool,
@@ -479,14 +481,21 @@ impl Packetizer {
         // The cadence of the key pictures comes from the profile the
         // negotiation worked out, and the caller's interval bounds it: a
         // decoder is never further from a resynchronisation point than the
-        // caller allows.
+        // caller allows, measured in both frames and presentation time.
         let bound = key_interval_seconds.saturating_mul(config.fps);
         let key_interval_frames = config.profile.keyframe_interval_frames.min(bound).max(1);
+        let profile_ms = (u64::from(key_interval_frames) * 1000 / u64::from(config.fps.max(1))).max(1);
+        let key_interval_ms = u64::from(key_interval_seconds)
+            .saturating_mul(1000)
+            .min(profile_ms)
+            .max(1);
         Ok(Self {
             config,
             key_interval_frames,
+            key_interval_ms,
             // Seeded to the interval so the first media packet is a key frame.
             frames_since_key: key_interval_frames,
+            last_key_pts: None,
             config_emitted: false,
             video_started: false,
             audio_started: false,
@@ -519,18 +528,25 @@ impl Packetizer {
         }
         self.video_started = true;
         self.last_video_pts = pts_ms;
+        let elapsed_since_key = self
+            .last_key_pts
+            .is_some_and(|last| pts_ms.saturating_sub(last) >= self.key_interval_ms);
         let kind = if !self.config_emitted {
             self.config_emitted = true;
             PacketKind::Config
-        } else if self.frames_since_key.saturating_add(1) >= self.key_interval_frames {
+        } else if self.frames_since_key.saturating_add(1) >= self.key_interval_frames
+            || elapsed_since_key
+        {
             // The frame about to be emitted is the key-interval-th frame
-            // since the last key frame, so it starts a new group.
+            // or has reached the time bound since the last key frame, so it
+            // starts a new group.
             PacketKind::KeyFrame
         } else {
             PacketKind::DeltaFrame
         };
         if kind == PacketKind::KeyFrame {
             self.frames_since_key = 0;
+            self.last_key_pts = Some(pts_ms);
         } else if kind == PacketKind::DeltaFrame {
             self.frames_since_key += 1;
         }
@@ -1171,5 +1187,26 @@ mod tests {
         sink.finish().unwrap();
         assert!(sink.finished);
         assert_eq!(sink.packets.len(), 1);
+    }
+
+    #[test]
+    fn slow_capture_cadence_still_forces_keyframes_by_presentation_time() {
+        // 30 fps profile with a 2-second keyframe bound (60 frames), driven at
+        // 4 fps (250 ms between frames). Keyframes must still arrive every 2 s
+        // in presentation time rather than stretching to 15 seconds.
+        let mut packetizer = Packetizer::new(config(), 2).unwrap();
+        assert_eq!(packetizer.next_video(0).unwrap(), PacketKind::Config);
+        assert_eq!(packetizer.next_video(250).unwrap(), PacketKind::KeyFrame);
+        for i in 1..8u64 {
+            assert_eq!(
+                packetizer.next_video(250 + i * 250).unwrap(),
+                PacketKind::DeltaFrame,
+                "frame {i}"
+            );
+        }
+        assert_eq!(
+            packetizer.next_video(250 + 8 * 250).unwrap(),
+            PacketKind::KeyFrame
+        );
     }
 }

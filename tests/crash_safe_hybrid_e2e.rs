@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 pub mod mpeg2;
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::SystemTime,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The pictures a killed run must have delivered before the process dies.
@@ -401,4 +402,349 @@ fn an_interrupted_delivery_is_finished_by_the_operation() {
             .expect("the decode leg counts frames"),
         samples
     );
+}
+
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl Serve {
+    fn start(data: &Path) -> Self {
+        fs::create_dir_all(data).unwrap();
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "unexpected serve output: {address:?}"
+        );
+        let key = fs::read_to_string(data.join("harness-v2.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            request.len(),
+            request
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        let reply: Value = serde_json::from_slice(&response[split + 4..]).unwrap();
+        assert!(reply.get("error").is_none(), "RPC protocol error: {reply}");
+        reply["result"].clone()
+    }
+
+    fn structured(&self, name: &str, arguments: Value) -> Value {
+        let res = self.call(name, arguments);
+        assert_eq!(res["isError"], false, "RPC {name} failed: {res}");
+        res["structuredContent"].clone()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_test_wav(path: &Path, seconds: u32) {
+    let sample_rate = 8_000u32;
+    let total_samples = sample_rate * seconds;
+    let data_bytes = total_samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..total_samples {
+        let s = ((i as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 8000.0)
+            as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, wav).unwrap();
+}
+
+/// First video track duration in milliseconds, read from `mdhd`.
+fn first_track_duration_ms(data: &[u8]) -> u64 {
+    let moov = find(data, b"moov").expect("moov");
+    let trak = box_walk(moov, false)
+        .into_iter()
+        .find(|(kind, _, _)| *kind == *b"trak")
+        .map(|(_, offset, len)| &moov[offset..offset + len])
+        .expect("trak");
+    let mdia = find(trak, b"mdia").expect("mdia");
+    let mdhd = find(mdia, b"mdhd").expect("mdhd");
+    if mdhd[0] == 1 {
+        let timescale = u32::from_be_bytes(mdhd[20..24].try_into().unwrap()) as u64;
+        let duration = u64::from_be_bytes(mdhd[24..32].try_into().unwrap());
+        duration * 1000 / timescale.max(1)
+    } else {
+        let timescale = u32::from_be_bytes(mdhd[12..16].try_into().unwrap()) as u64;
+        let duration = u32::from_be_bytes(mdhd[16..20].try_into().unwrap()) as u64;
+        duration * 1000 / timescale.max(1)
+    }
+}
+
+/// P1: Growing replay retention preserves saved `replay.budget_bytes` and active
+/// Basic/Professional mode, and `replay.retention_seconds` / `replay.budget_bytes`
+/// live-adjust via both `--settings-set` and `--serve` RPC without clobbering each other.
+#[test]
+fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() {
+    let dir = scratch("replay-p1-settings");
+    let wav = dir.join("tone.wav");
+    write_test_wav(&wav, 2);
+
+    cli(&dir, &["--settings-set", "capture.mode=basic"]);
+    cli(&dir, &["--settings-set", "replay.budget_bytes=8388608"]);
+    cli(&dir, &["--settings-set", "replay.retention_seconds=5"]);
+
+    let got_sec = cli(&dir, &["--settings-get", "replay.retention_seconds"]);
+    assert_eq!(got_sec["value"], json!(5), "{got_sec}");
+    let got_ms = cli(&dir, &["--settings-get", "replay.retention_ms"]);
+    assert_eq!(got_ms["value"], json!(5000), "{got_ms}");
+    let got_budget = cli(&dir, &["--settings-get", "replay.budget_bytes"]);
+    assert_eq!(got_budget["value"], json!(8_388_608), "{got_budget}");
+
+    let server = Serve::start(&dir);
+    let initial = server.structured("studio_status", json!({}));
+    assert_eq!(initial["replay"]["mode"], json!("Basic Mode"), "{initial}");
+    assert_eq!(initial["replay"]["retention_ms"], json!(5_000), "{initial}");
+    assert_eq!(initial["replay"]["retention_seconds"], json!(5), "{initial}");
+    assert_eq!(initial["replay"]["budget_bytes"], json!(8_388_608), "{initial}");
+
+    // Growing retention via replay_save must preserve Basic mode and 8 MiB budget.
+    let saved = server.structured(
+        "replay_save",
+        json!({"duration_seconds": 12, "name": "grow-basic", "source_wav": wav}),
+    );
+    assert_eq!(saved["retention_grown"], json!(true), "{saved}");
+    assert_eq!(saved["mode"], json!("Basic Mode"), "{saved}");
+
+    let after_grow = server.structured("studio_status", json!({}));
+    assert_eq!(after_grow["replay"]["mode"], json!("Basic Mode"), "{after_grow}");
+    assert_eq!(after_grow["replay"]["budget_bytes"], json!(8_388_608), "{after_grow}");
+    assert_eq!(after_grow["replay"]["retention_ms"], json!(12_000), "{after_grow}");
+
+    // Live-adjusting budget via CLI `--settings-set` must not clobber grown retention or mode.
+    cli(&dir, &["--settings-set", "replay.budget_bytes=4194304"]);
+    let after_cli_budget = server.structured("studio_status", json!({}));
+    assert_eq!(after_cli_budget["replay"]["mode"], json!("Basic Mode"), "{after_cli_budget}");
+    assert_eq!(after_cli_budget["replay"]["budget_bytes"], json!(4_194_304), "{after_cli_budget}");
+    assert_eq!(after_cli_budget["replay"]["retention_ms"], json!(12_000), "{after_cli_budget}");
+
+    // Live-adjusting retention via RPC `settings_set` must not clobber budget or mode.
+    let rpc_ret = server.structured(
+        "settings_set",
+        json!({"key": "replay.retention_seconds", "value": 6}),
+    );
+    assert_eq!(rpc_ret["value"], json!(6), "{rpc_ret}");
+    let after_rpc_ret = server.structured("studio_status", json!({}));
+    assert_eq!(after_rpc_ret["replay"]["mode"], json!("Basic Mode"), "{after_rpc_ret}");
+    assert_eq!(after_rpc_ret["replay"]["retention_ms"], json!(6_000), "{after_rpc_ret}");
+    assert_eq!(after_rpc_ret["replay"]["retention_seconds"], json!(6), "{after_rpc_ret}");
+    assert_eq!(after_rpc_ret["replay"]["budget_bytes"], json!(4_194_304), "{after_rpc_ret}");
+
+    // Live-adjusting budget via RPC `settings_set` must not clobber retention or mode.
+    let rpc_budget = server.structured(
+        "settings_set",
+        json!({"key": "replay.budget_bytes", "value": 16_777_216}),
+    );
+    assert_eq!(rpc_budget["value"], json!(16_777_216), "{rpc_budget}");
+    let after_rpc_budget = server.structured("studio_status", json!({}));
+    assert_eq!(after_rpc_budget["replay"]["mode"], json!("Basic Mode"), "{after_rpc_budget}");
+    assert_eq!(after_rpc_budget["replay"]["budget_bytes"], json!(16_777_216), "{after_rpc_budget}");
+    assert_eq!(after_rpc_budget["replay"]["retention_ms"], json!(6_000), "{after_rpc_budget}");
+
+    // Switching to Professional mode and growing retention preserves the 16 MiB budget and Professional mode.
+    server.structured("studio_set_mode", json!({"mode": "professional"}));
+    let pro_grow = server.structured(
+        "replay_save",
+        json!({"duration_seconds": 20, "name": "grow-pro", "source_wav": wav}),
+    );
+    assert_eq!(pro_grow["retention_grown"], json!(true), "{pro_grow}");
+    assert_eq!(pro_grow["mode"], json!("Professional Mode"), "{pro_grow}");
+    let after_pro = server.structured("studio_status", json!({}));
+    assert_eq!(after_pro["replay"]["mode"], json!("Professional Mode"), "{after_pro}");
+    assert_eq!(after_pro["replay"]["budget_bytes"], json!(16_777_216), "{after_pro}");
+    assert_eq!(after_pro["replay"]["retention_ms"], json!(20_000), "{after_pro}");
+}
+
+/// P2: Saving replay clips from a long live recording trims tightly to the
+/// requested window without doubling duration, and live retention shrinking trims the ring.
+#[test]
+fn replay_save_trims_live_capture_tightly_to_requested_window() {
+    let dir = scratch("replay-p2-window");
+    let server = Serve::start(&dir);
+
+    server.structured("scene_new", json!({"name": "Stage", "width": 64, "height": 64}));
+    server.structured(
+        "source_switch",
+        json!({"kind": "color", "id": "color", "layer": "Fill"}),
+    );
+    server.structured("capture_start", json!({"name": "long-run"}));
+
+    // Wait until the live replay ring spans at least 6.5 seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = server.structured("studio_status", json!({}));
+        let span = status["replay"]["span_ms"].as_u64().unwrap_or(0);
+        if span >= 6_500 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "replay ring did not reach 6.5 s span: {status}");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    server.structured("capture_stop", json!({}));
+
+    // Save 3 s and 5 s clips from the ~6.5 s+ ring: both must be tightly aligned (never ~7-14 s).
+    for (req_s, clip_name) in [(3u64, "clip-3s"), (5u64, "clip-5s")] {
+        let receipt = server.structured(
+            "replay_save",
+            json!({"duration_seconds": req_s, "name": clip_name}),
+        );
+        let dur_ms = receipt["duration_ms"].as_u64().unwrap();
+        let req_ms = req_s * 1000;
+        assert!(
+            dur_ms <= req_ms + 250 && dur_ms >= req_ms.saturating_sub(1_000),
+            "requested {req_s} s clip overshot or undershot: {receipt}"
+        );
+        assert_eq!(receipt["starts_at_keyframe"], json!(true), "{receipt}");
+
+        let saved_path = Path::new(receipt["saved"].as_str().unwrap());
+        let bytes = fs::read(saved_path).unwrap();
+        let mp4_dur_ms = first_track_duration_ms(&bytes);
+        assert!(
+            mp4_dur_ms <= req_ms + 400 && mp4_dur_ms >= req_ms.saturating_sub(1_000),
+            "saved MP4 track duration {mp4_dur_ms} ms did not match {req_s} s request: {receipt}"
+        );
+
+        let decoded = dir.join(format!("{clip_name}-decoded.mp4"));
+        let verified = cli(
+            &dir,
+            &[
+                "--video-filters",
+                &json!({"source": saved_path, "output": &decoded}).to_string(),
+            ],
+        );
+        assert_eq!(verified["frames"], receipt["video_packet_count"], "{verified}");
+    }
+
+    // Shrinking retention live via RPC must immediately enforce the tighter window on the ring.
+    server.structured(
+        "settings_set",
+        json!({"key": "replay.retention_seconds", "value": 2}),
+    );
+    let shrunk = server.structured("studio_status", json!({}));
+    assert_eq!(shrunk["replay"]["retention_ms"], json!(2_000), "{shrunk}");
+    let shrunk_span = shrunk["replay"]["span_ms"].as_u64().unwrap_or(0);
+    assert!(
+        shrunk_span <= 4_500,
+        "expected ring span to shrink near 2 s (+ at most one 2 s GOP), got {shrunk_span} ms: {shrunk}"
+    );
+}
+
+/// P3: `crash_safe_recover` rejects unknown fields with exit 1 on CLI and
+/// `isError: true` on `--serve` RPC (matching `replay_save`).
+#[test]
+fn crash_safe_recover_rejects_unknown_fields_on_cli_and_rpc() {
+    let dir = scratch("crash-safe-p3-unknown");
+
+    let cli_unknown = process(&dir)
+        .args([
+            "--crash-safe-recover",
+            &json!({"path": &dir, "bogus_field": 1}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_unknown.status.code(),
+        Some(1),
+        "CLI must exit 1 on unknown field: {}",
+        String::from_utf8_lossy(&cli_unknown.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cli_unknown.stderr).contains("unknown field"),
+        "{}",
+        String::from_utf8_lossy(&cli_unknown.stderr)
+    );
+
+    // Persisted unknown field in studio.json must also be refused without mutating studio.json.
+    let studio_path = dir.join("studio.json");
+    let bad_studio = r#"{"overrides":{"crash_safe_recover":"{\"unknown_setting\":1}"}}"#;
+    fs::write(&studio_path, bad_studio).unwrap();
+    let bad_defaults = process(&dir)
+        .args(["--crash-safe-recover", &json!({"path": &dir}).to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_defaults.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&studio_path).unwrap(), bad_studio);
+    fs::remove_file(&studio_path).unwrap();
+
+    let server = Serve::start(&dir);
+    let rpc_recover = server.call(
+        "crash_safe_recover",
+        json!({"path": &dir, "bogus_field": 1}),
+    );
+    assert_eq!(rpc_recover["isError"], json!(true), "{rpc_recover}");
+    assert!(
+        rpc_recover.to_string().contains("unknown field"),
+        "{rpc_recover}"
+    );
+
+    let rpc_recover_only = server.call("crash_safe_recover", json!({"bogus_field": 1}));
+    assert_eq!(rpc_recover_only["isError"], json!(true), "{rpc_recover_only}");
+
+    let rpc_replay = server.call(
+        "replay_save",
+        json!({"duration_seconds": 5, "bogus_field": 1}),
+    );
+    assert_eq!(rpc_replay["isError"], json!(true), "{rpc_replay}");
 }
