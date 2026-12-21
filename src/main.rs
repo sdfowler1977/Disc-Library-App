@@ -79,6 +79,7 @@ mod reliability;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 #[allow(dead_code)] mod network_delivery;
+mod nle_export;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;

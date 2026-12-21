@@ -752,6 +752,68 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
         descriptor("denoise_grain.mode", "Grain handling", ValueType::Text,
             Unit::Choice, SettingValue::Text("off".into()),
             Rule::Choice(&["off", "remove", "preserve", "synthesize"]), BOTH_MODES, 2),
+        // The NLE interchange export. Every one of these is a standing
+        // preference: the export reads them when the request names none.
+        descriptor(
+            "nle_export.format",
+            "Interchange format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("xmeml".into()),
+            Rule::Choice(&["edl", "xmeml", "fcpxml"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "nle_export.timebase",
+            "Sequence frame rate, as an exact fraction",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("30000/1001".into()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "nle_export.drop_frame",
+            "Skip frame numbers on the sequence clock",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "nle_export.include_markers",
+            "Carry chapter and cue markers out of the sequence",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "nle_export.reel_prefix",
+            "Text in front of every reel name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "nle_export.pretty_print",
+            "Indent the interchange documents for a person to read",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
         // The registry itself.
         descriptor(
             MODE_KEY,
@@ -2400,6 +2462,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
+        "nle_export",
+        "NLE interchange export to a CMX 3600 list, a Premiere XMEML sequence or an FCPXML project (action, format, output, timebase, drop_frame, include_markers, reel_prefix, pretty_print, clips, reels, markers)",
+        r#"{"format":"xmeml","timebase":"30000/1001","drop_frame":true,"include_markers":true,"reel_prefix":"","pretty_print":true}"#,
+    ),
+    (
         "video_filters",
         "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
@@ -3199,6 +3266,8 @@ pub fn setting_category(key: &str) -> &'static str {
         "audio_video"
     } else if key.starts_with("nle.")
         || key == "interchange_atoms"
+        || key == "nle_export"
+        || key.starts_with("nle_export.")
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
