@@ -1648,3 +1648,185 @@ fn enc_device_honors_discovered_devices_and_rejects_unavailable_across_cli_and_s
         assert_eq!(unchanged["result"]["value"], json!(target));
     }
 }
+
+#[test]
+fn mcp_tools_call_settings_set_and_get_sync_enc_device_stores_and_config() {
+    let data = data_dir();
+    let movies = data.join("movies");
+    fs::create_dir_all(&movies).unwrap();
+    fs::write(
+        data.join("settings"),
+        format!(
+            "{}\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            movies.display()
+        ),
+    )
+    .unwrap();
+    let server = Server::start(&data);
+
+    let read_settings_line_13 = || -> String {
+        let text = fs::read_to_string(data.join("settings")).expect("read settings file");
+        text.lines()
+            .nth(12)
+            .expect("settings line 13 present")
+            .trim()
+            .to_owned()
+    };
+    let read_studio_enc_device = || -> Option<String> {
+        let text = fs::read_to_string(data.join("studio.json")).ok()?;
+        let doc: Value = serde_json::from_str(&text).ok()?;
+        doc.pointer("/overrides/enc.device")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let run_cli = |args: &[&str]| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. MCP tools/list advertises settings_get and settings_set.
+    let listed = server.request(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/list",
+        "params": {}
+    }));
+    assert!(listed["error"].is_null(), "{listed}");
+    let tool_names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"settings_get"), "{tool_names:?}");
+    assert!(tool_names.contains(&"settings_set"), "{tool_names:?}");
+
+    // 2. Initial enc.device is cpu across MCP settings_get, get_configuration, and settings line 13.
+    let initial_get = server.call("settings_get", json!({"key": "enc.device"}));
+    assert_eq!(initial_get["isError"], false, "{initial_get}");
+    assert_eq!(initial_get["structuredContent"]["value"], "cpu");
+    assert_eq!(read_settings_line_13(), "cpu");
+
+    let probe = server.call("accelerator.probe", json!({}));
+    assert_ne!(probe["isError"], true, "{probe}");
+    let available_ids: Vec<String> = probe["structuredContent"]["devices"]
+        .as_array()
+        .expect("discovered devices array")
+        .iter()
+        .filter(|d| d["available"] == true)
+        .filter_map(|d| d["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(available_ids.iter().any(|id| id == "cpu"));
+
+    // 3. MCP tools/call settings_set updates studio.json, settings line 13, live config,
+    //    MCP settings_get, dotted settings.get, get_configuration, and CLI --settings-get.
+    let mut candidates = vec!["auto".to_owned()];
+    candidates.extend(available_ids.iter().cloned());
+    candidates.push("auto".to_owned());
+    for id in &candidates {
+        let set_resp = server.call("settings_set", json!({"key": "enc.device", "value": id}));
+        assert_eq!(
+            set_resp["isError"], false,
+            "tools/call settings_set enc.device={id} failed: {set_resp}"
+        );
+        assert_eq!(set_resp["structuredContent"]["key"], "enc.device");
+        assert_eq!(set_resp["structuredContent"]["value"], json!(id));
+
+        assert_eq!(
+            read_studio_enc_device().as_deref(),
+            Some(id.as_str()),
+            "studio.json enc.device did not sync for {id}"
+        );
+        assert_eq!(
+            read_settings_line_13(),
+            *id,
+            "settings line 13 did not sync for {id}"
+        );
+
+        let mcp_get = server.call("settings_get", json!({"key": "enc.device"}));
+        assert_eq!(mcp_get["isError"], false, "{mcp_get}");
+        assert_eq!(mcp_get["structuredContent"]["value"], json!(id));
+
+        let cfg = server.call("get_configuration", json!({}));
+        assert_eq!(cfg["isError"], false, "{cfg}");
+        assert_eq!(cfg["structuredContent"]["device"], json!(id));
+
+        let dotted_get = server.request(json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "settings.get",
+            "params": {"key": "enc.device"}
+        }));
+        assert!(dotted_get["error"].is_null(), "{dotted_get}");
+        assert_eq!(dotted_get["result"]["value"], json!(id));
+
+        let cli_get = run_cli(&["--settings-get", "enc.device"]);
+        assert!(
+            cli_get.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cli_get.stderr)
+        );
+        let cli_json: Value = serde_json::from_slice(&cli_get.stdout).unwrap();
+        assert_eq!(cli_json["value"], json!(id));
+    }
+
+    // 4. Reverse sync: set_configuration updates settings line 13 and self.cfg
+    //    without rewriting studio.json, and MCP tools/call settings_get still
+    //    syncs and returns the updated device immediately.
+    let set_auto_first = server.call("settings_set", json!({"key": "enc.device", "value": "auto"}));
+    assert_eq!(set_auto_first["isError"], false, "{set_auto_first}");
+    assert_eq!(read_studio_enc_device().as_deref(), Some("auto"));
+    let via_cfg = server.call("set_configuration", json!({"device": "cpu"}));
+    assert_eq!(via_cfg["isError"], false, "{via_cfg}");
+    assert_eq!(via_cfg["structuredContent"]["device"], "cpu");
+    assert_eq!(read_settings_line_13(), "cpu");
+    let mcp_after_cfg = server.call("settings_get", json!({"key": "enc.device"}));
+    assert_eq!(mcp_after_cfg["isError"], false, "{mcp_after_cfg}");
+    assert_eq!(mcp_after_cfg["structuredContent"]["value"], "cpu");
+
+    let cli_set_auto = run_cli(&["--settings-set", "enc.device=auto"]);
+    assert!(
+        cli_set_auto.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_set_auto.stderr)
+    );
+    let mcp_after_cli = server.call("settings_get", json!({"key": "enc.device"}));
+    assert_eq!(mcp_after_cli["isError"], false, "{mcp_after_cli}");
+    assert_eq!(mcp_after_cli["structuredContent"]["value"], "auto");
+
+    // 5. Strict validation: bad or unavailable values return isError: true and
+    //    do not mutate studio.json, settings line 13, or live configuration.
+    let set_auto = server.call("settings_set", json!({"key": "enc.device", "value": "auto"}));
+    assert_eq!(set_auto["isError"], false, "{set_auto}");
+    for invalid in [
+        "",
+        "bogus",
+        "gpu",
+        "npu",
+        "npu:unavailable-device",
+        "gpu:unavailable-device",
+        "vulkan:unavailable-device",
+        "directml:unavailable-device",
+        "cuda:999",
+    ] {
+        let rejected = server.call(
+            "settings_set",
+            json!({"key": "enc.device", "value": invalid}),
+        );
+        assert_eq!(
+            rejected["isError"], true,
+            "tools/call settings_set enc.device={invalid:?} must fail with isError: true: {rejected}"
+        );
+        assert_eq!(read_studio_enc_device().as_deref(), Some("auto"));
+        assert_eq!(read_settings_line_13(), "auto");
+        let still_auto = server.call("settings_get", json!({"key": "enc.device"}));
+        assert_eq!(still_auto["isError"], false, "{still_auto}");
+        assert_eq!(still_auto["structuredContent"]["value"], "auto");
+        let cfg_still_auto = server.call("get_configuration", json!({}));
+        assert_eq!(cfg_still_auto["isError"], false, "{cfg_still_auto}");
+        assert_eq!(cfg_still_auto["structuredContent"]["device"], "auto");
+    }
+}

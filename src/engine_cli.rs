@@ -4116,7 +4116,12 @@ fn append_paired_peer_devices(devices: &mut Vec<crate::settings_registry::Comput
                 if let Some(entries) = caps["devices"].as_array() {
                     for entry in entries {
                         if let Some(id) = entry["id"].as_str() {
-                            if !devices.iter().any(|existing| existing.id == id) {
+                            let available = entry["available"] == true;
+                            if let Some(existing) = devices.iter_mut().find(|existing| existing.id == id) {
+                                if available {
+                                    existing.available = true;
+                                }
+                            } else {
                                 devices.push(crate::settings_registry::ComputeDevice {
                                     id: id.to_owned(),
                                     name: entry["name"].as_str().unwrap_or(id).to_owned(),
@@ -4124,14 +4129,16 @@ fn append_paired_peer_devices(devices: &mut Vec<crate::settings_registry::Comput
                                         .as_str()
                                         .unwrap_or("gpu")
                                         .to_owned(),
-                                    available: entry["available"] == true,
+                                    available,
                                 });
                             }
                         }
                     }
                 } else if let Some(slots) = caps["optional_devices"].as_array() {
                     for id in slots.iter().filter_map(Value::as_str) {
-                        if !devices.iter().any(|existing| existing.id == id) {
+                        if let Some(existing) = devices.iter_mut().find(|existing| existing.id == id) {
+                            existing.available = true;
+                        } else {
                             devices.push(crate::settings_registry::ComputeDevice {
                                 id: id.to_owned(),
                                 name: id.to_owned(),
@@ -4146,7 +4153,9 @@ fn append_paired_peer_devices(devices: &mut Vec<crate::settings_registry::Comput
     }
 }
 
-fn compute_device_inventory_for(requested: &str) -> Vec<crate::settings_registry::ComputeDevice> {
+pub(crate) fn compute_device_inventory_for(
+    requested: &str,
+) -> Vec<crate::settings_registry::ComputeDevice> {
     let mut devices = crate::settings_registry::discover_compute_devices_for(requested);
     append_paired_peer_devices(&mut devices);
     devices
@@ -4176,7 +4185,9 @@ fn persisted_encode_devices(document: &Value) -> Option<Vec<crate::settings_regi
     (!persisted.is_empty()).then_some(persisted)
 }
 
-fn sync_encode_device_from_settings(settings: &mut crate::settings_registry::SettingsRegistry) {
+pub(crate) fn sync_encode_device_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
     if !crate::queue::home().join("settings").is_file() {
         return;
     }
@@ -4650,6 +4661,16 @@ pub(crate) fn save_capture_studio_widgets(
 pub(crate) fn save_runtime_settings(
     settings: &crate::settings_registry::SettingsRegistry,
 ) -> R<()> {
+    save_runtime_settings_and_encode_device(settings, None)
+}
+
+/// Persist a validated `SettingsRegistry` snapshot to `studio.json` and, when
+/// `enc.device` changed, synchronize row 13 of `settings` under the same
+/// `studio.lock` critical section.
+pub(crate) fn save_runtime_settings_and_encode_device(
+    settings: &crate::settings_registry::SettingsRegistry,
+    encode_device: Option<&str>,
+) -> R<()> {
     let findings = settings.audit();
     if let Some(first) = findings.first() {
         return Err(format!("studio.json validation failed for {}: {}", first.key, first.reason));
@@ -4663,7 +4684,11 @@ pub(crate) fn save_runtime_settings(
         .open(dir.join("studio.lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    save_settings_store(settings, &dir)
+    save_settings_store(settings, &dir)?;
+    if let Some(device) = encode_device {
+        crate::overrides::save_encode_device(device)?;
+    }
+    Ok(())
 }
 
 /// Path to the live `studio.json` configuration document.
@@ -4735,7 +4760,10 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         Some("--settings-set") => {
             if let Some((key, val)) = args.get(1).and_then(|pair| pair.split_once('=')) {
-                if key == "enc.device" && !matches!(val, "cpu" | "auto") {
+                if key == "enc.device"
+                    && !matches!(val, "cpu" | "auto")
+                    && crate::settings_registry::is_valid_compute_device_id(val)
+                {
                     settings.set_compute_devices(compute_device_inventory_for(val));
                 }
             }

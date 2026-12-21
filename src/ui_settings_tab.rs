@@ -90,6 +90,7 @@ impl App {
         if parsed.as_float().is_some_and(|n| !n.is_finite()) {
             return Err(format!("{key} requires a finite number"));
         }
+        let changing_encode_device = key == "enc.device";
         if key == crate::settings_registry::MODE_KEY {
             let mode = parsed
                 .as_text()
@@ -98,11 +99,34 @@ impl App {
             self.studio_settings.set_mode(mode);
             self.edit.extra.capture_mode = mode.key().to_owned();
         } else {
-            self.studio_settings
+            if changing_encode_device
+                && !matches!(raw, "cpu" | "auto")
+                && crate::settings_registry::is_valid_compute_device_id(raw)
+            {
+                self.studio_settings
+                    .set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw));
+            }
+            let set_res = self
+                .studio_settings
                 .set_user(key, parsed)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string());
+            if changing_encode_device {
+                self.studio_settings.clear_compute_devices();
+            }
+            set_res?;
         }
-        crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
+        let encode_device = changing_encode_device
+            .then(|| self.studio_settings.get_text("enc.device").ok())
+            .flatten();
+        crate::engine_cli::save_runtime_settings_and_encode_device(
+            &self.studio_settings,
+            encode_device.as_deref(),
+        )?;
+        if let Some(device) = encode_device {
+            self.edit.device = device.clone();
+            self.cfg.device = device;
+            self.connect();
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
