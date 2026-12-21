@@ -1,5 +1,6 @@
 //! Checks for the local recipe history: the planner warm start, override
-//! learning, persistence without identity, inspect and reset.
+//! learning, persistence without identity, inspect, reset, the class diff and
+//! the on-disk file fingerprint.
 //!
 //! The module under test is included directly from the product source, the
 //! same way the product wires it.
@@ -8,10 +9,10 @@
 mod recipe_history;
 
 use recipe_history::{
-    source_fingerprint, FORMAT_MARKER, PARAMETER_NAMES, JobOutcome, Recipe, RecipeHistory,
-    WarmBasis, WarmStart,
+    file_fingerprint, source_fingerprint, FORMAT_MARKER, PARAMETER_NAMES, JobOutcome, Recipe,
+    RecipeHistory, WarmBasis, WarmStart,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -656,4 +657,105 @@ fn grounded_context_is_deterministic_numeric_and_grounded() {
     // The context tracks the measured history: a third job changes it.
     run_job(&mut history, ANCHOR_A + 2, truth_a1(), 0.16);
     assert_ne!(context, history.grounded_context(ANCHOR_A + 1));
+}
+
+#[test]
+fn the_file_fingerprint_is_the_size_and_window_shape_the_product_records() {
+    // The on-disk fingerprint of a small source is the length prefix and the
+    // whole file, hashed together: the shape the product records a finished
+    // job under, so a warm start on the same source meets that record.
+    let temp = TempDir::new("file-fingerprint");
+    let source = temp.file("source.bin");
+    let bytes = b"a disc";
+    fs::write(&source, bytes).expect("the source writes");
+    let mut windowed = bytes.len().to_be_bytes().to_vec();
+    windowed.extend_from_slice(bytes);
+    assert_eq!(
+        file_fingerprint(&source).expect("the file fingerprints"),
+        source_fingerprint(&windowed)
+    );
+    // The fingerprint is deterministic and bound to the file's content.
+    assert_eq!(
+        file_fingerprint(&source).expect("the file fingerprints"),
+        source_fingerprint(&windowed)
+    );
+    fs::write(&source, b"a dice").expect("the source rewrites");
+    let mut windowed = 6u64.to_be_bytes().to_vec();
+    windowed.extend_from_slice(b"a dice");
+    assert_eq!(
+        file_fingerprint(&source).expect("the file fingerprints"),
+        source_fingerprint(&windowed)
+    );
+    // A source that is not there is refused, not silently zero.
+    assert!(file_fingerprint(&temp.file("absent.bin")).is_err());
+}
+
+#[test]
+fn the_class_diff_reports_every_class_and_the_json_reports_the_same_facts() {
+    // One class learns to a shifted default from two consistent overrides;
+    // one distant source keeps the baseline. The diff reports both, ordered
+    // by anchor, with the counts, the baseline, the first override and the
+    // learned default behind each class.
+    let mut history = RecipeHistory::new();
+    run_job(&mut history, ANCHOR_A, truth_a1(), 0.1);
+    run_job(&mut history, ANCHOR_A + 1, truth_a2(), 0.1);
+    run_job(&mut history, ANCHOR_B, truth_b1(), 0.1);
+    let diffs = history.diff();
+    assert_eq!(diffs.len(), 2);
+    assert!(diffs[0].anchor < diffs[1].anchor);
+
+    let (a, b) = (&diffs[0], &diffs[1]);
+    assert_eq!(a.anchor, ANCHOR_A);
+    assert_eq!(a.records, 2);
+    assert_eq!(a.overrides, 2);
+    assert!(same_recipe(&a.baseline, &Recipe::baseline()));
+    assert!(same_recipe(
+        a.first_override.as_ref().expect("the first override exists"),
+        &truth_a1()
+    ));
+    assert!(same_recipe(
+        &a.learned,
+        &recipe(1080, 8000, 0.755, 0.595, 0.505, 0.345)
+    ));
+    assert!(a.changed);
+
+    assert_eq!(b.anchor, ANCHOR_B);
+    assert_eq!(b.records, 1);
+    assert_eq!(b.overrides, 1);
+    assert!(same_recipe(&b.baseline, &Recipe::baseline()));
+    assert!(same_recipe(
+        b.first_override.as_ref().expect("the first override exists"),
+        &truth_b1()
+    ));
+    assert!(same_recipe(&b.learned, &Recipe::baseline()));
+    assert!(!b.changed);
+
+    // The JSON carries the same facts as the struct.
+    let json = a.to_json();
+    assert_eq!(json["anchor"], json!(ANCHOR_A));
+    assert_eq!(json["records"], json!(2));
+    assert_eq!(json["overrides"], json!(2));
+    assert_eq!(json["changed"], json!(true));
+    assert_eq!(json["baseline"]["denoise"], json!(0.5));
+    assert!(near(json["learned"]["denoise"].as_f64().unwrap(), 0.755));
+    assert!(near(
+        json["first_override"]["denoise"].as_f64().unwrap(),
+        0.75
+    ));
+    let json_b = b.to_json();
+    assert_eq!(json_b["changed"], json!(false));
+    assert!(near(json_b["learned"]["denoise"].as_f64().unwrap(), 0.5));
+    assert!(json_b["first_override"].is_object());
+
+    // A job delivered exactly at the product baseline opens a class without
+    // any override: its diff carries no first override and nothing changed.
+    let mut plain = RecipeHistory::new();
+    run_job(&mut plain, ANCHOR_A, Recipe::baseline(), 0.0);
+    let diffs = plain.diff();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].records, 1);
+    assert_eq!(diffs[0].overrides, 0);
+    assert!(diffs[0].first_override.is_none());
+    assert!(diffs[0].to_json()["first_override"].is_null());
+    assert!(!diffs[0].changed);
 }

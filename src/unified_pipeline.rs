@@ -892,9 +892,6 @@ pub fn source_picture_settings(source: &Profile) -> Option<PictureSettings> {
 /// film does not have to be held in memory to be measured.
 const MEASURED_PICTURES: usize = 60;
 
-/// The window of a source's bytes the recipe history reads it by.
-const FINGERPRINT_WINDOW: usize = 1 << 16;
-
 /// The pictures of a source, up to a bound, in the planes the decoders hand
 /// out.
 ///
@@ -1149,29 +1146,15 @@ fn measure_delivery(
 
 /// The file the product keeps the recipes of its finished jobs in.
 fn recipe_history_file() -> PathBuf {
-    crate::queue::home().join("recipe-history.json")
+    crate::queue::recipe_history_file()
 }
 
 /// The fingerprint of a source: its size and a window of its leading and
-/// trailing bytes.
-///
-/// The history reads a source by that fingerprint, so a whole film does not
-/// have to be held in memory to be recognised as a source the product has
-/// worked on before.
+/// trailing bytes, through the one shape every disk reader uses, so a whole
+/// film does not have to be held in memory to be recognised as a source the
+/// product has worked on before.
 fn source_fingerprint(source: &Path) -> Option<u64> {
-    use std::io::{Read, Seek};
-    let mut file = std::fs::File::open(source).ok()?;
-    let length = file.metadata().ok()?.len();
-    let head = FINGERPRINT_WINDOW.min(length as usize);
-    let mut content = Vec::with_capacity(head + FINGERPRINT_WINDOW + 8);
-    content.extend_from_slice(&length.to_be_bytes());
-    file.by_ref().take(head as u64).read_to_end(&mut content).ok()?;
-    if length > head as u64 {
-        file.seek(std::io::SeekFrom::End(-(FINGERPRINT_WINDOW as i64)))
-            .ok()?;
-        file.read_to_end(&mut content).ok()?;
-    }
-    Some(recipe_history::source_fingerprint(&content))
+    recipe_history::file_fingerprint(source).ok()
 }
 
 /// The recipe a delivery carries: the parameters the finished file was

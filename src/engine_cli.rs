@@ -1579,6 +1579,12 @@ pub fn recipe_history(a: &[String]) -> R<String> {
             "file": file_name(&path),
             "records": report.record_count,
             "classes": report.class_count,
+            "overrides": report
+                .classes
+                .iter()
+                .map(|class| class.observation_count)
+                .sum::<usize>(),
+            "learned_classes": report.classes.iter().filter(|class| class.shifted).count(),
             "baseline": recipe_json(&report.baseline),
             "class_list": report
                 .classes
@@ -1595,8 +1601,7 @@ pub fn recipe_history(a: &[String]) -> R<String> {
         .to_string());
     }
     let source = source.ok_or("--recipe-history --warm-start SOURCE FILE".to_string())?;
-    let bytes = read_whole_file(&source)?;
-    let fingerprint = crate::recipe_history::source_fingerprint(&bytes);
+    let fingerprint = crate::recipe_history::file_fingerprint(&source)?;
     let warm = history.warm_start(fingerprint);
     Ok(json!({
         "file": file_name(&path),
@@ -1610,6 +1615,140 @@ pub fn recipe_history(a: &[String]) -> R<String> {
         "grounding": history.grounded_context(fingerprint),
     })
     .to_string())
+}
+
+/// The `recipe_history` operation: inspect, warm-start, revert and diff the
+/// recorded recipe history and the learned per-title overrides. The history
+/// file defaults to the product's own history in the data directory; an
+/// explicit file that is not there is refused rather than silently empty.
+fn recipe_history_operation(x: &Value) -> R<Value> {
+    use crate::recipe_history::RecipeHistory;
+    let explicit = x
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let path = match explicit {
+        Some(file) => std::path::absolute(file).map_err(|e| e.to_string())?,
+        None => crate::queue::recipe_history_file(),
+    };
+    let exists = path.is_file();
+    let mut history = if exists {
+        RecipeHistory::load(&path)?
+    } else if explicit.is_some() {
+        return Err(format!("cannot read the recipe history: {}", path.display()));
+    } else {
+        RecipeHistory::default()
+    };
+    let action = x
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("inspect");
+    match action {
+        "inspect" => Ok(history_operation(&path, exists, &history)),
+        "warm_start" => {
+            let source = x
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|source| std::path::absolute(source).map_err(|e| e.to_string()))
+                .transpose()?;
+            let fingerprint = if let Some(source) = &source {
+                crate::recipe_history::file_fingerprint(source)?
+            } else if let Some(value) = x.get("fingerprint") {
+                value
+                    .as_u64()
+                    .ok_or("warm_start needs the fingerprint of a source, or a source file")?
+            } else {
+                return Err("warm_start needs the fingerprint of a source, or a source file".into());
+            };
+            let warm = history.warm_start(fingerprint);
+            let mut out = json!({
+                "file": path.display().to_string(),
+                "fingerprint": fingerprint,
+                "recipe": recipe_json(&warm.recipe),
+                "basis": warm_basis_name(warm.basis),
+                "nearest_distance": warm.nearest_distance,
+                "class_anchor": warm.class_anchor,
+                "supporting_records": warm.supporting_records,
+                "grounding": history.grounded_context(fingerprint),
+            });
+            if let Some(source) = &source {
+                out["source"] = json!(file_name(source));
+            }
+            Ok(out)
+        }
+        "reset" => {
+            history.reset();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            history.save(&path)?;
+            Ok(json!({
+                "file": path.display().to_string(),
+                "records": 0,
+                "classes": 0,
+                "overrides": 0,
+                "learned_classes": 0,
+                "reverted": true,
+            }))
+        }
+        "diff" => {
+            let classes = history
+                .diff()
+                .iter()
+                .map(crate::recipe_history::ClassDiff::to_json)
+                .collect::<Vec<Value>>();
+            Ok(json!({
+                "file": path.display().to_string(),
+                "exists": exists,
+                "classes": classes,
+            }))
+        }
+        _ => Err(format!(
+            "unknown recipe-history action {action:?}; use inspect, warm_start, reset or diff"
+        )),
+    }
+}
+
+/// The inspect answer of the recipe history operation: the same summary the
+/// `--recipe-history` command line reports, naming the file it was read from
+/// and carrying the honest empty state when the product has not recorded a
+/// job yet.
+fn history_operation(
+    path: &std::path::Path,
+    exists: bool,
+    history: &crate::recipe_history::RecipeHistory,
+) -> Value {
+    let report = history.inspect();
+    let classes = report
+        .classes
+        .iter()
+        .map(|class| json!({
+            "anchor": class.anchor,
+            "default": recipe_json(&class.default),
+            "observations": class.observation_count,
+            "agreeing": class.agreeing_observations,
+            "shifted": class.shifted,
+        }))
+        .collect::<Vec<Value>>();
+    json!({
+        "file": path.display().to_string(),
+        "exists": exists,
+        "records": report.record_count,
+        "classes": report.class_count,
+        "overrides": report
+            .classes
+            .iter()
+            .map(|class| class.observation_count)
+            .sum::<usize>(),
+        "learned_classes": report.classes.iter().filter(|class| class.shifted).count(),
+        "baseline": recipe_json(&report.baseline),
+        "class_list": classes,
+    })
 }
 
 /// A recipe as the answer of a command line entry.
@@ -3023,6 +3162,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "recipe_history" => recipe_history_operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
