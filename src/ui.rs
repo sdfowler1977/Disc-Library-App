@@ -177,6 +177,9 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    am_source_buf: String,
+    am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
     /// Professional Mode workspace docks, CLI and RPC.
     studio_settings: crate::settings_registry::SettingsRegistry,
@@ -230,6 +233,8 @@ impl App {
         let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let audio_mastering =
+            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -348,6 +353,9 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            audio_mastering,
+            am_source_buf: String::new(),
+            am_target_buf: String::new(),
             studio_settings,
             settings_tab: 0,
             settings_page: 0,
@@ -371,6 +379,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
         a.pro_preview_scene = init_scenes
             .iter()
@@ -3053,6 +3062,244 @@ mod ui_tests {
         )
         .unwrap();
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
+    }
+
+    /// The audio mastering panel drives the real engine over a real soundtrack
+    /// file: it loads the file, measures its loudness, masters it to a typed
+    /// target with a chosen arrangement and routing, saves the mastered file
+    /// and the report, and the target survives a relaunch.
+    #[test]
+    fn audio_mastering_gui_wires_the_widget_to_the_engine_and_persists_the_target() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-mastering-gui-e2e");
+        // A real stereo soundtrack: one second of a 440 Hz tone at 0.3 full scale.
+        let source = data.path.join("tone.wav");
+        let rate = 48_000u32;
+        let samples: Vec<f32> = (0..48_000usize)
+            .flat_map(|i| {
+                let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin() as f32
+                    * 0.3;
+                [v, v]
+            })
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(rate, 2, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        )
+        .unwrap();
+        let path_text = source.to_str().unwrap().to_owned();
+
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(!app.hits.is_empty(), "basic-capture-with-mastering-1200x750: no hits");
+        for (i, a) in app.hits.iter().enumerate() {
+            let (min_w, min_h) = if a.action.starts_with("am_") || a.action.starts_with("capedit:am_") {
+                (24, 24)
+            } else {
+                (1, 1)
+            };
+            assert!(
+                a.w >= min_w && a.h >= min_h,
+                "basic-capture-with-mastering-1200x750: hit {:?} too small ({}x{}) at ({},{})",
+                a.action,
+                a.w,
+                a.h,
+                a.x,
+                a.y
+            );
+            assert!(
+                a.x >= 0 && a.y >= 0 && a.x + a.w <= 1200 && a.y + a.h <= 750,
+                "basic-capture-with-mastering-1200x750: hit {:?} ({},{},{}x{}) exceeds 1200x750",
+                a.action,
+                a.x,
+                a.y,
+                a.w,
+                a.h
+            );
+            for b in app.hits.iter().skip(i + 1) {
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "basic-capture-with-mastering-1200x750: hits {:?} and {:?} overlap",
+                    a.action,
+                    b.action
+                );
+            }
+        }
+
+        // The workspace row carries the studio, the mastering panel and the pad,
+        // and the mastering panel carries the whole control set.
+        for action in [
+            "am_load",
+            "am_format",
+            "am_measure",
+            "am_master",
+            "am_save",
+            "am_export",
+            "am_target_set",
+            "capedit:am_source",
+            "capedit:am_target",
+            "am_arrangement:source",
+            "am_arrangement:mono",
+            "am_arrangement:surround_seven",
+            "am_low_frequency:drop",
+            "am_low_frequency:to_surround",
+            "am_low_frequency:to_front",
+            "cs_record",
+            "pad_mode",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "{action} is missing"
+            );
+        }
+        // The mastering panel sits between the studio and the macro pad.
+        let am_load = app.hits.iter().find(|hit| hit.action == "am_load").unwrap();
+        let pad_mode = app.hits.iter().find(|hit| hit.action == "pad_mode").unwrap();
+        assert!(am_load.x > 0 && pad_mode.x > am_load.x + am_load.w);
+
+        // Load the real file and measure it.
+        app.action("capedit:am_source").unwrap();
+        app.input(&path_text);
+        app.action("am_load").unwrap();
+        assert!(app.status.contains("Loaded"), "{}", app.status);
+        app.action("am_measure").unwrap();
+        assert!(
+            app.status.contains("Integrated loudness"),
+            "{}",
+            app.status
+        );
+
+        // A target above full scale is refused truthfully.
+        app.action("capedit:am_target").unwrap();
+        let bad_len = app.am_target_buf.len();
+        for _ in 0..bad_len {
+            app.input("\u{8}");
+        }
+        app.input("5");
+        app.action("am_target_set").unwrap();
+        assert!(
+            app.status.contains("full scale"),
+            "above-full-scale target must be refused: {}",
+            app.status
+        );
+
+        // A typed target, a mono arrangement and front low frequencies, then master.
+        app.action("capedit:am_target").unwrap();
+        let target_len = app.am_target_buf.len();
+        for _ in 0..target_len {
+            app.input("\u{8}");
+        }
+        app.input("-23");
+        app.action("am_target_set").unwrap();
+        assert!(
+            app.status.contains("Mastering target set to -23"),
+            "{}",
+            app.status
+        );
+        app.action("am_arrangement:mono").unwrap();
+        assert!(
+            app.status.contains("arrangement set to mono"),
+            "{}",
+            app.status
+        );
+        app.action("am_low_frequency:to_front").unwrap();
+        assert!(
+            app.status.contains("routing set to to_front"),
+            "{}",
+            app.status
+        );
+        app.action("am_master").unwrap();
+        assert!(app.status.contains("Applied gain"), "{}", app.status);
+        assert!(app.status.contains("Finished loudness"), "{}", app.status);
+
+        // The mastered file lands next to the source, folded to one channel.
+        app.action("am_save").unwrap();
+        let mastered = data.path.join("tone_mastered.wav");
+        assert!(mastered.is_file(), "{}", app.status);
+        let read_back = crate::audio_mastering::read_wave(&mastered).unwrap();
+        assert!(read_back.frames() > 0);
+        assert_eq!(read_back.channels, 1);
+
+        // Cycle format (auto -> wav -> flac) and save a verified FLAC master.
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "wav");
+        app.action("am_format").unwrap();
+        assert_eq!(app.audio_mastering.output_format(), "flac");
+        app.action("am_save").unwrap();
+        let mastered_flac = data.path.join("tone_mastered.flac");
+        assert!(mastered_flac.is_file(), "{}", app.status);
+        let flac_back = crate::audio_io::read_media(&mastered_flac).unwrap();
+        assert_eq!(flac_back.audio.len(), 1);
+        assert!(flac_back.audio[0].frames() > 0);
+        assert_eq!(flac_back.audio[0].channels, 1);
+
+        // The report exports into the data home.
+        app.action("am_export").unwrap();
+        let report = fs::read_to_string(data.path.join("mastering_report.json")).unwrap();
+        assert!(report.contains("mastering_report"));
+
+        // Loading a 3-track source into the Capture Audio Mastering widget and trying
+        // to save to a single-stream format (wav) refuses cleanly without writing a file.
+        let multi_path = data.path.join("multi3.ogg");
+        let make_pcm = |freq: f64, lang: [u8; 3], name: &str| {
+            disc_library::audio_codecs::PcmTrack {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: (0..24_000usize)
+                    .flat_map(|i| {
+                        let v = (2.0 * std::f64::consts::PI * freq * i as f64 / 48_000.0).sin()
+                            as f32
+                            * 0.2;
+                        [v, v]
+                    })
+                    .collect(),
+                language: lang,
+                name: name.to_owned(),
+            }
+        };
+        fs::write(
+            &multi_path,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[
+                    make_pcm(330.0, *b"eng", "Eng"),
+                    make_pcm(440.0, *b"spa", "Spa"),
+                    make_pcm(550.0, *b"fra", "Fra"),
+                ],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        app.am_source_buf = multi_path.to_str().unwrap().to_owned();
+        app.action("am_load").unwrap();
+        app.action("am_master").unwrap();
+        app.audio_mastering.set_output_format("wav").unwrap();
+        app.action("am_save").unwrap();
+        assert!(
+            app.status.contains("Mastering error:")
+                && app.status.contains("supports only 1 audio stream"),
+            "3-track -> wav in Capture Mastering UI must fail cleanly: {}",
+            app.status
+        );
+        assert!(!data.path.join("multi3_mastered.wav").exists());
+        app.audio_mastering.set_output_format("flac").unwrap();
+        app.persist_audio_mastering();
+
+        // The target, arrangement, routing and output format survive a relaunch.
+        drop(app);
+        drop(canvas);
+        let app = App::try_new(start(true)).unwrap();
+        assert_eq!(app.am_target_buf, "-23");
+        assert_eq!(app.audio_mastering.target().target_loudness, -23.0);
+        assert_eq!(app.audio_mastering.arrangement_name(), "mono");
+        assert_eq!(app.audio_mastering.low_frequency_name(), "to_front");
+        assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.

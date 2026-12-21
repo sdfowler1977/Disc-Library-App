@@ -4896,6 +4896,96 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "audio_loudness" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "dialogue": {"type": "boolean"},
+                    "limit": {"type": "boolean"},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "lookahead_ms": {"type": "number", "minimum": 0.0, "maximum": 250.0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "audio_mastering" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limit": {"type": "boolean"},
+                    "arrangement": {"type": "string", "enum": ["source", "mono", "stereo", "surround_five", "surround_seven"]},
+                    "low_frequency": {"type": "string", "enum": ["drop", "to_surround", "to_front"]},
+                    "cleanup": {"type": "boolean"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "rumble_cutoff_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
+                    "hum_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
+                    "presence_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 20000.0},
+                    "presence_gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                    "click_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "gate_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "gate_ratio": {"type": "number", "minimum": 1.0, "maximum": 100.0},
+                    "gate_attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "gate_release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0}
+                });
+            } else if name == "audio_route" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["sources", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["source"],
+                            "properties": {
+                                "source": {"type": "string", "minLength": 1},
+                                "track": {"type": "integer", "minimum": 0},
+                                "bus": {"type": "integer", "minimum": 0},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "pan": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                                "mute": {"type": "boolean"}
+                            }
+                        }
+                    },
+                    "buses": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1},
+                                "channels": {"type": "integer", "minimum": 1, "maximum": 8},
+                                "destination": {"type": "string", "enum": ["output", "monitor"]},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "mute": {"type": "boolean"}
+                            }
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "stems_dir": {"type": "string", "minLength": 1},
+                    "stem_format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5032,7 +5122,7 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels" | "audio_loudness" | "audio_mastering" | "audio_route"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

@@ -22,6 +22,7 @@ pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod media_organizer;
 pub mod motion_graphics;
+pub mod audio_codecs;
 pub mod audio_restoration;
 pub mod render_queue;
 #[path = "dvd_nav/title_set.rs"]

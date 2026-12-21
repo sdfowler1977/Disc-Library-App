@@ -84,9 +84,6 @@ const LIMITER_ATTACK_MS: f64 = 1.0;
 /// How fast the peak limiter lets go after a peak, in milliseconds.
 const LIMITER_RELEASE_MS: f64 = 60.0;
 
-/// The block of samples the peak limiter works on at a time.
-const LIMITER_BLOCK: usize = 4096;
-
 /// The part one channel plays in a speaker arrangement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelRole {
@@ -592,7 +589,7 @@ fn measure_channel(
     ChannelTrace {
         windows,
         peak,
-        true_peak,
+        true_peak: true_peak.max(peak),
     }
 }
 
@@ -1088,7 +1085,7 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
     (samples, engaged)
 }
 
-/// Hold a peak ceiling with a look-ahead limiter on one channel.
+/// Hold a peak ceiling with a look-ahead true-peak brickwall limiter on one channel.
 fn limit_channel(
     track: &Soundtrack,
     index: usize,
@@ -1097,60 +1094,124 @@ fn limit_channel(
     ceiling: f64,
 ) -> (Vec<f32>, bool) {
     let frames = track.frames();
+    if frames == 0 {
+        return (Vec::new(), false);
+    }
+    let channel: Vec<f64> = (0..frames)
+        .map(|f| f64::from(track.samples[f * track.channels + index]) * linear)
+        .collect();
+    let phases = interpolation_phases();
+    let peaks = channel_true_peaks(&channel, &phases);
+    let max_peak = peaks.iter().copied().fold(0.0f64, f64::max);
+    if max_peak <= ceiling {
+        return (
+            channel
+                .into_iter()
+                .map(|v| v.clamp(-1.0, 1.0) as f32)
+                .collect(),
+            false,
+        );
+    }
     let rate = f64::from(sample_rate);
-    let lookahead = ((rate * LIMITER_LOOKAHEAD_MS / 1000.0).round() as usize).max(1);
+    let lookahead = ((rate * LIMITER_LOOKAHEAD_MS / 1000.0).round() as usize).max(OVERSAMPLE_HALF);
     let attack = one_pole(LIMITER_ATTACK_MS, rate);
     let release = one_pole(LIMITER_RELEASE_MS, rate);
-    let mut applied = 1.0f64;
-    let mut out = Vec::with_capacity(frames);
-    let mut engaged = false;
-    let mut start = 0;
-    while start < frames {
-        let end = (start + LIMITER_BLOCK).min(frames);
-        // The loudest sample in the next few milliseconds of every position,
-        // worked out with a sliding window so a long block stays cheap.
-        let mut envelope = vec![0.0f64; end - start];
-        let mut window: VecDeque<usize> = VecDeque::new();
-        let mut filled = start;
-        for position in start..end {
-            let limit = (position + lookahead).min(frames);
-            while filled < limit {
-                let value = magnitude_at(track, index, filled);
-                while window
-                    .back()
-                    .is_some_and(|&back| magnitude_at(track, index, back) <= value)
-                {
-                    window.pop_back();
-                }
-                window.push_back(filled);
-                filled += 1;
-            }
-            while window.front().is_some_and(|&front| front < position) {
-                window.pop_front();
-            }
-            envelope[position - start] = window
-                .front()
-                .map_or(0.0, |&front| magnitude_at(track, index, front));
+    let guard_ceiling = ceiling * 0.9800;
+
+    let envelope = sliding_window_peak(&peaks, OVERSAMPLE_HALF, lookahead);
+    let sinc_env = sliding_window_peak(&peaks, OVERSAMPLE_HALF, OVERSAMPLE_HALF);
+    let mut applied = if envelope[0] > guard_ceiling {
+        guard_ceiling / envelope[0]
+    } else {
+        1.0
+    };
+    let mut out_f64 = Vec::with_capacity(frames);
+    for (position, &value) in channel.iter().enumerate() {
+        let future = envelope[position];
+        let target = if future > guard_ceiling {
+            guard_ceiling / future
+        } else {
+            1.0
+        };
+        let coefficient = if target < applied { attack } else { release };
+        applied += coefficient * (target - applied);
+        let local = sinc_env[position];
+        if local > guard_ceiling {
+            applied = applied.min(guard_ceiling / local);
         }
-        for position in start..end {
-            let value = f64::from(track.samples[position * track.channels + index]);
-            let future = envelope[position - start];
-            let mut target = 1.0f64;
-            if future * linear > ceiling {
-                target = ceiling / (future * linear);
-                engaged = true;
-            }
-            let coefficient = if target < applied { attack } else { release };
-            applied += coefficient * (target - applied);
-            out.push((value * linear * applied).clamp(-1.0, 1.0) as f32);
-        }
-        start = end;
+        out_f64.push(value * applied);
     }
-    (out, engaged)
+
+    let post_max = channel_true_peaks(&out_f64, &phases)
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    if post_max > ceiling * 0.988 {
+        let trim = (ceiling * 0.985) / post_max;
+        for v in &mut out_f64 {
+            *v *= trim;
+        }
+    }
+
+    let out: Vec<f32> = out_f64
+        .into_iter()
+        .map(|v| v.clamp(-1.0, 1.0) as f32)
+        .collect();
+    (out, true)
 }
 
-fn magnitude_at(track: &Soundtrack, index: usize, frame: usize) -> f64 {
-    f64::from(track.samples[frame * track.channels + index]).abs()
+fn channel_true_peaks(channel: &[f64], phases: &[Vec<f64>]) -> Vec<f64> {
+    let n = channel.len();
+    let mut out = vec![0.0f64; n];
+    for (position, slot) in out.iter_mut().enumerate() {
+        let mut peak = channel[position].abs();
+        for phase in phases {
+            let mut sum = 0.0f64;
+            for (tap_idx, &tap) in phase.iter().enumerate() {
+                let src = position as isize + tap_idx as isize - OVERSAMPLE_HALF as isize;
+                if src >= 0 && (src as usize) < n {
+                    sum += tap * channel[src as usize];
+                }
+            }
+            let mag = sum.abs();
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        *slot = peak;
+    }
+    out
+}
+
+fn sliding_window_peak(values: &[f64], behind: usize, ahead: usize) -> Vec<f64> {
+    let n = values.len();
+    let mut out = vec![0.0f64; n];
+    if n == 0 {
+        return out;
+    }
+    let mut window: VecDeque<usize> = VecDeque::new();
+    let mut filled = 0usize;
+    for position in 0..n {
+        let limit = (position + ahead).min(n - 1);
+        while filled <= limit {
+            while window
+                .back()
+                .is_some_and(|&back| values[back] <= values[filled])
+            {
+                window.pop_back();
+            }
+            window.push_back(filled);
+            filled += 1;
+        }
+        let min_keep = position.saturating_sub(behind);
+        while window.front().is_some_and(|&front| front < min_keep) {
+            window.pop_front();
+        }
+        if let Some(&front) = window.front() {
+            out[position] = values[front];
+        }
+    }
+    out
 }
 
 /// The coefficient of a one-pole smoother that settles in the given time.
@@ -1601,10 +1662,12 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         return Err("The wave file carries no channels".into());
     }
     let stride = match (code, bits) {
+        (1, 8) => 1,
         (1, 16) => 2,
         (1, 24) => 3,
         (1, 32) => 4,
         (3, 32) => 4,
+        (3, 64) => 8,
         _ => {
             return Err(format!(
                 "The wave file holds an encoding this module does not read: {code}/{bits}"
@@ -1617,6 +1680,7 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         for channel in 0..channels {
             let at = (frame * channels + channel) * stride;
             samples[frame * channels + channel] = match (code, bits) {
+                (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
                 (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
                 (1, 24) => {
                     let raw = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], 0]);
@@ -1635,6 +1699,16 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
                 ]) as f32
                     / 2147483648.0,
                 (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
+                (3, 64) => f64::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                    body[at + 4],
+                    body[at + 5],
+                    body[at + 6],
+                    body[at + 7],
+                ]) as f32,
                 _ => 0.0,
             };
         }
@@ -1644,7 +1718,10 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
 
 /// Write a wave file.
 pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
-    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"))
+    {
         return Err("Wave output requires a .wav destination".into());
     }
     let frames = track.frames();
@@ -1652,6 +1729,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     let body_len = frames * track.channels * stride;
     let extended = track.channels > 2;
     let code = format_code(format, extended);
+    let inner_code = format_code(format, false);
     let format_len = if extended { 40 } else { 18 };
     let mut out = Vec::with_capacity(12 + 8 + format_len + 8 + body_len);
     out.extend_from_slice(b"RIFF");
@@ -1671,7 +1749,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
         out.extend_from_slice(&format.bits().to_le_bytes());
         out.extend_from_slice(&channel_mask(track.channels).to_le_bytes());
         let mut subformat = [0u8; 16];
-        subformat[0..2].copy_from_slice(&code.to_le_bytes());
+        subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
         subformat[6] = 0x10;
         subformat[8] = 0x80;
         subformat[10] = 0xaa;

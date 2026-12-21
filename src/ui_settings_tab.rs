@@ -116,6 +116,12 @@ impl App {
             };
             self.studio_settings = updated;
         } else {
+            if key == "pipeline.steps" {
+                crate::planner::pipeline_steps(Some(raw))?;
+            }
+            if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                crate::engine_cli::operation_defaults(key, raw)?;
+            }
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
                 && crate::settings_registry::is_valid_compute_device_id(raw)
@@ -127,6 +133,12 @@ impl App {
                 .studio_settings
                 .set_user(key, parsed)
                 .map_err(|e| e.to_string());
+            if key == "pipeline.steps" {
+                crate::planner::pipeline_steps(Some(raw))?;
+            }
+            if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                crate::engine_cli::operation_defaults(key, raw)?;
+            }
             if changing_encode_device {
                 self.studio_settings.clear_compute_devices();
             }
@@ -826,7 +838,11 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
-                    | crate::settings_registry::Rule::SoundLevel => {
+                    | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::AudioBitrate
+                    | crate::settings_registry::Rule::LimiterAttackMs
+                    | crate::settings_registry::Rule::LimiterReleaseMs
+                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1159,6 +1175,7 @@ impl App {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
+                        crate::settings_registry::Rule::AudioBitrate => 16,
                         crate::settings_registry::Rule::NonNegative => 0,
                         _ => i64::MIN / 2,
                     };
@@ -1166,6 +1183,8 @@ impl App {
                         let next = n.saturating_add(step);
                         if rule == crate::settings_registry::Rule::PositiveU32 {
                             next.min(i64::from(u32::MAX))
+                        } else if rule == crate::settings_registry::Rule::AudioBitrate {
+                            next.min(2304)
                         } else {
                             next
                         }
@@ -1185,9 +1204,15 @@ impl App {
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
-                        next = next.min(0.0);
+                        next = next.clamp(-70.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterAttackMs {
+                        next = next.clamp(0.5, 1000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterReleaseMs {
+                        next = next.clamp(0.5, 5000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
+                        next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }

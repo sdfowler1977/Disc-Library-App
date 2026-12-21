@@ -491,7 +491,7 @@ fn true_peaks(channel: &[f64], phases: &[[f64; OVERSAMPLE_WIDTH]; 4]) -> Vec<f64
     let n = channel.len();
     let mut out = vec![0.0f64; n];
     for (position, slot) in out.iter_mut().enumerate() {
-        let mut peak = 0.0f64;
+        let mut peak = channel[position].abs();
         for phase in phases.iter() {
             let mut sum = 0.0f64;
             for (index, &tap) in phase.iter().enumerate() {
@@ -575,30 +575,61 @@ fn limit_channel(
     settings: &LimiterSettings,
 ) -> Vec<f64> {
     let frames = samples.len() / channels;
-    let rate = sample_rate as f64;
-    let lookahead = ((rate * settings.lookahead_ms / 1000.0).round() as usize).max(1);
-    let attack = one_pole(settings.attack_ms.max(f64::EPSILON), rate);
-    let release = one_pole(settings.release_ms.max(f64::EPSILON), rate);
     let channel: Vec<f64> = (0..frames).map(|f| samples[f * channels + index]).collect();
+    if frames == 0 {
+        return channel;
+    }
     let peaks = true_peaks(&channel, phases);
-    let envelope = forward_peak(&peaks, lookahead);
-    let mut applied = 1.0f64;
+    let max_peak = peaks.iter().copied().fold(0.0f64, f64::max);
+    if max_peak <= ceiling {
+        return channel;
+    }
+    let rate = sample_rate as f64;
+    let clamped_la_ms = settings.lookahead_ms.clamp(0.0, 1000.0);
+    let lookahead = ((rate * clamped_la_ms / 1000.0).round() as usize).max(OVERSAMPLE_HALF);
+    let attack = one_pole(settings.attack_ms.clamp(1e-4, 10_000.0), rate);
+    let release = one_pole(settings.release_ms.clamp(1e-4, 60_000.0), rate);
+    let guard_ceiling = ceiling * 0.9800;
+
+    let envelope = window_peak(&peaks, OVERSAMPLE_HALF, lookahead);
+    let sinc_env = window_peak(&peaks, OVERSAMPLE_HALF, OVERSAMPLE_HALF);
+    let mut applied = if envelope[0] > guard_ceiling {
+        guard_ceiling / envelope[0]
+    } else {
+        1.0
+    };
     let mut out = Vec::with_capacity(frames);
     for (position, &value) in channel.iter().enumerate() {
         let future = envelope[position];
-        let mut target = 1.0f64;
-        if future > ceiling {
-            target = ceiling / future;
-        }
+        let target = if future > guard_ceiling {
+            guard_ceiling / future
+        } else {
+            1.0
+        };
         let coefficient = if target < applied { attack } else { release };
         applied += coefficient * (target - applied);
+        let local = sinc_env[position];
+        if local > guard_ceiling {
+            applied = applied.min(guard_ceiling / local);
+        }
         out.push(value * applied);
+    }
+
+    let post_max = true_peaks(&out, phases)
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    if post_max > ceiling * 0.988 {
+        let trim = (ceiling * 0.985) / post_max;
+        for v in &mut out {
+            *v *= trim;
+        }
     }
     out
 }
 
-/// The largest value in each forward window of the given span.
-fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
+/// The largest value in each sliding window `[pos - behind ..= pos + ahead]`.
+fn window_peak(values: &[f64], behind: usize, ahead: usize) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![0.0f64; n];
     if n == 0 {
@@ -607,7 +638,7 @@ fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
     let mut deque: VecDeque<usize> = VecDeque::new();
     let mut filled = 0usize;
     for position in 0..n {
-        let limit = (position + span).min(n - 1);
+        let limit = (position + ahead).min(n - 1);
         while filled <= limit {
             while let Some(&back) = deque.back() {
                 if values[back] <= values[filled] {
@@ -619,8 +650,9 @@ fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
             deque.push_back(filled);
             filled += 1;
         }
+        let min_keep = position.saturating_sub(behind);
         while let Some(&front) = deque.front() {
-            if front < position {
+            if front < min_keep {
                 deque.pop_front();
             } else {
                 break;
