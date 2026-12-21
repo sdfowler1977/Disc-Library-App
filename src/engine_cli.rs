@@ -985,8 +985,27 @@ pub fn content_match(a: &[String]) -> R<String> {
     if sources.is_empty() {
         return Err("--content-match SOURCE [SOURCE ...] [--library FILE]".into());
     }
-    let settings = crate::content_match::MatchSettings::default();
-    let sound = match &sound_path {
+    let document = content_match_run(
+        &sources,
+        library.as_deref(),
+        sound_path.as_deref(),
+        &crate::content_match::MatchSettings::default(),
+    )?;
+    Ok(document.to_string())
+}
+
+/// Measure every source from its own pictures and its own sound, group the
+/// recordings into the copies of one recording and the episodes of one
+/// series, and with a library match every source against the recorded
+/// identities. The operation entry runs on the match bounds a request
+/// carries; the command line entry runs on the product's own bounds.
+fn content_match_run(
+    sources: &[PathBuf],
+    library: Option<&Path>,
+    sound_path: Option<&Path>,
+    settings: &crate::content_match::MatchSettings,
+) -> R<Value> {
+    let sound = match sound_path {
         Some(path) => read_mono_sound(path)?,
         None => crate::content_match::Sound {
             samples: Vec::new(),
@@ -994,7 +1013,7 @@ pub fn content_match(a: &[String]) -> R<String> {
         },
     };
     let mut recordings = Vec::with_capacity(sources.len());
-    for source in &sources {
+    for source in sources {
         let pictures = picture_engine_frames(source, PICTURE_ENGINE_LIMIT)?;
         let frames: Vec<crate::content_match::Frame> = pictures
             .iter()
@@ -1007,7 +1026,7 @@ pub fn content_match(a: &[String]) -> R<String> {
         recordings.push(crate::content_match::build_recording(
             &frames,
             &sound,
-            &settings,
+            settings,
         ));
     }
     let names: Vec<String> = sources.iter().map(|path| file_name(path)).collect();
@@ -1025,18 +1044,18 @@ pub fn content_match(a: &[String]) -> R<String> {
             }))
             .collect::<Vec<Value>>(),
         "copies": grouping_json(
-            &crate::content_match::copy_grouping(&recordings, &settings),
+            &crate::content_match::copy_grouping(&recordings, settings),
             &names,
         ),
         "series": grouping_json(
-            &crate::content_match::series_grouping(&recordings, &settings),
+            &crate::content_match::series_grouping(&recordings, settings),
             &names,
         ),
     });
-    if let Some(path) = &library {
-        document["library"] = library_match_json(path, &recordings, &settings)?;
+    if let Some(path) = library {
+        document["library"] = library_match_json(path, &recordings, settings)?;
     }
-    Ok(document.to_string())
+    Ok(document)
 }
 
 /// The agreement of every source with the recorded identities of a library.
@@ -1631,6 +1650,360 @@ fn warm_basis_name(basis: crate::recipe_history::WarmBasis) -> &'static str {
         crate::recipe_history::WarmBasis::NearestRecord => "nearest record",
         crate::recipe_history::WarmBasis::ProductBaseline => "product baseline",
     }
+}
+
+// ---------------------------------------------------------------------------
+// overlay removal, smart crop and content match operations
+// ---------------------------------------------------------------------------
+
+/// The source file an operation reads, from its `source` or `source_path`
+/// field.
+fn operation_source(x: &Value) -> R<PathBuf> {
+    for key in ["source", "source_path"] {
+        if let Some(path) = x
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    Err("The operation needs a source file".into())
+}
+
+/// The output file an operation writes, when the request carries one.
+fn operation_output(x: &Value) -> Option<PathBuf> {
+    x.get("output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// One numeric field of an operation request, falling back to `default` when
+/// the request carries none.
+fn op_number(x: &Value, key: &str, default: f64) -> R<f64> {
+    match x.get(key).filter(|value| !value.is_null()) {
+        None => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("The {key} field must be a number")),
+    }
+}
+
+/// One whole-number field of an operation request, falling back to `default`
+/// when the request carries none.
+fn op_count(x: &Value, key: &str, default: u64) -> R<u64> {
+    match x.get(key).filter(|value| !value.is_null()) {
+        None => Ok(default),
+        Some(value) => {
+            let number = value.as_f64().filter(|number| {
+                number.is_finite() && *number >= 0.0 && *number < u64::MAX as f64
+            });
+            let number =
+                number.ok_or_else(|| format!("The {key} field must be a whole number"))?;
+            Ok(number as u64)
+        }
+    }
+}
+
+/// The pictures as luma planes, one frame per picture: the overlay engine
+/// measures and rebuilds the luma plane of every picture.
+fn luma_planes(pictures: &[crate::scene_qc::Picture]) -> Vec<crate::overlay_removal::LumaFrame> {
+    pictures
+        .iter()
+        .map(|picture| crate::overlay_removal::LumaFrame {
+            width: picture.width as usize,
+            height: picture.height as usize,
+            samples: picture.luma.clone(),
+        })
+        .collect()
+}
+
+/// The pictures as one half-resolution colour plane, one frame per picture:
+/// the overlay engine's contract runs the same mask and the same
+/// reconstruction over every plane the caller carries.
+fn colour_planes(
+    pictures: &[crate::scene_qc::Picture],
+    second: bool,
+) -> Vec<crate::overlay_removal::LumaFrame> {
+    pictures
+        .iter()
+        .map(|picture| crate::overlay_removal::LumaFrame {
+            width: (picture.width as usize + 1) / 2,
+            height: (picture.height as usize + 1) / 2,
+            samples: if second {
+                picture.cr.clone()
+            } else {
+                picture.cb.clone()
+            },
+        })
+        .collect()
+}
+
+/// The cleaned planes mixed back into packed colour frames with the
+/// pipeline's own conversion.
+fn cleaned_colour_frames(
+    pictures: &[crate::scene_qc::Picture],
+    luma: &[crate::overlay_removal::LumaFrame],
+    cb: &[crate::overlay_removal::LumaFrame],
+    cr: &[crate::overlay_removal::LumaFrame],
+) -> R<Vec<Vec<u8>>> {
+    pictures
+        .iter()
+        .zip(luma.iter().zip(cb.iter().zip(cr.iter())))
+        .map(|(picture, (luma, (cb, cr)))| {
+            crate::media_pipeline::color::yuv420p_to_rgb24(
+                &luma.samples,
+                &cb.samples,
+                &cr.samples,
+                picture.width as usize,
+                picture.height as usize,
+            )
+        })
+        .collect()
+}
+
+/// The source pictures as packed colour frames cut to the crop in force.
+fn cropped_colour_frames(
+    pictures: &[crate::scene_qc::Picture],
+    crop: &crate::smart_crop::Crop,
+) -> R<Vec<Vec<u8>>> {
+    let left = crop.content.x.max(0) as usize;
+    let top = crop.content.y.max(0) as usize;
+    let width = crop.content.width as usize;
+    let height = crop.content.height as usize;
+    pictures
+        .iter()
+        .map(|picture| {
+            let full = crate::media_pipeline::color::yuv420p_to_rgb24(
+                &picture.luma,
+                &picture.cb,
+                &picture.cr,
+                picture.width as usize,
+                picture.height as usize,
+            )?;
+            let end_x = left
+                .checked_add(width)
+                .ok_or("The crop reaches past the picture")?;
+            let end_y = top
+                .checked_add(height)
+                .ok_or("The crop reaches past the picture")?;
+            if end_x > picture.width as usize || end_y > picture.height as usize {
+                return Err("The crop reaches past the picture".to_owned());
+            }
+            let mut out = Vec::with_capacity(width * height * 3);
+            for row in top..end_y {
+                let start = (row * picture.width as usize + left) * 3;
+                out.extend_from_slice(&full[start..start + width * 3]);
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// The output an operation writes for the pictures it cleaned or cropped: a
+/// PNG answers with the first picture, and any other output is the MP4 the
+/// product's own encoder writes. The answer is the number of pictures the
+/// output holds.
+fn write_operation_output(
+    source: &Path,
+    output: &Path,
+    width: usize,
+    height: usize,
+    frames: Vec<Vec<u8>>,
+) -> R<usize> {
+    if output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        let first = frames.first().ok_or("The source carries no pictures")?;
+        let pixels: Vec<u32> = first
+            .chunks_exact(3)
+            .map(|pixel| {
+                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2])
+            })
+            .collect();
+        let bytes = crate::snapshot_png::encode(width, height, &pixels, &[]);
+        std::fs::write(output, bytes).map_err(|e| e.to_string())?;
+        return Ok(1);
+    }
+    let written = frames.len();
+    let fps = crate::media_pipeline::source::probe(source)
+        .map(|info| info.fps)
+        .unwrap_or((25, 1));
+    let clip = crate::footage::Clip {
+        width,
+        height,
+        fps,
+        frames,
+        audio: Vec::new(),
+    };
+    crate::footage::write(output, &clip, 8000)?;
+    Ok(written)
+}
+
+/// Overlay and logo removal over the pictures of a source. The detection
+/// names every region it finds, the reconstruction rebuilds every covered
+/// pixel of every plane the pictures carry, and the cleaned pictures are
+/// written when the request carries an output.
+fn overlay_removal_operation(x: &Value) -> R<Value> {
+    let source = operation_source(x)?;
+    let pictures = picture_engine_frames(&source, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(&source)));
+    }
+    let settings = crate::overlay_removal::Settings {
+        change_threshold: op_number(x, "change_threshold", 4.0)?,
+        ring_noise_floor: op_number(x, "ring_noise_floor", 2.0)?,
+        temporal_half_life: op_number(x, "temporal_half_life", 4.0)?,
+        min_region_area: op_count(x, "min_region_area", 48)? as usize,
+        dilate_radius: op_count(x, "dilate_radius", 2)? as usize,
+        ring_margin: op_count(x, "ring_margin", 4)? as usize,
+        inpaint_radius: op_count(x, "inpaint_radius", 6)? as usize,
+        inpaint_iterations: op_count(x, "inpaint_iterations", 24)? as usize,
+        ..Default::default()
+    };
+    let frames = luma_planes(&pictures);
+    let clip = crate::overlay_removal::detect(&frames, &settings)?;
+    let removal = crate::overlay_removal::remove_overlays(&frames, &settings)?;
+    let covered = clip
+        .region_of_pixel
+        .iter()
+        .filter(|&&id| id != crate::overlay_removal::NO_REGION)
+        .count();
+    let total = clip.width.saturating_mul(clip.height).max(1);
+    let mut result = json!({
+        "source": file_name(&source),
+        "frames": frames.len(),
+        "width": clip.width,
+        "height": clip.height,
+        "coverage_percent": (covered as f64 / total as f64) * 100.0,
+        "regions": clip
+            .regions
+            .iter()
+            .map(|region| json!({
+                "kind": region_kind_name(region.kind),
+                "opacity": region.opacity,
+                "pixels": region.pixel_count,
+                "bounds": [
+                    region.bounds.x0,
+                    region.bounds.y0,
+                    region.bounds.x1,
+                    region.bounds.y1,
+                ],
+            }))
+            .collect::<Vec<Value>>(),
+    });
+    if let Some(output) = operation_output(x) {
+        let cb = crate::overlay_removal::remove_overlays(&colour_planes(&pictures, false), &settings)?;
+        let cr = crate::overlay_removal::remove_overlays(&colour_planes(&pictures, true), &settings)?;
+        let frames = cleaned_colour_frames(&pictures, &removal.frames, &cb.frames, &cr.frames)?;
+        let written = write_operation_output(&source, &output, clip.width, clip.height, frames)?;
+        result["output"] = json!(output.to_string_lossy());
+        result["written"] = json!(written);
+    }
+    Ok(result)
+}
+
+/// The letterbox, pillarbox and content-aware crop of a source. The first
+/// picture is measured and framed, and the cropped pictures are written when
+/// the request carries an output.
+fn smart_crop_operation(x: &Value) -> R<Value> {
+    let source = operation_source(x)?;
+    let pictures = picture_engine_frames(&source, PICTURE_ENGINE_LIMIT)?;
+    let picture = pictures
+        .first()
+        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(&source)))?;
+    let settings = crate::smart_crop::Settings {
+        black_luma: u8::try_from(op_count(x, "black_luma", 24)?)
+            .map_err(|_| "The black_luma field must fit one byte".to_owned())?,
+        black_spread: u8::try_from(op_count(x, "black_spread", 12)?)
+            .map_err(|_| "The black_spread field must fit one byte".to_owned())?,
+        min_bar: u32::try_from(op_count(x, "min_bar", 2)?)
+            .map_err(|_| "The min_bar field is too large".to_owned())?,
+        max_bar_percent: u32::try_from(op_count(x, "max_bar_percent", 45)?)
+            .map_err(|_| "The max_bar_percent field is too large".to_owned())?,
+        ..Default::default()
+    };
+    let view = crate::smart_crop::Frame::of_picture(picture)?;
+    let measured = crate::smart_crop::detect(&view, &settings);
+    let proposal = crate::smart_crop::frame(&view, &settings);
+    let crop = proposal.proposal;
+    let mut result = json!({
+        "label": file_name(&source),
+        "size": [view.width(), view.height()],
+        "measured": measured.to_value(),
+        "crop": crop.to_value(),
+        "source": match proposal.source {
+            crate::autopilot::DecisionSource::Deterministic => "deterministic",
+            crate::autopilot::DecisionSource::Refined => "refined",
+        },
+        "fallback": proposal.fallback,
+    });
+    if let Some(output) = operation_output(x) {
+        let frames = cropped_colour_frames(&pictures, &crop)?;
+        let written = write_operation_output(
+            &source,
+            &output,
+            crop.content.width as usize,
+            crop.content.height as usize,
+            frames,
+        )?;
+        result["output"] = json!(output.to_string_lossy());
+        result["written"] = json!(written);
+    }
+    Ok(result)
+}
+
+/// Perceptual content match between the recordings of a set of sources:
+/// every source is measured from its own pictures and its own sound, and the
+/// answer names the copies of one recording and the episodes of one series.
+/// With a library, every source answers with the record it matched.
+fn content_match_operation(x: &Value) -> R<Value> {
+    let mut sources = Vec::new();
+    if let Some(paths) = x.get("paths").and_then(Value::as_array) {
+        for path in paths {
+            if let Some(text) = path.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                sources.push(PathBuf::from(text));
+            }
+        }
+    }
+    if sources.is_empty() {
+        if let Ok(source) = operation_source(x) {
+            sources.push(source);
+        }
+    }
+    if sources.is_empty() {
+        return Err("Content match needs sources".into());
+    }
+    let library = x
+        .get("library")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
+    let sound = x
+        .get("sound")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
+    let mut settings = crate::content_match::MatchSettings::default();
+    settings.scene_match_fraction = u32::try_from(op_count(x, "scene_fraction", 60)?)
+        .map_err(|_| "The scene_fraction field is too large".to_owned())?;
+    settings.audio_match_fraction = u32::try_from(op_count(x, "audio_fraction", 85)?)
+        .map_err(|_| "The audio_fraction field is too large".to_owned())?;
+    settings.series_opening_fraction = u32::try_from(op_count(x, "series_fraction", 60)?)
+        .map_err(|_| "The series_fraction field is too large".to_owned())?;
+    content_match_run(
+        &sources,
+        library.as_deref(),
+        sound.as_deref(),
+        &settings,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2748,6 +3121,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     let (action, body) = match args {
         [] => return Ok("{}".into()),
         [value] if value.trim_start().starts_with('{') => return Ok(value.clone()),
+        _ if name == "content_match" => return content_match_arguments(args),
         [action] => (action, "{}"),
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
@@ -2759,6 +3133,50 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         serde_json::from_str(body).map_err(|e| e.to_string())?;
     if values.insert("action".into(), json!(action)).is_some() {
         return Err("Supply the action only once".into());
+    }
+    Ok(Value::Object(values).to_string())
+}
+
+/// The positional arguments of `--content-match SOURCE...` composed into the
+/// operation's JSON object: the sources themselves, with the optional
+/// `--library FILE` and `--sound FILE` flags the command line carries.
+fn content_match_arguments(args: &[String]) -> R<String> {
+    let mut paths: Vec<Value> = Vec::new();
+    let mut library = None;
+    let mut sound = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--library" | "--sound" => {
+                let flag = args[index].clone();
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| format!("{flag} needs a file"))?
+                    .clone();
+                if flag == "--library" {
+                    library = Some(value);
+                } else {
+                    sound = Some(value);
+                }
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("Unknown option {flag}"));
+            }
+            _ => paths.push(json!(args[index].clone())),
+        }
+        index += 1;
+    }
+    if paths.is_empty() {
+        return Err("--content-match SOURCE [SOURCE ...] [--library FILE]".into());
+    }
+    let mut values = serde_json::Map::new();
+    values.insert("paths".into(), Value::Array(paths));
+    if let Some(library) = library {
+        values.insert("library".into(), json!(library));
+    }
+    if let Some(sound) = sound {
+        values.insert("sound".into(), json!(sound));
     }
     Ok(Value::Object(values).to_string())
 }
@@ -2957,6 +3375,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "overlay_removal" => Some("picture.overlay_"),
+        "smart_crop" => Some("picture.crop_"),
+        "content_match" => Some("picture.match_"),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3024,6 +3445,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "overlay_removal" => overlay_removal_operation(&x),
+        "smart_crop" => smart_crop_operation(&x),
+        "content_match" => content_match_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

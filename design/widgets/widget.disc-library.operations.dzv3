@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2ed88c4e90ff641f5d009cefa7ca3d9168bc5551e73f1178b87dae92c48f7fb3",
+  "content_digest": "sha256:a62120ecee5da4b9be949ecb45576e77c195ed345eb5e7a6bf0d7789719be259",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -42,6 +42,9 @@
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
       "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
-    }
+    },
+    "overlay_removal": {"label":"Overlay and logo removal","fields":["source:path","output:path","change_threshold:float","ring_noise_floor:float","temporal_half_life:float","min_region_area:uint","dilate_radius:uint","ring_margin:uint","inpaint_radius:uint","inpaint_iterations:uint"]},
+    "smart_crop": {"label":"Smart crop","fields":["source:path","output:path","black_luma:uint","black_spread:uint","min_bar:uint","max_bar_percent:uint"]},
+    "content_match": {"label":"Content match","fields":["source:path","library:path","sound:path","scene_fraction:uint","audio_fraction:uint","series_fraction:uint"]}
   }
 }

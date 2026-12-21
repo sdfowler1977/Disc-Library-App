@@ -170,7 +170,11 @@ fn main() {
         println!("{}", series_planner::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--smart-crop") {
+    // A JSON object after the flag is an operation request and takes the
+    // operation route; a bare source keeps the framing-pass entry.
+    if a.get(1).is_some_and(|s| s == "--smart-crop")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
         println!("{}", smart_crop::cli(&a).unwrap_or_default());
         return;
     }
