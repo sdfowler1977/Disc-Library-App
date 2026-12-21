@@ -7,8 +7,9 @@
 //! scene quality summary and a disc folder scan. Every entry reads its
 //! inputs, calls the engine and answers with one JSON document. Nothing here
 //! reaches outside the process, and every answer is a function of the
-//! recorded inputs; the only measured values are the read durations of a
-//! drive health scan, which come from the clock and nowhere else.
+//! recorded inputs; the exceptions are the read durations of a drive health
+//! scan, which come from the clock, and the monitor report a layout scaling
+//! run reads when the request names no display.
 
 use serde_json::{json, Value};
 use std::fs::File;
@@ -4441,6 +4442,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4509,6 +4511,49 @@ fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
     })
 }
 
+/// The layout scaling request over the desktop's real display reports.
+///
+/// A request that names no displays describes the monitors the system
+/// enumerates, so a layout scaling run reports the desktop it runs on. A
+/// desktop that exposes no monitor keeps the request's own default, and a
+/// process handed physical bounds measures them itself, so the logical size it
+/// reports is the bounds divided by the density rather than the bounds again.
+fn live_layout_input(request: &Value) -> R<Value> {
+    if request.get("displays").is_some() {
+        return Ok(request.clone());
+    }
+    let physical = crate::native::display_bounds_are_physical();
+    let displays: Vec<Value> = disc_os_ffi::capture_devices::enumerate_monitors()
+        .into_iter()
+        .map(|monitor| {
+            // The layout module owns the display scale, so the desktop's
+            // percentage goes through its own clamp rather than a second copy
+            // of the range here.
+            let density =
+                crate::layout_scaling::DisplayScale::from_percent(monitor.scale_percent as f32)
+                    .factor();
+            let logical = |edge: u32| {
+                if physical {
+                    (f64::from(edge) / f64::from(density)).round().max(1.0) as u32
+                } else {
+                    edge.max(1)
+                }
+            };
+            json!({
+                "width": logical(monitor.bounds.width),
+                "height": logical(monitor.bounds.height),
+                "dpi": crate::layout_scaling::DPI_BASELINE * density,
+            })
+        })
+        .collect();
+    if displays.is_empty() {
+        return Ok(request.clone());
+    }
+    let mut input = request.clone();
+    input["displays"] = Value::Array(displays);
+    Ok(input)
+}
+
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
@@ -4532,6 +4577,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "layout_scaling" => dazzle_scaling_widgets::operation(&live_layout_input(&x)?),
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
