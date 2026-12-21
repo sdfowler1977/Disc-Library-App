@@ -959,8 +959,21 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
     let mut positional: Vec<&str> = Vec::new();
     for arg in a.iter().skip(2) {
         match arg.as_str() {
-            "--ask" => ask = true,
-            "--auto" => auto = true,
+            "--ask" => {
+                if ask {
+                    return Some(json!({"error": "Duplicate option --ask"}).to_string());
+                }
+                ask = true;
+            }
+            "--auto" => {
+                if auto {
+                    return Some(json!({"error": "Duplicate option --auto"}).to_string());
+                }
+                auto = true;
+            }
+            other if other.starts_with("--") => {
+                return Some(json!({"error": format!("Unknown option {other}")}).to_string());
+            }
             _ => positional.push(arg.as_str()),
         }
     }
@@ -1026,7 +1039,8 @@ and an optional output height"
 
 fn parse_preset_u32(x: &Value, name: &str) -> Result<Option<u32>, String> {
     match x.get(name) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{name} must not be null")),
         Some(Value::Number(n)) => {
             if let Some(u) = n.as_u64() {
                 let v = u32::try_from(u)
@@ -1041,7 +1055,7 @@ fn parse_preset_u32(x: &Value, name: &str) -> Result<Option<u32>, String> {
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                return Ok(None);
+                return Err(format!("{name} must not be empty"));
             }
             let v = trimmed
                 .parse::<u32>()
@@ -1066,19 +1080,17 @@ pub fn validate_defaults(x: &Value) -> R<()> {
         }
     }
     let preset_obj = if let Some(value) = obj.get("preset") {
-        if !value.is_null() {
-            let s = value
-                .as_str()
-                .ok_or("The preset must be a string identifier")?
-                .trim();
-            if !s.is_empty() {
-                Some(by_id(s).ok_or_else(|| format!("The catalog has no preset {s}"))?)
-            } else {
-                None
-            }
-        } else {
-            None
+        if value.is_null() {
+            return Err("preset must not be null".into());
         }
+        let s = value
+            .as_str()
+            .ok_or("The preset must be a string identifier")?
+            .trim();
+        if s.is_empty() {
+            return Err("preset must not be empty".into());
+        }
+        Some(by_id(s).ok_or_else(|| format!("The catalog has no preset {s}"))?)
     } else {
         None
     };
@@ -1106,7 +1118,10 @@ pub fn validate_defaults(x: &Value) -> R<()> {
         let _ = plan(chosen, (sw, sh), target)?;
     }
     if let Some(value) = obj.get("ask") {
-        if !value.is_null() && !value.is_boolean() {
+        if value.is_null() {
+            return Err("ask must not be null".into());
+        }
+        if !value.is_boolean() {
             return Err("The ask option must be true or false".into());
         }
     }

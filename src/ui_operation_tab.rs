@@ -2082,6 +2082,23 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "legacy_intake" {
+            if let Some(raw) = values
+                .remove("sources")
+                .and_then(|v| v.as_str().map(str::to_owned))
+            {
+                values.insert(
+                    "sources".into(),
+                    OperationValue::Array(
+                        raw.split([';', '\n'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| OperationValue::String(s.to_owned()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -2118,6 +2135,7 @@ impl App {
             crate::planner::media_steps(&OperationValue::Array(steps.clone()))?;
             self.operation.steps = steps;
             self.operation.selected_step = self.operation.steps.len() - 1;
+            self.operation.last_response = None;
             self.operation.result =
                 "Step added. Choose Render queue or Recording stop to apply it.".into();
             return Ok(());
@@ -2151,6 +2169,7 @@ impl App {
             let raw = OperationValue::Array(self.operation.steps.clone()).to_string();
             crate::planner::pipeline_steps(Some(&raw))?;
             crate::engine_cli::settings_command(&["--settings-set".into(), format!("pipeline.steps={raw}")])?;
+            self.operation.last_response = None;
             self.operation.result = "Media steps saved for future renders and watch jobs".into();
             return Ok(());
         }
@@ -2436,6 +2455,7 @@ impl App {
                 return Err("Unknown toggle".into());
             }
             if self.operation.configured_bools.contains(field) {
+                self.operation.last_response = None;
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
             }
@@ -2561,6 +2581,10 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
+                    self.operation.job_page = 0;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -4948,6 +4972,90 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn op_execute_validation_error_clears_stale_last_response_and_displays_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("op-execute-clears-stale-response");
+        let tape_path = data.path.join("sample.disctape");
+        let mp4_out = data.path.join("restored.mp4");
+        let mut tape = crate::vhs_restore::Container::new(
+            64,
+            64,
+            crate::vhs_restore::FieldOrder::TopFieldFirst,
+        );
+        tape.frames.clear();
+        for f in 0..2 {
+            let mut clip = crate::vhs_restore::Clip::new(
+                64,
+                64,
+                crate::vhs_restore::FieldOrder::TopFieldFirst,
+            );
+            for y in 0..64 {
+                for x in 0..64 {
+                    clip.luma[y * 64 + x] = if (x / 16 + f) % 2 == 0 { 190 } else { 40 };
+                }
+            }
+            tape.frames.push(clip);
+        }
+        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:vhs_restore").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(tape_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(mp4_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+
+        assert!(
+            app.operation.last_response.is_some(),
+            "valid Tape restoration must populate last_response"
+        );
+        assert!(
+            app.operation.preview.is_some(),
+            "MP4 Tape restoration must populate preview"
+        );
+        let (ok_lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("prior success formats Restored lines");
+        assert!(ok_lines[0].starts_with("Restored 64x64"), "{ok_lines:?}");
+        app.draw(&mut canvas);
+        let success_pixels = canvas.data().to_vec();
+
+        // Enter invalid `luma = abc` and click Run (`op:execute`).
+        app.action("op:field:luma").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:execute payload error must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "op:execute payload error must clear stale preview"
+        );
+        assert_eq!(app.operation.result, "Error: luma must be a number");
+        let (err_lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("validation error formats Error line");
+        assert_eq!(err_lines, vec!["Error: luma must be a number".to_owned()]);
+        assert_ne!(
+            canvas.data(),
+            success_pixels.as_slice(),
+            "rendered canvas must update from stale success output to the validation error"
         );
     }
 }

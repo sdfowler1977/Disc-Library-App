@@ -4773,7 +4773,7 @@ impl Desktop {
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
-                    json!({"type":["string","number","boolean"]});
+                    json!({"type":["string","boolean","number","object"],"minLength":0});
             }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
@@ -4809,7 +4809,7 @@ impl Desktop {
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
-                    json!({"type":["string","boolean","number"],"minLength":0});
+                    json!({"type":["string","boolean","number","object"],"minLength":0});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 if !home().join("worker.peer").is_file() {
@@ -4864,6 +4864,12 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if matches!(
+                name,
+                "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+            ) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,7 +5004,16 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "vhs_calibration"
+                    | "vhs_restore"
+                    | "legacy_intake"
+                    | "restore_presets"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -5008,7 +5023,7 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null) | None => x.to_string(),
+                None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
             if k == "capture_studio_widgets" {
@@ -5111,6 +5126,7 @@ impl App for Desktop {
                         }
                     }
                 }
+                self.studio.refresh_settings()?;
                 Ok(result)
             }
             "denoise_grain.process" => denoise_frame(x),
@@ -5216,6 +5232,11 @@ impl App for Desktop {
                     Some(V::String(s)) => s.clone(),
                     Some(V::Bool(b)) => b.to_string(),
                     Some(V::Number(n)) => n.to_string(),
+                    Some(V::Object(_))
+                        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) =>
+                    {
+                        x["value"].to_string()
+                    }
                     _ => return Err("Provide a string, boolean or numeric value".into()),
                 };
                 if key == crate::settings_registry::MODE_KEY {
@@ -5278,6 +5299,12 @@ impl App for Desktop {
                         crate::settings_registry::SettingValue::Text(raw_val.clone())
                     }
                 };
+                if key == "pipeline.steps" {
+                    crate::planner::pipeline_steps(Some(&raw_val))?;
+                }
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    crate::engine_cli::validate_operation_defaults(key, &raw_val)?;
+                }
                 if changing_encode_device
                     && !matches!(raw_val.as_str(), "cpu" | "auto")
                     && crate::settings_registry::is_valid_compute_device_id(&raw_val)

@@ -1278,6 +1278,7 @@ pub struct Mp4Track {
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
+    pub field_order: Option<(u8, u8)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub is_ac3: bool,
@@ -1501,6 +1502,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         width,
         height,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -1668,6 +1670,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sample_rate,
         channels,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -1723,6 +1726,7 @@ type StsdInfo = (
     u32,
     u32,
     Vec<u8>,
+    Option<(u8, u8)>,
     [u8; 2],
     Vec<u8>,
     bool,
@@ -1740,18 +1744,26 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
+    let mut field_order = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
-        if let Some(config) = find_child_box(body, 78, config_box) {
-            avcc_record = config.to_vec();
+        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
+            let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+            if let Some(config) = find_child_box(body, 78, config_box) {
+                avcc_record = config.to_vec();
+            }
+        }
+        if let Some(fiel) = find_child_box(body, 78, b"fiel") {
+            if fiel.len() >= 2 {
+                field_order = Some((fiel[0], fiel[1]));
+            }
         }
     } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
@@ -1803,6 +1815,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         width,
         height,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,

@@ -1778,3 +1778,477 @@ fn relocated_binary_runs_outside_repo_without_design_directory() {
         );
     }
 }
+
+fn mcp_rpc_envelope(addr: &str, key: &str, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        key.trim(),
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn interlaced_h264_mp4_and_mov_auto_detect_field_order_and_deinterlace() {
+    let scratch = Scratch::new("interlaced-h264-mp4-mov");
+    let dir = scratch.path();
+
+    // Synthesize fast horizontally moving vertical bars at 50p and interlace
+    // them into 25i TFF and 25i BFF H.264 MP4 and MOV containers so each coded
+    // frame has strong field-to-field combing.
+    let moving_50p = "geq=lum='if(lt(mod(X+N*12\\,64)\\,32)\\,220\\,36)':cb=128:cr=128";
+    let tff_mp4 = dir.join("interlaced_tff.mp4");
+    let tff_mov = dir.join("interlaced_tff.mov");
+    let bff_mp4 = dir.join("interlaced_bff.mp4");
+    let bff_mov = dir.join("interlaced_bff.mov");
+
+    for (out, tinterlace_mode, x264_flag) in [
+        (&tff_mp4, "interleave_top", "tff=1"),
+        (&tff_mov, "interleave_top", "tff=1"),
+        (&bff_mp4, "interleave_bottom", "bff=1"),
+        (&bff_mov, "interleave_bottom", "bff=1"),
+    ] {
+        let vf = format!("{moving_50p},tinterlace=mode={tinterlace_mode}");
+        ffmpeg_run(&[
+            "-f", "lavfi",
+            "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
+            "-vf", &vf,
+            "-c:v", "libx264",
+            "-flags", "+ilme+ildct",
+            "-x264-params", x264_flag,
+            "-pix_fmt", "yuv420p",
+            out.to_str().unwrap(),
+        ]);
+    }
+
+    // Also build a baseline frame_mbs_only_flag==1 H.264 MP4 whose interlacing
+    // is signaled strictly by the container `fiel` box (detail 9 = TFF, 14 = BFF).
+    let raw_combed = dir.join("combed_base.mp4");
+    let vf_top = format!("{moving_50p},tinterlace=mode=interleave_top");
+    ffmpeg_run(&[
+        "-f", "lavfi",
+        "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
+        "-vf", &vf_top,
+        "-c:v", "libx264",
+        "-profile:v", "baseline",
+        "-pix_fmt", "yuv420p",
+        raw_combed.to_str().unwrap(),
+    ]);
+    let fiel_tff_mp4 = dir.join("fiel_tff.mp4");
+    let _ = cli(
+        dir,
+        &[
+            "--interchange-atoms",
+            &json!({
+                "source": raw_combed.to_str().unwrap(),
+                "output": fiel_tff_mp4.to_str().unwrap(),
+                "fields": 2,
+                "field_detail": 9,
+            })
+            .to_string(),
+        ],
+    );
+    let fiel_bff_mp4 = dir.join("fiel_bff.mp4");
+    let _ = cli(
+        dir,
+        &[
+            "--interchange-atoms",
+            &json!({
+                "source": raw_combed.to_str().unwrap(),
+                "output": fiel_bff_mp4.to_str().unwrap(),
+                "fields": 2,
+                "field_detail": 14,
+            })
+            .to_string(),
+        ],
+    );
+
+    for (tag, src, expected_label, forced_choice) in [
+        ("tff_mp4", &tff_mp4, "top field first", "top_field_first"),
+        ("tff_mov", &tff_mov, "top field first", "top_field_first"),
+        ("bff_mp4", &bff_mp4, "bottom field first", "bottom_field_first"),
+        ("bff_mov", &bff_mov, "bottom field first", "bottom_field_first"),
+        ("fiel_tff", &fiel_tff_mp4, "top field first", "top_field_first"),
+        ("fiel_bff", &fiel_bff_mp4, "bottom field first", "bottom_field_first"),
+    ] {
+        let out_default = dir.join(format!("restored_default_{tag}.disctape"));
+        let rep_default = cli(
+            dir,
+            &[
+                "--vhs-restore",
+                &json!({
+                    "source": src.to_str().unwrap(),
+                    "output": out_default.to_str().unwrap(),
+                    "deinterlace": "bob",
+                    "workers": 2,
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(
+            rep_default["field_order"], expected_label,
+            "{tag} default field_order should detect {expected_label}: {rep_default}"
+        );
+        let before_combing = rep_default["before"]["combing"].as_f64().unwrap();
+        let after_combing = rep_default["after"]["combing"].as_f64().unwrap();
+        assert!(
+            before_combing > 0.3,
+            "{tag} fixture must exhibit real interlace combing before restore, got {before_combing}"
+        );
+        assert!(
+            after_combing < before_combing * 0.4,
+            "{tag} auto restore must deinterlace combing ({before_combing} -> {after_combing})"
+        );
+
+        let out_forced = dir.join(format!("restored_forced_{tag}.disctape"));
+        let rep_forced = cli(
+            dir,
+            &[
+                "--vhs-restore",
+                &json!({
+                    "source": src.to_str().unwrap(),
+                    "output": out_forced.to_str().unwrap(),
+                    "field_order": forced_choice,
+                    "deinterlace": "bob",
+                    "workers": 2,
+                })
+                .to_string(),
+            ],
+        );
+        let forced_after = rep_forced["after"]["combing"].as_f64().unwrap();
+        assert!(
+            (after_combing - forced_after).abs() < 1e-6,
+            "{tag} auto combing ({after_combing}) must match forced {forced_choice} ({forced_after})"
+        );
+    }
+}
+
+#[test]
+fn settings_set_and_dotted_settings_set_enforce_operation_defaults_parity() {
+    let scratch = Scratch::new("settings-operation-defaults-parity");
+    let dir = scratch.path();
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    let invalid_cases: &[(&str, Value)] = &[
+        ("vhs_calibration", json!({"bogus": 1})),
+        ("vhs_calibration", json!({"setup": 200})),
+        ("vhs_calibration", json!({"delay_limit": 0})),
+        ("vhs_calibration", json!({"setup": null})),
+        ("vhs_calibration", json!({"levels": ""})),
+        ("vhs_calibration", json!({"source": "/tmp/in.disctape"})),
+        ("vhs_restore", json!({"bogus": 1})),
+        ("vhs_restore", json!({"luma": 2.0})),
+        ("vhs_restore", json!({"hum": "   "})),
+        ("vhs_restore", json!({"deinterlace": null})),
+        ("legacy_intake", json!({"bogus": 1})),
+        ("legacy_intake", json!({"sources": [""]})),
+        ("legacy_intake", json!({"source": "/tmp/in.dv"})),
+        ("restore_presets", json!({"bogus": 1})),
+        ("restore_presets", json!({"preset": "no-such-preset"})),
+        ("restore_presets", json!({"width": 720})),
+        ("restore_presets", json!({"ask": null})),
+    ];
+
+    for (op_key, bad_obj) in invalid_cases {
+        let bad_text = bad_obj.to_string();
+
+        // 1. CLI --settings-set refuses invalid defaults.
+        let (ok_cli, _, stderr_cli) =
+            run(dir, &["--settings-set", &format!("{op_key}={bad_text}")]);
+        assert!(
+            !ok_cli && !stderr_cli.trim().is_empty(),
+            "CLI --settings-set accepted invalid {op_key}={bad_text}"
+        );
+
+        // 2. MCP tools/call settings_set refuses both string and object values.
+        for val in [Value::String(bad_text.clone()), bad_obj.clone()] {
+            let reply = mcp_rpc(
+                &addr,
+                &key,
+                "tools/call",
+                json!({
+                    "name": "settings_set",
+                    "arguments": { "key": op_key, "value": val }
+                }),
+            );
+            assert_eq!(
+                reply["isError"], true,
+                "MCP settings_set accepted invalid {op_key}={bad_text}: {reply}"
+            );
+        }
+
+        // 3. MCP dotted JSON-RPC `settings.set` refuses both string and object values.
+        for val in [Value::String(bad_text.clone()), bad_obj.clone()] {
+            let env = mcp_rpc_envelope(
+                &addr,
+                &key,
+                "settings.set",
+                json!({ "key": op_key, "value": val }),
+            );
+            assert!(
+                env.get("error").is_some(),
+                "MCP dotted settings.set accepted invalid {op_key}={bad_text}: {env}"
+            );
+        }
+    }
+
+    // Valid defaults still succeed across CLI, MCP settings_set, and dotted settings.set.
+    let (ok_valid_cli, _, stderr_v) =
+        run(dir, &["--settings-set", r#"vhs_calibration={"setup":7.5}"#]);
+    assert!(ok_valid_cli, "{stderr_v}");
+
+    let ok_mcp_set = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": { "key": "vhs_restore", "value": r#"{"workers":2,"hum":"auto"}"# }
+        }),
+    );
+    assert_eq!(ok_mcp_set["isError"], false, "{ok_mcp_set}");
+
+    let ok_dotted = mcp_rpc_envelope(
+        &addr,
+        &key,
+        "settings.set",
+        json!({ "key": "restore_presets", "value": {"preset": "tape-interlaced"} }),
+    );
+    assert!(ok_dotted.get("error").is_none(), "{ok_dotted}");
+}
+
+#[test]
+fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
+    let scratch = Scratch::new("mcp-schema-dzv3-parity");
+    let dir = scratch.path();
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    let tools_reply = mcp_rpc(&addr, &key, "tools/list", json!({}));
+    let tools = tools_reply["tools"].as_array().unwrap();
+    let find_tool = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+
+    for name in ["vhs_calibration", "vhs_restore", "legacy_intake", "restore_presets"] {
+        let schema = &find_tool(name)["inputSchema"];
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "{name} inputSchema must set additionalProperties=false: {schema}"
+        );
+    }
+
+    let cal_props = &find_tool("vhs_calibration")["inputSchema"]["properties"];
+    assert_eq!(cal_props["delay_limit"]["type"], "integer");
+    assert_eq!(cal_props["delay_limit"]["minimum"], 1);
+    for k in [
+        "input",
+        "source",
+        "output",
+        "size",
+        "levels",
+        "setup",
+        "border",
+        "chroma",
+        "delay_limit",
+        "reference",
+        "crop_border",
+    ] {
+        assert!(cal_props.get(k).is_some(), "vhs_calibration missing {k}");
+    }
+
+    let intake_props = &find_tool("legacy_intake")["inputSchema"]["properties"];
+    assert_eq!(intake_props["source"]["type"], "string");
+    assert_eq!(intake_props["sources"]["type"], "array");
+    assert_eq!(intake_props["sources"]["items"]["type"], "string");
+
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let intake_fields: Vec<&str> = ops["controls"]["legacy_intake"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        intake_fields.iter().any(|f| f.starts_with("sources:")),
+        "operations.dzv3 legacy_intake must declare sources: {intake_fields:?}"
+    );
+
+    // Direct MCP arguments form works for legacy_intake with `sources` array,
+    // while unknown fields are rejected across all 3 MCP forms and direct RPC.
+    let dv = dir.join("clip_a.dv");
+    let avi = dir.join("clip_b.avi");
+    fs::write(&dv, build_synthetic_dv(1, (0, 0, 0, 0, false))).unwrap();
+    fs::write(&avi, build_avi(25, 1)).unwrap();
+
+    let ok_sources = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "legacy_intake",
+            "arguments": {
+                "sources": [dv.to_str().unwrap(), avi.to_str().unwrap()]
+            }
+        }),
+    );
+    assert_eq!(ok_sources["isError"], false, "{ok_sources}");
+    assert_eq!(ok_sources["structuredContent"]["sources"], 2);
+
+    for (tool, args) in [
+        ("vhs_calibration", json!({"source": dv.to_str().unwrap(), "output": dir.join("o.raw").to_str().unwrap(), "bogus": 1})),
+        ("vhs_restore", json!({"source": dv.to_str().unwrap(), "output": dir.join("o.disctape").to_str().unwrap(), "bogus": 1})),
+        ("legacy_intake", json!({"source": dv.to_str().unwrap(), "bogus": 1})),
+        ("restore_presets", json!({"preset": "film-grain", "bogus": 1})),
+    ] {
+        for wrapped in [
+            args.clone(),
+            json!({"input": args}),
+            json!({"input": args.to_string()}),
+        ] {
+            let bad = mcp_rpc(
+                &addr,
+                &key,
+                "tools/call",
+                json!({"name": tool, "arguments": wrapped}),
+            );
+            assert_eq!(bad["isError"], true, "tool={tool} args={wrapped}: {bad}");
+        }
+        let direct_env = mcp_rpc_envelope(&addr, &key, tool, args);
+        assert!(direct_env.get("error").is_some(), "direct RPC {tool}: {direct_env}");
+    }
+}
+
+#[test]
+fn present_null_empty_and_blank_optionals_and_duplicate_cli_flags_are_refused() {
+    let scratch = Scratch::new("null-blank-duplicate-refusal");
+    let dir = scratch.path();
+    let source = tape_capture(dir, "in.disctape", 64, 48, 2, 2, 1600, 48_000);
+    let src_s = source.to_str().unwrap();
+    let out_cal = dir.join("cal.disctape");
+    let out_res = dir.join("res.disctape");
+    let out_cal_s = out_cal.to_str().unwrap();
+    let out_res_s = out_res.to_str().unwrap();
+
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    for bad_val in [Value::Null, json!(""), json!("   ")] {
+        for cal_field in [
+            "setup",
+            "delay_limit",
+            "levels",
+            "border",
+            "size",
+            "reference",
+            "crop_border",
+            "chroma",
+        ] {
+            let mut payload = json!({"source": src_s, "output": out_cal_s});
+            payload[cal_field] = bad_val.clone();
+
+            let (ok_cli, _, stderr) = run(dir, &["--vhs-calibration", &payload.to_string()]);
+            assert!(
+                !ok_cli && !stderr.trim().is_empty(),
+                "CLI --vhs-calibration accepted {cal_field}={bad_val}"
+            );
+
+            for wrapped in [
+                payload.clone(),
+                json!({"input": payload}),
+                json!({"input": payload.to_string()}),
+            ] {
+                let rep = mcp_rpc(
+                    &addr,
+                    &key,
+                    "tools/call",
+                    json!({"name": "vhs_calibration", "arguments": wrapped}),
+                );
+                assert_eq!(
+                    rep["isError"], true,
+                    "MCP vhs_calibration accepted {cal_field}={bad_val} in {wrapped}: {rep}"
+                );
+            }
+        }
+
+        for res_field in [
+            "size",
+            "field_order",
+            "deinterlace",
+            "motion",
+            "luma",
+            "chroma",
+            "temporal",
+            "tracking",
+            "jitter_limit",
+            "head_switch",
+            "chroma_alignment",
+            "hum",
+            "hum_harmonics",
+            "hiss",
+            "clicks",
+            "click_threshold",
+            "dc",
+            "workers",
+            "tune",
+        ] {
+            let mut payload = json!({"source": src_s, "output": out_res_s});
+            payload[res_field] = bad_val.clone();
+
+            let (ok_cli, _, stderr) = run(dir, &["--vhs-restore", &payload.to_string()]);
+            assert!(
+                !ok_cli && !stderr.trim().is_empty(),
+                "CLI --vhs-restore accepted {res_field}={bad_val}"
+            );
+
+            for wrapped in [
+                payload.clone(),
+                json!({"input": payload}),
+                json!({"input": payload.to_string()}),
+            ] {
+                let rep = mcp_rpc(
+                    &addr,
+                    &key,
+                    "tools/call",
+                    json!({"name": "vhs_restore", "arguments": wrapped}),
+                );
+                assert_eq!(
+                    rep["isError"], true,
+                    "MCP vhs_restore accepted {res_field}={bad_val} in {wrapped}: {rep}"
+                );
+            }
+        }
+    }
+
+    // Duplicate CLI flags must be refused as duplicate-option errors.
+    for dup_args in [
+        vec!["--vhs-calibrate", src_s, out_cal_s, "--setup", "0", "--setup", "50"],
+        vec!["--vhs-calibrate", src_s, out_cal_s, "--levels", "legal", "--levels", "full"],
+        vec!["--vhs-calibrate", src_s, out_cal_s, "--no-border", "--no-border"],
+        vec!["--vhs-calibrate", src_s, out_cal_s, "--crop-border", "--crop-border"],
+        vec!["--vhs-calibrate", src_s, out_cal_s, "--delay-limit", "2", "--delay-limit", "8"],
+        vec!["--vhs-restore", src_s, out_res_s, "--deinterlace", "bob", "--deinterlace", "none"],
+        vec!["--vhs-restore", src_s, out_res_s, "--luma", "0.2", "--luma", "0.5"],
+        vec!["--vhs-restore", src_s, out_res_s, "--field-order", "auto", "--field-order", "tff"],
+        vec!["--vhs-restore", src_s, out_res_s, "--no-chroma-align", "--no-chroma-align"],
+        vec!["--presets", "--ask", "--ask"],
+    ] {
+        let (ok, _, stderr) = run(dir, &dup_args);
+        assert!(
+            !ok && stderr.to_ascii_lowercase().contains("duplicate"),
+            "expected duplicate option refusal for {dup_args:?}, stderr={stderr}"
+        );
+    }
+}

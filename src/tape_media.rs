@@ -11,7 +11,7 @@ use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
     ac3,
     compute::ComputeTopology,
-    h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder},
+    h264::{BaselineH264Decoder, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     metadata,
     mp2,
     mp4::{self, AudioTrackSpec, Mp4Writer},
@@ -1905,13 +1905,18 @@ fn load_transport_bytes(bytes: &[u8]) -> R<LoadedMedia> {
         let decoded = decoder.decode_annexb_stream(&video.bytes)?;
         fps = (25, 1);
         for f in decoded {
+            let field_order = match f.field_order {
+                H264FieldOrder::TopFieldFirst => MediaFieldOrder::TopFieldFirst,
+                H264FieldOrder::BottomFieldFirst => MediaFieldOrder::BottomFieldFirst,
+                H264FieldOrder::Unknown | H264FieldOrder::Progressive => MediaFieldOrder::Unknown,
+            };
             frames.push(LoadedFrame {
                 width: f.width,
                 height: f.height,
                 luma: f.y,
                 cb: f.u,
                 cr: f.v,
-                field_order: MediaFieldOrder::Unknown,
+                field_order,
             });
         }
     } else {
@@ -2020,6 +2025,13 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
     } else {
         (25, 1)
     };
+    let container_field_order = match video.field_order {
+        Some((1, _)) => Some(MediaFieldOrder::Progressive),
+        Some((2, 1 | 9)) => Some(MediaFieldOrder::TopFieldFirst),
+        Some((2, 6 | 14)) => Some(MediaFieldOrder::BottomFieldFirst),
+        Some((2, _)) => Some(MediaFieldOrder::Unknown),
+        _ => None,
+    };
     let mut frames = Vec::with_capacity(video.sizes.len());
     if matches!(video.codec.as_str(), "avc1" | "avc3") {
         let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -2036,6 +2048,25 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
                 .copied()
                 .unwrap_or(video.sample_delta.max(1));
             dts += i128::from(dur.max(1));
+            let resolved_field_order = match f.field_order {
+                H264FieldOrder::TopFieldFirst => MediaFieldOrder::TopFieldFirst,
+                H264FieldOrder::BottomFieldFirst => MediaFieldOrder::BottomFieldFirst,
+                H264FieldOrder::Unknown => match container_field_order {
+                    Some(
+                        order @ (MediaFieldOrder::TopFieldFirst
+                        | MediaFieldOrder::BottomFieldFirst),
+                    ) => order,
+                    _ => MediaFieldOrder::Unknown,
+                },
+                H264FieldOrder::Progressive => match container_field_order {
+                    Some(
+                        order @ (MediaFieldOrder::TopFieldFirst
+                        | MediaFieldOrder::BottomFieldFirst
+                        | MediaFieldOrder::Unknown),
+                    ) => order,
+                    _ => MediaFieldOrder::Progressive,
+                },
+            };
             ordered.push((
                 pts,
                 index,
@@ -2045,7 +2076,7 @@ fn load_mp4_file(path: &Path) -> R<LoadedMedia> {
                     luma: f.y,
                     cb: f.u,
                     cr: f.v,
-                    field_order: MediaFieldOrder::Progressive,
+                    field_order: resolved_field_order,
                 },
             ));
         }

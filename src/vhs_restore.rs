@@ -52,8 +52,12 @@ impl FieldOrder {
         })
     }
     pub fn parse(text: &str) -> R<Self> {
-        Ok(match text.trim().to_ascii_lowercase().as_str() {
-            "unknown" | "auto" | "" => Self::Unknown,
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("field_order must not be empty".into());
+        }
+        Ok(match trimmed.to_ascii_lowercase().as_str() {
+            "unknown" | "auto" => Self::Unknown,
             "progressive" | "psf" | "frames" => Self::Progressive,
             "top" | "tff" | "top-first" | "top_field_first" | "top field first" => {
                 Self::TopFieldFirst
@@ -190,8 +194,11 @@ pub enum HeadSwitch {
 impl HeadSwitch {
     pub fn parse(text: &str) -> R<Self> {
         let text = text.trim();
+        if text.is_empty() {
+            return Err("head_switch must not be empty".into());
+        }
         Ok(match text.to_ascii_lowercase().as_str() {
-            "auto" | "" => Self::Auto,
+            "auto" => Self::Auto,
             "off" | "none" => Self::Off,
             other => match other.parse::<usize>() {
                 Ok(n) => Self::Lines(n),
@@ -632,7 +639,57 @@ pub fn detect_field_order(frames: &[Clip]) -> FieldOrder {
     match (damaged(top), damaged(bottom)) {
         (Some(0), Some(1)) => FieldOrder::TopFieldFirst,
         (Some(1), Some(0)) => FieldOrder::BottomFieldFirst,
-        _ => first.field_order,
+        _ if first.field_order != FieldOrder::Unknown => first.field_order,
+        _ => detect_temporal_field_order(frames),
+    }
+}
+
+fn detect_temporal_field_order(frames: &[Clip]) -> FieldOrder {
+    let Some(first) = frames.first() else {
+        return FieldOrder::Unknown;
+    };
+    let (w, h) = (first.width, first.height);
+    if w < 4 || h < 6 {
+        return FieldOrder::Unknown;
+    }
+    let sample_count = frames.len().min(8);
+    let avg_combing = frames[..sample_count]
+        .iter()
+        .map(|f| combing_measure(&f.luma, w, h))
+        .sum::<f64>()
+        / sample_count as f64;
+    if avg_combing <= 0.15 {
+        return FieldOrder::Unknown;
+    }
+    if frames.len() >= 2 {
+        let mut tff_err = 0f64;
+        let mut bff_err = 0f64;
+        for pair in frames[..sample_count].windows(2) {
+            let (a, b) = (&pair[0].luma, &pair[1].luma);
+            let mut k = 1usize;
+            while 2 * k + 2 < h {
+                let odd = 2 * k + 1;
+                let even = 2 * k;
+                for x in 0..w {
+                    let b_top_interp = 0.5 * (b[even * w + x] as f64 + b[(even + 2) * w + x] as f64);
+                    tff_err += (a[odd * w + x] as f64 - b_top_interp).abs();
+                    let b_bot_interp = 0.5 * (b[(even - 1) * w + x] as f64 + b[odd * w + x] as f64);
+                    bff_err += (a[even * w + x] as f64 - b_bot_interp).abs();
+                }
+                k += 1;
+            }
+        }
+        if tff_err + 1e-6 < bff_err * 0.97 {
+            return FieldOrder::TopFieldFirst;
+        }
+        if bff_err + 1e-6 < tff_err * 0.97 {
+            return FieldOrder::BottomFieldFirst;
+        }
+    }
+    if avg_combing > 0.25 {
+        FieldOrder::TopFieldFirst
+    } else {
+        FieldOrder::Unknown
     }
 }
 
@@ -2176,14 +2233,22 @@ pub fn restore_tape(
 
 fn option(args: &[String], index: &mut usize, name: &str) -> R<String> {
     *index += 1;
-    args.get(*index)
+    let val = args
+        .get(*index)
         .cloned()
-        .ok_or_else(|| format!("{name} needs a value"))
+        .ok_or_else(|| format!("{name} needs a value"))?;
+    if val.trim().is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(val)
 }
 
 fn parse_finite_f64(raw: &str, name: &str) -> R<f64> {
-    let v: f64 = raw
-        .trim()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    let v: f64 = trimmed
         .parse()
         .map_err(|_| format!("{name} needs a finite number"))?;
     if !v.is_finite() {
@@ -2206,7 +2271,7 @@ fn parse_unit_f64(raw: &str, name: &str) -> R<f64> {
 fn parse_nonneg_usize_str(raw: &str, name: &str) -> R<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("{name} needs a whole number"));
+        return Err(format!("{name} must not be empty"));
     }
     if trimmed.starts_with('-') {
         return Err(format!("{name} must not be negative"));
@@ -2490,9 +2555,35 @@ pub fn run(args: &[String]) -> R<String> {
     let mut order = FieldOrder::Unknown;
     let mut tuned: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut index = 1usize;
     while index < args.len() {
         let arg = args[index].clone();
+        if matches!(
+            arg.as_str(),
+            "--deinterlace"
+                | "--motion"
+                | "--luma"
+                | "--chroma"
+                | "--temporal"
+                | "--tracking"
+                | "--jitter-limit"
+                | "--head-switch"
+                | "--no-chroma-align"
+                | "--hum"
+                | "--hum-harmonics"
+                | "--hiss"
+                | "--clicks"
+                | "--click-threshold"
+                | "--dc"
+                | "--workers"
+                | "--size"
+                | "--field-order"
+                | "--tune"
+        ) && !seen.insert(arg.clone())
+        {
+            return Err(format!("Duplicate option {arg}"));
+        }
         match arg.as_str() {
             "--deinterlace" => settings.picture.deinterlace =
                 DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
@@ -2603,6 +2694,9 @@ pub fn run(args: &[String]) -> R<String> {
     };
     if positional.len() > 2 {
         return Err("Use --vhs-restore INPUT OUTPUT [options]".into());
+    }
+    if input.trim().is_empty() || output.trim().is_empty() {
+        return Err("The restoration source and output paths must not be empty".into());
     }
     let container_kind = validate_restore_output_path(output)?;
     let (mut tape, mut media) = load_media_for_restore(input, size, order)?;
@@ -2737,9 +2831,10 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
     }
     let read_opt_path = |name: &str| -> R<Option<String>> {
         match obj.get(name) {
-            None | Some(Value::Null) => Ok(None),
+            None => Ok(None),
+            Some(Value::Null) => Err(format!("{name} must not be null")),
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-            Some(Value::String(_)) => Ok(None),
+            Some(Value::String(_)) => Err(format!("{name} must not be empty")),
             Some(_) => Err(format!("The restoration {name} must be a path string")),
         }
     };
@@ -2762,167 +2857,192 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
     let mut tuned: Option<String> = None;
 
     if let Some(value) = obj.get("size") {
-        if !value.is_null() {
-            let text = value.as_str().ok_or("size needs WIDTHxHEIGHT")?;
-            if !text.trim().is_empty() {
-                let (w, h) = text
-                    .split_once('x')
-                    .ok_or_else(|| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-                let w: usize = w
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-                let h: usize = h
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-                if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
-                    return Err("Tape pictures use even 4:2:0 geometry".into());
-                }
-                size = Some((w, h));
-            }
+        if value.is_null() {
+            return Err("size must not be null".into());
         }
+        let text = value.as_str().ok_or("size needs WIDTHxHEIGHT")?;
+        if text.trim().is_empty() {
+            return Err("size must not be empty".into());
+        }
+        let (w, h) = text
+            .split_once('x')
+            .ok_or_else(|| format!("size needs WIDTHxHEIGHT, got {text}"))?;
+        let w: usize = w
+            .trim()
+            .parse()
+            .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
+        let h: usize = h
+            .trim()
+            .parse()
+            .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
+        if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+            return Err("Tape pictures use even 4:2:0 geometry".into());
+        }
+        size = Some((w, h));
     }
     if let Some(value) = obj.get("field_order") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or("field_order must be auto, frames, top_field_first or bottom_field_first")?;
-            if !text.trim().is_empty() {
-                order = FieldOrder::parse(text)?;
-            }
+        if value.is_null() {
+            return Err("field_order must not be null".into());
         }
+        let text = value
+            .as_str()
+            .ok_or("field_order must be auto, frames, top_field_first or bottom_field_first")?;
+        if text.trim().is_empty() {
+            return Err("field_order must not be empty".into());
+        }
+        order = FieldOrder::parse(text)?;
     }
     if let Some(value) = obj.get("deinterlace") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or("deinterlace must be none, bob, blend or adaptive")?;
-            if !text.trim().is_empty() {
-                settings.picture.deinterlace = DeinterlaceMode::parse(text)?;
-            }
+        if value.is_null() {
+            return Err("deinterlace must not be null".into());
         }
+        let text = value
+            .as_str()
+            .ok_or("deinterlace must be none, bob, blend or adaptive")?;
+        if text.trim().is_empty() {
+            return Err("deinterlace must not be empty".into());
+        }
+        settings.picture.deinterlace = DeinterlaceMode::parse(text)?;
     }
     if let Some(value) = obj.get("motion") {
-        if !value.is_null() {
-            settings.picture.motion_threshold = parse_json_f64(value, "motion")?;
+        if value.is_null() {
+            return Err("motion must not be null".into());
         }
+        settings.picture.motion_threshold = parse_json_f64(value, "motion")?;
     }
     if let Some(value) = obj.get("luma") {
-        if !value.is_null() {
-            settings.picture.luma_denoise = parse_json_unit_f64(value, "luma")?;
+        if value.is_null() {
+            return Err("luma must not be null".into());
         }
+        settings.picture.luma_denoise = parse_json_unit_f64(value, "luma")?;
     }
     if let Some(value) = obj.get("chroma") {
-        if !value.is_null() {
-            settings.picture.chroma_denoise = parse_json_unit_f64(value, "chroma")?;
+        if value.is_null() {
+            return Err("chroma must not be null".into());
         }
+        settings.picture.chroma_denoise = parse_json_unit_f64(value, "chroma")?;
     }
     if let Some(value) = obj.get("temporal") {
-        if !value.is_null() {
-            settings.picture.temporal_denoise = parse_json_unit_f64(value, "temporal")?;
+        if value.is_null() {
+            return Err("temporal must not be null".into());
         }
+        settings.picture.temporal_denoise = parse_json_unit_f64(value, "temporal")?;
     }
     if let Some(value) = obj.get("tracking") {
-        if !value.is_null() {
-            settings.picture.tracking = parse_json_unit_f64(value, "tracking")?;
+        if value.is_null() {
+            return Err("tracking must not be null".into());
         }
+        settings.picture.tracking = parse_json_unit_f64(value, "tracking")?;
     }
     if let Some(value) = obj.get("jitter_limit") {
-        if !value.is_null() {
-            settings.picture.jitter_limit = parse_json_usize(value, "jitter_limit")?;
+        if value.is_null() {
+            return Err("jitter_limit must not be null".into());
         }
+        settings.picture.jitter_limit = parse_json_usize(value, "jitter_limit")?;
     }
     if let Some(value) = obj.get("head_switch") {
-        if !value.is_null() {
-            match value {
-                Value::String(text) => {
-                    if !text.trim().is_empty() {
-                        settings.picture.head_switch = HeadSwitch::parse(text)?;
-                    }
+        if value.is_null() {
+            return Err("head_switch must not be null".into());
+        }
+        match value {
+            Value::String(text) => {
+                if text.trim().is_empty() {
+                    return Err("head_switch must not be empty".into());
                 }
-                Value::Number(n) => {
-                    settings.picture.head_switch = HeadSwitch::parse(&n.to_string())?;
-                }
-                _ => return Err("Use auto, off or a row count for the head switch band".into()),
+                settings.picture.head_switch = HeadSwitch::parse(text)?;
             }
+            Value::Number(n) => {
+                settings.picture.head_switch = HeadSwitch::parse(&n.to_string())?;
+            }
+            _ => return Err("Use auto, off or a row count for the head switch band".into()),
         }
     }
     if let Some(value) = obj.get("chroma_alignment") {
-        if !value.is_null() {
-            settings.picture.chroma_alignment = value
-                .as_bool()
-                .ok_or("chroma_alignment must be true or false")?;
+        if value.is_null() {
+            return Err("chroma_alignment must not be null".into());
         }
+        settings.picture.chroma_alignment = value
+            .as_bool()
+            .ok_or("chroma_alignment must be true or false")?;
     }
     if let Some(value) = obj.get("hum") {
-        if !value.is_null() {
-            let text = match value {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => return Err("hum needs auto, off or a frequency".into()),
-            };
-            if !text.trim().is_empty() {
-                match text.trim().to_ascii_lowercase().as_str() {
-                    "off" | "none" => settings.sound.hum = false,
-                    "auto" => settings.sound.hum = true,
-                    other => {
-                        settings.sound.hum = true;
-                        let freq: f64 = other.parse().map_err(|_| {
-                            format!("hum needs auto, off or a frequency, got {other}")
-                        })?;
-                        if !freq.is_finite() || freq < 0.0 {
-                            return Err(format!(
-                                "hum needs auto, off or a non-negative frequency, got {other}"
-                            ));
-                        }
-                        settings.sound.hum_frequency = freq;
-                    }
+        if value.is_null() {
+            return Err("hum must not be null".into());
+        }
+        let text = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err("hum needs auto, off or a frequency".into()),
+        };
+        if text.trim().is_empty() {
+            return Err("hum must not be empty".into());
+        }
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => settings.sound.hum = false,
+            "auto" => settings.sound.hum = true,
+            other => {
+                settings.sound.hum = true;
+                let freq: f64 = other.parse().map_err(|_| {
+                    format!("hum needs auto, off or a frequency, got {other}")
+                })?;
+                if !freq.is_finite() || freq < 0.0 {
+                    return Err(format!(
+                        "hum needs auto, off or a non-negative frequency, got {other}"
+                    ));
                 }
+                settings.sound.hum_frequency = freq;
             }
         }
     }
     if let Some(value) = obj.get("hum_harmonics") {
-        if !value.is_null() {
-            settings.sound.hum_harmonics = parse_json_usize(value, "hum_harmonics")?;
+        if value.is_null() {
+            return Err("hum_harmonics must not be null".into());
         }
+        settings.sound.hum_harmonics = parse_json_usize(value, "hum_harmonics")?;
     }
     if let Some(value) = obj.get("hiss") {
-        if !value.is_null() {
-            settings.sound.hiss = parse_json_unit_f64(value, "hiss")?;
+        if value.is_null() {
+            return Err("hiss must not be null".into());
         }
+        settings.sound.hiss = parse_json_unit_f64(value, "hiss")?;
     }
     if let Some(value) = obj.get("clicks") {
-        if !value.is_null() {
-            settings.sound.clicks = value
-                .as_bool()
-                .ok_or("clicks must be true or false")?;
+        if value.is_null() {
+            return Err("clicks must not be null".into());
         }
+        settings.sound.clicks = value
+            .as_bool()
+            .ok_or("clicks must be true or false")?;
     }
     if let Some(value) = obj.get("click_threshold") {
-        if !value.is_null() {
-            settings.sound.click_threshold = parse_json_f64(value, "click_threshold")?;
+        if value.is_null() {
+            return Err("click_threshold must not be null".into());
         }
+        settings.sound.click_threshold = parse_json_f64(value, "click_threshold")?;
     }
     if let Some(value) = obj.get("dc") {
-        if !value.is_null() {
-            settings.sound.dc_removal = value
-                .as_bool()
-                .ok_or("dc must be true or false")?;
+        if value.is_null() {
+            return Err("dc must not be null".into());
         }
+        settings.sound.dc_removal = value
+            .as_bool()
+            .ok_or("dc must be true or false")?;
     }
     if let Some(value) = obj.get("workers") {
-        if !value.is_null() {
-            settings.workers = parse_json_usize(value, "workers")?;
+        if value.is_null() {
+            return Err("workers must not be null".into());
         }
+        settings.workers = parse_json_usize(value, "workers")?;
     }
     if let Some(value) = obj.get("tune") {
-        if !value.is_null() {
-            let text = value.as_str().ok_or("tune must be a file path")?;
-            if !text.trim().is_empty() {
-                tuned = Some(text.to_owned());
-            }
+        if value.is_null() {
+            return Err("tune must not be null".into());
         }
+        let text = value.as_str().ok_or("tune must be a file path")?;
+        if text.trim().is_empty() {
+            return Err("tune must not be empty".into());
+        }
+        tuned = Some(text.to_owned());
     }
     Ok(ParsedRestoreOptions {
         source,

@@ -183,6 +183,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
+                "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
                 "shortcut" | "scene" => continue,
                 "preset" if name != "restore_presets" => continue,
                 _ => props[key] = match kind {
@@ -195,6 +198,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                     _ => json!({"type":"string"}),
                 },
+            }
+        }
+        if name == "vhs_calibration" {
+            props["delay_limit"] = json!({"type":"integer","minimum":1});
+        }
+        if name == "restore_presets" {
+            for dim_key in ["width", "height", "target"] {
+                props[dim_key] = json!({"type":"integer","minimum":1});
             }
         }
         if name == "vhs_restore" {
@@ -322,11 +333,26 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog")
+        let strict_vhs_op = matches!(
+            k,
+            "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+        );
+        if (matches!(k, "network_delivery" | "memory_budget" | "library_catalog") || strict_vhs_op)
             && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
+        }
+        if strict_vhs_op && key != "input" {
+            if d.is_null() {
+                return Err(format!("Unknown {k} field {key:?}"));
+            }
+            if v.is_null() {
+                return Err(format!("{key} must not be null"));
+            }
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("{key} must not be empty"));
+            }
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let ok = match d["type"].as_str() {
@@ -334,8 +360,9 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
+                if let Some(min) = d.get("minimum").and_then(V::as_i64) {
+                    v.as_i64().is_some_and(|n| n >= min)
+                        || (min >= 0 && v.as_u64().is_some_and(|n| n >= min as u64))
                 } else {
                     v.is_i64() || v.is_u64()
                 }
@@ -492,7 +519,13 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 && (tool["inputSchema"]["additionalProperties"] == true
                     || matches!(
                         method,
-                        "network_delivery" | "memory_budget" | "library_catalog"
+                        "network_delivery"
+                            | "memory_budget"
+                            | "library_catalog"
+                            | "vhs_calibration"
+                            | "vhs_restore"
+                            | "legacy_intake"
+                            | "restore_presets"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
