@@ -2887,7 +2887,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "scene_collections",
-        "Scene collections and profiles (list, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_export, profiles_import, profiles_apply)",
+        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
         r#"{}"#,
     ),
     (
@@ -3762,6 +3762,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.server", "Stream ingest URL", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("output.directory", "Recording output folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),

@@ -693,6 +693,13 @@ struct Rpc {
 
 impl Rpc {
     fn start(dir: &Path) -> (Server, Rpc) {
+        if !dir.join("settings").is_file() {
+            fs::write(
+                dir.join("settings"),
+                "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            )
+            .unwrap();
+        }
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -883,6 +890,7 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         .collect();
     for action in [
         "list",
+        "create",
         "show",
         "export",
         "import",
@@ -893,6 +901,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         "detect_missing",
         "relink",
         "profiles_list",
+        "profiles_create",
+        "profiles_duplicate",
+        "profiles_rename",
+        "profiles_delete",
         "profiles_export",
         "profiles_import",
         "profiles_apply",
@@ -908,15 +920,24 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
     for field in [
         "directory:path",
         "collection:text",
+        "name:text",
+        "new_name:text",
         "profile:text",
         "path:path",
         "format:choice:native|obs_json",
         "search_folder:path",
+        "overwrite:bool",
+        "dry_run:bool",
+        "active_collection:text",
+        "active_profile:text",
+        "export_format:choice:native|obs_json",
+        "relink_search_folder:path",
+        "replacements:list:from.path|to.path",
     ] {
         assert!(fields.contains(&field), "widget field {field} missing");
     }
     {
-        // RPC list advertises scene_collections with the same actions.
+        // RPC list advertises scene_collections with strict schema and matching actions/fields.
         let (_server, rpc) = Rpc::start(&dir);
         let tools = rpc.rpc("tools/list", json!({}));
         let tools = tools["tools"].as_array().unwrap();
@@ -924,6 +945,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             .iter()
             .find(|tool| tool["name"] == "scene_collections")
             .expect("scene_collections tool is listed");
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"], false,
+            "scene_collections MCP schema must set additionalProperties: false"
+        );
         let enum_actions: Vec<&str> = tool["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap()
@@ -933,8 +958,28 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         for action in &actions {
             assert!(enum_actions.contains(action), "RPC action {action} missing");
         }
-        assert!(tool["inputSchema"]["properties"]["format"].is_object());
-        assert!(tool["inputSchema"]["properties"]["search_folder"].is_object());
+        for prop in [
+            "directory",
+            "collection",
+            "name",
+            "new_name",
+            "profile",
+            "path",
+            "format",
+            "search_folder",
+            "overwrite",
+            "dry_run",
+            "active_collection",
+            "active_profile",
+            "export_format",
+            "relink_search_folder",
+            "replacements",
+        ] {
+            assert!(
+                tool["inputSchema"]["properties"][prop].is_object(),
+                "RPC property {prop} missing"
+            );
+        }
 
         // RPC settings_set/get persist and validate the same keys.
         let set = rpc.call(
@@ -1023,17 +1068,578 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             json!({"key": "scene_collections.active_collection"}),
         );
         assert_eq!(active["structuredContent"]["value"], "Auto Renamed");
-        // Deleting the active collection clears the active setting.
-        let deleted = rpc.call(
+        // Deleting the active / last collection is refused and preserves the file.
+        let refused_delete = rpc.call(
             "scene_collections",
             json!({"action": "delete", "collection": "Auto Renamed"}),
         );
-        assert_eq!(deleted["isError"], false, "{deleted}");
+        assert_eq!(refused_delete["isError"], true, "{refused_delete}");
+        assert!(
+            custom.join("Auto Renamed.json").is_file(),
+            "active/last collection must remain on disk"
+        );
         let active = rpc.call(
             "settings_get",
             json!({"key": "scene_collections.active_collection"}),
         );
-        assert_eq!(active["structuredContent"]["value"], "");
+        assert_eq!(active["structuredContent"]["value"], "Auto Renamed");
+
+        // Creating a second collection and switching to it allows safely archiving the first.
+        let created = rpc.call(
+            "scene_collections",
+            json!({"action": "create", "name": "Standby"}),
+        );
+        assert_eq!(created["isError"], false, "{created}");
+        let switched_standby = rpc.call(
+            "scene_collections",
+            json!({"action": "switch", "collection": "Standby"}),
+        );
+        assert_eq!(switched_standby["isError"], false, "{switched_standby}");
+        let archived = rpc.call(
+            "scene_collections",
+            json!({"action": "delete", "collection": "Auto Renamed"}),
+        );
+        assert_eq!(archived["isError"], false, "{archived}");
+        let archived_path = PathBuf::from(
+            archived["structuredContent"]["archived"]
+                .as_str()
+                .expect("archived path returned"),
+        );
+        assert!(archived_path.is_file(), "archived collection must exist at {archived_path:?}");
+        assert!(!custom.join("Auto Renamed.json").exists());
     }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn basic_ini_profile_import_export_and_apply_propagates_studio_settings() {
+    let dir = scratch("basic-ini-apply");
+    let collection_dir = dir.join("collections");
+    fs::create_dir_all(&collection_dir).unwrap();
+    let rec_dir = dir.join("recordings");
+    fs::create_dir_all(&rec_dir).unwrap();
+
+    // Real OBS basic.ini profile using OBS's real section keys and FPSType=0.
+    let ini_path = dir.join("basic.ini");
+    fs::write(
+        &ini_path,
+        format!(
+            "[General]\n\
+Name=Streaming Real\n\
+\n\
+[Video]\n\
+BaseCX=2560\n\
+BaseCY=1440\n\
+OutputCX=1920\n\
+OutputCY=1080\n\
+FPSType=0\n\
+FPSCommon=60\n\
+FPSNum=30\n\
+FPSDen=1\n\
+ScaleType=lanczos\n\
+\n\
+[Audio]\n\
+SampleRate=48000\n\
+ChannelSetup=Stereo\n\
+\n\
+[Output]\n\
+Mode=Simple\n\
+FilenameFormatting=%CCYY-%MM-%DD_%hh-%mm-%ss\n\
+\n\
+[SimpleOutput]\n\
+FilePath={}\n\
+VBitrate=6500\n\
+StreamEncoder=obs_x264\n\
+RecFormat2=mkv\n\
+Preset=veryfast\n",
+            path_text(&rec_dir)
+        ),
+    )
+    .unwrap();
+
+    scene_op(
+        &dir,
+        json!({"action": "create", "name": "Live Show", "directory": path_text(&collection_dir)}),
+    );
+    let imported = scene_op(
+        &dir,
+        json!({
+            "action": "profiles_import",
+            "path": path_text(&ini_path),
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(imported["name"], "Streaming Real");
+    assert_eq!(imported["profile"]["video"]["width"], 2560);
+    assert_eq!(imported["profile"]["video"]["height"], 1440);
+    assert_eq!(imported["profile"]["video"]["output_width"], 1920);
+    assert_eq!(imported["profile"]["video"]["output_height"], 1080);
+    assert_eq!(imported["profile"]["video"]["frame_rate_numerator"], 60);
+    assert_eq!(imported["profile"]["audio"]["sample_rate_hz"], 48000);
+    assert_eq!(imported["profile"]["audio"]["channels"], 2);
+    assert_eq!(imported["profile"]["encoder"]["video_bitrate_kbps"], 6500);
+    assert_eq!(imported["profile"]["encoder"]["rate_control"], "");
+    assert_eq!(imported["profile"]["output"]["directory"], path_text(&rec_dir));
+    assert_eq!(
+        imported["profile"]["output"]["file_name"],
+        "%CCYY-%MM-%DD_%hh-%mm-%ss"
+    );
+    assert_eq!(imported["profile"]["output"]["container"], "mkv");
+
+    // Re-exporting preserves real keys without FilePath -> RecFilePath or invented RateControl.
+    let reexport = dir.join("streaming-real.obs.json");
+    scene_op(
+        &dir,
+        json!({
+            "action": "profiles_export",
+            "profile": "Streaming Real",
+            "path": path_text(&reexport),
+            "format": "obs_json",
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&reexport).unwrap()).unwrap();
+    assert_eq!(doc["Video"]["BaseCX"], 2560);
+    assert_eq!(doc["Video"]["BaseCY"], 1440);
+    assert_eq!(doc["Video"]["OutputCX"], 1920);
+    assert_eq!(doc["Video"]["OutputCY"], 1080);
+    assert_eq!(doc["Video"]["FPSCommon"], 60);
+    assert_eq!(doc["Audio"]["ChannelSetup"], "Stereo");
+    assert_eq!(doc["SimpleOutput"]["FilePath"], path_text(&rec_dir));
+    assert!(doc["SimpleOutput"].get("RecFilePath").is_none());
+    assert!(doc["SimpleOutput"].get("RateControl").is_none());
+    assert_eq!(
+        doc["Output"]["FilenameFormatting"],
+        "%CCYY-%MM-%DD_%hh-%mm-%ss"
+    );
+
+    // Apply via MCP and confirm settings propagate into both studio.json and live studio_status.
+    let (_server, rpc) = Rpc::start(&dir);
+    let applied = rpc.call(
+        "scene_collections",
+        json!({
+            "action": "profiles_apply",
+            "collection": "Live Show",
+            "profile": "Streaming Real",
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(applied["isError"], false, "{applied}");
+    let get = |key: &str| -> Value {
+        let r = rpc.call("settings_get", json!({"key": key}));
+        assert_eq!(r["isError"], false, "{key}: {r}");
+        r["structuredContent"]["value"].clone()
+    };
+    assert_eq!(get("scene_collections.active_profile"), "Streaming Real");
+    assert_eq!(get("video.canvas_width"), 2560);
+    assert_eq!(get("video.canvas_height"), 1440);
+    assert_eq!(get("video.output_width"), 1920);
+    assert_eq!(get("video.output_height"), 1080);
+    assert_eq!(get("video.fps_num"), 60);
+    assert_eq!(get("video.fps_den"), 1);
+    assert_eq!(get("audio.sample_rate_hz"), 48000);
+    assert_eq!(get("audio.channels"), "stereo");
+    assert_eq!(get("output.video_encoder"), "h264");
+    assert_eq!(get("output.video_bitrate_kbps"), 6500);
+    assert_eq!(get("output.encoder_preset"), "fast");
+    assert_eq!(get("output.container"), "mkv");
+    assert_eq!(get("output.filename_template"), "%CCYY-%MM-%DD_%hh-%mm-%ss");
+    assert_eq!(get("output.directory"), path_text(&rec_dir));
+
+    let status = rpc.call("studio_status", json!({}));
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["capture_settings"]["fps"], 60);
+    assert_eq!(
+        status["structuredContent"]["capture_settings"]["bitrate_kbps"],
+        6500
+    );
+    assert_eq!(
+        status["structuredContent"]["capture_settings"]["codec"],
+        "h264"
+    );
+    assert_eq!(status["structuredContent"]["workspace"]["container"], "mkv");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
+    let dir = scratch("xshm-group-lut");
+    let collection_dir = dir.join("collections");
+    fs::create_dir_all(&collection_dir).unwrap();
+    let missing_lut = dir.join("missing/grade.cube");
+    let found_lut = dir.join("found/grade.cube");
+    fs::create_dir_all(found_lut.parent().unwrap()).unwrap();
+    fs::write(&found_lut, b"TITLE \"Grade\"\n").unwrap();
+
+    let obs_path = dir.join("linux-obs.json");
+    write_json(
+        &obs_path,
+        &json!({
+            "name": "Linux Studio",
+            "current_scene": "Main",
+            "current_program_scene": "Main",
+            "scene_order": [{"name": "Main"}],
+            "sources": [
+                {
+                    "id": "scene",
+                    "versioned_id": "scene",
+                    "name": "Main",
+                    "settings": {
+                        "items": [
+                            {"name": "Desktop X11", "visible": true, "pos": {"x": 0, "y": 0}},
+                            {"name": "Desktop X11 Two", "visible": true, "pos": {"x": 10, "y": 10}},
+                            {"name": "HUD Group", "visible": true, "pos": {"x": 100, "y": 50}},
+                            {"name": "Empty Group", "visible": true, "pos": {"x": 0, "y": 0}}
+                        ]
+                    },
+                    "hotkeys": {
+                        "OBSBasic.SelectScene": [{"key": "OBS_KEY_F4"}]
+                    }
+                },
+                {
+                    "id": "xshm_input",
+                    "name": "Desktop X11",
+                    "settings": {"screen": 0},
+                    "filters": [
+                        {
+                            "name": "Film LUT",
+                            "id": "clut_filter",
+                            "enabled": true,
+                            "settings": {"image_path": path_text(&missing_lut)}
+                        }
+                    ]
+                },
+                {
+                    "id": "xshm_input_v2",
+                    "name": "Desktop X11 Two",
+                    "settings": {"screen": 1}
+                },
+                {
+                    "id": "group",
+                    "name": "HUD Group",
+                    "settings": {
+                        "items": [
+                            {"name": "HUD Color", "visible": true, "pos": {"x": 12, "y": 18}}
+                        ]
+                    }
+                },
+                {
+                    "id": "group",
+                    "name": "Empty Group",
+                    "settings": {"items": []}
+                },
+                {
+                    "id": "color_source",
+                    "name": "HUD Color",
+                    "settings": {"color": 4278190080u64, "width": 400, "height": 100}
+                }
+            ]
+        }),
+    );
+
+    let imported = scene_op(
+        &dir,
+        json!({
+            "action": "import",
+            "path": path_text(&obs_path),
+            "name": "Linux Studio",
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(
+        imported["unmapped_sources"].as_array().unwrap().len(),
+        0,
+        "xshm_input, xshm_input_v2, and group must be mapped: {imported}"
+    );
+    assert_eq!(
+        imported["unassigned_sources"].as_array().unwrap().len(),
+        0,
+        "group children must not be unassigned: {imported}"
+    );
+
+    // clut_filter image_path is detected and relinked.
+    let missing = scene_op(
+        &dir,
+        json!({
+            "action": "detect_missing",
+            "collection": "Linux Studio",
+            "search_folder": path_text(found_lut.parent().unwrap()),
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(missing["count"], 1, "{missing}");
+    assert_eq!(missing["missing"][0]["field"], "filters[0].settings.image_path");
+    assert_eq!(missing["missing"][0]["candidate"], path_text(&found_lut));
+
+    let relinked = scene_op(
+        &dir,
+        json!({
+            "action": "relink",
+            "collection": "Linux Studio",
+            "search_folder": path_text(found_lut.parent().unwrap()),
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(relinked["fixed_count"], 1, "{relinked}");
+    assert_eq!(relinked["remaining_count"], 0, "{relinked}");
+
+    // Export back to OBS JSON preserves scene hotkeys and group settings.items.
+    let exported_path = dir.join("roundtrip-linux.obs.json");
+    scene_op(
+        &dir,
+        json!({
+            "action": "export",
+            "collection": "Linux Studio",
+            "path": path_text(&exported_path),
+            "format": "obs_json",
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&exported_path).unwrap()).unwrap();
+    let sources = doc["sources"].as_array().unwrap();
+    let main_scene = sources
+        .iter()
+        .find(|s| s["name"] == "Main" && s["id"] == "scene")
+        .unwrap();
+    assert_eq!(
+        main_scene["hotkeys"]["OBSBasic.SelectScene"][0]["key"],
+        "OBS_KEY_F4"
+    );
+    let hud_group = sources.iter().find(|s| s["name"] == "HUD Group").unwrap();
+    assert_eq!(hud_group["settings"]["items"][0]["name"], "HUD Color");
+    assert!(sources.iter().any(|s| s["name"] == "HUD Color"));
+
+    // Switch through MCP loads xshm_input, xshm_input_v2, group child, and empty group into Studio.
+    let (_server, rpc) = Rpc::start(&dir);
+    let switched = rpc.call(
+        "scene_collections",
+        json!({
+            "action": "switch",
+            "collection": "Linux Studio",
+            "directory": path_text(&collection_dir)
+        }),
+    );
+    assert_eq!(switched["isError"], false, "{switched}");
+    let status = rpc.call("studio_status", json!({}));
+    assert_eq!(status["isError"], false, "{status}");
+    let layers = status["structuredContent"]["scene"]["scenes"][0]["layers"]
+        .as_array()
+        .unwrap();
+    assert!(
+        layers
+            .iter()
+            .any(|l| l["name"] == "Desktop X11" && l["kind"] == "screen"),
+        "xshm_input dropped on switch: {layers:?}"
+    );
+    assert!(
+        layers
+            .iter()
+            .any(|l| l["name"] == "Desktop X11 Two" && l["kind"] == "screen"),
+        "xshm_input_v2 dropped on switch: {layers:?}"
+    );
+    assert!(
+        layers
+            .iter()
+            .any(|l| l["name"] == "HUD Color" && l["kind"] == "color"),
+        "group child dropped on switch: {layers:?}"
+    );
+    assert!(
+        layers.iter().any(|l| l["name"] == "Empty Group"),
+        "empty group dropped on switch: {layers:?}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn crud_security_validation_traversal_and_operation_defaults_guards() {
+    let dir = scratch("security-crud");
+    let collection_dir = dir.join("collections");
+    fs::create_dir_all(&collection_dir).unwrap();
+    let dir_str = path_text(&collection_dir);
+
+    // 1. Blank collection create + full profile CRUD lifecycle on CLI & MCP.
+    let created = scene_op(
+        &dir,
+        json!({"action": "create", "name": "Starter", "directory": dir_str}),
+    );
+    assert_eq!(created["name"], "Starter");
+    assert_eq!(created["scenes"], 1);
+
+    let prof_created = scene_op(
+        &dir,
+        json!({"action": "profiles_create", "profile": "Base Profile", "directory": dir_str}),
+    );
+    assert_eq!(prof_created["name"], "Base Profile");
+    let prof_dup = scene_op(
+        &dir,
+        json!({
+            "action": "profiles_duplicate",
+            "profile": "Base Profile",
+            "new_name": "Base Copy",
+            "directory": dir_str
+        }),
+    );
+    assert_eq!(prof_dup["name"], "Base Copy");
+    let prof_ren = scene_op(
+        &dir,
+        json!({
+            "action": "profiles_rename",
+            "profile": "Base Copy",
+            "new_name": "Base Renamed",
+            "directory": dir_str
+        }),
+    );
+    assert_eq!(prof_ren["name"], "Base Renamed");
+
+    // Apply "Base Profile", verify active profile cannot be deleted, while non-active is archived.
+    scene_op(
+        &dir,
+        json!({
+            "action": "profiles_apply",
+            "collection": "Starter",
+            "profile": "Base Profile",
+            "directory": dir_str
+        }),
+    );
+    let active_del_err = scene_error(
+        &dir,
+        json!({"action": "profiles_delete", "profile": "Base Profile", "directory": dir_str}),
+    );
+    assert!(active_del_err.contains("active profile"), "{active_del_err}");
+
+    let prof_del = scene_op(
+        &dir,
+        json!({"action": "profiles_delete", "profile": "Base Renamed", "directory": dir_str}),
+    );
+    assert_eq!(prof_del["removed"], true);
+    let prof_arch = PathBuf::from(prof_del["archived"].as_str().unwrap());
+    assert!(prof_arch.is_file());
+
+    // 2. Export path traversal refused on CLI and writes nothing outside target directory.
+    let escape_target = dir.parent().unwrap().join("evil_export.json");
+    let _ = fs::remove_file(&escape_target);
+    for bad_export in [
+        "../../evil_export.json",
+        "sub/../../evil_export.json",
+        "..\\..\\evil_export.json",
+    ] {
+        let err = scene_error(
+            &dir,
+            json!({
+                "action": "export",
+                "collection": "Starter",
+                "path": bad_export,
+                "directory": dir_str
+            }),
+        );
+        assert!(err.contains(".."), "expected traversal refusal for {bad_export}: {err}");
+        let prof_err = scene_error(
+            &dir,
+            json!({
+                "action": "profiles_export",
+                "profile": "Base Profile",
+                "path": bad_export,
+                "directory": dir_str
+            }),
+        );
+        assert!(prof_err.contains(".."), "{prof_err}");
+    }
+    assert!(!escape_target.exists());
+    assert!(!Path::new("/tmp/evil_export.json").exists());
+
+    // 3. Unsafe traversal/absolute names refused instead of sanitized and stored.
+    for bad_name in ["../escape", "/tmp/evil", "sub/dir", "..\\escape"] {
+        assert!(
+            !scene_error(
+                &dir,
+                json!({"action": "create", "name": bad_name, "directory": dir_str})
+            )
+            .is_empty()
+        );
+        assert!(
+            !scene_error(
+                &dir,
+                json!({"action": "profiles_create", "profile": bad_name, "directory": dir_str})
+            )
+            .is_empty()
+        );
+    }
+
+    // 4. Invalid directory, null/empty action, and cross-action extraneous fields refused on CLI & MCP.
+    for bad_req in [
+        json!({"action": "list", "directory": null}),
+        json!({"action": "list", "directory": ""}),
+        json!({"action": "list", "directory": "   "}),
+        json!({"action": "list", "directory": 123}),
+        json!({"action": null, "directory": dir_str}),
+        json!({"action": "", "directory": dir_str}),
+        json!({"action": "   ", "directory": dir_str}),
+        json!({"action": "show", "collection": "Starter", "overwrite": true, "directory": dir_str}),
+        json!({"action": "list", "path": path_text(&dir.join("x.json")), "directory": dir_str}),
+    ] {
+        let err = scene_error(&dir, bad_req.clone());
+        assert!(!err.is_empty(), "CLI must refuse {bad_req}");
+    }
+
+    // 5. Saved scene_collections defaults validated on BOTH CLI --settings-set and MCP settings_set.
+    let studio_json = dir.join("studio.json");
+    let before_studio = fs::read_to_string(&studio_json).unwrap();
+    for bad_default in [
+        r#"{"bogus":1}"#,
+        r#"{"overwrite":"yes"}"#,
+        r#"{"directory":5}"#,
+        r#"{"format":"xml"}"#,
+        "{broken",
+    ] {
+        let err = cli_error(&dir, &["--settings-set", &format!("scene_collections={bad_default}")]);
+        assert!(!err.is_empty(), "CLI must refuse default {bad_default}");
+        assert_eq!(
+            fs::read_to_string(&studio_json).unwrap(),
+            before_studio,
+            "studio.json mutated after CLI rejected {bad_default}"
+        );
+    }
+
+    let (_server, rpc) = Rpc::start(&dir);
+    for bad_default in [
+        r#"{"bogus":1}"#,
+        r#"{"overwrite":"yes"}"#,
+        r#"{"directory":5}"#,
+        r#"{"format":"xml"}"#,
+    ] {
+        let resp = rpc.call(
+            "settings_set",
+            json!({"key": "scene_collections", "value": bad_default}),
+        );
+        assert_eq!(resp["isError"], true, "MCP must refuse default {bad_default}: {resp}");
+        assert_eq!(
+            fs::read_to_string(&studio_json).unwrap(),
+            before_studio,
+            "studio.json mutated after MCP rejected {bad_default}"
+        );
+    }
+    // Check MCP direct, wrapped object, and wrapped string forms all refuse invalid directory/action/cross-action.
+    for bad_mcp in [
+        json!({"action": "list", "directory": null}),
+        json!({"action": "list", "directory": ""}),
+        json!({"action": "list", "directory": "   "}),
+        json!({"action": "list", "directory": 9}),
+        json!({"input": {"action": "list", "directory": null}}),
+        json!({"input": {"action": "list", "directory": "   "}}),
+        json!({"input": r#"{"action":"list","directory":""}"#}),
+        json!({"action": null}),
+        json!({"action": ""}),
+        json!({"input": {"action": null}}),
+        json!({"input": r#"{"action":""}"#}),
+        json!({"action": "show", "collection": "Starter", "overwrite": true, "directory": dir_str}),
+        json!({"action": "list", "path": "/tmp/x.json", "directory": dir_str}),
+        json!({"action": "export", "collection": "Starter", "path": "../../evil_export.json", "directory": dir_str}),
+    ] {
+        let resp = rpc.call("scene_collections", bad_mcp.clone());
+        assert_eq!(resp["isError"], true, "MCP must refuse {bad_mcp}: {resp}");
+    }
+
     fs::remove_dir_all(&dir).unwrap();
 }

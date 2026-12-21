@@ -1579,6 +1579,32 @@ impl Studio {
         Ok(())
     }
 
+    /// Synchronize live studio capture/encoder settings from persisted
+    /// `studio.json` limits (for example after applying a profile or switching
+    /// to a scene collection with an active profile).
+    fn sync_studio_settings(&self) -> R<()> {
+        let mut st = self.lock();
+        let limits = st.limits.clone();
+        crate::screen_capture::settings::apply_studio(&mut st.settings, &limits)?;
+        if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
+            limits.get_with_origin("output.video_encoder")
+        {
+            if matches!(
+                origin,
+                crate::settings_registry::Origin::UserOverride
+                    | crate::settings_registry::Origin::Profile
+                    | crate::settings_registry::Origin::CliOrServeSession
+            ) {
+                st.profile.codec = if v.eq_ignore_ascii_case("auto") {
+                    "h264".to_owned()
+                } else {
+                    v
+                };
+            }
+        }
+        Ok(())
+    }
+
     fn log(&self, st: &mut StudioState, kind: &str, detail: &str) -> StudioEvent {
         let event = StudioEvent {
             seq: st.next_seq,
@@ -2021,7 +2047,14 @@ impl Studio {
                 .active_scene()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            let out_dir = home().join("captures");
+            let out_dir = st
+                .limits
+                .get_text("output.directory")
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join("captures"));
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
             settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
@@ -4323,6 +4356,7 @@ impl State {
     }
     pub(crate) fn studio_reload_scenes(&self) -> R<()> {
         self.shared.studio.refresh_settings()?;
+        self.shared.studio.sync_studio_settings()?;
         self.shared.studio.reload_scenes_from_disk()
     }
     pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
@@ -4866,6 +4900,50 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "scene_collections" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "create",
+                            "show",
+                            "export",
+                            "import",
+                            "duplicate",
+                            "rename",
+                            "delete",
+                            "switch",
+                            "detect_missing",
+                            "relink",
+                            "profiles_list",
+                            "profiles_create",
+                            "profiles_duplicate",
+                            "profiles_rename",
+                            "profiles_delete",
+                            "profiles_export",
+                            "profiles_import",
+                            "profiles_apply"
+                        ]
+                    },
+                    "directory": {"type": "string", "minLength": 1},
+                    "collection": {"type": "string", "minLength": 1},
+                    "name": {"type": "string", "minLength": 1},
+                    "new_name": {"type": "string", "minLength": 1},
+                    "profile": {"type": "string", "minLength": 1},
+                    "path": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": ["native", "obs_json"]},
+                    "search_folder": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "dry_run": {"type": "boolean"},
+                    "active_collection": {"type": "string", "minLength": 1},
+                    "active_profile": {"type": "string", "minLength": 1},
+                    "export_format": {"type": "string", "enum": ["native", "obs_json"]},
+                    "relink_search_folder": {"type": "string", "minLength": 1},
+                    "replacements": {"type": "object"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5000,7 +5078,7 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(k, "network_delivery" | "memory_budget" | "scene_collections") {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -5010,6 +5088,9 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
+                Some(V::Null) if k == "scene_collections" => {
+                    return Err("Operation input must be a JSON object or JSON text".into());
+                }
                 Some(V::Null) | None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
@@ -5062,8 +5143,18 @@ impl App for Desktop {
                 let result = crate::engine_cli::operation(k, &input)?;
                 if matches!(
                     result["action"].as_str().unwrap_or_default(),
-                    "switch" | "import" | "delete" | "rename" | "relink" | "profiles_apply"
+                    "switch"
+                        | "create"
+                        | "import"
+                        | "delete"
+                        | "rename"
+                        | "relink"
+                        | "profiles_apply"
+                        | "profiles_rename"
+                        | "profiles_delete"
                 ) {
+                    self.studio.refresh_settings()?;
+                    self.studio.sync_studio_settings()?;
                     let _ = self.studio.reload_scenes_from_disk();
                 }
                 return Ok(result);
@@ -5280,6 +5371,15 @@ impl App for Desktop {
                         crate::settings_registry::SettingValue::Text(raw_val.clone())
                     }
                 };
+                if key == "pipeline.steps" {
+                    crate::planner::pipeline_steps(Some(&raw_val))?;
+                }
+                if crate::settings_registry::OPERATIONS
+                    .iter()
+                    .any(|op| op.0 == key)
+                {
+                    crate::engine_cli::validate_operation_defaults(key, &raw_val)?;
+                }
                 if changing_encode_device
                     && !matches!(raw_val.as_str(), "cpu" | "auto")
                     && crate::settings_registry::is_valid_compute_device_id(&raw_val)
