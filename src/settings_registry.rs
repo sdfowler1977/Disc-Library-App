@@ -2960,6 +2960,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "preview_viewport",
+        "Preview viewport framing, safe-area guides, compare and transform (action inspect|transform|compare|guides, source, source_a, source_b, output, fit, zoom, pan_x, pan_y)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3037,6 +3042,58 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The preview viewport reads these five when the engine assembles an
+    // operation request, so each is a live setting rather than a frozen default.
+    entries.push(descriptor(
+        "preview_viewport.default_fit_mode",
+        "Default fit mode for preview viewport framing",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("fit".into()),
+        Rule::Choice(&["fit", "fill", "actual", "aspect"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.show_safe_guides",
+        "Draw title-safe and action-safe guides in preview output",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.split_compare_ratio",
+        "Split position for a compare output as a fraction of the width",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.5),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.zoom_step_percent",
+        "Zoom percent added or removed per zoom step",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(25),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.checkerboard_alpha",
+        "Render transparency as a checkerboard behind the framed picture",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     entries.push(descriptor(
         "studio.track_page",
         "Tracks per status page",
@@ -3754,12 +3811,14 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key.starts_with("audio.") || key.starts_with("video.") {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("preview_viewport.")
         || key == "interchange_atoms"
         || key == "timeline_edl"
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key == "keyframe_motion"
         || key == "motion_graphics"
+        || key == "preview_viewport"
     {
         "nle_color"
     } else if key.starts_with("disc.")

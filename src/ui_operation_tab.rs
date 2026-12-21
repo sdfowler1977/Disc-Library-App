@@ -1288,7 +1288,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "preview_viewport"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1692,6 +1692,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "preview_viewport" {
+                "inspect"
             } else {
                 "render"
             };
@@ -1833,6 +1835,10 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "inspect" if self.operation.kind == "preview_viewport" => "inspect",
+                "transform" if self.operation.kind == "preview_viewport" => "transform",
+                "compare" if self.operation.kind == "preview_viewport" => "compare",
+                "guides" if self.operation.kind == "preview_viewport" => "guides",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
