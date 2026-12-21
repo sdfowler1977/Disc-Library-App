@@ -853,12 +853,17 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
-            if value == "audio_restoration" {
+            if matches!(value, "audio_restoration" | "audio_loudness" | "audio_mastering") {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+                let bools: &[&str] = match value {
+                    "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
+                    "audio_loudness" => &["dialogue", "limit"],
+                    _ => &["limit", "cleanup"],
+                };
+                for &key in bools {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }

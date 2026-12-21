@@ -525,8 +525,13 @@ impl App {
         let ws_y = band_y + band_h + 4;
         let ws_h = (strip_y - ws_y - 4).max(120);
         let ws_gap = 12;
-        let cs_w = ((w - 48 - ws_gap) * 56) / 100;
-        let pad_x = 24 + cs_w + ws_gap;
+        // The workspace row carries three widgets: the Capture Studio, the
+        // audio mastering panel and the Macro Pad.
+        let ws_avail = w - 48 - 2 * ws_gap;
+        let cs_w = (ws_avail * 48) / 100;
+        let am_x = 24 + cs_w + ws_gap;
+        let am_w = (ws_avail * 26) / 100;
+        let pad_x = am_x + am_w + ws_gap;
         let pad_w = (w - 24) - pad_x;
 
         // ----- Capture Studio ------------------------------------------------
@@ -755,6 +760,141 @@ impl App {
                 cs_clip_note
             ),
             11,
+            false,
+            SOFT,
+        );
+
+        // ----- Audio Mastering -----------------------------------------------
+        // The mastering widget: a real soundtrack the user loads, the EBU R128
+        // measurement, the persisted delivery target and the mastered result.
+        let am_inner_x = am_x + 12;
+        let am_inner_w = (am_w - 24).max(120);
+        c.panel(am_x, ws_y, am_w, ws_h, 14, PANEL, LINE);
+        c.txt(
+            am_inner_x,
+            ws_y + 6,
+            (am_inner_w - 68).max(40),
+            "Audio Mastering",
+            13,
+            true,
+            WHITE,
+        );
+        self.btn(
+            c,
+            am_x + am_w - 12 - 56,
+            ws_y + 4,
+            56,
+            22,
+            "am_export",
+            "Export",
+            0,
+        );
+        let am_source_buf = self.am_source_buf.clone();
+        self.cap_field(
+            c,
+            am_inner_x,
+            ws_y + 30,
+            (am_inner_w - 72).max(60),
+            22,
+            "capedit:am_source",
+            &am_source_buf,
+            "soundtrack.wav",
+        );
+        self.btn(
+            c,
+            am_inner_x + am_inner_w - 60,
+            ws_y + 30,
+            60,
+            22,
+            "am_load",
+            "Load",
+            0,
+        );
+        let mut arr_x = am_inner_x;
+        for (arrangement, label) in [
+            ("source", "Src"),
+            ("mono", "Mono"),
+            ("stereo", "Ster"),
+            ("surround_five", "5ch"),
+            ("surround_seven", "7ch"),
+        ] {
+            let selected = self.audio_mastering.arrangement_name() == arrangement;
+            self.btn(
+                c,
+                arr_x,
+                ws_y + 56,
+                46,
+                22,
+                &format!("am_arrangement:{arrangement}"),
+                label,
+                if selected { 2 } else { 0 },
+            );
+            arr_x += 50;
+        }
+        let mut lfr_x = am_inner_x;
+        for (routing, label) in [
+            ("drop", "Drop"),
+            ("to_surround", "To surr"),
+            ("to_front", "To front"),
+        ] {
+            let selected = self.audio_mastering.low_frequency_name() == routing;
+            self.btn(
+                c,
+                lfr_x,
+                ws_y + 82,
+                62,
+                22,
+                &format!("am_low_frequency:{routing}"),
+                label,
+                if selected { 2 } else { 0 },
+            );
+            lfr_x += 66;
+        }
+        self.btn(c, lfr_x, ws_y + 82, 56, 22, "am_save", "Save", 0);
+        let am_target_buf = self.am_target_buf.clone();
+        self.cap_field(
+            c,
+            am_inner_x,
+            ws_y + 108,
+            64,
+            22,
+            "capedit:am_target",
+            &am_target_buf,
+            "-16",
+        );
+        self.btn(c, am_inner_x + 68, ws_y + 108, 36, 22, "am_target_set", "Set", 0);
+        self.btn(
+            c,
+            am_inner_x + 108,
+            ws_y + 108,
+            68,
+            22,
+            "am_measure",
+            "Measure",
+            0,
+        );
+        self.btn(
+            c,
+            am_inner_x + 180,
+            ws_y + 108,
+            60,
+            22,
+            "am_master",
+            "Master",
+            0,
+        );
+        let am_status = self
+            .audio_mastering
+            .status_lines()
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        c.txt(
+            am_inner_x,
+            ws_y + ws_h - 16,
+            am_inner_w,
+            &am_status,
+            10,
             false,
             SOFT,
         );
