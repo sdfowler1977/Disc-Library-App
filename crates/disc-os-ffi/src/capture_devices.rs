@@ -208,6 +208,33 @@ pub fn x11_root_capture_rect(rect: CaptureRect, root_w: u32, root_h: u32) -> Opt
         .map(|(clamped, _, _)| clamped)
 }
 
+/// Verify that a live framebuffer grab covered the full requested rectangle
+/// when `allow_partial_clip` is false (monitor, multi-monitor, and `"all"`
+/// captures). Refuses honestly when a virtual or negative-origin RandR
+/// monitor extends outside the live framebuffer instead of silently clipping
+/// or writing black-bar frames.
+pub fn validate_framebuffer_coverage(
+    grab: CaptureRect,
+    captured_w: usize,
+    captured_h: usize,
+    allow_partial_clip: bool,
+) -> R<()> {
+    if captured_w < 2 || captured_h < 2 {
+        return Err("The display region carries no picture".into());
+    }
+    if !allow_partial_clip {
+        let expected_w = (grab.width & !1) as usize;
+        let expected_h = (grab.height & !1) as usize;
+        if captured_w != expected_w || captured_h != expected_h {
+            return Err(format!(
+                "Capture region ({},{},{}x{}) lies outside the live framebuffer (captured {}x{})",
+                grab.x, grab.y, expected_w, expected_h, captured_w, captured_h
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Derive a stable, non-numeric display identifier (prefixed with `monitor:`)
 /// from an OS output/device name (e.g. `HDMI-0`, `\\.\DISPLAY1`). Falls back
 /// to `fallback_tag` when the name is empty or purely numeric, and appends a
