@@ -27,12 +27,13 @@
 //! rendering, no unsafe.
 
 use crate::layout_scaling::{
-    fits, fit_window, overflow, shrink_to_fit, DisplayScale, FocusItem, FocusNavigator,
-    LayoutMetrics, LayoutScaling, Region, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE,
-    MAX_DISPLAY_SCALE, MAX_LAYOUT_SCALE, MIN_DISPLAY_SCALE, MIN_LAYOUT_SCALE,
+    fits, fit_window, focus_ring, overflow, shrink_to_fit, DisplayScale, FocusItem,
+    FocusNavigator, LayoutMetrics, LayoutScaling, NavKey, NavOutcome, Region, DESIGN_HEIGHT,
+    DESIGN_WIDTH, DPI_BASELINE, MAX_DISPLAY_SCALE, MAX_LAYOUT_SCALE, MIN_DISPLAY_SCALE,
+    MIN_LAYOUT_SCALE,
 };
 use crate::memory_budget::{BudgetBinding, ResourceMode, ResidencyLedger};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -1369,8 +1370,9 @@ pub fn capture_display_scale(scaling: &LayoutScaling) -> DisplayScaleView {
 
 /// Derive the display-scale widget view from a layout scaling profile and
 /// the display report it was built from. The view refuses a profile whose
-/// display scale disagrees with the report, and reports honestly whether
-/// the report defaulted (unusable) or clamped (out of range).
+/// display scale disagrees with the report or whose layout scale disagrees
+/// with the design basis its own physical size implies, and reports honestly
+/// whether the report defaulted (unusable) or clamped (out of range).
 pub fn display_scale_from_report(
     scaling: &LayoutScaling,
     reported_dpi: f32,
@@ -1383,6 +1385,24 @@ pub fn display_scale_from_report(
                 "the profile display scale {} disagrees with the report-derived {}",
                 scaling.display.factor(),
                 expected.factor()
+            ),
+        });
+    }
+    // The layout scale has to be the scale the profile's own physical size
+    // implies over the design basis, bounded, or the view would draw metrics
+    // the window cannot carry.
+    let implied = (scaling.physical_width as f32 / DESIGN_WIDTH)
+        .min(scaling.physical_height as f32 / DESIGN_HEIGHT)
+        .clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE);
+    if (implied - scaling.scale).abs() > 1e-6 {
+        return Err(ContractError::Field {
+            field: "display".to_owned(),
+            message: format!(
+                "the profile layout scale {:.4} disagrees with the {:.4} its {}x{} size implies",
+                scaling.scale,
+                implied,
+                scaling.physical_width,
+                scaling.physical_height
             ),
         });
     }
@@ -1458,6 +1478,436 @@ pub fn fit_window_to_screen(
         screen_h,
         margin,
     )
+}
+
+// ---------------------------------------------------------------------------
+// The layout scaling operation
+// ---------------------------------------------------------------------------
+
+/// The actions the layout scaling operation understands. `profile` is the
+/// default and reports the display profile, the layout metrics and the
+/// typography ladder derived from it, and the keyboard focus order.
+///
+/// [`restore_default_scale`] and [`fit_window_to_screen`] are the two actions
+/// the display-scale widget declares; [`focus_order`] walks the declaration's
+/// focusable controls instead of deriving one profile.
+pub const LAYOUT_ACTIONS: [&str; 4] = [
+    "profile",
+    "restore_default_scale",
+    "fit_window_to_screen",
+    "focus_order",
+];
+
+/// The margin a fit leaves around the window when the request names none.
+const FIT_MARGIN: u32 = 24;
+
+/// One display report: the logical size the window occupies on a monitor and
+/// the DPI the desktop reports for that monitor.
+type DisplayReport = (u32, u32, f32);
+
+/// Read one whole-pixel count from a request, or take the default.
+fn pixels(input: &Value, field: &str, fallback: u32) -> Result<u32, String> {
+    match input.get(field) {
+        None => Ok(fallback),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+            .map(|n| n as u32)
+            .ok_or_else(|| format!("{field} must be a positive whole number of pixels")),
+    }
+}
+
+/// The layout scale the request pins, or `None` when it asks for the scale the
+/// display report derives. A pinned scale outside the supported layout range
+/// is clamped and reported as clamped rather than silently replaced.
+fn pinned_scale(input: &Value) -> Result<Option<(f32, bool)>, String> {
+    let Some(requested) = input.get("scale_preference") else {
+        return Ok(None);
+    };
+    let text = match requested.as_str() {
+        Some(text) => text.trim(),
+        None => return Err("scale_preference must be auto or a number".to_owned()),
+    };
+    if text.is_empty() || text.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let scale: f32 = text
+        .parse()
+        .map_err(|_| format!("scale_preference {text:?} is neither auto nor a number"))?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!("scale_preference {text:?} must be larger than zero"));
+    }
+    let clamped = scale < MIN_LAYOUT_SCALE || scale > MAX_LAYOUT_SCALE;
+    Ok(Some((scale.clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE), clamped)))
+}
+
+/// Read one monitor report from a request entry. A missing size or DPI takes
+/// the design basis and the DPI baseline: a report the desktop did not supply
+/// describes the shipped window, not an error.
+fn reported_display(entry: &Value) -> Result<DisplayReport, String> {
+    Ok((
+        pixels(entry, "width", DESIGN_WIDTH as u32)?,
+        pixels(entry, "height", DESIGN_HEIGHT as u32)?,
+        entry
+            .get("dpi")
+            .and_then(Value::as_f64)
+            .map(|dpi| dpi as f32)
+            .unwrap_or(DPI_BASELINE),
+    ))
+}
+
+/// The display reports the request describes. Absent, the request describes
+/// the shipped window on a monitor at the persisted DPI.
+fn displays_of(input: &Value) -> Result<Vec<DisplayReport>, String> {
+    let width = pixels(input, "window_width", DESIGN_WIDTH as u32)?;
+    let height = pixels(input, "window_height", DESIGN_HEIGHT as u32)?;
+    let dpi = input
+        .get("display_dpi")
+        .and_then(Value::as_f64)
+        .map(|dpi| dpi as f32)
+        .unwrap_or(DPI_BASELINE);
+    match input.get("displays") {
+        None | Some(Value::Null) => Ok(vec![(width, height, dpi)]),
+        Some(Value::Array(entries)) => {
+            if entries.is_empty() {
+                return Ok(vec![(width, height, dpi)]);
+            }
+            entries.iter().map(reported_display).collect()
+        }
+        Some(other) => Err(format!(
+            "displays must be an array of monitor reports, found {}",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a switch",
+                Value::Number(_) => "a number",
+                Value::String(_) => "a string",
+                Value::Array(_) => "an array",
+                Value::Object(_) => "an object",
+            }
+        )),
+    }
+}
+
+/// The spacing, control and focus metrics as a JSON object.
+fn metrics_json(metrics: &LayoutMetrics) -> Value {
+    json!({
+        "margin": metrics.margin,
+        "gutter": metrics.gutter,
+        "padding": metrics.padding,
+        "row_height": metrics.row_height,
+        "control_height": metrics.control_height,
+        "control_height_large": metrics.control_height_large,
+        "control_min_width": metrics.control_min_width,
+        "icon": metrics.icon,
+        "focus_ring": metrics.focus_ring,
+        "min_target": metrics.min_target,
+    })
+}
+
+/// The typography ladder as a JSON object, largest tier first.
+fn type_json(tiers: &[i32; 5]) -> Value {
+    json!({
+        "page_title": tiers[0],
+        "section": tiers[1],
+        "body": tiers[2],
+        "caption": tiers[3],
+        "badge": tiers[4],
+    })
+}
+
+/// One display report rendered as the widget's status surface shows it. The
+/// summary comes from the format the declaration declares, so the report and
+/// the widget cannot disagree about what the user reads.
+fn display_report(
+    index: usize,
+    width: u32,
+    height: u32,
+    dpi: f32,
+    pinned: Option<(f32, bool)>,
+) -> Result<Value, String> {
+    let profile = LayoutScaling::for_dpi(dpi, width, height);
+    let view = display_scale_from_report(&profile, dpi).map_err(|e| e.to_string())?;
+    // The layout clamp bites whenever the physical size the profile reports
+    // implies a scale outside the supported layout range, so the report says
+    // so instead of reading as exact. An in-range display profile is ready:
+    // the design basis implies exactly the scale the profile derives.
+    let implied = (profile.physical_width as f32 / DESIGN_WIDTH)
+        .min(profile.physical_height as f32 / DESIGN_HEIGHT);
+    let (scale, pin_clamped) = pinned.unwrap_or((profile.scale, false));
+    let nominal = profile.resolution.nominal_size();
+    Ok(json!({
+        "index": index,
+        "logical_width": width,
+        "logical_height": height,
+        "dpi": dpi,
+        "display_percent": view.display_percent,
+        "physical_width": view.physical_width,
+        "physical_height": view.physical_height,
+        "resolution": view.resolution_label,
+        "nominal_width": nominal.0,
+        "nominal_height": nominal.1,
+        "derived_scale": profile.scale,
+        "layout_scale": scale,
+        "pinned": pinned.is_some(),
+        "clamped": view.clamped || (implied - profile.scale).abs() > 1e-6 || pin_clamped,
+        "defaulted": view.defaulted,
+        "summary": view.summary,
+        "declared_summary": render_summary_format(SCALE_SUMMARY_FORMAT, &view),
+        "metrics": metrics_json(&profile.metrics()),
+        "type_scale": type_json(&profile.type_scale().tiers()),
+    }))
+}
+
+/// The keyboard focus report the declaration describes: the order, the
+/// control that opens with focus, a traversal that reaches every one of them,
+/// and the outcome of every key the navigator accepts. A control disabled at
+/// construction never opens with focus, and a control disabled while the panel
+/// is open releases focus and is skipped by traversal, which is what keeps a
+/// disabled control recoverable.
+fn focus_report(document: &Value) -> Value {
+    let order = focusable_control_ids(document);
+    let mut navigator = focus_order(document);
+    let opened_with = navigator.focused();
+    let mut traversal = Vec::with_capacity(navigator.count());
+    for _ in 0..navigator.count() {
+        if let NavOutcome::Focused(index) = navigator.press(NavKey::Tab) {
+            traversal.push(index);
+        }
+    }
+    // A control disabled at construction stays in the order but never opens
+    // with focus: the navigator lands on the first enabled control instead.
+    let disabled = 0;
+    let constructed = FocusNavigator::new(
+        order
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                if index == disabled {
+                    FocusItem::disabled()
+                } else {
+                    FocusItem::enabled()
+                }
+            })
+            .collect(),
+    );
+    // A control disabled while the panel is open releases focus to the next
+    // enabled control, and traversal never lands on it.
+    let mut skipping = focus_order(document);
+    skipping.set_enabled(disabled, false);
+    let mut walked = Vec::with_capacity(skipping.count());
+    for _ in 0..skipping.count() {
+        if let NavOutcome::Focused(index) = skipping.press(NavKey::Tab) {
+            walked.push(index);
+        }
+    }
+    // The order is total: every key the navigator accepts has a defined
+    // outcome. Each press runs on a fresh navigator from the opening focus.
+    let mut key_outcomes = Vec::new();
+    for (name, key) in [
+        ("tab", NavKey::Tab),
+        ("shift_tab", NavKey::ShiftTab),
+        ("left", NavKey::Left),
+        ("right", NavKey::Right),
+        ("up", NavKey::Up),
+        ("down", NavKey::Down),
+        ("home", NavKey::Home),
+        ("end", NavKey::End),
+        ("enter", NavKey::Enter),
+        ("space", NavKey::Space),
+        ("escape", NavKey::Escape),
+    ] {
+        let mut scratch = focus_order(document);
+        key_outcomes.push(json!({
+            "key": name,
+            "outcome": nav_outcome_json(&scratch.press(key)),
+        }));
+    }
+    json!({
+        "order": order,
+        "count": navigator.count(),
+        "opened_with": opened_with,
+        "has_focusable": navigator.has_focusable(),
+        "traversal": traversal,
+        "traversal_complete": traversal.len() == navigator.count(),
+        "disabled_index": disabled,
+        "disabled_stays_in_order": constructed.count() == navigator.count(),
+        "disabled_opens_with_first_enabled": constructed.focused(),
+        "disabled_focus_refused": skipping.focus_index(disabled).is_none(),
+        "disabled_skipped": !walked.contains(&disabled),
+        "key_outcomes": key_outcomes,
+    })
+}
+
+/// One key press outcome as the report renders it.
+fn nav_outcome_json(outcome: &NavOutcome) -> Value {
+    match outcome {
+        NavOutcome::Focused(index) => json!({"name": "focused", "index": index}),
+        NavOutcome::Activated(index) => json!({"name": "activated", "index": index}),
+        NavOutcome::Dismissed => json!({"name": "dismissed"}),
+        NavOutcome::Ignored => json!({"name": "ignored"}),
+    }
+}
+
+/// The fit state as the widget's fit-state readout reports it.
+fn fit_state_json(state: &FitState) -> Value {
+    match state {
+        FitState::Fits => json!({"state": "fits", "overflow_x": 0, "overflow_y": 0}),
+        FitState::Overflow { x, y } => {
+            json!({"state": "overflow", "overflow_x": x, "overflow_y": y})
+        }
+    }
+}
+
+/// The layout scaling operation: the command surface the CLI, the settings
+/// registry and the RPC bridge all drive.
+///
+/// Every display is a monitor report - the logical size the window occupies
+/// on it and the DPI the desktop reports - so one call describes a 1080p
+/// workstation, a 1440p desk, a 4K color suite, an 8K wall and a mixed-DPI
+/// desktop alike. The persisted scale preference pins the layout scale every
+/// metric derives from; `auto`, the default, lets the display report decide.
+///
+/// The declaration is loaded and checked on every call, so the reported focus
+/// order and host contract are the shipped widget's, never a copy of them.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    let action = match input.get("action").and_then(Value::as_str) {
+        None => LAYOUT_ACTIONS[0],
+        Some(name) => LAYOUT_ACTIONS
+            .iter()
+            .copied()
+            .find(|known| *known == name)
+            .ok_or_else(|| {
+                format!(
+                    "Unknown layout action {name:?}; expected one of {}",
+                    LAYOUT_ACTIONS.join(", ")
+                )
+            })?,
+    };
+    let document = load_widget(DISPLAY_SCALE_WIDGET_PATH).map_err(|e| e.to_string())?;
+    validate_widget(
+        &document,
+        DISPLAY_SCALE_WIDGET_ID,
+        &DISPLAY_SCALE_ACTIONS,
+        DISPLAY_SCALE_DATA_CONTRACT,
+    )
+    .map_err(|e| e.to_string())?;
+    validate_display_scale_host_contract(&document).map_err(|e| e.to_string())?;
+
+    let pinned = pinned_scale(input)?;
+    let focus = focus_report(&document);
+
+    let result = match action {
+        "focus_order" => json!({"focus": focus}),
+        "restore_default_scale" => {
+            let profile = restore_default_scale();
+            let view = capture_display_scale(&profile);
+            json!({
+                "restored": display_report(0, DESIGN_WIDTH as u32, DESIGN_HEIGHT as u32,
+                    DPI_BASELINE, Some((profile.scale, false)))?,
+                "summary": view.summary,
+            })
+        }
+        "fit_window_to_screen" => {
+            let reports = displays_of(input)?;
+            let margin = pixels(input, "margin", FIT_MARGIN)?;
+            let (width, height, dpi) = reports[0];
+            let profile = LayoutScaling::for_dpi(dpi, width, height);
+            // The persisted margin is authored in logical pixels, so the fit
+            // spends physical pixels on it at the profile's own scale.
+            let physical_margin = profile.px(margin as f32).max(0) as u32;
+            let screen = (
+                pixels(input, "screen_width", profile.physical_width)?,
+                pixels(input, "screen_height", profile.physical_height)?,
+            );
+            let fitted = fit_window_to_screen(&profile, screen.0, screen.1, physical_margin);
+            let available = Region {
+                x: 0,
+                y: 0,
+                width: screen.0.saturating_sub(2 * physical_margin) as i32,
+                height: screen.1.saturating_sub(2 * physical_margin) as i32,
+            };
+            let ring = focus_ring(
+                Region {
+                    x: physical_margin as i32,
+                    y: physical_margin as i32,
+                    width: fitted.0 as i32,
+                    height: fitted.1 as i32,
+                },
+                &profile.metrics(),
+            );
+            let screen_region = Region {
+                x: 0,
+                y: 0,
+                width: screen.0 as i32,
+                height: screen.1 as i32,
+            };
+            json!({
+                "fitted": {
+                    "logical_width": width,
+                    "logical_height": height,
+                    "physical_width": profile.physical_width,
+                    "physical_height": profile.physical_height,
+                    "screen_width": screen.0,
+                    "screen_height": screen.1,
+                    "margin": physical_margin,
+                    "width": fitted.0,
+                    "height": fitted.1,
+                    "shrink": container_shrink(
+                        profile.physical_width as f32,
+                        profile.physical_height as f32,
+                        available,
+                    ),
+                    "container": fit_state_json(&container_fit(
+                        profile.physical_width as f32,
+                        profile.physical_height as f32,
+                        available,
+                    )),
+                    "focus_ring": {
+                        "x": ring.x,
+                        "y": ring.y,
+                        "width": ring.width,
+                        "height": ring.height,
+                    },
+                    "focus_ring_inside_screen": screen_region.contains(ring.x, ring.y)
+                        && screen_region.contains(
+                            ring.x + ring.width - 1,
+                            ring.y + ring.height - 1,
+                        ),
+                },
+            })
+        }
+        _ => {
+            let reports = displays_of(input)?;
+            let mut displays = Vec::with_capacity(reports.len());
+            for (index, (width, height, dpi)) in reports.iter().copied().enumerate() {
+                displays.push(display_report(index, width, height, dpi, pinned)?);
+            }
+            json!({
+                "displays": displays,
+                "scale_preference": {
+                    "requested": input
+                        .get("scale_preference")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto"),
+                    "automatic": pinned.is_none(),
+                },
+            })
+        }
+    };
+
+    let mut report = serde_json::Map::new();
+    report.insert("operation".to_owned(), json!("layout_scaling"));
+    report.insert("action".to_owned(), json!(action));
+    report.insert("widget".to_owned(), json!(DISPLAY_SCALE_WIDGET_ID));
+    report.insert(
+        "data_contract".to_owned(),
+        json!(DISPLAY_SCALE_DATA_CONTRACT),
+    );
+    report.insert("focus".to_owned(), focus);
+    if let Value::Object(action_result) = result {
+        report.extend(action_result);
+    }
+    Ok(Value::Object(report))
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ mod dazzle_queue_widgets;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
-#[allow(dead_code)] mod layout_scaling;
+mod layout_scaling;
 mod library;
 #[allow(dead_code)] mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
@@ -49,7 +49,15 @@ mod series;
 mod subtitles_chapters;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
-#[allow(dead_code)] mod dazzle_scaling_widgets;
+// The display-scale bindings are reached from the product by the
+// layout_scaling operation. The memory-budget bindings in the same module
+// wait on the memory_budget operation, which an unmerged sibling lane owns;
+// the allowance is scoped to that family and the shipped surface stays
+// checked. orphan-needs-wiring: src/settings_registry.rs OPERATIONS - a
+// "memory_budget" operation consumes dazzle_scaling_widgets::
+// {capture_memory_budget, select_memory_mode, load_module, release_module}.
+#[allow(dead_code)]
+mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)] mod dazzle_studio_widgets;
 #[allow(dead_code)]

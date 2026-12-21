@@ -157,8 +157,7 @@ impl LayoutScaling {
     /// same layout scale on every monitor class.
     pub fn for_window(logical_width: u32, logical_height: u32, display: DisplayScale) -> Self {
         let f = display.factor().clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
-        let w = (logical_width as f32 * f).round().max(1.0) as u32;
-        let h = (logical_height as f32 * f).round().max(1.0) as u32;
+        let (w, h) = Self::window_size(logical_width, logical_height, DisplayScale(f));
         let mut profile = Self::from_client(w, h);
         profile.display = DisplayScale(f);
         profile
