@@ -123,7 +123,17 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
-    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
+    // The DVD navigation command and the two high dynamic range engine
+    // commands carry their inputs as positional arguments; a JSON object in
+    // their place is the operation form and goes to the engine the bridge
+    // answers with. Every other operation is only ever called with JSON.
+    let operation_form = |name: &str| match name {
+        "dvd_nav" | "hdr_dynamic_meta" | "hdr_gainmap" => a
+            .get(2)
+            .is_some_and(|arg| arg.trim_start().starts_with('{')),
+        _ => true,
+    };
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| operation_form(name)) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
@@ -144,7 +154,8 @@ pub fn cli(a: &[String]) -> R<String> {
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
-            | "network_delivery" | "memory_budget") {
+            | "network_delivery" | "memory_budget"
+            | "hdr_tone_map" | "hdr_gainmap" | "hdr_dynamic_meta") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

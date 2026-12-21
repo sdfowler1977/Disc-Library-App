@@ -218,9 +218,10 @@ impl SettingValue {
                 }),
             ValueType::Float => value
                 .as_f64()
+                .filter(|v| v.is_finite())
                 .map(SettingValue::Float)
                 .ok_or_else(|| RegistryError::Malformed {
-                    reason: "a number was expected".into(),
+                    reason: "a finite number was expected".into(),
                 }),
             ValueType::Text => value
                 .as_str()
@@ -543,8 +544,8 @@ impl Rule {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
-                SettingValue::Float(v) if *v <= 0.0 => {
-                    Err("the value must be larger than zero".to_owned())
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 => {
+                    Err("the value must be a finite number larger than zero".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -561,8 +562,8 @@ impl Rule {
                 SettingValue::Int(v) if *v < 0 => {
                     Err("the value must not be below zero".to_owned())
                 }
-                SettingValue::Float(v) if *v < 0.0 => {
-                    Err("the value must not be below zero".to_owned())
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 => {
+                    Err("the value must be a finite number at least zero".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -593,14 +594,14 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::Fraction => match value {
-                SettingValue::Float(v) if *v < 0.0 || *v > 1.0 => {
-                    Err("the fraction must be between zero and one".to_owned())
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 1.0 => {
+                    Err("the fraction must be a finite number between zero and one".to_owned())
                 }
                 _ => Ok(()),
             },
             Rule::SoundLevel => match value {
-                SettingValue::Float(v) if *v > 0.0 => {
-                    Err("the level must not be above full scale".to_owned())
+                SettingValue::Float(v) if !v.is_finite() || *v > 0.0 => {
+                    Err("the level must be a finite number not above full scale".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -2877,8 +2878,10 @@ pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, Str
         ValueType::Float => text
             .trim()
             .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
             .map(SettingValue::Float)
-            .map_err(|_| "the value must be a number".to_owned()),
+            .ok_or_else(|| "the value must be a finite number".to_owned()),
         ValueType::Text => Ok(SettingValue::Text(text.to_owned())),
     }
 }
@@ -3217,6 +3220,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "hdr_tone_map",
+        "HDR tone map (bring an HDR picture down to the range of a display)",
+        r#"{}"#,
+    ),
+    (
+        "hdr_gainmap",
+        "HDR gain map (build the map of a picture and expand it)",
+        r#"{}"#,
+    ),
+    (
+        "hdr_dynamic_meta",
+        "HDR dynamic metadata (measure the light every picture of a source carries)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3379,6 +3397,89 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Bytes,
             SettingValue::Int(value),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The high dynamic range colour surface: tone mapping, gain maps, and
+    // dynamic metadata analysis read their peaks and controls from here so a
+    // saved setting outranks the built-in default of an operation call.
+    for (key, label, value, unit, rule) in [
+        (
+            "hdr.tone_map.source_peak_nits",
+            "Source peak light of the tone map in candelas per square metre",
+            1000.0,
+            Unit::Nits,
+            Rule::Positive,
+        ),
+        (
+            "hdr.tone_map.target_peak_nits",
+            "Display peak light of the tone map in candelas per square metre",
+            100.0,
+            Unit::Nits,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.source_peak_nits",
+            "Source peak light of the gain map in candelas per square metre",
+            100.0,
+            Unit::Nits,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.target_peak_nits",
+            "Target peak light of the gain map in candelas per square metre",
+            1000.0,
+            Unit::Nits,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.intensity",
+            "Intensity the gain map gives to the picture",
+            1.0,
+            Unit::None,
+            Rule::Fraction,
+        ),
+        (
+            "hdr.dynamic_meta.display_peak_nits",
+            "Display peak light of the dynamic metadata in candelas per square metre",
+            1000.0,
+            Unit::Nits,
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            unit,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "hdr.tone_map.gamut",
+            "Colour gamut the HDR source carries",
+            "wide",
+            Rule::Choice(&["standard", "wide"]),
+        ),
+        (
+            "hdr.tone_map.transfer",
+            "Transfer function the HDR source carries",
+            "auto",
+            Rule::Choice(&["auto", "pq", "hlg", "sdr"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(value.to_owned()),
+            rule,
             BOTH_MODES,
             1,
         ));
@@ -4064,6 +4165,10 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key.starts_with("audio.") || key.starts_with("video.") {
         "audio_video"
     } else if key.starts_with("nle.")
+        || key.starts_with("hdr.")
+        || key == "hdr_tone_map"
+        || key == "hdr_gainmap"
+        || key == "hdr_dynamic_meta"
         || key == "interchange_atoms"
         || key == "timeline_edl"
         || key == "proxy_smartrender"

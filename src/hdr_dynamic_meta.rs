@@ -568,7 +568,7 @@ fn curve_light(peak: f32, display_peak: f32, light: f32) -> f32 {
 /// light brought down smoothly, with the peak of the frame landing on the
 /// peak of the display.
 pub fn build_dynamic_meta(scene: &SceneLight, display_peak: f32) -> R<DynamicMetaPayload> {
-    if !(display_peak > 0.0) {
+    if !display_peak.is_finite() || !(display_peak > 0.0) {
         return Err("the display peak must be positive".to_string());
     }
     let mut levels: Vec<f32> = vec![0.0];
