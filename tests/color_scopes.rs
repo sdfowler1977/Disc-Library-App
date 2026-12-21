@@ -16,9 +16,10 @@ mod color_scopes;
 
 use color_scopes::{
     CubeLut, CurvePoint, Frame, Grade, GradingPipeline, Hsl, HslRange, Key, KeyCorrection, Keyer,
-    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK,
-    RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
+    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, EIGHT_BIT_LEVELS, LEVELS,
+    LUMA_WEIGHTS, PEAK, RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
 };
+use serde_json::json;
 
 /// The width of one bar of the test picture, in columns.
 const BAR_WIDTH: usize = 4;
@@ -259,7 +260,10 @@ fn empty_pipeline_leaves_the_picture_alone() {
 
     // A solid picture is a picture too, and the empty pipeline leaves a
     // picture that carries one value in every sample alone as well.
-    let solid = Frame::solid(16, 8, 0x8000).expect("a picture");
+    let mut solid = Frame::new(16, 8).expect("a picture");
+    for plane in [&mut solid.red, &mut solid.green, &mut solid.blue] {
+        plane.iter_mut().for_each(|sample| *sample = 0x8000);
+    }
     let graded = GradingPipeline::neutral()
         .apply(&solid, 4)
         .expect("the pipeline runs");
@@ -981,12 +985,8 @@ LUT_3D_SIZE 2\n\
 /// A table is read from the file it is held in.
 #[test]
 fn a_table_is_read_from_its_file() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("color-scopes-scratch")
-        .join("a-table.cube");
-    std::fs::create_dir_all(path.parent().expect("a directory"))
-        .expect("the scratch directory is made");
+    let dir = ScratchDir::new("a-table");
+    let path = dir.path().join("a-table.cube");
     std::fs::write(
         &path,
         "TITLE \"from a file\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n\
@@ -999,8 +999,6 @@ fn a_table_is_read_from_its_file() {
     assert_eq!(table.size, 2);
     assert_eq!(table.samples.len(), 8);
     assert!(CubeLut::read(&path.join("nothing.cube")).is_err(), "a missing file");
-
-    let _ = std::fs::remove_file(&path);
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,4 +1413,384 @@ fn a_pipeline_reports_the_stage_that_is_not_sound() {
         .apply(&frame, 1)
         .expect_err("an inverting midtone wheel is refused");
     assert!(error.contains("invert"), "the refusal says why: {error}");
+}
+
+// ---------------------------------------------------------------------------
+// The operation the product exposes
+// ---------------------------------------------------------------------------
+
+/// A unique per-test temporary directory cleaned up automatically on drop.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "disc-library-color-scopes-{name}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("the scratch directory is made");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The text of a path, which every request carries as text.
+fn text(path: &std::path::Path) -> &str {
+    path.to_str().expect("a path that is text")
+}
+
+/// Writes a picture to a file in the plain sample format the operation reads.
+fn write_plain_picture(path: &std::path::Path, frame: &Frame) {
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut bytes =
+        format!("P6\n{} {}\n{}\n", frame.width, frame.height, EIGHT_BIT_LEVELS - 1).into_bytes();
+    for index in 0..red.len() {
+        bytes.push(red[index]);
+        bytes.push(green[index]);
+        bytes.push(blue[index]);
+    }
+    std::fs::write(path, bytes).expect("the picture is written");
+}
+
+/// Reads a picture written in the plain sample format back, holding its
+/// geometry and its samples.
+///
+/// The reading is done here rather than through the module, so a check that
+/// agrees with the picture agrees with the file on the disk and not with the
+/// code that wrote it.
+fn read_plain_picture(path: &std::path::Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let bytes = std::fs::read(path).expect("the picture is read");
+    assert!(
+        bytes.starts_with(b"P6\n"),
+        "the picture at {} carries the plain sample magic",
+        path.display()
+    );
+    let mut at = 3;
+    let mut numbers = Vec::with_capacity(3);
+    while numbers.len() < 3 {
+        while bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        numbers.push(
+            std::str::from_utf8(&bytes[start..at])
+                .expect("the header is text")
+                .parse::<usize>()
+                .expect("the header carries numbers"),
+        );
+    }
+    at += 1;
+    let (width, height) = (numbers[0], numbers[1]);
+    let mut samples = Vec::with_capacity(width * height);
+    for index in 0..width * height {
+        samples.push([
+            bytes[at + index * 3],
+            bytes[at + index * 3 + 1],
+            bytes[at + index * 3 + 2],
+        ]);
+    }
+    assert_eq!(
+        bytes.len() - at,
+        width * height * 3,
+        "the picture holds room for every sample it names"
+    );
+    (width, height, samples)
+}
+
+/// The operation measures the scopes a request names and no others, and its
+/// answer carries the numbers the standard's bars produce.
+#[test]
+fn the_operation_measures_the_scopes_a_request_names() {
+    let directory = ScratchDir::new("operation-measure");
+    let source = directory.path().join("bars.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "measure",
+        "source": text(&source),
+        "scopes": "parade",
+        "workers": 2,
+    }))
+    .expect("the measurement runs");
+
+    assert_eq!(answer["action"], "measure", "the answer names what ran");
+    assert_eq!(answer["source"], text(&source));
+    assert_eq!(answer["width"], frame.width as u64);
+    assert_eq!(answer["height"], frame.height as u64);
+    assert_eq!(answer["frames"], 1);
+    assert_eq!(answer["workers"], 2, "the receipt names the workers it used");
+
+    let scopes = answer["scopes"].as_object().expect("the scopes are an object");
+    assert_eq!(
+        scopes.len(),
+        1,
+        "a scope the request does not name is not measured"
+    );
+    assert!(scopes.contains_key("parade"), "the named scope is measured");
+
+    let statistics = &answer["scopes"]["parade"]["red"]["statistics"];
+    let count = frame.width * frame.height;
+    assert_eq!(statistics["count"], count as u64, "the count of the red");
+    assert_eq!(statistics["low"], 0, "the low of the red");
+    assert_eq!(statistics["high"], PEAK as u64, "the high of the red");
+
+    // The mean is the total of every red sample over the number of samples,
+    // read here off the bars themselves.
+    let total: u64 = bars().iter().map(|bar| bar[0] as u64).sum();
+    let expected = total as f64 * BAR_SAMPLES as f64 / count as f64;
+    let mean = statistics["mean"].as_f64().expect("the mean is a number");
+    assert!(
+        (mean - expected).abs() < 1e-9,
+        "the mean of the red reads as {mean} rather than {expected}"
+    );
+}
+
+/// The operation grades a picture and writes the result, and a grading the
+/// request does not name carries the picture across unchanged.
+#[test]
+fn the_operation_writes_the_picture_the_grading_makes() {
+    let directory = ScratchDir::new("operation-grade");
+    let source = directory.path().join("bars.ppm");
+    let plain = directory.path().join("plain.ppm");
+    let lifted = directory.path().join("lifted.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&plain),
+    }))
+    .expect("the grading runs");
+    assert_eq!(answer["action"], "grade", "the answer names what ran");
+    assert_eq!(answer["output"], text(&plain));
+    assert_eq!(answer["frames"], 1);
+
+    let (width, height, carried) = read_plain_picture(&plain);
+    assert_eq!(
+        (width, height),
+        (frame.width, frame.height),
+        "the geometry is held"
+    );
+    let (_, _, untouched) = read_plain_picture(&source);
+    assert_eq!(
+        carried, untouched,
+        "a grading the request does not name leaves the picture alone"
+    );
+
+    // The shadow wheel lifts the black bar by the amount the wheel publishes
+    // and leaves the white bar where it is, because its control is worth
+    // nothing at white.
+    color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&lifted),
+        "shadow_red": 0.25,
+    }))
+    .expect("the grading runs");
+    let (_, _, graded) = read_plain_picture(&lifted);
+
+    let lifted_sample = (0.25 * PEAK as f64).round();
+    let expected = (lifted_sample / PEAK as f64 * (EIGHT_BIT_LEVELS - 1) as f64).round() as u8;
+    assert_eq!(
+        graded[0],
+        [expected, 0, 0],
+        "the black bar carries the lift in the channel it was asked for"
+    );
+    let white = (BAR_COUNT - 1) * BAR_WIDTH;
+    assert_eq!(
+        graded[white],
+        [(EIGHT_BIT_LEVELS - 1) as u8; 3],
+        "the white bar did not move"
+    );
+}
+
+/// The operation bakes a grading into a cube table, and the table it writes
+/// carries the grading at every node of the grid.
+#[test]
+fn the_operation_bakes_a_table_that_carries_the_grading() {
+    let directory = ScratchDir::new("operation-lut");
+    let table_path = directory.path().join("neutral.cube");
+
+    let answer = color_scopes::operation(&json!({
+        "action": "export_lut",
+        "output": text(&table_path),
+        "lut_edge": 2,
+    }))
+    .expect("the table is baked");
+    assert_eq!(answer["action"], "export_lut", "the answer names what ran");
+    assert_eq!(answer["output"], text(&table_path));
+    assert_eq!(answer["lut_edge"], 2);
+    assert_eq!(answer["samples"], 8);
+
+    let table = CubeLut::read(&table_path).expect("the table is read back");
+    assert_eq!(table.size, 2, "the table carries the edge it was asked for");
+    assert_eq!(table.samples.len(), 8);
+
+    // A grading the request does not name bakes to the identity, so the node
+    // at a place of the grid holds that place. The grid is held red index
+    // fastest, which is the order read here off the index itself.
+    for (index, sample) in table.samples.iter().enumerate() {
+        let expected = [
+            (index % 2) as f64,
+            ((index / 2) % 2) as f64,
+            (index / 4) as f64,
+        ];
+        for (place, held) in sample.iter().zip(expected) {
+            assert!(
+                (place - held).abs() < 1e-9,
+                "the node at {index} holds {place} rather than {held}"
+            );
+        }
+    }
+}
+
+/// The operation refuses unknown fields, cross-action fields, nulls, blanks,
+/// wrong types, and invalid saved defaults.
+#[test]
+fn the_operation_refuses_a_field_it_does_not_read() {
+    assert_eq!(color_scopes::ACTIONS, ["measure", "grade", "export_lut"]);
+    assert!(color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"scopes"));
+    assert!(!color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"output"));
+    assert!(color_scopes::allowed_fields_for_action("grade")
+        .unwrap()
+        .contains(&"lut_intensity"));
+    assert!(!color_scopes::allowed_fields_for_action("grade")
+        .unwrap()
+        .contains(&"lut_edge"));
+    assert!(color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"lut_edge"));
+    assert!(!color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"source"));
+    assert!(color_scopes::allowed_fields_for_action("shade").is_err());
+
+    let error = color_scopes::operation(&json!({"action": "measure", "colur": "red"}))
+        .expect_err("a mistyped field is refused");
+    assert!(
+        error.contains("colur"),
+        "the refusal names the field it read: {error}"
+    );
+
+    let error = color_scopes::operation(&json!({"action": "shade"}))
+        .expect_err("an action the operation does not answer is refused");
+    assert!(
+        error.contains("shade"),
+        "the refusal names the action it read: {error}"
+    );
+
+    // Cross-action fields are strictly rejected.
+    for bad in [
+        json!({"action": "measure", "source": "a.ppm", "output": "b.ppm"}),
+        json!({"action": "measure", "source": "a.ppm", "shadow_red": 0.1}),
+        json!({"action": "measure", "source": "a.ppm", "lut_edge": 5}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "scopes": "all"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "histogram_bins": 16}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_edge": 5}),
+        json!({"action": "export_lut", "output": "b.cube", "source": "a.ppm"}),
+        json!({"action": "export_lut", "output": "b.cube", "lut": "in.cube"}),
+        json!({"action": "export_lut", "output": "b.cube", "lut_intensity": 0.5}),
+        json!({"action": "export_lut", "output": "b.cube", "scopes": "parade"}),
+    ] {
+        assert!(
+            color_scopes::validate_request(&bad).is_err(),
+            "cross-action request must be rejected: {bad}"
+        );
+    }
+
+    // Nulls, empty/blank strings, floats for counts, non-arrays, unknown nested keys, and out-of-range values are rejected.
+    for bad in [
+        json!({"action": null}),
+        json!({"action": ""}),
+        json!({"action": "   "}),
+        json!({"action": "measure", "source": null}),
+        json!({"action": "measure", "source": ""}),
+        json!({"action": "measure", "source": "   "}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": null}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": ""}),
+        json!({"action": "measure", "source": "a.ppm", "report": "  "}),
+        json!({"action": "measure", "source": "a.ppm", "workers": 1.5}),
+        json!({"action": "measure", "source": "a.ppm", "workers": 2.0}),
+        json!({"action": "measure", "source": "a.ppm", "workers": -1}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": "parade", "vectorscope_cells": 0}),
+        json!({"action": "measure", "source": "a.ppm", "scopes": "parade", "histogram_bins": 0}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "shadow_red": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_intensity": 1.5}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_intensity": -0.1}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": "bad"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "curve_points": [{"channel": "luma", "position": 0.0, "value": 0.0, "extra": 1}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": null}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": "bad"}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"bogus": 1}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"hue_softness": -1.0}]}),
+        json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "keys": [{"saturation_low": 0.8, "saturation_high": 0.2}]}),
+        json!({"action": "export_lut", "output": "b.cube", "lut_edge": 2.0}),
+    ] {
+        assert!(
+            color_scopes::validate_request(&bad).is_err(),
+            "malformed request must be rejected: {bad}"
+        );
+    }
+
+    // Valid defaults pass; request-only, unknown, null, and out-of-range defaults fail.
+    assert!(color_scopes::validate_defaults(&json!({
+        "scopes": "histogram",
+        "vectorscope_cells": 16,
+        "histogram_bins": 64,
+        "lut_edge": 17,
+        "lut_intensity": 0.75,
+        "workers": 2,
+        "shadow_red": 0.05,
+        "pivot": 0.5,
+    }))
+    .is_ok());
+
+    for bad_default in [
+        json!({"action": "measure"}),
+        json!({"source": "/tmp/a.ppm"}),
+        json!({"output": "/tmp/b.ppm"}),
+        json!({"report": "/tmp/r.json"}),
+        json!({"lut": "/tmp/l.cube"}),
+        json!({"bogus": 1}),
+        json!({"scopes": null}),
+        json!({"scopes": "invalid"}),
+        json!({"histogram_bins": 0}),
+        json!({"vectorscope_cells": 0}),
+        json!({"lut_edge": 1}),
+        json!({"lut_intensity": 2.0}),
+        json!({"pivot": 1.5}),
+        json!({"midtone_red": -1.5}),
+        json!({"highlight_green": -2.0}),
+        json!({"keys": [{"hue_softness": -0.5}]}),
+    ] {
+        assert!(
+            color_scopes::validate_defaults(&bad_default).is_err(),
+            "invalid default must be rejected: {bad_default}"
+        );
+    }
 }

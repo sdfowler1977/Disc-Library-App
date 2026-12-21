@@ -1129,6 +1129,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "color_scopes" => {
+            crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
+        }
         _ => {}
     }
     Ok(())
@@ -4078,7 +4081,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "color_scopes"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4297,7 +4300,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
     Ok(())
 }
 
-fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
@@ -4333,6 +4336,21 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
             &["path"],
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
+    }
+    if matches!(name, "network_delivery" | "memory_budget") {
+        let allowed_saved: &[&str] = if name == "network_delivery" {
+            &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+        } else {
+            &["mode", "ceiling_bytes", "reserve_bytes"]
+        };
+        for key in values.keys() {
+            if !allowed_saved.contains(&key.as_str()) {
+                return Err(format!("Unknown {name} field {key:?}"));
+            }
+        }
+    }
+    if name == "color_scopes" {
+        crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }
@@ -4411,9 +4429,20 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "color_scopes") {
         validate_strict_operation_fields(name, &explicit)?;
     }
+    let color_scopes_allowed = if name == "color_scopes" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -4423,7 +4452,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    if gui && name != "dvd_nav" {
+    if gui && !matches!(name, "dvd_nav" | "color_scopes") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else {
@@ -4438,20 +4467,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
     if origin != Origin::BuiltInDefault {
         let saved = defaults.to_json();
-        let saved_map =
+        let mut saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
-        if matches!(name, "network_delivery" | "memory_budget") {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            };
-            for key in saved_map.keys() {
-                if !allowed_saved.contains(&key.as_str()) {
-                    return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
-                }
-            }
+        if let Some(allowed) = color_scopes_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
@@ -4568,6 +4588,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "color_scopes" => color_scopes::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
