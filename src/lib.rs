@@ -1,4 +1,8 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
+// The platform modules name this crate by its own name inside their test
+// suites; the alias lets those `disc_library::` references resolve here too.
+extern crate self as disc_library;
+
 pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;
@@ -22,6 +26,16 @@ pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
 pub mod render_queue;
+#[cfg(windows)]
+#[path = "win_platform.rs"]
+pub mod native;
+#[cfg(target_os = "linux")]
+#[path = "linux_platform.rs"]
+pub mod native;
+pub mod snapshot_png;
+pub mod paint;
+pub mod design_widgets;
+pub mod preview_viewport;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 

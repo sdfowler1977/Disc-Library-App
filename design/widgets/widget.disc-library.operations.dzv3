@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8f65b932a7958e34755f59bafa1ef582d506489992c8fca214b68233a651c45a",
+  "content_digest": "sha256:32c636637ac40572745d8e82e058bd0bdf9e0e4c4488305ee99ec70543e45ae3",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -41,6 +41,11 @@
     "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
     "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint","polls:uint","confirmations:uint","duration_ms:uint","auto_eject:bool","paused:bool"]},
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
+    "preview_viewport": {
+      "label": "Preview viewport",
+      "actions": ["inspect", "transform", "compare", "guides"],
+      "fields": ["source:path", "source_a:path", "source_b:path", "output:path", "width:uint", "height:uint", "fit:choice:fit|fill|actual|aspect", "zoom:float", "zoom_steps:int", "pan_x:int", "pan_y:int", "compare_mode:choice:split|wipe", "split_ratio:float"]
+    },
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
