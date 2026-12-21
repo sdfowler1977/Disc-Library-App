@@ -26,7 +26,10 @@ mod live_replay;
 mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
+#[path = "content_match_live.rs"]
 mod content_match;
+#[path = "content_match.rs"]
+mod content_match_core;
 mod crash_safe_mp4;
 mod container_recording;
 mod dazzle_queue_widgets;

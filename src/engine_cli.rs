@@ -4070,7 +4070,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "content_match"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4179,6 +4179,9 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
+    }
+    if name == "content_match" {
+        crate::content_match::validate_settings_defaults(&values)?;
     }
     Ok(values)
 }
@@ -4310,6 +4313,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "content_match" => Some("content_match."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4382,6 +4386,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "content_match" => crate::content_match::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

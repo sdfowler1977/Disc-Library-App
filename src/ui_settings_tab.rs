@@ -668,6 +668,9 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::Percent
+                    | crate::settings_registry::Rule::PerMille
+                    | crate::settings_registry::Rule::LumaLevel
                     | crate::settings_registry::Rule::SoundLevel => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
