@@ -1064,8 +1064,8 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+/// Validate that every key in an explicit `network_delivery`, `memory_budget`
+/// or `audio_monitor` request belongs to the chosen action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
@@ -1126,6 +1126,73 @@ fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown memory_budget field {key:?}"));
+                }
+            }
+        }
+        "audio_monitor" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio monitor action must be text")?,
+            };
+            let config_fields: &[&str] = &[
+                "action",
+                "device",
+                "sample_rate",
+                "channels",
+                "buffer_ms",
+                "volume_db",
+                "muted",
+                "default_mode",
+                "tracks",
+            ];
+            let allowed: &[&str] = match action {
+                "devices" | "stop" | "status" | "set_volume" => config_fields,
+                "start" => &[
+                    "action",
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "buffer_ms",
+                    "volume_db",
+                    "muted",
+                    "default_mode",
+                    "tracks",
+                    "duration_ms",
+                ],
+                "set_track_mode" => &[
+                    "action",
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "buffer_ms",
+                    "volume_db",
+                    "muted",
+                    "default_mode",
+                    "tracks",
+                    "track",
+                    "mode",
+                ],
+                "render_monitor" => &[
+                    "action",
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "buffer_ms",
+                    "volume_db",
+                    "muted",
+                    "default_mode",
+                    "tracks",
+                    "output",
+                    "bus",
+                    "duration_ms",
+                ],
+                other => return Err(format!("Unknown audio monitor action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_monitor field {key:?}"));
                 }
             }
         }
@@ -4045,7 +4112,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, audio.monitoring_device, audio.monitoring_volume_db, audio.monitoring_buffer_ms, audio.monitoring_default_mode.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4070,7 +4137,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "audio_monitor"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4265,7 +4332,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "audio_monitor") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4295,11 +4362,22 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
-        if matches!(name, "network_delivery" | "memory_budget") {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
+        if matches!(name, "network_delivery" | "memory_budget" | "audio_monitor") {
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                _ => &[
+                    "device",
+                    "sample_rate",
+                    "channels",
+                    "buffer_ms",
+                    "volume_db",
+                    "muted",
+                    "default_mode",
+                    "tracks",
+                ],
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
@@ -4318,6 +4396,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "audio_monitor" => Some("audio.monitoring_"),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4391,6 +4470,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "audio_monitor" => audio_monitor::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -4400,6 +4480,22 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         if let Ok(out) = result.as_ref() {
             let mut settings = runtime_settings()?;
             persist_widget_state(&mut settings, out)?;
+        }
+    }
+    // The monitor keeps one session across calls, and a routing or level change
+    // the operation applied is persisted, so the next call - on this machine or
+    // on the server - starts from it.
+    if name == "audio_monitor" {
+        let action = x
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("status");
+        if matches!(action, "set_track_mode" | "set_volume") {
+            if let Ok(out) = result.as_ref() {
+                persist_audio_monitor(out)?;
+            }
         }
     }
     result
@@ -4458,6 +4554,47 @@ fn persist_widget_state(
 pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
     let mut settings = runtime_settings()?;
     persist_widget_state(&mut settings, result)
+}
+
+/// Persist the routing table or level an audio monitor mutation produced, so
+/// the next call - on this machine or on the server - starts from it. Only
+/// configuration fields ride in the saved value; the request fields stay out.
+fn persist_audio_monitor(result: &Value) -> R<()> {
+    let mut settings = runtime_settings()?;
+    let mut saved = settings
+        .get_text("audio_monitor")
+        .map_err(|error| error.to_string())
+        .and_then(|text| {
+            serde_json::from_str::<serde_json::Map<String, Value>>(&text)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap_or_default();
+    match result.get("action").and_then(Value::as_str) {
+        Some("set_track_mode") => {
+            saved.insert("tracks".into(), result["tracks"].clone());
+        }
+        Some("set_volume") => {
+            saved.insert("volume_db".into(), result["volume_db"].clone());
+            saved.insert("muted".into(), result["muted"].clone());
+        }
+        _ => return Ok(()),
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    settings
+        .set_user(
+            "audio_monitor",
+            crate::settings_registry::SettingValue::Text(Value::Object(saved).to_string()),
+        )
+        .map_err(|error| error.to_string())?;
+    save_settings_store(&settings, &dir)
 }
 
 /// Load persisted Capture Studio and Macro Pad states from `studio.json`,

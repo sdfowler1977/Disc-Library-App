@@ -2570,6 +2570,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
     ),
+    (
+        "audio_monitor",
+        "Per-track audio monitoring output (devices, start, stop, set_track_mode, set_volume, status, render_monitor; device, sample_rate, channels, buffer_ms, volume_db, muted, default_mode, tracks)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3258,6 +3263,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
         ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("audio.monitoring_buffer_ms", "Audio monitoring buffer latency", 40, Unit::Milliseconds, Rule::PositiveU32),
         ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
         ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
         ("video.output_width", "Output scaled width", 1920, Unit::Pixels, Rule::PictureSize),
@@ -3293,6 +3299,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+        ("audio.monitoring_volume_db", "Audio monitoring output volume", 0.0, Unit::Decibels, Rule::SoundLevel),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -3316,6 +3323,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
         ("audio.monitoring_device", "Audio monitoring output device", "Default"),
+        ("audio.monitoring_default_mode", "Audio monitoring default mode", "off"),
         ("audio.desktop_device_1", "Desktop audio input 1", "Default"),
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),

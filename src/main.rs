@@ -8,6 +8,7 @@ mod ai_providers;
 mod unified_pipeline;
 #[allow(dead_code)]
 mod audio_mastering;
+mod audio_monitor;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;

@@ -744,7 +744,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "audio_monitor"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -788,6 +793,41 @@ impl OperationPanel {
                     "ceiling" => key == "ceiling_bytes",
                     "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
                     "unload" | "touch" => key == "name",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "audio_monitor" {
+                let keep = match self.action {
+                    "devices" | "stop" | "status" => false,
+                    "start" => matches!(
+                        key,
+                        "device"
+                            | "sample_rate"
+                            | "channels"
+                            | "buffer_ms"
+                            | "volume_db"
+                            | "muted"
+                            | "default_mode"
+                            | "duration_ms"
+                    ),
+                    "set_track_mode" => matches!(key, "track" | "mode"),
+                    "set_volume" => matches!(key, "volume_db" | "muted"),
+                    "render_monitor" => matches!(
+                        key,
+                        "device"
+                            | "sample_rate"
+                            | "channels"
+                            | "buffer_ms"
+                            | "volume_db"
+                            | "muted"
+                            | "default_mode"
+                            | "output"
+                            | "bus"
+                            | "duration_ms"
+                    ),
                     _ => false,
                 };
                 if !keep {
@@ -1111,6 +1151,16 @@ impl App {
                         }
                     }
                 }
+                if self.operation.kind == "audio_monitor" {
+                    let tone = row.remove("tone_hz");
+                    let file = row.remove("file");
+                    let source = match (tone, file) {
+                        (Some(tone), _) => serde_json::json!({"tone_hz": tone}),
+                        (_, Some(file)) => serde_json::json!({"file": file}),
+                        (None, None) => serde_json::json!({"silence": true}),
+                    };
+                    row.insert("source".into(), source);
+                }
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
@@ -1146,7 +1196,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" {
+            } else if matches!(value, "memory_budget" | "audio_monitor") {
                 "status"
             } else {
                 "render"
@@ -1164,6 +1214,18 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                }
+            }
+            if value == "audio_monitor" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["muted"] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(false));
                 }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
@@ -1274,6 +1336,12 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "devices" => "devices",
+                "start" => "start",
+                "stop" => "stop",
+                "set_track_mode" => "set_track_mode",
+                "set_volume" => "set_volume",
+                "render_monitor" => "render_monitor",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
