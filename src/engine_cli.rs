@@ -4522,7 +4522,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    if gui && name != "dvd_nav" {
+    if gui && !matches!(name, "dvd_nav" | "audio_waveform") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else {

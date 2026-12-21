@@ -3014,7 +3014,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "audio_waveform.aac_bitrate_kbps",
-        "Bitrate of the AAC track the waveform editor writes into M4A or M4R",
+        "Bitrate of the AAC or MP3 track the waveform editor writes into M4A, M4R or MP3",
         ValueType::Int,
         Unit::KilobitsPerSecond,
         SettingValue::Int(192),

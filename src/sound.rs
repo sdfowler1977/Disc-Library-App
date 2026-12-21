@@ -2,10 +2,10 @@
 //! decoder and signal engines; inputs and results are explicit media files.
 use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
 use crate::audio_waveform_editor::{
-    build_mp3, choose_ringtone_window, cut_ringtone, kept_regions, measure, parse_mp3_frame,
-    slice_mp3_frames, sound_regions, walk_mp3_frames, write_flac, write_mp4, write_ogg_flac,
-    AacConfig, AudioBuffer, Mp3Cut, Mp3Frame, Mp4AudioTrack, Region, RingtoneSettings,
-    SilenceSettings, WaveformEditor,
+    build_mp3, choose_ringtone_window, cut_ringtone, is_mp3_xing_or_vbri_frame, kept_regions,
+    measure, parse_mp3_frame, slice_mp3_frames, sound_regions, walk_mp3_frames, write_flac,
+    write_mp4, write_ogg_flac, AacConfig, AudioBuffer, Mp3Cut, Mp3Frame, Mp4AudioTrack, Region,
+    RingtoneSettings, SilenceSettings, WaveformEditor,
 };
 use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::studio_audio_mixer::{
@@ -1492,6 +1492,15 @@ fn waveform_write(
     }
 }
 
+/// Exclude a leading Xing/Info/VBRI non-audio header frame when counting audio samples or duration.
+fn waveform_mp3_audio_frames<'a>(bytes: &[u8], frames: &'a [Mp3Frame]) -> &'a [Mp3Frame] {
+    if frames.len() > 1 && is_mp3_xing_or_vbri_frame(bytes, &frames[0]) {
+        &frames[1..]
+    } else {
+        frames
+    }
+}
+
 /// Write cut MPEG Layer III audio bytes to the output path.
 fn waveform_write_mpeg(destination: &Path, cut: &Mp3Cut) -> Result<WaveformWritten, String> {
     let held = walk_mp3_frames(&cut.bytes)?;
@@ -1500,20 +1509,24 @@ fn waveform_write_mpeg(destination: &Path, cut: &Mp3Cut) -> Result<WaveformWritt
     }
     std::fs::write(destination, &cut.bytes)
         .map_err(|error| format!("{}: {error}", destination.display()))?;
-    let audio_frames: u64 = held.iter().map(|frame| frame.samples as u64).sum();
+    let audio_only = waveform_mp3_audio_frames(&cut.bytes, &held);
+    let audio_frames: u64 = audio_only.iter().map(|frame| frame.samples as u64).sum();
     Ok(WaveformWritten {
         container: "mp3",
         codec: "mpeg_audio",
         frames: audio_frames,
-        sample_rate: held[0].sample_rate,
-        channels: held[0].channels,
+        sample_rate: audio_only[0].sample_rate,
+        channels: audio_only[0].channels,
         duration_seconds: cut.duration.as_secs_f64(),
     })
 }
 
 /// The total time of an MPEG audio source.
-fn waveform_mpeg_duration(frames: &[Mp3Frame]) -> Duration {
-    frames.iter().map(|frame| frame.duration()).sum()
+fn waveform_mpeg_duration(bytes: &[u8], frames: &[Mp3Frame]) -> Duration {
+    waveform_mp3_audio_frames(bytes, frames)
+        .iter()
+        .map(|frame| frame.duration())
+        .sum()
 }
 
 /// Run the audio waveform editor over a real file.
@@ -1557,13 +1570,15 @@ pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
                 }
                 WaveformMaterial::Mpeg(bytes) => {
                     let frames = walk_mp3_frames(bytes)?;
-                    let duration = waveform_mpeg_duration(&frames);
-                    let audio_frames: u64 = frames.iter().map(|frame| frame.samples as u64).sum();
+                    let audio_only = waveform_mp3_audio_frames(bytes, &frames);
+                    let duration = waveform_mpeg_duration(bytes, &frames);
+                    let audio_frames: u64 =
+                        audio_only.iter().map(|frame| frame.samples as u64).sum();
                     result["carrier"] = json!("mpeg_audio");
-                    result["sample_rate"] = json!(frames[0].sample_rate);
-                    result["channels"] = json!(frames[0].channels);
+                    result["sample_rate"] = json!(audio_only[0].sample_rate);
+                    result["channels"] = json!(audio_only[0].channels);
                     result["frames"] = json!(audio_frames);
-                    result["mp3_frames"] = json!(frames.len());
+                    result["mp3_frames"] = json!(audio_only.len());
                     result["duration_seconds"] = json!(duration.as_secs_f64());
                     result["bytes"] = json!(bytes.len());
                 }
@@ -1713,7 +1728,7 @@ pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
                         );
                     }
                     let frames = walk_mp3_frames(bytes)?;
-                    let total = waveform_mpeg_duration(&frames).as_secs_f64();
+                    let total = waveform_mpeg_duration(bytes, &frames).as_secs_f64();
                     if start_seconds >= total {
                         return Err("start_seconds is beyond the end of the source".into());
                     }
@@ -1773,6 +1788,12 @@ pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
                         if start >= total {
                             return Err("start_seconds is beyond the end of the source".into());
                         }
+                        if start + settings.ringtone_seconds > total + 1e-6 {
+                            return Err(
+                                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                                    .into(),
+                            );
+                        }
                     }
                     let window = choose_ringtone_window(buffer, &ring)?;
                     let region = Region::new(
@@ -1808,10 +1829,16 @@ pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
                         );
                     }
                     let frames = walk_mp3_frames(bytes)?;
-                    let total = waveform_mpeg_duration(&frames).as_secs_f64();
+                    let total = waveform_mpeg_duration(bytes, &frames).as_secs_f64();
                     if let Some(start) = start_seconds {
                         if start >= total {
                             return Err("start_seconds is beyond the end of the source".into());
+                        }
+                        if start + settings.ringtone_seconds > total + 1e-6 {
+                            return Err(
+                                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                                    .into(),
+                            );
                         }
                     }
                     let cut = cut_ringtone(bytes, &ring)?;
@@ -1863,7 +1890,7 @@ pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
                     );
                 }
                 let frames = walk_mp3_frames(bytes)?;
-                let total = waveform_mpeg_duration(&frames);
+                let total = waveform_mpeg_duration(bytes, &frames);
                 let cut = slice_mp3_frames(bytes, Duration::ZERO, total)?;
                 let destination = waveform_output(x, &settings, source)?;
                 let written = waveform_write_mpeg(&destination, &cut)?;

@@ -1830,6 +1830,529 @@ fn operations_widget_declares_audio_waveform_with_valid_canonical_digest() {
     assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
 }
 
+#[test]
+fn flac_and_ogg_flac_sources_work_across_all_actions_on_cli_and_mcp() {
+    let dir = ScratchDir::new("flac-ogg-sources-e2e");
+
+    // 1. Build a wav with leading/trailing silence + speech-like tone bursts so regions & trim_silence
+    // have real silent margins to detect and remove.
+    let wav_src = dir.join("voice_src.wav");
+    write_wav16(&wav_src, &voice_samples());
+
+    // 2. Create ffmpeg-encoded .flac files:
+    //    - 16-bit mono 48 kHz from voice_src.wav (LPC + Rice + SEEKTABLE + MD5)
+    //    - 24-bit stereo 44.1 kHz tone (Mid-Side / Left-Side / Right-Side stereo decorrelation + 24-bit LPC)
+    //    - 16-bit 6-channel 5.1 surround 48 kHz
+    //    - ffmpeg-encoded Ogg FLAC (.ogg)
+    let ff_mono_flac = dir.join("ffmpeg_voice_16b.flac");
+    let st = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&wav_src)
+        .args(["-c:a", "flac", "-compression_level", "8"])
+        .arg(&ff_mono_flac)
+        .output()
+        .expect("ffmpeg create mono flac");
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+
+    let ff_stereo24_flac = dir.join("ffmpeg_stereo_24b.flac");
+    let st24 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.45*sin(2*PI*440*t)|0.35*cos(2*PI*660*t):s=44100:d=3",
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32",
+            "-bits_per_raw_sample",
+            "24",
+            "-compression_level",
+            "12",
+        ])
+        .arg(&ff_stereo24_flac)
+        .output()
+        .expect("ffmpeg create 24-bit stereo flac");
+    assert!(
+        st24.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st24.stderr)
+    );
+
+    let ff_surround_flac = dir.join("ffmpeg_5p1.flac");
+    let wav6 = dir.join("src6.wav");
+    write_wav16_pcm(&wav6, &multichannel_tone(6, 48_000, 48_000 * 2), 6, 48_000);
+    let st6 = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&wav6)
+        .args(["-c:a", "flac"])
+        .arg(&ff_surround_flac)
+        .output()
+        .expect("ffmpeg create 6ch flac");
+    assert!(st6.status.success(), "{}", String::from_utf8_lossy(&st6.stderr));
+
+    let ff_ogg_flac = dir.join("ffmpeg_voice.ogg");
+    let st_ogg = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&wav_src)
+        .args(["-c:a", "flac"])
+        .arg(&ff_ogg_flac)
+        .output()
+        .expect("ffmpeg create ogg flac");
+    assert!(
+        st_ogg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st_ogg.stderr)
+    );
+
+    // 3. Create Disc Library-written .flac and .ogg (Ogg FLAC) from voice_src.wav.
+    let dl_flac = dir.join("dl_voice.flac");
+    operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": wav_src,
+            "output": dl_flac,
+            "output_format": "flac",
+        }),
+    );
+    let dl_ogg = dir.join("dl_voice.ogg");
+    operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": wav_src,
+            "output": dl_ogg,
+            "output_format": "ogg",
+        }),
+    );
+
+    // 4. Verify analyze, regions, trim_silence, cut, ringtone, and export (including MP3!)
+    // across ffmpeg .flac, Disc Library .flac, Disc Library .ogg, and ffmpeg .ogg on CLI.
+    for (tag, src) in [
+        ("ff_flac", &ff_mono_flac),
+        ("dl_flac", &dl_flac),
+        ("dl_ogg", &dl_ogg),
+        ("ff_ogg", &ff_ogg_flac),
+    ] {
+        let ana = operation(dir.path(), json!({"action": "analyze", "source": src}));
+        assert_eq!(ana["carrier"], "decoded", "{tag}: {ana}");
+        assert_eq!(ana["sample_rate"], RATE, "{tag}: {ana}");
+        assert_eq!(ana["channels"], 1, "{tag}: {ana}");
+        assert_eq!(ana["frames"], 240_000, "{tag}: {ana}");
+        assert!(ana["measurement"]["integrated_lufs"].as_f64().unwrap().is_finite());
+
+        let reg = operation(dir.path(), json!({"action": "regions", "source": src}));
+        assert!(
+            reg["sound_regions"].as_array().unwrap().len() >= 2,
+            "{tag}: {reg}"
+        );
+
+        let trimmed = dir.join(&format!("{tag}_trimmed.wav"));
+        let tr = operation(
+            dir.path(),
+            json!({
+                "action": "trim_silence",
+                "source": src,
+                "output": trimmed,
+                "output_format": "wav",
+            }),
+        );
+        assert!(tr["removed_frames"].as_u64().unwrap() > 40_000, "{tag}: {tr}");
+        verify_with_ffprobe_and_ffmpeg(&trimmed, "wav", "pcm_f32le", RATE, 1, 1.5);
+
+        let cut_out = dir.join(&format!("{tag}_cut.flac"));
+        let cut_res = operation(
+            dir.path(),
+            json!({
+                "action": "cut",
+                "source": src,
+                "output": cut_out,
+                "start_seconds": 0.5,
+                "end_seconds": 1.5,
+                "output_format": "flac",
+            }),
+        );
+        assert_eq!(cut_res["codec"], "flac");
+        verify_with_ffprobe_and_ffmpeg(&cut_out, "flac", "flac", RATE, 1, 0.99);
+
+        let ring_out = dir.join(&format!("{tag}_ring.m4r"));
+        let ring_res = operation(
+            dir.path(),
+            json!({
+                "action": "ringtone",
+                "source": src,
+                "output": ring_out,
+                "ringtone_seconds": 1.0,
+                "output_format": "m4r",
+            }),
+        );
+        assert_eq!(ring_res["container"], "m4r");
+        verify_with_ffprobe_and_ffmpeg(&ring_out, "mp4", "aac", RATE, 1, 0.95);
+
+        let mp3_out = dir.join(&format!("{tag}_export.mp3"));
+        let mp3_res = operation(
+            dir.path(),
+            json!({
+                "action": "export",
+                "source": src,
+                "output": mp3_out,
+                "output_format": "mp3",
+            }),
+        );
+        assert_eq!(mp3_res["container"], "mp3");
+        assert_eq!(mp3_res["codec"], "mp3");
+        verify_with_ffprobe_and_ffmpeg(&mp3_out, "mp3", "mp3", RATE, 1, 4.95);
+    }
+
+    // Verify 24-bit stereo ffmpeg FLAC -> MP3 & Ogg FLAC, and 6ch 5.1 FLAC -> M4A (ALAC).
+    let st24_mp3 = dir.join("stereo24_to.mp3");
+    let st24_res = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": ff_stereo24_flac,
+            "output": st24_mp3,
+            "output_format": "mp3",
+        }),
+    );
+    assert_eq!(st24_res["codec"], "mp3");
+    verify_with_ffprobe_and_ffmpeg(&st24_mp3, "mp3", "mp3", 44_100, 2, 2.95);
+
+    let sur_m4a = dir.join("surround6_to.m4a");
+    let sur_res = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": ff_surround_flac,
+            "output": sur_m4a,
+            "output_format": "m4a",
+        }),
+    );
+    assert_eq!(sur_res["channels"], 6);
+    verify_with_ffprobe_and_ffmpeg(&sur_m4a, "mp4", "aac", 48_000, 6, 1.95);
+
+    // 5. Verify --serve MCP RPC handles both .flac and .ogg across analyze, ringtone, and MP3 export.
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(dir.join("settings"), rows.join("\n")).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        process(dir.path())
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let rpc_call = |args: Value| -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "audio_waveform", "arguments": args},
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            key.trim(),
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let parsed: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        parsed["result"].clone()
+    };
+
+    let mcp_ana = rpc_call(json!({"action": "analyze", "source": ff_stereo24_flac}));
+    assert_eq!(mcp_ana["isError"], false, "{mcp_ana}");
+    assert_eq!(mcp_ana["structuredContent"]["sample_rate"], 44_100);
+    assert_eq!(mcp_ana["structuredContent"]["channels"], 2);
+
+    let mcp_ogg_mp3 = dir.join("mcp_ogg_to.mp3");
+    let mcp_exp = rpc_call(json!({
+        "action": "export",
+        "source": dl_ogg,
+        "output": mcp_ogg_mp3,
+        "output_format": "mp3",
+    }));
+    assert_eq!(mcp_exp["isError"], false, "{mcp_exp}");
+    assert_eq!(mcp_exp["structuredContent"]["codec"], "mp3");
+    verify_with_ffprobe_and_ffmpeg(&mcp_ogg_mp3, "mp3", "mp3", RATE, 1, 4.95);
+}
+
+#[test]
+fn ringtone_out_of_range_is_refused_on_cli_and_mcp_without_writing_file() {
+    let dir = ScratchDir::new("ringtone-out-of-range");
+
+    // 6-second WAV and 6-second MP3
+    let wav6 = dir.join("six.wav");
+    write_wav16(&wav6, &tone(440.0, RATE as usize * 6, 0.5));
+    let mp3_6 = dir.join("six.mp3");
+    write_real_mp3_fixture(&mp3_6, 6);
+
+    for (label, payload, out_file) in [
+        (
+            "wav_5_plus_3_on_6s",
+            json!({
+                "action": "ringtone",
+                "source": wav6,
+                "output": dir.join("bad_wav_5_3.wav"),
+                "start_seconds": 5.0,
+                "ringtone_seconds": 3.0,
+                "output_format": "wav",
+            }),
+            dir.join("bad_wav_5_3.wav"),
+        ),
+        (
+            "wav_start_at_duration",
+            json!({
+                "action": "ringtone",
+                "source": wav6,
+                "output": dir.join("bad_wav_6_1.wav"),
+                "start_seconds": 6.0,
+                "ringtone_seconds": 1.0,
+                "output_format": "wav",
+            }),
+            dir.join("bad_wav_6_1.wav"),
+        ),
+        (
+            "mp3_5_plus_3_on_6s",
+            json!({
+                "action": "ringtone",
+                "source": mp3_6,
+                "output": dir.join("bad_mp3_5_3.mp3"),
+                "start_seconds": 5.0,
+                "ringtone_seconds": 3.0,
+                "output_format": "mp3",
+            }),
+            dir.join("bad_mp3_5_3.mp3"),
+        ),
+        (
+            "mp3_start_past_duration",
+            json!({
+                "action": "ringtone",
+                "source": mp3_6,
+                "output": dir.join("bad_mp3_7_1.mp3"),
+                "start_seconds": 7.0,
+                "ringtone_seconds": 1.0,
+                "output_format": "mp3",
+            }),
+            dir.join("bad_mp3_7_1.mp3"),
+        ),
+    ] {
+        let status = cli_status(dir.path(), &["--audio-waveform", &payload.to_string()]);
+        assert!(!status.0, "{label} must fail on CLI: {status:?}");
+        assert!(
+            !out_file.exists(),
+            "{label} must write nothing on CLI: {}",
+            out_file.display()
+        );
+    }
+
+    // Verify exact same refusal over --serve MCP RPC.
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(dir.join("settings"), rows.join("\n")).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        process(dir.path())
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let rpc_call = |args: Value| -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "audio_waveform", "arguments": args},
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            key.trim(),
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let parsed: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        parsed["result"].clone()
+    };
+
+    let mcp_wav_out = dir.join("mcp_bad_5_3.wav");
+    let mcp_wav_res = rpc_call(json!({
+        "action": "ringtone",
+        "source": wav6,
+        "output": mcp_wav_out,
+        "start_seconds": 5.0,
+        "ringtone_seconds": 3.0,
+        "output_format": "wav",
+    }));
+    assert_eq!(mcp_wav_res["isError"], true, "{mcp_wav_res}");
+    assert!(!mcp_wav_out.exists());
+
+    let mcp_mp3_out = dir.join("mcp_bad_5_3.mp3");
+    let mcp_mp3_res = rpc_call(json!({
+        "action": "ringtone",
+        "source": mp3_6,
+        "output": mcp_mp3_out,
+        "start_seconds": 5.0,
+        "ringtone_seconds": 3.0,
+        "output_format": "mp3",
+    }));
+    assert_eq!(mcp_mp3_res["isError"], true, "{mcp_mp3_res}");
+    assert!(!mcp_mp3_out.exists());
+}
+
+#[test]
+fn mp3_slicing_with_xing_or_info_header_reports_actual_sliced_duration_in_ffprobe() {
+    let dir = ScratchDir::new("mp3-xing-info-slice");
+
+    // Default ffmpeg CBR MP3 (includes Info/LAME header frame) and VBR MP3 (includes Xing/LAME header frame).
+    let cbr6 = dir.join("cbr_with_info.mp3");
+    let st_cbr = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=6",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&cbr6)
+        .output()
+        .unwrap();
+    assert!(st_cbr.status.success());
+
+    let vbr6 = dir.join("vbr_with_xing.mp3");
+    let st_vbr = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=6",
+            "-ac",
+            "2",
+            "-q:a",
+            "2",
+        ])
+        .arg(&vbr6)
+        .output()
+        .unwrap();
+    assert!(st_vbr.status.success());
+
+    for (tag, src) in [("cbr", &cbr6), ("vbr", &vbr6)] {
+        let cut2 = dir.join(&format!("{tag}_cut_0_2.mp3"));
+        let cut_res = operation(
+            dir.path(),
+            json!({
+                "action": "cut",
+                "source": src,
+                "output": cut2,
+                "start_seconds": 0.0,
+                "end_seconds": 2.0,
+                "output_format": "mp3",
+            }),
+        );
+        assert!((cut_res["duration_seconds"].as_f64().unwrap() - 2.0).abs() < 0.06);
+        let probe_cut = verify_with_ffprobe_and_ffmpeg(&cut2, "mp3", "mp3", 44_100, 2, 1.95);
+        let probed_cut_dur: f64 = probe_cut["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (probed_cut_dur - 2.0).abs() < 0.08,
+            "{tag} cut 0..2s ffprobe duration should be ~2.0s, got {probed_cut_dur}"
+        );
+
+        let ring2 = dir.join(&format!("{tag}_ring_0_2.mp3"));
+        let ring_res = operation(
+            dir.path(),
+            json!({
+                "action": "ringtone",
+                "source": src,
+                "output": ring2,
+                "start_seconds": 0.0,
+                "ringtone_seconds": 2.0,
+                "output_format": "mp3",
+            }),
+        );
+        assert!((ring_res["duration_seconds"].as_f64().unwrap() - 2.0).abs() < 0.06);
+        let probe_ring = verify_with_ffprobe_and_ffmpeg(&ring2, "mp3", "mp3", 44_100, 2, 1.95);
+        let probed_ring_dur: f64 = probe_ring["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (probed_ring_dur - 2.0).abs() < 0.08,
+            "{tag} ringtone 0..2s ffprobe duration should be ~2.0s, got {probed_ring_dur}"
+        );
+    }
+
+    // Also verify audio_waveform.aac_bitrate_kbps description notes both AAC and MP3.
+    let described = cli(dir.path(), &["--settings-describe"]);
+    let entry = described
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "audio_waveform.aac_bitrate_kbps")
+        .expect("audio_waveform.aac_bitrate_kbps descriptor");
+    let desc = entry["description"]
+        .as_str()
+        .or_else(|| entry["label"].as_str())
+        .unwrap_or("");
+    assert!(
+        desc.contains("AAC") && desc.contains("MP3"),
+        "expected AAC and MP3 in bitrate setting description, got {entry}"
+    );
+}
+
 struct Server(Child);
 
 impl Drop for Server {

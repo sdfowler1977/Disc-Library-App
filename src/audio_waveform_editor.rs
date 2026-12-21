@@ -36,6 +36,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "audio_waveform_editor/flac.rs"]
+mod flac;
+pub use flac::{decode_flac, looks_like_flac, read_flac};
 #[path = "audio_waveform_editor/mp3.rs"]
 mod mp3;
 pub use mp3::{build_mp3, write_mp3};
@@ -1852,6 +1855,19 @@ pub fn choose_ringtone_window(
     if let Some(start) = settings.start {
         // The caller chose where the cut starts, so the window starts there
         // and no search is made.
+        let total_seconds = frames as f64 / rate;
+        if start.as_secs_f64() >= total_seconds {
+            return Err(format!(
+                "the cut starts at {start:?} but the soundtrack holds only {} frames",
+                frames
+            ));
+        }
+        if (start + settings.target_duration).as_secs_f64() > total_seconds + 1e-6 {
+            return Err(
+                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                    .to_string(),
+            );
+        }
         let start_frame = (start.as_secs_f64() * rate).round() as u64;
         if start_frame >= frames {
             return Err(format!(
@@ -2092,6 +2108,106 @@ pub fn walk_mp3_frames(bytes: &[u8]) -> R<Vec<Mp3Frame>> {
     Ok(frames)
 }
 
+/// Whether an MPEG Layer III frame is a non-audio Xing, Info, or VBRI metadata header frame.
+pub fn is_mp3_xing_or_vbri_frame(bytes: &[u8], frame: &Mp3Frame) -> bool {
+    if frame.layer != 3 || frame.offset.saturating_add(frame.length) > bytes.len() {
+        return false;
+    }
+    let raw = &bytes[frame.offset..frame.offset + frame.length];
+    if raw.len() < 16 {
+        return false;
+    }
+    let side_info_len = mp3_side_info_len(frame.version, frame.channels);
+    let off_no_crc = 4 + side_info_len;
+    if raw.len() >= off_no_crc + 8 && matches!(&raw[off_no_crc..off_no_crc + 4], b"Xing" | b"Info")
+    {
+        return true;
+    }
+    let has_crc = (raw[1] & 0x01) == 0;
+    let off_crc = 6 + side_info_len;
+    if has_crc
+        && raw.len() >= off_crc + 8
+        && matches!(&raw[off_crc..off_crc + 4], b"Xing" | b"Info")
+    {
+        return true;
+    }
+    raw.len() >= 40 && &raw[36..40] == b"VBRI"
+}
+
+fn mp3_side_info_len(version: Mp3Version, channels: usize) -> usize {
+    match (version, channels) {
+        (Mp3Version::Mpeg1, 1) => 17,
+        (Mp3Version::Mpeg1, _) => 32,
+        (_, 1) => 9,
+        (_, _) => 17,
+    }
+}
+
+fn split_mp3_header_and_audio_frames<'a>(
+    bytes: &[u8],
+    frames: &'a [Mp3Frame],
+) -> (Option<Mp3Frame>, &'a [Mp3Frame]) {
+    if frames.len() > 1 && is_mp3_xing_or_vbri_frame(bytes, &frames[0]) {
+        (Some(frames[0]), &frames[1..])
+    } else {
+        (None, frames)
+    }
+}
+
+fn build_clean_xing_frame(
+    template: &Mp3Frame,
+    audio_frame_count: usize,
+    audio_bytes_len: usize,
+) -> Vec<u8> {
+    let ver_bits: u32 = match template.version {
+        Mp3Version::Mpeg25 => 0b00,
+        Mp3Version::Mpeg2 => 0b10,
+        Mp3Version::Mpeg1 => 0b11,
+    };
+    let rate_row = match template.version {
+        Mp3Version::Mpeg1 => 0,
+        Mp3Version::Mpeg2 => 1,
+        Mp3Version::Mpeg25 => 2,
+    };
+    let rate_idx = SAMPLE_RATES[rate_row]
+        .iter()
+        .position(|&r| r == template.sample_rate)
+        .unwrap_or(0) as u32;
+    let ch_mode: u32 = if template.channels == 1 { 0b11 } else { 0b00 };
+    // Bitrate index 9 (128 kbps MPEG-1, 80 kbps MPEG-2/2.5), protection=1 (no CRC), padding=0.
+    let bitrate_idx: u32 = 9;
+    let bitrate_bps = match template.version {
+        Mp3Version::Mpeg1 => BITRATE_MPEG1[bitrate_idx as usize] * 1000,
+        _ => BITRATE_MPEG2[bitrate_idx as usize] * 1000,
+    };
+    let coeff = if template.version == Mp3Version::Mpeg1 {
+        144
+    } else {
+        72
+    };
+    let frame_len = (coeff * bitrate_bps / template.sample_rate) as usize;
+    let header: u32 = 0xFFE0_0000
+        | (ver_bits << 19)
+        | (0b01 << 17)
+        | (1 << 16)
+        | (bitrate_idx << 12)
+        | (rate_idx << 10)
+        | (ch_mode << 6);
+
+    let mut frame = vec![0u8; frame_len];
+    frame[0..4].copy_from_slice(&header.to_be_bytes());
+    let tag_off = 4 + mp3_side_info_len(template.version, template.channels);
+    if tag_off + 16 <= frame.len() {
+        frame[tag_off..tag_off + 4].copy_from_slice(b"Xing");
+        frame[tag_off + 4..tag_off + 8].copy_from_slice(&0x0000_0003u32.to_be_bytes());
+        frame[tag_off + 8..tag_off + 12]
+            .copy_from_slice(&(audio_frame_count as u32).to_be_bytes());
+        frame[tag_off + 12..tag_off + 16]
+            .copy_from_slice(&((frame_len + audio_bytes_len) as u32).to_be_bytes());
+    }
+    frame
+}
+
 /// A cut taken out of an MPEG audio source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mp3Cut {
@@ -2109,17 +2225,21 @@ pub struct Mp3Cut {
 ///
 /// The span is covered by whole frames: a frame that begins before the span
 /// and ends inside it is taken whole, because a frame cannot be cut in half
-/// without breaking the decoder that reads it.
+/// without breaking the decoder that reads it. Any leading Xing/Info/VBRI
+/// metadata header frame is stripped on CBR slices (or rewritten with the
+/// sliced frame and byte counts on VBR slices) so probes report the sliced
+/// duration rather than the original source duration.
 pub fn slice_mp3_frames(bytes: &[u8], start: Duration, end: Duration) -> R<Mp3Cut> {
     if end < start {
         return Err(format!(
             "the span ends at {end:?} but starts at {start:?}"
         ));
     }
-    let frames = walk_mp3_frames(bytes)?;
+    let all_frames = walk_mp3_frames(bytes)?;
+    let (meta_frame, frames) = split_mp3_header_and_audio_frames(bytes, &all_frames);
     let mut taken: Vec<Mp3Frame> = Vec::new();
     let mut position = Duration::ZERO;
-    for frame in &frames {
+    for frame in frames {
         let length = frame.duration();
         let frame_end = position + length;
         if frame_end > start && position < end {
@@ -2135,11 +2255,19 @@ pub fn slice_mp3_frames(bytes: &[u8], start: Duration, end: Duration) -> R<Mp3Cu
     }
     let first = taken[0];
     let last = taken[taken.len() - 1];
-    let bytes = bytes[first.offset..(last.offset + last.length)].to_vec();
+    let audio_slice = &bytes[first.offset..(last.offset + last.length)];
+    let is_vbr = taken.iter().any(|frame| frame.bitrate_bps != first.bitrate_bps);
+    let out_bytes = if meta_frame.is_some() && is_vbr {
+        let mut out = build_clean_xing_frame(&first, taken.len(), audio_slice.len());
+        out.extend_from_slice(audio_slice);
+        out
+    } else {
+        audio_slice.to_vec()
+    };
     let duration: Duration = taken.iter().map(|frame| frame.duration()).sum();
     Ok(Mp3Cut {
-        bytes,
-        start: position_before(&frames, first.offset),
+        bytes: out_bytes,
+        start: position_before(frames, first.offset),
         duration,
         frames: taken.len(),
     })
@@ -2162,6 +2290,20 @@ fn position_before(frames: &[Mp3Frame], offset: usize) -> Duration {
 /// The cut starts where the settings ask and runs for the target length,
 /// whole frames at a time.
 pub fn cut_ringtone(bytes: &[u8], settings: &RingtoneSettings) -> R<Mp3Cut> {
+    if let Some(start) = settings.start {
+        let all_frames = walk_mp3_frames(bytes)?;
+        let (_, audio_frames) = split_mp3_header_and_audio_frames(bytes, &all_frames);
+        let total: Duration = audio_frames.iter().map(|frame| frame.duration()).sum();
+        if start >= total {
+            return Err("start_seconds is beyond the end of the source".to_string());
+        }
+        if (start + settings.target_duration).as_secs_f64() > total.as_secs_f64() + 1e-6 {
+            return Err(
+                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                    .to_string(),
+            );
+        }
+    }
     let start = settings.start.unwrap_or(Duration::ZERO);
     let end = start + settings.target_duration;
     slice_mp3_frames(bytes, start, end)
@@ -3454,7 +3596,7 @@ pub fn write_ogg_flac(path: &Path, buffer: &AudioBuffer) -> R<()> {
 // RFC 1321 MD5 for FLAC STREAMINFO PCM integrity digest
 // ---------------------------------------------------------------------------
 
-struct Md5Hasher {
+pub(super) struct Md5Hasher {
     state: [u32; 4],
     buf: [u8; 64],
     buf_len: usize,
@@ -3462,7 +3604,7 @@ struct Md5Hasher {
 }
 
 impl Md5Hasher {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476],
             buf: [0u8; 64],
@@ -3471,7 +3613,7 @@ impl Md5Hasher {
         }
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    pub(super) fn update(&mut self, mut input: &[u8]) {
         self.total_bytes += input.len() as u64;
         if self.buf_len > 0 {
             let need = 64 - self.buf_len;
@@ -3498,7 +3640,7 @@ impl Md5Hasher {
         }
     }
 
-    fn finalize(mut self) -> [u8; 16] {
+    pub(super) fn finalize(mut self) -> [u8; 16] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.update(&[0x80]);
         let pad_len = if self.buf_len <= 56 {

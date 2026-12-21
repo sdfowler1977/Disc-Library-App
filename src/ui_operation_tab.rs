@@ -1408,6 +1408,46 @@ impl OperationPanel {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
     }
+    fn effective_audio_waveform_output_format(&self) -> String {
+        let explicit = self.field("output_format");
+        if !explicit.is_empty() {
+            return explicit.to_owned();
+        }
+        if let Ok(Some((_, env_val))) =
+            crate::overrides::studio_environment("audio_waveform.output_format")
+        {
+            let normalized = env_val.trim().to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "wav" | "mp3" | "m4a" | "m4r" | "flac" | "ogg"
+            ) {
+                return normalized;
+            }
+        }
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            if let Ok((val, origin)) = settings.get_with_origin("audio_waveform.output_format") {
+                if origin != crate::settings_registry::Origin::BuiltInDefault {
+                    if let Some(s) = val.to_json().as_str() {
+                        return s.to_ascii_lowercase();
+                    }
+                }
+            }
+            if let Ok((defaults, origin)) = settings.get_with_origin("audio_waveform") {
+                if origin != crate::settings_registry::Origin::BuiltInDefault {
+                    if let Some(raw) = defaults.to_json().as_str() {
+                        if let Ok(obj) = serde_json::from_str::<OperationValue>(raw) {
+                            if let Some(fmt) =
+                                obj.get("output_format").and_then(OperationValue::as_str)
+                            {
+                                return fmt.to_ascii_lowercase();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "wav".to_owned()
+    }
     fn field(&self, key: &str) -> &str {
         match key {
             "source" => &self.source,
@@ -1566,7 +1606,13 @@ impl OperationPanel {
                     continue;
                 }
             }
-            let raw = self.field(key);
+            let effective_format;
+            let raw = if self.kind == "audio_waveform" && key == "output_format" {
+                effective_format = self.effective_audio_waveform_output_format();
+                effective_format.as_str()
+            } else {
+                self.field(key)
+            };
             if raw.is_empty() {
                 continue;
             }
@@ -2687,8 +2733,16 @@ impl App {
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                let effective_choice =
+                    if self.operation.kind == "audio_waveform" && key == "output_format" {
+                        Some(self.operation.effective_audio_waveform_output_format())
+                    } else {
+                        None
+                    };
+                let current = effective_choice
+                    .as_deref()
+                    .unwrap_or_else(|| self.operation.field(key));
                 if choices.len() > 3 {
-                    let current = self.operation.field(key);
                     let next = choices
                         .iter()
                         .position(|&option| option == current)
@@ -4340,5 +4394,203 @@ mod operation_tests {
         )
         .expect("audio_waveform error formats human-readable lines");
         assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+    }
+
+    #[test]
+    fn audio_waveform_gui_live_output_format_click_overrides_saved_default() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-waveform-gui-live-format");
+        let dir = &data.path;
+        let source = dir.join("tone6s.wav");
+        let samples: Vec<f32> = (0..(48_000 * 6))
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        // 1. Reproduce Gap #64 #1 directly: set saved audio_waveform.output_format = "wav",
+        // open Operations > Audio waveform, set action to export, click the live rendered
+        // output_format button on the canvas to cycle wav -> mp3, set out.mp3, and click Run.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "audio_waveform.output_format=wav".into(),
+        ])
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        app.action("op:choice:action:export").unwrap();
+        app.draw(&mut canvas);
+
+        // With saved output_format = wav, the visible button starts at wav and its click
+        // action cycles to mp3.
+        let live_click = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .expect("output_format choice button rendered on canvas")
+            .action
+            .clone();
+        assert_eq!(live_click, "op:choice:output_format:mp3");
+        app.action(&live_click).unwrap();
+        app.draw(&mut canvas);
+
+        // After one click, the control visibly displays mp3 (so next cycle target is m4a).
+        let next_after_mp3 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(next_after_mp3, "op:choice:output_format:m4a");
+
+        let out_mp3 = dir.join("live_clicked.mp3");
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.operation.output = out_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_mp3: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_mp3["container"], "mp3");
+        assert_eq!(res_mp3["codec"], "mp3");
+        assert!(out_mp3.exists());
+        let mp3_bytes = fs::read(&out_mp3).unwrap();
+        assert!(!crate::audio_waveform_editor::walk_mp3_frames(&mp3_bytes)
+            .unwrap()
+            .is_empty());
+
+        // Verify cut, ringtone, and trim_silence also honor the live output_format choice
+        // over saved audio_waveform.output_format = "wav".
+        app.action("op:choice:action:cut").unwrap();
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "1.0".into());
+        app.operation
+            .fields
+            .insert("end_seconds".into(), "2.0".into());
+        let cut_mp3 = dir.join("live_cut.mp3");
+        app.operation.output = cut_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_cut: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_cut["container"], "mp3");
+        assert!(cut_mp3.exists());
+
+        // Out-of-range ringtone (start_seconds: 5, ringtone_seconds: 3 on 6s source) in GUI
+        // refuses with Error and writes no file.
+        app.action("op:choice:action:ringtone").unwrap();
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "5.0".into());
+        app.operation
+            .fields
+            .insert("ringtone_seconds".into(), "3.0".into());
+        let bad_ring = dir.join("bad_ring.mp3");
+        app.operation.output = bad_ring.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "expected GUI error, got {}",
+            app.operation.result
+        );
+        assert!(!bad_ring.exists());
+
+        // Valid ringtone + FLAC/Ogg export & read-back in GUI.
+        app.operation
+            .fields
+            .insert("start_seconds".into(), "1.0".into());
+        app.operation
+            .fields
+            .insert("ringtone_seconds".into(), "2.0".into());
+        app.action("op:choice:output_format:flac").unwrap();
+        let ring_flac = dir.join("ring.flac");
+        app.operation.output = ring_flac.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_ring_flac: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_ring_flac["codec"], "flac");
+        assert!(ring_flac.exists());
+
+        // Trim silence on the newly written FLAC source into Ogg FLAC via GUI.
+        app.operation.source = ring_flac.to_string_lossy().into_owned();
+        app.action("op:choice:action:trim_silence").unwrap();
+        app.action("op:choice:output_format:ogg").unwrap();
+        let trimmed_ogg = dir.join("trimmed.ogg");
+        app.operation.output = trimmed_ogg.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_trim_ogg: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_trim_ogg["codec"], "ogg-flac");
+        assert!(trimmed_ogg.exists());
+
+        // Analyze the Ogg FLAC output back in the GUI.
+        app.operation.source = trimmed_ogg.to_string_lossy().into_owned();
+        app.action("op:choice:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let res_analyze_ogg: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_analyze_ogg["carrier"], "decoded");
+        assert_eq!(res_analyze_ogg["sample_rate"], 48_000);
+
+        // 2. Reverse Gap #64 #1 reproduction: saved mp3, open Audio waveform, cycle live
+        // control to m4r (mp3 -> m4a -> m4r); output wrong.mp3 must be refused because
+        // visible control displays m4r, and output right.m4r must write M4R.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "audio_waveform.output_format=mp3".into(),
+        ])
+        .unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        app.action("op:choice:action:export").unwrap();
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.draw(&mut canvas);
+        let step1 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(step1, "op:choice:output_format:m4a");
+        app.action(&step1).unwrap();
+        app.draw(&mut canvas);
+        let step2 = app
+            .hits
+            .iter()
+            .find(|h| h.action.starts_with("op:choice:output_format:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_eq!(step2, "op:choice:output_format:m4r");
+        app.action(&step2).unwrap();
+        app.draw(&mut canvas);
+
+        let wrong_mp3 = dir.join("wrong_ext.mp3");
+        app.operation.output = wrong_mp3.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation
+                .result
+                .contains("The output must name a m4r file, because the output format is m4r"),
+            "unexpected result: {}",
+            app.operation.result
+        );
+        assert!(!wrong_mp3.exists());
+
+        let right_m4r = dir.join("right.m4r");
+        app.operation.output = right_m4r.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let res_m4r: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_m4r["container"], "m4r");
+        assert_eq!(res_m4r["codec"], "aac-lc");
+        assert!(right_m4r.exists());
     }
 }

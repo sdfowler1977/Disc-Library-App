@@ -1508,3 +1508,448 @@ fn mp3_encoder_supports_standard_rates_and_refuses_invalid_layouts() {
     let hi_rate = AudioBuffer::from_f32(&tone(440.0, 2048, 0.5, 96_000), 1, 96_000).unwrap();
     assert!(build_mp3(&hi_rate, 192).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Pure-Rust FLAC & Ogg FLAC decoder, ringtone range checks, and MP3 Xing/Info
+// ---------------------------------------------------------------------------
+
+struct BitPacker {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl BitPacker {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
+    }
+
+    fn push_bits(&mut self, value: u64, count: u32) {
+        for shift in (0..count).rev() {
+            let bit = ((value >> shift) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.bits += 1;
+            if self.bits == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits = 0;
+            }
+        }
+    }
+
+    fn push_signed(&mut self, value: i64, count: u32) {
+        let mask = if count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        self.push_bits((value as u64) & mask, count);
+    }
+
+    fn push_rice_residual(&mut self, residual: i64, k: u32) {
+        let folded: u64 = if residual >= 0 {
+            (residual as u64) << 1
+        } else {
+            (((-residual - 1) as u64) << 1) | 1
+        };
+        let q = folded >> k;
+        let r = if k > 0 { folded & ((1u64 << k) - 1) } else { 0 };
+        for _ in 0..q {
+            self.push_bits(0, 1);
+        }
+        self.push_bits(1, 1);
+        if k > 0 {
+            self.push_bits(r, k);
+        }
+    }
+
+    fn finish_zero_aligned(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.cur <<= 8 - self.bits;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+fn test_crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if (crc & 0x80) != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn test_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000) != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Build a synthetic RFC 9639 stereo FLAC stream exercising Mid-Side, Left-Side,
+/// and Side-Right stereo decorrelation, FIXED (order 2), LPC (order 3), Rice
+/// and Rice2 residual coding, escape partitions, and wasted bits-per-sample.
+fn build_synthetic_all_modes_flac(left: &[i16], right: &[i16], sample_rate: u32) -> Vec<u8> {
+    assert_eq!(left.len(), right.len());
+    let total = left.len();
+    assert_eq!(total, 576); // 3 frames of 192 samples (bs_code = 1)
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    // STREAMINFO (not last) + PADDING block (last)
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+    let mut si = [0u8; 34];
+    si[0..2].copy_from_slice(&192u16.to_be_bytes());
+    si[2..4].copy_from_slice(&192u16.to_be_bytes());
+    let packed: u32 = ((sample_rate & 0xF_FFFF) << 12) | (1 << 9) | (15 << 4);
+    si[10..14].copy_from_slice(&packed.to_be_bytes());
+    si[14..18].copy_from_slice(&(total as u32).to_be_bytes());
+    // Zero MD5 (allowed by RFC 9639; MD5 verification is separately tested on build_flac).
+    out.extend_from_slice(&si);
+    // PADDING block (last, 8 zero bytes)
+    out.extend_from_slice(&[0x81, 0x00, 0x00, 0x08]);
+    out.extend_from_slice(&[0u8; 8]);
+
+    // Frame 0 (0..192): Mid-Side (ch_code = 10), FIXED order 2 on Mid (Rice k=4),
+    // FIXED order 1 on Side (17-bit, Rice2 k=5).
+    {
+        let mut frame = vec![0xFF, 0xF8, 0x1A, (10 << 4) | (0b100 << 1), 0x00];
+        let c8 = test_crc8(&frame);
+        frame.push(c8);
+
+        let mut mid = [0i64; 192];
+        let mut side = [0i64; 192];
+        for i in 0..192 {
+            let l = i64::from(left[i]);
+            let r = i64::from(right[i]);
+            mid[i] = (l + r) >> 1;
+            side[i] = l - r;
+        }
+
+        let mut bp = BitPacker::new();
+        // Subframe 0 (Mid, 16-bit): FIXED order 2, wasted=0
+        bp.push_bits(0, 1);
+        bp.push_bits(8 + 2, 6);
+        bp.push_bits(0, 1);
+        bp.push_signed(mid[0], 16);
+        bp.push_signed(mid[1], 16);
+        bp.push_bits(0, 2); // Rice (4-bit param)
+        bp.push_bits(1, 4); // partition_order = 1 (2 partitions of 96)
+        bp.push_bits(6, 4); // partition 0 rice_param = 6
+        for i in 2..96 {
+            let pred = 2 * mid[i - 1] - mid[i - 2];
+            bp.push_rice_residual(mid[i] - pred, 6);
+        }
+        bp.push_bits(0x0F, 4); // partition 1: escape partition!
+        bp.push_bits(16, 5); // 16-bit raw signed residuals
+        for i in 96..192 {
+            let pred = 2 * mid[i - 1] - mid[i - 2];
+            bp.push_signed(mid[i] - pred, 16);
+        }
+
+        // Subframe 1 (Side, 17-bit!): FIXED order 1, wasted=0, Rice2 (5-bit param)
+        bp.push_bits(0, 1);
+        bp.push_bits(8 + 1, 6);
+        bp.push_bits(0, 1);
+        bp.push_signed(side[0], 17);
+        bp.push_bits(1, 2); // Rice2 (5-bit param)
+        bp.push_bits(0, 4); // partition_order = 0
+        bp.push_bits(7, 5); // rice_param = 7
+        for i in 1..192 {
+            bp.push_rice_residual(side[i] - side[i - 1], 7);
+        }
+
+        frame.extend_from_slice(&bp.finish_zero_aligned());
+        let c16 = test_crc16(&frame);
+        frame.extend_from_slice(&c16.to_be_bytes());
+        out.extend_from_slice(&frame);
+    }
+
+    // Frame 1 (192..384): Left-Side (ch_code = 8), LPC order 2 on Left, VERBATIM on Side (17-bit).
+    {
+        let mut frame = vec![0xFF, 0xF8, 0x1A, (8 << 4) | (0b100 << 1), 0x01];
+        let c8 = test_crc8(&frame);
+        frame.push(c8);
+
+        let l_slice = &left[192..384];
+        let r_slice = &right[192..384];
+        let mut bp = BitPacker::new();
+        // Subframe 0 (Left, 16-bit): LPC order 2 (type = 32 + 1 = 33), coeff_prec = 5 bits (code 4),
+        // shift = 2, coeffs = [6, -2] => pred = (6*s[i-1] - 2*s[i-2]) >> 2.
+        bp.push_bits(0, 1);
+        bp.push_bits(33, 6);
+        bp.push_bits(0, 1);
+        bp.push_signed(i64::from(l_slice[0]), 16);
+        bp.push_signed(i64::from(l_slice[1]), 16);
+        bp.push_bits(4, 4); // prec = 5 bits
+        bp.push_signed(2, 5); // qlp_shift = 2
+        bp.push_signed(6, 5); // coeff[0]
+        bp.push_signed(-2, 5); // coeff[1]
+        bp.push_bits(0, 2); // Rice
+        bp.push_bits(0, 4); // partition_order = 0
+        bp.push_bits(8, 4); // rice_param = 8
+        for i in 2..192 {
+            let pred = (6 * i64::from(l_slice[i - 1]) - 2 * i64::from(l_slice[i - 2])) >> 2;
+            bp.push_rice_residual(i64::from(l_slice[i]) - pred, 8);
+        }
+
+        // Subframe 1 (Side, 17-bit): VERBATIM
+        bp.push_bits(0, 1);
+        bp.push_bits(1, 6);
+        bp.push_bits(0, 1);
+        for i in 0..192 {
+            let side = i64::from(l_slice[i]) - i64::from(r_slice[i]);
+            bp.push_signed(side, 17);
+        }
+
+        frame.extend_from_slice(&bp.finish_zero_aligned());
+        let c16 = test_crc16(&frame);
+        frame.extend_from_slice(&c16.to_be_bytes());
+        out.extend_from_slice(&frame);
+    }
+
+    // Frame 2 (384..576): Side-Right (ch_code = 9), wasted_bits = 2 on Right when even*4,
+    // VERBATIM on Side (17-bit), VERBATIM with wasted_bits on Right.
+    {
+        let mut frame = vec![0xFF, 0xF8, 0x1A, (9 << 4) | (0b100 << 1), 0x02];
+        let c8 = test_crc8(&frame);
+        frame.push(c8);
+
+        let l_slice = &left[384..576];
+        let r_slice = &right[384..576];
+        let mut bp = BitPacker::new();
+
+        // Subframe 0 (Side, 17-bit): VERBATIM
+        bp.push_bits(0, 1);
+        bp.push_bits(1, 6);
+        bp.push_bits(0, 1);
+        for i in 0..192 {
+            bp.push_signed(i64::from(l_slice[i]) - i64::from(r_slice[i]), 17);
+        }
+
+        // Subframe 1 (Right, 16-bit): all samples in 384..576 chosen as multiples of 4 => wasted_bits = 2!
+        bp.push_bits(0, 1);
+        bp.push_bits(1, 6);
+        bp.push_bits(1, 1); // has_wasted = 1
+        bp.push_bits(0, 1); // 1 zero bit + terminating 1 bit => wasted = 2
+        bp.push_bits(1, 1);
+        for i in 0..192 {
+            assert_eq!(r_slice[i] & 0x03, 0);
+            bp.push_signed(i64::from(r_slice[i] >> 2), 14);
+        }
+
+        frame.extend_from_slice(&bp.finish_zero_aligned());
+        let c16 = test_crc16(&frame);
+        frame.extend_from_slice(&c16.to_be_bytes());
+        out.extend_from_slice(&frame);
+    }
+
+    out
+}
+
+#[test]
+fn flac_and_ogg_flac_decoder_roundtrips_all_modes_and_verifies_integrity() {
+    // 1. Lossless round-trip for 16-bit mono/stereo/6ch and 24-bit stereo across native FLAC & Ogg FLAC.
+    let pcm16: Vec<i16> = (0..4096)
+        .map(|i| (((i as f64 * 0.13).sin() * 28_000.0).round()) as i16)
+        .collect();
+    let buf16 = AudioBuffer::from_i16(&pcm16, 2, 44_100).unwrap();
+    let flac16 = build_flac(&buf16).unwrap();
+    let ogg16 = build_ogg_flac(&buf16).unwrap();
+    assert!(looks_like_flac(&flac16));
+    assert!(looks_like_flac(&ogg16));
+    assert!(!looks_like_flac(b"RIFF____WAVE"));
+
+    let dec_flac16 = decode_flac(&flac16).unwrap();
+    let dec_ogg16 = decode_flac(&ogg16).unwrap();
+    assert_eq!(dec_flac16.to_i16(), pcm16);
+    assert_eq!(dec_ogg16.to_i16(), pcm16);
+
+    let pcm24: Vec<i32> = (0..3000)
+        .map(|i| (((i as f64 * 0.07).cos() * 7_500_000.0).round()) as i32)
+        .collect();
+    let buf24 = AudioBuffer::from_i24(&pcm24, 2, 48_000).unwrap();
+    let flac24 = build_flac(&buf24).unwrap();
+    let ogg24 = build_ogg_flac(&buf24).unwrap();
+    assert_eq!(decode_flac(&flac24).unwrap().to_i24(), pcm24);
+    assert_eq!(decode_flac(&ogg24).unwrap().to_i24(), pcm24);
+
+    // 6-channel surround round-trip + disk read_flac.
+    let pcm6: Vec<i16> = (0..(6 * 1500))
+        .map(|i| ((i as i32 * 97) % 30_000 - 15_000) as i16)
+        .collect();
+    let buf6 = AudioBuffer::from_i16(&pcm6, 6, 48_000).unwrap();
+    let tmp = std::env::temp_dir().join(format!("waveform-flac-dec-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let flac6_path = tmp.join("surround.flac");
+    let ogg6_path = tmp.join("surround.ogg");
+    write_flac(&flac6_path, &buf6).unwrap();
+    write_ogg_flac(&ogg6_path, &buf6).unwrap();
+    assert_eq!(read_flac(&flac6_path).unwrap().to_i16(), pcm6);
+    assert_eq!(read_flac(&ogg6_path).unwrap().to_i16(), pcm6);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. Leading ID3v2 tag before fLaC stream marker.
+    let mut id3_prefixed = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 16];
+    id3_prefixed.extend_from_slice(&[0u8; 16]);
+    id3_prefixed.extend_from_slice(&flac16);
+    assert!(looks_like_flac(&id3_prefixed));
+    assert_eq!(decode_flac(&id3_prefixed).unwrap().to_i16(), pcm16);
+
+    // 3. Synthetic all-modes stream: Mid-Side (odd sums!), Left-Side, Side-Right,
+    // FIXED, LPC, Rice, Rice2, escape partition, wasted bits-per-sample, and PADDING metadata.
+    let mut left = Vec::with_capacity(576);
+    let mut right = Vec::with_capacity(576);
+    for i in 0..576 {
+        let l = (((i as f64 * 0.19).sin() * 20_000.0).round() as i16).wrapping_add((i & 1) as i16);
+        let mut r = ((i as f64 * 0.11).cos() * 18_000.0).round() as i16;
+        if i >= 384 {
+            r &= !0x03; // multiple of 4 for wasted_bits = 2 in frame 2
+        }
+        left.push(l);
+        right.push(r);
+    }
+    let synthetic = build_synthetic_all_modes_flac(&left, &right, 48_000);
+    let decoded_syn = decode_flac(&synthetic).unwrap();
+    assert_eq!(decoded_syn.sample_rate(), 48_000);
+    assert_eq!(decoded_syn.channels(), 2);
+    assert_eq!(decoded_syn.frames(), 576);
+    let syn_i16 = decoded_syn.to_i16();
+    for i in 0..576 {
+        assert_eq!(syn_i16[i * 2], left[i], "left mismatch at sample {i}");
+        assert_eq!(syn_i16[i * 2 + 1], right[i], "right mismatch at sample {i}");
+    }
+
+    // 4. Integrity failures: corrupt STREAMINFO MD5, corrupt frame CRC-16, corrupt Ogg CRC-32.
+    let mut bad_md5 = flac16.clone();
+    bad_md5[30] ^= 0xFF;
+    assert!(decode_flac(&bad_md5).unwrap_err().contains("MD5"));
+
+    let mut bad_crc16 = flac16.clone();
+    let last_idx = bad_crc16.len() - 1;
+    bad_crc16[last_idx] ^= 0x01;
+    assert!(decode_flac(&bad_crc16).unwrap_err().contains("CRC-16"));
+
+    let mut bad_ogg = ogg16.clone();
+    bad_ogg[22] ^= 0xFF;
+    assert!(decode_flac(&bad_ogg).unwrap_err().contains("CRC-32"));
+}
+
+#[test]
+fn ringtone_refuses_explicit_out_of_range_window_on_pcm_and_mp3() {
+    // 6-second PCM buffer at 48 kHz
+    let samples = tone(440.0, RATE as usize * 6, 0.5, RATE);
+    let buffer = AudioBuffer::from_f32(&samples, 1, RATE).unwrap();
+
+    // Explicit start_seconds: 5, ringtone_seconds: 3 (5..8s on 6s source) must error, never clamp to 1s.
+    let err = choose_ringtone_window(
+        &buffer,
+        &RingtoneSettings {
+            target_duration: Duration::from_secs(3),
+            start: Some(Duration::from_secs(5)),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+
+    // Exact boundary 3..6s on 6s source succeeds cleanly with 3s window.
+    let exact = choose_ringtone_window(
+        &buffer,
+        &RingtoneSettings {
+            target_duration: Duration::from_secs(3),
+            start: Some(Duration::from_secs(3)),
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.start_frame, RATE as u64 * 3);
+    assert_eq!(exact.frames, RATE as u64 * 3);
+
+    // 6-second MP3 stream (~230 frames at 44.1 kHz, 1152 samples/frame = ~6.008 s)
+    let mp3 = build_mp3(
+        &AudioBuffer::from_f32(&tone(440.0, 44_100 * 6, 0.5, 44_100), 1, 44_100).unwrap(),
+        128,
+    )
+    .unwrap();
+    let mp3_err = cut_ringtone(
+        &mp3,
+        &RingtoneSettings {
+            target_duration: Duration::from_secs(3),
+            start: Some(Duration::from_secs(5)),
+        },
+    )
+    .unwrap_err();
+    assert!(mp3_err.contains("exceeds"), "{mp3_err}");
+}
+
+#[test]
+fn mp3_slicing_strips_cbr_info_and_rewrites_vbr_xing_header_frames() {
+    // Build a 10-frame CBR stream prefixed with an Info header frame claiming 999 frames.
+    let make_mp3_frame = |bitrate_idx: u32, fill: u8| -> Vec<u8> {
+        let bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        let bps = bitrates[bitrate_idx as usize] * 1000;
+        let len = (144 * bps / 44_100) as usize;
+        let hdr: u32 = 0xFFE0_0000 | (0b11 << 19) | (0b01 << 17) | (1 << 16) | (bitrate_idx << 12);
+        let mut f = vec![fill; len];
+        f[0..4].copy_from_slice(&hdr.to_be_bytes());
+        f
+    };
+
+    let mut info_hdr = make_mp3_frame(9, 0);
+    info_hdr[36..40].copy_from_slice(b"Info");
+    info_hdr[40..44].copy_from_slice(&0x0000_0003u32.to_be_bytes());
+    info_hdr[44..48].copy_from_slice(&999u32.to_be_bytes());
+    info_hdr[48..52].copy_from_slice(&999_999u32.to_be_bytes());
+    let parsed_info = parse_mp3_frame(&info_hdr, 0).unwrap();
+    assert!(is_mp3_xing_or_vbri_frame(&info_hdr, &parsed_info));
+
+    let mut cbr_stream = info_hdr.clone();
+    for i in 0..10 {
+        cbr_stream.extend_from_slice(&make_mp3_frame(9, (i + 1) as u8));
+    }
+    // Slice first 4 audio frames (~100 ms): Info frame must be stripped completely.
+    let cbr_cut = slice_mp3_frames(&cbr_stream, Duration::ZERO, Duration::from_millis(100)).unwrap();
+    assert_eq!(cbr_cut.frames, 4);
+    let cbr_out_frames = walk_mp3_frames(&cbr_cut.bytes).unwrap();
+    assert_eq!(cbr_out_frames.len(), 4);
+    assert!(!is_mp3_xing_or_vbri_frame(&cbr_cut.bytes, &cbr_out_frames[0]));
+
+    // Build a VBR stream prefixed with a Xing header frame claiming 999 frames.
+    let mut xing_hdr = make_mp3_frame(9, 0);
+    xing_hdr[36..40].copy_from_slice(b"Xing");
+    xing_hdr[40..44].copy_from_slice(&0x0000_0003u32.to_be_bytes());
+    xing_hdr[44..48].copy_from_slice(&999u32.to_be_bytes());
+    let mut vbr_stream = xing_hdr;
+    for i in 0..10 {
+        let br_idx = if i % 2 == 0 { 9 } else { 11 }; // 128 kbps and 192 kbps
+        vbr_stream.extend_from_slice(&make_mp3_frame(br_idx, (i + 1) as u8));
+    }
+    let vbr_cut = slice_mp3_frames(&vbr_stream, Duration::ZERO, Duration::from_millis(100)).unwrap();
+    assert_eq!(vbr_cut.frames, 4);
+    let vbr_out_frames = walk_mp3_frames(&vbr_cut.bytes).unwrap();
+    assert_eq!(vbr_out_frames.len(), 5); // 1 rewritten Xing header + 4 VBR audio frames
+    assert!(is_mp3_xing_or_vbri_frame(&vbr_cut.bytes, &vbr_out_frames[0]));
+    let rewritten_count = u32::from_be_bytes(vbr_cut.bytes[44..48].try_into().unwrap());
+    let rewritten_bytes = u32::from_be_bytes(vbr_cut.bytes[48..52].try_into().unwrap());
+    assert_eq!(rewritten_count, 4);
+    assert_eq!(rewritten_bytes as usize, vbr_cut.bytes.len());
+}
