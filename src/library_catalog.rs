@@ -2179,15 +2179,16 @@ fn argument_path(input: &Value, key: &str) -> R<PathBuf> {
 }
 
 /// Reads the directory an action works in: the argument when it names one,
-/// the configured catalog directory when it does not. Non-string values are
-/// rejected explicitly instead of falling back silently.
+/// the configured catalog directory when the key is omitted. Explicit null,
+/// empty, whitespace-only, or non-string values are refused instead of
+/// falling back silently.
 fn argument_dir(input: &Value, config: &Config) -> R<PathBuf> {
     match input.get("directory") {
-        None | Some(Value::Null) => Ok(config.catalog_dir.clone()),
+        None => Ok(config.catalog_dir.clone()),
         Some(Value::String(text)) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                Ok(config.catalog_dir.clone())
+                Err("The catalog operation needs a directory.".into())
             } else {
                 Ok(PathBuf::from(trimmed))
             }
@@ -3234,6 +3235,18 @@ mod tests {
             json!({"action": "report", "directory": ["/x"]}),
             json!({"action": "recover", "directory": true}),
             json!({"action": "scan", "root": dir.display().to_string(), "directory": 42}),
+            json!({"action": "status", "directory": null}),
+            json!({"action": "status", "directory": ""}),
+            json!({"action": "status", "directory": "   "}),
+            json!({"action": "report", "directory": null}),
+            json!({"action": "report", "directory": ""}),
+            json!({"action": "report", "directory": " \t\n "}),
+            json!({"action": "recover", "directory": null}),
+            json!({"action": "recover", "directory": ""}),
+            json!({"action": "recover", "directory": "   "}),
+            json!({"action": "scan", "root": dir.display().to_string(), "directory": null}),
+            json!({"action": "scan", "root": dir.display().to_string(), "directory": ""}),
+            json!({"action": "scan", "root": dir.display().to_string(), "directory": "   "}),
         ] {
             assert!(
                 operation(&bad, &config).is_err(),

@@ -5196,6 +5196,11 @@ impl App for Desktop {
                     .descriptor(key)
                     .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
                 let (val, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    let raw = reg.get_text(key).map_err(|e| e.to_string())?;
+                    crate::engine_cli::operation_defaults(key, &raw)
+                        .map_err(|e| format!("studio.json: {key}: {e}"))?;
+                }
                 Ok(json!({
                     "key": desc.key,
                     "label": desc.label,
@@ -5264,6 +5269,12 @@ impl App for Desktop {
                         crate::settings_registry::SettingValue::Float(f)
                     }
                     crate::settings_registry::ValueType::Text => {
+                        if key == "pipeline.steps" {
+                            crate::planner::pipeline_steps(Some(&raw_val))?;
+                        }
+                        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                            crate::engine_cli::operation_defaults(key, &raw_val)?;
+                        }
                         crate::settings_registry::SettingValue::Text(raw_val.clone())
                     }
                 };

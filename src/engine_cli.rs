@@ -4324,7 +4324,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
     Ok(())
 }
 
-fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
@@ -4361,13 +4361,46 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "network_delivery" {
+        for key in values.keys() {
+            if !matches!(
+                key.as_str(),
+                "chunk_bytes" | "max_attempts" | "retry_backoff_ms" | "reserve_bytes"
+            ) {
+                return Err(format!("Unknown network_delivery field {key:?}"));
+            }
+        }
+        let _ = delivery_options(&Value::Object(values.clone()))?;
+    }
+    if name == "memory_budget" {
+        for key in values.keys() {
+            if !matches!(key.as_str(), "mode" | "ceiling_bytes" | "reserve_bytes") {
+                return Err(format!("Unknown memory_budget field {key:?}"));
+            }
+        }
+        if let Some(mode) = values.get("mode") {
+            if !mode.is_string() {
+                return Err("The memory budget mode must be text".into());
+            }
+        }
+        let _ = budget_config(&Value::Object(values.clone()))?;
+    }
     if name == "library_catalog" {
         reject_unknown_fields(
             &Value::Object(values.clone()),
             "library_catalog",
             &["directory"],
         )?;
-        let _ = operation_path(&Value::Object(values.clone()), "directory")?;
+        match values.get("directory") {
+            None => {}
+            Some(Value::String(text)) if !text.trim().is_empty() => {}
+            Some(Value::String(_)) => {
+                return Err("The catalog operation needs a directory.".into());
+            }
+            Some(_) => {
+                return Err("The catalog directory must be a text path.".into());
+            }
+        }
     }
     Ok(values)
 }

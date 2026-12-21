@@ -1155,3 +1155,222 @@ fn strict_fields_readonly_dirs_midfile_corruption_and_missing_file_report_e2e() 
     server.stop();
     scratch.cleanup();
 }
+
+/// Explicit `directory: null`, `""`, and whitespace-only `"   "` must be
+/// refused across CLI and all three MCP call forms (direct arguments,
+/// `input` object, and `input` text), while omitting `directory` still
+/// resolves to the configured catalog.
+#[test]
+fn explicit_null_empty_and_whitespace_directory_are_refused_across_cli_and_mcp() {
+    let scratch = Scratch::new();
+    library_tree(&scratch.library);
+
+    // Populate the configured default catalog so any silent fallback would
+    // observe 7 entries instead of failing.
+    let scanned = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+    assert_eq!(scanned["catalog"]["entries"], 7);
+
+    // Omitted `directory` still uses the configured default catalog on CLI.
+    let cli_omitted = scratch.operation(json!({"action": "status"}));
+    assert_eq!(cli_omitted["catalog"]["entries"], 7);
+    assert_eq!(
+        cli_omitted["catalog_dir"],
+        scratch.catalog_dir().display().to_string()
+    );
+
+    // Explicit null, empty, and whitespace-only `directory` must fail on CLI.
+    for bad_dir in [json!(null), json!(""), json!("   "), json!(" \t\n ")] {
+        for payload in [
+            json!({"action": "status", "directory": bad_dir}),
+            json!({"action": "report", "directory": bad_dir}),
+            json!({"action": "recover", "directory": bad_dir}),
+            json!({
+                "action": "scan",
+                "root": scratch.library.display().to_string(),
+                "directory": bad_dir,
+            }),
+            json!({
+                "action": "save",
+                "source": source(&scratch.library, "Movies/Dune.2021.mp4"),
+                "destination": scratch.destination.display().to_string(),
+                "directory": bad_dir,
+            }),
+        ] {
+            let err = scratch.operation_error(payload.clone());
+            assert!(
+                !err.trim().is_empty(),
+                "CLI must refuse explicit invalid directory in {payload}"
+            );
+        }
+    }
+
+    let mut server = LiveServer::start(&scratch.data);
+
+    // Omitted `directory` succeeds across all three MCP forms.
+    let mcp_direct_ok = server.call_direct(OPERATION, json!({"action": "status"}));
+    assert_eq!(mcp_direct_ok["catalog"]["entries"], 7);
+    let mcp_obj_ok = server.call(OPERATION, json!({"action": "status"}));
+    assert_eq!(mcp_obj_ok["catalog"]["entries"], 7);
+    let mcp_txt_ok = server.call_direct(
+        OPERATION,
+        json!({"input": json!({"action": "status"}).to_string()}),
+    );
+    assert_eq!(mcp_txt_ok["catalog"]["entries"], 7);
+
+    // Explicit null, empty, and whitespace-only `directory` must return
+    // `isError: true` across MCP direct arguments, `input` object, and `input` text.
+    for bad_dir in [json!(null), json!(""), json!("   ")] {
+        for action_payload in [
+            json!({"action": "status", "directory": bad_dir}),
+            json!({"action": "report", "directory": bad_dir}),
+            json!({"action": "recover", "directory": bad_dir}),
+            json!({
+                "action": "scan",
+                "root": scratch.library.display().to_string(),
+                "directory": bad_dir,
+            }),
+            json!({
+                "action": "save",
+                "source": source(&scratch.library, "Movies/Dune.2021.mp4"),
+                "destination": scratch.destination.display().to_string(),
+                "directory": bad_dir,
+            }),
+        ] {
+            // 1. Direct arguments
+            server.call_error(OPERATION, action_payload.clone());
+            // 2. Wrapped `input` object
+            server.call_error(OPERATION, json!({"input": action_payload}));
+            // 3. Wrapped `input` text
+            server.call_error(OPERATION, json!({"input": action_payload.to_string()}));
+        }
+    }
+
+    server.stop();
+    scratch.cleanup();
+}
+
+/// MCP `settings_set` runs the exact same `operation_defaults` validation as
+/// CLI `--settings-set`, refusing invalid `library_catalog` defaults with
+/// `isError: true` and leaving `studio.json` untouched on disk.
+#[test]
+fn mcp_settings_set_validates_library_catalog_operation_defaults_without_poisoning_studio_json() {
+    let scratch = Scratch::new();
+    library_tree(&scratch.library);
+    scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+
+    let studio_path = scratch.data.join("studio.json");
+    let initial_bytes = read_bytes(&studio_path);
+
+    let invalid_defaults = [
+        r#"{"root":"/x"}"#,
+        r#"{"action":"status"}"#,
+        r#"{"source":"/x"}"#,
+        r#"{"destination":"/x"}"#,
+        r#"{"file_name":"a.mp4"}"#,
+        r#"{"bogus":1}"#,
+        r#"{"directory":123}"#,
+        r#"{"directory":null}"#,
+        r#"{"directory":""}"#,
+        r#"{"directory":"   "}"#,
+        "not-json",
+    ];
+
+    // CLI `--settings-set` refuses every invalid saved default and leaves studio.json intact.
+    for bad in invalid_defaults {
+        let out = scratch
+            .command()
+            .arg("--settings-set")
+            .arg(format!("library_catalog={bad}"))
+            .output()
+            .expect("CLI --settings-set runs");
+        assert!(
+            !out.status.success(),
+            "CLI --settings-set should refuse library_catalog={bad}"
+        );
+        assert_eq!(
+            read_bytes(&studio_path),
+            initial_bytes,
+            "CLI --settings-set mutated studio.json on rejected library_catalog={bad}"
+        );
+    }
+
+    let mut server = LiveServer::start(&scratch.data);
+    let before_mcp_bytes = read_bytes(&studio_path);
+    assert_eq!(before_mcp_bytes, initial_bytes);
+
+    // MCP `settings_set` refuses every invalid `library_catalog` default (and
+    // invalid `network_delivery` default) with `isError: true` and writes nothing.
+    for bad in invalid_defaults {
+        server.call_error(
+            "settings_set",
+            json!({
+                "key": "library_catalog",
+                "value": bad,
+            }),
+        );
+        assert_eq!(
+            read_bytes(&studio_path),
+            before_mcp_bytes,
+            "MCP settings_set poisoned studio.json for library_catalog={bad}"
+        );
+    }
+    server.call_error(
+        "settings_set",
+        json!({
+            "key": "network_delivery",
+            "value": r#"{"bogus":1}"#,
+        }),
+    );
+    assert_eq!(
+        read_bytes(&studio_path),
+        before_mcp_bytes,
+        "MCP settings_set poisoned studio.json for network_delivery"
+    );
+
+    // Both CLI and MCP `library_catalog` remain completely usable afterward.
+    let cli_status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(cli_status["catalog"]["entries"], 7);
+    let mcp_status = server.call_direct(OPERATION, json!({"action": "status"}));
+    assert_eq!(mcp_status["catalog"]["entries"], 7);
+
+    // A valid `library_catalog` default saved via MCP `settings_set` persists
+    // cleanly, directs omitted-directory calls to that folder, and still does
+    // not mask explicit null/empty/whitespace `directory` refusals.
+    let alt_dir = scratch.data.join("alt-catalog");
+    let valid_default = json!({"directory": alt_dir.display().to_string()}).to_string();
+    let set_ok = server.call_direct(
+        "settings_set",
+        json!({
+            "key": "library_catalog",
+            "value": valid_default,
+        }),
+    );
+    assert_eq!(set_ok["key"], "library_catalog");
+
+    let alt_cli = scratch.operation(json!({"action": "status"}));
+    assert_eq!(alt_cli["catalog_dir"], alt_dir.display().to_string());
+    assert_eq!(alt_cli["catalog"]["entries"], 0);
+    assert!(!alt_dir.exists(), "read-only status must not create alt-catalog");
+
+    let alt_mcp = server.call_direct(OPERATION, json!({"action": "status"}));
+    assert_eq!(alt_mcp["catalog_dir"], alt_dir.display().to_string());
+
+    for bad_dir in [json!(null), json!(""), json!("   ")] {
+        scratch.operation_error(json!({"action": "status", "directory": bad_dir}));
+        server.call_error(OPERATION, json!({"action": "status", "directory": bad_dir}));
+        server.call_error(OPERATION, json!({"input": {"action": "status", "directory": bad_dir}}));
+        server.call_error(
+            OPERATION,
+            json!({"input": json!({"action": "status", "directory": bad_dir}).to_string()}),
+        );
+    }
+
+    server.stop();
+    scratch.cleanup();
+}

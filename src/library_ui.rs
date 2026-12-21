@@ -1,5 +1,97 @@
 use crate::library::{Plan as MovePlan, Settings as Shelves};
 use serde_json::Value as DiscPlan;
+
+fn split_path_segments(token: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for ch in token.chars() {
+        cur.push(ch);
+        if ch == '/' || ch == '\\' {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn wrap_catalog_column(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(12);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in trimmed.split_whitespace() {
+        let word_len = word.chars().count();
+        let cur_len = current.chars().count();
+        if word_len <= max_chars {
+            if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                lines.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        let mut path_line = String::new();
+        for seg in split_path_segments(word) {
+            let seg_len = seg.chars().count();
+            let pl_len = path_line.chars().count();
+            if seg_len <= max_chars {
+                if pl_len > 0 && pl_len + seg_len > max_chars {
+                    lines.push(std::mem::take(&mut path_line));
+                }
+                path_line.push_str(&seg);
+            } else {
+                if !path_line.is_empty() {
+                    lines.push(std::mem::take(&mut path_line));
+                }
+                let chars: Vec<char> = seg.chars().collect();
+                for chunk in chars.chunks(max_chars) {
+                    lines.push(chunk.iter().collect());
+                }
+            }
+        }
+        current = path_line;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_catalog_rows(
+    rows_text: &[(String, String, bool)],
+    span: i32,
+) -> Vec<(String, String, bool)> {
+    let left_max = ((span / 2 - 24) / 9).max(16) as usize;
+    let right_max = ((span / 2 - 16) / 8).max(18) as usize;
+    let mut wrapped = Vec::new();
+    for (left_t, right_t, flagged) in rows_text {
+        let left_lines = wrap_catalog_column(left_t, left_max);
+        let right_lines = wrap_catalog_column(right_t, right_max);
+        let count = left_lines.len().max(right_lines.len()).max(1);
+        for line_idx in 0..count {
+            wrapped.push((
+                left_lines.get(line_idx).cloned().unwrap_or_default(),
+                right_lines.get(line_idx).cloned().unwrap_or_default(),
+                *flagged,
+            ));
+        }
+    }
+    wrapped
+}
+
 #[derive(Default)]
 struct Librarian {
     settings: Option<Shelves>,
@@ -959,11 +1051,12 @@ impl App {
                     }
                 }
             }
-            let rows = ((sh - 200) / 34).max(1) as usize;
+            let visual_rows = wrap_catalog_rows(&rows_text, span);
+            let rows = ((sh - 200) / 28).max(1) as usize;
             self.lib.rows = rows;
-            let pos = self.lib.pos.min(rows_text.len().saturating_sub(1));
+            let pos = self.lib.pos.min(visual_rows.len().saturating_sub(1));
             self.lib.pos = pos;
-            if rows_text.is_empty() {
+            if visual_rows.is_empty() {
                 c.txt(
                     x,
                     t + 150,
@@ -975,13 +1068,13 @@ impl App {
                 );
             }
             for (idx, (left_t, right_t, flagged)) in
-                rows_text.iter().enumerate().skip(pos).take(rows)
+                visual_rows.iter().enumerate().skip(pos).take(rows)
             {
-                let y = t + 142 + (idx - pos) as i32 * 34;
-                c.txt(x, y + 4, span / 2 - 12, left_t, 14, true, WHITE);
+                let y = t + 142 + (idx - pos) as i32 * 28;
+                c.txt(x, y + 3, span / 2 - 12, left_t, 14, true, WHITE);
                 c.txt(
                     x + span / 2,
-                    y + 4,
+                    y + 3,
                     span / 2,
                     right_t,
                     14,
@@ -1005,7 +1098,7 @@ impl App {
                 bottom - 58,
                 86,
                 36,
-                if pos + rows < rows_text.len() {
+                if pos + rows < visual_rows.len() {
                     "lib:next"
                 } else {
                     ""
@@ -2071,4 +2164,35 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
         !data2.path.join("library-catalog").exists(),
         "opening empty Library catalog must not create missing directory"
     );
+
+    // Duplicate row details with long keeper paths wrap across multiple visual
+    // rows instead of clipping the trailing basis text with an ellipsis.
+    let sample_rows = vec![(
+        "Identical content".to_owned(),
+        "/tmp/library-media-folder/science-fiction/Dune.2021.copy.mp4 keeps 2 file(s)   ·   proven by digest".to_owned(),
+        true,
+    )];
+    for span in [824, 908] {
+        let wrapped = wrap_catalog_rows(&sample_rows, span);
+        assert!(
+            wrapped.len() >= 2,
+            "duplicate detail should wrap at span {span}: {wrapped:?}"
+        );
+        let right_max = ((span / 2 - 16) / 8).max(18) as usize;
+        for (_, right_line, _) in &wrapped {
+            assert!(
+                right_line.chars().count() <= right_max,
+                "wrapped line exceeds column budget ({right_max}): {right_line:?}"
+            );
+            assert!(!right_line.contains('…'), "unexpected ellipsis: {right_line:?}");
+        }
+        let joined = wrapped
+            .iter()
+            .map(|(_, r, _)| r.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("Dune.2021.copy.mp4"), "{joined}");
+        assert!(joined.contains("keeps 2 file(s)"), "{joined}");
+        assert!(joined.contains("proven by digest"), "{joined}");
+    }
 }
