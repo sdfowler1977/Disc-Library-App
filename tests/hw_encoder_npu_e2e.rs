@@ -426,48 +426,94 @@ fn codec_widgets_draw_both_widgets_and_run_commands_over_the_cli() {
 #[test]
 fn the_colour_widget_reports_a_real_av1_bitstream() {
     let data = scratch_dir("colour-report");
-    // ffmpeg must be installed to produce the bitstream, as the capture
-    // studio E2E requires it to verify media output.
-    let stream = data.join("sample.obu");
-    let produced = Command::new("ffmpeg")
-        .args([
+    // ffmpeg must be installed to produce the real AV1 bitstreams, as the
+    // capture studio E2E requires it to verify media output.
+    let cases = [
+        ("rav1e-main.obu", "librav1e", "obu", "yuv420p", 0u64, "main"),
+        ("rav1e-main.ivf", "librav1e", "ivf", "yuv420p", 0u64, "main"),
+        ("libaom-main.obu", "libaom-av1", "obu", "yuv420p", 0u64, "main"),
+        ("libaom-main.ivf", "libaom-av1", "ivf", "yuv420p", 0u64, "main"),
+    ];
+    let mut first_stream = None;
+    for (filename, encoder, format, pix_fmt, expected_profile, expected_profile_name) in cases {
+        let stream = data.join(filename);
+        let mut args = vec![
             "-v",
             "error",
             "-f",
             "lavfi",
             "-i",
             "testsrc=size=128x96:rate=25",
-            "-t",
-            "1",
+            "-frames:v",
+            "4",
+            "-pix_fmt",
+            pix_fmt,
             "-c:v",
-            "librav1e",
-            "-f",
-            "obu",
-        ])
-        .arg(&stream)
-        .output()
-        .expect("ffmpeg must be installed to produce the AV1 bitstream");
-    assert!(
-        produced.status.success(),
-        "ffmpeg failed: {}",
-        String::from_utf8_lossy(&produced.stderr)
-    );
-    assert!(std::fs::metadata(&stream).expect("the stream metadata").len() > 0);
+            encoder,
+        ];
+        if encoder == "libaom-av1" {
+            args.extend(["-cpu-used", "8"]);
+        }
+        args.extend(["-f", format]);
+        let produced = Command::new("ffmpeg")
+            .args(&args)
+            .arg(&stream)
+            .output()
+            .expect("ffmpeg must be installed to produce the AV1 bitstream");
+        assert!(
+            produced.status.success(),
+            "ffmpeg ({encoder} {format}) failed: {}",
+            String::from_utf8_lossy(&produced.stderr)
+        );
+        assert!(std::fs::metadata(&stream).expect("the stream metadata").len() > 0);
 
-    // The colour widget parses the real stream and reports what it carries.
-    let out = run_cli(&data, "--codec-widgets", json!({"stream": stream.to_str().expect("the path")}));
-    assert_eq!(out["stream"]["path"], stream.to_str().expect("the path"));
-    assert_eq!(out["stream"]["codec"], "av1");
-    assert!(out["stream"]["bytes"].as_u64().unwrap_or(0) > 0);
-    let colour = &out["state"]["widget.disc-library.hdr-color"];
-    assert_eq!(colour["state"], "declared");
-    let rows = rows_of(colour);
-    assert_eq!(row_value(&rows, "bit_depth")["value"], "8 bits");
-    for field in ["primaries", "transfer", "matrix", "signal_range"] {
-        assert!(row_value(&rows, field)["value"].is_string());
+        let stream_str = stream.to_str().expect("the path");
+        // The colour widget parses the real stream and reports what it carries.
+        let out = run_cli(&data, "--codec-widgets", json!({"stream": stream_str}));
+        assert_eq!(out["stream"]["path"], stream_str);
+        assert_eq!(out["stream"]["codec"], "av1");
+        assert!(out["stream"]["bytes"].as_u64().unwrap_or(0) > 0);
+        let seq = &out["stream"]["sequence_header"];
+        assert!(seq.is_object(), "{filename}: sequence_header must not be null: {out}");
+        assert_eq!(seq["profile"], expected_profile, "{filename}");
+        assert_eq!(seq["profile_name"], expected_profile_name, "{filename}");
+        assert_eq!(seq["bit_depth"], 8, "{filename}");
+        assert_eq!(seq["width"], 128, "{filename}");
+        assert_eq!(seq["height"], 96, "{filename}");
+        assert_eq!(seq["monochrome"], false, "{filename}");
+        assert_eq!(seq["chroma_subsampling_x"], true, "{filename}");
+        assert_eq!(seq["chroma_subsampling_y"], true, "{filename}");
+        assert!(seq["colour"].is_object(), "{filename}: colour config missing");
+
+        let colour = &out["state"]["widget.disc-library.hdr-color"];
+        assert_eq!(colour["state"], "declared", "{filename}: {colour}");
+        let rows = rows_of(colour);
+        assert_eq!(row_value(&rows, "bit_depth")["value"], "8 bits", "{filename}");
+        for field in ["primaries", "transfer", "matrix", "signal_range"] {
+            assert!(row_value(&rows, field)["value"].is_string(), "{filename} field {field}");
+        }
+
+        // `--hevc-av1-inspect` reads the same real .obu / .ivf bitstream cleanly.
+        let inspect_out = run_cli_args(&data, &["--hevc-av1-inspect", stream_str]);
+        assert!(
+            inspect_out.status.success(),
+            "--hevc-av1-inspect failed on {filename}: {}",
+            String::from_utf8_lossy(&inspect_out.stderr)
+        );
+        let inspect: Value =
+            serde_json::from_slice(&inspect_out.stdout).expect("valid inspect JSON");
+        assert_eq!(inspect["codec"], "av1", "{filename}");
+        assert_eq!(inspect["sequence_header"]["width"], 128, "{filename}");
+        assert_eq!(inspect["sequence_header"]["height"], 96, "{filename}");
+        assert_eq!(inspect["sequence_header"]["bit_depth"], 8, "{filename}");
+
+        if first_stream.is_none() {
+            first_stream = Some(stream);
+        }
     }
 
     // The copy command hands the report back over the same path.
+    let stream = first_stream.expect("at least one stream was tested");
     let copied = run_cli(
         &data,
         "--codec-widgets",
