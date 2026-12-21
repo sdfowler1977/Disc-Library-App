@@ -21,7 +21,7 @@ pub mod compute;
 pub mod containers;
 pub mod deinterlace;
 pub mod h264;
-mod h264_cabac;
+pub(crate) mod h264_cabac;
 mod h264_deblock;
 pub mod legacy;
 pub mod metadata;

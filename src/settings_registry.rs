@@ -2415,6 +2415,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "hevc_av1_upscale_sr",
+        "HEVC or AV1 super-resolution (scale or width/height, codec, denoise, sharpen, qp, audio bitrate)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

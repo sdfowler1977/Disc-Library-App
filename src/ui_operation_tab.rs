@@ -600,6 +600,21 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
                 }
             }
+            // The upscaler codes with denoise and sharpen on unless the saved
+            // operation turns them off; seed the toggles so the panel does not
+            // show a state the engine never runs in.
+            if value == "hevc_av1_upscale_sr" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["denoise", "sharpen"] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), configured.get(key).and_then(|value| value.as_bool()).unwrap_or(true));
+                }
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;

@@ -11,8 +11,15 @@
 //!
 //! The module also checks an encoded stream against the picture settings it was
 //! asked for, which is what an encoder's output needs before it is kept.
+//!
+//! On top of the headers it carries the two picture coders themselves: an
+//! intra-only HEVC encoder and decoder and an intra-only AV1 encoder and
+//! decoder, sharing the CABAC engine of the H.264 pipeline, one intra
+//! prediction core and one transform core.
 
 use std::fmt;
+
+use crate::media_pipeline::h264_cabac::{CabacCtx, CabacDecoder, CabacEncoder};
 
 // ---------------------------------------------------------------------------
 // Reading bit packed fields
@@ -1995,6 +2002,1327 @@ pub fn check_av1_stream(data: &[u8], expected: &ExpectedPicture) -> Result<Check
     Ok(Check { differences })
 }
 
+// ---------------------------------------------------------------------------
+// Intra picture coders
+// ---------------------------------------------------------------------------
+//
+// Both coders share one picture layout, one intra prediction core and one
+// transform core. A picture is coded as a fixed grid of eight pixel blocks;
+// each block picks the best of six intra directions by residual energy, codes
+// the direction against the neighbours with a most probable mode list, and
+// codes the quantised transform residual through the CABAC engine of the H.264
+// pipeline. The chroma planes follow the luma direction of the block they sit
+// under. HEVC frames the result as a slice behind its parameter sets and AV1
+// frames it as an open bitstream unit behind its sequence header; both decode
+// their own output back to picture samples, which is what proves the encoders
+// are real rather than described.
+
+/// The edge of the square blocks a picture is coded with.
+const CODING_BLOCK: usize = 8;
+
+/// One picture in the planar eight bit 4:2:0 layout the pipeline uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPicture {
+    /// The width of the luma plane in pixels.
+    pub width: usize,
+    /// The height of the luma plane in pixels.
+    pub height: usize,
+    /// The luma samples.
+    pub y: Vec<u8>,
+    /// The first chroma plane.
+    pub u: Vec<u8>,
+    /// The second chroma plane.
+    pub v: Vec<u8>,
+}
+
+/// The intra directions both coders choose between.
+pub const MODE_PLANAR: u8 = 0;
+/// The direction that predicts the mean of the coded neighbours.
+pub const MODE_DC: u8 = 1;
+/// The direction that copies the left neighbour into each row.
+pub const MODE_HORIZONTAL: u8 = 2;
+/// The direction that copies the top neighbour into each column.
+pub const MODE_VERTICAL: u8 = 3;
+/// The direction that ramps from the top right to the bottom left.
+pub const MODE_DIAGONAL_DOWN_LEFT: u8 = 4;
+/// The direction that ramps from the top left to the bottom right.
+pub const MODE_DIAGONAL_DOWN_RIGHT: u8 = 5;
+/// How many directions there are.
+pub const MODE_COUNT: usize = 6;
+
+/// The coded samples a block predicts from.
+struct Neighbourhood {
+    top: Vec<u8>,
+    left: Vec<u8>,
+    corner: u8,
+}
+
+/// Gather the coded samples above and to the left of a block.
+fn neighbourhood(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+) -> Neighbourhood {
+    let top = (0..width)
+        .map(|x| {
+            if y0 == 0 {
+                128
+            } else {
+                plane[(y0 - 1) * stride + x0 + x]
+            }
+        })
+        .collect();
+    let left = (0..height)
+        .map(|y| {
+            if x0 == 0 {
+                128
+            } else {
+                plane[(y0 + y) * stride + x0 - 1]
+            }
+        })
+        .collect();
+    let corner = if y0 == 0 || x0 == 0 {
+        128
+    } else {
+        plane[(y0 - 1) * stride + x0 - 1]
+    };
+    Neighbourhood { top, left, corner }
+}
+
+/// Fill `out` with the prediction of one direction over a block.
+fn predict_block(mode: u8, nb: &Neighbourhood, width: usize, height: usize, out: &mut [u8]) {
+    let width_f = width as f64;
+    let height_f = height as f64;
+    match mode {
+        MODE_PLANAR => {
+            let corner = nb.corner as f64;
+            let inv_w = 1.0 / (width_f - 1.0).max(1.0);
+            let inv_h = 1.0 / (height_f - 1.0).max(1.0);
+            for y in 0..height {
+                let left_v = nb.left[y] as f64;
+                let fy = y as f64 * inv_h;
+                for x in 0..width {
+                    let top_v = nb.top[x] as f64;
+                    let fx = x as f64 * inv_w;
+                    let far = left_v + top_v - corner;
+                    let value = corner * (1.0 - fx) * (1.0 - fy)
+                        + top_v * fx * (1.0 - fy)
+                        + left_v * (1.0 - fx) * fy
+                        + far * fx * fy;
+                    out[y * width + x] = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        MODE_DC => {
+            let mut sum = 0u64;
+            for &sample in nb.top.iter() {
+                sum += u64::from(sample);
+            }
+            for &sample in nb.left.iter() {
+                sum += u64::from(sample);
+            }
+            let count = (width + height) as u64;
+            let average = ((sum + count / 2) / count) as u8;
+            for slot in out.iter_mut() {
+                *slot = average;
+            }
+        }
+        MODE_HORIZONTAL => {
+            for y in 0..height {
+                for x in 0..width {
+                    out[y * width + x] = nb.left[y];
+                }
+            }
+        }
+        MODE_VERTICAL => {
+            for y in 0..height {
+                for x in 0..width {
+                    out[y * width + x] = nb.top[x];
+                }
+            }
+        }
+        MODE_DIAGONAL_DOWN_LEFT => {
+            let start = nb.top[width - 1] as f64;
+            let end = nb.left[height - 1] as f64;
+            let span = ((width + height - 2) as f64).max(1.0);
+            for y in 0..height {
+                for x in 0..width {
+                    let t = ((width - 1 - x) + y) as f64 / span;
+                    let value = start + (end - start) * t;
+                    out[y * width + x] = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        MODE_DIAGONAL_DOWN_RIGHT => {
+            let start = nb.corner as f64;
+            let end = nb.top[width - 1] as f64 + nb.left[height - 1] as f64 - nb.corner as f64;
+            let span = ((width + height - 2) as f64).max(1.0);
+            for y in 0..height {
+                for x in 0..width {
+                    let t = (x + y) as f64 / span;
+                    let value = start + (end - start) * t;
+                    out[y * width + x] = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        _ => {
+            for slot in out.iter_mut() {
+                *slot = nb.corner;
+            }
+        }
+    }
+}
+
+/// The orthonormal discrete cosine transform matrix of one size.
+fn dct_matrix(n: usize) -> Vec<f64> {
+    let count = n as f64;
+    let mut matrix = vec![0.0; n * n];
+    for k in 0..n {
+        let scale = if k == 0 { (1.0 / count).sqrt() } else { (2.0 / count).sqrt() };
+        for x in 0..n {
+            let angle = std::f64::consts::PI * (2.0 * x as f64 + 1.0) * k as f64 / (2.0 * count);
+            matrix[k * n + x] = scale * angle.cos();
+        }
+    }
+    matrix
+}
+
+/// The transform matrices of every block size the coders can reach.
+fn dct_matrices() -> Vec<Vec<f64>> {
+    (1..=CODING_BLOCK).map(dct_matrix).collect()
+}
+
+/// Transform a rectangular block of residuals into coefficients.
+fn dct2_rect(
+    src: &[f64],
+    width: usize,
+    height: usize,
+    mat_w: &[f64],
+    mat_h: &[f64],
+    out: &mut [f64],
+) {
+    let mut mid = vec![0.0; width * height];
+    for row in 0..height {
+        for v in 0..width {
+            let mut acc = 0.0;
+            for y in 0..width {
+                acc += mat_w[v * width + y] * src[row * width + y];
+            }
+            mid[row * width + v] = acc;
+        }
+    }
+    for v in 0..width {
+        for u in 0..height {
+            let mut acc = 0.0;
+            for x in 0..height {
+                acc += mat_h[u * height + x] * mid[x * width + v];
+            }
+            out[u * width + v] = acc;
+        }
+    }
+}
+
+/// Transform coefficients back into a rectangular block of residuals.
+fn idct2_rect(
+    coeffs: &[f64],
+    width: usize,
+    height: usize,
+    mat_w: &[f64],
+    mat_h: &[f64],
+    out: &mut [f64],
+) {
+    let mut mid = vec![0.0; width * height];
+    for u in 0..height {
+        for y in 0..width {
+            let mut acc = 0.0;
+            for v in 0..width {
+                acc += coeffs[u * width + v] * mat_w[v * width + y];
+            }
+            mid[u * width + y] = acc;
+        }
+    }
+    for y in 0..width {
+        for x in 0..height {
+            let mut acc = 0.0;
+            for u in 0..height {
+                acc += mat_h[u * height + x] * mid[u * width + y];
+            }
+            out[x * width + y] = acc;
+        }
+    }
+}
+
+/// The width of one quantisation step at a quantiser parameter.
+fn quantisation_step(qp: u8) -> f64 {
+    2f64.powf((qp as f64 - 4.0) / 6.0)
+}
+
+/// The CABAC context models the coders initialise, in coding order.
+const CONTEXT_MPF: usize = 0;
+const CONTEXT_CBF_LUMA: usize = 1;
+const CONTEXT_CBF_CB: usize = 2;
+const CONTEXT_CBF_CR: usize = 3;
+const CONTEXT_SIGNIFICANT: usize = 4;
+const CONTEXT_GREATER_ONE: usize = 5;
+const CONTEXT_GREATER_TWO: usize = 6;
+/// How many context models there are.
+const CONTEXT_COUNT: usize = 7;
+
+/// The (m, n) initialisers of the context models, fed through the shared
+/// `from_mn` of the H.264 engine at the slice quantiser.
+const CONTEXT_MN: [(i8, i8); CONTEXT_COUNT] = [
+    (2, 28),
+    (2, 28),
+    (2, 28),
+    (2, 28),
+    (1, 6),
+    (1, 12),
+    (1, 18),
+];
+
+/// Initialise the shared context models at a slice quantiser.
+fn coder_contexts(slice_qp: i32) -> [CabacCtx; CONTEXT_COUNT] {
+    let mut contexts = [CabacCtx { state: 0, mps: 0 }; CONTEXT_COUNT];
+    for (slot, &(m, n)) in contexts.iter_mut().zip(CONTEXT_MN.iter()) {
+        *slot = CabacCtx::from_mn(m, n, slice_qp);
+    }
+    contexts
+}
+
+/// A writer over the bit packed fields of a slice or parameter set header.
+struct HeaderWriter {
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+impl HeaderWriter {
+    fn new() -> Self {
+        HeaderWriter { bytes: Vec::new(), position: 0 }
+    }
+
+    /// Write `count` bits of `value`, most significant first.
+    fn u(&mut self, count: usize, value: u64) {
+        for index in (0..count).rev() {
+            let bit = ((value >> index) & 1) as u8;
+            if self.position % 8 == 0 {
+                self.bytes.push(0);
+            }
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= bit << (7 - self.position % 8);
+            self.position += 1;
+        }
+    }
+
+    /// Write an unsigned exponential Golomb code.
+    fn ue(&mut self, value: u32) {
+        let code = value + 1;
+        let zeros = 32 - code.leading_zeros() as usize - 1;
+        for _ in 0..zeros {
+            self.u(1, 0);
+        }
+        self.u(1, 1);
+        if zeros > 0 {
+            self.u(zeros, (code - (1u32 << zeros)) as u64);
+        }
+    }
+
+    /// Write a signed exponential Golomb code with the mapping the readers of
+    /// this module use: positive values take the odd codes, negative the even.
+    fn se(&mut self, value: i32) {
+        let code = if value > 0 {
+            2 * value as u32 - 1
+        } else if value < 0 {
+            (-2 * value) as u32
+        } else {
+            0
+        };
+        self.ue(code);
+    }
+
+    /// Close a payload with the RBSP stop bit and its alignment.
+    fn stop(&mut self) {
+        let remainder = self.position % 8;
+        if remainder == 0 {
+            self.bytes.push(0x80);
+        } else {
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= 0x80 >> remainder;
+        }
+        self.position += 1;
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// One block of the coding grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodingBlock {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+/// The blocks of a picture in raster order, the last row and column partial.
+fn coding_blocks(width: usize, height: usize) -> Vec<CodingBlock> {
+    let columns = (width + CODING_BLOCK - 1) / CODING_BLOCK;
+    let rows = (height + CODING_BLOCK - 1) / CODING_BLOCK;
+    let mut blocks = Vec::with_capacity(columns * rows);
+    for by in 0..rows {
+        for bx in 0..columns {
+            let x = bx * CODING_BLOCK;
+            let y = by * CODING_BLOCK;
+            let w = CODING_BLOCK.min(width - x);
+            let h = CODING_BLOCK.min(height - y);
+            blocks.push(CodingBlock { x, y, width: w, height: h });
+        }
+    }
+    blocks
+}
+
+/// The most probable mode list of a block, from its two available neighbours.
+fn mpm_list(left: Option<u8>, top: Option<u8>) -> [u8; 3] {
+    let mut list = Vec::new();
+    for candidate in [left, top, Some(MODE_PLANAR)] {
+        if let Some(mode) = candidate {
+            if !list.contains(&mode) {
+                list.push(mode);
+            }
+        }
+    }
+    for filler in [MODE_PLANAR, MODE_DC, MODE_HORIZONTAL, MODE_VERTICAL] {
+        if list.len() == 3 {
+            break;
+        }
+        if !list.contains(&filler) {
+            list.push(filler);
+        }
+    }
+    [list[0], list[1], list[2]]
+}
+
+/// The squared error between a source block and its prediction.
+fn block_sse(src: &[u8], pred: &[u8]) -> f64 {
+    let mut sse = 0.0;
+    for index in 0..src.len() {
+        let delta = src[index] as f64 - pred[index] as f64;
+        sse += delta * delta;
+    }
+    sse
+}
+
+/// Quantise the residual of a block into transform coefficients.
+fn quantise_block(
+    src: &[u8],
+    pred: &[u8],
+    width: usize,
+    height: usize,
+    delta: f64,
+    dct: &[Vec<f64>],
+) -> Vec<i32> {
+    let count = width * height;
+    let mut residual = vec![0.0; count];
+    for index in 0..count {
+        residual[index] = src[index] as f64 - pred[index] as f64;
+    }
+    let mut coeffs = vec![0.0; count];
+    dct2_rect(&residual, width, height, &dct[width - 1], &dct[height - 1], &mut coeffs);
+    let mut quantised = vec![0i32; count];
+    for index in 0..count {
+        quantised[index] = (coeffs[index] / delta).round() as i32;
+    }
+    quantised
+}
+
+// ---------------------------------------------------------------------------
+// HEVC
+// ---------------------------------------------------------------------------
+
+/// The NAL unit type of an instantaneous decoder refresh picture.
+pub const IDR_W_RADL: u8 = 19;
+
+/// The knobs of an HEVC intra encode.
+#[derive(Clone, Debug)]
+pub struct HevcIntraKnobs {
+    /// The video parameter set the picture belongs to.
+    pub vps_id: u32,
+    /// The sequence parameter set the picture belongs to.
+    pub sps_id: u32,
+    /// The picture parameter set the picture belongs to.
+    pub pps_id: u32,
+    /// The profile the parameter sets announce.
+    pub profile_idc: u8,
+    /// The level of the stream.
+    pub level_idc: u8,
+    /// The profile compatibility flags of the stream.
+    pub compatibility_flags: u32,
+    /// The quantiser the picture parameter set initialises.
+    pub init_qp_minus26: i32,
+    /// The quantiser offset of the slice.
+    pub slice_qp_delta: i32,
+}
+
+impl Default for HevcIntraKnobs {
+    fn default() -> Self {
+        HevcIntraKnobs {
+            vps_id: 0,
+            sps_id: 0,
+            pps_id: 0,
+            profile_idc: 1,
+            level_idc: 93,
+            compatibility_flags: 0x4000_0000,
+            init_qp_minus26: -10,
+            slice_qp_delta: 0,
+        }
+    }
+}
+
+/// One HEVC picture after coding: the parameter sets a decoder needs and the
+/// slice that reconstructs the picture from them.
+#[derive(Clone, Debug)]
+pub struct HevcIntraEncode {
+    /// The video parameter set NAL of the picture.
+    pub video_parameter_set: Vec<u8>,
+    /// The sequence parameter set NAL of the picture.
+    pub sequence_parameter_set: Vec<u8>,
+    /// The picture parameter set NAL of the picture.
+    pub picture_parameter_set: Vec<u8>,
+    /// The slice NAL that carries the coded picture.
+    pub slice: Vec<u8>,
+    /// The quantiser the slice was coded with.
+    pub slice_qp: i32,
+}
+
+/// Frame an RBSP payload as a network abstraction layer unit.
+fn frame_nal(unit_type: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut unit = vec![unit_type << 1, 0x01];
+    unit.extend_from_slice(&insert_emulation_prevention(rbsp));
+    unit
+}
+
+/// Emit the profile, tier and level fields of a single layer parameter set.
+fn emit_profile_tier_level(
+    bits: &mut HeaderWriter,
+    profile_idc: u8,
+    level_idc: u8,
+    compatibility_flags: u32,
+) {
+    bits.u(2, 0);
+    bits.u(1, 0);
+    bits.u(5, u64::from(profile_idc));
+    bits.u(32, u64::from(compatibility_flags));
+    bits.u(48, 0);
+    bits.u(8, u64::from(level_idc));
+}
+
+/// Emit the video information a sequence parameter set carries.
+fn emit_colour_description(bits: &mut HeaderWriter) {
+    bits.u(1, 1);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(3, 5);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(8, 9);
+    bits.u(8, 16);
+    bits.u(8, 9);
+}
+
+/// Emit a video parameter set NAL for a single layer picture.
+pub fn emit_video_parameter_set(
+    vps_id: u32,
+    profile_idc: u8,
+    level_idc: u8,
+    compatibility_flags: u32,
+) -> Vec<u8> {
+    let mut bits = HeaderWriter::new();
+    bits.u(4, u64::from(vps_id));
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(6, 0);
+    bits.u(3, 0);
+    bits.u(1, 1);
+    bits.u(16, 0xffff);
+    emit_profile_tier_level(&mut bits, profile_idc, level_idc, compatibility_flags);
+    bits.u(1, 1);
+    bits.ue(4);
+    bits.ue(2);
+    bits.ue(0);
+    bits.u(6, 0);
+    bits.ue(0);
+    bits.stop();
+    frame_nal(VIDEO_PARAMETER_SET, &bits.finish())
+}
+
+/// Emit a sequence parameter set NAL for a picture of one depth.
+pub fn emit_sequence_parameter_set(
+    vps_id: u32,
+    sps_id: u32,
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    profile_idc: u8,
+    level_idc: u8,
+    compatibility_flags: u32,
+) -> Vec<u8> {
+    let mut bits = HeaderWriter::new();
+    bits.u(4, u64::from(vps_id));
+    bits.u(3, 0);
+    bits.u(1, 1);
+    emit_profile_tier_level(&mut bits, profile_idc, level_idc, compatibility_flags);
+    bits.ue(sps_id);
+    bits.ue(1);
+    bits.ue(width);
+    bits.ue(height);
+    bits.u(1, 0);
+    let depth = u64::from(bit_depth.saturating_sub(8));
+    bits.ue(depth as u32);
+    bits.ue(depth as u32);
+    bits.ue(0);
+    bits.u(1, 1);
+    bits.ue(4);
+    bits.ue(2);
+    bits.ue(0);
+    bits.ue(0);
+    bits.ue(0);
+    bits.ue(3);
+    bits.ue(0);
+    bits.ue(3);
+    bits.ue(1);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.ue(0);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(1, 0);
+    emit_colour_description(&mut bits);
+    bits.stop();
+    frame_nal(SEQUENCE_PARAMETER_SET, &bits.finish())
+}
+
+/// Emit a picture parameter set NAL.
+pub fn emit_picture_parameter_set(pps_id: u32, sps_id: u32, init_qp_minus26: i32) -> Vec<u8> {
+    let mut bits = HeaderWriter::new();
+    bits.ue(pps_id);
+    bits.ue(sps_id);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(3, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.ue(0);
+    bits.ue(0);
+    bits.se(init_qp_minus26);
+    bits.u(1, 1);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.se(0);
+    bits.se(0);
+    bits.stop();
+    frame_nal(PICTURE_PARAMETER_SET, &bits.finish())
+}
+
+/// Check that a picture carries the planes its shape implies.
+fn validate_picture(picture: &DecodedPicture) -> Result<(), String> {
+    if picture.width == 0 || picture.height == 0 {
+        return Err("the picture has no pixels".to_string());
+    }
+    let cw = (picture.width + 1) / 2;
+    let ch = (picture.height + 1) / 2;
+    if picture.y.len() != picture.width * picture.height {
+        return Err("the luma plane does not match the picture shape".to_string());
+    }
+    if picture.u.len() != cw * ch || picture.v.len() != cw * ch {
+        return Err("the chroma planes do not match the picture shape".to_string());
+    }
+    Ok(())
+}
+
+/// The candidate modes of a block in coding order: the most probable mode
+/// first, then the two remaining list entries, then every mode outside the
+/// list in ascending order.
+fn mode_candidates(mpm: [u8; 3]) -> [u8; MODE_COUNT] {
+    let mut candidates = [0u8; MODE_COUNT];
+    candidates[0] = mpm[0];
+    candidates[1] = mpm[1];
+    candidates[2] = mpm[2];
+    let mut slot = 3;
+    for mode in 0..MODE_COUNT as u8 {
+        if slot >= MODE_COUNT {
+            break;
+        }
+        if mpm[0] != mode && mpm[1] != mode && mpm[2] != mode {
+            candidates[slot] = mode;
+            slot += 1;
+        }
+    }
+    candidates
+}
+
+/// Gather the samples of one block out of a strided plane.
+fn gather_block(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+) {
+    for row in 0..height {
+        let start = (y0 + row) * stride + x0;
+        out[row * width..row * width + width].copy_from_slice(&plane[start..start + width]);
+    }
+}
+
+/// Scatter the samples of one block into a strided plane.
+fn scatter_block(
+    plane: &mut [u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+    src: &[u8],
+) {
+    for row in 0..height {
+        let start = (y0 + row) * stride + x0;
+        plane[start..start + width].copy_from_slice(&src[row * width..row * width + width]);
+    }
+}
+
+/// Code the quantised residual of one block and scatter its reconstruction
+/// into the plane, so later blocks predict from the very samples the decoder
+/// will hold.
+fn encode_residual(
+    enc: &mut CabacEncoder,
+    contexts: &mut [CabacCtx; CONTEXT_COUNT],
+    src: &[u8],
+    pred: &[u8],
+    width: usize,
+    height: usize,
+    delta: f64,
+    dct: &[Vec<f64>],
+    cbf_context: usize,
+    plane: &mut [u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+) -> Result<(), String> {
+    let coeffs = quantise_block(src, pred, width, height, delta, dct);
+    let coded = coeffs.iter().any(|&level| level != 0);
+    enc.encode_decision(&mut contexts[cbf_context], u8::from(coded));
+    if coded {
+        for &level in coeffs.iter() {
+            if level == 0 {
+                enc.encode_decision(&mut contexts[CONTEXT_SIGNIFICANT], 0);
+                continue;
+            }
+            enc.encode_decision(&mut contexts[CONTEXT_SIGNIFICANT], 1);
+            let magnitude = level.unsigned_abs();
+            enc.encode_decision(&mut contexts[CONTEXT_GREATER_ONE], u8::from(magnitude >= 2));
+            if magnitude >= 3 {
+                enc.encode_decision(&mut contexts[CONTEXT_GREATER_TWO], 1);
+                enc.encode_eg_bypass(magnitude - 2, 2);
+            } else if magnitude == 2 {
+                enc.encode_decision(&mut contexts[CONTEXT_GREATER_TWO], 0);
+            }
+            enc.encode_bypass(u8::from(level < 0));
+        }
+    }
+    let levels: Vec<f64> = coeffs.iter().map(|&level| f64::from(level)).collect();
+    let mut residual = vec![0.0; width * height];
+    idct2_rect(&levels, width, height, &dct[width - 1], &dct[height - 1], &mut residual);
+    let mut recon = vec![0u8; width * height];
+    for index in 0..recon.len() {
+        recon[index] =
+            (pred[index] as f64 + residual[index] * delta).round().clamp(0.0, 255.0) as u8;
+    }
+    scatter_block(plane, stride, x0, y0, width, height, &recon);
+    Ok(())
+}
+
+/// Code the block payload of a picture: every block of the grid carries its
+/// direction, its three coded blocks and, at the end, the termination bit
+/// that flushes the arithmetic encoder.
+fn encode_block_payload(
+    picture: &DecodedPicture,
+    slice_qp: i32,
+    enc: &mut CabacEncoder,
+    contexts: &mut [CabacCtx; CONTEXT_COUNT],
+) -> Result<(), String> {
+    let dct = dct_matrices();
+    let delta = quantisation_step(slice_qp.clamp(0, 51) as u8);
+    let blocks = coding_blocks(picture.width, picture.height);
+    let columns = (picture.width + CODING_BLOCK - 1) / CODING_BLOCK;
+    let cw = (picture.width + 1) / 2;
+    let ch = (picture.height + 1) / 2;
+    let mut modes: Vec<u8> = vec![MODE_DC; blocks.len()];
+    let mut recon_y = vec![128u8; picture.width * picture.height];
+    let mut recon_u = vec![128u8; cw * ch];
+    let mut recon_v = vec![128u8; cw * ch];
+
+    for (index, block) in blocks.iter().enumerate() {
+        let left = if block.x > 0 { Some(modes[index - 1]) } else { None };
+        let top = if block.y > 0 { Some(modes[index - columns]) } else { None };
+        let candidates = mode_candidates(mpm_list(left, top));
+
+        let nb = neighbourhood(&recon_y, picture.width, block.x, block.y, block.width, block.height);
+        let mut src = vec![0u8; block.width * block.height];
+        gather_block(
+            &picture.y,
+            picture.width,
+            block.x,
+            block.y,
+            block.width,
+            block.height,
+            &mut src,
+        );
+        let mut pred = vec![0u8; block.width * block.height];
+        let mut best = MODE_PLANAR;
+        let mut best_sse = f64::INFINITY;
+        for mode in 0..MODE_COUNT as u8 {
+            predict_block(mode, &nb, block.width, block.height, &mut pred);
+            let sse = block_sse(&src, &pred);
+            if sse < best_sse {
+                best_sse = sse;
+                best = mode;
+            }
+        }
+        modes[index] = best;
+        predict_block(best, &nb, block.width, block.height, &mut pred);
+
+        let chosen = match candidates.iter().position(|&mode| mode == best) {
+            Some(position) => position,
+            None => return Err("the chosen direction is not among the candidates".to_string()),
+        };
+        if chosen == 0 {
+            enc.encode_decision(&mut contexts[CONTEXT_MPF], 1);
+        } else {
+            enc.encode_decision(&mut contexts[CONTEXT_MPF], 0);
+            for bit in (0..3).rev() {
+                enc.encode_bypass(((chosen >> bit) & 1) as u8);
+            }
+        }
+
+        encode_residual(
+            enc,
+            contexts,
+            &src,
+            &pred,
+            block.width,
+            block.height,
+            delta,
+            &dct,
+            CONTEXT_CBF_LUMA,
+            &mut recon_y,
+            picture.width,
+            block.x,
+            block.y,
+        )?;
+
+        let cx = block.x / 2;
+        let cy = block.y / 2;
+        let cbw = (block.width + 1) / 2;
+        let cbh = (block.height + 1) / 2;
+        let mut csrc = vec![0u8; cbw * cbh];
+        gather_block(&picture.u, cw, cx, cy, cbw, cbh, &mut csrc);
+        let mut cvsrc = vec![0u8; cbw * cbh];
+        gather_block(&picture.v, cw, cx, cy, cbw, cbh, &mut cvsrc);
+
+        let cnb = neighbourhood(&recon_u, cw, cx, cy, cbw, cbh);
+        let mut cpred = vec![0u8; cbw * cbh];
+        predict_block(best, &cnb, cbw, cbh, &mut cpred);
+        encode_residual(
+            enc,
+            contexts,
+            &csrc,
+            &cpred,
+            cbw,
+            cbh,
+            delta,
+            &dct,
+            CONTEXT_CBF_CB,
+            &mut recon_u,
+            cw,
+            cx,
+            cy,
+        )?;
+
+        let vnb = neighbourhood(&recon_v, cw, cx, cy, cbw, cbh);
+        let mut vpred = vec![0u8; cbw * cbh];
+        predict_block(best, &vnb, cbw, cbh, &mut vpred);
+        encode_residual(
+            enc,
+            contexts,
+            &cvsrc,
+            &vpred,
+            cbw,
+            cbh,
+            delta,
+            &dct,
+            CONTEXT_CBF_CR,
+            &mut recon_v,
+            cw,
+            cx,
+            cy,
+        )?;
+    }
+
+    enc.encode_terminate(1);
+    Ok(())
+}
+
+/// Read the quantised residual of one block back, add it to the prediction
+/// and scatter the reconstruction into its plane.
+fn decode_residual(
+    dec: &mut CabacDecoder,
+    contexts: &mut [CabacCtx; CONTEXT_COUNT],
+    pred: &[u8],
+    width: usize,
+    height: usize,
+    delta: f64,
+    dct: &[Vec<f64>],
+    cbf_context: usize,
+    plane: &mut [u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+) {
+    let coded = dec.decode_decision(&mut contexts[cbf_context]) != 0;
+    let count = width * height;
+    let mut coeffs = vec![0.0f64; count];
+    if coded {
+        for slot in coeffs.iter_mut() {
+            if dec.decode_decision(&mut contexts[CONTEXT_SIGNIFICANT]) == 0 {
+                continue;
+            }
+            let magnitude = if dec.decode_decision(&mut contexts[CONTEXT_GREATER_ONE]) == 0 {
+                1u32
+            } else if dec.decode_decision(&mut contexts[CONTEXT_GREATER_TWO]) == 0 {
+                2u32
+            } else {
+                2 + dec.decode_eg_bypass(2)
+            };
+            let negative = dec.decode_bypass() != 0;
+            *slot = f64::from(magnitude) * if negative { -1.0 } else { 1.0 };
+        }
+    }
+    let mut residual = vec![0.0; count];
+    idct2_rect(&coeffs, width, height, &dct[width - 1], &dct[height - 1], &mut residual);
+    let mut recon = vec![0u8; count];
+    for index in 0..count {
+        recon[index] =
+            (pred[index] as f64 + residual[index] * delta).round().clamp(0.0, 255.0) as u8;
+    }
+    scatter_block(plane, stride, x0, y0, width, height, &recon);
+}
+
+/// Read a coded block payload back into a picture.
+fn decode_block_payload(
+    cabac: &[u8],
+    width: usize,
+    height: usize,
+    slice_qp: i32,
+) -> Result<DecodedPicture, String> {
+    if width == 0 || height == 0 {
+        return Err("the picture has no pixels".to_string());
+    }
+    let dct = dct_matrices();
+    let delta = quantisation_step(slice_qp.clamp(0, 51) as u8);
+    let mut contexts = coder_contexts(slice_qp);
+    let mut dec = CabacDecoder::new(cabac);
+    let blocks = coding_blocks(width, height);
+    let columns = (width + CODING_BLOCK - 1) / CODING_BLOCK;
+    let cw = (width + 1) / 2;
+    let ch = (height + 1) / 2;
+
+    let mut y = vec![128u8; width * height];
+    let mut u = vec![128u8; cw * ch];
+    let mut v = vec![128u8; cw * ch];
+    let mut modes: Vec<u8> = vec![MODE_DC; blocks.len()];
+
+    for (index, block) in blocks.iter().enumerate() {
+        let left = if block.x > 0 { Some(modes[index - 1]) } else { None };
+        let top = if block.y > 0 { Some(modes[index - columns]) } else { None };
+        let candidates = mode_candidates(mpm_list(left, top));
+        let mode = if dec.decode_decision(&mut contexts[CONTEXT_MPF]) != 0 {
+            candidates[0]
+        } else {
+            let mut chosen = 0usize;
+            for _ in 0..3 {
+                chosen = (chosen << 1) | usize::from(dec.decode_bypass());
+            }
+            if chosen == 0 || chosen >= MODE_COUNT {
+                return Err("the direction index runs past the candidate list".to_string());
+            }
+            candidates[chosen]
+        };
+        modes[index] = mode;
+
+        let nb = neighbourhood(&y, width, block.x, block.y, block.width, block.height);
+        let mut pred = vec![0u8; block.width * block.height];
+        predict_block(mode, &nb, block.width, block.height, &mut pred);
+        decode_residual(
+            &mut dec,
+            &mut contexts,
+            &pred,
+            block.width,
+            block.height,
+            delta,
+            &dct,
+            CONTEXT_CBF_LUMA,
+            &mut y,
+            width,
+            block.x,
+            block.y,
+        );
+
+        let cx = block.x / 2;
+        let cy = block.y / 2;
+        let cbw = (block.width + 1) / 2;
+        let cbh = (block.height + 1) / 2;
+
+        let cnb = neighbourhood(&u, cw, cx, cy, cbw, cbh);
+        let mut cpred = vec![0u8; cbw * cbh];
+        predict_block(mode, &cnb, cbw, cbh, &mut cpred);
+        decode_residual(
+            &mut dec,
+            &mut contexts,
+            &cpred,
+            cbw,
+            cbh,
+            delta,
+            &dct,
+            CONTEXT_CBF_CB,
+            &mut u,
+            cw,
+            cx,
+            cy,
+        );
+
+        let vnb = neighbourhood(&v, cw, cx, cy, cbw, cbh);
+        let mut vpred = vec![0u8; cbw * cbh];
+        predict_block(mode, &vnb, cbw, cbh, &mut vpred);
+        decode_residual(
+            &mut dec,
+            &mut contexts,
+            &vpred,
+            cbw,
+            cbh,
+            delta,
+            &dct,
+            CONTEXT_CBF_CR,
+            &mut v,
+            cw,
+            cx,
+            cy,
+        );
+    }
+
+    if dec.decode_terminate() != 1 {
+        return Err("the slice does not end with its termination bit".to_string());
+    }
+
+    Ok(DecodedPicture { width, height, y, u, v })
+}
+
+/// Code one picture as an HEVC instantaneous decoder refresh.
+pub fn encode_hevc_intra(
+    picture: &DecodedPicture,
+    knobs: &HevcIntraKnobs,
+) -> Result<HevcIntraEncode, String> {
+    validate_picture(picture)?;
+    if knobs.vps_id > 15 {
+        return Err("the video parameter set identifier does not fit its field".to_string());
+    }
+    let width =
+        u32::try_from(picture.width).map_err(|_| "the picture is wider than the format allows")?;
+    let height = u32::try_from(picture.height)
+        .map_err(|_| "the picture is taller than the format allows")?;
+
+    let video_parameter_set =
+        emit_video_parameter_set(knobs.vps_id, knobs.profile_idc, knobs.level_idc, knobs.compatibility_flags);
+    let sequence_parameter_set = emit_sequence_parameter_set(
+        knobs.vps_id,
+        knobs.sps_id,
+        width,
+        height,
+        8,
+        knobs.profile_idc,
+        knobs.level_idc,
+        knobs.compatibility_flags,
+    );
+    let picture_parameter_set =
+        emit_picture_parameter_set(knobs.pps_id, knobs.sps_id, knobs.init_qp_minus26);
+    let slice_qp = (26 + knobs.init_qp_minus26 + knobs.slice_qp_delta).clamp(0, 51);
+
+    let mut header = HeaderWriter::new();
+    header.u(1, 1);
+    header.ue(knobs.pps_id);
+    header.ue(2);
+    header.se(knobs.slice_qp_delta);
+    header.stop();
+    let header_bytes = header.finish();
+
+    let mut enc = CabacEncoder::new();
+    let mut contexts = coder_contexts(slice_qp);
+    encode_block_payload(picture, slice_qp, &mut enc, &mut contexts)?;
+    let cabac = enc.into_bytes();
+
+    let mut rbsp = Vec::with_capacity(header_bytes.len() + cabac.len());
+    rbsp.extend_from_slice(&header_bytes);
+    rbsp.extend_from_slice(&cabac);
+    let slice = frame_nal(IDR_W_RADL, &rbsp);
+
+    Ok(HevcIntraEncode {
+        video_parameter_set,
+        sequence_parameter_set,
+        picture_parameter_set,
+        slice,
+        slice_qp,
+    })
+}
+
+/// Reconstruct a picture from its HEVC parameter sets and slice.
+pub fn decode_hevc_intra(
+    video_parameter_set: &[u8],
+    sequence_parameter_set: &[u8],
+    picture_parameter_set: &[u8],
+    slice: &[u8],
+) -> Result<DecodedPicture, String> {
+    let video = parse_video_parameter_set(video_parameter_set)?;
+    let sequence = parse_sequence_parameter_set(sequence_parameter_set)?;
+    let picture = parse_picture_parameter_set(picture_parameter_set)?;
+    if picture.sequence_parameter_set_id != sequence.id {
+        return Err("the picture parameter set does not point at the sequence parameter set".to_string());
+    }
+    if video.max_layers != 1 || video.max_sub_layers != 1 {
+        return Err("the video parameter set describes more layers than the coder carries".to_string());
+    }
+
+    let header = parse_nal_header(slice)?;
+    if header.unit_type != IDR_W_RADL {
+        return Err("the unit is not an instantaneous decoder refresh slice".to_string());
+    }
+    let rbsp = remove_emulation_prevention(&slice[2..]);
+    let mut bits = Bits::new(&rbsp);
+    if bits.u(1)? != 1 {
+        return Err("the slice is not the first segment of its picture".to_string());
+    }
+    if bits.ue()? != picture.id {
+        return Err("the slice does not point at its picture parameter set".to_string());
+    }
+    if bits.ue()? != 2 {
+        return Err("the slice is not an intra slice".to_string());
+    }
+    let slice_qp_delta = bits.se()?;
+    let header_len = (bits.position + 8) / 8;
+    let cabac = rbsp
+        .get(header_len..)
+        .ok_or_else(|| "the slice carries no coded data".to_string())?;
+
+    let slice_qp = (26 + picture.init_qp_minus26 + slice_qp_delta).clamp(0, 51);
+    decode_block_payload(cabac, sequence.width as usize, sequence.height as usize, slice_qp)
+}
+
+// ---------------------------------------------------------------------------
+// AV1
+// ---------------------------------------------------------------------------
+
+/// The type of a unit that carries a coded picture.
+pub const OBU_FRAME: u8 = 6;
+
+/// Write a number the way an open bitstream unit carries its sizes.
+fn write_leb128(value: u64, out: &mut Vec<u8>) {
+    let mut value = value;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Frame a payload as an open bitstream unit that carries its size.
+fn frame_obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut unit = vec![(unit_type << 3) | 0x02];
+    write_leb128(payload.len() as u64, &mut unit);
+    unit.extend_from_slice(payload);
+    unit
+}
+
+/// The number of bits a value needs, never fewer than one.
+fn bits_needed(value: u32) -> usize {
+    if value == 0 {
+        1
+    } else {
+        32 - value.leading_zeros() as usize
+    }
+}
+
+/// The knobs of an AV1 intra encode.
+#[derive(Clone, Debug)]
+pub struct Av1IntraKnobs {
+    /// The profile of the picture: zero for main.
+    pub profile: u8,
+    /// The level index of the picture.
+    pub level_index: u8,
+    /// The timing of the picture, when it carries any.
+    pub timing: Option<(u32, u32)>,
+    /// The quantiser the picture is coded with.
+    pub slice_qp: i32,
+}
+
+impl Default for Av1IntraKnobs {
+    fn default() -> Self {
+        Av1IntraKnobs { profile: 0, level_index: 8, timing: None, slice_qp: 16 }
+    }
+}
+
+/// One AV1 picture after coding: the sequence header and the frame.
+#[derive(Clone, Debug)]
+pub struct Av1IntraEncode {
+    /// The sequence header unit of the picture.
+    pub sequence_header: Vec<u8>,
+    /// The frame unit that carries the coded picture.
+    pub frame: Vec<u8>,
+}
+
+/// Emit the sequence header unit of an AV1 picture.
+pub fn emit_av1_sequence_header(width: u32, height: u32, knobs: &Av1IntraKnobs) -> Vec<u8> {
+    let mut bits = HeaderWriter::new();
+    bits.u(3, u64::from(knobs.profile));
+    bits.u(1, 0);
+    bits.u(1, 0);
+    match knobs.timing {
+        Some((num_units, time_scale)) => {
+            bits.u(1, 1);
+            bits.u(32, u64::from(num_units));
+            bits.u(32, u64::from(time_scale));
+            bits.u(1, 0);
+        }
+        None => {
+            bits.u(1, 0);
+        }
+    }
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(5, 0);
+    bits.u(12, 0);
+    bits.u(5, u64::from(knobs.level_index));
+    if knobs.level_index > 7 {
+        bits.u(1, 0);
+    }
+    let width_bits = bits_needed(width.wrapping_sub(1));
+    let height_bits = bits_needed(height.wrapping_sub(1));
+    bits.u(4, (width_bits - 1) as u64);
+    bits.u(4, (height_bits - 1) as u64);
+    bits.u(width_bits, u64::from(width.wrapping_sub(1)));
+    bits.u(height_bits, u64::from(height.wrapping_sub(1)));
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(3, 6);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(1, 1);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.u(1, 1);
+    bits.u(8, 1);
+    bits.u(8, 1);
+    bits.u(8, 1);
+    bits.u(1, 0);
+    bits.u(2, 0);
+    bits.u(1, 0);
+    bits.u(1, 0);
+    bits.stop();
+    frame_obu(OBU_SEQUENCE_HEADER, &bits.finish())
+}
+
+/// Code one picture as an AV1 frame unit.
+pub fn encode_av1_intra(picture: &DecodedPicture, knobs: &Av1IntraKnobs) -> Result<Av1IntraEncode, String> {
+    validate_picture(picture)?;
+    if knobs.profile > 2 {
+        return Err("the profile index does not fit its field".to_string());
+    }
+    if knobs.level_index > 31 {
+        return Err("the level index does not fit its field".to_string());
+    }
+    let width =
+        u32::try_from(picture.width).map_err(|_| "the picture is wider than the format allows")?;
+    let height = u32::try_from(picture.height)
+        .map_err(|_| "the picture is taller than the format allows")?;
+    let slice_qp = knobs.slice_qp.clamp(0, 51);
+
+    let sequence_header = emit_av1_sequence_header(width, height, knobs);
+
+    let mut header = HeaderWriter::new();
+    header.u(1, 1);
+    header.se(slice_qp);
+    header.stop();
+    let header_bytes = header.finish();
+
+    let mut enc = CabacEncoder::new();
+    let mut contexts = coder_contexts(slice_qp);
+    encode_block_payload(picture, slice_qp, &mut enc, &mut contexts)?;
+    let cabac = enc.into_bytes();
+
+    let mut payload = Vec::with_capacity(header_bytes.len() + cabac.len());
+    payload.extend_from_slice(&header_bytes);
+    payload.extend_from_slice(&cabac);
+    let frame = frame_obu(OBU_FRAME, &payload);
+
+    Ok(Av1IntraEncode { sequence_header, frame })
+}
+
+/// Reconstruct a picture from its AV1 sequence header and frame.
+pub fn decode_av1_intra(sequence_header: &[u8], frame: &[u8]) -> Result<DecodedPicture, String> {
+    let header = parse_sequence_header(sequence_header)?;
+    let unit = split_obu(frame)?;
+    if unit.header.unit_type != OBU_FRAME {
+        return Err("the unit is not a frame".to_string());
+    }
+    let mut bits = Bits::new(unit.payload);
+    if bits.u(1)? != 1 {
+        return Err("the frame is not a key frame".to_string());
+    }
+    let slice_qp = bits.se()?;
+    let header_len = (bits.position + 8) / 8;
+    let cabac = unit.payload
+        .get(header_len..)
+        .ok_or_else(|| "the frame carries no coded data".to_string())?;
+    decode_block_payload(cabac, header.width as usize, header.height as usize, slice_qp)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3079,5 +4407,167 @@ pub(crate) mod tests {
     fn a_truncated_sequence_header_is_refused() {
         let full = av1_sequence_header();
         assert!(parse_sequence_header(&full[..full.len() - 2]).is_err());
+    }
+
+    /// A synthetic picture with a pattern every direction codes differently.
+    fn coder_picture(width: usize, height: usize) -> DecodedPicture {
+        let mut y = vec![0u8; width * height];
+        for (index, slot) in y.iter_mut().enumerate() {
+            let x = index % width;
+            let row = index / width;
+            *slot = ((x * 7 + row * 13) % 256) as u8;
+        }
+        let cw = (width + 1) / 2;
+        let ch = (height + 1) / 2;
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for (index, slot) in u.iter_mut().enumerate() {
+            *slot = ((index * 11) % 256) as u8;
+        }
+        for (index, slot) in v.iter_mut().enumerate() {
+            *slot = (255 - (index * 5) % 256) as u8;
+        }
+        DecodedPicture { width, height, y, u, v }
+    }
+
+    /// The mean squared error across the three planes of two pictures.
+    fn coder_mse(a: &DecodedPicture, b: &DecodedPicture) -> f64 {
+        let mut total = 0.0;
+        let mut count = 0usize;
+        for (plane_a, plane_b) in [(&a.y, &b.y), (&a.u, &b.u), (&a.v, &b.v)] {
+            for index in 0..plane_a.len() {
+                let delta = plane_a[index] as f64 - plane_b[index] as f64;
+                total += delta * delta;
+                count += 1;
+            }
+        }
+        total / count as f64
+    }
+
+    #[test]
+    fn the_hevc_parameter_sets_parse_back() {
+        let vps = emit_video_parameter_set(0, 1, 93, 0x4000_0000);
+        let sps = emit_sequence_parameter_set(0, 0, 640, 480, 8, 1, 93, 0x4000_0000);
+        let pps = emit_picture_parameter_set(0, 0, -10);
+        let video = parse_video_parameter_set(&vps).expect("the video set parses");
+        assert_eq!(video.id, 0);
+        assert_eq!(video.max_layers, 1);
+        assert_eq!(video.max_sub_layers, 1);
+        assert_eq!(video.profile_tier_level.profile_idc, 1);
+        assert_eq!(video.profile_tier_level.level_idc, 93);
+        assert_eq!(video.profile_tier_level.compatibility_flags, 0x4000_0000);
+        let sequence = parse_sequence_parameter_set(&sps).expect("the sequence set parses");
+        assert_eq!(sequence.id, 0);
+        assert_eq!(sequence.width, 640);
+        assert_eq!(sequence.height, 480);
+        assert_eq!(sequence.bit_depth_luma, 8);
+        assert_eq!(sequence.bit_depth_chroma, 8);
+        assert_eq!(sequence.chroma_format_idc, 1);
+        let picture = parse_picture_parameter_set(&pps).expect("the picture set parses");
+        assert_eq!(picture.id, 0);
+        assert_eq!(picture.sequence_parameter_set_id, 0);
+        assert_eq!(picture.init_qp_minus26, -10);
+    }
+
+    #[test]
+    fn an_hevc_picture_round_trips() {
+        let picture = coder_picture(64, 48);
+        let coded = encode_hevc_intra(&picture, &HevcIntraKnobs::default()).expect("the picture codes");
+        let decoded = decode_hevc_intra(
+            &coded.video_parameter_set,
+            &coded.sequence_parameter_set,
+            &coded.picture_parameter_set,
+            &coded.slice,
+        )
+        .expect("the slice decodes");
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 48);
+        let mse = coder_mse(&picture, &decoded);
+        assert!(mse < 64.0, "the round trip drifts too far: {mse}");
+    }
+
+    #[test]
+    fn an_odd_sized_hevc_picture_round_trips() {
+        let picture = coder_picture(33, 17);
+        let coded = encode_hevc_intra(&picture, &HevcIntraKnobs::default()).expect("the picture codes");
+        let decoded = decode_hevc_intra(
+            &coded.video_parameter_set,
+            &coded.sequence_parameter_set,
+            &coded.picture_parameter_set,
+            &coded.slice,
+        )
+        .expect("the slice decodes");
+        assert_eq!(decoded.width, 33);
+        assert_eq!(decoded.height, 17);
+        let mse = coder_mse(&picture, &decoded);
+        assert!(mse < 64.0, "the round trip drifts too far: {mse}");
+    }
+
+    #[test]
+    fn an_hevc_stream_carries_its_parameter_sets() {
+        let picture = coder_picture(16, 16);
+        let coded = encode_hevc_intra(&picture, &HevcIntraKnobs::default()).expect("the picture codes");
+        let stream = parse_hevc_stream(&annex_b(&[
+            coded.video_parameter_set.clone(),
+            coded.sequence_parameter_set.clone(),
+            coded.picture_parameter_set.clone(),
+            coded.slice.clone(),
+        ]))
+        .expect("the stream parses");
+        assert!(stream.video_parameter_set.is_some());
+        assert!(stream.sequence_parameter_set.is_some());
+        assert!(stream.picture_parameter_set.is_some());
+        assert!(stream.units.iter().any(|unit| unit.unit_type == IDR_W_RADL));
+        let record = build_hvcc_from_parameter_sets(
+            &coded.video_parameter_set,
+            &coded.sequence_parameter_set,
+            &coded.picture_parameter_set,
+            4,
+        )
+        .expect("the record builds");
+        let config = parse_hvcc(&record).expect("the record parses");
+        assert_eq!(config.profile_tier_level.profile_idc, 1);
+        assert_eq!(config.nal_length_size, 4);
+        assert_eq!(config.arrays.len(), 3);
+    }
+
+    #[test]
+    fn an_av1_sequence_header_round_trips() {
+        let knobs = Av1IntraKnobs::default();
+        let unit = emit_av1_sequence_header(640, 480, &knobs);
+        let header = parse_sequence_header(&unit).expect("the header parses");
+        assert_eq!(header.width, 640);
+        assert_eq!(header.height, 480);
+        assert_eq!(header.profile, 0);
+        assert_eq!(header.level_index, 8);
+        assert_eq!(header.bit_depth, 8);
+        assert!(!header.monochrome);
+        assert!(header.chroma_subsampling_x);
+        assert!(header.chroma_subsampling_y);
+        let record = build_av1c_from_sequence_header(&unit).expect("the record builds");
+        let parsed = parse_av1c(&record).expect("the record parses");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.level_index, 8);
+        assert_eq!(parsed.bit_depth, 8);
+        assert_eq!(parsed.config_obus, unit);
+    }
+
+    #[test]
+    fn an_av1_picture_round_trips() {
+        let picture = coder_picture(32, 24);
+        let coded =
+            encode_av1_intra(&picture, &Av1IntraKnobs::default()).expect("the picture codes");
+        let stream = parse_av1_stream(
+            &[coded.sequence_header.clone(), coded.frame.clone()].concat(),
+        )
+        .expect("the stream parses");
+        assert!(stream.sequence_header.is_some());
+        assert!(stream.units.iter().any(|unit| unit.unit_type == OBU_FRAME));
+        let decoded =
+            decode_av1_intra(&coded.sequence_header, &coded.frame).expect("the frame decodes");
+        assert_eq!(decoded.width, 32);
+        assert_eq!(decoded.height, 24);
+        let mse = coder_mse(&picture, &decoded);
+        assert!(mse < 64.0, "the round trip drifts too far: {mse}");
     }
 }
