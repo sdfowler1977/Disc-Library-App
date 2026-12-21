@@ -36,6 +36,11 @@ pub const CHECKPOINT_FILE: &str = "drive-watcher.json";
 /// The attempt budget a watcher uses when the caller states none.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 
+/// The poll interval the watcher uses when the caller names none, in
+/// milliseconds. The interval is the caller's to choose: the watcher polls
+/// as often as it is told to.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2000;
+
 /// The observation rule: how many consecutive scans must agree before a
 /// tray change is confirmed. A flapping tray or a drive that briefly
 /// leaves the enumeration produces no event until the required agreement
@@ -140,7 +145,7 @@ impl IngestPolicy {
 /// destination reports as network storage when its mount states a network
 /// file system, and as a local folder otherwise.
 pub fn classify_destination(destination: &Path) -> crate::network_delivery::DestinationKind {
-    crate::network_delivery::classify(destination)
+    classify_destination_with(destination, &crate::network_delivery::mount_table())
 }
 
 /// Classifies the ingest destination against a mount table the caller
@@ -149,7 +154,7 @@ pub fn classify_destination_with(
     destination: &Path,
     mounts: &str,
 ) -> crate::network_delivery::DestinationKind {
-    crate::network_delivery::classify_mounts(destination, mounts)
+    crate::network_delivery::classify_with_mounts(destination, mounts)
 }
 
 /// The facts a disc states: where it is readable, what its volume names

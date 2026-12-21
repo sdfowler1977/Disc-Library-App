@@ -20,6 +20,7 @@ mod imp {
     const FILE_BEGIN: u32 = 0;
 
     const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+    const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_407C;
     const IOCTL_DVD_START_SESSION: u32 = 0x0033_5000;
     const IOCTL_DVD_READ_KEY: u32 = 0x0033_5004;
     const IOCTL_DVD_SEND_KEY: u32 = 0x0033_5008;
@@ -157,6 +158,58 @@ mod imp {
         // SAFETY: h is a valid handle owned by this function.
         unsafe { CloseHandle(h) };
         Ok(extents)
+    }
+
+    /// The medium's size in bytes, as the disk driver reports it.
+    ///
+    /// The driver knows the size only while a medium is in the drive; an
+    /// empty drive reports the error the driver raised, so an empty drive
+    /// is never mistaken for a zero-length one.
+    pub fn drive_capacity(path: &Path) -> io::Result<u64> {
+        let letter = drive_letter(path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "drive path has no drive letter")
+        })?;
+        let dev = format!(r"\\.\{letter}:");
+        let w = wide(OsStr::new(&dev));
+        // SAFETY: w is a valid NUL-terminated UTF-16 device path; CreateFileW returns a handle or INVALID_HANDLE_VALUE.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // GET_LENGTH_INFORMATION: a LARGE_INTEGER length followed by a DWORD
+        // alignment, eight bytes of payload in all.
+        let mut out = [0u8; 16];
+        let mut returned = 0u32;
+        // SAFETY: h is a valid open handle; out is a writable buffer of the size the control writes.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_DISK_GET_LENGTH_INFO,
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        let err = io::Error::last_os_error();
+        // SAFETY: h is a valid handle owned by this function.
+        unsafe { CloseHandle(h) };
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(u64::from_le_bytes(out[0..8].try_into().unwrap()))
     }
 
     pub struct DvdDriveIo {
@@ -756,6 +809,19 @@ mod imp {
         iso9660_file_extents(path)
     }
 
+    /// The medium's size in bytes, as the block driver reports it.
+    ///
+    /// The driver knows the size only while a medium is in the drive; an
+    /// empty drive reports a zero length, which the caller reads as no
+    /// medium rather than as a zero-length disc.
+    pub fn drive_capacity(root: &Path) -> io::Result<u64> {
+        let device = device_for(root)?;
+        let file = File::open(&device).map_err(|e| {
+            io::Error::new(e.kind(), format!("open {}: {e}", device.display()))
+        })?;
+        Ok(file.metadata()?.len())
+    }
+
     pub struct DvdDriveIo {
         file: File,
     }
@@ -875,4 +941,4 @@ mod imp {
 
 }
 
-pub use imp::{file_extents, DvdDriveIo};
+pub use imp::{drive_capacity, file_extents, DvdDriveIo};

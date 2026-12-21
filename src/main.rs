@@ -23,7 +23,7 @@ mod replay_buffer;
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
-#[allow(dead_code)] mod dazzle_drive_widgets;
+mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
@@ -31,9 +31,9 @@ mod content_match;
 mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
-#[allow(dead_code)] mod drive_health;
+mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
-#[allow(dead_code)] mod drive_watcher;
+mod drive_watcher;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
@@ -60,7 +60,6 @@ mod detail_reconstruct;
 mod engine_cli;
 mod disc;
 mod bdmv_reader;
-#[allow(dead_code)]
 mod disc_identity;
 mod file_intake;
 #[allow(dead_code)]

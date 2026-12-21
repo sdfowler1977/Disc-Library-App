@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2ed88c4e90ff641f5d009cefa7ca3d9168bc5551e73f1178b87dae92c48f7fb3",
+  "content_digest": "sha256:66c7a7e9ddc86ccba1eac238a593804a40598b327067583f08b0c4b2a9eff551",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -38,10 +38,18 @@
       "roles": ["caller", "listener", "rendezvous"],
       "fields": ["source:path", "output:path", "peer:text", "bind:text", "passphrase:secret", "timeout_ms:uint", "latency_ms:uint", "mtu:uint", "window_packets:uint", "count:uint", "packets:list:kind.uint|pts_ms.uint|payload_base64.text"]
     },
+    "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
+    "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint"]},
+    "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
       "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
+    },
+    "disc_mastering": {
+      "label": "Disc mastering",
+      "actions": ["master_iso", "append_session", "author_dvd", "author_bdmv", "author_cdda", "author_mp3_cd", "verify", "list_burners", "burn_disc", "burn_audio_cd"],
+      "fields": ["source:path", "source_audio:path", "output:path", "image:path", "path:path", "iso_output:path", "volume_label:text", "filesystem:choice:iso9660_udf|iso9660|udf250|udf102", "write_speed:uint", "verify_after_burn:bool", "finalize_disc:bool", "output_dir:path", "device:text", "aspect:choice:16:9|4:3", "menu_title:text", "disc_title:text", "album_title:text", "album_performer:text", "audio_language:text", "include_menu:bool", "write_cdtext_binary:bool", "mp3_bitrate_kbps:uint", "write_playlist:bool", "sources:list:source.path|disc_path.text", "chapters:list:start_ms.uint|title.text", "tracks:list:source.path|title.text|performer.text|pregap_frames.uint"]
     }
   }
 }

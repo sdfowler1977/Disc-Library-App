@@ -356,7 +356,6 @@ pub fn cli(a: &[String]) -> R<String> {
          })),
      }).to_string())
  },
- "--drive-health"=>crate::engine_cli::drive_health(&a[2..]),
  "--verify-delivery"=>crate::engine_cli::verify_delivery(&a[2..]),
  "--disc-fingerprint"=>crate::engine_cli::disc_fingerprint(&a[2..]),
  "--preset-list"=>crate::engine_cli::preset_list(&a[2..]),

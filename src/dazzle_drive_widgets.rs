@@ -128,6 +128,82 @@ pub fn declared_commands(declaration: &Declaration) -> Vec<(String, String)> {
     out
 }
 
+/// Check both drive widget declarations against the identities, data
+/// contracts and command tables pinned in this module.
+///
+/// Every operation that reaches a drive widget runs this first, so a
+/// declaration that drifted away from its binding refuses the operation
+/// instead of silently answering from a stale contract.
+pub fn validate_declarations() -> R<()> {
+    validate_declaration(
+        DRIVE_HEALTH_WIDGET_FILE,
+        DRIVE_HEALTH_SOURCE,
+        DRIVE_HEALTH_ID,
+        DRIVE_HEALTH_DATA_CONTRACT,
+        &DRIVE_HEALTH_COMMANDS,
+        drive_health_declaration(),
+    )?;
+    validate_declaration(
+        NETWORK_DELIVERY_WIDGET_FILE,
+        NETWORK_DELIVERY_SOURCE,
+        NETWORK_DELIVERY_ID,
+        NETWORK_DELIVERY_DATA_CONTRACT,
+        &NETWORK_DELIVERY_COMMANDS,
+        network_delivery_declaration(),
+    )
+}
+
+fn validate_declaration(
+    file: &str,
+    source: &str,
+    id: &str,
+    contract: &str,
+    commands: &[(&str, &str)],
+    declaration: &Declaration,
+) -> R<()> {
+    let document: Value = serde_json::from_str(source)
+        .map_err(|error| format!("{file}: the declaration is not JSON: {error}"))?;
+    if declaration.id != id || document["id"].as_str() != Some(id) {
+        return Err(format!("{file}: the declaration is not the widget {id}").into());
+    }
+    let contracts: Vec<&str> = document["data_contracts"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !contracts.contains(&contract) {
+        return Err(format!("{file}: the declaration does not draw {contract}").into());
+    }
+    let declared = declared_commands(declaration);
+    let expected: Vec<(String, String)> = commands
+        .iter()
+        .map(|(node, command)| ((*node).to_owned(), (*command).to_owned()))
+        .collect();
+    if declared != expected {
+        return Err(format!(
+            "{file}: the declared commands differ from the pinned command table"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The lines one drive widget operation answers with, as the Operations view
+/// draws them.
+pub fn render_lines(response: &Value) -> Vec<String> {
+    response
+        .get("widget")
+        .and_then(|widget| widget.get("lines"))
+        .and_then(Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // The shared view helpers
 // ---------------------------------------------------------------------------
@@ -326,6 +402,16 @@ impl DriveHealthSurface {
         Self {
             declaration: drive_health_declaration(),
             health: DriveHealth::new(),
+            report: None,
+        }
+    }
+
+    /// Bind the widget declaration to a measurement session the engine has
+    /// already recorded into.
+    pub fn from_health(health: DriveHealth) -> Self {
+        Self {
+            declaration: drive_health_declaration(),
+            health,
             report: None,
         }
     }
@@ -1359,5 +1445,22 @@ mod tests {
             assert_eq!(row.summary, advice.summary);
             assert_eq!(row.detail, advice.detail);
         }
+    }
+
+    #[test]
+    fn render_lines_reads_the_widget_lines_the_operations_view_draws() {
+        let response = json!({
+            "widget": {
+                "id": DRIVE_HEALTH_ID,
+                "lines": ["Drive sound.", "First pass reads: 4."],
+            },
+            "condition": "sound",
+        });
+        assert_eq!(
+            render_lines(&response),
+            vec!["Drive sound.".to_string(), "First pass reads: 4.".to_string()]
+        );
+        assert!(render_lines(&json!({"widget": {"id": DRIVE_HEALTH_ID}})).is_empty());
+        assert!(render_lines(&json!({"jobs": []})).is_empty());
     }
 }

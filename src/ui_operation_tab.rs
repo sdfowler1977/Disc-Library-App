@@ -1492,13 +1492,22 @@ impl App {
                     SOFT,
                 );
             }
-            if let Some(response) = self
-                .operation
-                .last_response
-                .as_ref()
-                .filter(|v| v["jobs"].is_array())
-            {
-                let lines = crate::dazzle_queue_widgets::render_lines(response);
+            let rendered = self.operation.last_response.as_ref().and_then(|response| {
+                if response["jobs"].is_array() {
+                    Some((
+                        crate::dazzle_queue_widgets::render_lines(response),
+                        "Jobs",
+                    ))
+                } else if response
+                    .pointer("/widget/lines")
+                    .is_some_and(serde_json::Value::is_array)
+                {
+                    Some((crate::dazzle_drive_widgets::render_lines(response), "Lines"))
+                } else {
+                    None
+                }
+            });
+            if let Some((lines, label)) = rendered {
                 let per_page = ((h - result_y - 140) / 20).max(1) as usize;
                 let page = self
                     .operation
@@ -1512,7 +1521,7 @@ impl App {
                         70,
                         32,
                         &format!("op:jobs:{}", page.saturating_sub(1)),
-                        "Jobs ‹",
+                        &format!("{label} ‹"),
                         0,
                     );
                     self.btn(
@@ -1522,7 +1531,7 @@ impl App {
                         70,
                         32,
                         &format!("op:jobs:{}", page + 1),
-                        "Jobs ›",
+                        &format!("{label} ›"),
                         0,
                     );
                 }

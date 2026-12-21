@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::disc::R;
+use crate::drive_health::{BinSeverity, CareArea, DiscCondition, GapSeverity};
 
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
@@ -27,11 +28,6 @@ pub fn accelerator_probe(args: &[String]) -> R<String> {
 pub fn accelerator_bench(args: &[String]) -> R<String> {
     crate::frame_bench::cli(args)
 }
-use crate::drive_health::{
-    BinSeverity, CareArea, DiscCondition, DriveHealth, GapSeverity, RateSample, ReadObservation,
-    ReadOutcome,
-};
-
 /// The number of bytes one logical sector of a drive health scan covers.
 const SECTOR_BYTES: usize = 2048;
 
@@ -48,30 +44,334 @@ const SCENE_FRAME_LIMIT: usize = 600;
 // drive health
 // ---------------------------------------------------------------------------
 
-/// Scan one file as a drive read session and report the drive health.
+/// The path one operation request names, when it names one.
+fn operation_path(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(PathBuf::from(value))),
+        Some(_) => Err(format!("{key} names a path")),
+    }
+}
+
+/// The whole number one operation request names, when it names one.
+fn operation_uint(input: &Value, key: &str) -> R<Option<u64>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} is not a whole number")),
+        Some(_) => Err(format!("{key} is not a whole number")),
+    }
+}
+
+/// The truth value one operation request names, when it names one.
+fn operation_bool(input: &Value, key: &str) -> R<Option<bool>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} is not a truth value")),
+    }
+}
+
+/// Measures the optical drives and reports their health.
 ///
-/// `--drive-health FILE` reads the file one logical sector at a time, records
-/// every read and every measured read window in the drive health engine, and
-/// answers with the condition of the session, its retry statistics, its rate
-/// profile, its region heatmap, its splice gaps, its care advice and the
-/// rendered report of the engine. The analysis is a pure function of the
-/// recorded session; only the durations of the measured windows come from the
-/// clock.
-pub fn drive_health(a: &[String]) -> R<String> {
-    let path = first_path(a, "--drive-health FILE")?;
-    let mut health = DriveHealth::new();
-    let (sectors, size) = scan_as_read_session(&mut health, path)?;
+/// The measurement reads the drives' real sectors through the platform's own
+/// optical device, so it exercises the drive, its firmware and the medium in
+/// it. Every read is given the attempt budget the request names, and a read
+/// that fails and then succeeds is a retried read rather than a clean one.
+/// A machine with no optical drive reports so plainly rather than answering
+/// with a figure standing in for one.
+pub fn drive_health_operation(input: &Value) -> R<Value> {
+    crate::dazzle_drive_widgets::validate_declarations()?;
+    let path = operation_path(input, "path")?;
+    let attempts = operation_uint(input, "attempts")?
+        .unwrap_or(u64::from(crate::drive_health::DEFAULT_READ_ATTEMPTS));
+    if attempts == 0 {
+        return Err("attempts takes at least one attempt".into());
+    }
+    let attempts = u8::try_from(attempts)
+        .map_err(|_| "attempts is larger than the read attempt budget".to_string())?;
+    let report_path = operation_path(input, "report")?;
+    let document = match &path {
+        Some(root) if root.is_file() => drive_health_of_file(root)?,
+        Some(root) => drive_health_of_drive(root, attempts)?,
+        None => {
+            let scans = crate::drive_health::scan_attached_drives(attempts)?;
+            let mut report = String::new();
+            let mut drives = Vec::new();
+            for scan in &scans {
+                report.push_str(&scan.render());
+                drives.push(scan_document(scan)?);
+            }
+            if let Some(path) = &report_path {
+                std::fs::write(path, &report)
+                    .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
+            }
+            return Ok(json!({
+                "drives": drives,
+                "report": report,
+                "report_path": report_path.as_ref().map(|path| path.display().to_string()),
+            }));
+        }
+    };
+    if let Some(path) = &report_path {
+        let report = document["report"].as_str().unwrap_or_default().to_owned();
+        std::fs::write(path, report)
+            .map_err(|fault| format!("Write {}: {fault}", path.display()))?;
+    }
+    Ok(document)
+}
+
+/// The drive one path names, when the platform reports it.
+fn drive_device_for(root: &Path) -> crate::drive_health::DriveDevice {
+    crate::drive_health::drive_devices()
+        .into_iter()
+        .find(|device| device.root == root)
+        .unwrap_or_else(|| crate::drive_health::DriveDevice {
+            name: root.display().to_string(),
+            root: root.to_path_buf(),
+            label: String::new(),
+            kind: String::new(),
+        })
+}
+
+/// Polls the optical drives and reports what the watcher saw.
+///
+/// The watcher applies the product's observation rule to the drives the
+/// platform reports, confirms the changes the observations agree on, and
+/// answers with the events the poll produced, the discs the ledger already
+/// holds and the rules the watcher applied.
+pub fn drive_watch_operation(input: &Value) -> R<Value> {
+    let poll_interval_ms = operation_uint(input, "poll_interval_ms")?;
+    if poll_interval_ms == Some(0) {
+        return Err("poll_interval_ms takes a positive interval".into());
+    }
+    let confirmations = operation_uint(input, "confirmations")?
+        .unwrap_or(u64::from(crate::drive_watcher::WatchPolicy::default().confirmations));
+    if confirmations == 0 {
+        return Err("confirmations takes at least one observation".into());
+    }
+    let auto_eject = operation_bool(input, "auto_eject")?.unwrap_or(false);
+    let paused = operation_bool(input, "paused")?;
+    let cancel_job = operation_uint(input, "cancel_job")?;
+    let home = crate::queue::home();
+    let checkpoint = home.join(crate::drive_watcher::CHECKPOINT_FILE);
+    let mut watcher = crate::drive_watcher::DriveWatcher::restore(
+        &checkpoint,
+        crate::drive_watcher::WatchPolicy {
+            confirmations: u32::try_from(confirmations).unwrap_or(u32::MAX),
+        },
+        crate::drive_watcher::TrayPolicy { auto_eject },
+        crate::drive_watcher::IngestPolicy::new(
+            home.join("ingest"),
+            false,
+            crate::drive_watcher::DEFAULT_MAX_ATTEMPTS,
+        )?,
+    )?;
+    if let Some(paused) = paused {
+        if paused {
+            watcher.queue_mut().pause();
+        } else {
+            watcher.queue_mut().resume();
+        }
+    }
+    if let Some(job) = cancel_job {
+        watcher.queue_mut().cancel(job)?;
+    }
+    let scan = crate::drive_watcher::scan_drives();
+    let events = watcher.observe(&scan);
+    let mut lines = Vec::new();
+    for event in &events {
+        lines.push(event.summary());
+    }
+    if events.is_empty() {
+        lines.push(if watcher.ledger().is_empty() {
+            "No disc has been seen on any drive.".to_string()
+        } else {
+            format!(
+                "{} disc(s) recorded; no tray change confirmed on this poll.",
+                watcher.ledger().len()
+            )
+        });
+    }
+    watcher.checkpoint(&checkpoint)?;
+    Ok(json!({
+        "drives": scan.iter().map(|drive| json!({
+            "drive": drive.drive,
+            "label": drive.disc.as_ref().map(|disc| disc.label.clone()).unwrap_or_default(),
+            "identity": drive.disc.as_ref().map(|disc| disc.identity.clone()).unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+        "events": events.iter().map(|event| json!({"summary": event.summary()})).collect::<Vec<_>>(),
+        "lines": lines,
+        "sequence": watcher.sequence(),
+        "ledger": watcher.ledger().len(),
+        "ledger_empty": watcher.ledger().is_empty(),
+        "queue": watcher.queue().len(),
+        "queue_empty": watcher.queue().is_empty(),
+        "paused": watcher.queue().paused(),
+        "tray_policy": {"auto_eject": watcher.tray_policy().auto_eject},
+        "checkpoint": checkpoint.display().to_string(),
+        "poll_interval_ms": poll_interval_ms.unwrap_or(u64::from(crate::drive_watcher::DEFAULT_POLL_INTERVAL_MS)),
+        "confirmations": watcher.watch_policy().confirmations,
+    }))
+}
+
+/// Identifies the disc at a path and reports what the disc states.
+///
+/// A directory is read as a mounted disc: the identity engine reads the
+/// disc's own structure and the title its volume label states. An image
+/// file is read as an ISO9660 volume: the volume identifier, the
+/// provenance fields the descriptor carries and the digest of the image's
+/// bytes. A path that is neither, or an image without a volume descriptor,
+/// reports so rather than guessing.
+pub fn disc_identify_operation(input: &Value) -> R<Value> {
+    let path = operation_path(input, "path")?.ok_or("The disc identity needs a path.")?;
+    let label = input
+        .get("volume_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if path.is_dir() {
+        let identity = crate::disc_identity::read_disc_identity(&path, &label)?;
+        let tags = crate::disc_identity::playback_tags(&identity.container_tags());
+        let chapters: Vec<crate::disc_identity::ChapterInput> = identity
+            .evidence
+            .titles
+            .first()
+            .map(|title| {
+                (0..u64::from(title.chapters))
+                    .map(|_| crate::disc_identity::ChapterInput { name: None, start_ms: None })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let chapter_map = identity.chapter_titles(&chapters);
+        return Ok(json!({
+            "kind": "disc",
+            "path": path.display().to_string(),
+            "identity": identity.identity,
+            "volume_label": identity.evidence.volume_label,
+            "titles": identity.evidence.titles.iter().map(|title| json!({
+                "title_number": title.title_number,
+                "title_set": title.title_set,
+                "title_in_set": title.title_in_set,
+                "chapters": title.chapters,
+                "angles": title.angles,
+                "aspect": title.aspect,
+                "cells": title.cells,
+                "audio": title.audio.iter().map(|track| json!({
+                    "coding": track.coding,
+                    "channels": track.channels,
+                    "language": track.language,
+                    "role": track.role,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "title": identity.title.as_ref().map(disc_title_json),
+            "tags": tags.iter().map(|tag| json!({"key": tag.key, "value": tag.value})).collect::<Vec<_>>(),
+            "chapters": chapter_map.chapters.iter().map(|label| json!({
+                "number": label.number,
+                "label": label.label,
+                "start_ms": label.start_ms,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let metadata = crate::disc_identity::read_volume_metadata(&path)?;
+    let fingerprint = crate::disc_identity::image_fingerprint(&path)?;
+    Ok(json!({
+        "kind": "image",
+        "path": path.display().to_string(),
+        "volume_label": metadata.label,
+        "provenance": metadata.provenance,
+        "fingerprint": fingerprint,
+    }))
+}
+
+/// Measures one file as a drive read session and reports the drive health.
+fn drive_health_of_file(path: &Path) -> R<Value> {
+    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::new();
+    surface.run("clear", None)?;
+    let (sectors, size) = scan_as_read_session(&mut surface, path)?;
+    let mut document = health_document(&mut surface)?;
+    if let Some(object) = document.as_object_mut() {
+        object.insert("path".into(), json!(path.display().to_string()));
+        object.insert("size".into(), json!(size));
+        object.insert("sectors".into(), json!(sectors));
+    }
+    Ok(document)
+}
+
+/// Measures one optical drive by the path it is reached through.
+fn drive_health_of_drive(root: &Path, attempts: u8) -> R<Value> {
+    if !root.exists() {
+        return Err(format!("{}: the drive path does not exist", root.display()));
+    }
+    let scan = crate::drive_health::scan_drive(&drive_device_for(root), attempts)?;
+    scan_document(&scan)
+}
+
+/// The measurement of one drive as a JSON document.
+fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
+    let mut surface =
+        crate::dazzle_drive_widgets::DriveHealthSurface::from_health(scan.health.clone());
+    let mut document = health_document(&mut surface)?;
+    if let Some(object) = document.as_object_mut() {
+        object.insert("name".into(), json!(scan.device.name));
+        object.insert("root".into(), json!(scan.device.root.display().to_string()));
+        object.insert("label".into(), json!(scan.device.label));
+        object.insert("kind".into(), json!(scan.device.kind));
+        object.insert("sectors".into(), json!(scan.sectors));
+        object.insert("bytes".into(), json!(scan.bytes));
+        object.insert("attempts".into(), json!(scan.attempts));
+        object.insert(
+            "fault".into(),
+            match &scan.fault {
+                Some(fault) => json!(fault),
+                None => Value::Null,
+            },
+        );
+    }
+    Ok(document)
+}
+
+/// The health of one session as a JSON document.
+///
+/// The document carries both the engine's raw figures and the drive widget
+/// view models derived from the same session, so the CLI, the RPC server and
+/// the GUI show the widget's own lines rather than restating a number.
+fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface) -> R<Value> {
+    let report = surface.run("report", None)?;
+    let status = surface.condition();
+    let retry_rows = surface.retry_rows();
+    let rate_lines = surface.rate_lines();
+    let heatmap_rows = surface.heatmap_rows();
+    let gap_rows = surface.gap_rows();
+    let care_rows = surface.care_rows();
+    let geometry = surface.geometry()?;
+    let report = surface.report().unwrap_or(&report).to_owned();
+    let health = surface.health();
     let condition = health.condition();
     let retry = health.retry_statistics();
     let profile = health.rate_profile();
     let heatmap = health.region_heatmap();
     let gaps = health.splice_gap_audit();
     let advice = health.care_advice();
-    let report = health.render_report();
+    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let mut widget_lines = status.lines();
+    widget_lines.extend(rate_lines.iter().cloned());
+    for row in &gap_rows {
+        widget_lines.push(format!(
+            "Gap: sectors {}..{} ({} sectors, {}).",
+            row.start, row.end, row.length, row.severity
+        ));
+    }
+    for row in &care_rows {
+        widget_lines.push(format!(
+            "Care [{}] {}: {} - {}",
+            row.priority, row.area, row.summary, row.detail
+        ));
+    }
     Ok(json!({
-        "path": path.display().to_string(),
-        "size": size,
-        "sectors": sectors,
         "condition": condition_name(condition),
         "retries": {
             "reads": retry.reads,
@@ -140,13 +440,60 @@ pub fn drive_health(a: &[String]) -> R<String> {
             "detail": item.detail,
         })).collect::<Vec<_>>(),
         "report": report,
-    })
-    .to_string())
+        "widget": {
+            "id": surface.declaration().id,
+            "file": crate::dazzle_drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
+            "contract": crate::dazzle_drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
+            "commands": declared.iter().map(|(node, command)| json!({
+                "node": node,
+                "command": command,
+            })).collect::<Vec<_>>(),
+            "condition": status.condition,
+            "reads": status.reads,
+            "retries": status.retries,
+            "worst_sector": status.worst_sector,
+            "status_lines": status.lines(),
+            "retry_rows": retry_rows.iter().map(|row| json!({
+                "attempts": row.attempts,
+                "reads": row.reads,
+            })).collect::<Vec<_>>(),
+            "rate_lines": rate_lines,
+            "heatmap_rows": heatmap_rows.iter().map(|row| json!({
+                "index": row.index,
+                "start_sector": row.start_sector,
+                "end_sector": row.end_sector,
+                "sectors": row.sectors,
+                "failed": row.failed,
+                "retried": row.retried,
+                "severity": row.severity,
+            })).collect::<Vec<_>>(),
+            "gap_rows": gap_rows.iter().map(|row| json!({
+                "start": row.start,
+                "end": row.end,
+                "length": row.length,
+                "severity": row.severity,
+            })).collect::<Vec<_>>(),
+            "care_rows": care_rows.iter().map(|row| json!({
+                "priority": row.priority,
+                "area": row.area,
+                "summary": row.summary,
+                "detail": row.detail,
+            })).collect::<Vec<_>>(),
+            "geometry": {
+                "row_height_dip": geometry.row_height_dip,
+                "gap_dip": geometry.gap_dip,
+            },
+            "lines": widget_lines,
+        },
+    }))
 }
 
 /// Read one file as a drive read session: every sector is one first-pass
 /// read and every group of sectors is one measured read window.
-fn scan_as_read_session(health: &mut DriveHealth, path: &Path) -> R<(u64, u64)> {
+fn scan_as_read_session(
+    surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface,
+    path: &Path,
+) -> R<(u64, u64)> {
     let mut file =
         File::open(path).map_err(|fault| format!("{}: {fault}", path.display()))?;
     let mut sector = [0u8; SECTOR_BYTES];
@@ -163,22 +510,13 @@ fn scan_as_read_session(health: &mut DriveHealth, path: &Path) -> R<(u64, u64)> 
         if filled == 0 {
             break;
         }
-        health.record_read(ReadObservation {
-            sector: sector_index,
-            sectors: 1,
-            attempts: 1,
-            outcome: ReadOutcome::FirstPass,
-        })?;
+        surface.record_read(sector_index, 1, 1, "first_pass")?;
         sectors += 1;
         size += filled as u64;
         window_sectors += 1;
         window_micros += micros;
         if window_sectors == RATE_WINDOW_SECTORS || filled < SECTOR_BYTES {
-            health.record_rate_sample(RateSample {
-                sector: window_sector,
-                sectors: window_sectors,
-                elapsed_micros: window_micros,
-            })?;
+            surface.record_rate(window_sector, window_sectors, window_micros)?;
             window_sector += u64::from(window_sectors);
             window_sectors = 0;
             window_micros = 0;
@@ -256,6 +594,7 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
+    crate::dazzle_drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     let source = a.first().ok_or(usage)?;
     let destination = a.get(1).ok_or(usage)?;
@@ -268,9 +607,32 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| format!("{}: the source names no file", source.display()))?,
     };
-    let delivery =
-        crate::network_delivery::Delivery::new(crate::network_delivery::DeliveryOptions::default());
-    let receipt = delivery.deliver(source, destination, &file_name)?;
+    let mut surface = crate::dazzle_drive_widgets::NetworkDeliverySurface::new();
+    let recover = json!({ "destination": destination.display().to_string() }).to_string();
+    surface.run("recover", Some(&recover))?;
+    let deliver = json!({
+        "source": source.display().to_string(),
+        "destination": destination.display().to_string(),
+        "file_name": file_name,
+    })
+    .to_string();
+    surface.run("deliver", Some(&deliver))?;
+    let receipt = surface
+        .receipts()
+        .last()
+        .cloned()
+        .ok_or("The delivery surface kept no receipt.")?;
+    let rows = surface.delivery_rows();
+    let recoveries = surface.recovery_rows();
+    let geometry = surface.geometry()?;
+    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let mut lines = surface.status_lines();
+    for row in &rows {
+        lines.extend(row.lines());
+    }
+    for row in &recoveries {
+        lines.push(format!("Recovery {}: {} - {}", row.job, row.action, row.note));
+    }
     Ok(json!({
         "verified": true,
         "job": receipt.job,
@@ -283,6 +645,37 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
         "chunks": receipt.chunks,
         "attempts": receipt.attempts,
         "resumed": receipt.resumed,
+        "widget": {
+            "id": surface.declaration().id,
+            "file": crate::dazzle_drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
+            "contract": crate::dazzle_drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
+            "commands": declared.iter().map(|(node, command)| json!({
+                "node": node,
+                "command": command,
+            })).collect::<Vec<_>>(),
+            "status_lines": surface.status_lines(),
+            "delivery_rows": rows.iter().map(|row| json!({
+                "job": row.job,
+                "destination": row.destination,
+                "kind": row.kind,
+                "size": row.size,
+                "digest": row.digest,
+                "chunks": row.chunks,
+                "attempts": row.attempts,
+                "resumed": row.resumed,
+            })).collect::<Vec<_>>(),
+            "recovery_rows": recoveries.iter().map(|row| json!({
+                "job": row.job,
+                "action": row.action,
+                "note": row.note,
+            })).collect::<Vec<_>>(),
+            "recovery_outcomes": surface.recoveries().len(),
+            "geometry": {
+                "row_height_dip": geometry.row_height_dip,
+                "gap_dip": geometry.gap_dip,
+            },
+            "lines": lines,
+        },
     })
     .to_string())
 }
@@ -290,6 +683,32 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
 // ---------------------------------------------------------------------------
 // disc fingerprint
 // ---------------------------------------------------------------------------
+
+/// The title a disc states as one JSON document, with its one-line display.
+fn disc_title_json(title: &crate::disc_identity::DiscTitle) -> Value {
+    let display = title.display();
+    match title {
+        crate::disc_identity::DiscTitle::Movie { name, year } => json!({
+            "kind": "movie",
+            "name": name,
+            "year": year,
+            "display": display,
+        }),
+        crate::disc_identity::DiscTitle::Episode {
+            show,
+            season,
+            episode,
+            episode_title,
+        } => json!({
+            "kind": "episode",
+            "show": show,
+            "season": season,
+            "episode": episode,
+            "episode_title": episode_title,
+            "display": display,
+        }),
+    }
+}
 
 /// Read the identity of one disc and the titles it carries.
 ///
@@ -308,26 +727,7 @@ pub fn disc_fingerprint(a: &[String]) -> R<String> {
         "identity": identity.identity,
         "volume_label": identity.evidence.volume_label,
         "evidence": identity.evidence.canonical_json(),
-        "title": match identity.title {
-            Some(crate::disc_identity::DiscTitle::Movie { name, year }) => json!({
-                "kind": "movie",
-                "name": name,
-                "year": year,
-            }),
-            Some(crate::disc_identity::DiscTitle::Episode {
-                show,
-                season,
-                episode,
-                episode_title,
-            }) => json!({
-                "kind": "episode",
-                "show": show,
-                "season": season,
-                "episode": episode,
-                "episode_title": episode_title,
-            }),
-            None => Value::Null,
-        },
+        "title": identity.title.as_ref().map(disc_title_json),
     })
     .to_string())
 }
@@ -1658,14 +2058,34 @@ mod tests {
         crate::media_pipeline::scratch_dir("engine-cli", tag)
     }
 
+    /// One answer a command gives: a command that answers with a JSON text
+    /// and one that answers with a value are both read as a value here.
+    trait Answer {
+        /// The answer as one value.
+        fn answer(self) -> Value;
+    }
+
+    /// A command that answers with a JSON text.
+    impl Answer for String {
+        fn answer(self) -> Value {
+            serde_json::from_str(&self).expect("the answer is JSON")
+        }
+    }
+
+    /// A command that answers with a value.
+    impl Answer for Value {
+        fn answer(self) -> Value {
+            self
+        }
+    }
+
     /// The answer of a command as parsed JSON.
-    fn ok(result: R<String>) -> Value {
-        let text = result.expect("the command succeeds");
-        serde_json::from_str(&text).expect("the answer is JSON")
+    fn ok<A: Answer>(result: R<A>) -> Value {
+        result.expect("the command succeeds").answer()
     }
 
     /// The fault of a command, checked to carry a fragment.
-    fn failure(result: R<String>, fragment: &str) {
+    fn failure<A: Answer + std::fmt::Debug>(result: R<A>, fragment: &str) {
         let fault = result.expect_err("the command fails");
         assert!(
             fault.contains(fragment),
@@ -1675,7 +2095,7 @@ mod tests {
 
     /// A command that fails, for faults whose wording belongs to the engine
     /// rather than to this surface.
-    fn fails(result: R<String>) -> String {
+    fn fails<A: Answer + std::fmt::Debug>(result: R<A>) -> String {
         result.expect_err("the command fails")
     }
 
@@ -1828,7 +2248,7 @@ mod tests {
         let path = clean_file(&dir, "clean.bin", 150, 100);
         let target = text(&path);
 
-        let answer = ok(drive_health(&[target.clone()]));
+        let answer = ok(drive_health_operation(&json!({ "path": target.clone() })));
         assert_eq!(answer["path"], json!(target));
         assert_eq!(answer["sectors"], json!(151));
         assert_eq!(answer["size"], json!(150 * SECTOR_BYTES as u64 + 100));
@@ -1870,7 +2290,7 @@ mod tests {
         assert!(!answer["report"].as_str().expect("report").is_empty());
 
         // The analysis repeats exactly; only the measured durations move.
-        let again = ok(drive_health(&[target]));
+        let again = ok(drive_health_operation(&json!({ "path": target })));
         assert_eq!(again["condition"], answer["condition"]);
         assert_eq!(again["retries"], answer["retries"]);
         assert_eq!(again["gaps"], answer["gaps"]);
@@ -1883,7 +2303,9 @@ mod tests {
         let path = dir.join("empty.bin");
         std::fs::write(&path, []).expect("the file is written");
 
-        let answer = ok(drive_health(&[text(&path)]));
+        let answer = ok(drive_health_operation(&json!({
+            "path": path.display().to_string(),
+        })));
         assert_eq!(answer["sectors"], json!(0));
         assert_eq!(answer["size"], json!(0));
         assert_eq!(answer["condition"], json!("sound"));
@@ -1896,10 +2318,35 @@ mod tests {
     }
 
     #[test]
-    fn the_drive_health_command_names_its_arguments() {
-        failure(drive_health(&[]), "--drive-health FILE");
+    fn the_drive_health_command_reads_its_request() {
         let dir = scratch("drive-health-missing");
-        failure(drive_health(&[text(&dir.join("gone.bin"))]), "gone.bin");
+        failure(
+            drive_health_operation(&json!({"path": dir.join("gone.bin")})),
+            "gone.bin",
+        );
+        failure(
+            drive_health_operation(&json!({"attempts": 0})),
+            "at least one attempt",
+        );
+        failure(
+            drive_health_operation(&json!({"path": 7})),
+            "path names a path",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_drive_health_command_writes_its_report() {
+        let dir = scratch("drive-health-report");
+        let source = dir.join("disc.bin");
+        std::fs::write(&source, vec![0u8; 4096]).expect("the file");
+        let report = dir.join("report.txt");
+        ok(drive_health_operation(&json!({
+            "path": source.display().to_string(),
+            "report": report.display().to_string(),
+        })));
+        let written = std::fs::read_to_string(&report).expect("the report");
+        assert!(written.contains("drive health"), "{}", written);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2750,6 +3197,16 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    // The drive and disc operations work on one path, so a single path
+    // argument is taken as the path the operation works on.
+    if matches!(name, "drive_health" | "disc_identify") {
+        return Ok(match args {
+            [] => "{}".to_owned(),
+            [value] if value.trim_start().starts_with('{') => value.clone(),
+            [value] => json!({ "path": value }).to_string(),
+            _ => return Err("Expected one path or one JSON object".into()),
+        });
+    }
     let (action, body) = match args {
         [] => return Ok("{}".into()),
         [value] if value.trim_start().starts_with('{') => return Ok(value.clone()),
@@ -3029,6 +3486,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "drive_health" => drive_health_operation(&x),
+        "drive_watch" => drive_watch_operation(&x),
+        "disc_identify" => disc_identify_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
