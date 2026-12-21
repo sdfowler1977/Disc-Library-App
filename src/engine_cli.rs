@@ -1284,6 +1284,9 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "multiview_grid" => {
+            let _ = crate::multiview_grid::validate_request_fields(fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4333,12 +4336,25 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, multiview.layout, multiview.show_labels, multiview.show_safe_areas, multiview.tally_borders, multiview.width, multiview.height.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    // Reject duplicate or unexpected option flags for strict operations before
+    // parsing positional action/JSON arguments.
+    if name == "multiview_grid" {
+        let flag = format!("--{}", name.replace('_', "-"));
+        for token in args {
+            if token == &flag {
+                return Err(format!("Duplicate CLI flag '{flag}'"));
+            }
+            if token.starts_with("--") {
+                return Err(format!("Unexpected CLI flag '{token}' for {flag}"));
+            }
+        }
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -4358,7 +4374,11 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "multiview_grid"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4656,6 +4676,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "multiview_grid" {
+        crate::multiview_grid::validate_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -4739,7 +4762,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery" | "memory_budget" | "library_catalog" | "multiview_grid"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4752,7 +4775,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    if gui && name != "dvd_nav" {
+    let multiview_allowed: Option<&'static [&'static str]> = if name == "multiview_grid" {
+        let action = crate::multiview_grid::parse_action(&explicit)?;
+        Some(crate::multiview_grid::allowed_fields_for_action(action)?)
+    } else {
+        None
+    };
+    if gui && !matches!(name, "dvd_nav" | "multiview_grid") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else {
@@ -4789,6 +4818,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if let Some(allowed) = multiview_allowed {
+            for (k, v) in saved_map {
+                if allowed.contains(&k.as_str()) {
+                    fields.insert(k, v);
+                }
+            }
         } else {
             fields.extend(saved_map);
         }
@@ -4797,6 +4832,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "multiview_grid" => Some("multiview."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4805,6 +4841,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
+            if let Some(allowed) = multiview_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if explicit.contains_key(field) || field == "passphrase_file" {
                 continue;
             }
@@ -4817,6 +4858,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         .rule
                         .check(descriptor.kind, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
+                    if matches!(key, "multiview.width" | "multiview.height") {
+                        if let Some(edge) = value.as_int() {
+                            crate::multiview_grid::validate_canvas_edge(key, edge)
+                                .map_err(|e| format!("{variable}: {e}"))?;
+                        }
+                    }
                     value.to_json()
                 }
                 None if origin == Origin::BuiltInDefault
@@ -4906,6 +4953,21 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "multiview_grid" => {
+            sync_memory_budget_settings()?;
+            let policy = effective_memory_budget_policy()?;
+            let ring_budget = crate::memory_budget::capture_ring_budget(
+                &policy,
+                crate::multiview_grid::DEFAULT_MULTIVIEW_BUDGET_BYTES,
+            );
+            let status = crate::memory_budget::shared_status();
+            let budget = if policy.bounded() {
+                ring_budget.min(status.headroom_system).max(1)
+            } else {
+                ring_budget
+            };
+            crate::multiview_grid::operation_with_budget(&x, Some(budget))
+        }
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -5195,6 +5257,11 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
+            }
+            if matches!(row.key, "multiview.width" | "multiview.height") {
+                if let Some(edge) = row.value.as_int() {
+                    crate::multiview_grid::validate_canvas_edge(row.key, edge)?;
+                }
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args

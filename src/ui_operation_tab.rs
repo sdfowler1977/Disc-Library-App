@@ -1323,6 +1323,199 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_multiview_grid_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let flag = |key: &str| {
+        if response[key].as_bool().unwrap_or(false) {
+            "on"
+        } else {
+            "off"
+        }
+    };
+    match action {
+        "status" => {
+            let layout = response["layout"].as_str().unwrap_or("8_horizontal_top");
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let scene_tiles = response["scene_tiles"].as_u64().unwrap_or(0);
+            let layout_count = response["layouts"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Multiview grid status: {layout}  ·  {width}×{height}  ·  {scene_tiles} scene tile(s)  ·  {layout_count} layouts"
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Display: labels {}  ·  safe areas {}  ·  tally borders {}",
+                    flag("show_labels"),
+                    flag("show_safe_areas"),
+                    flag("tally_borders"),
+                ),
+            );
+            let program = response["tally"]["program"].as_str().unwrap_or("#E53935");
+            let preview = response["tally"]["preview"].as_str().unwrap_or("#43A047");
+            let inactive = response["tally"]["inactive"].as_str().unwrap_or("#37474F");
+            push_wrapped(
+                &mut lines,
+                format!("Tally borders: program {program}  ·  preview {preview}  ·  inactive {inactive}"),
+            );
+            let action_safe = response["guides"]["action_safe"].as_str().unwrap_or("90%");
+            let title_safe = response["guides"]["title_safe"].as_str().unwrap_or("80%");
+            let center_cut = response["guides"]["center_cut"].as_str().unwrap_or("4:3");
+            push_wrapped(
+                &mut lines,
+                format!("Safe guides: action {action_safe}  ·  title {title_safe}  ·  center cut {center_cut}"),
+            );
+            if let Some(tiles) = response["tiles"].as_array() {
+                for tile in tiles {
+                    let index = tile["index"].as_u64().unwrap_or(0);
+                    let role = tile["role"].as_str().unwrap_or("scene");
+                    let tw = tile["width"].as_u64().unwrap_or(0);
+                    let th = tile["height"].as_u64().unwrap_or(0);
+                    let tx = tile["x"].as_u64().unwrap_or(0);
+                    let ty = tile["y"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Tile {index} ({role}): {tw}×{th} at ({tx}, {ty})"),
+                    );
+                }
+            }
+        }
+        "layouts" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let layouts = response["layouts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!("Multiview layouts: {} presets for {width}×{height}", layouts.len()),
+            );
+            for item in layouts {
+                let name = item["name"].as_str().unwrap_or("layout");
+                let tile_count = item["tiles"].as_array().map_or(0, Vec::len);
+                let scene_tiles = item["scene_tiles"].as_u64().unwrap_or(0);
+                let desc = item["description"].as_str().unwrap_or("");
+                push_wrapped(
+                    &mut lines,
+                    format!("{name}: {tile_count} tiles ({scene_tiles} scene)  ·  {desc}"),
+                );
+            }
+        }
+        "render" => {
+            let layout = response["layout"].as_str().unwrap_or("8_horizontal_top");
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let scenes = response["scenes"].as_u64().unwrap_or(0);
+            let scene_tiles = response["scene_tiles"].as_u64().unwrap_or(0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let format = response["format"]
+                .as_str()
+                .unwrap_or("png")
+                .to_ascii_uppercase();
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Multiview render: {layout}  ·  {width}×{height}  ·  {scenes}/{scene_tiles} scene(s)  ·  {} ({format})",
+                    format_bytes_human(bytes)
+                ),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let border = response["border_width"].as_u64().unwrap_or(4);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Borders: {border}px ({})  ·  labels {}  ·  safe areas {}",
+                    flag("tally_borders"),
+                    flag("show_labels"),
+                    flag("show_safe_areas"),
+                ),
+            );
+            if let Some(tiles) = response["tiles"].as_array() {
+                for tile in tiles {
+                    let index = tile["index"].as_u64().unwrap_or(0);
+                    let role = tile["role"].as_str().unwrap_or("scene");
+                    let label = tile["label"].as_str().unwrap_or("unlabeled");
+                    let source = tile["source"].as_str().unwrap_or("empty");
+                    let tw = tile["width"].as_u64().unwrap_or(0);
+                    let th = tile["height"].as_u64().unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Tile {index} ({role}): {label}  ·  {source}  ·  {tw}×{th}"),
+                    );
+                }
+            }
+        }
+        "safe_areas" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let format = response["format"]
+                .as_str()
+                .unwrap_or("png")
+                .to_ascii_uppercase();
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Safe-area overlay: {width}×{height}  ·  {} ({format})",
+                    format_bytes_human(bytes)
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let color = response["guide_color"].as_str().unwrap_or("#FFFFFF");
+            let opacity = (response["guide_opacity"].as_f64().unwrap_or(0.9) * 100.0).round() as i64;
+            push_wrapped(&mut lines, format!("Guides: {color} at {opacity}% opacity"));
+            let act = &response["guides"]["action_safe"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Action-safe (90%): {}×{} at ({}, {})",
+                    act["width"].as_u64().unwrap_or(0),
+                    act["height"].as_u64().unwrap_or(0),
+                    act["x"].as_u64().unwrap_or(0),
+                    act["y"].as_u64().unwrap_or(0),
+                ),
+            );
+            let title = &response["guides"]["title_safe"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Title-safe (80%): {}×{} at ({}, {})",
+                    title["width"].as_u64().unwrap_or(0),
+                    title["height"].as_u64().unwrap_or(0),
+                    title["x"].as_u64().unwrap_or(0),
+                    title["y"].as_u64().unwrap_or(0),
+                ),
+            );
+            let cut = &response["guides"]["center_cut"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "4:3 center cut: x={}..{} ({}px wide)",
+                    cut["left"].as_u64().unwrap_or(0),
+                    cut["right"].as_u64().unwrap_or(0),
+                    cut["width"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Multiview grid ({other}): complete"));
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1334,6 +1527,12 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "multiview_grid" {
+            let lines = format_multiview_grid_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1435,6 +1634,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "multiview_grid"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1566,6 +1766,39 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "multiview_grid" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "layout" | "show_labels" | "show_safe_areas" | "tally_borders" | "width" | "height"
+                    ),
+                    "layouts" => matches!(key, "width" | "height"),
+                    "render" => matches!(
+                        key,
+                        "layout"
+                            | "show_labels"
+                            | "show_safe_areas"
+                            | "tally_borders"
+                            | "width"
+                            | "height"
+                            | "scenes"
+                            | "output"
+                            | "overwrite"
+                            | "border_width"
+                            | "guide_color"
+                            | "guide_opacity"
+                    ),
+                    "safe_areas" => {
+                        matches!(
+                            key,
+                            "source" | "output" | "overwrite" | "guide_color" | "guide_opacity"
+                        )
+                    }
+                    _ => false,
+                }
+            });
         }
         fields
     }
@@ -1621,7 +1854,13 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "multiview_grid"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1722,10 +1961,45 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "multiview_grid" {
+                let keep = match self.action {
+                    "status" => matches!(
+                        key,
+                        "layout" | "show_labels" | "show_safe_areas" | "tally_borders" | "width" | "height"
+                    ),
+                    "layouts" => matches!(key, "width" | "height"),
+                    "render" => matches!(
+                        key,
+                        "layout"
+                            | "show_labels"
+                            | "show_safe_areas"
+                            | "tally_borders"
+                            | "width"
+                            | "height"
+                            | "scenes"
+                            | "output"
+                            | "overwrite"
+                            | "border_width"
+                            | "guide_color"
+                            | "guide_opacity"
+                    ),
+                    "safe_areas" => {
+                        matches!(
+                            key,
+                            "source" | "output" | "overwrite" | "guide_color" | "guide_opacity"
+                        )
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "multiview_grid" && self.action != "render" { continue; }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -2052,7 +2326,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" || value == "library_catalog" {
+            } else if matches!(value, "memory_budget" | "library_catalog" | "multiview_grid") {
                 "status"
             } else {
                 "render"
@@ -2087,6 +2361,44 @@ impl App {
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
             }
+            if value == "multiview_grid" {
+                // Seed multiview toggles from multiview.* settings and any saved
+                // multiview_grid operation defaults.
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved_op = settings
+                    .get_with_origin("multiview_grid")
+                    .ok()
+                    .filter(|(_, origin)| *origin != crate::settings_registry::Origin::BuiltInDefault)
+                    .and_then(|(val, _)| val.as_text().map(str::to_owned))
+                    .and_then(|text| serde_json::from_str::<OperationValue>(&text).ok());
+                for key in ["show_labels", "show_safe_areas", "tally_borders"] {
+                    let Ok((saved, origin)) =
+                        settings.get_with_origin(&format!("multiview.{key}"))
+                    else {
+                        continue;
+                    };
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                        self.operation
+                            .bool_defaults
+                            .insert(key.into(), saved.as_bool().unwrap_or(true));
+                    } else if let Some(val) = saved_op
+                        .as_ref()
+                        .and_then(|doc| doc.get(key))
+                        .and_then(OperationValue::as_bool)
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                        self.operation.bool_defaults.insert(key.into(), val);
+                    } else {
+                        self.operation
+                            .bool_defaults
+                            .insert(key.into(), saved.as_bool().unwrap_or(true));
+                    }
+                }
+                self.operation
+                    .bool_defaults
+                    .insert("overwrite".into(), false);
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
@@ -2096,6 +2408,10 @@ impl App {
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
+            self.operation.previewing = false;
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
+            self.operation.list = None;
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
@@ -2164,18 +2480,7 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
-            self.operation.editing = "";
-            self.operation.dynamic_editing.clear();
-            self.operation.menu_frame = None;
-            self.operation.preview = None;
-            self.operation.field_page = 0;
-            self.operation.job_page = 0;
-            match value {
-                "listen" | "live-receive" => self.operation.role = "listener",
-                "send" | "live-send" => self.operation.role = "caller",
-                _ => {}
-            }
-            self.operation.action = match value {
+            let next_action = match value {
                 "send" => "send",
                 "receive" => "receive",
                 "listen" => "listen",
@@ -2207,8 +2512,77 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "layouts" => "layouts",
+                "safe_areas" => "safe_areas",
                 _ => return Err("Unknown action".into()),
             };
+            self.operation.editing = "";
+            self.operation.dynamic_editing.clear();
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
+            self.operation.preview = None;
+            self.operation.previewing = false;
+            self.operation.last_response = None;
+            self.operation.result.clear();
+            self.operation.list = None;
+            self.operation.field_page = 0;
+            self.operation.job_page = 0;
+            if self.operation.kind == "multiview_grid" && self.operation.action != next_action {
+                self.operation.output.clear();
+                self.operation.fields.remove("overwrite");
+                if self
+                    .operation
+                    .fields
+                    .get("width")
+                    .is_some_and(|v| !v.is_empty() && !v.parse::<u32>().is_ok_and(|n| (1..=16384).contains(&n)))
+                {
+                    self.operation.fields.remove("width");
+                }
+                if !self.operation.height.is_empty()
+                    && !self
+                        .operation
+                        .height
+                        .parse::<u32>()
+                        .is_ok_and(|n| (1..=16384).contains(&n))
+                {
+                    self.operation.height.clear();
+                }
+                if self
+                    .operation
+                    .fields
+                    .get("border_width")
+                    .is_some_and(|v| !v.is_empty() && !v.parse::<u32>().is_ok_and(|n| (1..=64).contains(&n)))
+                {
+                    self.operation.fields.remove("border_width");
+                }
+                if self
+                    .operation
+                    .fields
+                    .get("guide_opacity")
+                    .is_some_and(|v| {
+                        !v.is_empty()
+                            && !v
+                                .parse::<f64>()
+                                .is_ok_and(|n| n.is_finite() && (0.0..=1.0).contains(&n))
+                    })
+                {
+                    self.operation.fields.remove("guide_opacity");
+                }
+                if self.operation.fields.get("guide_color").is_some_and(|v| {
+                    !v.is_empty()
+                        && !v
+                            .strip_prefix('#')
+                            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                }) {
+                    self.operation.fields.remove("guide_color");
+                }
+            }
+            match value {
+                "listen" | "live-receive" => self.operation.role = "listener",
+                "send" | "live-send" => self.operation.role = "caller",
+                _ => {}
+            }
+            self.operation.action = next_action;
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -2279,6 +2653,12 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.previewing = false;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
+                    self.operation.menu_open = false;
+                    self.operation.job_page = 0;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -2404,6 +2784,12 @@ impl App {
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
                     Err(e) => {
+                        self.operation.preview = None;
+                        self.operation.previewing = false;
+                        self.operation.last_response = None;
+                        self.operation.menu_frame = None;
+                        self.operation.menu_open = false;
+                        self.operation.job_page = 0;
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
@@ -3170,6 +3556,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "multiview_grid"
                             )
                         {
                             CYAN
@@ -4920,5 +5307,236 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn multiview_grid_operations_tab_formats_clean_lines_and_clears_stale_response() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("multiview-grid-ops-tab");
+        let source = data.path.join("camera.ppm");
+        let mut ppm = b"P6\n32 16\n255\n".to_vec();
+        for _ in 0..32 * 16 {
+            ppm.extend_from_slice(&[0x20, 0x90, 0xE0]);
+        }
+        fs::write(&source, &ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        // No Live Config rail controls appear on the Operations tab.
+        assert!(
+            !app.hits.iter().any(|h| h.action.starts_with("live:") || h.action.starts_with("cfg:")),
+            "Live Config rail controls must not appear on Operations page"
+        );
+
+        // Page to Multiview grid and select it cleanly.
+        let mv_index = operation_names()
+            .iter()
+            .position(|name| *name == "multiview_grid")
+            .expect("multiview_grid listed in Operations");
+        let mv_page = mv_index / 4;
+        for step in 1..=mv_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:multiview_grid").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "multiview_grid");
+        assert_eq!(app.operation.action, "status");
+        for expected in [
+            "op:action:status",
+            "op:action:layouts",
+            "op:action:render",
+            "op:action:safe_areas",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing multiview_grid action button {expected}"
+            );
+        }
+        for forbidden in ["op:action:send", "op:role:caller", "op:field:source", "op:field:output"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == forbidden),
+                "unexpected button {forbidden} on multiview_grid status"
+            );
+        }
+
+        // 1. Status executes cleanly and formats wrapped human-readable lines with zero raw JSON.
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        let (status_lines, _) = operation_result_lines(
+            "multiview_grid",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("multiview_grid status formats human-readable lines");
+        assert!(
+            status_lines[0].starts_with("Multiview grid status:"),
+            "{status_lines:?}"
+        );
+        assert!(status_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{status_lines:?}");
+        assert!(status_lines.iter().all(|l| l.chars().count() <= 108), "{status_lines:?}");
+
+        // 2. Invalid input in payload() MUST clear stale last_response and format error cleanly.
+        app.action("op:field:width").unwrap();
+        app.input("not_a_number");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale last_response must be cleared when payload() rejects invalid input"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
+        let (err_lines, _) = operation_result_lines(
+            "multiview_grid",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("multiview_grid payload error formats wrapped lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+
+        // 3. Layouts executes cleanly with valid dimensions and zero raw JSON.
+        app.action("op:kind:multiview_grid").unwrap();
+        app.action("op:action:layouts").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:width"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:output"));
+        app.action("op:field:width").unwrap();
+        app.input("640");
+        app.action("op:field:height").unwrap();
+        app.input("360");
+        execute(&mut app, &mut canvas);
+        let (layout_lines, _) = operation_result_lines(
+            "multiview_grid",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("multiview_grid layouts formats human-readable lines");
+        assert!(
+            layout_lines[0].starts_with("Multiview layouts: 7 presets for 640×360"),
+            "{layout_lines:?}"
+        );
+        assert!(layout_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{layout_lines:?}");
+
+        // 4. Render creates a real PNG, formats clean lines, and refuses spoofed .mp4 without creating a file.
+        app.action("op:action:render").unwrap();
+        app.action("op:list:scenes").unwrap();
+        app.action("op:cell:color").unwrap();
+        app.input("#E53935");
+        app.action("op:cell:label").unwrap();
+        app.input("Cam 1");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let out_png = data.path.join("gui-grid.png");
+        app.action("op:field:output").unwrap();
+        app.input(out_png.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(out_png.is_file(), "render created real PNG");
+        let (render_lines, _) = operation_result_lines(
+            "multiview_grid",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("multiview_grid render formats human-readable lines");
+        assert!(render_lines[0].starts_with("Multiview render:"), "{render_lines:?}");
+        assert!(render_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{render_lines:?}");
+
+        let spoof_mp4 = data.path.join("gui-spoof.mp4");
+        app.operation.output = spoof_mp4.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none(), "stale last_response cleared on render error");
+        assert!(app.operation.result.contains("Unsupported output format"), "{}", app.operation.result);
+        assert!(!spoof_mp4.exists(), "refused .mp4 must not be created");
+
+        // 5. Safe areas formats clean lines on valid .png and refuses .xyz with stale last_response cleared.
+        app.action("op:action:safe_areas").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:list:scenes"));
+        let safe_png = data.path.join("gui-safe.png");
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.operation.output = safe_png.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(safe_png.is_file(), "safe_areas created real PNG");
+        let (safe_lines, _) = operation_result_lines(
+            "multiview_grid",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("multiview_grid safe_areas formats human-readable lines");
+        assert!(safe_lines[0].starts_with("Safe-area overlay: 32×16"), "{safe_lines:?}");
+        assert!(safe_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{safe_lines:?}");
+
+        let spoof_xyz = data.path.join("gui-spoof.xyz");
+        app.operation.output = spoof_xyz.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none(), "stale last_response cleared on safe_areas error");
+        assert!(app.operation.result.contains("Unsupported output format"), "{}", app.operation.result);
+        assert!(!spoof_xyz.exists(), "refused .xyz must not be created");
+
+        // 6. P3-8: Switching actions clears stale result, last_response, preview, output, overwrite,
+        //    and invalid draft values (e.g. guide_opacity=2 or width=not_a_number).
+        app.operation.fields.insert("guide_opacity".into(), "2".into());
+        app.operation.preview = Some(PathBuf::from("/tmp/stale.mp4"));
+        app.operation.previewing = true;
+        app.action("op:action:render").unwrap();
+        assert!(app.operation.result.is_empty(), "switching actions must clear stale error banner");
+        assert!(app.operation.last_response.is_none(), "switching actions must clear stale last_response");
+        assert!(app.operation.preview.is_none(), "switching actions must clear stale preview");
+        assert!(!app.operation.previewing, "switching actions must reset previewing");
+        assert!(app.operation.output.is_empty(), "switching actions must clear carried output path");
+        assert!(
+            !app.operation.fields.contains_key("guide_opacity"),
+            "invalid carried guide_opacity=2 must be cleared on action switch"
+        );
+
+        // 7. P1-1 & P1-2 in GUI: existing file overwrite and '..' traversal are refused unless overwrite is toggled ON.
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "render form must expose overwrite toggle on page 0"
+        );
+        assert!(!app.operation.effective_bool("overwrite"), "overwrite must default to false");
+
+        let before_grid_bytes = fs::read(&out_png).unwrap();
+        app.operation.output = out_png.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("already exists"), "{}", app.operation.result);
+        assert_eq!(fs::read(&out_png).unwrap(), before_grid_bytes, "GUI refused overwrite left file untouched");
+
+        // Toggling overwrite ON allows intentional replacement, and switching action resets overwrite back to false.
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "render succeeds with overwrite=true: {}", app.operation.result);
+
+        // '..' path traversal is refused in GUI even when overwrite=true, writing 0 bytes.
+        let escaped = data.path.join("..").join("gui-traversal-escape.png");
+        let _ = fs::remove_file(&escaped);
+        app.operation.output = format!("{}/../gui-traversal-escape.png", data.path.display());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("Path traversal"), "{}", app.operation.result);
+        assert!(!escaped.exists(), "GUI traversal rejection must write 0 bytes");
+
+        // Switching to safe_areas clears stale error, output, and resets overwrite back to false.
+        app.action("op:action:safe_areas").unwrap();
+        assert!(app.operation.result.is_empty());
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.operation.output = source.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("already exists"),
+            "GUI safe_areas must refuse output==source when overwrite is false: {}",
+            app.operation.result
+        );
     }
 }
