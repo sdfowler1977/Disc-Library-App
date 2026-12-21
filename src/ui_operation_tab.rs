@@ -1391,11 +1391,11 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
         }
         "list" => {
             if targets.is_empty() {
-                lines.push("No destinations held".into());
+                push_wrapped(&mut lines, "No destinations held");
             } else {
-                lines.push(format!("{} destinations held:", targets.len()));
+                push_wrapped(&mut lines, format!("{} destinations held:", targets.len()));
                 for target in targets {
-                    lines.push(format!("  {}", streaming_target_line(target)));
+                    push_wrapped(&mut lines, format!("  {}", streaming_target_line(target)));
                 }
             }
         }
@@ -1422,13 +1422,16 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 );
                 return lines;
             }
-            lines.push(format!(
-                "{} destinations held  ·  {} live",
-                response["count"].as_u64().unwrap_or(0),
-                response["live_count"].as_u64().unwrap_or(0)
-            ));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{} destinations held  ·  {} live",
+                    response["count"].as_u64().unwrap_or(0),
+                    response["live_count"].as_u64().unwrap_or(0)
+                ),
+            );
             for target in targets {
-                lines.push(format!("  {}", streaming_target_line(target)));
+                push_wrapped(&mut lines, format!("  {}", streaming_target_line(target)));
             }
             let vcam = &response["vcam"];
             push_wrapped(
@@ -1764,7 +1767,13 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 }
             }
         }
-        _ => {}
+        other => {
+            let label = if other.is_empty() { "completed" } else { other };
+            push_wrapped(&mut lines, format!("Streaming outputs: {label}"));
+        }
+    }
+    if lines.is_empty() {
+        push_wrapped(&mut lines, "Streaming outputs: completed");
     }
     lines
 }
@@ -2020,6 +2029,12 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "streaming_outputs" {
+            let allowed = crate::streaming_outputs::allowed_fields(self.action);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
         }
         fields
     }
@@ -2238,6 +2253,16 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "streaming_outputs" {
+                let keep_rows = match self.action {
+                    "fanout" => key == "targets",
+                    "vcam" => key == "supported_formats",
+                    _ => false,
+                };
+                if !keep_rows {
+                    continue;
+                }
+            }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -2607,6 +2632,10 @@ impl App {
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
             self.operation.height.clear();
+            if value == "streaming_outputs" {
+                self.operation.id.clear();
+                self.operation.bitrate.clear();
+            }
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
@@ -2923,7 +2952,11 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        if self.operation.kind == "streaming_outputs" {
+                            format_streaming_outputs_lines(&v).join("\n")
+                        } else {
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        }
                     }
                     Err(e) => {
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
@@ -3355,7 +3388,9 @@ impl App {
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
-                if choices.len() > 3 {
+                let compact_segmented =
+                    self.operation.kind == "streaming_outputs" && key == "protocol";
+                if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
                     let next = choices
                         .iter()
@@ -3692,6 +3727,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "streaming_outputs"
                             )
                         {
                             CYAN
@@ -5442,5 +5478,224 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn streaming_outputs_operations_tab_formats_labeled_lines_filters_rows_and_validates_inputs() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("streaming-outputs-ops-tab");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        let index = operation_names()
+            .iter()
+            .position(|name| *name == "streaming_outputs")
+            .expect("streaming_outputs listed in Operations");
+        let target_page = index / 4;
+        for step in 1..=target_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:streaming_outputs").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "streaming_outputs");
+        assert_eq!(app.operation.action, "list");
+
+        for expected in [
+            "op:action:add",
+            "op:action:remove",
+            "op:action:list",
+            "op:action:status",
+            "op:action:fanout",
+            "op:action:rate_step",
+            "op:action:reconnect",
+            "op:action:record_template",
+            "op:action:vcam",
+            "op:action:hotkey",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing streaming_outputs action button {expected}"
+            );
+        }
+        for forbidden in ["op:role:caller", "op:role:listener", "op:role:rendezvous"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == forbidden),
+                "stale transport_srt button {forbidden} still visible on streaming_outputs"
+            );
+        }
+
+        let assert_clean_lines = |app: &App, label: &str| -> Vec<String> {
+            assert!(
+                !app.operation.result.trim_start().starts_with('{'),
+                "{label}: raw JSON leaked into app.operation.result: {}",
+                app.operation.result
+            );
+            let (lines, _) = operation_result_lines(
+                "streaming_outputs",
+                app.operation.last_response.as_ref(),
+                &app.operation.result,
+            )
+            .unwrap_or_else(|| panic!("{label}: streaming_outputs must render formatted lines"));
+            assert!(!lines.is_empty(), "{label}: empty lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+            lines
+        };
+
+        // 1. Default list action formats clean empty-state line.
+        execute(&mut app, &mut canvas);
+        let list_lines = assert_clean_lines(&app, "empty list");
+        assert_eq!(list_lines[0], "No destinations held");
+
+        // 2. Spin up a real loopback WHIP listener so GUI fan-out drives a real socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let whip_port = listener.local_addr().unwrap().port();
+        let secret = "sk_gui_secret_44c9";
+        let server_thread = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut frames_received = 0usize;
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 65_536];
+                let mut data = Vec::new();
+                loop {
+                    match sock.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            data.extend_from_slice(&buf[..n]);
+                            if let Some(split) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&data[..split]);
+                                let content_len = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if data.len() >= split + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head_end = data
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .unwrap_or(data.len());
+                let head = String::from_utf8_lossy(&data[..head_end]);
+                if head.contains("Content-Type: application/sdp") {
+                    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=ok\r\nt=0 0\r\n";
+                    let reply = format!(
+                        "HTTP/1.1 201 Created\r\nLocation: /whip/live\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sdp}",
+                        sdp.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes());
+                } else if head.starts_with("POST ") {
+                    frames_received += 1;
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+            frames_received
+        });
+
+        // 3. Add destination via segmented protocol choice + masked stream_key field.
+        app.action("op:action:add").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:protocol:whip"));
+        app.action("op:choice:protocol:whip").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("stage");
+        app.action("op:field:name").unwrap();
+        app.input("Stage feed");
+        app.action("op:field:url").unwrap();
+        app.input(&format!("whip://127.0.0.1:{whip_port}/whip"));
+        app.action("op:field:stream_key").unwrap();
+        app.input(secret);
+        app.action("op:field:width").unwrap();
+        app.input("64");
+        app.action("op:field:height").unwrap();
+        app.input("48");
+        app.draw(&mut canvas);
+        let key_btn = app
+            .hits
+            .iter()
+            .find(|h| h.action == "op:field:stream_key")
+            .expect("stream_key field rendered");
+        assert!(
+            !app.operation.field("stream_key").is_empty() && key_btn.w > 0,
+            "stream_key holds secret in state while masked on canvas"
+        );
+        execute(&mut app, &mut canvas);
+        let add_lines = assert_clean_lines(&app, "add");
+        assert!(add_lines[0].starts_with("Destination held:"));
+        assert!(add_lines.iter().all(|l| !l.contains(secret)));
+        assert!(!app.operation.result.contains(secret));
+
+        // 4. Fan-out 2 frames over the real loopback WHIP socket.
+        app.action("op:action:fanout").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:frames").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let fanout_lines = assert_clean_lines(&app, "fanout");
+        assert!(fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered"));
+        assert_eq!(server_thread.join().unwrap(), 2);
+
+        // 5. Vcam list rows do not leak into status/list payloads when switching actions.
+        app.action("op:action:vcam").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:list:supported_formats").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:cell:format").unwrap();
+        app.input("rgba");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        let vcam_lines = assert_clean_lines(&app, "vcam");
+        assert!(vcam_lines[0].starts_with("Camera:"));
+
+        app.action("op:action:status").unwrap();
+        app.operation.id.clear();
+        execute(&mut app, &mut canvas);
+        let status_lines = assert_clean_lines(&app, "status");
+        assert!(status_lines[0].contains("destinations held"));
+
+        // 6. Invalid numeric input clears prior success and renders clean Error line.
+        app.action("op:action:rate_step").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:rtt_ms").unwrap();
+        app.input("-5");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            app.operation.result,
+            "Error: rtt_ms must be a non-negative integer"
+        );
+        let err_lines = assert_clean_lines(&app, "invalid rtt_ms");
+        assert_eq!(err_lines[0], "Error: rtt_ms must be a non-negative integer");
     }
 }

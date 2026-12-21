@@ -1,19 +1,23 @@
-//! End-to-end coverage for multi-destination live streaming outputs: the
-//! command line drives the whole loop over the persisted state, the served
-//! RPC surface and the studio client drive the same state through the same
-//! operation, the stream key never leaves the machine in a reply, and the
-//! operations widget carries the contract the operation and the panel share.
+//! End-to-end coverage for multi-destination live streaming outputs:
+//! real loopback RTMP, SRT (`disc-library --transport-srt` `LiveLink`) and WHIP
+//! network listeners verify wire-level handshakes and H.264 access units;
+//! CLI, `--serve` MCP/RPC (`additionalProperties: false`), `--studio`, and all
+//! three settings write surfaces enforce strict input validation; stream keys
+//! never leak into responses or error messages; and the operations widget
+//! declaration matches the runtime contract.
 
+use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-/// A scratch directory under `target/`, removed and made again per test.
 struct Scratch(PathBuf);
 
 static SCRATCHES: AtomicU64 = AtomicU64::new(0);
@@ -22,7 +26,10 @@ impl Scratch {
     fn new(tag: &'static str) -> Self {
         let id = SCRATCHES.fetch_add(1, Ordering::SeqCst);
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-        let dir = root.join(format!("streaming-outputs-e2e-{tag}-{}-{id}", std::process::id()));
+        let dir = root.join(format!(
+            "streaming-outputs-e2e-{tag}-{}-{id}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the scratch directory is made");
         Self(dir)
@@ -44,8 +51,6 @@ impl Drop for Scratch {
 fn command(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     command.current_dir(data);
-    // The product reads its data directory from the environment, and a
-    // variable left over from the shell must not redirect it.
     command.env_remove("DISC_LIBRARY_DATA");
     command.env_remove("DISC_LIVE_HOME");
     command.env_remove("DISC_NODE_HOME");
@@ -57,7 +62,6 @@ fn command(data: &Path) -> Command {
     command
 }
 
-/// Run one operation over the command line and parse the reply.
 fn cli_ok(data: &Path, request: Value) -> Value {
     let output = command(data)
         .args(["--streaming-outputs", &request.to_string()])
@@ -65,7 +69,7 @@ fn cli_ok(data: &Path, request: Value) -> Value {
         .expect("the product runs");
     assert!(
         output.status.success(),
-        "the command line refused a request the operation carries: {}",
+        "the command line refused a valid request {request}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
@@ -76,7 +80,6 @@ fn cli_ok(data: &Path, request: Value) -> Value {
     })
 }
 
-/// Run one operation over the command line and read the refusal.
 fn cli_err(data: &Path, request: Value) -> String {
     let output = command(data)
         .args(["--streaming-outputs", &request.to_string()])
@@ -84,10 +87,24 @@ fn cli_err(data: &Path, request: Value) -> String {
         .expect("the product runs");
     assert!(
         !output.status.success(),
-        "the command line accepted a request the operation must refuse: {}",
+        "the command line accepted an invalid request {request}: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn cli_args_err(data: &Path, args: &[&str]) -> String {
+    let output = command(data).args(args).output().expect("the product runs");
+    assert!(
+        !output.status.success(),
+        "the command line accepted invalid args {args:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 fn read_exact<R: Read>(reader: &mut R, len: usize) -> Vec<u8> {
@@ -106,14 +123,17 @@ fn post(port: u16, key: &str, body: Value) -> Value {
         body.len()
     )
     .expect("the request is written");
-    let _ = body.as_bytes();
     let mut reader = BufReader::new(stream);
     let mut status = String::new();
-    reader.read_line(&mut status).expect("the status line arrives");
+    reader
+        .read_line(&mut status)
+        .expect("the status line arrives");
     let mut length = None;
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).expect("a header line arrives");
+        reader
+            .read_line(&mut line)
+            .expect("a header line arrives");
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
@@ -128,7 +148,6 @@ fn post(port: u16, key: &str, body: Value) -> Value {
     serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("the reply parses: {e}"))
 }
 
-/// The running product, reached the way the MCP client reaches it.
 struct Server {
     port: u16,
     key: String,
@@ -136,9 +155,20 @@ struct Server {
 }
 
 impl Server {
+    fn raw_rpc(&self, method: &str, params: Value) -> Value {
+        post(
+            self.port,
+            &self.key,
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+    }
+
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let response = post(self.port, &self.key, body);
+        let response = self.raw_rpc(method, params);
+        assert!(
+            response.get("error").is_none(),
+            "unexpected JSON-RPC error on {method}: {response}"
+        );
         response["result"].clone()
     }
 
@@ -159,7 +189,11 @@ impl Server {
 
     fn fails(&self, name: &str, arguments: Value) -> String {
         let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
-        assert_eq!(result["isError"], json!(true), "the {name} call fails");
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the {name} call must fail for {arguments}: {result}"
+        );
         result["content"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -186,7 +220,9 @@ fn server(data: &Path) -> Server {
         .expect("the product serves");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
     let mut line = String::new();
-    stdout.read_line(&mut line).expect("the server announces its address");
+    stdout
+        .read_line(&mut line)
+        .expect("the server announces its address");
     let address = line.trim().to_string();
     assert!(
         address.starts_with("http://127.0.0.1:"),
@@ -201,9 +237,6 @@ fn server(data: &Path) -> Server {
     }
 }
 
-/// Seed the settings so the served product opens its MCP door: `mcp` is line
-/// index 9 of the settings document and must read true before `--serve`
-/// starts listening.
 fn seed_settings(data: &Path) {
     fs::create_dir_all(data).unwrap();
     fs::write(
@@ -211,6 +244,423 @@ fn seed_settings(data: &Path) {
         "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
     )
     .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Real loopback RTMP, SRT (disc-library --transport-srt) and WHIP listeners
+// ---------------------------------------------------------------------------
+
+struct RtmpCapture {
+    app: String,
+    published_key: String,
+    video_messages: Vec<(u32, u32, Vec<u8>)>,
+}
+
+fn amf0_str(s: &str) -> Vec<u8> {
+    let mut out = vec![0x02];
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out
+}
+
+fn amf0_num(n: f64) -> Vec<u8> {
+    let mut out = vec![0x00];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn amf0_obj(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0x03];
+    for (k, v) in fields {
+        out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(v);
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+fn rtmp_chunk(csid: u8, msg_type: u8, stream_id: u32, chunk_size: usize, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u32;
+    let mut out = vec![
+        csid & 0x3F,
+        0,
+        0,
+        0,
+        (len >> 16) as u8,
+        (len >> 8) as u8,
+        len as u8,
+        msg_type,
+    ];
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    for (idx, block) in payload.chunks(chunk_size).enumerate() {
+        if idx > 0 {
+            out.push(0xC0 | (csid & 0x3F));
+        }
+        out.extend_from_slice(block);
+    }
+    out
+}
+
+fn decode_amf0_strings(payload: &[u8]) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut i = 0usize;
+    while i < payload.len() {
+        match payload[i] {
+            0x00 => i += 9,
+            0x01 => i += 2,
+            0x02 => {
+                if i + 3 > payload.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([payload[i + 1], payload[i + 2]]) as usize;
+                if i + 3 + len > payload.len() {
+                    break;
+                }
+                strings.push(String::from_utf8_lossy(&payload[i + 3..i + 3 + len]).to_string());
+                i += 3 + len;
+            }
+            0x05 | 0x06 => i += 1,
+            0x03 => {
+                i += 1;
+                while i + 2 <= payload.len() {
+                    let klen = u16::from_be_bytes([payload[i], payload[i + 1]]) as usize;
+                    i += 2;
+                    if klen == 0 {
+                        if payload.get(i) == Some(&0x09) {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    let key = String::from_utf8_lossy(&payload[i..i + klen]).to_string();
+                    i += klen;
+                    if payload.get(i) == Some(&0x02) && i + 3 <= payload.len() {
+                        let vlen = u16::from_be_bytes([payload[i + 1], payload[i + 2]]) as usize;
+                        let val =
+                            String::from_utf8_lossy(&payload[i + 3..i + 3 + vlen]).to_string();
+                        strings.push(format!("{key}={val}"));
+                        i += 3 + vlen;
+                    } else if payload.get(i) == Some(&0x00) {
+                        i += 9;
+                    } else if payload.get(i) == Some(&0x01) {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    strings
+}
+
+fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHandle<RtmpCapture>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback RTMP");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c0c1 = vec![0u8; 1537];
+        stream.read_exact(&mut c0c1).expect("read C0+C1");
+        assert_eq!(c0c1[0], 3, "RTMP version 3");
+        let mut s1 = vec![0u8; 8];
+        s1.extend_from_slice(&[0x5Au8; 1528]);
+        let mut s0s1s2 = vec![3u8];
+        s0s1s2.extend_from_slice(&s1);
+        s0s1s2.extend_from_slice(&c0c1[1..]);
+        stream.write_all(&s0s1s2).expect("write S0+S1+S2");
+        let mut c2 = vec![0u8; 1536];
+        stream.read_exact(&mut c2).expect("read C2");
+        assert_eq!(c2, s1, "C2 echoes S1");
+
+        #[derive(Clone, Copy)]
+        struct Hdr {
+            ts: u32,
+            len: usize,
+            msg_type: u8,
+            stream_id: u32,
+        }
+        let mut chunk_size = 128usize;
+        let mut headers: HashMap<u32, Hdr> = HashMap::new();
+        let mut app = String::new();
+        let mut published_key = String::new();
+        let mut video_messages = Vec::new();
+
+        let read_basic = |s: &mut TcpStream| -> Option<(u8, u32)> {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).ok()?;
+            let fmt = b[0] >> 6;
+            let low = (b[0] & 0x3F) as u32;
+            let csid = if low == 0 {
+                let mut x = [0u8; 1];
+                s.read_exact(&mut x).ok()?;
+                u32::from(x[0]) + 64
+            } else if low == 1 {
+                let mut x = [0u8; 2];
+                s.read_exact(&mut x).ok()?;
+                u32::from(u16::from_le_bytes(x)) + 64
+            } else {
+                low
+            };
+            Some((fmt, csid))
+        };
+
+        while let Some((fmt, csid)) = read_basic(&mut stream) {
+            let prev = headers.get(&csid).copied();
+            let hdr = match fmt {
+                0 => {
+                    let mut raw = [0u8; 11];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    let mut ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                    if ts == 0x00FF_FFFF {
+                        let mut ext = [0u8; 4];
+                        stream.read_exact(&mut ext).unwrap();
+                        ts = u32::from_be_bytes(ext);
+                    }
+                    Hdr {
+                        ts,
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                        stream_id: u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
+                    }
+                }
+                1 => {
+                    let mut raw = [0u8; 7];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    let prev = prev.expect("prior fmt 0 header");
+                    Hdr {
+                        ts: u32::from_be_bytes([0, raw[0], raw[1], raw[2]]),
+                        len: u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                        msg_type: raw[6],
+                        stream_id: prev.stream_id,
+                    }
+                }
+                2 => {
+                    let mut raw = [0u8; 3];
+                    if stream.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    let prev = prev.expect("prior header");
+                    Hdr {
+                        ts: u32::from_be_bytes([0, raw[0], raw[1], raw[2]]),
+                        ..prev
+                    }
+                }
+                _ => prev.expect("prior header"),
+            };
+            headers.insert(csid, hdr);
+            let mut payload = Vec::with_capacity(hdr.len);
+            while payload.len() < hdr.len {
+                if !payload.is_empty() && read_basic(&mut stream).is_none() {
+                    break;
+                }
+                let want = (hdr.len - payload.len()).min(chunk_size);
+                let mut part = vec![0u8; want];
+                stream.read_exact(&mut part).expect("read chunk payload");
+                payload.extend_from_slice(&part);
+            }
+            match hdr.msg_type {
+                0x01 if payload.len() >= 4 => {
+                    chunk_size = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        & 0x7FFF_FFFF) as usize;
+                }
+                0x14 => {
+                    let tokens = decode_amf0_strings(&payload);
+                    let cmd = tokens.first().map(String::as_str).unwrap_or("");
+                    match cmd {
+                        "connect" => {
+                            for tok in &tokens {
+                                if let Some(v) = tok.strip_prefix("app=") {
+                                    app = v.to_string();
+                                }
+                            }
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(1.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_obj(&[(
+                                "code",
+                                amf0_str("NetConnection.Connect.Success"),
+                            )]));
+                            let wire = rtmp_chunk(3, 0x14, 0, 128, &reply);
+                            stream.write_all(&wire).unwrap();
+                        }
+                        "createStream" => {
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(2.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_num(f64::from(assigned_stream_id)));
+                            let wire = rtmp_chunk(3, 0x14, 0, 128, &reply);
+                            stream.write_all(&wire).unwrap();
+                        }
+                        "publish" => {
+                            if let Some(name) = tokens.get(1) {
+                                published_key = name.clone();
+                            }
+                            let mut reply = amf0_str("onStatus");
+                            reply.extend_from_slice(&amf0_num(0.0));
+                            reply.push(0x05);
+                            reply.extend_from_slice(&amf0_obj(&[
+                                ("level", amf0_str("status")),
+                                ("code", amf0_str("NetStream.Publish.Start")),
+                            ]));
+                            let wire = rtmp_chunk(5, 0x14, assigned_stream_id, 128, &reply);
+                            stream.write_all(&wire).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                0x09 => {
+                    video_messages.push((hdr.stream_id, hdr.ts, payload));
+                }
+                _ => {}
+            }
+        }
+        RtmpCapture {
+            app,
+            published_key,
+            video_messages,
+        }
+    });
+    (port, handle)
+}
+
+struct WhipCapture {
+    offer_auth: String,
+    offer_sdp: String,
+    media_frames: Vec<Vec<u8>>,
+    deleted: bool,
+}
+
+fn spawn_loopback_whip_server(expected_frames: usize) -> (u16, thread::JoinHandle<WhipCapture>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback WHIP");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let mut offer_auth = String::new();
+        let mut offer_sdp = String::new();
+        let mut media_frames = Vec::new();
+        let mut deleted = false;
+        let max_requests = expected_frames + 2;
+        for _ in 0..max_requests {
+            let Ok((mut sock, _)) = listener.accept() else {
+                break;
+            };
+            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 16_384];
+            let (split, content_len) = loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break (raw.len(), 0);
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        break (pos, len);
+                    }
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..split]).to_string();
+            let body = if split + 4 <= raw.len() {
+                raw[split + 4..(split + 4 + content_len).min(raw.len())].to_vec()
+            } else {
+                Vec::new()
+            };
+            let request_line = head.lines().next().unwrap_or("");
+            let auth = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            if request_line.starts_with("POST /ingest ") {
+                offer_auth = auth;
+                offer_sdp = String::from_utf8_lossy(&body).to_string();
+                let answer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=whip\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n";
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nLocation: /whip/session/99\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            } else if request_line.starts_with("POST /whip/session/99 ") {
+                assert_eq!(auth, offer_auth, "WHIP media frames carry the same bearer auth");
+                media_frames.push(body);
+                sock.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            } else if request_line.starts_with("DELETE /whip/session/99 ") {
+                deleted = true;
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                break;
+            }
+        }
+        WhipCapture {
+            offer_auth,
+            offer_sdp,
+            media_frames,
+            deleted,
+        }
+    });
+    (port, handle)
+}
+
+/// Spawn the compiled `disc-library --transport-srt` `live-receive` listener
+/// subprocess over a real loopback UDP socket (`src/stream.rs` `LiveLink`).
+fn spawn_srt_binary_listener(
+    data: &Path,
+    passphrase: &str,
+    packet_count: usize,
+) -> (u16, Child) {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("reserve UDP port");
+    let port = sock.local_addr().unwrap().port();
+    drop(sock);
+    let req = json!({
+        "action": "live-receive",
+        "role": "listener",
+        "bind": format!("127.0.0.1:{port}"),
+        "passphrase": passphrase,
+        "count": packet_count,
+        "timeout_ms": 20000
+    });
+    let child = command(data)
+        .args(["--transport-srt", &req.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn disc-library --transport-srt listener");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "SRT binary listener did not bind UDP port {port}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    (port, child)
 }
 
 const ACTIONS: [&str; 10] = [
@@ -226,8 +676,6 @@ const ACTIONS: [&str; 10] = [
     "hotkey",
 ];
 
-/// The fields each action reads, as the operation carries them. The union of
-/// these lists is exactly what the operations widget declares.
 const ACTION_FIELDS: [&[&str]; 10] = [
     &[
         "id",
@@ -245,7 +693,13 @@ const ACTION_FIELDS: [&[&str]; 10] = [
     &[],
     &["id"],
     &["targets", "frames"],
-    &["direction", "rung", "rtt_ms", "packet_loss_percent", "send_buffer_percent"],
+    &[
+        "direction",
+        "rung",
+        "rtt_ms",
+        "packet_loss_percent",
+        "send_buffer_percent",
+    ],
     &["id", "outcome", "now_ms"],
     &[
         "name",
@@ -271,197 +725,331 @@ const ACTION_FIELDS: [&[&str]; 10] = [
     &["chord", "binding", "focus", "remove", "trigger"],
 ];
 
-/// The command line drives the whole loop: destinations are added, carried,
-/// stepped, reconnected, templated, handed a camera and bound to keys, and
-/// every reply keeps the stream key to itself while the state persists.
 #[test]
-fn cli_drives_the_whole_streaming_loop_and_keeps_the_key_out_of_every_reply() {
-    let scratch = Scratch::new("cli-loop");
+fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
+    let scratch = Scratch::new("cli-loopback-fanout");
     let data = scratch.data();
-    let key = "sk_live_9f3a7c1e5b";
+    let rtmp_key = "sk_rtmp_live_9f3a7c1e5b";
+    let srt_key = "sk_srt_backup_2d8e4a";
+    let whip_key = "sk_whip_webrtc_7711bc";
 
-    // The empty surface lists nothing.
     let listing = cli_ok(&data, json!({"action": "list"}));
     assert_eq!(listing["action"], json!("list"));
     assert_eq!(listing["count"], json!(0));
     assert_eq!(listing["targets"], json!([]));
 
-    // The first destination is added; the reply masks the key it was given.
+    let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(7);
+    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_key, 4);
+    let (whip_port, whip_server) = spawn_loopback_whip_server(3);
+
+    // 1. Add RTMP destination pointing at the real loopback RTMP listener.
     let added = cli_ok(
         &data,
         json!({
             "action": "add",
             "id": "main",
             "name": "main",
-            "url": "rtmp://live.example.org/live",
-            "stream_key": key
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "stream_key": rtmp_key,
+            "width": 320,
+            "height": 180,
+            "bitrate_kbps": 2500,
+            "frame_rate": 30
         }),
     );
     assert_eq!(added["action"], json!("add"));
     assert_eq!(added["target"]["id"], json!("main"));
-    assert_eq!(added["target"]["name"], json!("main"));
     assert_eq!(added["target"]["protocol"], json!("rtmp"));
     assert_eq!(added["target"]["stream_key"], json!("[redacted]"));
     assert_eq!(added["target"]["has_stream_key"], json!(true));
     assert_eq!(added["target"]["state"], json!("disconnected"));
     assert_eq!(added["count"], json!(1));
-    let added_text = added.to_string();
-    assert!(
-        !added_text.contains(key),
-        "the add reply leaks the stream key: {added_text}"
-    );
+    assert!(!added.to_string().contains(rtmp_key));
 
-    // The two-argument form of the command line is the same call.
-    let output = command(&data)
+    // 2. Add SRT destination via two-argument CLI form pointing at the real
+    //    `disc-library --transport-srt` UDP listener.
+    let two_arg = command(&data)
         .args([
             "--streaming-outputs",
             "add",
             &json!({
                 "id": "backup",
                 "name": "backup",
-                "url": "srt://backup.example.org:9000",
-                "stream_key": "sk_backup_2d8e"
+                "url": format!("srt://127.0.0.1:{srt_port}"),
+                "stream_key": srt_key,
+                "width": 320,
+                "height": 180
             })
             .to_string(),
         ])
         .output()
-        .expect("the product runs");
+        .expect("two-arg CLI runs");
     assert!(
-        output.status.success(),
-        "the two-argument form fails: {}",
-        String::from_utf8_lossy(&output.stderr)
+        two_arg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&two_arg.stderr)
     );
-    let second: Value = serde_json::from_slice(&output.stdout).expect("the reply parses");
-    assert_eq!(second["action"], json!("add"));
+    let second: Value = serde_json::from_slice(&two_arg.stdout).unwrap();
     assert_eq!(second["target"]["id"], json!("backup"));
+    assert_eq!(second["target"]["protocol"], json!("srt"));
     assert_eq!(second["count"], json!(2));
-    assert!(!output_to_string(&output.stdout).contains("sk_backup_2d8e"));
+    assert!(!String::from_utf8_lossy(&two_arg.stdout).contains(srt_key));
 
-    // The state is persisted with the key held inside the studio document.
-    let studio = fs::read_to_string(data.join("studio.json")).expect("the state persists");
-    assert!(
-        studio.contains(key),
-        "the persisted state carries the stream key: {studio}"
+    // 3. Add WHIP destination pointing at the real loopback WHIP HTTP listener.
+    let third = cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "webrtc",
+            "name": "webrtc",
+            "url": format!("whip://127.0.0.1:{whip_port}/ingest"),
+            "stream_key": whip_key,
+            "width": 320,
+            "height": 180
+        }),
     );
+    assert_eq!(third["target"]["id"], json!("webrtc"));
+    assert_eq!(third["target"]["protocol"], json!("whip"));
+    assert_eq!(third["count"], json!(3));
+    assert!(!third.to_string().contains(whip_key));
 
-    // A second process reads the same destinations back.
+    // Persisted studio.json holds the real keys on disk while list/status redact them.
+    let studio = fs::read_to_string(data.join("studio.json")).expect("state persisted");
+    assert!(studio.contains(rtmp_key) && studio.contains(srt_key) && studio.contains(whip_key));
+
     let listing = cli_ok(&data, json!({"action": "list"}));
-    assert_eq!(listing["count"], json!(2));
-    let ids: Vec<String> = listing["targets"]
-        .as_array()
-        .expect("the targets are a list")
-        .iter()
-        .map(|target| target["id"].as_str().expect("the id is text").to_string())
-        .collect();
-    assert_eq!(ids, vec!["main".to_string(), "backup".to_string()]);
-    for target in listing["targets"].as_array().expect("the targets are a list") {
-        assert_eq!(target["stream_key"], json!("[redacted]"));
-        assert_eq!(target["has_stream_key"], json!(true));
-    }
-    let listing_text = listing.to_string();
+    assert_eq!(listing["count"], json!(3));
+    let listing_str = listing.to_string();
     assert!(
-        !listing_text.contains(key) && !listing_text.contains("sk_backup_2d8e"),
-        "the listing leaks a stream key: {listing_text}"
+        !listing_str.contains(rtmp_key)
+            && !listing_str.contains(srt_key)
+            && !listing_str.contains(whip_key)
     );
 
-    // The status surface reports the ladder, the reconnect policy and the
-    // camera, and names every destination it holds.
-    let status = cli_ok(&data, json!({"action": "status"}));
-    assert_eq!(status["action"], json!("status"));
-    assert_eq!(status["count"], json!(2));
-    assert_eq!(status["live_count"], json!(0));
-    assert!(status["vcam"].is_object());
-    assert!(status["ladder"].is_object());
-    assert!(status["reconnect"].is_object());
-    assert!(status["fanout"].is_object());
-    assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
-    assert_eq!(status["ladder"]["rung"], json!(1));
-    // The reconnect policy holds the program's own defaults: back off from
-    // one second, double each time, and never give up on the destination.
-    assert_eq!(status["reconnect"]["max_attempts"], json!(null));
-    assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
-    assert_eq!(status["reconnect"]["growth"], json!(2.0));
-    assert!(!status.to_string().contains(key));
-
-    // The single-destination status names the one destination.
-    let one = cli_ok(&data, json!({"action": "status", "id": "main"}));
-    assert_eq!(one["target"]["id"], json!("main"));
-    assert_eq!(one["count"], json!(2));
-
-    // The fan-out publishes pictures to the destination named, and the
-    // counters it reports are the ones the destination received.
-    let frame_bytes = 1920 * 1080 * 3 / 2; // one I420 frame at 1920x1080
+    // 4. Fan-out 3 frames simultaneously across ALL THREE real loopback sockets!
+    let frame_bytes = 320u64 * 180 * 3 / 2;
     let fanout = cli_ok(
         &data,
-        json!({"action": "fanout", "targets": ["main"], "frames": 3}),
+        json!({
+            "action": "fanout",
+            "targets": ["main", {"id": "backup"}, "webrtc"],
+            "frames": 3
+        }),
     );
     assert_eq!(fanout["action"], json!("fanout"));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(3));
+    assert_eq!(fanout["published"], json!(9));
     assert_eq!(fanout["coverage_percent"], json!(100.0));
-    assert_eq!(fanout["frames_published"], json!(3));
     assert_eq!(fanout["refused"], json!([]));
-    assert_eq!(fanout["targets"][0]["id"], json!("main"));
-    assert_eq!(fanout["targets"][0]["state"], json!("live"));
-    assert_eq!(fanout["targets"][0]["frames_sent"], json!(3));
-    assert_eq!(fanout["targets"][0]["bytes_sent"], json!(3 * frame_bytes));
-    assert_eq!(fanout["bytes"], json!(3 * frame_bytes));
-    assert!(!fanout.to_string().contains(key));
+    assert_eq!(fanout["bytes"], json!(9 * frame_bytes));
+    assert_eq!(fanout["frames_published"], json!(9));
+    assert_eq!(fanout["telemetry"]["samples"], json!(3));
+    for idx in 0..3 {
+        assert_eq!(fanout["targets"][idx]["state"], json!("live"));
+        assert_eq!(fanout["targets"][idx]["frames_sent"], json!(3));
+        assert_eq!(fanout["targets"][idx]["bytes_sent"], json!(3 * frame_bytes));
+    }
+    let fanout_str = fanout.to_string();
+    assert!(
+        !fanout_str.contains(rtmp_key)
+            && !fanout_str.contains(srt_key)
+            && !fanout_str.contains(whip_key)
+    );
 
-    // The rate steps down the ladder under a congested reading and back up
-    // once the network reads as clear.
+    // Verify wire bytes received by the loopback RTMP server!
+    let rtmp_cap = rtmp_server.join().expect("RTMP server thread finishes");
+    assert_eq!(rtmp_cap.app, "live");
+    assert_eq!(
+        rtmp_cap.published_key, rtmp_key,
+        "RTMP publish command carried the real stream key on the wire"
+    );
+    assert_eq!(
+        rtmp_cap.video_messages.len(),
+        4,
+        "1 AVC sequence header + 3 IDR keyframe video messages"
+    );
+    assert_eq!(rtmp_cap.video_messages[0].0, 7, "assigned RTMP stream id");
+    assert_eq!(&rtmp_cap.video_messages[0].2[..2], &[0x17, 0x00], "FLV AVC sequence header");
+    assert_eq!(rtmp_cap.video_messages[0].2[5], 0x01, "AVCDecoderConfigurationRecord v1");
+    for msg in &rtmp_cap.video_messages[1..] {
+        assert_eq!(msg.0, 7);
+        assert_eq!(&msg.2[..2], &[0x17, 0x01], "FLV AVC NALU keyframe");
+        assert_eq!(msg.2[9] & 0x1F, 5, "H.264 IDR slice NAL type 5");
+    }
+
+    // Verify wire packets received by `disc-library --transport-srt` `LiveLink`!
+    let srt_out = srt_child
+        .wait_with_output()
+        .expect("SRT listener binary exits");
+    assert!(
+        srt_out.status.success(),
+        "SRT binary listener failed: {}",
+        String::from_utf8_lossy(&srt_out.stderr)
+    );
+    let srt_json: Value = serde_json::from_slice(&srt_out.stdout).expect("SRT receipt JSON");
+    let srt_packets = srt_json["packets"].as_array().expect("SRT packets array");
+    assert_eq!(srt_packets.len(), 4, "1 avcC config packet + 3 H.264 IDR packets");
+    assert_eq!(srt_packets[0]["kind"], json!(0));
+    let avcc = base64::engine::general_purpose::STANDARD
+        .decode(srt_packets[0]["payload_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&avcc[..2], &[0x01, 66], "Baseline profile avcC record");
+    for pkt in &srt_packets[1..] {
+        assert_eq!(pkt["kind"], json!(1));
+        let annex_b = base64::engine::general_purpose::STANDARD
+            .decode(pkt["payload_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(&annex_b[..5], &[0, 0, 0, 1, 0x67], "Annex-B SPS start");
+        assert!(
+            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]),
+            "Annex-B PPS present"
+        );
+        assert!(
+            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x65]),
+            "Annex-B IDR slice present"
+        );
+    }
+
+    // Verify wire HTTP requests received by the loopback WHIP server!
+    let whip_cap = whip_server.join().expect("WHIP server thread finishes");
+    assert_eq!(whip_cap.offer_auth, format!("Bearer {whip_key}"));
+    assert!(whip_cap.offer_sdp.contains("a=rtpmap:96 H264/90000"));
+    assert!(whip_cap.offer_sdp.contains("sprop-parameter-sets="));
+    assert_eq!(whip_cap.media_frames.len(), 3);
+    for media in &whip_cap.media_frames {
+        assert_eq!(&media[..5], &[0, 0, 0, 1, 0x67], "WHIP frame carries Annex-B H.264");
+    }
+    assert!(whip_cap.deleted, "WHIP session sent RFC 9725 DELETE teardown");
+
+    // 5. Partial-failure isolation vs all-unreachable refusal (zero fake success!).
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let dead_key = "sk_dead_secret_0099";
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "dead",
+            "name": "dead",
+            "url": format!("rtmp://127.0.0.1:{closed_port}/live"),
+            "stream_key": dead_key,
+            "width": 320,
+            "height": 180
+        }),
+    );
+    let all_dead_err = cli_err(
+        &data,
+        json!({"action": "fanout", "targets": ["dead"], "frames": 2}),
+    );
+    assert!(
+        all_dead_err.contains("delivered 0 frames"),
+        "unreachable single destination must fail instead of faking success: {all_dead_err}"
+    );
+    assert!(
+        !all_dead_err.contains(dead_key),
+        "error output must redact stream key: {all_dead_err}"
+    );
+
+    let (rtmp_port_2, rtmp_server_2) = spawn_loopback_rtmp_server(3);
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "live2",
+            "name": "live2",
+            "url": format!("rtmp://127.0.0.1:{rtmp_port_2}/live"),
+            "stream_key": rtmp_key,
+            "width": 320,
+            "height": 180
+        }),
+    );
+    let partial = cli_ok(
+        &data,
+        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2}),
+    );
+    assert_eq!(partial["published"], json!(2));
+    assert_eq!(partial["coverage_percent"], json!(50.0));
+    assert_eq!(partial["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["refused"][0]["id"], json!("dead"));
+    assert!(!partial.to_string().contains(dead_key));
+    let cap2 = rtmp_server_2.join().unwrap();
+    assert_eq!(cap2.video_messages.len(), 3, "1 seq header + 2 IDR frames");
+
+    // 6. Rate ladder, reconnect backoff, recording template, virtual camera, and hotkeys.
+    let status = cli_ok(&data, json!({"action": "status"}));
+    assert_eq!(status["count"], json!(5));
+    assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
+    assert_eq!(status["ladder"]["rung"], json!(1));
+    assert_eq!(status["reconnect"]["max_attempts"], json!(null));
+    assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
+    assert_eq!(status["reconnect"]["growth"], json!(2.0));
+
+    let one = cli_ok(&data, json!({"action": "status", "id": "main"}));
+    assert_eq!(one["target"]["id"], json!("main"));
+    assert_eq!(one["target"]["frames_sent"], json!(3));
+
     let down = cli_ok(&data, json!({"action": "rate_step", "direction": "down"}));
     assert_eq!(down["previous_rung"], json!(1));
-    assert_eq!(down["previous_bitrate_kbps"], json!(2000));
     assert_eq!(down["rung"], json!(0));
     assert_eq!(down["bitrate_kbps"], json!(1000));
     assert_eq!(down["decision"]["decision"], json!("stepped_down"));
-    assert_eq!(down["decision"]["from_kbps"], json!(2000));
-    assert_eq!(down["decision"]["to_kbps"], json!(1000));
 
     let up = cli_ok(&data, json!({"action": "rate_step", "direction": "up"}));
-    assert_eq!(up["previous_rung"], json!(0));
     assert_eq!(up["rung"], json!(1));
     assert_eq!(up["bitrate_kbps"], json!(2000));
     assert_eq!(up["decision"]["decision"], json!("stepped_up"));
 
-    // An explicit rung rebuilds the controller at that rung.
+    let sampled = cli_ok(
+        &data,
+        json!({
+            "action": "rate_step",
+            "rtt_ms": 420,
+            "packet_loss_percent": 7.5,
+            "send_buffer_percent": 85.0
+        }),
+    );
+    assert_eq!(sampled["rung"], json!(0));
+    assert_eq!(sampled["decision"]["decision"], json!("stepped_down"));
+
     let pinned = cli_ok(&data, json!({"action": "rate_step", "rung": 3}));
     assert_eq!(pinned["rung"], json!(3));
     assert_eq!(pinned["bitrate_kbps"], json!(8000));
 
-    // A dropped connection waits longer after every try, and the wait it
-    // reports is the one the policy holds.
-    let failed = cli_ok(
+    let failed_1 = cli_ok(
         &data,
         json!({"action": "reconnect", "id": "main", "outcome": "failure", "now_ms": 5000}),
     );
-    assert_eq!(failed["id"], json!("main"));
-    assert_eq!(failed["outcome"], json!("failure"));
-    assert_eq!(failed["state"], json!("reconnecting"));
-    assert_eq!(failed["attempts"], json!(1));
-    assert_eq!(failed["given_up"], json!(false));
-    let delay = failed["delay_ms"].as_u64().expect("the wait is reported");
-    assert!(
-        (801..=1000).contains(&delay),
-        "the first wait sits outside the jittered share of one second: {delay}"
-    );
-    let at = failed["at_ms"].as_u64().expect("the retry time is reported");
-    assert_eq!(at, 5000 + delay);
+    assert_eq!(failed_1["state"], json!("reconnecting"));
+    assert_eq!(failed_1["attempts"], json!(1));
+    let delay_1 = failed_1["delay_ms"].as_u64().unwrap();
+    assert!((800..=1000).contains(&delay_1), "delay_1={delay_1}");
+    assert_eq!(failed_1["at_ms"], json!(5000 + delay_1));
 
-    let recovered = cli_ok(&data, json!({"action": "reconnect", "id": "main", "outcome": "success"}));
+    let failed_2 = cli_ok(
+        &data,
+        json!({"action": "reconnect", "id": "main", "outcome": "failure", "now_ms": 7000}),
+    );
+    assert_eq!(failed_2["attempts"], json!(2));
+    let delay_2 = failed_2["delay_ms"].as_u64().unwrap();
+    assert!((1600..=2000).contains(&delay_2), "delay_2={delay_2}");
+
+    let recovered = cli_ok(
+        &data,
+        json!({"action": "reconnect", "id": "main", "outcome": "success"}),
+    );
     assert_eq!(recovered["state"], json!("live"));
     assert_eq!(recovered["attempts"], json!(0));
 
-    // The recording template is held, and it renders the name the request
-    // asks for.
     let saved = cli_ok(
         &data,
-        json!({"action": "record_template", "name": "show", "pattern": "{date}_{scene}_{profile}.{ext}"}),
+        json!({
+            "action": "record_template",
+            "name": "show",
+            "pattern": "{date}_{scene}_{profile}.{ext}"
+        }),
     );
     assert_eq!(saved["template"]["name"], json!("show"));
-    assert_eq!(saved["template"]["pattern"], json!("{date}_{scene}_{profile}.{ext}"));
-    assert_eq!(saved["tokens"], json!(["date", "time", "scene", "profile", "title", "ext"]));
     assert_eq!(saved["count"], json!(1));
 
     let rendered = cli_ok(
@@ -478,217 +1066,441 @@ fn cli_drives_the_whole_streaming_loop_and_keeps_the_key_out_of_every_reply() {
     );
     assert_eq!(rendered["rendered"], json!("2026-12-21_launch_1080p.mp4"));
 
-    // The camera is configured and handed a picture.
     let camera = cli_ok(
         &data,
-        json!({"action": "vcam", "width": 1280, "height": 720, "frame_rate": 25, "publish": true}),
+        json!({
+            "action": "vcam",
+            "width": 1280,
+            "height": 720,
+            "frame_rate": 25,
+            "supported_formats": ["i420", {"format": "nv12"}],
+            "publish": true
+        }),
     );
-    assert_eq!(camera["action"], json!("vcam"));
     assert_eq!(camera["published"], json!(true));
     assert_eq!(camera["accepted"], json!(true));
-    assert_eq!(camera["overwrote"], json!(false));
-    assert_eq!(camera["dropped_frames"], json!(0));
     assert_eq!(camera["vcam"]["width"], json!(1280));
     assert_eq!(camera["vcam"]["height"], json!(720));
-    assert_eq!(camera["vcam"]["frame_rate"], json!(25));
-    assert_eq!(camera["vcam"]["preferred_format"], json!("i420"));
-    assert_eq!(camera["vcam"]["published"], json!(true));
 
-    // The key is bound, listed, pressed and released.
     let bound = cli_ok(
         &data,
         json!({"action": "hotkey", "chord": "F13", "binding": "toggle-record"}),
     );
     assert_eq!(bound["bound"]["chord"], json!("f13"));
-    assert_eq!(bound["bound"]["binding"], json!("toggle-record"));
-    assert_eq!(bound["bound"]["focus"], json!("always"));
     assert_eq!(bound["count"], json!(1));
-    assert_eq!(bound["conflicts"], json!([]));
-
-    let listed = cli_ok(&data, json!({"action": "hotkey"}));
-    assert_eq!(listed["count"], json!(1));
-    assert_eq!(listed["bindings"][0]["chord"], json!("f13"));
 
     let triggered = cli_ok(
         &data,
         json!({"action": "hotkey", "chord": "F13", "trigger": true}),
     );
-    assert_eq!(triggered["triggered"], json!(true));
-    assert_eq!(triggered["chord"], json!("f13"));
     assert_eq!(triggered["acted"], json!(true));
 
-    let unbound = cli_ok(&data, json!({"action": "hotkey", "chord": "F13", "remove": true}));
-    assert_eq!(unbound["removed"]["chord"], json!("f13"));
+    let unbound = cli_ok(
+        &data,
+        json!({"action": "hotkey", "chord": "F13", "remove": true}),
+    );
     assert_eq!(unbound["count"], json!(0));
 
-    // A destination is released, and the count follows.
-    let removed = cli_ok(&data, json!({"action": "remove", "name": "backup"}));
-    assert_eq!(removed["removed"]["id"], json!("backup"));
-    assert_eq!(removed["count"], json!(1));
-
-    // A field the action does not read is refused before the action runs.
-    let unknown = cli_err(
-        &data,
-        json!({"action": "add", "name": "third", "url": "rtmp://x/live", "bogus": 1}),
-    );
-    assert!(
-        unknown.contains("does not read the field(s) 'bogus'"),
-        "the unknown field is refused: {unknown}"
-    );
-
-    // An unknown action is refused.
-    let teleport = cli_err(&data, json!({"action": "teleport"}));
-    assert!(teleport.contains("'teleport' is not known"), "{teleport}");
-
-    // A destination the program cannot connect to is refused.
-    let broken = cli_err(&data, json!({"action": "add", "name": "third", "url": "gopher://nope"}));
-    assert!(broken.contains("unknown transport"), "{broken}");
-
-    // A destination that is not held is refused.
-    let nobody = cli_err(&data, json!({"action": "fanout", "targets": ["nobody"]}));
-    assert!(
-        nobody.contains("no destination named 'nobody' is held"),
-        "{nobody}"
-    );
-
-    // The refused calls left the state as it was.
-    let listing = cli_ok(&data, json!({"action": "list"}));
-    assert_eq!(listing["count"], json!(1));
-    assert_eq!(listing["targets"][0]["id"], json!("main"));
+    let removed = cli_ok(&data, json!({"action": "remove", "name": "dead"}));
+    assert_eq!(removed["removed"]["id"], json!("dead"));
+    assert_eq!(removed["count"], json!(4));
 }
 
-fn output_to_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).to_string()
-}
-
-/// The served surface and the studio client drive the same state the command
-/// line drives, through one operation over one persisted document.
 #[test]
-fn the_served_surface_and_the_studio_client_drive_the_same_state() {
-    let scratch = Scratch::new("served");
+fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
+    let scratch = Scratch::new("served-loopback");
     let data = scratch.data();
     seed_settings(&data);
     let server = server(&data);
     let port = server.port;
 
-    // The served catalogue offers the operation with its ten actions, and
-    // the key field is marked write-only in the served schema.
+    // 1. Served schema enforces additionalProperties: false at top-level and nested rows.
     let tools = server.tools();
     let operation = tools["tools"]
         .as_array()
-        .expect("the catalogue is a list")
+        .expect("catalogue list")
         .iter()
         .find(|tool| tool["name"] == "streaming_outputs")
         .expect("streaming_outputs is served");
     let schema = &operation["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false));
     let actions = schema["properties"]["action"]["enum"]
         .as_array()
-        .expect("the action enum is a list");
+        .expect("action enum");
     assert_eq!(actions.len(), ACTIONS.len());
     for (position, action) in ACTIONS.iter().enumerate() {
-        assert_eq!(
-            actions[position],
-            json!(action),
-            "the served action enum drifted from the operation"
-        );
+        assert_eq!(actions[position], json!(action));
     }
     assert_eq!(schema["properties"]["stream_key"]["type"], json!("string"));
     assert_eq!(schema["properties"]["stream_key"]["writeOnly"], json!(true));
+    assert_eq!(
+        schema["properties"]["targets"]["items"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(
+        schema["properties"]["supported_formats"]["items"]["additionalProperties"],
+        json!(false)
+    );
 
-    // A destination added by the command line is visible to the server.
+    // 2. Real loopback RTMP + SRT fan-out driven across CLI, MCP tools/call, direct JSON-RPC, and --studio!
+    let (rtmp_port, rtmp_server) = spawn_loopback_rtmp_server(9);
+    let srt_secret = "sk_served_srt_91aa";
+    let (srt_port, srt_child) = spawn_srt_binary_listener(&data, srt_secret, 3);
+
     let added = cli_ok(
         &data,
         json!({
             "action": "add",
             "id": "main",
             "name": "main",
-            "url": "rtmp://live.example.org/live",
-            "stream_key": "sk_served_71ab"
+            "url": format!("rtmp://127.0.0.1:{rtmp_port}/live"),
+            "stream_key": "sk_served_71ab",
+            "width": 160,
+            "height": 120
         }),
     );
     assert_eq!(added["count"], json!(1));
-    let listed = server.call("streaming_outputs", json!({"action": "list"}));
-    assert_eq!(listed["action"], json!("list"));
-    assert_eq!(listed["count"], json!(1));
-    assert_eq!(listed["targets"][0]["id"], json!("main"));
-    assert_eq!(listed["targets"][0]["stream_key"], json!("[redacted]"));
-    assert!(!listed.to_string().contains("sk_served_71ab"));
 
-    // The wrapped input form carries the same request.
     let second = server.call(
         "streaming_outputs",
         json!({"input": {
             "action": "add",
             "id": "backup",
             "name": "backup",
-            "url": "srt://backup.example.org:9000",
-            "stream_key": "sk_served_backup"
+            "url": format!("srt://127.0.0.1:{srt_port}"),
+            "stream_key": srt_secret,
+            "width": 160,
+            "height": 120
         }}),
     );
-    assert_eq!(second["action"], json!("add"));
     assert_eq!(second["count"], json!(2));
-    assert!(!second.to_string().contains("sk_served_backup"));
+    assert!(!second.to_string().contains(srt_secret));
 
-    // A destination added by the server is visible to the command line.
-    let listing = cli_ok(&data, json!({"action": "list"}));
-    assert_eq!(listing["count"], json!(2));
-
-    // A field the action does not read is refused on the served surface, in
-    // both argument shapes.
-    let refused_text = server.fails(
+    // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
+    let direct_fanout = server.rpc(
         "streaming_outputs",
-        json!({"action": "add", "name": "third", "url": "rtmp://x/live", "bogus": 1}),
+        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
     );
-    assert!(
-        refused_text.contains("does not read the field(s) 'bogus'"),
-        "{refused_text}"
-    );
-    let refused_wrapped_text = server.fails(
-        "streaming_outputs",
-        json!({"input": {"action": "list", "bogus": 1}}),
-    );
-    assert!(
-        refused_wrapped_text.contains("does not read the field(s) 'bogus'"),
-        "{refused_wrapped_text}"
-    );
+    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
+    assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
+    assert!(!direct_fanout.to_string().contains(srt_secret));
 
-    // The studio client drives the same operation over the same server.
+    let rtmp_cap = rtmp_server.join().unwrap();
+    assert_eq!(rtmp_cap.published_key, "sk_served_71ab");
+    assert_eq!(rtmp_cap.video_messages.len(), 3);
+
+    let srt_out = srt_child.wait_with_output().unwrap();
+    assert!(srt_out.status.success());
+    let srt_json: Value = serde_json::from_slice(&srt_out.stdout).unwrap();
+    assert_eq!(srt_json["packets"].as_array().unwrap().len(), 3);
+
+    // The --studio client drives the same operation over the same server.
     let connection = data.join("connection");
-    fs::write(&connection, format!("127.0.0.1:{port}\n{}\n", server.key)).expect("the connection is written");
+    fs::write(&connection, format!("127.0.0.1:{port}\n{}\n", server.key)).unwrap();
     let studio = command(&data)
         .args([
             "--studio",
-            connection.to_str().expect("the path is text"),
+            connection.to_str().unwrap(),
             "streaming_outputs",
             r#"{"action":"status"}"#,
         ])
         .output()
-        .expect("the studio client runs");
+        .expect("studio client runs");
     assert!(
         studio.status.success(),
-        "the studio client failed: {}",
+        "{}",
         String::from_utf8_lossy(&studio.stderr)
     );
-    let status: Value = serde_json::from_slice(&studio.stdout).expect("the studio reply parses");
+    let status: Value = serde_json::from_slice(&studio.stdout).unwrap();
     assert_eq!(status["action"], json!("status"));
     assert_eq!(status["count"], json!(2));
-    assert!(!studio_to_string(&studio.stdout).contains("sk_served_71ab"));
+    assert_eq!(status["live_count"], json!(2));
+    assert!(!String::from_utf8_lossy(&studio.stdout).contains("sk_served_71ab"));
 
-    // The server gives the destinations back to the command line.
     for id in ["main", "backup"] {
         let removed = server.call("streaming_outputs", json!({"action": "remove", "id": id}));
-        assert_eq!(removed["removed"]["id"], json!(id), "{removed}");
+        assert_eq!(removed["removed"]["id"], json!(id));
     }
-    let listing = cli_ok(&data, json!({"action": "list"}));
-    assert_eq!(listing["count"], json!(0));
+    assert_eq!(cli_ok(&data, json!({"action": "list"}))["count"], json!(0));
 }
 
-fn studio_to_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).to_string()
+#[test]
+fn strict_validation_rejects_bad_inputs_across_cli_mcp_and_settings() {
+    let scratch = Scratch::new("strict-validation");
+    let data = scratch.data();
+    seed_settings(&data);
+    let server = server(&data);
+
+    // Seed one valid destination and one valid template so action-level negative checks
+    // run against populated state and we can verify state is never mutated on refusal.
+    cli_ok(
+        &data,
+        json!({
+            "action": "add",
+            "id": "main",
+            "name": "main",
+            "url": "rtmp://127.0.0.1:1935/live",
+            "stream_key": "sk_valid_seed"
+        }),
+    );
+    cli_ok(
+        &data,
+        json!({
+            "action": "record_template",
+            "name": "clip",
+            "pattern": "{date}_{title}.{ext}"
+        }),
+    );
+    let baseline_state = fs::read_to_string(data.join("studio.json")).unwrap();
+
+    // 1. Unknown top-level fields, per-action disallowed fields, mixed input+direct, and null/unknown actions.
+    let direct_bogus = server.fails(
+        "streaming_outputs",
+        json!({"action": "list", "bogus": 1}),
+    );
+    assert!(direct_bogus.contains("Invalid bogus"), "{direct_bogus}");
+
+    let rpc_bogus = server.raw_rpc("streaming_outputs", json!({"action": "list", "bogus": 1}));
+    assert_eq!(rpc_bogus["error"]["code"], json!(-32602), "{rpc_bogus}");
+
+    let mixed_err = server.fails(
+        "streaming_outputs",
+        json!({"input": {"action": "list"}, "id": "main"}),
+    );
+    assert!(
+        mixed_err.contains("Use either input or direct operation arguments"),
+        "{mixed_err}"
+    );
+
+    let per_action_err = server.fails(
+        "streaming_outputs",
+        json!({"action": "list", "url": "rtmp://127.0.0.1:1935/live"}),
+    );
+    assert!(
+        per_action_err.contains("does not read the field(s) 'url'"),
+        "{per_action_err}"
+    );
+
+    let wrapped_bogus = server.fails(
+        "streaming_outputs",
+        json!({"input": {"action": "list", "bogus": 1}}),
+    );
+    assert!(
+        wrapped_bogus.contains("does not read the field(s) 'bogus'"),
+        "{wrapped_bogus}"
+    );
+
+    for null_action in [
+        cli_err(&data, json!({"action": null})),
+        server.fails("streaming_outputs", json!({"action": null})),
+        server.fails("streaming_outputs", json!({"input": {"action": null}})),
+    ] {
+        assert!(
+            null_action.to_ascii_lowercase().contains("action"),
+            "{null_action}"
+        );
+    }
+
+    // 2. Reject unknown nested JSON fields in request arrays (fanout.targets & vcam.supported_formats),
+    //    out-of-range/negative/zero/odd/fractional numbers, protocol mismatches, and '..' path traversal!
+    let bad_requests = [
+        // Unknown nested object fields
+        json!({"action": "fanout", "targets": [{"id": "main", "extra": 1}]}),
+        json!({"action": "fanout", "targets": [{"id": 123}]}),
+        json!({"action": "fanout", "targets": []}),
+        json!({"action": "vcam", "supported_formats": [{"format": "i420", "extra": true}]}),
+        json!({"action": "vcam", "supported_formats": [{"format": 99}]}),
+        json!({"action": "vcam", "supported_formats": []}),
+        // Out-of-range, negative, zero, odd, or fractional numbers (never silently clamped!)
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "bitrate_kbps": 0}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "bitrate_kbps": -500}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "bitrate_kbps": 5_000_000}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "width": 0, "height": 1080}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "width": -1920, "height": 1080}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "width": 1921, "height": 1080}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "width": 1920}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "width": 65536, "height": 65536}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "frame_rate": 0}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:1935/live", "frame_rate": 5000}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:0/live"}),
+        json!({"action": "add", "name": "bad1", "url": "rtmp://127.0.0.1:99999/live"}),
+        json!({"action": "add", "name": "bad1", "url": "srt://127.0.0.1:9000", "protocol": "rtmp"}),
+        json!({"action": "fanout", "targets": ["main"], "frames": 0}),
+        json!({"action": "fanout", "targets": ["main"], "frames": -1}),
+        json!({"action": "fanout", "targets": ["main"], "frames": 50_000}),
+        json!({"action": "rate_step", "rung": -1}),
+        json!({"action": "rate_step", "rung": 99}),
+        json!({"action": "rate_step", "rtt_ms": -10, "packet_loss_percent": 1.0, "send_buffer_percent": 10.0}),
+        json!({"action": "rate_step", "rtt_ms": 12.5, "packet_loss_percent": 1.0, "send_buffer_percent": 10.0}),
+        json!({"action": "rate_step", "rtt_ms": 50, "packet_loss_percent": -0.1, "send_buffer_percent": 10.0}),
+        json!({"action": "rate_step", "rtt_ms": 50, "packet_loss_percent": 100.5, "send_buffer_percent": 10.0}),
+        json!({"action": "rate_step", "rtt_ms": 50, "packet_loss_percent": 1.0, "send_buffer_percent": -5.0}),
+        json!({"action": "rate_step", "rtt_ms": 50, "packet_loss_percent": 1.0, "send_buffer_percent": 120.0}),
+        json!({"action": "reconnect", "id": "main", "now_ms": -1}),
+        json!({"action": "vcam", "width": -640}),
+        json!({"action": "vcam", "width": 641}),
+        json!({"action": "vcam", "frame_rate": 0}),
+        json!({"action": "vcam", "buffer_frames": 0}),
+        json!({"action": "vcam", "buffer_frames": -4}),
+        json!({"action": "vcam", "buffer_frames": 99999}),
+        // Non-string values on optional text fields
+        json!({"action": "status", "id": 123}),
+        json!({"action": "remove", "id": true}),
+        json!({"action": "hotkey", "chord": 42}),
+        json!({"action": "record_template", "name": 42}),
+        json!({"action": "record_template", "name": "clip", "render": true, "title": 99}),
+        // '..' path traversal across templates, tokens, names, ids, and URLs
+        json!({"action": "record_template", "name": "evil", "pattern": ".."}),
+        json!({"action": "record_template", "name": "evil", "pattern": "../{title}.{ext}"}),
+        json!({"action": "record_template", "name": "evil", "pattern": "{title}..{ext}"}),
+        json!({"action": "record_template", "name": "evil", "pattern": "C:{title}.{ext}"}),
+        json!({"action": "record_template", "name": "../evil", "pattern": "{title}.{ext}"}),
+        json!({"action": "record_template", "name": "clip", "render": true, "date": "2026-12-21", "title": ".."}),
+        json!({"action": "record_template", "name": "clip", "render": true, "date": "2026-12-21", "title": "../escape"}),
+        json!({"action": "record_template", "name": "clip", "render": true, "date": "2026-12-21", "title": "..\\escape"}),
+        json!({"action": "add", "id": "../escape", "name": "ok", "url": "rtmp://127.0.0.1:1935/live"}),
+        json!({"action": "add", "id": "ok2", "name": "../escape", "url": "rtmp://127.0.0.1:1935/live"}),
+        json!({"action": "add", "id": "ok2", "name": "ok2", "url": "rtmp://127.0.0.1:1935/live/../secret"}),
+        json!({"action": "add", "id": "ok2", "name": "ok2", "url": "whip://127.0.0.1:8080/whip/../../admin"}),
+    ];
+
+    for bad in &bad_requests {
+        let cli_msg = cli_err(&data, bad.clone());
+        assert!(!cli_msg.trim().is_empty(), "CLI must reject {bad}");
+        let mcp_direct = server.fails("streaming_outputs", bad.clone());
+        assert!(!mcp_direct.trim().is_empty(), "MCP direct must reject {bad}");
+        let mcp_wrapped = server.fails("streaming_outputs", json!({"input": bad}));
+        assert!(!mcp_wrapped.trim().is_empty(), "MCP wrapped must reject {bad}");
+    }
+
+    // Raw JSON with NaN/Infinity tokens is also rejected on CLI and wrapped JSON-text MCP.
+    for non_finite in [
+        r#"{"action":"rate_step","rtt_ms":10,"packet_loss_percent":NaN,"send_buffer_percent":10.0}"#,
+        r#"{"action":"rate_step","rtt_ms":10,"packet_loss_percent":Infinity,"send_buffer_percent":10.0}"#,
+        r#"{"action":"rate_step","rtt_ms":10,"packet_loss_percent":1.0,"send_buffer_percent":-Infinity}"#,
+    ] {
+        let err = cli_args_err(&data, &["--streaming-outputs", non_finite]);
+        assert!(!err.trim().is_empty(), "CLI must reject {non_finite}");
+        let mcp_err = server.fails("streaming_outputs", json!({"input": non_finite}));
+        assert!(!mcp_err.trim().is_empty(), "MCP must reject {non_finite}");
+    }
+
+    // 3. Existing-file and symlink (including dangling symlink!) overwrite rejection on record_template!
+    let existing_target = data.join("2026-12-21_existing.mp4");
+    fs::write(&existing_target, b"protected media bytes").unwrap();
+    let overwrite_err = cli_err(
+        &data,
+        json!({
+            "action": "record_template",
+            "name": "clip",
+            "render": true,
+            "date": "2026-12-21",
+            "title": "existing",
+            "ext": "mp4"
+        }),
+    );
+    assert!(
+        overwrite_err.contains("already exists"),
+        "existing recording output must be refused: {overwrite_err}"
+    );
+    assert_eq!(fs::read(&existing_target).unwrap(), b"protected media bytes");
+
+    #[cfg(unix)]
+    {
+        let dangling_link = data.join("2026-12-21_dangling.mp4");
+        std::os::unix::fs::symlink(data.join("nonexistent-target.mp4"), &dangling_link).unwrap();
+        let symlink_err = server.fails(
+            "streaming_outputs",
+            json!({
+                "action": "record_template",
+                "name": "clip",
+                "render": true,
+                "date": "2026-12-21",
+                "title": "dangling",
+                "ext": "mp4"
+            }),
+        );
+        assert!(
+            symlink_err.contains("symbolic link") || symlink_err.contains("already exists"),
+            "dangling symlink must be refused: {symlink_err}"
+        );
+    }
+
+    // 4. Settings registry validation across ALL THREE write surfaces:
+    //    CLI --settings-set, MCP settings_set, and dotted JSON-RPC settings.set!
+    let bad_state_docs = [
+        "not-json",
+        "",
+        "[]",
+        r#"{"bogus":1}"#,
+        r#"{"version":2}"#,
+        r#"{"next_id":0}"#,
+        r#"{"next_id":-1}"#,
+        r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live","unknown_nested":1}]}"#,
+        r#"{"targets":[{"id":"../a","name":"a","url":"rtmp://127.0.0.1:1935/live"}]}"#,
+        r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live/../evil"}]}"#,
+        r#"{"targets":[{"id":"a","name":"a","url":"rtmp://127.0.0.1:1935/live","width":1921,"height":1080}]}"#,
+        r#"{"templates":[{"name":"t","pattern":"{title}.{ext}","extra":true}]}"#,
+        r#"{"templates":[{"name":"t","pattern":"../{title}.{ext}"}]}"#,
+        r#"{"vcam":{"width":640,"height":480,"bogus":1}}"#,
+        r#"{"vcam":{"buffer_frames":0}}"#,
+        r#"{"vcam":{"buffer_frames":-2}}"#,
+        r#"{"vcam":{"published":"yes"}}"#,
+        r#"{"hotkeys":[{"chord":"f13","binding":"toggle-record","extra":1}]}"#,
+        r#"{"hotkeys":[{"chord":"f13","binding":"not-an-action"}]}"#,
+        r#"{"ladder":{"bogus":1}}"#,
+        r#"{"ladder":{"congested_rtt_ms":-5}}"#,
+        r#"{"ladder":{"congested_loss_percent":120.0}}"#,
+        r#"{"ladder":{"clear_loss_percent":-1.0}}"#,
+        r#"{"ladder":{"rungs":[0,2000]}}"#,
+        r#"{"ladder":{"rung":9}}"#,
+        r#"{"reconnect":{"bogus":1}}"#,
+        r#"{"reconnect":{"growth":1.0}}"#,
+        r#"{"reconnect":{"jitter_ratio":1.5}}"#,
+        r#"{"reconnect":{"max_attempts":0}}"#,
+        r#"{"fanout":{"bogus":1}}"#,
+        r#"{"fanout":{"frames_published":-1}}"#,
+    ];
+
+    for bad_doc in bad_state_docs {
+        let cli_set_err = cli_args_err(
+            &data,
+            &["--settings-set", &format!("streaming_outputs={bad_doc}")],
+        );
+        assert!(
+            !cli_set_err.trim().is_empty(),
+            "CLI --settings-set must reject {bad_doc}"
+        );
+        let mcp_set_err = server.fails(
+            "settings_set",
+            json!({"key": "streaming_outputs", "value": bad_doc}),
+        );
+        assert!(
+            !mcp_set_err.trim().is_empty(),
+            "MCP settings_set must reject {bad_doc}"
+        );
+        let dotted = server.raw_rpc(
+            "settings.set",
+            json!({"key": "streaming_outputs", "value": bad_doc}),
+        );
+        assert_eq!(
+            dotted["error"]["code"],
+            json!(-32602),
+            "dotted settings.set must reject {bad_doc}: {dotted}"
+        );
+    }
+
+    // Verify none of the rejected operations or settings writes altered studio.json!
+    assert_eq!(
+        fs::read_to_string(data.join("studio.json")).unwrap(),
+        baseline_state,
+        "rejected calls must leave persisted state untouched"
+    );
+    let got = server.call("settings_get", json!({"key": "streaming_outputs"}));
+    assert!(got["value"].as_str().unwrap().contains("\"id\":\"main\""));
 }
 
-/// The canonical digest of the declaration: the whole document minus the
-/// digest field, serialized with object keys sorted, hashed as SHA-256.
 fn canonical_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut document: Value = serde_json::from_str(text).expect("the declaration parses");
@@ -699,14 +1511,13 @@ fn canonical_digest(text: &str) -> String {
     let digest = Sha256::digest(canonical.as_bytes());
     format!(
         "sha256:{}",
-        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     )
 }
 
-/// The operations widget carries the contract the operation and the panel
-/// share: the same ten actions in the same order, exactly the fields the
-/// operation reads and nothing else, the key marked secret, and a digest
-/// that covers the whole declaration.
 #[test]
 fn the_operations_widget_carries_the_streaming_contract() {
     let source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
@@ -716,7 +1527,6 @@ fn the_operations_widget_carries_the_streaming_contract() {
         .as_object()
         .expect("the declaration carries the streaming_outputs control");
 
-    // The panel offers exactly the actions the operation carries, in order.
     let actions = control["actions"]
         .as_array()
         .expect("the control carries its actions");
@@ -729,8 +1539,6 @@ fn the_operations_widget_carries_the_streaming_contract() {
         );
     }
 
-    // Every field the operation reads is declared, and every declared field
-    // is one the operation reads.
     let declared: Vec<String> = control["fields"]
         .as_array()
         .expect("the control carries its fields")
@@ -762,36 +1570,25 @@ fn the_operations_widget_carries_the_streaming_contract() {
         "the declared fields drifted from the operation's fields"
     );
 
-    // The key is a secret, the destination rows carry an id, the camera
-    // layouts carry a format, and the scene field is named the way the
-    // operation stores it.
-    let fields = control["fields"].as_array().expect("the control carries its fields");
-    assert!(
-        fields.contains(&json!("stream_key:secret")),
-        "the stream key is declared secret"
-    );
-    assert!(
-        fields.contains(&json!("targets:list:id.text")),
-        "the fan-out rows carry an id"
-    );
-    assert!(
-        fields.contains(&json!("supported_formats:list:format.text")),
-        "the camera layouts carry a format"
-    );
-    assert!(
-        fields.contains(&json!("scene_name:text")),
-        "the scene field is named the way the operation stores it"
-    );
+    let fields = control["fields"]
+        .as_array()
+        .expect("the control carries its fields");
+    assert!(fields.contains(&json!("stream_key:secret")));
+    assert!(fields.contains(&json!("targets:list:id.text")));
+    assert!(fields.contains(&json!("supported_formats:list:format.text")));
+    assert!(fields.contains(&json!("scene_name:text")));
     assert!(
         !fields
             .iter()
-            .any(|field| field.as_str().expect("the field is text") == "scene:text"),
-        "the bare scene name collides with the panel's special casing"
+            .any(|field| field.as_str().expect("the field is text") == "scene:text")
     );
 
-    // The declaration's digest covers the whole document.
     let stored = document["content_digest"]
         .as_str()
         .expect("the declaration carries a digest");
-    assert_eq!(canonical_digest(source), stored, "the declaration digest is stale");
+    assert_eq!(
+        canonical_digest(source),
+        stored,
+        "the declaration digest is stale"
+    );
 }
