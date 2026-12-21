@@ -1639,6 +1639,46 @@ impl OperationPanel {
                     _ => {}
                 }
             }
+            let raw = self.field(key);
+            if raw.is_empty() {
+                continue;
+            }
+            let value = match kind {
+                "int" => OperationValue::from(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("{key} must be an integer"))?,
+                ),
+                "uint" => OperationValue::from(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("{key} must be a non-negative integer"))?,
+                ),
+                "float" => {
+                    let number = raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("{key} must be a number"))?;
+                    if !number.is_finite() {
+                        return Err(format!("{key} must be finite"));
+                    }
+                    OperationValue::from(number)
+                }
+                "bool" => match raw {
+                    "true" => OperationValue::Bool(true),
+                    "false" => OperationValue::Bool(false),
+                    _ => return Err(format!("{key} must be true or false")),
+                },
+                "choice" => {
+                    let options = parts.next().unwrap_or("");
+                    if !options.is_empty() && !options.split('|').any(|option| option == raw) {
+                        return Err(format!(
+                            "{key} must be one of {}",
+                            options.split('|').collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                    OperationValue::String(raw.to_owned())
+                }
+                "list" => continue,
+                _ => OperationValue::String(raw.to_owned()),
+            };
             if self.kind == "network_delivery" {
                 let keep = match self.action {
                     "verify" => key == "output",
@@ -1682,32 +1722,6 @@ impl OperationPanel {
                     continue;
                 }
             }
-            let raw = self.field(key);
-            if raw.is_empty() {
-                continue;
-            }
-            let value = match kind {
-                "int" => OperationValue::from(
-                    raw.parse::<i64>()
-                        .map_err(|_| format!("{key} must be an integer"))?,
-                ),
-                "uint" => OperationValue::from(
-                    raw.parse::<u64>()
-                        .map_err(|_| format!("{key} must be a non-negative integer"))?,
-                ),
-                "float" => {
-                    let number = raw
-                        .parse::<f64>()
-                        .map_err(|_| format!("{key} must be a number"))?;
-                    if !number.is_finite() {
-                        return Err(format!("{key} must be finite"));
-                    }
-                    OperationValue::from(number)
-                }
-                "bool" => OperationValue::Bool(raw == "true"),
-                "list" => continue,
-                _ => OperationValue::String(raw.to_owned()),
-            };
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
@@ -2258,25 +2272,23 @@ impl App {
             return Ok(());
         }
         if key == "op:execute" {
+            self.operation.preview = None;
+            self.operation.last_response = None;
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
-                    self.operation.preview = None;
-                    self.operation.last_response = None;
-                    self.operation.menu_frame = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
             };
             let name = self.operation.kind.to_string();
             let (tx, rx) = mpsc::channel();
-            self.operation.preview = None;
-            self.operation.last_response = None;
             self.operation.receiver = Some(rx);
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            self.operation.menu_frame = None;
             if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
                 self.operation.menu_result = Some(frame_rx);
@@ -4758,9 +4770,84 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
 
-        // 1. Run a valid Memory budget ceiling operation so last_response holds a prior success.
+        // 1. Default action on Memory budget is status. Run status so last_response holds
+        //    formatted success lines, then enter "abc" into visible ceiling_bytes without
+        //    switching actions and click Run operation: stale success state must clear and
+        //    the human-readable error must display.
         app.action("operations_page").unwrap();
         app.action("op:kind:memory_budget").unwrap();
+        assert_eq!(app.operation.action, "status");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "default status run must populate last_response"
+        );
+        let secondary_pixels = |c: &mut Canvas| -> usize {
+            let stride = c.w as usize;
+            let buf = c.data();
+            let mut non_panel = 0usize;
+            for y in 560usize..655 {
+                for x in 48usize..1152 {
+                    if (buf[y * stride + x] & 0x00ff_ffff) != PANEL {
+                        non_panel += 1;
+                    }
+                }
+            }
+            non_panel
+        };
+        assert!(
+            secondary_pixels(&mut canvas) > 0,
+            "status success must render multi-line telemetry below row 0"
+        );
+        app.operation.preview = Some(PathBuf::from("/tmp/prior-preview.mp4"));
+
+        app.action("op:field:ceiling_bytes").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "invalid visible ceiling_bytes on status must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "invalid visible ceiling_bytes on status must clear stale preview"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:preview"),
+            "preview button must not remain after error"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: ceiling_bytes must be a non-negative integer"
+        );
+        assert_eq!(
+            secondary_pixels(&mut canvas),
+            0,
+            "stale status success lines must be wiped from the rendered canvas"
+        );
+
+        // Also check another visible numeric field while still on status.
+        for _ in 0..8 {
+            app.input("\u{8}");
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.action("op:field:reserve_bytes").unwrap();
+        app.input("xyz");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            app.operation.result,
+            "Error: reserve_bytes must be a non-negative integer"
+        );
+        for _ in 0..8 {
+            app.input("\u{8}");
+        }
+
+        // 2. Run a valid Memory budget ceiling operation so last_response holds a prior success,
+        //    then replace ceiling_bytes with invalid text "abc" and click Run operation.
         app.action("op:action:ceiling").unwrap();
         app.action("op:field:ceiling_bytes").unwrap();
         app.input("1073741824");
@@ -4770,8 +4857,6 @@ mod operation_tests {
             "valid ceiling run must populate last_response"
         );
 
-        // 2. Replace ceiling_bytes with invalid text "abc" and click Run operation.
-        //    The stale success response must be cleared and the human-readable error displayed.
         app.action("op:field:ceiling_bytes").unwrap();
         for _ in 0..16 {
             app.input("\u{8}");
@@ -4789,10 +4874,18 @@ mod operation_tests {
             "Error: ceiling_bytes must be a non-negative integer"
         );
 
-        // 3. Same guarantee for reserve_bytes = "xyz" on reserve action.
+        // Restore a valid ceiling_bytes value and confirm switching to status still strips
+        // valid non-status fields cleanly without failing.
+        for _ in 0..8 {
+            app.input("\u{8}");
+        }
+        app.input("1073741824");
         app.action("op:action:status").unwrap();
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
+
+        // 3. Same guarantee for reserve_bytes = "xyz" on reserve action (and cross-field invalid
+        //    input in visible system_bytes while on reserve).
         app.action("op:action:reserve").unwrap();
         app.action("op:field:reserve_bytes").unwrap();
         app.input("xyz");
@@ -4803,6 +4896,24 @@ mod operation_tests {
             app.operation.result,
             "Error: reserve_bytes must be a non-negative integer"
         );
+        for _ in 0..8 {
+            app.input("\u{8}");
+        }
+        app.input("67108864");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.action("op:field:system_bytes").unwrap();
+        app.input("bad");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            app.operation.result,
+            "Error: system_bytes must be a non-negative integer"
+        );
+        for _ in 0..8 {
+            app.input("\u{8}");
+        }
 
         // 4. Subsequent valid run recovers cleanly and displays the new success result.
         app.action("op:action:status").unwrap();
