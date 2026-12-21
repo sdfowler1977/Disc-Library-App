@@ -42,12 +42,14 @@ impl CaptureRect {
     }
 
     pub fn intersection(&self, other: &Self) -> Option<Self> {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        let right = (self.x + self.width as i32).min(other.x + other.width as i32);
-        let bottom = (self.y + self.height as i32).min(other.y + other.height as i32);
+        let x = i64::from(self.x).max(i64::from(other.x));
+        let y = i64::from(self.y).max(i64::from(other.y));
+        let right = (i64::from(self.x) + i64::from(self.width))
+            .min(i64::from(other.x) + i64::from(other.width));
+        let bottom = (i64::from(self.y) + i64::from(self.height))
+            .min(i64::from(other.y) + i64::from(other.height));
         if right > x && bottom > y {
-            Some(Self::new(x, y, (right - x) as u32, (bottom - y) as u32))
+            Some(Self::new(x as i32, y as i32, (right - x) as u32, (bottom - y) as u32))
         } else {
             None
         }
@@ -55,6 +57,59 @@ impl CaptureRect {
 
     pub fn area(&self) -> u64 {
         self.width as u64 * self.height as u64
+    }
+}
+
+/// Clamp a virtual-screen capture rectangle into the available desktop screen
+/// bounds and align its extents down to even pixels. Returns `None` when the
+/// rectangle does not intersect the screen or collapses below 2x2 pixels.
+pub fn clamp_rect_to_screen(rect: CaptureRect, screen: CaptureRect) -> Option<CaptureRect> {
+    let intersected = rect.intersection(&screen)?;
+    let width = intersected.width & !1;
+    let height = intersected.height & !1;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    Some(CaptureRect::new(intersected.x, intersected.y, width, height))
+}
+
+/// Derive a stable, non-numeric display identifier (prefixed with `monitor:`)
+/// from an OS output/device name (e.g. `HDMI-0`, `\\.\DISPLAY1`). Falls back
+/// to `fallback_tag` when the name is empty or purely numeric, and appends a
+/// suffix if another display already claimed the same identifier.
+pub fn stable_monitor_id(raw_name: &str, fallback_tag: &str, used: &[String]) -> String {
+    let stripped = raw_name
+        .trim()
+        .trim_start_matches("\\\\.\\")
+        .trim_start_matches("\\\\?\\")
+        .trim_start_matches("monitor:");
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    let base = if trimmed.is_empty() || trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        fallback_tag
+    } else {
+        trimmed
+    };
+    let candidate = format!("monitor:{base}");
+    if !used.iter().any(|existing| existing == &candidate) {
+        return candidate;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let next = format!("monitor:{base}-{suffix}");
+        if !used.iter().any(|existing| existing == &next) {
+            return next;
+        }
+        suffix += 1;
     }
 }
 
@@ -307,6 +362,7 @@ mod platform {
     #[repr(C)]
     #[derive(Default)]
     struct MonitorInfoExW {
+        cb_size: u32,
         rc_monitor: Rect,
         rc_work: Rect,
         dw_flags: u32,
@@ -330,7 +386,7 @@ mod platform {
         fn GetDC(w: H) -> H;
         fn ReleaseDC(w: H, dc: H) -> i32;
         fn GetSystemMetrics(i: i32) -> i32;
-        fn SetThreadExecutionState(flags: u32) -> u32;
+        fn SetProcessDPIAware() -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -355,6 +411,7 @@ mod platform {
         fn LoadLibraryExW(path: *const u16, file: P, flags: u32) -> P;
         fn GetProcAddress(lib: P, name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
+        fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -373,23 +430,31 @@ mod platform {
         fn MFEnumDeviceSources(attributes: P, activates: *mut *mut P, count: *mut u32) -> i32;
     }
 
-    const HKLM: P = (i32::MIN + 2) as P;
+    const HKLM: P = (i32::MIN + 2) as isize as P;
     const KEY_READ: u32 = 0x0002_0019;
     const SRCCOPY: u32 = 0x00CC_0020;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, a pseudo-handle value of -4.
     const PER_MONITOR_AWARE_V2: H = -4;
     const PROCESS_PER_MONITOR_DPI_AWARE: i32 = 2;
+    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
 
     extern "system" fn monitor_cb(hmon: H, _hdc: H, _clip: *mut Rect, data: isize) -> i32 {
         // SAFETY: data points at the Vec<MonitorInfo> owned by enumerate_monitors
         // for the whole synchronous enumeration.
         let list = unsafe { &mut *(data as *mut Vec<MonitorInfo>) };
-        let mut info = MonitorInfoExW::default();
-        // SAFETY: info is a valid MonitorInfoExW in owned stack memory;
+        let mut info = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            ..MonitorInfoExW::default()
+        };
+        // SAFETY: info is a valid MonitorInfoExW in owned stack memory with cb_size set;
         // GetMonitorInfoW only writes into it.
         let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
         if ok != 0 {
@@ -409,8 +474,10 @@ mod platform {
             } else {
                 (100, 96_000)
             };
+            let used: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
+            let id = super::stable_monitor_id(&name, &format!("display-{}", index + 1), &used);
             list.push(MonitorInfo {
-                id: format!("monitor:{index}"),
+                id,
                 index,
                 name: if name.is_empty() { format!("Display {}", index + 1) } else { name },
                 bounds: CaptureRect::new(r.l, r.t, width, height),
@@ -463,7 +530,8 @@ mod platform {
 
     /// Enumerate every display with bounds, primary flag and desktop scale.
     pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-        let mut list = Vec::new();
+        let _ = set_dpi_awareness();
+        let mut list: Vec<MonitorInfo> = Vec::new();
         // SAFETY: a valid pointer to the stack Vec is handed to a synchronous
         // enumeration; the callback only pushes into it.
         unsafe {
@@ -484,7 +552,7 @@ mod platform {
                 )
             };
             list.push(MonitorInfo {
-                id: "monitor:0".to_string(),
+                id: "monitor:primary".to_string(),
                 index: 0,
                 name: "Primary".to_string(),
                 bounds: CaptureRect::new(0, 0, w, h),
@@ -499,7 +567,8 @@ mod platform {
     /// Enumerate visible top-level windows with title, pid and bounds, each
     /// carrying the display that owns it.
     pub fn enumerate_windows() -> Vec<WindowInfo> {
-        let mut list = Vec::new();
+        let _ = set_dpi_awareness();
+        let mut list: Vec<WindowInfo> = Vec::new();
         // SAFETY: a valid pointer to the stack Vec is handed to a synchronous
         // enumeration; the callback only pushes into it.
         unsafe {
@@ -514,6 +583,24 @@ mod platform {
 
     /// Grab one virtual-screen region as top-down BGRA.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
+        let _ = set_dpi_awareness();
+        let rect = unsafe {
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let virtual_screen = CaptureRect::new(vx, vy, vw as u32, vh as u32);
+                super::clamp_rect_to_screen(rect, virtual_screen).ok_or_else(|| {
+                    format!(
+                        "Capture region ({},{},{}x{}) lies outside the virtual desktop ({},{},{}x{})",
+                        rect.x, rect.y, rect.width, rect.height, vx, vy, vw, vh
+                    )
+                })?
+            } else {
+                rect
+            }
+        };
         let width = (rect.width as i32).max(2) & !1;
         let height = (rect.height as i32).max(2) & !1;
         let mut out = vec![0u8; width as usize * height as usize * 4];
@@ -578,29 +665,37 @@ mod platform {
 
     /// Make this process per-monitor DPI aware so captures report physical
     /// pixels and no black box appears when Windows scaling is off. Must run
-    /// before the first window is created; a false result means the context
-    /// was already set or the OS is too old for either API.
+    /// before the first window or monitor query; cached in a OnceLock so
+    /// repeated calls report the established awareness cleanly.
     pub fn set_dpi_awareness() -> bool {
-        // SAFETY: user32.dll is always loadable; the resolved procedure takes
-        // one pseudo-handle argument and returns a BOOL. Falling back to the
-        // shcore per-monitor API keeps pre-1703 systems working.
-        unsafe {
-            let user32 = LoadLibraryExW(wide("user32.dll").as_ptr(), std::ptr::null_mut(), 0);
-            if !user32.is_null() {
-                let name = b"SetProcessDpiAwarenessContext\0";
-                let proc = GetProcAddress(user32, name.as_ptr());
-                if !proc.is_null() {
-                    let set: unsafe extern "system" fn(H) -> i32 =
-                        std::mem::transmute(proc);
-                    if set(PER_MONITOR_AWARE_V2) != 0 {
-                        FreeLibrary(user32);
-                        return true;
+        static AWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AWARE.get_or_init(|| {
+            // SAFETY: user32.dll is always loadable; the resolved procedure takes
+            // one pseudo-handle argument and returns a BOOL. Falling back to the
+            // shcore per-monitor API and finally SetProcessDPIAware keeps older
+            // Windows releases working.
+            unsafe {
+                let user32 = LoadLibraryExW(wide("user32.dll").as_ptr(), std::ptr::null_mut(), 0);
+                if !user32.is_null() {
+                    let name = b"SetProcessDpiAwarenessContext\0";
+                    let proc = GetProcAddress(user32, name.as_ptr());
+                    if !proc.is_null() {
+                        let set: unsafe extern "system" fn(H) -> i32 =
+                            std::mem::transmute(proc);
+                        if set(PER_MONITOR_AWARE_V2) != 0 {
+                            FreeLibrary(user32);
+                            return true;
+                        }
                     }
+                    FreeLibrary(user32);
                 }
-                FreeLibrary(user32);
+                let hr = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+                if hr == 0 || hr == E_ACCESSDENIED {
+                    return true;
+                }
+                SetProcessDPIAware() != 0
             }
-            SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) == 0
-        }
+        })
     }
 
     fn registry_key_exists(sub: &str) -> bool {
@@ -677,7 +772,7 @@ mod platform {
         crate::media_mf::g(0x14dd9a1c_7cff_41be_b1b9_ba1acecb571);
     // MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME
     const ATTR_FRIENDLY_NAME: crate::media_mf::G =
-        crate::media_mf::g(0x60d0e559_52f8_4fa2_bbce_acdb34a8ec1);
+        crate::media_mf::g(0x60d0e559_52f8_4fa2_bbce_acdb34a8ec01);
 
     fn enumerate_mf(kind: super::DeviceKind, source_type: crate::media_mf::G) -> Vec<super::CameraInfo> {
         let mut found = Vec::new();
@@ -1014,7 +1109,7 @@ mod platform {
             let height = (x.display_height)(display, screen).max(2) as u32;
             (x.close_display)(display);
             vec![MonitorInfo {
-                id: "monitor:0".to_string(),
+                id: format!("monitor:x11-screen-{screen}"),
                 index: 0,
                 name: format!("X11 display ({width}x{height})"),
                 bounds: CaptureRect::new(0, 0, width, height),
@@ -1052,6 +1147,7 @@ mod platform {
         // SAFETY: monitors points at `count` initialized XRRMonitorInfo records.
         let records = std::slice::from_raw_parts(monitors, count as usize);
         let mut found = Vec::with_capacity(count as usize);
+        let mut used_ids: Vec<String> = Vec::with_capacity(count as usize);
         for record in records {
             let width = record.width.max(2) as u32;
             let height = record.height.max(2) as u32;
@@ -1075,8 +1171,14 @@ mod platform {
             } else {
                 String::new()
             };
+            let id = super::stable_monitor_id(
+                &name,
+                &format!("x11-output-{}", found.len()),
+                &used_ids,
+            );
+            used_ids.push(id.clone());
             found.push(MonitorInfo {
-                id: format!("monitor:{}", found.len()),
+                id,
                 index: found.len(),
                 name: if name.is_empty() {
                     format!("X11 output ({}x{})", width, height)
@@ -1154,7 +1256,7 @@ mod platform {
         let width = (x.display_width)(display, screen).max(2) as u32;
         let height = (x.display_height)(display, screen).max(2) as u32;
         vec![MonitorInfo {
-            id: "monitor:0".to_string(),
+            id: format!("monitor:x11-screen-{screen}"),
             index: 0,
             name: format!("X11 display ({width}x{height})"),
             bounds: CaptureRect::new(0, 0, width, height),
@@ -1281,12 +1383,20 @@ mod platform {
         if (x.translate_coordinates)(display, window, root, 0, 0, &mut origin_x, &mut origin_y, &mut child) == 0 {
             return None;
         }
-        let bounds = CaptureRect::new(
+        let raw_bounds = CaptureRect::new(
             origin_x,
             origin_y,
             attributes.width.max(0) as u32,
             attributes.height.max(0) as u32,
         );
+        let screen = (x.default_screen)(display);
+        let screen_rect = CaptureRect::new(
+            0,
+            0,
+            (x.display_width)(display, screen).max(0) as u32,
+            (x.display_height)(display, screen).max(0) as u32,
+        );
+        let bounds = raw_bounds.intersection(&screen_rect)?;
         if bounds.width < 32 || bounds.height < 32 {
             return None;
         }
@@ -1301,16 +1411,16 @@ mod platform {
     }
 
     /// Grab one virtual-screen region as top-down BGRA through XGetImage.
+    /// Partially off-screen rectangles are clamped to the root screen bounds
+    /// before calling XGetImage so X11 never rejects the request with BadMatch.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
         let Some(x) = xlib() else {
             return Err("X11 library not available".to_string());
         };
-        let width = (rect.width as i32).max(2) & !1;
-        let height = (rect.height as i32).max(2) & !1;
-        let mut out = vec![0u8; width as usize * height as usize * 4];
         // SAFETY: the display and image pointers are null-checked and every
-        // allocation is freed before returning; only 32-bit ZPixmap rows are
-        // copied and the stride is validated before the slice is built.
+        // allocation is freed before returning; the requested rect is clamped
+        // into the root window before XGetImage is invoked, and only 32-bit
+        // ZPixmap rows are copied after validating the stride.
         unsafe {
             let display = (x.open_display)(std::ptr::null_mut());
             if display.is_null() {
@@ -1319,13 +1429,26 @@ mod platform {
             (x.set_error_handler)(Some(ignore_x_error));
             let screen = (x.default_screen)(display);
             let root = (x.root_window)(display, screen);
+            let screen_w = (x.display_width)(display, screen).max(0) as u32;
+            let screen_h = (x.display_height)(display, screen).max(0) as u32;
+            let screen_rect = CaptureRect::new(0, 0, screen_w, screen_h);
+            let Some(clamped) = super::clamp_rect_to_screen(rect, screen_rect) else {
+                (x.close_display)(display);
+                return Err(format!(
+                    "Capture region ({},{},{}x{}) lies outside screen ({}x{})",
+                    rect.x, rect.y, rect.width, rect.height, screen_w, screen_h
+                ));
+            };
+            let width = clamped.width as usize;
+            let height = clamped.height as usize;
+            let mut out = vec![0u8; width * height * 4];
             let image = (x.get_image)(
                 display,
                 root,
-                rect.x,
-                rect.y,
-                width as u32,
-                height as u32,
+                clamped.x,
+                clamped.y,
+                clamped.width,
+                clamped.height,
                 !0u64,
                 2, // ZPixmap
             );
@@ -1335,15 +1458,14 @@ mod platform {
             }
             let stride = (*image).bytes_per_line.max(0) as usize;
             let copyable =
-                !(*image).data.is_null() && (*image).bits_per_pixel == 32 && stride >= width as usize * 4;
+                !(*image).data.is_null() && (*image).bits_per_pixel == 32 && stride >= width * 4;
             if copyable {
-                for row in 0..height as usize {
+                for row in 0..height {
                     let source = std::slice::from_raw_parts(
                         ((*image).data as *const u8).add(row * stride),
-                        width as usize * 4,
+                        width * 4,
                     );
-                    out[row * width as usize * 4..(row + 1) * width as usize * 4]
-                        .copy_from_slice(source);
+                    out[row * width * 4..(row + 1) * width * 4].copy_from_slice(source);
                 }
             }
             (x.destroy_image)(image);
@@ -1351,8 +1473,8 @@ mod platform {
             if !copyable {
                 return Err("XGetImage returned an unsupported pixel layout".to_string());
             }
+            Ok((width, height, out))
         }
-        Ok((width as usize, height as usize, out))
     }
 
     /// Linux keep-awake is a no-op here; the caller still gets a true answer so
@@ -1630,6 +1752,53 @@ mod tests {
             assert!(caps.microphone_capture);
             assert!(caps.dpi_awareness);
         }
+    }
+
+    #[test]
+    fn clamp_rect_to_screen_trims_off_edge_rects_and_rejects_outside() {
+        let screen = CaptureRect::new(0, 0, 1920, 1080);
+        // Partially off left & top edges
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(-50, -30, 400, 300), screen),
+            Some(CaptureRect::new(0, 0, 350, 270))
+        );
+        // Partially off right & bottom edges (also aligns odd width/height down to even)
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(1701, 901, 400, 300), screen),
+            Some(CaptureRect::new(1701, 901, 218, 178))
+        );
+        // Entirely off-screen
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(2000, 0, 400, 300), screen),
+            None
+        );
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(-500, 0, 400, 300), screen),
+            None
+        );
+        // Barely intersecting (< 2px wide) collapses cleanly
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(1919, 0, 100, 100), screen),
+            None
+        );
+    }
+
+    #[test]
+    fn stable_monitor_id_preserves_connector_names_and_deduplicates() {
+        let mut used = Vec::new();
+        let a = stable_monitor_id("HDMI-0", "x11-output-0", &used);
+        assert_eq!(a, "monitor:HDMI-0");
+        used.push(a);
+        let b = stable_monitor_id("HDMI-0", "x11-output-1", &used);
+        assert_eq!(b, "monitor:HDMI-0-2");
+        used.push(b);
+        assert_eq!(
+            stable_monitor_id("\\\\.\\DISPLAY1", "display-1", &[]),
+            "monitor:DISPLAY1"
+        );
+        // Empty or bare numeric falls back to non-numeric tag
+        assert_eq!(stable_monitor_id("", "display-1", &[]), "monitor:display-1");
+        assert_eq!(stable_monitor_id("0", "x11-output-0", &[]), "monitor:x11-output-0");
     }
 
     #[cfg(target_os = "linux")]

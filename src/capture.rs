@@ -24,6 +24,104 @@ pub struct CaptureSource {
     pub hwnd: isize,
 }
 
+/// Persisted capture framing resolved from `studio.json` (`capture.source`,
+/// `capture.region`, `capture.region_mode`, `capture.dpi_framing`) and passed
+/// into real video recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureFraming {
+    pub source: crate::capture_select::SourceSelection,
+    pub region: Option<(i32, i32, u32, u32)>,
+    pub region_mode: crate::capture_select::RegionMode,
+    pub dpi_framing: bool,
+}
+
+impl CaptureFraming {
+    pub fn from_settings(settings: &crate::capture_select::CaptureSettings) -> Self {
+        Self {
+            source: settings.source.clone(),
+            region: settings.region,
+            region_mode: settings.region_mode,
+            dpi_framing: settings.dpi_framing,
+        }
+    }
+}
+
+/// Select the enumerated `CaptureSource` matching a saved `SourceSelection`.
+pub fn resolve_source_for_selection(
+    sources: &[CaptureSource],
+    selection: &crate::capture_select::SourceSelection,
+    displays: &[crate::capture_select::DisplayRecord],
+) -> Option<CaptureSource> {
+    use crate::capture_select::SourceSelection;
+    let wanted_id = match selection {
+        SourceSelection::Monitor(index) => Some(format!("monitor:{index}")),
+        SourceSelection::DisplayId(id) => displays
+            .iter()
+            .position(|d| d.matches_id(id))
+            .map(|index| format!("monitor:{index}")),
+        SourceSelection::Window(id) => Some(format!("hwnd:{id}")),
+        SourceSelection::Primary => displays
+            .iter()
+            .position(|d| d.primary)
+            .map(|index| format!("monitor:{index}")),
+        SourceSelection::Auto
+        | SourceSelection::All
+        | SourceSelection::Monitors(_)
+        | SourceSelection::DisplayIds(_) => None,
+    };
+    if let Some(id) = wanted_id {
+        if let Some(found) = sources.iter().find(|s| s.id == id) {
+            return Some(found.clone());
+        }
+        if let Some(idx_str) = id.strip_prefix("monitor:") {
+            let alt = format!("screen:{idx_str}");
+            if let Some(found) = sources.iter().find(|s| s.id == alt) {
+                return Some(found.clone());
+            }
+        }
+    }
+    sources.first().cloned()
+}
+
+/// Resolve the virtual-desktop grab rectangle for a real video recording from
+/// the chosen `CaptureSource` and persisted `CaptureFraming`.
+pub fn resolve_recording_plan(
+    source: &CaptureSource,
+    framing: &CaptureFraming,
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+) -> R<crate::capture_select::ResolvedCapture> {
+    use crate::capture_select::SourceSelection;
+    let effective_source = if !matches!(framing.source, SourceSelection::Auto) {
+        framing.source.clone()
+    } else if let Some(hwnd_str) = source.id.strip_prefix("hwnd:") {
+        if let Ok(id) = hwnd_str.parse::<u64>() {
+            SourceSelection::Window(id)
+        } else {
+            SourceSelection::Primary
+        }
+    } else if let Some(mon_str) = source
+        .id
+        .strip_prefix("monitor:")
+        .or_else(|| source.id.strip_prefix("screen:"))
+    {
+        if let Ok(index) = mon_str.parse::<usize>() {
+            SourceSelection::Monitor(index)
+        } else {
+            SourceSelection::DisplayId(source.id.clone())
+        }
+    } else {
+        SourceSelection::Primary
+    };
+    crate::capture_select::resolve_selection(
+        &effective_source,
+        displays,
+        windows,
+        framing.region,
+        framing.dpi_framing,
+    )
+}
+
 pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     started: Instant,
@@ -201,12 +299,42 @@ pub fn list_sources() -> Vec<CaptureSource> {
 
 #[cfg(not(windows))]
 pub fn start_capture_with(
-    _source: &CaptureSource,
+    source: &CaptureSource,
+    out: PathBuf,
+    video: disc_os_ffi::encode_settings::VideoEncodeSettings,
+    audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
+    cfr: bool,
+) -> R<CaptureHandle> {
+    let registry = crate::capture_select::load_registry()?;
+    let settings = crate::capture_select::load_capture_settings(&registry)?;
+    let framing = CaptureFraming::from_settings(&settings);
+    start_capture_with_framing(source, out, video, audio, cfr, &framing)
+}
+
+#[cfg(not(windows))]
+pub fn start_capture_with_framing(
+    source: &CaptureSource,
     _out: PathBuf,
     _video: disc_os_ffi::encode_settings::VideoEncodeSettings,
     _audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
     _cfr: bool,
+    framing: &CaptureFraming,
 ) -> R<CaptureHandle> {
+    let explicit = !matches!(
+        framing.source,
+        crate::capture_select::SourceSelection::Auto
+    ) || framing.region.is_some();
+    if explicit {
+        let displays = crate::capture_select::list_displays();
+        if !displays.is_empty() {
+            let windows = if framing.source.is_window() {
+                crate::capture_select::list_windows()
+            } else {
+                Vec::new()
+            };
+            let _ = resolve_recording_plan(source, framing, &displays, &windows)?;
+        }
+    }
     Err("DXGI/WASAPI stream capture requires Windows".into())
 }
 
@@ -230,13 +358,9 @@ fn tag_captured_mp4(path: &std::path::Path) {
 }
 
 /// Start a direct capture of one source, configured from the runtime encode
-/// settings and the runtime audio tracks.
-///
-/// The picture size follows the source; the rate, the frame rate, the rate
-/// control, the codec, the keyframe interval and the audio tracks are the
-/// runtime settings, carried through uncapped. A constant frame rate
-/// recording stamps each picture from its index and the frame rate; a
-/// variable frame rate recording stamps each picture as it arrives.
+/// settings, runtime audio tracks, and persisted `studio.json` capture
+/// framing (`capture.source`, `capture.region`, `capture.region_mode`,
+/// `capture.dpi_framing`).
 #[cfg(windows)]
 pub fn start_capture_with(
     source: &CaptureSource,
@@ -245,11 +369,108 @@ pub fn start_capture_with(
     audio: Vec<AudioTrackSettings>,
     cfr: bool,
 ) -> R<CaptureHandle> {
+    let registry = crate::capture_select::load_registry()?;
+    let settings = crate::capture_select::load_capture_settings(&registry)?;
+    let framing = CaptureFraming::from_settings(&settings);
+    start_capture_with_framing(source, out, video, audio, cfr, &framing)
+}
+
+/// Start a direct capture of one source using explicit `CaptureFraming`
+/// (resolved from `capture.source`, `capture.region`, `capture.region_mode`,
+/// and `capture.dpi_framing`).
+#[cfg(windows)]
+pub fn start_capture_with_framing(
+    source: &CaptureSource,
+    out: PathBuf,
+    video: VideoEncodeSettings,
+    audio: Vec<AudioTrackSettings>,
+    cfr: bool,
+    framing: &CaptureFraming,
+) -> R<CaptureHandle> {
+    use crate::capture_select::{RegionMode, SourceSelection};
+    use disc_os_ffi::capture_devices as cd;
     use disc_os_ffi::capture_win as ffi;
-    let hwnd = source.hwnd;
-    let (raw_w, raw_h) = ffi::source_dimensions(hwnd);
-    let w = (raw_w as usize) & !1;
-    let h = (raw_h as usize) & !1;
+
+    let _ = cd::set_dpi_awareness();
+    let displays = crate::capture_select::list_displays();
+    let windows = if framing.source.is_window() || source.id.starts_with("hwnd:") {
+        crate::capture_select::list_windows()
+    } else {
+        Vec::new()
+    };
+    let mut plan = if !displays.is_empty() {
+        Some(resolve_recording_plan(source, framing, &displays, &windows)?)
+    } else {
+        None
+    };
+    if let Some(ref mut resolved) = plan {
+        if resolved.crop.is_none() && framing.region_mode == RegionMode::Ai {
+            if let Ok(frame) = crate::capture_select::grab_frame(&resolved.grab) {
+                if let Ok(detection) = crate::capture_select::detect_region(&frame, true) {
+                    let proposed = detection.proposed;
+                    let grab = cd::CaptureRect::new(
+                        resolved.scope.x + proposed.left,
+                        resolved.scope.y + proposed.top,
+                        proposed.width(),
+                        proposed.height(),
+                    );
+                    resolved.crop = Some(proposed);
+                    resolved.grab = grab;
+                    resolved.width = grab.width;
+                    resolved.height = grab.height;
+                }
+            }
+        }
+    }
+
+    let hwnd = match plan.as_ref().map(|p| &p.selection) {
+        Some(SourceSelection::Window(id)) => *id as isize,
+        Some(SourceSelection::Monitor(idx)) => {
+            if *idx == 0 {
+                0
+            } else {
+                -(*idx as isize)
+            }
+        }
+        Some(SourceSelection::DisplayId(id)) => {
+            let idx = displays.iter().position(|d| d.matches_id(id)).unwrap_or(0);
+            if idx == 0 {
+                0
+            } else {
+                -(idx as isize)
+            }
+        }
+        _ => source.hwnd,
+    };
+
+    let custom_grab = plan.as_ref().and_then(|resolved| {
+        let multi = matches!(
+            resolved.selection,
+            SourceSelection::All
+                | SourceSelection::Monitors(_)
+                | SourceSelection::DisplayIds(_)
+        );
+        if resolved.crop.is_some() || multi || !framing.dpi_framing {
+            Some(resolved.grab)
+        } else {
+            None
+        }
+    });
+    let dxgi_display_index = if custom_grab.is_none() && hwnd <= 0 {
+        Some(if hwnd == 0 { 0 } else { (-hwnd) as usize })
+    } else {
+        None
+    };
+
+    let (raw_w, raw_h) = match custom_grab {
+        Some(grab) => (grab.width as i32, grab.height as i32),
+        None => match plan.as_ref() {
+            Some(resolved) => (resolved.width as i32, resolved.height as i32),
+            None => ffi::source_dimensions(hwnd),
+        },
+    };
+    let w = (raw_w.max(2) as usize) & !1;
+    let h = (raw_h.max(2) as usize) & !1;
     let mut video = video;
     video.width = w as u32;
     video.height = h as u32;
@@ -264,16 +485,19 @@ pub fn start_capture_with(
     let inner = thread::spawn(move || -> R<ffi::CaptureSummary> {
         let _mf = ffi::MfSession::start()?;
 
-        // Use real DXGI Desktop Duplication for monitor capture (hwnd == 0).
-        // Use PrintWindow only when the user specifically picked a single window (hwnd != 0).
-        let mut dxgi = if hwnd == 0 {
-            ffi::DxgiDuplicator::open().ok()
-        } else {
-            None
+        // Use DXGI Desktop Duplication for uncropped single-monitor capture;
+        // use region capture when a manual/AI crop or multi-monitor span is active;
+        // use PrintWindow when capturing a single uncropped window.
+        let mut dxgi = match dxgi_display_index {
+            Some(0) => ffi::DxgiDuplicator::open().ok(),
+            Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+            None => None,
         };
-        let backend = if dxgi.is_some() {
+        let backend = if custom_grab.is_some() {
+            "Win32 Region Capture (DPI/Crop Framed) + WASAPI Loopback + Media Foundation H.264/AAC"
+        } else if dxgi.is_some() {
             "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
-        } else if hwnd != 0 {
+        } else if hwnd > 0 {
             "Win32 Window Capture + WASAPI Loopback + Media Foundation H.264/AAC"
         } else {
             "Win32 Display Capture + WASAPI Loopback + Media Foundation H.264/AAC"
@@ -286,10 +510,6 @@ pub fn start_capture_with(
         sink.enable_hardware_transforms()?;
         sink.open_url(&out_c)?;
 
-        // The encoder is configured from the runtime settings: the rate, the
-        // frame rate, the rate control, the codec, the keyframe interval and
-        // the audio tracks are all values the user, the environment or the
-        // command line chose, carried through uncapped.
         sink.configure_video(&video)?;
         sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
@@ -317,21 +537,33 @@ pub fn start_capture_with(
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
 
-            if let Some(ref mut d) = dxgi {
+            if let Some(grab) = custom_grab {
+                let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
+                let copy_w = w.min(gw);
+                let copy_h = h.min(gh);
+                for row in 0..copy_h {
+                    let src_start = row * gw * 4;
+                    let dst_start = row * w * 4;
+                    bgra[dst_start..dst_start + copy_w * 4]
+                        .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                }
+            } else if let Some(ref mut d) = dxgi {
                 match d.acquire_bgra(timeout_ms, w, h, &mut bgra) {
                     Ok(true) => {
                         have_frame = true;
                     }
                     Ok(false) => {
-                        // Screen unchanged during timeout — reuse last DXGI frame if we have one,
-                        // or grab one initial frame if desktop has not presented yet.
                         if !have_frame {
-                            let _ = ffi::capture_window_bgra(0, w as i32, h as i32, &mut bgra);
+                            let _ = ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra);
                             have_frame = true;
                         }
                     }
                     Err(e) if e == "DXGI_ACCESS_LOST" => {
-                        dxgi = ffi::DxgiDuplicator::open().ok();
+                        dxgi = match dxgi_display_index {
+                            Some(0) => ffi::DxgiDuplicator::open().ok(),
+                            Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+                            None => None,
+                        };
                     }
                     Err(_) => {}
                 }
@@ -457,5 +689,57 @@ mod tests {
         assert_eq!(qpc_delta_to_hns(10_000_000, 10_000_000), 10_000_000);
         assert_eq!(qpc_delta_to_hns(30_000_000, 10_000_000), 30_000_000);
         assert_eq!(qpc_delta_to_hns(0, 10_000_000), 0);
+    }
+
+    #[test]
+    fn recording_plan_wires_saved_source_region_and_dpi_framing() {
+        let displays = vec![
+            crate::capture_select::DisplayRecord {
+                index: 0,
+                id: "monitor:DP-1".into(),
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+                primary: true,
+                bounds_are_logical: false,
+            },
+            crate::capture_select::DisplayRecord {
+                index: 1,
+                id: "monitor:HDMI-2".into(),
+                name: "HDMI-2".into(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_percent: 150,
+                dpi_x1000: 144_000,
+                primary: false,
+                bounds_are_logical: true,
+            },
+        ];
+        let sources = vec![
+            CaptureSource { id: "monitor:0".into(), label: "DP-1".into(), hwnd: 0 },
+            CaptureSource { id: "monitor:1".into(), label: "HDMI-2".into(), hwnd: -1 },
+        ];
+        let selection = crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into());
+        let picked = resolve_source_for_selection(&sources, &selection, &displays).unwrap();
+        assert_eq!(picked.id, "monitor:1");
+        assert_eq!(picked.hwnd, -1);
+
+        let framing = CaptureFraming {
+            source: selection,
+            region: Some((40, 20, 800, 600)),
+            region_mode: crate::capture_select::RegionMode::Manual,
+            dpi_framing: true,
+        };
+        let plan = resolve_recording_plan(&picked, &framing, &displays, &[]).unwrap();
+        assert_eq!(plan.scope.x, 1920);
+        assert_eq!(plan.scope.width, 1920);
+        assert_eq!(plan.scope.height, 1080);
+        assert_eq!(plan.grab, disc_os_ffi::capture_devices::CaptureRect::new(1960, 20, 800, 600));
     }
 }

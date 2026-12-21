@@ -116,6 +116,7 @@ mod ui;
 mod container_input;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
+    #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {

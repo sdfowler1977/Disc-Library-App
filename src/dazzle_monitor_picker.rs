@@ -1645,20 +1645,25 @@ impl Display {
 
     /// The display's rectangle in physical pixels.
     ///
-    /// Each edge is scaled by the display's own density and aligned to even
-    /// pixels: the near edges round up and the far edges round down, so the
-    /// rectangle never reaches past the display's own pixels and every edge
-    /// stays on the even grid. A display whose scaled size collapses, or
-    /// whose density is zero, carries no rectangle.
+    /// On a mixed-DPI virtual desktop, each display's origin `(x, y)` sits in
+    /// virtual-desktop space determined by neighboring displays (which may carry
+    /// different densities), while its extent `(width, height)` scales by its
+    /// own density. The near edges round up to even pixels and the far edges
+    /// round down to even pixels so adjacent displays of different densities
+    /// meet without a phantom gap and every edge stays on the even grid. A
+    /// display whose scaled size collapses, or whose density is zero, carries
+    /// no rectangle.
     pub fn physical(&self) -> Option<Bounds> {
         let scale = i64::from(self.scale_percent);
-        if scale == 0 {
+        if scale == 0 || self.width == 0 || self.height == 0 {
             return None;
         }
-        let left = scale_edge(i64::from(self.x) * scale, true);
-        let right = scale_edge((i64::from(self.x) + i64::from(self.width)) * scale, false);
-        let top = scale_edge(i64::from(self.y) * scale, true);
-        let bottom = scale_edge((i64::from(self.y) + i64::from(self.height)) * scale, false);
+        let left = (i64::from(self.x) + 1) & !1;
+        let top = (i64::from(self.y) + 1) & !1;
+        let raw_right = i64::from(self.x) + div_floor(i64::from(self.width) * scale, 100);
+        let raw_bottom = i64::from(self.y) + div_floor(i64::from(self.height) * scale, 100);
+        let right = raw_right & !1;
+        let bottom = raw_bottom & !1;
         if right <= left || bottom <= top {
             return None;
         }
@@ -1673,32 +1678,6 @@ impl Display {
             width: width as u32,
             height: height as u32,
         })
-    }
-}
-
-/// One scaled edge, aligned to even pixels. The near edge rounds up and the
-/// far edge rounds down, so a scaled rectangle stays inside the display it
-/// measures.
-fn scale_edge(value: i64, near: bool) -> i64 {
-    let scaled = if near {
-        div_ceil(value, 100)
-    } else {
-        div_floor(value, 100)
-    };
-    if near {
-        (scaled + 1) & !1
-    } else {
-        scaled & !1
-    }
-}
-
-/// Division rounded up, for any sign.
-fn div_ceil(value: i64, divisor: i64) -> i64 {
-    let quotient = value.div_euclid(divisor);
-    if value.rem_euclid(divisor) == 0 {
-        quotient
-    } else {
-        quotient + 1
     }
 }
 
@@ -2916,13 +2895,58 @@ mod tests {
             Crop {
                 left: 100,
                 top: 100,
-                right: 7000,
+                right: 5760,
                 bottom: 2000
             }
         );
         let one = layout.focus_scope(Focus::Single(0)).unwrap();
         let whole = layout.focus_scope(Focus::Both).unwrap();
         assert!(whole.area() > one.area());
+        assert_eq!(whole, Bounds { x: 0, y: 0, width: 5760, height: 2160 });
+    }
+
+    #[test]
+    fn mixed_dpi_virtual_desktop_origin_does_not_scale_into_a_gap() {
+        let primary = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        let secondary = Display {
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 150,
+        };
+        let left_negative = Display {
+            x: -2560,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 200,
+        };
+        assert_eq!(
+            primary.physical(),
+            Some(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
+        );
+        // Secondary sits at virtual-desktop x=1920 (right edge of primary), NOT 1920*1.5=2880.
+        assert_eq!(
+            secondary.physical(),
+            Some(Bounds { x: 1920, y: 0, width: 1920, height: 1080 })
+        );
+        // Negative-origin monitor keeps its virtual-desktop origin and meets x=0 cleanly.
+        assert_eq!(
+            left_negative.physical(),
+            Some(Bounds { x: -2560, y: 0, width: 2560, height: 1440 })
+        );
+        let layout = MonitorLayout::measure(&[left_negative, primary, secondary]);
+        assert_eq!(
+            layout.focus_scope(Focus::Both).unwrap(),
+            Bounds { x: -2560, y: 0, width: 2560 + 1920 + 1920, height: 1440 }
+        );
     }
 
     #[test]

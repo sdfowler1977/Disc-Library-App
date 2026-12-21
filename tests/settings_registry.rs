@@ -795,3 +795,29 @@ fn the_request_surface_describes_gets_and_sets() {
     assert_eq!(parsed["ok"], json!(true));
     assert!(parsed["result"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn clear_layer_removes_precedence_override_and_cli_rejects_extra_args() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_profile("capture.source", SettingValue::Text("monitor:HDMI-0".into()))
+        .unwrap();
+    registry
+        .set_user("capture.source", SettingValue::Text("monitor:DP-1".into()))
+        .unwrap();
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:DP-1");
+    registry.clear_layer(Origin::UserOverride, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:HDMI-0");
+    registry.clear_layer(Origin::Profile, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "auto");
+
+    let args: Vec<String> = vec![
+        "--settings-get".into(),
+        "capture.source".into(),
+        "--bogus".into(),
+    ];
+    match cli_dispatch(&args, &mut registry) {
+        CliOutcome::Failed(msg) => assert!(msg.contains("--bogus"), "unexpected: {msg}"),
+        other => panic!("expected Failed on extra CLI arg, got {other:?}"),
+    }
+}

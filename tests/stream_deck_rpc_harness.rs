@@ -328,7 +328,7 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio, picture and monitor-capture tools plus
     // registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + 6 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -383,6 +383,7 @@ fn stream_deck_rpc_harness() {
         "capture_region_detect",
         "capture_region_set",
         "capture_settings",
+        "capture_display",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }

@@ -75,6 +75,7 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 }
 
 pub fn cli(a: &[String]) -> R<String> {
+    let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     capture_cli_overrides(a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(a); }
     if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(a); }
@@ -209,14 +210,20 @@ pub fn cli(a: &[String]) -> R<String> {
          return Err("Capture output must use the .mp4 extension".to_owned());
      }
      let secs = capture_test_duration(a.get(3).map(String::as_str))?;
-     let src = crate::capture::list_sources().into_iter().next().ok_or("No capture source")?;
+     let sources = crate::capture::list_sources();
      // The proof records with the runtime settings the product really
-     // resolves with: the persisted GUI choices, then the command line and
-     // the environment over them - all uncapped.
+     // resolves with: the persisted GUI choices, unified studio.json
+     // selection/region/DPI framing, then the command line and the
+     // environment over them - all uncapped.
      let mut settings = crate::screen_capture::config::EngineSettings::load();
      let cfg = Config::load();
+     let studio = crate::engine_cli::runtime_settings()?;
+     let cap_select = crate::capture_select::load_capture_settings(&studio)?;
+     let displays = crate::capture_select::list_displays();
+     let src = crate::capture::resolve_source_for_selection(&sources, &cap_select.source, &displays)
+         .ok_or("No capture source")?;
      crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
-     crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
+     crate::screen_capture::settings::apply_studio(&mut settings, &studio)?;
      crate::screen_capture::settings::apply_overrides(&mut settings);
      settings.validate()?;
      let video = crate::screen_capture::settings::video_settings(
@@ -231,7 +238,8 @@ pub fn cli(a: &[String]) -> R<String> {
          crate::screen_capture::engine::EngineMode::Basic,
      );
      let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-     let handle = crate::capture::start_capture_with(&src, out, video, audio, cfr)?;
+     let framing = crate::capture::CaptureFraming::from_settings(&cap_select);
+     let handle = crate::capture::start_capture_with_framing(&src, out, video, audio, cfr, &framing)?;
      std::thread::sleep(std::time::Duration::from_secs(secs));
      let summary = handle.stop()?;
      let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
@@ -256,11 +264,11 @@ pub fn cli(a: &[String]) -> R<String> {
  "--list-windows"=>crate::capture_select::cli_list_windows(a),
  "--capture-display"=>crate::capture_select::cli_capture(a),
  "--detect-region"=>crate::capture_select::cli_detect_region(a),
- "--capture-settings"=>crate::capture_select::cli_show_settings(),
- "--capture-source"=>crate::capture_select::cli_set_setting(crate::capture_select::SOURCE_KEY, arg(2)?),
- "--capture-region"=>crate::capture_select::cli_set_setting(crate::capture_select::REGION_KEY, arg(2)?),
- "--capture-region-mode"=>crate::capture_select::cli_set_setting(crate::capture_select::REGION_MODE_KEY, arg(2)?),
- "--capture-dpi-framing"=>crate::capture_select::cli_set_setting(crate::capture_select::DPI_FRAMING_KEY, arg(2)?),
+ "--capture-settings"=>crate::capture_select::cli_show_settings(a),
+ "--capture-source"=>crate::capture_select::cli_set_setting_args(crate::capture_select::SOURCE_KEY, a),
+ "--capture-region"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_KEY, a),
+ "--capture-region-mode"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_MODE_KEY, a),
+ "--capture-dpi-framing"=>crate::capture_select::cli_set_setting_args(crate::capture_select::DPI_FRAMING_KEY, a),
  "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
  "--upscale"=>{
      let cfg=Config::load();let ex=&cfg.extra;

@@ -1872,6 +1872,34 @@ impl SettingsRegistry {
         }
     }
 
+    /// Remove a key from one writable layer so a replacement in another layer
+    /// takes effect cleanly without stale shadowing.
+    pub fn clear_layer(&mut self, origin: Origin, key: &str) {
+        match origin {
+            Origin::Profile => {
+                self.profile.remove(key);
+            }
+            Origin::ModePreset => {
+                if let Some(preset) = self.presets.get_mut(&self.mode()) {
+                    preset.remove(key);
+                }
+            }
+            Origin::DeterministicRecommendation => {
+                self.recommendations.remove(key);
+            }
+            Origin::AiProposal => {
+                self.proposals.remove(key);
+            }
+            Origin::UserOverride => {
+                self.overrides.remove(key);
+            }
+            Origin::CliOrServeSession => {
+                self.session.remove(key);
+            }
+            Origin::BuiltInDefault => {}
+        }
+    }
+
     /// The value the user chose.
     pub fn set_user(&mut self, key: &str, value: SettingValue) -> Result<(), RegistryError> {
         self.set(key, value, Origin::UserOverride)
@@ -2258,11 +2286,23 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
         );
     };
     match request.as_str() {
-        "--settings-describe" => CliOutcome::Described(registry.describe()),
+        "--settings-describe" => {
+            if let Some(extra) = args.get(1) {
+                return CliOutcome::Failed(format!(
+                    "Unexpected argument '{extra}' for --settings-describe"
+                ));
+            }
+            CliOutcome::Described(registry.describe())
+        }
         "--settings-get" => {
             let Some(key) = args.get(1) else {
                 return CliOutcome::Failed("--settings-get needs the name of a setting".to_owned());
             };
+            if let Some(extra) = args.get(2) {
+                return CliOutcome::Failed(format!(
+                    "Unexpected argument '{extra}' for --settings-get"
+                ));
+            }
             match registry.view(key) {
                 Ok(view) => CliOutcome::Got(view),
                 Err(e) => CliOutcome::Failed(e.to_string()),
@@ -2274,6 +2314,11 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
                     "--settings-set needs a setting and a value, written name=value".to_owned(),
                 );
             };
+            if let Some(extra) = args.get(2) {
+                return CliOutcome::Failed(format!(
+                    "Unexpected argument '{extra}' for --settings-set"
+                ));
+            }
             let Some((key, text)) = pair.split_once('=') else {
                 return CliOutcome::Failed(
                     "--settings-set needs a setting and a value, written name=value".to_owned(),

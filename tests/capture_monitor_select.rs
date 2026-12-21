@@ -90,9 +90,8 @@ fn free_port() -> u16 {
     listener.local_addr().expect("the port is reported").port()
 }
 
-/// One command-line run against the given data folder, answered with its
-/// standard output.
-fn run_cli(data: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
+/// One command-line run returning the full process output without asserting success.
+fn run_cli_raw(data: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     cmd.args(args)
         .env("DISPLAY", x_display())
@@ -100,7 +99,13 @@ fn run_cli(data: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
     for (key, value) in env {
         cmd.env(key, value);
     }
-    let out = cmd.output().expect("the command runs");
+    cmd.output().expect("the command runs")
+}
+
+/// One command-line run against the given data folder, answered with its
+/// standard output.
+fn run_cli(data: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = run_cli_raw(data, args, env);
     assert!(
         out.status.success(),
         "the command {} succeeds: {}",
@@ -348,6 +353,24 @@ impl Server {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect()
+    }
+
+    /// One tools/call that must fail (`isError: true`), answered with its error text.
+    fn err(&self, name: &str, args: V) -> String {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let value = self.post(&body);
+        let result = value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {name} call returns a result: {value}"));
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "expected {name} to fail with isError: true, got: {result}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// One tools/call that must succeed, answered with its structured content.
@@ -648,10 +671,9 @@ fn capture_display_with_ai_region_reports_the_proposed_region() {
     );
 }
 
-/// The served catalog carries the capture tools and every one of them does
-/// real work: enumeration, selection, detection, region setting and the
-/// settings read. What the served session writes is the configuration the
-/// command line then reads.
+/// The served catalog carries the capture tools (including `capture_display`)
+/// and every one of them does real work: enumeration, selection by stable ID,
+/// detection, region setting, capture execution, and settings read.
 #[test]
 fn served_capture_tools_do_real_work() {
     let data = scratch("rpc");
@@ -665,6 +687,7 @@ fn served_capture_tools_do_real_work() {
         "capture_region_detect",
         "capture_region_set",
         "capture_settings",
+        "capture_display",
     ] {
         assert!(names.iter().any(|name| name == tool), "the catalog carries {tool}: {names:?}");
     }
@@ -674,6 +697,11 @@ fn served_capture_tools_do_real_work() {
         .cloned()
         .expect("a display list");
     assert!(!displays.is_empty(), "the served session enumerates the desktop");
+    let expected_stable_id = displays[0]["id"].as_str().expect("a display id").to_owned();
+    assert!(
+        expected_stable_id.starts_with("monitor:") && expected_stable_id != "monitor:0",
+        "display id must be a stable non-numeric identifier: {expected_stable_id}"
+    );
 
     let windows = server.ok("window_list", json!({}))["windows"]
         .as_array()
@@ -685,7 +713,7 @@ fn served_capture_tools_do_real_work() {
         "capture_select_source",
         json!({"source": "monitor:0", "region": "0,0,640,480"}),
     );
-    assert_eq!(settings["source"], "monitor:0", "the served session selects the source");
+    assert_eq!(settings["source"], expected_stable_id, "the served session persists stable display id");
     assert_eq!(settings["region"], "0,0,640,480", "the selection carries its region");
 
     let detection = server.ok("capture_region_detect", json!({"source": "monitor:0", "ai": true}));
@@ -703,36 +731,75 @@ fn served_capture_tools_do_real_work() {
     let settings = server.ok("capture_region_set", json!({"region": "16,24,320,200"}));
     assert_eq!(settings["region"], "16,24,320,200", "the served session sets the region");
 
+    // Execute capture_display via JSON-RPC using the SAVED source and region (no overrides!).
+    let rpc_out = data.join("rpc-saved.png");
+    let captured = server.ok(
+        "capture_display",
+        json!({"out": rpc_out.to_str().unwrap()}),
+    );
+    assert_eq!(captured["format"], "png");
+    assert_eq!(captured["width"], 320);
+    assert_eq!(captured["height"], 200);
+    assert_eq!(captured["resolved"]["selection"], expected_stable_id);
+    let pic = read_picture(&rpc_out);
+    assert_eq!((pic.width, pic.height), (320, 200));
+
     let settings = server.ok("capture_settings", json!({}));
     assert_eq!(settings["region"], "16,24,320,200");
-    assert_eq!(settings["source"], "monitor:0");
+    assert_eq!(settings["source"], expected_stable_id);
+
+    // Unified studio.json only; no split capture-settings.json!
+    assert!(data.join("studio.json").is_file(), "studio.json is written");
+    assert!(
+        !data.join("capture-settings.json").exists(),
+        "split capture-settings.json must never be created"
+    );
 
     // The configuration the served session wrote is the configuration the
-    // command line reads.
+    // command line reads (both --capture-settings and --settings-get).
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
     assert_eq!(persisted["region"], "16,24,320,200", "the served choice persists");
     assert_eq!(persisted["region_origin"], "config");
-    assert_eq!(persisted["source"], "monitor:0");
+    assert_eq!(persisted["source"], expected_stable_id);
     assert_eq!(persisted["source_origin"], "config");
+
+    let reg_src: V =
+        serde_json::from_str(run_cli(&data, &["--settings-get", "capture.source"], &[]).trim())
+            .expect("settings-get JSON");
+    assert_eq!(reg_src["value"], expected_stable_id);
 }
 
-/// The capture settings persist across processes and the precedence ladder
-/// holds: the command line outranks the environment, the environment outranks
-/// the saved configuration, and the saved configuration outranks the default.
+/// The capture settings persist in unified `studio.json`, reach `--capture-display`
+/// automatically when omitted on CLI, round-trip with `--settings-set`/`--settings-get`,
+/// and honor CLI > environment > config > default precedence.
 #[test]
-fn capture_settings_persist_and_precedence_holds() {
+fn capture_settings_persist_in_studio_json_and_reach_capture_display() {
     let data = scratch("settings");
+    let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
+    let stable_id = displays[0]["id"].as_str().expect("stable display id").to_owned();
+    assert!(
+        stable_id.starts_with("monitor:") && stable_id != "monitor:0",
+        "enumerated display must have a stable non-numeric id: {stable_id}"
+    );
 
     let written = settings_json(&run_cli(&data, &["--capture-source", "monitor:0"], &[]));
-    assert_eq!(written["source"], "monitor:0");
+    assert_eq!(written["source"], stable_id);
     assert_eq!(written["source_origin"], "cli", "the command line holds its own value");
 
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
-    assert_eq!(persisted["source"], "monitor:0", "the choice survives the process");
+    assert_eq!(persisted["source"], stable_id, "the stable display id survives the process");
     assert_eq!(persisted["source_origin"], "config", "a fresh process reads it from the config");
-    assert!(data.join("capture-settings.json").exists(), "the settings document is written");
+    assert!(data.join("studio.json").exists(), "unified studio.json is written");
+    assert!(
+        !data.join("capture-settings.json").exists(),
+        "split capture-settings.json must not exist"
+    );
 
-    let environment = settings_json(&run_cli(&data, &["--capture-settings"], &[("DISC_CAPTURE_SOURCE", "monitor:1")]));
+    let environment = settings_json(&run_cli(
+        &data,
+        &["--capture-settings"],
+        &[("DISC_CAPTURE_SOURCE", "monitor:1")],
+    ));
     assert_eq!(environment["source"], "monitor:1", "the environment outranks the configuration");
     assert_eq!(environment["source_origin"], "environment");
 
@@ -741,21 +808,393 @@ fn capture_settings_persist_and_precedence_holds() {
         &["--capture-source", "monitor:0"],
         &[("DISC_CAPTURE_SOURCE", "monitor:1")],
     ));
-    assert_eq!(overridden["source"], "monitor:0", "the command line outranks the environment");
+    assert_eq!(overridden["source"], stable_id, "the command line outranks the environment");
     assert_eq!(overridden["source_origin"], "cli");
 
-    let environment_again = settings_json(&run_cli(&data, &["--capture-settings"], &[("DISC_CAPTURE_SOURCE", "monitor:1")]));
+    let environment_again = settings_json(&run_cli(
+        &data,
+        &["--capture-settings"],
+        &[("DISC_CAPTURE_SOURCE", "monitor:1")],
+    ));
     assert_eq!(environment_again["source"], "monitor:1");
     assert_eq!(environment_again["source_origin"], "environment");
 
-    run_cli(&data, &["--capture-region", "8,8,160,120"], &[]);
+    // Round-trip via --settings-set and verify saved region reaches --capture-display!
+    run_cli(&data, &["--settings-set", "capture.region=16,24,320,240"], &[]);
+    run_cli(&data, &["--settings-set", "capture.region_mode=manual"], &[]);
+    run_cli(&data, &["--settings-set", "capture.dpi_framing=true"], &[]);
+
+    let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
+    assert_eq!(persisted["region"], "16,24,320,240");
+    assert_eq!(persisted["region_origin"], "config");
+    assert_eq!(persisted["region_mode"], "manual");
+    assert_eq!(persisted["dpi_framing"], true);
+
+    // Run --capture-display WITHOUT passing source or --region on CLI: saved studio.json values MUST apply!
+    let saved_out = data.join("from-saved.png");
+    run_cli(&data, &["--capture-display", "--out", saved_out.to_str().unwrap()], &[]);
+    let pic = read_picture(&saved_out);
+    assert_eq!(
+        (pic.width, pic.height),
+        (320, 240),
+        "saved capture.region from studio.json must reach --capture-display"
+    );
+
+    // Clear region and set capture.region_mode=ai: --capture-display without --ai-region MUST run AI detection!
+    run_cli(&data, &["--capture-region", ""], &[]);
     run_cli(&data, &["--capture-region-mode", "ai"], &[]);
     run_cli(&data, &["--capture-dpi-framing", "off"], &[]);
     let persisted = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
-    assert_eq!(persisted["region"], "8,8,160,120");
-    assert_eq!(persisted["region_origin"], "config");
+    assert!(persisted["region"].is_null());
     assert_eq!(persisted["region_mode"], "ai");
-    assert_eq!(persisted["region_mode_origin"], "config");
     assert_eq!(persisted["dpi_framing"], false);
-    assert_eq!(persisted["dpi_framing_origin"], "config");
+
+    let ai_saved_out = data.join("from-saved-ai.png");
+    let summary = run_cli(
+        &data,
+        &["--capture-display", "--out", ai_saved_out.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        summary.contains("AI region:"),
+        "saved capture.region_mode=ai must activate AI region detection on --capture-display: {summary}"
+    );
+    assert!(ai_saved_out.is_file());
+}
+
+/// Blocker 3: invalid targets (`monitor:9`, `window:999999`, malformed regions)
+/// are rejected BEFORE persisting across CLI, `--settings-set`, and `--serve`
+/// RPC without mutating saved state; corrupt `studio.json` fails explicitly
+/// without being reset or overwritten.
+#[test]
+fn invalid_targets_rejected_without_mutation_and_corrupt_studio_json_fails_cleanly() {
+    let data = scratch("validation");
+    run_cli(&data, &["--capture-source", "monitor:0"], &[]);
+    run_cli(&data, &["--capture-region", "8,8,320,240"], &[]);
+    let before_json = fs::read_to_string(data.join("studio.json")).expect("studio.json exists");
+
+    for bad_args in [
+        vec!["--capture-source", "monitor:9"],
+        vec!["--capture-source", "window:999999"],
+        vec!["--capture-source", "monitor:nonexistent-output"],
+        vec!["--capture-source", "bogus"],
+        vec!["--capture-region", "0,0,0,100"],
+        vec!["--capture-region", "not-a-region"],
+        vec!["--capture-region-mode", "turbo"],
+        vec!["--capture-dpi-framing", "maybe"],
+        vec!["--settings-set", "capture.source=monitor:9"],
+        vec!["--settings-set", "capture.source=window:999999"],
+        vec!["--settings-set", "capture.region=not-a-region"],
+        vec!["--settings-set", "capture.region_mode=bogus"],
+        vec!["--settings-set", "capture.dpi_framing=maybe"],
+    ] {
+        let out = run_cli_raw(&data, &bad_args, &[]);
+        assert!(
+            !out.status.success(),
+            "invalid command {:?} unexpectedly succeeded: {}",
+            bad_args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let after_json = fs::read_to_string(data.join("studio.json")).expect("studio.json intact");
+        assert_eq!(
+            after_json, before_json,
+            "failed command {:?} mutated studio.json!",
+            bad_args
+        );
+    }
+
+    // Same validation on --serve JSON-RPC without mutating studio.json.
+    {
+        let server = Server::start(&data, &[]);
+        let _ = server.err("capture_select_source", json!({"source": "monitor:9"}));
+        let _ = server.err("capture_select_source", json!({"source": "window:999999"}));
+        let _ = server.err(
+            "capture_select_source",
+            json!({"source": "monitor:0", "region": "invalid-region"}),
+        );
+        let _ = server.err("capture_region_set", json!({"region": "0,0,0,0"}));
+        let after_rpc = fs::read_to_string(data.join("studio.json")).expect("studio.json intact");
+        assert_eq!(after_rpc, before_json, "failed RPC calls must not mutate studio.json");
+    }
+
+    // Corrupt studio.json must fail explicitly (non-zero CLI exit / RPC isError: true)
+    // and must NEVER be silently reset or overwritten.
+    let corrupt_dir = scratch("corrupt-config");
+    let corrupt_path = corrupt_dir.join("studio.json");
+    fs::write(&corrupt_path, "{broken-json").unwrap();
+    let corrupt_out = corrupt_dir.join("should-not-exist.png");
+
+    for args in [
+        vec!["--capture-settings"],
+        vec!["--capture-source", "monitor:0"],
+        vec!["--capture-region", "0,0,100,100"],
+        vec!["--list-displays", "--json"],
+        vec!["--detect-region", "0"],
+        vec!["--capture-display", "0", "--out", corrupt_out.to_str().unwrap()],
+    ] {
+        let out = run_cli_raw(&corrupt_dir, &args, &[]);
+        assert!(
+            !out.status.success(),
+            "corrupt studio.json unexpectedly succeeded for {:?}",
+            args
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("studio.json"),
+            "error for {:?} must mention studio.json: {stderr}",
+            args
+        );
+        assert_eq!(
+            fs::read_to_string(&corrupt_path).unwrap(),
+            "{broken-json",
+            "corrupt studio.json was overwritten by {:?}!",
+            args
+        );
+    }
+    assert!(!corrupt_out.exists(), "no capture output should be written on corrupt config");
+
+    // Corrupt studio.json on --serve RPC must return isError: true without overwriting.
+    let server = Server::start(&corrupt_dir, &[]);
+    for (tool, args) in [
+        ("capture_settings", json!({})),
+        ("display_list", json!({})),
+        ("capture_select_source", json!({"source": "monitor:0"})),
+        ("capture_display", json!({"out": corrupt_out.to_str().unwrap()})),
+    ] {
+        let err = server.err(tool, args);
+        assert!(
+            err.contains("studio.json"),
+            "RPC {tool} error on corrupt config must name studio.json: {err}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{broken-json");
+}
+
+/// Blocker 4: strict R5 container/format anti-spoofing. Unsupported extensions
+/// (`.mkv`, `.wav`, `.avi`, `.txt`, no extension) are rejected with non-zero
+/// exit / RPC `isError: true` leaving NO output file behind; supported formats
+/// (`.png`, `.bmp`, `.ppm`, `.jpg`, `.mp4`) write genuine valid bytes verified
+/// by magic headers and `ffprobe`.
+#[test]
+fn strict_r5_output_format_enforcement_blocks_spoofing_and_writes_genuine_formats() {
+    let data = scratch("r5-formats");
+    wake_screen();
+
+    // Unsupported extensions must fail non-zero and leave NO file behind.
+    for bad_name in ["spoof.mkv", "spoof.wav", "spoof.avi", "spoof.txt", "noext"] {
+        let path = data.join(bad_name);
+        let out = run_cli_raw(
+            &data,
+            &["--capture-display", "0", "--region", "0,0,160,120", "--out", path.to_str().unwrap()],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "unsupported extension {bad_name} must fail non-zero"
+        );
+        assert!(
+            !path.exists(),
+            "rejected output {bad_name} must leave NO file behind"
+        );
+    }
+
+    // Supported formats write genuine matching bytes (verified by header + ffprobe).
+    let formats: [(&str, &[u8], &str); 5] = [
+        ("real.png", b"\x89PNG\r\n\x1a\n", "png"),
+        ("real.bmp", b"BM", "bmp"),
+        ("real.ppm", b"P6\n", "ppm"),
+        ("real.jpg", b"\xFF\xD8\xFF\xE0", "mjpeg"),
+        ("real.mp4", b"ftyp", "h264"),
+    ];
+    for (name, magic, expected_codec) in formats {
+        let path = data.join(name);
+        run_cli(
+            &data,
+            &[
+                "--capture-display",
+                "0",
+                "--region",
+                "0,0,160,120",
+                "--out",
+                path.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let bytes = fs::read(&path).expect("output exists");
+        if name.ends_with(".mp4") {
+            assert_eq!(&bytes[4..8], magic, "{name} must have ftyp box");
+        } else {
+            assert!(bytes.starts_with(magic), "{name} must start with genuine format magic");
+        }
+        if name.ends_with(".jpg") {
+            assert!(bytes.ends_with(b"\xFF\xD9"), "JPEG must end with EOI marker");
+        }
+        if let Ok(probe) = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "csv=p=0",
+                path.to_str().unwrap(),
+            ])
+            .output()
+        {
+            assert!(
+                probe.status.success(),
+                "ffprobe failed on {name}: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let line = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+            assert_eq!(
+                line,
+                format!("{expected_codec},160,120"),
+                "ffprobe must confirm genuine {expected_codec} 160x120 for {name}, got {line}"
+            );
+        }
+    }
+
+    // Same anti-spoofing enforcement on --serve capture_display RPC.
+    let server = Server::start(&data, &[]);
+    let bad_rpc = data.join("rpc-spoof.mkv");
+    let _ = server.err(
+        "capture_display",
+        json!({"source": "0", "region": "0,0,160,120", "out": bad_rpc.to_str().unwrap()}),
+    );
+    assert!(!bad_rpc.exists(), "rejected RPC capture_display must leave NO file behind");
+
+    let good_rpc_jpg = data.join("rpc-real.jpg");
+    let reply = server.ok(
+        "capture_display",
+        json!({"source": "0", "region": "0,0,160,120", "out": good_rpc_jpg.to_str().unwrap()}),
+    );
+    assert_eq!(reply["format"], "jpeg");
+    let jpg_bytes = fs::read(&good_rpc_jpg).unwrap();
+    assert!(jpg_bytes.starts_with(b"\xFF\xD8\xFF\xE0") && jpg_bytes.ends_with(b"\xFF\xD9"));
+}
+
+/// Blocker 6: `--layout` mixed-DPI capture honors virtual-desktop origin without
+/// multiplying origin by scale, honors `dpi_framing` on/off, rejects unknown CLI
+/// flags with non-zero exit, and clamps off-edge X11 rectangles cleanly.
+#[test]
+fn layout_mixed_dpi_capture_unknown_flags_and_off_edge_clamping() {
+    let data = scratch("layout-and-flags");
+    let layout_path = data.join("mixed-dpi-layout.json");
+    let layout = json!({
+        "displays": [
+            {
+                "id": "monitor:LEFT-100",
+                "name": "Left",
+                "x": 0,
+                "y": 0,
+                "width": 400,
+                "height": 300,
+                "scale_percent": 100,
+                "primary": true
+            },
+            {
+                "id": "monitor:RIGHT-150",
+                "name": "Right",
+                "x": 400,
+                "y": 0,
+                "width": 320,
+                "height": 240,
+                "scale_percent": 150,
+                "primary": false
+            }
+        ]
+    });
+    fs::write(&layout_path, layout.to_string()).unwrap();
+
+    // Mixed-DPI --list-displays reports Right physical 480x360 at origin x=400 (NOT 600).
+    let listed = displays_of(&run_cli(
+        &data,
+        &["--list-displays", "--json", "--layout", layout_path.to_str().unwrap()],
+        &[],
+    ));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1]["x"], 400);
+    assert_eq!(listed[1]["physical_width"], 480);
+    assert_eq!(listed[1]["physical_height"], 360);
+
+    // --capture-display honors --layout with DPI framing ON (480x360) and OFF (320x240).
+    let out_dpi_on = data.join("layout-dpi-on.png");
+    run_cli(
+        &data,
+        &[
+            "--capture-display",
+            "monitor:RIGHT-150",
+            "--layout",
+            layout_path.to_str().unwrap(),
+            "--dpi-framing",
+            "on",
+            "--out",
+            out_dpi_on.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let pic_on = read_picture(&out_dpi_on);
+    assert_eq!((pic_on.width, pic_on.height), (480, 360));
+
+    let out_dpi_off = data.join("layout-dpi-off.png");
+    run_cli(
+        &data,
+        &[
+            "--capture-display",
+            "1",
+            "--layout",
+            layout_path.to_str().unwrap(),
+            "--dpi-framing",
+            "off",
+            "--out",
+            out_dpi_off.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let pic_off = read_picture(&out_dpi_off);
+    assert_eq!((pic_off.width, pic_off.height), (320, 240));
+
+    // Unknown CLI flags MUST exit non-zero across all capture and settings commands.
+    for bad in [
+        vec!["--list-displays", "--bogus"],
+        vec!["--list-windows", "--bogus"],
+        vec!["--capture-display", "0", "--out", "ignored.png", "--bogus"],
+        vec!["--detect-region", "0", "--bogus"],
+        vec!["--capture-settings", "--bogus"],
+        vec!["--capture-source", "monitor:0", "--bogus"],
+        vec!["--capture-region", "0,0,100,100", "--bogus"],
+        vec!["--capture-region-mode", "manual", "--bogus"],
+        vec!["--capture-dpi-framing", "on", "--bogus"],
+        vec!["--settings-get", "capture.source", "--bogus"],
+        vec!["--settings-set", "capture.region_mode=ai", "--bogus"],
+    ] {
+        let out = run_cli_raw(&data, &bad, &[]);
+        assert!(
+            !out.status.success(),
+            "unknown CLI flag command {:?} must exit non-zero",
+            bad
+        );
+    }
+
+    // Off-edge X11 capture must clamp cleanly instead of returning "XGetImage returned null".
+    let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
+    let sw = displays[0]["physical_width"].as_u64().unwrap() as i32;
+    let sh = displays[0]["physical_height"].as_u64().unwrap() as i32;
+    std::env::set_var("DISPLAY", x_display());
+    let (lw, lh, left_bytes) = disc_os_ffi::capture_devices::capture_region_bgra(
+        disc_os_ffi::capture_devices::CaptureRect::new(-40, 20, 400, 300),
+    )
+    .expect("left off-edge rect must clamp cleanly rather than failing XGetImage");
+    assert_eq!((lw, lh), (360, 300));
+    assert_eq!(left_bytes.len(), lw * lh * 4);
+
+    let (rw, rh, right_bytes) = disc_os_ffi::capture_devices::capture_region_bgra(
+        disc_os_ffi::capture_devices::CaptureRect::new(sw - 200, sh - 150, 400, 300),
+    )
+    .expect("right/bottom off-edge rect must clamp cleanly rather than failing XGetImage");
+    assert_eq!((rw, rh), (200, 150));
+    assert_eq!(right_bytes.len(), rw * rh * 4);
 }
