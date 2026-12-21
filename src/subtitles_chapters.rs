@@ -24,6 +24,8 @@
 
 pub type R<T> = Result<T, String>;
 
+use std::path::Path;
+
 /// A timed caption cue in milliseconds with its display text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cue {
@@ -2576,6 +2578,521 @@ pub fn tx3g_render_cues(
             }])
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Timed-text tracks: the subtitles a media file carries.
+// ---------------------------------------------------------------------------
+
+/// One timed-text sample of an MP4 text track.
+///
+/// The payload holds the text records of a cue in the published sample
+/// layout: every record is the length of its text in bytes followed by the
+/// text itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextSample {
+    /// The time the sample is shown at, in milliseconds from the start of the
+    /// movie.
+    pub at_ms: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Serialize the text of a timed-text sample.
+///
+/// A sample holds one length-prefixed UTF-8 string; line breaks inside it are
+/// carriage returns, as the timed-text format specifies.
+pub fn tx3g_sample(records: &[&str]) -> R<Vec<u8>> {
+    let text = records.join("\r");
+    let bytes = text.as_bytes();
+    let len = u16::try_from(bytes.len()).map_err(|_| {
+        format!(
+            "The text is {} bytes long, which is more than a text sample can hold",
+            bytes.len()
+        )
+    })?;
+    let mut out = Vec::with_capacity(2 + bytes.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// The sample that takes the text off the screen.
+///
+/// A text of no length ends the text of a sample, so a sample that holds
+/// nothing but that length shows no text.
+pub fn tx3g_clear_sample() -> Vec<u8> {
+    vec![0, 0]
+}
+
+/// Read the lines of text of a timed-text sample back.
+///
+/// Modifier boxes that follow the text are left out. Carriage returns are the
+/// line breaks of the format and are reported as newlines.
+pub fn tx3g_sample_text(sample: &[u8]) -> R<Vec<String>> {
+    if sample.len() < 2 {
+        return Err("The text record is cut short".into());
+    }
+    let len = u16::from_be_bytes([sample[0], sample[1]]) as usize;
+    if 2 + len > sample.len() {
+        return Err("The text record is cut short".into());
+    }
+    let text = String::from_utf8(sample[2..2 + len].to_vec())
+        .map_err(|e| format!("The text record is not UTF-8: {e}"))?;
+    Ok(text
+        .split('\r')
+        .map(|line| line.trim_end_matches('\n').to_string())
+        .collect())
+}
+
+/// The subtitles of one language, ready to be written as a text track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    /// The ISO 639-2 three-letter code of the language of the track.
+    pub language: [u8; 3],
+    /// The name a player shows for the track.
+    pub name: String,
+    /// The cues of the track, in the order they are shown.
+    pub cues: Vec<Cue>,
+}
+
+/// One chapter marker of a media file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChapterMarker {
+    /// The time the chapter begins at, in milliseconds.
+    pub start_ms: u64,
+    /// The title of the chapter.
+    pub title: String,
+}
+
+/// The name of a language from its ISO 639-2 code.
+///
+/// The name is what a player shows next to the track, so a track that was
+/// written without a name still reads as the right language.
+pub fn language_name(code: &[u8; 3]) -> &'static str {
+    let mut lower = *code;
+    lower.make_ascii_lowercase();
+    match &lower {
+        b"eng" => "English",
+        b"fra" => "French",
+        b"deu" => "German",
+        b"spa" => "Spanish",
+        b"ita" => "Italian",
+        b"nld" => "Dutch",
+        b"por" => "Portuguese",
+        b"rus" => "Russian",
+        b"jpn" => "Japanese",
+        b"kor" => "Korean",
+        b"zho" => "Chinese",
+        b"ara" => "Arabic",
+        b"hin" => "Hindi",
+        _ => "Undetermined",
+    }
+}
+
+/// Lay the cues of a track out as the samples of a text track.
+///
+/// Every cue opens with the text that is shown and closes with a sample that
+/// takes the text away again, so a cue that has ended is really gone from
+/// the screen. A cue that ends at the moment the next one begins does not
+/// need the closing sample, because the next cue takes its place.
+pub fn cue_samples(cues: &[Cue]) -> R<Vec<TextSample>> {
+    let starts: std::collections::BTreeSet<u64> = cues.iter().map(|cue| cue.start_ms).collect();
+    let mut plan: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    for cue in cues {
+        if cue.end_ms <= cue.start_ms {
+            return Err(format!(
+                "The cue at {} ms ends before it begins",
+                cue.start_ms
+            ));
+        }
+        let records: Vec<&str> = cue
+            .text
+            .lines()
+            .map(|line| line.trim_end())
+            .filter(|line| !line.is_empty())
+            .collect();
+        plan.insert(cue.start_ms, tx3g_sample(&records)?);
+        if !starts.contains(&cue.end_ms) {
+            plan.entry(cue.end_ms).or_insert_with(tx3g_clear_sample);
+        }
+    }
+    Ok(plan
+        .into_iter()
+        .map(|(at_ms, payload)| TextSample { at_ms, payload })
+        .collect())
+}
+
+/// What the attach operation produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachReport {
+    /// The file that was written.
+    pub output: String,
+    /// The number of picture tracks that were copied.
+    pub video_tracks: usize,
+    /// The number of sound tracks that were copied.
+    pub audio_tracks: usize,
+    /// The number of subtitle tracks that were written.
+    pub subtitle_tracks: usize,
+    /// The ISO 639-2 codes of the languages of the subtitle tracks, in the
+    /// order they were written.
+    pub languages: Vec<String>,
+    /// The number of cues that were written.
+    pub cues: usize,
+    /// The number of chapter markers that were written.
+    pub chapters: usize,
+    /// The length of the file, in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Copy a media file into a new file that carries the given subtitle tracks
+/// and chapter markers.
+///
+/// The picture and the sound of the source are copied sample by sample, so
+/// the new file holds the same picture and the same sound in every language
+/// the source had. The subtitles are written as timed-text tracks, one for
+/// each language, and the chapters are written as the markers of the file.
+pub fn attach(
+    source: &Path,
+    output: &Path,
+    subtitles: &[SubtitleTrack],
+    chapters: &[ChapterMarker],
+) -> R<AttachReport> {
+    use crate::media_pipeline::mp4::{
+        read_sample, read_tracks, AudioCodec, AudioTrackSpec, Mp4Track, Mp4Writer, TextTrackSpec,
+    };
+    use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+
+    let tracks = read_tracks(source)?;
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .ok_or("The source file has no picture track")?;
+    let audio: Vec<&Mp4Track> = tracks
+        .iter()
+        .filter(|track| &track.handler == b"soun")
+        .collect();
+    if video.timescale == 0 {
+        return Err("The picture track of the source has no clock".into());
+    }
+    let duration_ms = video.duration_ticks.saturating_mul(1000) / u64::from(video.timescale);
+
+    // Every chapter runs until the next one starts, and the last one runs to
+    // the end of the picture.
+    let mut markers: Vec<MarkerSpan> = Vec::with_capacity(chapters.len());
+    for (index, chapter) in chapters.iter().enumerate() {
+        let end = chapters
+            .get(index + 1)
+            .map(|next| next.start_ms)
+            .unwrap_or(duration_ms);
+        markers.push(MarkerSpan {
+            start_ms: chapter.start_ms,
+            end_ms: end.max(chapter.start_ms),
+            kind: MarkerKind::Chapter,
+            label: chapter.title.clone(),
+        });
+    }
+
+    let fps = if video.sample_delta == 0 {
+        1
+    } else {
+        (u64::from(video.timescale) / u64::from(video.sample_delta)).max(1) as u32
+    };
+    let mut writer = Mp4Writer::create(
+        output,
+        video.width,
+        video.height,
+        fps,
+        &MediaTags::default(),
+        &markers,
+    )?;
+    writer.set_video_config(video.avcc_record.clone());
+    if video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+
+    let mut handle =
+        std::fs::File::open(source).map_err(|e| format!("Cannot open the source file: {e}"))?;
+
+    // The picture, sample by sample.
+    for index in 0..video.sizes.len() {
+        let sample = read_sample(&mut handle, video, index)?;
+        let keyframe = video.sync_samples.contains(&((index + 1) as u32));
+        writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
+    }
+    if !video.sample_durations.is_empty() {
+        writer.set_video_durations(&video.sample_durations)?;
+    }
+
+    // The sound of every language the source had.
+    for track in &audio {
+        let codec = if track.is_ac3 {
+            AudioCodec::Ac3
+        } else {
+            AudioCodec::Aac {
+                audio_specific_config: track.audio_specific_config,
+            }
+        };
+        let name = if track.name.is_empty() {
+            language_name(&track.language).to_string()
+        } else {
+            track.name.clone()
+        };
+        let index = writer.add_audio(AudioTrackSpec {
+            name,
+            language_iso639_2: track.language,
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+            codec,
+        });
+        let durations = audio_durations(track);
+        if durations.is_empty() {
+            let frame = if track.is_ac3 { 1536 } else { 1024 };
+            writer.set_audio_frame_samples(index, frame);
+            for sample_index in 0..track.sizes.len() {
+                let sample = read_sample(&mut handle, track, sample_index)?;
+                writer.write_audio_sample(index, &sample)?;
+            }
+        } else {
+            for (sample_index, duration) in durations.iter().enumerate() {
+                let sample = read_sample(&mut handle, track, sample_index)?;
+                writer.write_audio_sample_with_duration(index, &sample, *duration)?;
+            }
+        }
+    }
+
+    // The subtitles, one timed-text track for each language.
+    let mut languages = Vec::new();
+    let mut cue_count = 0usize;
+    for subtitle in subtitles {
+        let samples = cue_samples(&subtitle.cues)?;
+        if samples.is_empty() {
+            continue;
+        }
+        let name = if subtitle.name.is_empty() {
+            language_name(&subtitle.language).to_string()
+        } else {
+            subtitle.name.clone()
+        };
+        let index = writer.add_text(TextTrackSpec {
+            name,
+            language_iso639_2: subtitle.language,
+        });
+        for sample in samples {
+            writer.write_text_sample_at(index, sample.at_ms, &sample.payload)?;
+        }
+        cue_count += subtitle.cues.len();
+        languages.push(String::from_utf8_lossy(&subtitle.language).to_string());
+    }
+
+    writer.finish()?;
+
+    Ok(AttachReport {
+        output: output.to_string_lossy().to_string(),
+        video_tracks: 1,
+        audio_tracks: audio.len(),
+        subtitle_tracks: languages.len(),
+        languages,
+        cues: cue_count,
+        chapters: markers.len(),
+        duration_ms,
+    })
+}
+
+/// The length of every audio sample of a track, in samples of one channel.
+///
+/// The times of the source are on the clock of its track, while the writer
+/// keeps the clock of the sound at the rate the sound runs at, so the times
+/// are carried over.
+fn audio_durations(track: &crate::media_pipeline::mp4::Mp4Track) -> Vec<u32> {
+    if track.sample_durations.len() != track.sizes.len() || track.sample_durations.is_empty() {
+        return Vec::new();
+    }
+    if track.timescale == 0 || track.sample_rate == 0 {
+        return Vec::new();
+    }
+    track
+        .sample_durations
+        .iter()
+        .map(|ticks| {
+            let samples =
+                u64::from(*ticks) * u64::from(track.sample_rate) / u64::from(track.timescale);
+            samples.clamp(1, u64::from(u32::MAX)) as u32
+        })
+        .collect()
+}
+
+/// The subtitle tracks of a media file, read back from the file itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextTrackReport {
+    /// The language of the track.
+    pub language: String,
+    /// The name a player shows for the track.
+    pub name: String,
+    /// The cues of the track.
+    pub cues: Vec<Cue>,
+}
+
+/// Read the subtitle tracks of a media file.
+///
+/// The cues are read from the timed-text samples of the file, so what is
+/// reported is what the file really holds.
+pub fn read_text_tracks(input: &Path) -> R<Vec<TextTrackReport>> {
+    use crate::media_pipeline::mp4::{read_sample, read_tracks};
+
+    let tracks = read_tracks(input)?;
+    let mut source =
+        std::fs::File::open(input).map_err(|e| format!("Cannot open the media file: {e}"))?;
+    let mut reports = Vec::new();
+    for track in tracks.iter().filter(|track| &track.handler == b"text") {
+        let mut cues = Vec::new();
+        let mut at_ms = 0u64;
+        for index in 0..track.sizes.len() {
+            let sample = read_sample(&mut source, track, index)?;
+            let duration = track.sample_durations.get(index).copied().unwrap_or(0) as u64;
+            let end_ms = at_ms + duration * 1000 / u64::from(track.timescale.max(1));
+            let records = tx3g_sample_text(&sample)?;
+            let text = records
+                .iter()
+                .filter(|record| !record.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                cues.push(Cue {
+                    start_ms: at_ms,
+                    end_ms,
+                    text,
+                });
+            }
+            at_ms = end_ms;
+        }
+        reports.push(TextTrackReport {
+            language: String::from_utf8_lossy(&track.language).to_string(),
+            name: track.name.clone(),
+            cues,
+        });
+    }
+    Ok(reports)
+}
+
+/// Run one subtitle or chapter operation.
+///
+/// The actions are:
+/// * `attach` — copy a media file into a new file that carries the given
+///   subtitle tracks and chapter markers;
+/// * `read` — report the subtitle tracks a media file carries.
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    use serde_json::{json, Value};
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("attach");
+    match action {
+        "attach" => {
+            let source = input
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or("The subtitle and chapter attach needs the media file to read")?;
+            let target = input
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("The subtitle and chapter attach needs the file to write")?;
+            let mut subtitles = Vec::new();
+            for entry in input
+                .get("subtitles")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let path = entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("A subtitle track needs the file that holds it")?;
+                let language = entry
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("und");
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("Cannot read the subtitle file {path}: {e}"))?;
+                subtitles.push(SubtitleTrack {
+                    language: language_code(language)?,
+                    name,
+                    cues: parse_subtitle_text(&text)?,
+                });
+            }
+            let mut chapters = Vec::new();
+            for entry in input
+                .get("chapters")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                chapters.push(ChapterMarker {
+                    start_ms: entry
+                        .get("start_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or("A chapter needs the time it starts at")?,
+                    title: entry
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .ok_or("A chapter needs its label")?
+                        .to_string(),
+                });
+            }
+            let report = attach(Path::new(source), Path::new(target), &subtitles, &chapters)?;
+            Ok(json!({
+                "output": report.output,
+                "video_tracks": report.video_tracks,
+                "audio_tracks": report.audio_tracks,
+                "subtitle_tracks": report.subtitle_tracks,
+                "languages": report.languages,
+                "cues": report.cues,
+                "chapters": report.chapters,
+                "duration_ms": report.duration_ms,
+            }))
+        }
+        "read" => {
+            let source = input
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or("The subtitle and chapter read needs the media file to read")?;
+            let tracks = read_text_tracks(Path::new(source))?;
+            let tracks: Vec<serde_json::Value> = tracks
+                .iter()
+                .map(|track| {
+                    json!({
+                        "language": track.language,
+                        "name": track.name,
+                        "cues": track.cues.iter().map(|cue| json!({
+                            "start_ms": cue.start_ms,
+                            "end_ms": cue.end_ms,
+                            "text": cue.text,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "tracks": tracks }))
+        }
+        other => Err(format!("Unknown subtitle and chapter action: {other}")),
+    }
+}
+
+/// The ISO 639-2 three-letter code of a language.
+fn language_code(text: &str) -> R<[u8; 3]> {
+    let bytes = text.trim().as_bytes();
+    if bytes.len() != 3 || !bytes.iter().all(u8::is_ascii_alphabetic) {
+        return Err(format!("The language code {text} is not three letters"));
+    }
+    Ok([
+        bytes[0].to_ascii_lowercase(),
+        bytes[1].to_ascii_lowercase(),
+        bytes[2].to_ascii_lowercase(),
+    ])
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,13 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
+pub mod media_pipeline;
+pub mod subtitles_chapters;
+pub mod overrides;
+pub mod detail;
+pub mod restoration;
+pub mod grain_dither;
+pub mod disc;
+pub mod disc_optical;
+pub mod bdmv_reader;
 pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;

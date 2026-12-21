@@ -2840,7 +2840,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
 fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
-    for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
+    for field in ["source", "source_path", "output", "second", "program", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
         if values.contains_key(field) {
             return Err(format!(
                 "Provide {field} with the operation, not as a saved default"
@@ -3029,6 +3029,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "subtitles_chapters" => subtitles_chapters::operation(&x),
+        "chapter_rescue" => crate::queue::chapter_rescue::operation(&x),
+        "chapter_audio" => crate::planner::chapter_audio_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

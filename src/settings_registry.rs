@@ -2415,6 +2415,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "subtitles_chapters",
+        "Subtitle tracks and chapter markers for a media file (action, source, output, subtitles, chapters)",
+        r#"{}"#,
+    ),
+    (
+        "chapter_rescue",
+        "Chapter times recovered from the navigation data of a disc (source, title)",
+        r#"{}"#,
+    ),
+    (
+        "chapter_audio",
+        "The sound of one chapter taken from the sound of a title (program, output, start_ms, end_ms)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
