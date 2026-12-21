@@ -1152,11 +1152,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
         .map(|off| first_in_idx + 1 + off);
     let boundary = next_key_idx.unwrap_or(clip.packets.len());
 
-    use crate::media_pipeline::{
-        compute::ComputeTopology,
-        h264::{BaselineH264Decoder, DecodedYuvFrame, RealH264Encoder},
-        types::MemoryPolicy,
-    };
+    use crate::media_pipeline::h264::{BaselineH264Decoder, DecodedYuvFrame, RealH264Encoder};
     let mut decoder = BaselineH264Decoder::from_avcc(&gov_config.bytes)?;
     let mut dims: Option<(usize, usize)> = None;
     let mut leading_frames: Vec<(u64, DecodedYuvFrame)> = Vec::new();
@@ -1183,7 +1179,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     let mut encoder = RealH264Encoder::new(width, height, safe_fps, safe_br);
     let encoder_avcc = encoder.avcc_record();
     let stream_copy_tail = encoder_avcc == gov_config.bytes;
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(false);
 
     if !stream_copy_tail {
         for packet in &clip.packets[boundary..] {
@@ -2681,7 +2677,7 @@ impl Studio {
     ) -> R<V> {
         let mut st = self.lock();
         if let Some(raw_mode) = resource_mode {
-            let parsed = crate::memory_budget::ResourceMode::parse(raw_mode)
+            let parsed = crate::memory_budget::ResourceMode::parse_strict(raw_mode)
                 .ok_or_else(|| format!("Unknown memory budget mode {raw_mode}"))?;
             st.replay_resource_mode = Some(parsed);
         }

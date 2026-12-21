@@ -317,6 +317,33 @@ impl Frame {
         Frame { spec, planes }
     }
 
+    /// Fallibly allocate an owned frame of zeroed samples at the spec's
+    /// geometry so allocation exhaustion returns an error instead of aborting.
+    pub fn try_blank(spec: FrameSpec) -> R<Frame> {
+        let mut planes = Vec::with_capacity(spec.planes().len());
+        for layout in spec.planes() {
+            let len = usize::try_from(layout.bytes()).map_err(|_| {
+                format!(
+                    "frame allocation failed: {} bytes exceeds host address space",
+                    layout.bytes()
+                )
+            })?;
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(len).map_err(|_| {
+                format!(
+                    "frame allocation failed: host could not allocate {} bytes",
+                    layout.bytes()
+                )
+            })?;
+            samples.resize(len, 0);
+            planes.push(Plane {
+                layout: *layout,
+                samples,
+            });
+        }
+        Ok(Frame { spec, planes })
+    }
+
     /// A Gray8 frame from its samples.
     pub fn gray8(width: u32, height: u32, samples: Vec<u8>) -> R<Frame> {
         let spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
@@ -1796,7 +1823,7 @@ impl ReferenceExecutor {
             ));
         }
         validate_regions(dispatches, target)?;
-        let mut out = Frame::blank(target.clone());
+        let mut out = Frame::try_blank(target.clone())?;
         let items = work_items(dispatches);
         let workers = self.worker_count(items.len());
         let collected: Vec<Vec<PlaneWork>> = if workers <= 1 || items.len() <= 1 {
@@ -2109,10 +2136,16 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     )?;
     let devices = disc_os_ffi::accel::probe();
     let capabilities = capability_scan(&devices);
+    let dispatch_policy = crate::memory_budget::shared_policy();
     let mut out = serde_json::json!({
         "operation": "accel_kernels",
         "action": action,
         "platform": std::env::consts::OS,
+        "budget": {
+            "mode": dispatch_policy.mode.key(),
+            "system_total_bytes": dispatch_policy.capacity.system_total,
+            "system_ceiling_bytes": dispatch_policy.system_ceiling(),
+        },
         "devices": devices
             .iter()
             .map(|device| serde_json::json!({
@@ -2188,10 +2221,6 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     }
     let source_spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
     let target = FrameSpec::new(FrameFormat::Gray8, target_width, target_height)?;
-    let dispatch_policy = BudgetPolicy::new(
-        crate::memory_budget::ResourceMode::Standard,
-        crate::memory_budget::measure(),
-    );
     let required_bytes = source_spec
         .bytes()
         .checked_add(target.bytes().saturating_mul(2))
@@ -2202,13 +2231,34 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "dispatch requires {required_bytes} bytes, exceeding the {system_ceiling}-byte memory ceiling"
         ));
     }
-    let source_samples = (0..u64::from(width) * u64::from(height))
-        .map(|index| {
-            let x = index % u64::from(width);
-            let y = index / u64::from(width);
-            ((x * 3 + y * 5) % 256) as u8
-        })
-        .collect();
+    let required_len = usize::try_from(required_bytes).map_err(|_| {
+        format!("dispatch allocation failed: {required_bytes} bytes exceeds host address space")
+    })?;
+    let mut working_set_probe = Vec::<u8>::new();
+    working_set_probe.try_reserve_exact(required_len).map_err(|_| {
+        format!(
+            "dispatch allocation failed: host could not allocate {required_bytes} bytes for {width}x{height} -> {target_width}x{target_height} working set"
+        )
+    })?;
+    drop(working_set_probe);
+    let source_len = usize::try_from(source_spec.bytes()).map_err(|_| {
+        format!(
+            "dispatch source allocation failed: {} bytes exceeds host address space",
+            source_spec.bytes()
+        )
+    })?;
+    let mut source_samples = Vec::new();
+    source_samples.try_reserve_exact(source_len).map_err(|_| {
+        format!(
+            "dispatch source allocation failed: host could not allocate {} bytes",
+            source_spec.bytes()
+        )
+    })?;
+    for index in 0..u64::from(width) * u64::from(height) {
+        let x = index % u64::from(width);
+        let y = index / u64::from(width);
+        source_samples.push(((x * 3 + y * 5) % 256) as u8);
+    }
     let source = Frame::gray8(width, height, source_samples)?;
     let dispatches = TileRect::grid(target_width, target_height, tile)
         .iter()
@@ -3434,5 +3484,36 @@ mod tests {
             assert!(region.x + region.width <= 12);
             assert!(region.y + region.height <= 7);
         }
+    }
+
+    #[test]
+    fn frame_ring_follows_three_mode_policy_and_try_blank_recovers_on_oom() {
+        let capacity = MemoryCapacity::new(32 << 30, 28 << 30, 0, 0, false);
+        let std_policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let perf_policy = BudgetPolicy::new(ResourceMode::Performance, capacity);
+        let yolo_policy = BudgetPolicy::new(ResourceMode::Yolo, capacity);
+        // 16384 x 16384 Rgba8 = 1 GiB per slot.
+        // 20 slots = 20 GiB: exceeds Standard (16 GiB), fits Performance (30 GiB) and YOLO (unbounded).
+        assert!(matches!(
+            FrameRing::new(&std_policy, FrameFormat::Rgba8, 16_384, 16_384, 20),
+            Err(RingError::OverBudget { .. })
+        ));
+        let perf_ring = FrameRing::new(&perf_policy, FrameFormat::Rgba8, 16_384, 16_384, 20)
+            .expect("Performance admits 20 GiB ring on 32 GiB host");
+        assert_eq!(perf_ring.budget().ceiling, 30 << 30);
+
+        // 40 slots = 40 GiB: exceeds Performance (30 GiB), admitted by YOLO (unbounded ceiling).
+        assert!(matches!(
+            FrameRing::new(&perf_policy, FrameFormat::Rgba8, 16_384, 16_384, 40),
+            Err(RingError::OverBudget { .. })
+        ));
+        let yolo_ring = FrameRing::new(&yolo_policy, FrameFormat::Rgba8, 16_384, 16_384, 40)
+            .expect("YOLO lifts software ring ceiling");
+        assert_eq!(yolo_ring.budget().ceiling, crate::memory_budget::UNBOUNDED_CEILING);
+
+        // Truthful allocation-failure recovery: an impossibly large frame returns Err without aborting.
+        let impossible = FrameSpec::new(FrameFormat::Gray8, 1_000_000, 1_000_000).unwrap();
+        let err = Frame::try_blank(impossible).unwrap_err();
+        assert!(err.contains("allocation failed"), "{err}");
     }
 }

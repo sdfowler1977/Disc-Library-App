@@ -16,6 +16,15 @@
 use crate::disc::R;
 use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
 use crate::media_pipeline::types::MemoryPolicy;
+
+fn active_topology() -> ComputeTopology {
+    let policy = match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    };
+    ComputeTopology::discover(policy, false)
+}
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
@@ -536,7 +545,7 @@ pub struct LoudnessReport {
 pub fn measure(track: &Soundtrack) -> LoudnessReport {
     let layout = track.layout();
     let channels: Vec<usize> = (0..track.channels).collect();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology();
     let (traces, _) = parallel_map(&topology, "audio-measure", &channels, |&index| {
         measure_channel(&track.samples, track.channels, index, track.sample_rate)
     });
@@ -1064,7 +1073,7 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
     }
     let ceiling = 10f64.powf(request.peak_ceiling / 20.0);
     let channels: Vec<usize> = (0..track.channels).collect();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology();
     let (limited, _) = parallel_map(&topology, "audio-limit", &channels, |&index| {
         limit_channel(track, index, track.sample_rate, linear, ceiling)
     });
@@ -1152,7 +1161,7 @@ fn one_pole(time_ms: f64, rate: f64) -> f64 {
 /// Clean one soundtrack up, channel by channel.
 fn clean_up(track: &Soundtrack, settings: &SpeechCleanup) -> Soundtrack {
     let channels: Vec<usize> = (0..track.channels).collect();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology();
     let (cleaned, _) = parallel_map(&topology, "audio-clean", &channels, |&index| {
         clean_channel(&track.channel(index), track.sample_rate, settings)
     });

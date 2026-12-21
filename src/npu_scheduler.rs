@@ -1802,15 +1802,12 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         Some(other) => return Err(format!("Unknown accelerator {other:?}")),
     };
     let (tile, halo) = scheduler_geometry(saved.1, saved.2, width, height)?;
-    let policy = BudgetPolicy::new(
-        crate::memory_budget::ResourceMode::Standard,
-        crate::memory_budget::measure(),
-    );
+    let policy = crate::memory_budget::shared_policy();
     let system_ceiling = policy.system_ceiling();
     let report = disc_os_ffi::compute::probe();
     let signal = disc_os_ffi::signal::probe();
     let accelerators = disc_os_ffi::accel::accelerators();
-    let capacity = crate::memory_budget::measure();
+    let capacity = policy.capacity;
     let mut out = serde_json::json!({
         "operation": "workload_scheduler",
         "action": action,
@@ -1863,7 +1860,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "format": ElementFormat::Float16.label(),
         },
         "budget": {
-            "mode": "standard",
+            "mode": policy.mode.key(),
             "system_total_bytes": capacity.system_total,
             "system_available_bytes": capacity.system_available,
             "system_ceiling_bytes": system_ceiling,
@@ -3484,5 +3481,69 @@ mod tests {
             }
         }
         assert!(!product.contains("extern crate"));
+    }
+
+    #[test]
+    fn scheduler_respects_standard_performance_and_yolo_policies() {
+        let host = MemoryCapacity::new(128 << 30, 120 << 30, 0, 0, false);
+        let tile = TileShape::new(256, 256).unwrap();
+
+        // ~90.5 GiB per-sample workload (3 x 90000 x 90000 FP16 input+output = 97.2 GB):
+        // refused by Standard (64 GiB), admitted by Performance (126 GiB) and YOLO (unbounded).
+        let mid_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 90_000, 90_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let mid_req = ComputeRequest {
+            id: 1,
+            input: mid_spec.clone(),
+            output: mid_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        // 480 GB per-sample workload (3 x 200000 x 200000 FP16 input+output):
+        // refused by Standard and Performance, admitted by YOLO.
+        let huge_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 200_000, 200_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let huge_req = ComputeRequest {
+            id: 2,
+            input: huge_spec.clone(),
+            output: huge_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        let std_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Standard, host)),
+            tile,
+            4,
+        );
+        assert!(std_sched.plan(&mid_req).is_err(), "Standard 50% ceiling must refuse mid workload");
+        let std_huge = std_sched.plan(&huge_req).unwrap_err().to_string();
+        assert!(std_huge.contains("over budget"), "{std_huge}");
+
+        let perf_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Performance, host)),
+            tile,
+            4,
+        );
+        let perf_mid = perf_sched.plan(&mid_req).expect("Performance must admit mid workload");
+        assert_eq!(perf_mid.engine, Engine::Cpu);
+        assert!(perf_sched.plan(&huge_req).is_err(), "Performance ceiling must still refuse 480 GB workload");
+
+        let yolo_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Yolo, host)),
+            tile,
+            4,
+        );
+        let yolo_mid = yolo_sched.plan(&mid_req).expect("YOLO must admit mid workload");
+        assert_eq!(yolo_mid.engine, Engine::Cpu);
+        let yolo_huge = yolo_sched.plan(&huge_req).expect("YOLO must admit 200000x200000 workload");
+        assert_eq!(yolo_huge.engine, Engine::Cpu);
+        assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
+        assert!(yolo_huge.total_dispatches > 0);
     }
 }

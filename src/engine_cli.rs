@@ -925,7 +925,7 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
                 .get(i + 1)
                 .filter(|v| !v.starts_with("--"))
                 .ok_or("Missing --memory-budget-mode value (expected standard, performance, or yolo)")?;
-            let mode = crate::memory_budget::ResourceMode::parse(value)
+            let mode = crate::memory_budget::ResourceMode::parse_strict(value)
                 .ok_or_else(|| format!("Unknown memory budget mode {value}"))?;
             record("--memory-budget-mode", mode)?;
             i += 2;
@@ -933,7 +933,7 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
             if value.trim().is_empty() {
                 return Err("Missing --memory-budget-mode value (expected standard, performance, or yolo)".into());
             }
-            let mode = crate::memory_budget::ResourceMode::parse(value)
+            let mode = crate::memory_budget::ResourceMode::parse_strict(value)
                 .ok_or_else(|| format!("Unknown memory budget mode {value}"))?;
             record("--memory-budget-mode", mode)?;
             i += 1;
@@ -1670,7 +1670,7 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
 /// The resource mode a request names, over the mode in force.
 fn budget_mode(input: &Value) -> R<crate::memory_budget::ResourceMode> {
     match input.get("mode") {
-        Some(Value::String(mode)) => crate::memory_budget::ResourceMode::parse(mode)
+        Some(Value::String(mode)) => crate::memory_budget::ResourceMode::parse_strict(mode)
             .ok_or_else(|| format!("Unknown memory budget mode {mode}")),
         Some(_) => Err("The memory budget mode must be text".into()),
         None => Ok(crate::memory_budget::shared_config().mode),
@@ -4795,6 +4795,7 @@ fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
+    sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
@@ -5159,9 +5160,17 @@ pub fn settings_command(args: &[String]) -> R<String> {
 /// `settings.set` requests through the exact same validation, live compute
 /// device discovery, and dual-store persistence as CLI `--settings-*`.
 pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
-    use crate::settings_registry::{SettingValue, SettingsRegistry};
+    use crate::settings_registry::{SettingValue, SettingsRegistry, ValueType};
     let raw = match method {
-        "settings.describe" => settings_command(&["--settings-describe".to_owned()])?,
+        "settings.describe" => {
+            let map = params
+                .as_object()
+                .ok_or("settings.describe expects a JSON object")?;
+            if let Some(unknown) = map.keys().next() {
+                return Err(format!("Unknown settings.describe field {unknown:?}"));
+            }
+            settings_command(&["--settings-describe".to_owned()])?
+        }
         "settings.get" => {
             let key = params
                 .get("key")
@@ -5179,8 +5188,15 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
             let descriptor = probe
                 .descriptor(key)
                 .ok_or_else(|| format!("unknown setting: {key}"))?;
-            let typed = SettingValue::from_json(json_value, descriptor.kind)
-                .map_err(|e| e.to_string())?;
+            let typed = SettingValue::from_json(json_value, descriptor.kind).map_err(|_| {
+                let expected = match descriptor.kind {
+                    ValueType::Bool => "a boolean",
+                    ValueType::Int => "an integer",
+                    ValueType::Float => "a number",
+                    ValueType::Text => "text",
+                };
+                format!("Setting '{key}' expects {expected}")
+            })?;
             let text = match typed {
                 SettingValue::Bool(v) => v.to_string(),
                 SettingValue::Int(v) => v.to_string(),

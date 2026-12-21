@@ -1501,10 +1501,7 @@ impl EncodedStreamSink {
         Self {
             inner,
             encoder: crate::media_pipeline::h264::RealH264Encoder::new(width, height, fps, safe_br),
-            topology: crate::media_pipeline::compute::ComputeTopology::discover(
-                crate::media_pipeline::types::MemoryPolicy::Standard,
-                false,
-            ),
+            topology: crate::media_pipeline::active_topology(false),
             width,
             height,
             fps: fps.max(1),

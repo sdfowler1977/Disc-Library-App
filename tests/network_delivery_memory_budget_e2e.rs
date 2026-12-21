@@ -1802,6 +1802,51 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
     }));
     assert!(bad_get.get("error").is_some(), "settings.get must reject unknown fields: {bad_get}");
 
+    // Dotted settings.describe accepts {} and rejects unknown fields with -32602.
+    let described = server.rpc("settings.describe", json!({}));
+    assert!(described.is_array(), "settings.describe returns descriptor array: {described}");
+    let (http_desc, bad_desc) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "settings.describe",
+        "params": { "bogus": 1 },
+    }));
+    assert_eq!(http_desc, 200);
+    assert_eq!(bad_desc["error"]["code"], json!(-32602), "settings.describe must reject unknown fields: {bad_desc}");
+
+    // Dotted settings.set wrong type gives a clear type error message (not document parse wording).
+    let (_, bad_type_set) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "settings.set",
+        "params": { "key": "memory_budget.mode", "value": 5 },
+    }));
+    let bad_type_msg = bad_type_set["error"]["message"].as_str().unwrap_or("");
+    assert!(bad_type_msg.contains("expects text"), "{bad_type_set}");
+
+    // Consistent canonical lowercase mode handling across all surfaces: uppercase "YOLO" is rejected everywhere.
+    let _ = server.fails("settings_set", json!({ "key": "memory_budget.mode", "value": "YOLO" }));
+    let (_, bad_case_set) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "settings.set",
+        "params": { "key": "memory_budget.mode", "value": "YOLO" },
+    }));
+    assert!(bad_case_set.get("error").is_some(), "settings.set must reject uppercase YOLO: {bad_case_set}");
+    let _ = server.fails("memory_budget", json!({ "action": "configure", "mode": "YOLO" }));
+    let _ = server.fails("memory_budget", json!({ "action": "policy", "mode": "YOLO" }));
+    let _ = server.fails(
+        "replay_save",
+        json!({
+            "duration_seconds": 1,
+            "name": "bad-case",
+            "source_wav": wav.display().to_string(),
+            "resource_mode": "YOLO",
+        }),
+    );
+    let _ = cli_fails(&data, &["--memory-budget-mode", "YOLO", "--memory-budget-status"], &[]);
+    let _ = cli_fails(&data, &["--memory-budget", r#"{"action":"configure","mode":"YOLO"}"#], &[]);
+
     for bad_budget in [
         json!({ "action": "configure", "mode": "warp" }),
         json!({ "action": "configure", "mode": 123 }),
@@ -1877,4 +1922,340 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
         let computed = format!("sha256:{}", sha256_hex(canonical.as_bytes()));
         assert_eq!(declared, computed, "{rel} content_digest mismatch");
     }
+}
+
+#[test]
+fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
+    let scratch = Scratch::new("scheduler-kernels-three-modes");
+    let data = scratch.data();
+    seed_settings(&data, None);
+
+    // Measure host Standard and Performance ceilings from --memory-budget-status.
+    let std_budget = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(std_budget["mode"], json!("Standard"));
+    let total_bytes = std_budget["measured"]["system_total"].as_u64().unwrap();
+    let std_ceiling = std_budget["system_ceiling"].as_u64().unwrap();
+    assert_eq!(std_ceiling, total_bytes / 2);
+
+    settings_set(&data, "memory_budget.mode=performance");
+    let perf_budget = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(perf_budget["mode"], json!("Performance"));
+    let perf_ceiling = perf_budget["system_ceiling"].as_u64().unwrap();
+    assert!(perf_ceiling > std_ceiling, "perf={perf_ceiling} std={std_ceiling}");
+
+    // 1. workload_scheduler across all 3 saved modes + --yolo override.
+    settings_set(&data, "memory_budget.mode=standard");
+    let ws_std = cli_ok(&data, &["--workload-scheduler", "{}"], &[]);
+    assert_eq!(ws_std["budget"]["mode"], json!("standard"));
+    assert_eq!(ws_std["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+
+    // Standard refuses 200000x200000 (480 GB per sample) as CPU (over budget).
+    let ws_std_huge_err = cli_fails(
+        &data,
+        &[
+            "--workload-scheduler",
+            r#"{"action":"schedule","width":200000,"height":200000}"#,
+        ],
+        &[],
+    );
+    assert!(
+        ws_std_huge_err.contains("over budget"),
+        "Standard must refuse 200000x200000 workload_scheduler: {ws_std_huge_err}"
+    );
+
+    // Compute a square FP16 3-channel workload whose per-sample footprint
+    // (2 * 3 * w * w * 2 = 12 * w^2 bytes) sits strictly between Standard's
+    // 50% ceiling and Performance's elevated ceiling.
+    let target_mid_bytes = std_ceiling + (perf_ceiling - std_ceiling) / 2;
+    let mid_side = (((target_mid_bytes as f64) / 12.0).sqrt() as u64).max(16);
+    let mid_payload = json!({
+        "action": "schedule",
+        "width": mid_side,
+        "height": mid_side,
+        "channels": 3,
+    })
+    .to_string();
+    let ws_std_mid_err = cli_fails(&data, &["--workload-scheduler", &mid_payload], &[]);
+    assert!(ws_std_mid_err.contains("over budget"), "{ws_std_mid_err}");
+
+    // Saved Performance: exposes mode="performance" and perf_ceiling, admits mid workload,
+    // still refuses 200000x200000 (480 GB > perf_ceiling on typical hosts; if host RAM > 500 GB skip huge refusal).
+    settings_set(&data, "memory_budget.mode=performance");
+    let ws_perf = cli_ok(&data, &["--workload-scheduler", "{}"], &[]);
+    assert_eq!(ws_perf["budget"]["mode"], json!("performance"));
+    assert_eq!(ws_perf["budget"]["system_ceiling_bytes"], json!(perf_ceiling));
+    let ws_perf_mid = cli_ok(&data, &["--workload-scheduler", &mid_payload], &[]);
+    assert_eq!(ws_perf_mid["selected"], json!("CPU"));
+    assert_eq!(ws_perf_mid["schedule"]["budget_bytes"], json!(perf_ceiling));
+    if 480_000_000_000u64 > perf_ceiling {
+        let ws_perf_huge_err = cli_fails(
+            &data,
+            &[
+                "--workload-scheduler",
+                r#"{"action":"schedule","width":200000,"height":200000}"#,
+            ],
+            &[],
+        );
+        assert!(ws_perf_huge_err.contains("over budget"), "{ws_perf_huge_err}");
+    }
+
+    // Saved YOLO: exposes mode="yolo" and u64::MAX, and schedules 200000x200000 cleanly.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let ws_yolo = cli_ok(&data, &["--workload-scheduler", "{}"], &[]);
+    assert_eq!(ws_yolo["budget"]["mode"], json!("yolo"));
+    assert_eq!(ws_yolo["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+    let ws_yolo_huge = cli_ok(
+        &data,
+        &[
+            "--workload-scheduler",
+            r#"{"action":"schedule","width":200000,"height":200000}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ws_yolo_huge["budget"]["mode"], json!("yolo"));
+    assert_eq!(ws_yolo_huge["selected"], json!("CPU"));
+    assert_eq!(ws_yolo_huge["schedule"]["budget_bytes"], json!(u64::MAX));
+    assert!(ws_yolo_huge["schedule"]["total_dispatches"].as_u64().unwrap() > 0);
+
+    // --yolo CLI flag overrides saved Standard without rewriting studio.json.
+    settings_set(&data, "memory_budget.mode=standard");
+    let ws_flag_yolo = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--workload-scheduler",
+            r#"{"action":"schedule","width":200000,"height":200000}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ws_flag_yolo["budget"]["mode"], json!("yolo"));
+    assert_eq!(ws_flag_yolo["selected"], json!("CPU"));
+    assert_eq!(ws_flag_yolo["schedule"]["budget_bytes"], json!(u64::MAX));
+    assert_eq!(
+        cli_ok(&data, &["--workload-scheduler", "{}"], &[])["budget"]["mode"],
+        json!("standard")
+    );
+
+    // 2. accel_kernels across all 3 saved modes + --yolo override.
+    //    Scan exposes active mode and ceiling in all three modes.
+    let ak_std_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
+    assert_eq!(ak_std_scan["budget"]["mode"], json!("standard"));
+    assert_eq!(ak_std_scan["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+
+    // Standard refuses 200000x200000 (360 GB working set) at Standard's 50% ceiling.
+    let ak_std_huge_err = cli_fails(
+        &data,
+        &[
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":200000,"height":200000}"#,
+        ],
+        &[],
+    );
+    assert!(
+        ak_std_huge_err.contains(&format!("exceeding the {std_ceiling}-byte memory ceiling")),
+        "Standard must refuse at {std_ceiling}-byte ceiling: {ak_std_huge_err}"
+    );
+
+    // Performance exposes mode="performance" and refuses 200000x200000 at perf_ceiling (NOT std_ceiling).
+    settings_set(&data, "memory_budget.mode=performance");
+    let ak_perf_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
+    assert_eq!(ak_perf_scan["budget"]["mode"], json!("performance"));
+    assert_eq!(ak_perf_scan["budget"]["system_ceiling_bytes"], json!(perf_ceiling));
+    if 360_000_000_000u64 > perf_ceiling {
+        let ak_perf_huge_err = cli_fails(
+            &data,
+            &[
+                "--accel-kernels",
+                r#"{"action":"dispatch","width":200000,"height":200000}"#,
+            ],
+            &[],
+        );
+        assert!(
+            ak_perf_huge_err.contains(&format!("exceeding the {perf_ceiling}-byte memory ceiling")),
+            "Performance must enforce {perf_ceiling}-byte ceiling (not Standard): {ak_perf_huge_err}"
+        );
+        assert!(
+            !ak_perf_huge_err.contains(&std_ceiling.to_string()),
+            "Performance must not report Standard ceiling: {ak_perf_huge_err}"
+        );
+    }
+
+    // YOLO lifts the software ceiling completely:
+    // (a) scan reports mode="yolo" and u64::MAX.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let ak_yolo_scan = cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[]);
+    assert_eq!(ak_yolo_scan["budget"]["mode"], json!("yolo"));
+    assert_eq!(ak_yolo_scan["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+
+    // (b) 200000x200000 (360 GB) is NEVER refused by the 50% Standard ceiling or any
+    //     software memory ceiling; on a host with < 360 GB RAM it recovers cleanly via
+    //     fallible allocation (zero abort/crash).
+    let ak_yolo_huge = run_cli(
+        &data,
+        &[
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":200000,"height":200000}"#,
+        ],
+        &[],
+    );
+    let ak_yolo_huge_text = combined(&ak_yolo_huge);
+    assert!(
+        !ak_yolo_huge_text.contains("memory ceiling")
+            && !ak_yolo_huge_text.contains(&std_ceiling.to_string()),
+        "YOLO must never refuse accel_kernels on the Standard ceiling: {ak_yolo_huge_text}"
+    );
+    if !ak_yolo_huge.status.success() {
+        assert!(
+            ak_yolo_huge_text.contains("allocation failed"),
+            "host exhaustion must report truthful allocation failure: {ak_yolo_huge_text}"
+        );
+    }
+
+    // (c) With a configured 1 MB ceiling, a real 512x512 dispatch (2,359,296 bytes working set)
+    //     is refused in Standard and Performance, and SUCCEEDS deterministically in saved YOLO and --yolo.
+    settings_set(&data, "memory_budget.ceiling_bytes=1000000");
+    settings_set(&data, "memory_budget.mode=standard");
+    let ak_capped_std = cli_fails(
+        &data,
+        &[
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":512,"height":512}"#,
+        ],
+        &[],
+    );
+    assert!(
+        ak_capped_std.contains("exceeding the 1000000-byte memory ceiling"),
+        "{ak_capped_std}"
+    );
+    settings_set(&data, "memory_budget.mode=performance");
+    let ak_capped_perf = cli_fails(
+        &data,
+        &[
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":512,"height":512}"#,
+        ],
+        &[],
+    );
+    assert!(
+        ak_capped_perf.contains("exceeding the 1000000-byte memory ceiling"),
+        "{ak_capped_perf}"
+    );
+
+    settings_set(&data, "memory_budget.mode=yolo");
+    let ak_yolo_real = cli_ok(
+        &data,
+        &[
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":512,"height":512}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ak_yolo_real["budget"]["mode"], json!("yolo"));
+    assert_eq!(ak_yolo_real["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+    assert_eq!(ak_yolo_real["receipt"]["deterministic"], json!(true));
+
+    // --yolo CLI flag over saved Standard + configured 1 MB ceiling also succeeds.
+    settings_set(&data, "memory_budget.mode=standard");
+    let ak_flag_real = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--accel-kernels",
+            r#"{"action":"dispatch","width":512,"height":512}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ak_flag_real["budget"]["mode"], json!("yolo"));
+    assert_eq!(ak_flag_real["receipt"]["deterministic"], json!(true));
+
+    // 3. Walk EVERY budget consumer under YOLO and verify --serve parity + Standard restoration.
+    settings_set(&data, "memory_budget.ceiling_bytes=0");
+    settings_set(&data, "memory_budget.mode=yolo");
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+
+    // Consumer A: memory_budget status & ledger
+    let mb_yolo = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(mb_yolo["mode"], json!("YOLO"));
+    assert_eq!(mb_yolo["system_ceiling"], json!(u64::MAX));
+    assert_eq!(mb_yolo["effective_reserve_bytes"], json!(0));
+    assert_eq!(mb_yolo["runtime"]["parallel_encodes"], json!(host_cores));
+    assert_eq!(mb_yolo["runtime"]["replay_ring_bytes"], json!(u64::MAX));
+    assert_eq!(mb_yolo["runtime"]["io_chunk_bytes"], json!(16 * 1024 * 1024));
+    assert_eq!(mb_yolo["runtime"]["software_caps_lifted"], json!(true));
+
+    // Consumer B: batch_queue
+    let bq_yolo = cli_ok(&data, &["--batch-queue-status"], &[]);
+    assert_eq!(bq_yolo["budget"]["ceiling_bytes"], json!(u64::MAX));
+
+    // Consumer C: network_delivery (2.3 MiB payload -> 1 chunk of 16 MiB in YOLO)
+    let delivery_src = scratch.path().join("walk-payload.bin");
+    let delivery_dest = scratch.path().join("walk-dest");
+    fs::create_dir_all(&delivery_dest).unwrap();
+    let payload_bytes = source_bytes(2_300_000);
+    fs::write(&delivery_src, &payload_bytes).unwrap();
+    let delivered = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            delivery_src.to_str().unwrap(),
+            delivery_dest.to_str().unwrap(),
+            "walk-yolo.bin",
+        ],
+        &[],
+    );
+    assert_eq!(delivered["chunks"], json!(1));
+    assert_eq!(delivered["digest"], json!(sha256_hex(&payload_bytes)));
+
+    // Consumers D/E/F/G over live --serve: workload_scheduler, accel_kernels, studio_status replay ring, memory_budget
+    let server = Server::start(&data);
+    server.handshake();
+    let rpc_ws = server.call(
+        "workload_scheduler",
+        json!({ "action": "schedule", "width": 200000, "height": 200000 }),
+    );
+    assert_eq!(rpc_ws["budget"]["mode"], json!("yolo"));
+    assert_eq!(rpc_ws["selected"], json!("CPU"));
+    assert_eq!(rpc_ws["schedule"]["budget_bytes"], json!(u64::MAX));
+
+    let rpc_ak = server.call("accel_kernels", json!({ "action": "scan" }));
+    assert_eq!(rpc_ak["budget"]["mode"], json!("yolo"));
+    assert_eq!(rpc_ak["budget"]["system_ceiling_bytes"], json!(u64::MAX));
+
+    let rpc_studio = server.call("studio_status", json!({}));
+    assert_eq!(rpc_studio["replay"]["resource_mode"], json!("YOLO"));
+
+    // Restore Standard via RPC and verify EVERY consumer immediately drops back to the 50% Standard ceiling.
+    server.call(
+        "settings_set",
+        json!({ "key": "memory_budget.mode", "value": "standard" }),
+    );
+    let rpc_ws_std = server.call("workload_scheduler", json!({ "action": "status" }));
+    assert_eq!(rpc_ws_std["budget"]["mode"], json!("standard"));
+    assert_eq!(rpc_ws_std["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+
+    let rpc_ak_std = server.call("accel_kernels", json!({ "action": "scan" }));
+    assert_eq!(rpc_ak_std["budget"]["mode"], json!("standard"));
+    assert_eq!(rpc_ak_std["budget"]["system_ceiling_bytes"], json!(std_ceiling));
+
+    let rpc_mb_std = server.call("memory_budget", json!({ "action": "status" }));
+    assert_eq!(rpc_mb_std["mode"], json!("Standard"));
+    assert_eq!(rpc_mb_std["system_ceiling"], json!(std_ceiling));
+
+    drop(server);
+
+    // Fresh CLI process confirms Standard restoration across all consumers.
+    assert_eq!(
+        cli_ok(&data, &["--memory-budget-status"], &[])["system_ceiling"],
+        json!(std_ceiling)
+    );
+    assert_eq!(
+        cli_ok(&data, &["--workload-scheduler", "{}"], &[])["budget"]["system_ceiling_bytes"],
+        json!(std_ceiling)
+    );
+    assert_eq!(
+        cli_ok(&data, &["--accel-kernels", r#"{"action":"scan"}"#], &[])["budget"]["system_ceiling_bytes"],
+        json!(std_ceiling)
+    );
 }

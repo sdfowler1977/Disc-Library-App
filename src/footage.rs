@@ -14,6 +14,15 @@ use crate::media_pipeline::{
 use std::path::Path;
 use crate::media_pipeline::transport;
 
+fn active_topology() -> ComputeTopology {
+    let policy = match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+    };
+    ComputeTopology::discover(policy, false)
+}
+
 #[derive(Debug, Clone)]
 pub struct Clip {
     pub width: usize,
@@ -758,7 +767,7 @@ pub(crate) fn write_with_audio(
     let fps = (u64::from(clip.fps.0) + u64::from(clip.fps.1) / 2) / u64::from(clip.fps.1);
     let fps = u32::try_from(fps.max(1)).map_err(|_| "Picture rate exceeds encoder range")?;
     let mut encoder = RealH264Encoder::new(clip.width, clip.height, fps, bitrate_kbps);
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = active_topology();
     let mut writer =
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
@@ -928,7 +937,7 @@ impl MovieSink {
         Ok(Self {
             writer,
             encoder,
-            topology: ComputeTopology::discover(MemoryPolicy::Standard, false),
+            topology: active_topology(),
             width,
             height,
             fps,
