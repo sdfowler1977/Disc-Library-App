@@ -20,11 +20,13 @@ use crate::disc::R;
 
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
+    sync_memory_budget_settings()?;
     crate::frame_bench::cli(args)
 }
 
 /// Process a complete PPM frame through the selected compute route.
 pub fn accelerator_bench(args: &[String]) -> R<String> {
+    sync_memory_budget_settings()?;
     crate::frame_bench::cli(args)
 }
 use crate::drive_health::{
@@ -337,7 +339,11 @@ pub fn verify_network_target(a: &[String]) -> R<String> {
         return Err(usage.into());
     }
     let report = crate::network_delivery::verify_target(Path::new(root))?;
-    Ok(target_report_json(&report).to_string())
+    let body = target_report_json(&report).to_string();
+    if report.failed > 0 {
+        return Err(body);
+    }
+    Ok(body)
 }
 
 /// The report of one target verification as the CLI reports it.
@@ -469,7 +475,11 @@ fn network_delivery_operation(input: &Value) -> R<Value> {
                 .and_then(Value::as_str)
                 .ok_or("The verification names no target folder")?;
             let report = crate::network_delivery::verify_target(Path::new(target))?;
-            Ok(target_report_json(&report))
+            let body = target_report_json(&report);
+            if report.failed > 0 {
+                return Err(body.to_string());
+            }
+            Ok(body)
         }
         "recover" => {
             let target = input
@@ -526,15 +536,85 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
+/// Validate that every key in an explicit `network_delivery` or
+/// `memory_budget` request belongs to the chosen action.
+fn validate_strict_operation_fields(
+    name: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> R<()> {
+    match name {
+        "network_delivery" => {
+            let action = match fields.get("action") {
+                None => "deliver",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The network delivery action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "deliver" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "file_name",
+                    "chunk_bytes",
+                    "max_attempts",
+                    "retry_backoff_ms",
+                    "reserve_bytes",
+                ],
+                "verify" => &["action", "output"],
+                "recover" => &[
+                    "action",
+                    "output",
+                    "chunk_bytes",
+                    "max_attempts",
+                    "retry_backoff_ms",
+                    "reserve_bytes",
+                ],
+                other => return Err(format!("Unknown network delivery action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown network_delivery field {key:?}"));
+                }
+            }
+        }
+        "memory_budget" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The memory budget action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "configure" => &["action", "mode", "ceiling_bytes", "reserve_bytes"],
+                "policy" => &["action", "mode"],
+                "reserve" => &["action", "reserve_bytes"],
+                "ceiling" => &["action", "ceiling_bytes"],
+                "load" => &["action", "name", "system_bytes", "accelerator_bytes"],
+                "unload" | "touch" => &["action", "name"],
+                other => return Err(format!("Unknown memory budget action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown memory_budget field {key:?}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
-fn sync_memory_budget_settings() -> R<()> {
+pub(crate) fn sync_memory_budget_settings() -> R<()> {
     use crate::settings_registry::{parse_text_value, Origin};
     static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let settings = runtime_settings()?;
-    let mut signature = String::new();
+    let mut entries_sig = String::new();
     let mut mode = None;
     let mut ceiling = None;
     let mut reserve = None;
@@ -554,7 +634,7 @@ fn sync_memory_budget_settings() -> R<()> {
                     .rule
                     .check(descriptor.kind, &value)
                     .map_err(|e| format!("{variable}: {e}"))?;
-                signature.push_str(&format!("{key}={variable}={raw};"));
+                entries_sig.push_str(&format!("{key}={variable}={raw};"));
                 Some(value)
             }
             None => {
@@ -564,7 +644,7 @@ fn sync_memory_budget_settings() -> R<()> {
                 if origin == Origin::BuiltInDefault {
                     None
                 } else {
-                    signature.push_str(&format!("{key}={};", saved.to_json()));
+                    entries_sig.push_str(&format!("{key}={};", saved.to_json()));
                     Some(saved)
                 }
             }
@@ -605,16 +685,19 @@ fn sync_memory_budget_settings() -> R<()> {
             }
         }
     }
-    if signature.is_empty() {
-        return Ok(());
-    }
+    let signature = format!("{};{entries_sig}", crate::queue::home().display());
     let mut last = LAST
         .lock()
         .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
     if last.as_deref() == Some(signature.as_str()) {
         return Ok(());
     }
-    let mut config = crate::memory_budget::shared_config();
+    let first_call = last.is_none();
+    *last = Some(signature);
+    if first_call && entries_sig.is_empty() {
+        return Ok(());
+    }
+    let mut config = crate::memory_budget::BudgetConfig::default();
     if let Some(mode) = mode {
         config.mode = mode;
     }
@@ -625,7 +708,6 @@ fn sync_memory_budget_settings() -> R<()> {
         config.reserve = Some(reserve);
     }
     crate::memory_budget::apply_shared_config(config);
-    *last = Some(signature);
     Ok(())
 }
 
@@ -663,10 +745,12 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             Ok(memory_budget_policy_json(&crate::memory_budget::policy_for(mode)))
         }
         "reserve" => {
-            let reserve = input
-                .get("reserve_bytes")
-                .and_then(Value::as_u64)
-                .ok_or("The reservation names no byte count")?;
+            let reserve = match input.get("reserve_bytes") {
+                None => return Err("The reservation names no byte count".into()),
+                Some(value) => value
+                    .as_u64()
+                    .ok_or("The memory reservation must be a whole number of bytes")?,
+            };
             let report = crate::memory_budget::set_shared_reserve(reserve);
             Ok(json!({
                 "mode": report.mode.label(),
@@ -679,6 +763,9 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "ceiling" => {
+            if input.get("ceiling_bytes").is_none() {
+                return Err("The ceiling names no byte count".into());
+            }
             let ceiling = budget_ceiling(input)?;
             let report = crate::memory_budget::set_shared_ceiling(ceiling);
             Ok(json!({
@@ -695,6 +782,8 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             let name = input
                 .get("name")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .ok_or("The load names no module")?;
             let system_bytes = match input.get("system_bytes") {
                 None | Some(Value::Null) => 0,
@@ -735,6 +824,8 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             let name = input
                 .get("name")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .ok_or("The release names no module")?;
             let released = crate::memory_budget::unload_shared(name);
             Ok(json!({
@@ -747,6 +838,8 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             let name = input
                 .get("name")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
                 .ok_or("The touch names no module")?;
             let resident = crate::memory_budget::touch_shared(name);
             Ok(json!({
@@ -1152,11 +1245,18 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
     let queue = surface.queue();
     let counts = queue.counts();
     let telemetry = queue.telemetry();
+    let budget = queue.budget_state();
     let items: Vec<Value> = queue.list().iter().map(item_json).collect();
     Ok(json!({
         "path": queue.path().display().to_string(),
         "summary": surface.status().lines(),
         "paused": queue.paused(),
+        "budget": {
+            "mode": queue.ledger().policy().mode.label(),
+            "ceiling_bytes": budget.ceiling_bytes,
+            "resident_bytes": budget.resident_bytes,
+            "headroom_bytes": budget.headroom_bytes,
+        },
         "counts": {
             "queued": counts.queued,
             "held": counts.held,
@@ -1209,6 +1309,7 @@ fn item_json(item: &crate::batch_queue::Item) -> Value {
         "note": item.note,
         "progress": item.progress,
         "resident_bytes": item.resident_bytes,
+        "resource_mode": item.resource_mode.map(|m| m.label().to_ascii_lowercase()),
         "work_bytes": item.work_bytes,
         "enqueued_ms": item.enqueued_ms,
         "active_since_ms": item.active_since_ms,
@@ -3489,6 +3590,18 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    if matches!(name, "network_delivery" | "memory_budget") {
+        validate_strict_operation_fields(name, &explicit)?;
+    }
+    let delivery_action = if name == "network_delivery" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("deliver")
+            .to_owned()
+    } else {
+        String::new()
+    };
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
@@ -3507,6 +3620,18 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        if matches!(name, "network_delivery" | "memory_budget") {
+            let allowed_saved: &[&str] = if name == "network_delivery" {
+                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+            } else {
+                &["mode", "ceiling_bytes", "reserve_bytes"]
+            };
+            for key in saved_map.keys() {
+                if !allowed_saved.contains(&key.as_str()) {
+                    return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
+                }
+            }
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else {
@@ -3517,8 +3642,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
-        "network_delivery" => Some("network_delivery."),
-        "memory_budget" => Some("memory_budget."),
+        "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {

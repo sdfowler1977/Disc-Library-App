@@ -36,7 +36,7 @@ use crate::accel_kernels::{
 };
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::types::MemoryPolicy;
-use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
+use crate::memory_budget;
 use crate::npu_scheduler::{
     self, ComputeRequest, Engine, QuantizationDescriptor, Scheduler, Skipped, TensorShape,
     TensorSpec, TileShape,
@@ -1677,8 +1677,7 @@ impl RecurrentDispatch {
     /// the accelerators the operating system reports, and the capabilities
     /// come from the same devices.
     pub fn discover(config: &RecurrentConfig) -> Self {
-        let capacity = memory_budget::measure();
-        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let policy = memory_budget::shared_policy();
         let tile = DISPATCH_TILE;
         let halo = dispatch_halo(config);
         let report = npu_scheduler::os_accelerators();
@@ -1696,8 +1695,7 @@ impl RecurrentDispatch {
     /// Build a dispatch over the CPU baseline alone: the deterministic
     /// path, with no accelerator in the route.
     pub fn cpu_only(config: &RecurrentConfig) -> Self {
-        let capacity = memory_budget::measure();
-        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let policy = memory_budget::shared_policy();
         let tile = DISPATCH_TILE;
         let halo = dispatch_halo(config);
         let scheduler = Scheduler::from_os_report(&[], policy, tile, halo);

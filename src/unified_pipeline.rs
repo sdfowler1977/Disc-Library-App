@@ -26,7 +26,7 @@ use crate::hdr_dynamic_meta;
 use crate::hw_encoder_tuning::{
     self, EncoderPlatform, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
 };
-use crate::memory_budget::{self, BudgetPolicy, ResidencyLedger, ResourceMode};
+use crate::memory_budget::{self, ResidencyLedger, ResourceMode};
 use crate::quality_guard;
 use crate::recipe_history;
 use crate::media_pipeline::aac;
@@ -348,7 +348,8 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let colour = colour_settings(request.profile, &source, measured_peak);
 
     report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
-    let policy = BudgetPolicy::new(request.resources, memory_budget::measure());
+    crate::engine_cli::sync_memory_budget_settings()?;
+    let policy = memory_budget::policy_for(request.resources);
     let ceiling = policy.system_ceiling();
     let mut ledger = ResidencyLedger::new(policy);
     let load = match ledger.load("picture chain", resident_bytes(&source, &plan), 0) {

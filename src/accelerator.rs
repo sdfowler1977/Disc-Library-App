@@ -1,6 +1,6 @@
 //! Measured compute selection and tiled image execution.
 
-use crate::memory_budget::{BudgetPolicy, ResourceMode};
+use crate::memory_budget;
 use crate::npu_scheduler::{
     ComputeRequest, ComputeRouter, DeviceProfile, Engine, QuantizationDescriptor, Scheduler,
     TensorShape, TensorSpec, TileShape, FORMAT_FLOAT16,
@@ -794,7 +794,7 @@ fn process_plane(
     let scheduler = Scheduler::new(
         ComputeRouter::new(
             profiles,
-            BudgetPolicy::new(ResourceMode::Standard, crate::memory_budget::measure()),
+            memory_budget::shared_policy(),
         ),
         tile,
         halo.min(width.max(height))

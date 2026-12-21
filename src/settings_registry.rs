@@ -343,6 +343,8 @@ pub enum Rule {
     Boolean,
     /// A number larger than zero.
     Positive,
+    /// A positive count that fits in an unsigned 32-bit integer.
+    PositiveU32,
     /// A number of zero or more.
     NonNegative,
     /// A picture size: larger than zero and even, because the frame is
@@ -381,6 +383,15 @@ impl Rule {
                 }
                 SettingValue::Float(v) if *v <= 0.0 => {
                     Err("the value must be larger than zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveU32 => match value {
+                SettingValue::Int(v) if *v <= 0 => {
+                    Err("the value must be larger than zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                    Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
             },
@@ -714,6 +725,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Fraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
+        },
+        Rule::PositiveU32 => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i64::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2527,7 +2542,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Delivery attempts before the job is refused",
             5,
             Unit::None,
-            Rule::Positive,
+            Rule::PositiveU32,
         ),
         (
             "network_delivery.retry_backoff_ms",

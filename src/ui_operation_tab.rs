@@ -235,6 +235,38 @@ impl OperationPanel {
                     _ => {}
                 }
             }
+            if self.kind == "network_delivery" {
+                let keep = match self.action {
+                    "verify" => key == "output",
+                    "recover" => matches!(
+                        key,
+                        "output"
+                            | "chunk_bytes"
+                            | "max_attempts"
+                            | "retry_backoff_ms"
+                            | "reserve_bytes"
+                    ),
+                    _ => true,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "memory_budget" {
+                let keep = match self.action {
+                    "status" => false,
+                    "configure" => matches!(key, "mode" | "ceiling_bytes" | "reserve_bytes"),
+                    "policy" => key == "mode",
+                    "reserve" => key == "reserve_bytes",
+                    "ceiling" => key == "ceiling_bytes",
+                    "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
+                    "unload" | "touch" => key == "name",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             let raw = self.field(key);
             if raw.is_empty() {
                 continue;
@@ -901,7 +933,16 @@ impl App {
                         }
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
-                    Err(e) => format!("Error: {e}"),
+                    Err(e) => {
+                        if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
+                            if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
+                                if parsed.is_object() {
+                                    self.operation.last_response = Some(parsed);
+                                }
+                            }
+                        }
+                        format!("Error: {e}")
+                    }
                 };
                 self.operation.receiver = None;
                 if let Some(frames) = self.operation.menu_result.take() {
@@ -1206,10 +1247,8 @@ impl App {
             "›",
             0,
         );
-        for (i, a) in widget_list(self.operation.kind, "actions")
-            .iter()
-            .enumerate()
-        {
+        let actions = widget_list(self.operation.kind, "actions");
+        for (i, a) in actions.iter().enumerate() {
             self.btn(
                 c,
                 x + 24 + (i % 5) as i32 * 112,
@@ -1235,8 +1274,11 @@ impl App {
                 );
             }
         }
-        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "render_queue" {
+        let action_rows = actions.len().div_ceil(5) as i32;
+        let top = if self.operation.kind == "transport_srt" {
             316
+        } else if action_rows > 1 {
+            216 + action_rows * 44 + 12
         } else {
             274
         };
@@ -1456,131 +1498,598 @@ impl App {
             );
         }
         self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
-        let result_y = submit_y + 52;
+        let result_y = submit_y + 48;
         if result_y < h - 64 {
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
-            let status_offset = if self.operation.last_response.as_ref().is_some_and(|v| v["enabled"].is_boolean()) { 24 } else { 0 };
-            if let Some(status) = self.operation.last_response.as_ref().filter(|v| v["enabled"].is_boolean()) {
-                let watching = status["enabled"] == true;
-                let count = status["ids"].as_array().map_or(0, Vec::len);
-                let errors = status["source_errors"].as_array().map_or(0, Vec::len);
-                c.txt(x + 24, result_y + 22, width - 48,
-                    &format!("Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
-                        if watching { "running" } else { "stopped" },
-                        status["directory"].as_str().unwrap_or("No folder")), 13, true, CYAN);
-            }
-            if let Some(queue) = self
-                .operation
-                .last_response
-                .as_ref()
-                .and_then(|v| v.get("queue"))
-            {
-                let counts = [
-                    "queued",
-                    "running",
-                    "waiting",
-                    "completed",
-                    "dead_lettered",
-                    "cancelled",
-                ]
-                .iter()
-                .map(|key| format!("{key}: {}", queue[key].as_u64().unwrap_or(0)))
-                .collect::<Vec<_>>()
-                .join("   ");
-                c.txt(x + 24, result_y + 22 + status_offset, width - 48, &counts, 13, true, CYAN);
-                let eta = queue["eta_ms"]
-                    .as_u64()
-                    .map(|n| format!("{}s", n / 1000))
-                    .unwrap_or_else(|| "—".into());
-                c.txt(
-                    x + 24,
-                    result_y + 42 + status_offset,
-                    width - 48,
-                    &format!(
-                        "Depth {}   ETA {}   Throughput {}/hour",
-                        queue["depth"].as_u64().unwrap_or(0),
-                        eta,
-                        queue["throughput_per_hour"]
-                            .as_f64()
-                            .map(|n| format!("{n:.1}"))
-                            .unwrap_or_else(|| "—".into())
-                    ),
-                    13,
-                    false,
-                    SOFT,
-                );
-            }
-            if let Some(response) = self
-                .operation
-                .last_response
-                .as_ref()
-                .filter(|v| v["jobs"].is_array())
-            {
-                let lines = crate::dazzle_queue_widgets::render_lines(response);
-                let per_page = ((h - result_y - 140) / 20).max(1) as usize;
-                let page = self
-                    .operation
-                    .job_page
-                    .min(lines.len().saturating_sub(1) / per_page);
-                if lines.len() > per_page {
-                    self.btn(
-                        c,
-                        x + width - 178,
-                        result_y,
-                        70,
-                        32,
-                        &format!("op:jobs:{}", page.saturating_sub(1)),
-                        "Jobs ‹",
-                        0,
-                    );
-                    self.btn(
-                        c,
-                        x + width - 100,
-                        result_y,
-                        70,
-                        32,
-                        &format!("op:jobs:{}", page + 1),
-                        "Jobs ›",
-                        0,
-                    );
-                }
-                for (row, line) in lines
-                    .iter()
-                    .skip(page * per_page)
-                    .take(per_page)
-                    .enumerate()
-                {
+            if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
+                let start_y = result_y + 24;
+                let max_lines = ((h - 64 - start_y) / 20).max(0) as usize;
+                let formatted = if let Some(response) = self.operation.last_response.as_ref() {
+                    if self.operation.kind == "network_delivery" {
+                        format_network_delivery_lines(response, max_lines)
+                    } else {
+                        format_memory_budget_lines(response, max_lines)
+                    }
+                } else if !self.operation.result.is_empty() {
+                    let color = if self.operation.result.starts_with("Error:") {
+                        AMBER
+                    } else if self.operation.running {
+                        CYAN
+                    } else {
+                        SOFT
+                    };
+                    self.operation
+                        .result
+                        .lines()
+                        .take(max_lines)
+                        .map(|line| (line.to_owned(), color, false))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for (row, (text, color, bold)) in formatted.iter().take(max_lines).enumerate() {
                     c.txt(
                         x + 24,
-                        result_y + 68 + row as i32 * 20,
-                        width - 48,
-                        line,
-                        13,
-                        false,
-                        SOFT,
-                    );
-                }
-            } else {
-                for (line, text) in self
-                    .operation
-                    .result
-                    .lines()
-                    .take(((h - 68 - result_y - 68) / 20).max(0) as usize)
-                    .enumerate()
-                {
-                    c.txt(
-                        x + 24,
-                        result_y + 68 + line as i32 * 20,
+                        start_y + row as i32 * 20,
                         width - 48,
                         text,
                         13,
+                        *bold,
+                        *color,
+                    );
+                }
+            } else {
+                let has_watch = self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .is_some_and(|v| v["enabled"].is_boolean());
+                let status_offset = if has_watch { 24 } else { 0 };
+                if let Some(status) = self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .filter(|v| v["enabled"].is_boolean())
+                {
+                    let watching = status["enabled"] == true;
+                    let count = status["ids"].as_array().map_or(0, Vec::len);
+                    let errors = status["source_errors"].as_array().map_or(0, Vec::len);
+                    c.txt(
+                        x + 24,
+                        result_y + 22,
+                        width - 48,
+                        &format!(
+                            "Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
+                            if watching { "running" } else { "stopped" },
+                            status["directory"].as_str().unwrap_or("No folder")
+                        ),
+                        13,
+                        true,
+                        CYAN,
+                    );
+                }
+                let has_queue = self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .and_then(|v| v.get("queue"))
+                    .is_some();
+                if let Some(queue) = self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .and_then(|v| v.get("queue"))
+                {
+                    let counts = [
+                        "queued",
+                        "running",
+                        "waiting",
+                        "completed",
+                        "dead_lettered",
+                        "cancelled",
+                    ]
+                    .iter()
+                    .map(|key| format!("{key}: {}", queue[key].as_u64().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join("   ");
+                    c.txt(
+                        x + 24,
+                        result_y + 22 + status_offset,
+                        width - 48,
+                        &counts,
+                        13,
+                        true,
+                        CYAN,
+                    );
+                    let eta = queue["eta_ms"]
+                        .as_u64()
+                        .map(|n| format!("{}s", n / 1000))
+                        .unwrap_or_else(|| "—".into());
+                    c.txt(
+                        x + 24,
+                        result_y + 42 + status_offset,
+                        width - 48,
+                        &format!(
+                            "Depth {}   ETA {}   Throughput {}/hour",
+                            queue["depth"].as_u64().unwrap_or(0),
+                            eta,
+                            queue["throughput_per_hour"]
+                                .as_f64()
+                                .map(|n| format!("{n:.1}"))
+                                .unwrap_or_else(|| "—".into())
+                        ),
+                        13,
                         false,
                         SOFT,
                     );
+                }
+                if self.operation.kind == "render_queue"
+                    && self
+                        .operation
+                        .last_response
+                        .as_ref()
+                        .is_some_and(|v| v["jobs"].is_array())
+                {
+                    let response = self.operation.last_response.as_ref().unwrap();
+                    let lines = crate::dazzle_queue_widgets::render_lines(response);
+                    let per_page = ((h - result_y - 140) / 20).max(1) as usize;
+                    let page = self
+                        .operation
+                        .job_page
+                        .min(lines.len().saturating_sub(1) / per_page);
+                    if lines.len() > per_page {
+                        self.btn(
+                            c,
+                            x + width - 178,
+                            result_y,
+                            70,
+                            32,
+                            &format!("op:jobs:{}", page.saturating_sub(1)),
+                            "Jobs ‹",
+                            0,
+                        );
+                        self.btn(
+                            c,
+                            x + width - 100,
+                            result_y,
+                            70,
+                            32,
+                            &format!("op:jobs:{}", page + 1),
+                            "Jobs ›",
+                            0,
+                        );
+                    }
+                    for (row, line) in lines
+                        .iter()
+                        .skip(page * per_page)
+                        .take(per_page)
+                        .enumerate()
+                    {
+                        c.txt(
+                            x + 24,
+                            result_y + 68 + row as i32 * 20,
+                            width - 48,
+                            line,
+                            13,
+                            false,
+                            SOFT,
+                        );
+                    }
+                } else {
+                    let body_offset = if has_queue {
+                        68 + status_offset
+                    } else if has_watch {
+                        48
+                    } else {
+                        24
+                    };
+                    for (line, text) in self
+                        .operation
+                        .result
+                        .lines()
+                        .take(((h - 68 - result_y - body_offset) / 20).max(0) as usize)
+                        .enumerate()
+                    {
+                        c.txt(
+                            x + 24,
+                            result_y + body_offset + line as i32 * 20,
+                            width - 48,
+                            text,
+                            13,
+                            false,
+                            SOFT,
+                        );
+                    }
                 }
             }
         }
     }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.2} MiB", bytes as f64 / MIB)
+    } else if bytes >= (1u64 << 10) {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_ceiling_human(bytes: u64) -> String {
+    if bytes == crate::memory_budget::UNBOUNDED_CEILING {
+        "Unbounded".to_owned()
+    } else {
+        format_bytes_human(bytes)
+    }
+}
+
+fn format_network_delivery_lines(
+    value: &OperationValue,
+    max_lines: usize,
+) -> Vec<(String, u32, bool)> {
+    let mut lines: Vec<(String, u32, bool)> = Vec::new();
+    if let Some(destination) = value.get("destination").and_then(OperationValue::as_str) {
+        let verified = value["verified"].as_bool().unwrap_or(false);
+        let kind = value["kind"].as_str().unwrap_or("local");
+        let size = value["size"].as_u64().unwrap_or(0);
+        let chunks = value["chunks"].as_u64().unwrap_or(0);
+        let attempts = value["attempts"].as_u64().unwrap_or(0);
+        let resumed = if value["resumed"].as_bool().unwrap_or(false) {
+            "  ·  Resumed"
+        } else {
+            ""
+        };
+        lines.push((
+            format!(
+                "Deliver: {}  ·  Target: {}  ·  Size: {} ({} B)  ·  Chunks: {}  ·  Attempts: {}{}",
+                if verified { "Verified" } else { "Unverified" },
+                kind,
+                format_bytes_human(size),
+                size,
+                chunks,
+                attempts,
+                resumed
+            ),
+            if verified { GREEN } else { AMBER },
+            true,
+        ));
+        lines.push((format!("Destination: {destination}"), SOFT, false));
+        if let Some(source) = value.get("source").and_then(OperationValue::as_str) {
+            lines.push((format!("Source: {source}"), SOFT, false));
+        }
+        if let Some(digest) = value.get("digest").and_then(OperationValue::as_str) {
+            lines.push((format!("SHA-256: {digest}"), SOFT, false));
+        }
+        let job = value["job"].as_str().unwrap_or("—");
+        let share = value["network_root"]
+            .as_str()
+            .map(|root| format!("  ·  Share: {root}"))
+            .unwrap_or_default();
+        lines.push((format!("Job: {job}{share}"), SOFT, false));
+        return lines;
+    }
+    if let Some(files) = value.get("files").and_then(OperationValue::as_array) {
+        let verified = value["verified"].as_u64().unwrap_or(0);
+        let failed = value["failed"].as_u64().unwrap_or(0);
+        let untracked = value["untracked"].as_u64().unwrap_or(0);
+        let kind = value["kind"].as_str().unwrap_or("local");
+        let fstype = value["fstype"]
+            .as_str()
+            .map(|fs| format!(" ({fs})"))
+            .unwrap_or_default();
+        lines.push((
+            format!(
+                "Verify: {verified} verified  ·  {failed} failed  ·  {untracked} untracked  ·  Target: {kind}{fstype}"
+            ),
+            if failed > 0 { AMBER } else { GREEN },
+            true,
+        ));
+        let root = value["root"].as_str().unwrap_or("—");
+        let free = value["free_bytes"]
+            .as_u64()
+            .map(format_bytes_human)
+            .unwrap_or_else(|| "—".to_owned());
+        lines.push((format!("Folder: {root}  ·  Free space: {free}"), SOFT, false));
+        if files.is_empty() {
+            lines.push(("No files found in destination folder.".to_owned(), SOFT, false));
+            return lines;
+        }
+        let file_slots = max_lines.saturating_sub(lines.len());
+        let needs_overflow = files.len() > file_slots && file_slots > 0;
+        let show = if needs_overflow {
+            file_slots.saturating_sub(1)
+        } else {
+            file_slots.min(files.len())
+        };
+        for file in files.iter().take(show) {
+            let name = file["name"].as_str().unwrap_or("—");
+            let size = file["size"].as_u64().unwrap_or(0);
+            let ok = file["verified"].as_bool().unwrap_or(false);
+            let tracked = !file["job"].is_null();
+            let (tag, color) = if ok {
+                ("OK", GREEN)
+            } else if !tracked {
+                ("UNTRACKED", SOFT)
+            } else {
+                ("FAILED", AMBER)
+            };
+            let digest = file["digest"].as_str().unwrap_or("");
+            let digest_text = if digest.len() >= 16 {
+                format!("{}…", &digest[..16])
+            } else if digest.is_empty() {
+                "missing".to_owned()
+            } else {
+                digest.to_owned()
+            };
+            let note = file["note"].as_str().unwrap_or("");
+            lines.push((
+                format!(
+                    "{tag}  {name}  ·  {}  ·  sha256 {digest_text}  ·  {note}",
+                    format_bytes_human(size)
+                ),
+                color,
+                false,
+            ));
+        }
+        if needs_overflow {
+            lines.push((
+                format!("… and {} more file(s)", files.len() - show),
+                SOFT,
+                false,
+            ));
+        }
+        return lines;
+    }
+    if let Some(jobs) = value.get("jobs").and_then(OperationValue::as_array) {
+        lines.push((
+            format!("Recover: {} delivery job(s) inspected", jobs.len()),
+            CYAN,
+            true,
+        ));
+        if jobs.is_empty() {
+            lines.push((
+                "No interrupted or recorded delivery jobs found.".to_owned(),
+                SOFT,
+                false,
+            ));
+            return lines;
+        }
+        let slots = max_lines.saturating_sub(lines.len());
+        for job in jobs.iter().take(slots) {
+            let id = job["job"].as_str().unwrap_or("—");
+            let action = job["action"].as_str().unwrap_or("—");
+            let note = job["note"].as_str().unwrap_or("");
+            lines.push((format!("{action}  ·  Job {id}  ·  {note}"), SOFT, false));
+        }
+        return lines;
+    }
+    lines.push((value.to_string(), SOFT, false));
+    lines
+}
+
+fn format_memory_budget_lines(
+    value: &OperationValue,
+    _max_lines: usize,
+) -> Vec<(String, u32, bool)> {
+    let mut lines: Vec<(String, u32, bool)> = Vec::new();
+    if let (Some(err), Some(binding)) = (
+        value.get("error").and_then(OperationValue::as_str),
+        value.get("binding").and_then(OperationValue::as_str),
+    ) {
+        let name = value["name"].as_str().unwrap_or("—");
+        let requested_sys = value["system_bytes"].as_u64().unwrap_or(0);
+        let requested_acc = value["accelerator_bytes"].as_u64().unwrap_or(0);
+        let ceiling = value["ceiling"].as_u64().unwrap_or(0);
+        let resident = value["resident"].as_u64().unwrap_or(0);
+        lines.push((
+            format!("Refused: {err}  ·  Module: {name}  ·  Binding: {binding}"),
+            AMBER,
+            true,
+        ));
+        lines.push((
+            format!(
+                "Requested: {} system / {} accelerator  ·  Ceiling: {}  ·  Resident: {}",
+                format_bytes_human(requested_sys),
+                format_bytes_human(requested_acc),
+                format_ceiling_human(ceiling),
+                format_bytes_human(resident),
+            ),
+            SOFT,
+            false,
+        ));
+        return lines;
+    }
+    if value.get("effective").is_some() {
+        let mode = value["mode"].as_str().unwrap_or("Standard");
+        let ceiling = value["ceiling"].as_str().unwrap_or("Automatic");
+        let source = value["ceiling_source"].as_str().unwrap_or("auto");
+        let bounded = if value["bounded"].as_bool().unwrap_or(false) {
+            "yes"
+        } else {
+            "no"
+        };
+        let sys_ceil = value["system_ceiling"].as_u64().unwrap_or(0);
+        let acc_ceil = value["accelerator_ceiling"].as_u64().unwrap_or(0);
+        let reserve = value["reserve_bytes"].as_u64().unwrap_or(0);
+        let measured = &value["measured"];
+        let host_total = measured["system_total"].as_u64().unwrap_or(0);
+        let host_avail = measured["system_available"].as_u64().unwrap_or(0);
+        let unified = if measured["unified"].as_bool().unwrap_or(false) {
+            "yes"
+        } else {
+            "no"
+        };
+        lines.push((
+            format!("Policy: {mode} mode  ·  Ceiling: {ceiling} ({source})  ·  Bounded: {bounded}"),
+            CYAN,
+            true,
+        ));
+        lines.push((
+            format!(
+                "System ceiling: {}  ·  Reserve: {}  ·  Accelerator ceiling: {}",
+                format_ceiling_human(sys_ceil),
+                format_bytes_human(reserve),
+                format_bytes_human(acc_ceil),
+            ),
+            SOFT,
+            false,
+        ));
+        lines.push((
+            format!(
+                "Host memory: {} total  ·  {} available  ·  Unified: {unified}",
+                format_bytes_human(host_total),
+                format_bytes_human(host_avail),
+            ),
+            SOFT,
+            false,
+        ));
+        return lines;
+    }
+    let has_nested_status = value.get("status").is_some_and(OperationValue::is_object);
+    if has_nested_status {
+        let evicted = value["evicted"]
+            .as_array()
+            .map(|items| {
+                let names: Vec<_> = items.iter().filter_map(OperationValue::as_str).collect();
+                if names.is_empty() {
+                    "none".to_owned()
+                } else {
+                    names.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "none".to_owned());
+        if let Some(released) = value.get("released").and_then(OperationValue::as_bool) {
+            let name = value["name"].as_str().unwrap_or("—");
+            lines.push((
+                format!(
+                    "Unload module: {name}  ·  Released: {}",
+                    if released { "yes" } else { "not resident" }
+                ),
+                CYAN,
+                true,
+            ));
+        } else if let Some(resident) = value.get("resident").and_then(OperationValue::as_bool) {
+            let name = value["name"].as_str().unwrap_or("—");
+            lines.push((
+                format!(
+                    "Touch module: {name}  ·  Resident: {}",
+                    if resident { "yes" } else { "no" }
+                ),
+                CYAN,
+                true,
+            ));
+        } else if let Some(name) = value.get("name").and_then(OperationValue::as_str) {
+            let res_sys = value["resident_system"].as_u64().unwrap_or(0);
+            let head_sys = value["headroom_system"].as_u64().unwrap_or(0);
+            lines.push((
+                format!(
+                    "Loaded module: {name}  ·  Resident: {}  ·  Headroom: {}  ·  Evicted: {evicted}",
+                    format_bytes_human(res_sys),
+                    format_ceiling_human(head_sys),
+                ),
+                GREEN,
+                true,
+            ));
+        } else if let Some(ceil_sys) = value.get("ceiling_system").and_then(OperationValue::as_u64)
+        {
+            let mode = value["mode"].as_str().unwrap_or("Standard");
+            lines.push((
+                format!(
+                    "Updated budget: {mode} mode  ·  System ceiling: {}  ·  Evicted: {evicted}",
+                    format_ceiling_human(ceil_sys),
+                ),
+                CYAN,
+                true,
+            ));
+        }
+    }
+    let status = value.get("status").unwrap_or(value);
+    let mode = status["mode"].as_str().unwrap_or("Standard");
+    let ceiling = status["ceiling"].as_str().unwrap_or("Automatic");
+    let source = status["ceiling_source"].as_str().unwrap_or("auto");
+    let over_budget = status["over_budget"].as_bool().unwrap_or(false);
+    let sys_ceil = status["system_ceiling"].as_u64().unwrap_or(0);
+    let acc_ceil = status["accelerator_ceiling"].as_u64().unwrap_or(0);
+    let reserve = status["reserve_bytes"].as_u64().unwrap_or(0);
+    let configured_note = status["ceiling_bytes"]
+        .as_u64()
+        .map(|b| format!(" ({b} B)"))
+        .unwrap_or_default();
+    let measured = &status["measured"];
+    let host_total = measured["system_total"].as_u64().unwrap_or(0);
+    let host_avail = measured["system_available"].as_u64().unwrap_or(0);
+    let unified = if measured["unified"].as_bool().unwrap_or(false) {
+        "yes"
+    } else {
+        "no"
+    };
+    let res_sys = status["resident_system"].as_u64().unwrap_or(0);
+    let res_acc = status["resident_accelerator"].as_u64().unwrap_or(0);
+    let head_sys = status["headroom_system"].as_u64().unwrap_or(0);
+    let modules = status["modules"].as_array();
+    let mod_count = modules.map_or(0, Vec::len);
+    let mod_summary = match modules {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .take(5)
+            .map(|m| {
+                let n = m["name"].as_str().unwrap_or("—");
+                let sb = m["system_bytes"].as_u64().unwrap_or(0);
+                format!("{n} ({})", format_bytes_human(sb))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "none".to_owned(),
+    };
+    lines.push((
+        format!(
+            "Memory budget: {mode} mode  ·  Ceiling: {ceiling} ({source})  ·  {}",
+            if over_budget {
+                "Over budget"
+            } else {
+                "Within budget"
+            }
+        ),
+        if over_budget { AMBER } else { CYAN },
+        !has_nested_status,
+    ));
+    lines.push((
+        format!(
+            "System ceiling: {}{configured_note}  ·  Reserve: {}  ·  Accelerator ceiling: {}",
+            format_ceiling_human(sys_ceil),
+            format_bytes_human(reserve),
+            format_bytes_human(acc_ceil),
+        ),
+        SOFT,
+        false,
+    ));
+    lines.push((
+        format!(
+            "Host memory: {} total  ·  {} available  ·  Unified: {unified}",
+            format_bytes_human(host_total),
+            format_bytes_human(host_avail),
+        ),
+        SOFT,
+        false,
+    ));
+    lines.push((
+        format!(
+            "Resident: {} system  ·  {} accelerator  ·  Headroom: {}",
+            format_bytes_human(res_sys),
+            format_bytes_human(res_acc),
+            format_ceiling_human(head_sys),
+        ),
+        SOFT,
+        false,
+    ));
+    lines.push((format!("Modules ({mod_count}): {mod_summary}"), SOFT, false));
+    lines
 }
 
 #[cfg(test)]
@@ -1964,5 +2473,118 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+
+    #[test]
+    fn memory_budget_and_network_delivery_ui_layout_and_readable_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("budget-delivery-ui");
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:memory_budget").unwrap();
+        app.draw(&mut canvas);
+
+        // Action row 2 (load, unload, touch) must sit strictly above the mode choice row
+        // and its "mode" label (at top = 316, choice buttons at top + 22 = 338).
+        let mode_btn = app
+            .hits
+            .iter()
+            .find(|h| h.action == "op:choice:mode:standard")
+            .expect("standard mode choice button");
+        let mode_label_y = mode_btn.y - 22;
+        for action in ["op:action:load", "op:action:unload", "op:action:touch"] {
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("missing {action}"));
+            assert!(
+                hit.y + hit.h < mode_label_y,
+                "{action} bottom ({}) overlaps mode label ({mode_label_y})",
+                hit.y + hit.h
+            );
+        }
+
+        // Selecting a mode while on Status must not pollute the Status payload.
+        app.action("op:choice:mode:performance").unwrap();
+        let status_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(status_payload, serde_json::json!({"action": "status"}));
+
+        // Running Status populates last_response and formats clean labeled lines (no raw JSON).
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("status response present");
+        let lines = format_memory_budget_lines(resp, 7);
+        assert!(lines.len() >= 5, "{lines:?}");
+        assert!(lines.iter().all(|(text, _, _)| !text.trim_start().starts_with('{')));
+        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Memory budget:")));
+        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Host memory:")));
+        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Resident:")));
+
+        // Network delivery: Deliver and Verify (including tampered failure) produce readable lines.
+        let src = data.path.join("sample.bin");
+        let dst = data.path.join("dest");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(&src, vec![0x42u8; 4096]).unwrap();
+
+        app.action("op:kind:network_delivery").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(dst.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deliver_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("deliver response present");
+        let deliver_lines = format_network_delivery_lines(deliver_resp, 6);
+        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("Deliver: Verified")));
+        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("Destination:")));
+        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("SHA-256:")));
+        assert!(deliver_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
+
+        // Switching to Verify must strip deliver-only fields from the payload and show clean lines.
+        app.action("op:action:verify").unwrap();
+        let verify_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            verify_payload,
+            serde_json::json!({"action": "verify", "output": dst.to_str().unwrap()})
+        );
+        execute(&mut app, &mut canvas);
+        let verify_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("verify response present");
+        let verify_lines = format_network_delivery_lines(verify_resp, 6);
+        assert!(verify_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 1 verified  ·  0 failed")));
+
+        // Tamper the delivered file: Verify fails honestly and GUI still renders readable failure lines.
+        fs::write(dst.join("sample.bin"), vec![0x99u8; 4096]).unwrap();
+        execute(&mut app, &mut canvas);
+        let failed_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("failed verify response still parsed for GUI");
+        let failed_lines = format_network_delivery_lines(failed_resp, 6);
+        assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 0 verified  ·  1 failed")));
+        assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("FAILED  sample.bin")));
+        assert!(failed_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
     }
 }
