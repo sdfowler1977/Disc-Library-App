@@ -3224,6 +3224,53 @@ mod ui_tests {
         let report = fs::read_to_string(data.path.join("mastering_report.json")).unwrap();
         assert!(report.contains("mastering_report"));
 
+        // Loading a 3-track source into the Capture Audio Mastering widget and trying
+        // to save to a single-stream format (wav) refuses cleanly without writing a file.
+        let multi_path = data.path.join("multi3.ogg");
+        let make_pcm = |freq: f64, lang: [u8; 3], name: &str| {
+            disc_library::audio_codecs::PcmTrack {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: (0..24_000usize)
+                    .flat_map(|i| {
+                        let v = (2.0 * std::f64::consts::PI * freq * i as f64 / 48_000.0).sin()
+                            as f32
+                            * 0.2;
+                        [v, v]
+                    })
+                    .collect(),
+                language: lang,
+                name: name.to_owned(),
+            }
+        };
+        fs::write(
+            &multi_path,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[
+                    make_pcm(330.0, *b"eng", "Eng"),
+                    make_pcm(440.0, *b"spa", "Spa"),
+                    make_pcm(550.0, *b"fra", "Fra"),
+                ],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        app.am_source_buf = multi_path.to_str().unwrap().to_owned();
+        app.action("am_load").unwrap();
+        app.action("am_master").unwrap();
+        app.audio_mastering.set_output_format("wav").unwrap();
+        app.action("am_save").unwrap();
+        assert!(
+            app.status.contains("Mastering error:")
+                && app.status.contains("supports only 1 audio stream"),
+            "3-track -> wav in Capture Mastering UI must fail cleanly: {}",
+            app.status
+        );
+        assert!(!data.path.join("multi3_mastered.wav").exists());
+        app.audio_mastering.set_output_format("flac").unwrap();
+        app.persist_audio_mastering();
+
         // The target, arrangement, routing and output format survive a relaunch.
         drop(app);
         drop(canvas);

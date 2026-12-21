@@ -4860,6 +4860,8 @@ impl Desktop {
                     "source": {"type": "string"},
                     "output": {"type": "string"},
                     "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
                     "target_lufs": {"type": "number", "maximum": 0},
                     "ceiling_db": {"type": "number", "maximum": 0},
                     "dialogue": {"type": "boolean"},
@@ -4867,7 +4869,7 @@ impl Desktop {
                     "attack_ms": {"type": "number", "exclusiveMinimum": 0},
                     "release_ms": {"type": "number", "exclusiveMinimum": 0},
                     "lookahead_ms": {"type": "number"},
-                    "bitrate_kbps": {"type": "integer", "minimum": 0}
+                    "bitrate_kbps": {"type": "integer", "minimum": 1}
                 });
             } else if name == "audio_mastering" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -4876,13 +4878,15 @@ impl Desktop {
                     "source": {"type": "string"},
                     "output": {"type": "string"},
                     "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
                     "target_lufs": {"type": "number", "maximum": 0},
                     "ceiling_db": {"type": "number", "maximum": 0},
                     "limit": {"type": "boolean"},
                     "arrangement": {"type": "string", "enum": ["source", "mono", "stereo", "surround_five", "surround_seven"]},
                     "low_frequency": {"type": "string", "enum": ["drop", "to_surround", "to_front"]},
                     "cleanup": {"type": "boolean"},
-                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
                     "rumble_cutoff_hz": {"type": "number"},
                     "hum_frequency_hz": {"type": "number"},
                     "presence_frequency_hz": {"type": "number"},
@@ -4901,9 +4905,11 @@ impl Desktop {
                     "buses": {"type": "array", "items": {"type": "object"}},
                     "output": {"type": "string"},
                     "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
                     "stems_dir": {"type": "string", "minLength": 0},
                     "stem_format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
-                    "bitrate_kbps": {"type": "integer", "minimum": 0}
+                    "bitrate_kbps": {"type": "integer", "minimum": 1}
                 });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);

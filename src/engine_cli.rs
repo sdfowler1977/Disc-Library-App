@@ -1135,6 +1135,8 @@ fn validate_strict_operation_fields(
                 "source",
                 "output",
                 "format",
+                "track",
+                "downmix",
                 "target_lufs",
                 "ceiling_db",
                 "dialogue",
@@ -1158,6 +1160,8 @@ fn validate_strict_operation_fields(
                 "source",
                 "output",
                 "format",
+                "track",
+                "downmix",
                 "target_lufs",
                 "ceiling_db",
                 "limit",
@@ -1190,6 +1194,8 @@ fn validate_strict_operation_fields(
                 "buses",
                 "output",
                 "format",
+                "track",
+                "downmix",
                 "stems_dir",
                 "stem_format",
                 "bitrate_kbps",
@@ -4647,6 +4653,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
+                None if prefix == "audio."
+                    && field == "bitrate_kbps"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    continue
+                }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field) || saved.to_json() == "") =>
                 {
@@ -4654,6 +4666,49 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
                 None => saved.to_json(),
             };
+            if prefix == "audio." && field == "bitrate_kbps" {
+                let fmt_str = explicit
+                    .get("format")
+                    .or_else(|| fields.get("format"))
+                    .and_then(Value::as_str);
+                let out_str = explicit
+                    .get("output")
+                    .or_else(|| fields.get("output"))
+                    .and_then(Value::as_str);
+                let out_fmt = out_str
+                    .and_then(|p| {
+                        disc_library::audio_codecs::AudioFormat::resolve_output(
+                            Path::new(p),
+                            fmt_str,
+                        )
+                        .ok()
+                    })
+                    .or_else(|| {
+                        fmt_str.and_then(|s| {
+                            disc_library::audio_codecs::AudioFormat::parse_option(s)
+                                .ok()
+                                .flatten()
+                        })
+                    });
+                let stem_fmt = explicit
+                    .get("stem_format")
+                    .or_else(|| fields.get("stem_format"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| {
+                        disc_library::audio_codecs::AudioFormat::parse_option(s)
+                            .ok()
+                            .flatten()
+                    })
+                    .or(out_fmt);
+                let any_lossy = out_fmt.is_none_or(|f| f.uses_lossy_bitrate())
+                    || (name == "audio_route" && stem_fmt.is_some_and(|f| f.uses_lossy_bitrate()));
+                let globally_valid = value
+                    .as_i64()
+                    .is_some_and(|n| (16..=2304).contains(&n));
+                if !any_lossy && globally_valid {
+                    continue;
+                }
+            }
             fields.insert(field.into(), value);
         }
     }
@@ -4928,6 +4983,46 @@ pub(crate) fn load_audio_mastering_target() -> R<(f64, String, String, String)> 
             .to_owned(),
         format,
     ))
+}
+
+/// Resolve any user-configured `audio.bitrate_kbps` override (or environment
+/// override) for `path` and `format_opt`, returning `0` when using the built-in
+/// default or exporting a lossless format with a valid setting, and returning
+/// an error when the configured bitrate is outside the target codec's legal range.
+pub(crate) fn configured_audio_bitrate_for_format(
+    path: &Path,
+    format_opt: Option<&str>,
+) -> R<u32> {
+    use crate::settings_registry::Origin;
+    let fmt = disc_library::audio_codecs::AudioFormat::resolve_output(path, format_opt)?;
+    let settings = runtime_settings()?;
+    let (saved, origin) = settings
+        .get_with_origin("audio.bitrate_kbps")
+        .map_err(|e| e.to_string())?;
+    let raw_int = match crate::overrides::studio_environment("audio.bitrate_kbps")? {
+        Some((variable, raw)) => {
+            let parsed = crate::settings_registry::parse_text_value(
+                crate::settings_registry::ValueType::Int,
+                &raw,
+            )
+            .map_err(|e| format!("{variable}: {e}"))?;
+            parsed
+                .as_int()
+                .ok_or_else(|| format!("{variable}: expected integer"))?
+        }
+        None if matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) => {
+            return Ok(0);
+        }
+        None => saved
+            .as_int()
+            .ok_or_else(|| "audio.bitrate_kbps: expected integer".to_owned())?,
+    };
+    let kbps = u32::try_from(raw_int)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("Invalid audio.bitrate_kbps {raw_int}: must be a positive integer"))?;
+    fmt.validate_bitrate_kbps(kbps, None, false)?;
+    Ok(if fmt.uses_lossy_bitrate() { kbps } else { 0 })
 }
 
 /// Persist a full validated `SettingsRegistry` snapshot to `studio.json`

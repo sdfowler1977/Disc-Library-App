@@ -577,18 +577,27 @@ pub fn encode_mp2(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
         track.samples.clone()
     };
     let channels = track.channels;
+    let (min_br, max_br, legal_indices): (u32, u32, &[usize]) = if channels == 1 {
+        // ISO/IEC 11172-3 §2.4.2.3 single-channel Layer II legal bitrates: 32..=192 kbps
+        (32, 192, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    } else {
+        // ISO/IEC 11172-3 §2.4.2.3 stereo Layer II legal bitrates: 64, 96..=384 kbps
+        (64, 384, &[4, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+    };
     let target_br = if requested_bitrate_kbps == 0 {
         if channels == 1 { 192 } else { 256 }
+    } else if (min_br..=max_br).contains(&requested_bitrate_kbps) {
+        requested_bitrate_kbps
     } else {
-        requested_bitrate_kbps.clamp(128, 384)
+        return Err(format!(
+            "Invalid MP2 bitrate_kbps {requested_bitrate_kbps} for {channels}-channel audio: must be between {min_br} and {max_br} kbps"
+        ));
     };
-    let br_idx = BITRATES_V1_L2
+    let br_idx = legal_indices
         .iter()
-        .enumerate()
-        .skip(1)
-        .min_by_key(|&(_, &b)| b.abs_diff(target_br))
-        .map(|(i, _)| i)
-        .unwrap_or(12);
+        .copied()
+        .min_by_key(|&i| BITRATES_V1_L2[i].abs_diff(target_br))
+        .unwrap_or(if channels == 1 { 10 } else { 12 });
     let bitrate_kbps = BITRATES_V1_L2[br_idx];
     let mode: u8 = if channels == 1 { 3 } else { 0 };
 
@@ -1334,8 +1343,12 @@ pub fn encode_mp3(track: &PcmTrack, requested_bitrate_kbps: u32) -> Result<Vec<u
     let channels = track.channels;
     let target_br = if requested_bitrate_kbps == 0 {
         if channels == 1 { 160 } else { 256 }
+    } else if (32..=320).contains(&requested_bitrate_kbps) {
+        requested_bitrate_kbps
     } else {
-        requested_bitrate_kbps.clamp(128, 320)
+        return Err(format!(
+            "Invalid MP3 bitrate_kbps {requested_bitrate_kbps}: must be between 32 and 320 kbps"
+        ));
     };
     let br_idx = BITRATES_V1_L3
         .iter()

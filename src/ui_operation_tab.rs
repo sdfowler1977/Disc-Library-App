@@ -1781,15 +1781,19 @@ impl App {
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 let bools: &[&str] = match value {
                     "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
-                    "audio_loudness" => &["dialogue", "limit"],
-                    "audio_mastering" => &["limit", "cleanup"],
+                    "audio_loudness" => &["dialogue", "limit", "downmix"],
+                    "audio_mastering" => &["limit", "cleanup", "downmix"],
+                    "audio_route" => &["downmix"],
                     _ => &[],
                 };
                 for &key in bools {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                    let fallback = key != "downmix";
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
                 }
                 if matches!(value, "audio_loudness" | "audio_mastering" | "audio_route") {
                     let (fmt_val, fmt_origin) = settings
@@ -4288,5 +4292,97 @@ mod operation_tests {
         .expect("audio_route error formats human-readable lines");
         assert!(rerr_lines[0].starts_with("Error:"), "{rerr_lines:?}");
         assert!(rerr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{rerr_lines:?}");
+
+        // 5. Operations UI rejects 3-track input on single-stream output (.wav/.mp3)
+        //    unless `track` or `downmix` is selected, and rejects out-of-range bitrate_kbps.
+        let spa = disc_library::audio_codecs::PcmTrack {
+            language: *b"spa",
+            name: "Spanish".to_owned(),
+            ..track.clone()
+        };
+        let fra = disc_library::audio_codecs::PcmTrack {
+            language: *b"fra",
+            name: "French".to_owned(),
+            ..track.clone()
+        };
+        let multi_ogg = data.path.join("multi3.ogg");
+        fs::write(
+            &multi_ogg,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[track.clone(), spa, fra],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rej_multi_wav = data.path.join("rej_multi.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = rej_multi_wav.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            !rej_multi_wav.exists(),
+            "3-track source -> .wav must not write output without track/downmix"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("supports only 1 audio stream"),
+            "{}",
+            app.operation.result
+        );
+
+        // Explicit `track` = 1 in Operations UI writes 1 stream and reports "1 track(s)".
+        let picked_wav = data.path.join("picked_track1.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = picked_wav.to_str().unwrap().to_owned();
+        app.action("op:field:track").unwrap();
+        app.input("1");
+        execute(&mut app, &mut canvas);
+        let picked_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(picked_json["audio_tracks"], 1);
+        assert!(picked_wav.is_file());
+        let (picked_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(picked_lines[0].contains("1 track(s)"), "{picked_lines:?}");
+
+        // Explicit `downmix` toggle in Operations UI mixes 3 tracks -> 1 stream.
+        let downmixed_flac = data.path.join("downmixed.flac");
+        app.action("op:kind:audio_mastering").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = downmixed_flac.to_str().unwrap().to_owned();
+        app.action("op:toggle:downmix").unwrap();
+        execute(&mut app, &mut canvas);
+        let dm_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(dm_json["audio_tracks"], 1);
+        assert!(downmixed_flac.is_file());
+
+        // Out-of-range bitrate_kbps (5 and 99999) in Operations UI fails cleanly with no output.
+        for bad_br in ["5", "99999"] {
+            let bad_mp3 = data.path.join(format!("bad_br_{bad_br}.mp3"));
+            app.action("op:kind:audio_loudness").unwrap();
+            app.operation.source = src_flac.to_str().unwrap().to_owned();
+            app.operation.output = bad_mp3.to_str().unwrap().to_owned();
+            app.action("op:field:bitrate_kbps").unwrap();
+            app.input(bad_br);
+            execute(&mut app, &mut canvas);
+            assert!(
+                !bad_mp3.exists(),
+                "out-of-range bitrate_kbps={bad_br} must not write output"
+            );
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("bitrate_kbps"),
+                "{}",
+                app.operation.result
+            );
+        }
     }
 }

@@ -1683,10 +1683,10 @@ pub fn encode_pcm(
     };
 
     let min_kbps = match channels {
-        1 => 96,
-        2 => 192,
-        3 | 4 => 320,
-        _ => 384,
+        1 => 32,
+        2 => 64,
+        3 | 4 => 128,
+        _ => 192,
     };
     let default_kbps = match channels {
         1 => 192,
@@ -1696,12 +1696,17 @@ pub fn encode_pcm(
     };
     let desired_kbps = if bitrate_kbps == 0 {
         default_kbps
+    } else if (min_kbps..=640).contains(&bitrate_kbps) {
+        bitrate_kbps
     } else {
-        bitrate_kbps.clamp(min_kbps, 640)
+        return Err(format!(
+            "Invalid AC-3 bitrate_kbps {bitrate_kbps} for {channels}-channel audio: must be between {min_kbps} and 640 kbps"
+        ));
     };
     let br_idx = AC3_BIT_RATES
         .iter()
         .enumerate()
+        .filter(|&(_, &b)| b >= min_kbps)
         .min_by_key(|&(_, &b)| b.abs_diff(desired_kbps))
         .map(|(i, _)| i)
         .unwrap_or(12);
@@ -1713,8 +1718,10 @@ pub fn encode_pcm(
 
     let chbwcod: u32 = if kbps >= 192 * (fbw_count as u32).div_ceil(2) {
         46 // end_mant = 211 (~19.8 kHz at 48 kHz)
-    } else {
+    } else if kbps >= 64 * (fbw_count as u32) {
         36 // end_mant = 181 (~17.0 kHz at 48 kHz)
+    } else {
+        0 // end_mant = 73 (~6.8 kHz at 48 kHz)
     };
     let fbw_end = end_mant_for(chbwcod);
     let p = params(

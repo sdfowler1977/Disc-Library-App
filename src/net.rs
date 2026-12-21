@@ -333,11 +333,19 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
-                } else {
-                    v.is_i64() || v.is_u64()
-                }
+                let min_ok = match d.get("minimum").and_then(V::as_i64) {
+                    Some(min) if min >= 0 => v.as_u64().is_some_and(|n| n >= min as u64),
+                    Some(min) => v.as_i64().is_some_and(|n| n >= min) || v.as_u64().is_some(),
+                    None => v.is_i64() || v.is_u64(),
+                };
+                let max_ok = match d.get("maximum").and_then(V::as_u64) {
+                    Some(max) => {
+                        v.as_u64().is_some_and(|n| n <= max)
+                            || v.as_i64().is_some_and(|n| n >= 0 && (n as u64) <= max)
+                    }
+                    None => true,
+                };
+                min_ok && max_ok
             }
             Some("number") => v.as_f64().is_some_and(|n| {
                 n.is_finite()

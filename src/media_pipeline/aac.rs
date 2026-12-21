@@ -280,10 +280,16 @@ pub fn encode_adts_aac(
     } else {
         samples.to_vec()
     };
+    let min_kbps = 16 * (channels as u32);
+    let max_kbps = (288 * (channels as u32)).max(320);
     let br = if bitrate_kbps == 0 {
         (channels as u32) * 96
-    } else {
+    } else if (min_kbps..=max_kbps).contains(&bitrate_kbps) {
         bitrate_kbps
+    } else {
+        return Err(format!(
+            "Invalid AAC bitrate_kbps {bitrate_kbps} for {channels}-channel audio: must be between {min_kbps} and {max_kbps} kbps"
+        ));
     };
     let enc = AacEncoder::new(rate, channels as u16, br);
     let frames = enc.encode_pcm_f32(&resampled, 0);

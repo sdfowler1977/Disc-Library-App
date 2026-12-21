@@ -1279,10 +1279,16 @@ pub fn encode_vorbis_packets(
     }
     let channels = track.channels;
     let total_frames = track.frames();
+    let min_kbps = (16 * channels as u32).max(32);
+    let max_kbps = (250 * channels as u32).max(500);
     let bitrate_bps = if bitrate_kbps == 0 {
         (channels as i32) * 96_000
-    } else {
+    } else if (min_kbps..=max_kbps).contains(&bitrate_kbps) {
         (bitrate_kbps as i32) * 1000
+    } else {
+        return Err(format!(
+            "Invalid Ogg Vorbis bitrate_kbps {bitrate_kbps} for {channels}-channel audio: must be between {min_kbps} and {max_kbps} kbps"
+        ));
     };
 
     let headers = vec![

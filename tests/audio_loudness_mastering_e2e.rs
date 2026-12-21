@@ -2609,3 +2609,539 @@ fn relocated_binary_works_without_source_design_directory() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+fn ffprobe_audio_stream_count(path: &Path) -> usize {
+    let probe = ffprobe_json(path);
+    probe["streams"]
+        .as_array()
+        .expect("ffprobe streams array")
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .count()
+}
+
+/// Defect #1 E2E: A genuine 3-track MKV must be rejected across all single-stream
+/// output formats (`wav`, `flac`, `mp3`, `mp2`, `aac`, `ac3`, `aiff`, `aifc`) on
+/// `--audio-loudness`, `--audio-mastering`, and `--audio-route` (CLI and `--serve`
+/// MCP RPC) with zero output or stem files written unless a single `track` is
+/// explicitly selected or `downmix: true` is explicitly requested; and `audio_tracks`
+/// in the JSON report must always equal the actual stream count `ffprobe` finds on disk.
+#[test]
+fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count() {
+    let dir = scratch("three-track-mkv-guard");
+
+    // Build a genuine 3-track MKV (H.264 video + Spanish + English + French audio).
+    let mkv_3track = dir.join("three_track_source.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=128x96:rate=25:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:sample_rate=48000:duration=1,volume=0.08",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=550:sample_rate=48000:duration=1,volume=0.07",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=770:sample_rate=48000:duration=1,volume=0.06",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map",
+        "2:a:0",
+        "-map",
+        "3:a:0",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "flac",
+        "-ac",
+        "2",
+        "-metadata:s:a:0",
+        "language=spa",
+        "-metadata:s:a:0",
+        "title=Spanish",
+        "-metadata:s:a:1",
+        "language=eng",
+        "-metadata:s:a:1",
+        "title=English",
+        "-metadata:s:a:2",
+        "language=fra",
+        "-metadata:s:a:2",
+        "title=French",
+        mkv_3track.to_str().unwrap(),
+    ]);
+    assert_eq!(ffprobe_audio_stream_count(&mkv_3track), 3);
+
+    let endpoint = serve(&dir);
+
+    // 1. All 8 single-stream formats reject the 3-track MKV across CLI and MCP with no files written.
+    for ext in ["wav", "flac", "mp3", "mp2", "aac", "ac3", "aiff", "aifc"] {
+        let out_loud = dir.join(format!("rej_loud.{ext}"));
+        let err_loud = cli_error(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": mkv_3track, "output": out_loud}).to_string(),
+            ],
+        );
+        assert!(
+            err_loud.contains("supports only 1 audio stream"),
+            "loudness/{ext}: {err_loud}"
+        );
+        assert!(!out_loud.exists(), "loudness/{ext} wrote file on failure");
+
+        let out_master = dir.join(format!("rej_master.{ext}"));
+        let err_master = cli_error(
+            &dir,
+            &[
+                "--audio-mastering",
+                &json!({"source": mkv_3track, "output": out_master}).to_string(),
+            ],
+        );
+        assert!(
+            err_master.contains("supports only 1 audio stream"),
+            "mastering/{ext}: {err_master}"
+        );
+        assert!(!out_master.exists(), "mastering/{ext} wrote file on failure");
+
+        let out_route = dir.join(format!("rej_route.{ext}"));
+        let stems_route = dir.join(format!("rej_route_stems_{ext}"));
+        let err_route = cli_error(
+            &dir,
+            &[
+                "--audio-route",
+                &json!({
+                    "sources": [{"source": mkv_3track}],
+                    "buses": [{"name": "main", "channels": 2}],
+                    "output": out_route,
+                    "stems_dir": stems_route
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            err_route.contains("supports only 1 audio stream"),
+            "route/{ext}: {err_route}"
+        );
+        assert!(!out_route.exists(), "route/{ext} wrote output file on failure");
+        assert!(
+            !stems_route.join(format!("main.{ext}")).exists(),
+            "route/{ext} wrote stem file on failure"
+        );
+
+        // MCP --serve direct and wrapped calls also reject cleanly with no output.
+        let rpc_out = dir.join(format!("rej_rpc_loud.{ext}"));
+        let rpc_reply = endpoint.call(
+            "audio_loudness",
+            json!({"source": mkv_3track, "output": rpc_out}),
+        );
+        assert_eq!(rpc_reply["isError"], true, "MCP {ext}: {rpc_reply}");
+        assert!(!rpc_out.exists(), "MCP {ext} wrote file on failure");
+    }
+
+    // 2. Multi-track formats succeed, report audio_tracks == 3, and ffprobe finds exactly 3 audio streams.
+    for ext in ["mkv", "mp4", "mov", "m4a", "alac", "ogg", "opus"] {
+        let out = dir.join(format!("ok_multi.{ext}"));
+        let res = cli(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": mkv_3track, "output": out, "target_lufs": -18.0}).to_string(),
+            ],
+        );
+        assert_eq!(res["audio_tracks"], 3, "{ext}: {res}");
+        assert_ffmpeg_decodes_cleanly(&out);
+        assert_eq!(
+            ffprobe_audio_stream_count(&out),
+            3,
+            "{ext}: ffprobe audio stream count must match reported audio_tracks=3"
+        );
+    }
+
+    // 3. Explicit `track` selection (0, 1, 2) writes single-stream formats cleanly with audio_tracks == 1 == ffprobe.
+    for (idx, ext) in [(0usize, "wav"), (1, "flac"), (2, "mp3")] {
+        let out_loud = dir.join(format!("selected_loud_t{idx}.{ext}"));
+        let res = cli(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": mkv_3track, "output": out_loud, "track": idx, "target_lufs": -19.0})
+                    .to_string(),
+            ],
+        );
+        assert_eq!(res["audio_tracks"], 1, "{res}");
+        assert_eq!(res["detail"]["tracks"].as_array().unwrap().len(), 1, "{res}");
+        assert_ffmpeg_decodes_cleanly(&out_loud);
+        assert_eq!(ffprobe_audio_stream_count(&out_loud), 1);
+
+        let out_master = dir.join(format!("selected_master_t{idx}.{ext}"));
+        let mres = endpoint.call(
+            "audio_mastering",
+            json!({"source": mkv_3track, "output": out_master, "track": idx, "target_lufs": -16.0}),
+        );
+        assert_eq!(mres["isError"], false, "{mres}");
+        assert_eq!(mres["structuredContent"]["audio_tracks"], 1, "{mres}");
+        assert_ffmpeg_decodes_cleanly(&out_master);
+        assert_eq!(ffprobe_audio_stream_count(&out_master), 1);
+    }
+
+    // Out-of-range track index (3 on a 3-track MKV) and conflicting track + downmix=true are rejected.
+    let bad_track_out = dir.join("bad_track3.wav");
+    let err = cli_error(
+        &dir,
+        &[
+            "--audio-loudness",
+            &json!({"source": mkv_3track, "output": bad_track_out, "track": 3}).to_string(),
+        ],
+    );
+    assert!(err.contains("track 3"), "{err}");
+    assert!(!bad_track_out.exists());
+
+    let conflict_out = dir.join("conflict_track_downmix.wav");
+    let err = cli_error(
+        &dir,
+        &[
+            "--audio-mastering",
+            &json!({"source": mkv_3track, "output": conflict_out, "track": 0, "downmix": true})
+                .to_string(),
+        ],
+    );
+    assert!(err.contains("Cannot combine"), "{err}");
+    assert!(!conflict_out.exists());
+
+    // 4. Explicit `downmix: true` mixes all 3 tracks into 1 stream across loudness, mastering, and route,
+    //    and reports audio_tracks == 1 matching ffprobe.
+    let dm_loud_wav = dir.join("downmix_loud.wav");
+    let res = cli(
+        &dir,
+        &[
+            "--audio-loudness",
+            &json!({"source": mkv_3track, "output": dm_loud_wav, "downmix": true, "target_lufs": -18.0})
+                .to_string(),
+        ],
+    );
+    assert_eq!(res["audio_tracks"], 1, "{res}");
+    assert_ffmpeg_decodes_cleanly(&dm_loud_wav);
+    assert_eq!(ffprobe_audio_stream_count(&dm_loud_wav), 1);
+
+    let dm_master_mp3 = dir.join("downmix_master.mp3");
+    let res = cli(
+        &dir,
+        &[
+            "--audio-mastering",
+            &json!({"source": mkv_3track, "output": dm_master_mp3, "downmix": true, "target_lufs": -16.0})
+                .to_string(),
+        ],
+    );
+    assert_eq!(res["audio_tracks"], 1, "{res}");
+    assert_ffmpeg_decodes_cleanly(&dm_master_mp3);
+    assert_eq!(ffprobe_audio_stream_count(&dm_master_mp3), 1);
+
+    let dm_route_flac = dir.join("downmix_route.flac");
+    let dm_stems = dir.join("downmix_route_stems");
+    let res = cli(
+        &dir,
+        &[
+            "--audio-route",
+            &json!({
+                "sources": [{"source": mkv_3track}],
+                "buses": [{"name": "mix", "channels": 2}],
+                "output": dm_route_flac,
+                "stems_dir": dm_stems,
+                "downmix": true
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res["audio_tracks"], 1, "{res}");
+    assert_ffmpeg_decodes_cleanly(&dm_route_flac);
+    assert_eq!(ffprobe_audio_stream_count(&dm_route_flac), 1);
+
+    // Also verify per-source `track` on audio_route writes 1 stream cleanly, while mixing
+    // one source with `track: 0` and a second 3-track source WITHOUT `track` still rejects .wav!
+    let one_wav = dir.join("one.wav");
+    tone(&one_wav, 48_000, 2, 1, 440.0, 0.1);
+    let partial_route_wav = dir.join("partial_track_route.wav");
+    let err = cli_error(
+        &dir,
+        &[
+            "--audio-route",
+            &json!({
+                "sources": [
+                    {"source": one_wav, "track": 0},
+                    {"source": mkv_3track}
+                ],
+                "output": partial_route_wav,
+                "stems_dir": dir.join("partial_stems")
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("supports only 1 audio stream"), "{err}");
+    assert!(!partial_route_wav.exists());
+
+    let explicit_route_wav = dir.join("explicit_track_route.wav");
+    let res = cli(
+        &dir,
+        &[
+            "--audio-route",
+            &json!({
+                "sources": [
+                    {"source": one_wav, "track": 0},
+                    {"source": mkv_3track, "track": 1}
+                ],
+                "output": explicit_route_wav,
+                "stems_dir": dir.join("explicit_stems")
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(res["audio_tracks"], 1, "{res}");
+    assert_eq!(ffprobe_audio_stream_count(&explicit_route_wav), 1);
+
+    drop(endpoint);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Defect #2 E2E: Out-of-range low and high `bitrate_kbps` values must be rejected
+/// across MP3, MP2, Opus, AC-3, AAC/M4A/MP4, Ogg Vorbis, and lossless formats over
+/// CLI, `--serve` MCP RPC (direct args, `input` object, `input` text), and saved
+/// `studio.json` settings, writing zero files; while valid boundary bitrates must
+/// succeed without silent clamping (verified via `ffprobe`).
+#[test]
+fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_settings() {
+    let dir = scratch("bitrate-bounds-guard");
+    let stereo_wav = dir.join("stereo.wav");
+    tone(&stereo_wav, 48_000, 2, 1, 440.0, 0.12);
+    let mono_wav = dir.join("mono.wav");
+    tone(&mono_wav, 48_000, 1, 1, 440.0, 0.12);
+
+    let endpoint = serve(&dir);
+
+    let assert_bitrate_rejected = |ext: &str, src: &Path, bad_kbps: u64, tag: &str| {
+        // 1. CLI --audio-loudness
+        let out_loud = dir.join(format!("rej_loud_{tag}_{bad_kbps}.{ext}"));
+        let err = cli_error(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": src, "output": out_loud, "bitrate_kbps": bad_kbps}).to_string(),
+            ],
+        );
+        assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI error");
+        assert!(!out_loud.exists(), "{tag}/{bad_kbps} CLI loudness wrote file");
+
+        // 2. CLI --audio-mastering
+        let out_master = dir.join(format!("rej_master_{tag}_{bad_kbps}.{ext}"));
+        let err = cli_error(
+            &dir,
+            &[
+                "--audio-mastering",
+                &json!({"source": src, "output": out_master, "bitrate_kbps": bad_kbps}).to_string(),
+            ],
+        );
+        assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI mastering error");
+        assert!(!out_master.exists(), "{tag}/{bad_kbps} CLI mastering wrote file");
+
+        // 3. CLI --audio-route (both as output format and as stem_format)
+        let out_route = dir.join(format!("rej_route_{tag}_{bad_kbps}.{ext}"));
+        let stems_route = dir.join(format!("rej_stems_{tag}_{bad_kbps}"));
+        let err = cli_error(
+            &dir,
+            &[
+                "--audio-route",
+                &json!({
+                    "sources": [{"source": src}],
+                    "buses": [{"name": "bus", "channels": if src == mono_wav { 1 } else { 2 }}],
+                    "output": out_route,
+                    "stems_dir": stems_route,
+                    "bitrate_kbps": bad_kbps
+                })
+                .to_string(),
+            ],
+        );
+        assert!(!err.trim().is_empty(), "{tag}/{bad_kbps} empty CLI route error");
+        assert!(!out_route.exists(), "{tag}/{bad_kbps} CLI route wrote output");
+        assert!(
+            !stems_route.join(format!("bus.{ext}")).exists(),
+            "{tag}/{bad_kbps} CLI route wrote stem"
+        );
+
+        // 4. MCP --serve direct args, wrapped input object, and wrapped input string
+        let rpc_direct_out = dir.join(format!("rej_rpc_dir_{tag}_{bad_kbps}.{ext}"));
+        let direct = endpoint.call(
+            "audio_loudness",
+            json!({"source": src, "output": rpc_direct_out, "bitrate_kbps": bad_kbps}),
+        );
+        assert_eq!(direct["isError"], true, "{tag}/{bad_kbps} MCP direct: {direct}");
+        assert!(!rpc_direct_out.exists());
+
+        let rpc_obj_out = dir.join(format!("rej_rpc_obj_{tag}_{bad_kbps}.{ext}"));
+        let wrapped_obj = endpoint.call(
+            "audio_mastering",
+            json!({"input": {"source": src, "output": rpc_obj_out, "bitrate_kbps": bad_kbps}}),
+        );
+        assert_eq!(wrapped_obj["isError"], true, "{tag}/{bad_kbps} MCP obj: {wrapped_obj}");
+        assert!(!rpc_obj_out.exists());
+
+        let rpc_txt_out = dir.join(format!("rej_rpc_txt_{tag}_{bad_kbps}.{ext}"));
+        let wrapped_txt = endpoint.call(
+            "audio_loudness",
+            json!({"input": json!({"source": src, "output": rpc_txt_out, "bitrate_kbps": bad_kbps}).to_string()}),
+        );
+        assert_eq!(wrapped_txt["isError"], true, "{tag}/{bad_kbps} MCP txt: {wrapped_txt}");
+        assert!(!rpc_txt_out.exists());
+    };
+
+    // Out-of-range low and high bitrates across MP3, MP2 (stereo & mono), Opus, AC-3, AAC, M4A, MP4, OGG, and lossless WAV/FLAC.
+    for &(ext, src, low, high, tag) in &[
+        ("mp3", stereo_wav.as_path(), 5u64, 99_999u64, "mp3_extreme"),
+        ("mp3", stereo_wav.as_path(), 31, 321, "mp3_edge"),
+        ("mp3", stereo_wav.as_path(), 0, 512, "mp3_zero_512"),
+        ("mp2", stereo_wav.as_path(), 5, 99_999, "mp2_stereo_extreme"),
+        ("mp2", stereo_wav.as_path(), 48, 385, "mp2_stereo_edge"),
+        ("mp2", mono_wav.as_path(), 31, 224, "mp2_mono_edge"),
+        ("opus", stereo_wav.as_path(), 5, 99_999, "opus_extreme"),
+        ("opus", stereo_wav.as_path(), 31, 511, "opus_edge"),
+        ("ac3", stereo_wav.as_path(), 5, 99_999, "ac3_stereo_extreme"),
+        ("ac3", stereo_wav.as_path(), 48, 641, "ac3_stereo_edge"),
+        ("ac3", mono_wav.as_path(), 31, 641, "ac3_mono_edge"),
+        ("aac", stereo_wav.as_path(), 5, 99_999, "aac_stereo_extreme"),
+        ("aac", stereo_wav.as_path(), 31, 577, "aac_stereo_edge"),
+        ("aac", mono_wav.as_path(), 15, 321, "aac_mono_edge"),
+        ("m4a", stereo_wav.as_path(), 5, 99_999, "m4a_stereo_extreme"),
+        ("m4a", stereo_wav.as_path(), 31, 577, "m4a_stereo_edge"),
+        ("mp4", stereo_wav.as_path(), 5, 99_999, "mp4_stereo_extreme"),
+        ("ogg", stereo_wav.as_path(), 5, 99_999, "ogg_stereo_extreme"),
+        ("ogg", stereo_wav.as_path(), 31, 501, "ogg_stereo_edge"),
+        ("wav", stereo_wav.as_path(), 5, 192, "wav_lossless"),
+        ("flac", stereo_wav.as_path(), 192, 99_999, "flac_lossless"),
+    ] {
+        assert_bitrate_rejected(ext, src, low, tag);
+        assert_bitrate_rejected(ext, src, high, tag);
+    }
+
+    // Also test 5.1 AC-3 arrangement (`surround_five`) rejecting < 192 kbps (e.g. 128) and > 640 kbps.
+    for bad_51 in [128u64, 641] {
+        let out_51 = dir.join(format!("rej_ac3_51_{bad_51}.ac3"));
+        let err = cli_error(
+            &dir,
+            &[
+                "--audio-mastering",
+                &json!({
+                    "source": stereo_wav,
+                    "output": out_51,
+                    "arrangement": "surround_five",
+                    "bitrate_kbps": bad_51
+                })
+                .to_string(),
+            ],
+        );
+        assert!(err.contains("bitrate_kbps"), "{err}");
+        assert!(!out_51.exists());
+    }
+
+    // Valid boundary bitrates succeed WITHOUT silent clamping (64 kbps MP3 writes 64 kbps,
+    // 320 kbps MP3 writes 320 kbps — verified via ffprobe!).
+    for (kbps, expected_bps) in [(64u32, 64_000i64), (320, 320_000)] {
+        let out_mp3 = dir.join(format!("valid_{kbps}.mp3"));
+        let res = cli(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": stereo_wav, "output": out_mp3, "bitrate_kbps": kbps}).to_string(),
+            ],
+        );
+        assert_eq!(res["format"], "mp3");
+        assert_ffmpeg_decodes_cleanly(&out_mp3);
+        let probe = ffprobe_json(&out_mp3);
+        let stream_br: i64 = probe["streams"][0]["bit_rate"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            stream_br, expected_bps,
+            "MP3 bitrate_kbps={kbps} was clamped instead of honored: {probe}"
+        );
+    }
+
+    for (ext, valid_kbps) in [
+        ("mp2", 64u32),
+        ("mp2", 384),
+        ("opus", 32),
+        ("opus", 510),
+        ("ac3", 64),
+        ("ac3", 640),
+        ("aac", 32),
+        ("aac", 320),
+        ("m4a", 64),
+        ("m4a", 320),
+    ] {
+        let out = dir.join(format!("valid_{ext}_{valid_kbps}.{ext}"));
+        let res = cli(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": stereo_wav, "output": out, "bitrate_kbps": valid_kbps})
+                    .to_string(),
+            ],
+        );
+        assert_eq!(res["format"], ext, "{ext}/{valid_kbps}: {res}");
+        assert_ffmpeg_decodes_cleanly(&out);
+    }
+
+    drop(endpoint);
+
+    // Saved settings (`audio.bitrate_kbps`) out of range for target codec must also be rejected!
+    for bad_setting in ["5", "99999"] {
+        cli(
+            &dir,
+            &["--settings-set", &format!("audio.bitrate_kbps={bad_setting}")],
+        );
+        let bad_out = dir.join(format!("rej_saved_setting_{bad_setting}.mp3"));
+        let err = cli_error(
+            &dir,
+            &[
+                "--audio-loudness",
+                &json!({"source": stereo_wav, "output": bad_out}).to_string(),
+            ],
+        );
+        assert!(err.contains("bitrate_kbps"), "saved {bad_setting}: {err}");
+        assert!(!bad_out.exists());
+    }
+
+    // Valid saved `audio.bitrate_kbps=256` writes a 256 kbps MP3 AND still permits lossless `.flac`.
+    cli(&dir, &["--settings-set", "audio.bitrate_kbps=256"]);
+    let saved_mp3 = dir.join("saved_256.mp3");
+    cli(
+        &dir,
+        &[
+            "--audio-loudness",
+            &json!({"source": stereo_wav, "output": saved_mp3}).to_string(),
+        ],
+    );
+    let probe = ffprobe_json(&saved_mp3);
+    assert_eq!(probe["streams"][0]["bit_rate"].as_str(), Some("256000"));
+
+    let saved_flac = dir.join("saved_256_lossless.flac");
+    cli(
+        &dir,
+        &[
+            "--audio-loudness",
+            &json!({"source": stereo_wav, "output": saved_flac}).to_string(),
+        ],
+    );
+    assert_ffmpeg_decodes_cleanly(&saved_flac);
+
+    fs::remove_dir_all(&dir).unwrap();
+}

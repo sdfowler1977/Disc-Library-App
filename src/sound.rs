@@ -88,6 +88,12 @@ fn optional_f64(x: &Value, key: &str, default: f64, context: &str) -> Result<f64
 fn source(x: &Value) -> Result<Soundtrack, String> {
     let path = field(x, "source")?;
     let program = read_media(Path::new(path))?;
+    if program.audio.len() > 1 {
+        return Err(format!(
+            "Source carries {} audio tracks; single-stream operation refuses to silently drop secondary tracks",
+            program.audio.len()
+        ));
+    }
     let sound = program
         .audio
         .into_iter()
@@ -101,6 +107,12 @@ fn source(x: &Value) -> Result<Soundtrack, String> {
 fn second(x: &Value, first: &Soundtrack) -> Result<Soundtrack, String> {
     let path = field(x, "second")?;
     let program = read_media(Path::new(path))?;
+    if program.audio.len() > 1 {
+        return Err(format!(
+            "Second source carries {} audio tracks; single-stream operation refuses to silently drop secondary tracks",
+            program.audio.len()
+        ));
+    }
     let sound = program
         .audio
         .into_iter()
@@ -114,19 +126,138 @@ fn second(x: &Value, first: &Soundtrack) -> Result<Soundtrack, String> {
     }
     Ok(sound)
 }
-fn bitrate_from_input(x: &Value) -> Result<u32, String> {
+fn bitrate_from_input(x: &Value) -> Result<Option<u32>, String> {
     match x.get("bitrate_kbps") {
-        None => Ok(0),
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "Invalid bitrate_kbps".into()),
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "Invalid bitrate_kbps: expected positive integer".to_owned())?;
+            if n == 0 {
+                return Err("Invalid bitrate_kbps: bitrate_kbps must be greater than 0".into());
+            }
+            Ok(Some(n))
+        }
     }
 }
-fn save_program(
+fn downmix_soundtracks(tracks: &[Soundtrack]) -> Result<Soundtrack, String> {
+    if tracks.is_empty() {
+        return Err("Source has no audio".into());
+    }
+    if tracks.len() == 1 {
+        return Ok(tracks[0].clone());
+    }
+    let target_rate = tracks[0].sample_rate;
+    let target_channels = tracks
+        .iter()
+        .map(|t| t.channels)
+        .max()
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let resampled: Vec<(usize, Vec<f32>)> = tracks
+        .iter()
+        .map(|tr| {
+            let ch = tr.channels.clamp(1, 8);
+            let samples = if tr.sample_rate != target_rate {
+                disc_library::audio_codecs::resample_f32(
+                    &tr.samples,
+                    tr.channels,
+                    tr.sample_rate,
+                    target_rate,
+                )
+            } else {
+                tr.samples.clone()
+            };
+            (ch, samples)
+        })
+        .collect();
+    let max_frames = resampled
+        .iter()
+        .map(|(ch, s)| s.len() / ch.max(&1))
+        .max()
+        .unwrap_or(0);
+    if max_frames == 0 {
+        return Err("Empty soundtrack in multi-track downmix".into());
+    }
+    let mut mixer = Mixer::new(target_rate);
+    let bus = mixer
+        .add_bus(BusSettings {
+            name: "downmix".to_owned(),
+            channels: target_channels,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let headroom_db = -10.0 * (tracks.len() as f64).log10();
+    let mut blocks = Vec::with_capacity(resampled.len());
+    for (idx, (ch, mut samples)) in resampled.into_iter().enumerate() {
+        mixer
+            .add_track(TrackSettings {
+                name: format!("track-{}", idx + 1),
+                channels: ch,
+                gain_db: headroom_db,
+                routes: vec![Route::post_fader(bus, 0.0)],
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+        samples.resize(max_frames * ch, 0.0);
+        blocks.push(Block::new(ch, samples).map_err(|e| e.to_string())?);
+    }
+    let report = mixer.mix(&blocks).map_err(|e| e.to_string())?;
+    let mut mixed = Soundtrack::new(
+        target_rate,
+        report.output.channels(),
+        report.output.samples().to_vec(),
+    );
+    mixed.language = tracks[0].language;
+    mixed.name = if tracks[0].name.is_empty() {
+        "Downmix".to_owned()
+    } else {
+        tracks[0].name.clone()
+    };
+    Ok(mixed)
+}
+fn resolve_operation_tracks(
+    mut tracks: Vec<Soundtrack>,
+    track_opt: Option<usize>,
+    downmix: bool,
+    out_fmt: AudioFormat,
+) -> Result<Vec<Soundtrack>, String> {
+    if track_opt.is_some() && downmix {
+        return Err("Cannot combine explicit track selection (`track`) with `downmix`".into());
+    }
+    if tracks.is_empty() {
+        return Err("Source has no audio".into());
+    }
+    if let Some(idx) = track_opt {
+        if idx >= tracks.len() {
+            return Err(format!(
+                "Source does not have audio track {idx} (source carries {} track(s))",
+                tracks.len()
+            ));
+        }
+        return Ok(vec![tracks.swap_remove(idx)]);
+    }
+    if downmix {
+        if tracks.len() <= 1 {
+            return Ok(tracks);
+        }
+        return Ok(vec![downmix_soundtracks(&tracks)?]);
+    }
+    if !out_fmt.supports_multi_track() && tracks.len() > 1 {
+        return Err(format!(
+            "Output format '{}' supports only 1 audio stream, but source has {} audio tracks; choose a multi-track container (mkv, mp4, mov, m4a, alac, ogg, opus), select a single track (`track`), or set `downmix` to true",
+            out_fmt.extension(),
+            tracks.len()
+        ));
+    }
+    Ok(tracks)
+}
+fn save_program_with_bitrate(
     x: &Value,
     program: &MediaProgram,
     extra_sources: &[&str],
+    bitrate_kbps: u32,
     detail: Value,
 ) -> Result<Value, String> {
     let primary = program.audio.first().ok_or("Invalid output audio")?;
@@ -144,18 +275,42 @@ fn save_program(
         return Err("Output must be a new path, distinct from the sources".into());
     }
     let format_opt = x.get("format").and_then(Value::as_str);
-    let bitrate_kbps = bitrate_from_input(x)?;
-    let fmt = write_media(destination, program, format_opt, bitrate_kbps)?;
+    let receipt = write_media(destination, program, format_opt, bitrate_kbps)?;
     Ok(json!({
         "output": path,
-        "format": fmt.extension(),
+        "format": receipt.format.extension(),
         "frames": primary.frames(),
         "channels": primary.channels,
         "sample_rate": primary.sample_rate,
-        "audio_tracks": program.audio.len(),
-        "video_preserved": fmt.supports_video() && program.has_video(),
+        "audio_tracks": receipt.audio_tracks,
+        "video_preserved": receipt.video_preserved,
         "detail": detail,
     }))
+}
+fn save_program(
+    x: &Value,
+    program: &MediaProgram,
+    extra_sources: &[&str],
+    detail: Value,
+) -> Result<Value, String> {
+    let path = field(x, "output")?;
+    let format_opt = x.get("format").and_then(Value::as_str);
+    let out_fmt = AudioFormat::resolve_output(Path::new(path), format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &program.audio {
+            out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
+        }
+        if program.audio.is_empty() {
+            out_fmt.validate_bitrate_kbps(br, None, true)?;
+        }
+    }
+    let out_bitrate = if out_fmt.uses_lossy_bitrate() {
+        bitrate_opt.unwrap_or(0)
+    } else {
+        0
+    };
+    save_program_with_bitrate(x, program, extra_sources, out_bitrate, detail)
 }
 fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
     save_program(x, &MediaProgram::audio_only(vec![sound.clone()]), &[], detail)
@@ -434,8 +589,16 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
     let source_path = field(x, "source")?;
     let output_path = field(x, "output")?;
     let format_opt = optional_str(x, "format")?;
-    AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
-    let _ = bitrate_from_input(x)?;
+    let out_fmt = AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        out_fmt.validate_bitrate_kbps(br, None, true)?;
+    }
+    let track_opt = optional_usize(x, "track", "audio_loudness")?;
+    let downmix = optional_bool(x, "downmix", false)?;
+    if track_opt.is_some() && downmix {
+        return Err("Cannot combine explicit track selection (`track`) with `downmix`".into());
+    }
 
     let target_lufs = sound_level(x, "target_lufs", -23.0)?;
     let ceiling_db = sound_level(x, "ceiling_db", -1.0)?;
@@ -449,12 +612,19 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
     }
 
     let program = read_media(Path::new(source_path))?;
+    let selected_tracks =
+        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &selected_tracks {
+            out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
+        }
+    }
 
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_loudness",
-        &program.audio,
+        &selected_tracks,
         |input| -> Result<(Soundtrack, Value, Option<f64>, Option<f64>, f64, f64, f64), String> {
             let samples: Vec<f64> = input.samples.iter().copied().map(f64::from).collect();
             let before =
@@ -572,8 +742,16 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
     let source_path = field(x, "source")?;
     let output_path = field(x, "output")?;
     let format_opt = optional_str(x, "format")?;
-    AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
-    let _ = bitrate_from_input(x)?;
+    let out_fmt = AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        out_fmt.validate_bitrate_kbps(br, None, true)?;
+    }
+    let track_opt = optional_usize(x, "track", "audio_mastering")?;
+    let downmix = optional_bool(x, "downmix", false)?;
+    if track_opt.is_some() && downmix {
+        return Err("Cannot combine explicit track selection (`track`) with `downmix`".into());
+    }
 
     let target_lufs = sound_level(x, "target_lufs", -16.0)?;
     let ceiling_db = sound_level(x, "ceiling_db", -1.0)?;
@@ -614,6 +792,20 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
         SpeechCleanup::default()
     };
     let program = read_media(Path::new(source_path))?;
+    let selected_tracks =
+        resolve_operation_tracks(program.audio, track_opt, downmix, out_fmt)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &selected_tracks {
+            let out_ch = match target {
+                DownmixTarget::Source => tr.channels,
+                DownmixTarget::Mono => 1,
+                DownmixTarget::Stereo => 2,
+                DownmixTarget::SurroundFive => 6,
+                DownmixTarget::SurroundSeven => 8,
+            };
+            out_fmt.validate_bitrate_kbps(br, Some(out_ch), true)?;
+        }
+    }
     let request = MasteringRequest {
         target_loudness: target_lufs,
         peak_ceiling: ceiling_db,
@@ -627,7 +819,7 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_mastering",
-        &program.audio,
+        &selected_tracks,
         |input| -> Result<(Soundtrack, crate::audio_mastering::MasteringReport), String> {
             let (mut mastered, report) =
                 crate::audio_mastering::master(input, &request).map_err(|e| e.to_string())?;
@@ -707,7 +899,24 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         Some(raw) => AudioFormat::parse_option(raw)?.unwrap_or(out_fmt),
         None => out_fmt,
     };
-    let bitrate_kbps = bitrate_from_input(x)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        if !out_fmt.uses_lossy_bitrate() && !stem_fmt.uses_lossy_bitrate() {
+            out_fmt.validate_bitrate_kbps(br, None, true)?;
+        } else {
+            if out_fmt.uses_lossy_bitrate() {
+                out_fmt.validate_bitrate_kbps(br, None, true)?;
+            }
+            if stem_fmt.uses_lossy_bitrate() {
+                stem_fmt.validate_bitrate_kbps(br, None, true)?;
+            }
+        }
+    }
+    let top_track = optional_usize(x, "track", "audio_route")?;
+    let downmix = optional_bool(x, "downmix", false)?;
+    if top_track.is_some() && downmix {
+        return Err("Cannot combine explicit track selection (`track`) with `downmix`".into());
+    }
     if Path::new(&output).exists() {
         return Err("Output must be a new path".into());
     }
@@ -787,6 +996,22 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
     if output_buses == 0 {
         return Err("The routing needs at least one output bus".into());
     }
+    if let Some(br) = bitrate_opt {
+        let out_ch = bus_specs
+            .iter()
+            .filter(|b| b.destination == Destination::Output)
+            .map(|b| b.channels)
+            .max()
+            .unwrap_or(2);
+        if out_fmt.uses_lossy_bitrate() {
+            out_fmt.validate_bitrate_kbps(br, Some(out_ch), true)?;
+        }
+        if stem_fmt.uses_lossy_bitrate() {
+            for spec in &bus_specs {
+                stem_fmt.validate_bitrate_kbps(br, Some(spec.channels), true)?;
+            }
+        }
+    }
     // Validate every source item before decoding any media or writing files.
     let mut parsed_sources: Vec<(String, Option<usize>, usize, f64, f64, bool)> =
         Vec::with_capacity(sources.len());
@@ -798,7 +1023,15 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         let path = optional_str(item, "source")?
             .filter(|value| !value.is_empty())
             .ok_or_else(|| format!("{ctx} needs a source path"))?;
+        if path == output {
+            return Err("Output must be a new path, distinct from the sources".into());
+        }
         let track_idx = optional_usize(item, "track", &ctx)?;
+        if track_idx.is_some() && downmix {
+            return Err(format!(
+                "{ctx} cannot combine explicit track selection (`track`) with `downmix`"
+            ));
+        }
         let bus = optional_usize(item, "bus", &ctx)?.unwrap_or(0);
         if bus >= bus_names.len() {
             return Err(format!("{ctx} routes to the missing bus {bus}"));
@@ -817,7 +1050,6 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
     }
     let mut tracks: Vec<Soundtrack> = Vec::with_capacity(sources.len());
     let mut extra_source_tracks: Vec<Vec<Soundtrack>> = Vec::with_capacity(sources.len());
-    let mut explicit_track_used = false;
     let mut source_paths: Vec<String> = Vec::with_capacity(sources.len());
     let mut preserved_compressed = None;
     let mut preserved_decoded = None;
@@ -832,14 +1064,19 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         if audio_tracks.is_empty() {
             return Err(format!("sources[{index}] has no audio"));
         }
-        let track = if let Some(idx) = *track_idx {
-            explicit_track_used = true;
+        let eff_track = (*track_idx).or(top_track);
+        let track = if let Some(idx) = eff_track {
             if idx >= audio_tracks.len() {
                 return Err(format!("sources[{index}] does not have audio track {idx}"));
             }
             let picked = audio_tracks.swap_remove(idx);
             extra_source_tracks.push(Vec::new());
             picked
+        } else if downmix && audio_tracks.len() > 1 {
+            let mixed = downmix_soundtracks(&audio_tracks)
+                .map_err(|e| format!("sources[{index}]: {e}"))?;
+            extra_source_tracks.push(Vec::new());
+            mixed
         } else {
             let primary = audio_tracks.remove(0);
             extra_source_tracks.push(audio_tracks);
@@ -849,6 +1086,14 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
             return Err(format!("sources[{index}] is empty or nonfinite"));
         }
         tracks.push(track);
+    }
+    let extra_layers = extra_source_tracks.iter().map(Vec::len).max().unwrap_or(0);
+    if extra_layers > 0 && !out_fmt.supports_multi_track() {
+        let total_tracks = 1 + extra_layers;
+        return Err(format!(
+            "Output format '{}' supports only 1 audio stream, but routed sources contain {total_tracks} audio tracks; choose a multi-track container (mkv, mp4, mov, m4a, alac, ogg, opus), select a single track (`track`), or set `downmix` to true",
+            out_fmt.extension()
+        ));
     }
     let sample_rate = tracks[0].sample_rate;
     for (index, track) in tracks.iter().enumerate().skip(1) {
@@ -892,38 +1137,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     let report = mixer.mix(&blocks).map_err(|e| e.to_string())?;
-    let stem_ext = stem_fmt.extension();
-    let mut stems = Vec::with_capacity(bus_names.len());
-    for (index, name) in bus_names.iter().enumerate() {
-        let signal = &report.bus_signals[index];
-        let stem_path = if stems_dir.is_empty() {
-            format!("{name}.{stem_ext}")
-        } else {
-            format!("{stems_dir}/{name}.{stem_ext}")
-        };
-        // The stems are derived files: a re-run overwrites them the way a
-        // re-render overwrites a previous output, while the program mix keeps
-        // the new-path rule every file operation carries.
-        let mut stem = Soundtrack::new(sample_rate, signal.channels(), signal.samples().to_vec());
-        stem.language = tracks[0].language;
-        stem.name = name.clone();
-        let loudness = crate::audio_mastering::measure(&stem);
-        write_media(
-            Path::new(&stem_path),
-            &MediaProgram::audio_only(vec![stem]),
-            Some(stem_ext),
-            bitrate_kbps,
-        )?;
-        stems.push(json!({
-            "name": name,
-            "output": stem_path,
-            "format": stem_ext,
-            "frames": signal.frames(),
-            "channels": signal.channels(),
-            "peak": signal.peak(),
-            "loudness_lufs": loudness.integrated,
-        }));
-    }
+
     let mut program_track =
         Soundtrack::new(sample_rate, report.output.channels(), report.output.samples().to_vec());
     program_track.language = tracks[0].language;
@@ -936,11 +1150,6 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
 
     // Preserve secondary audio tracks from multi-track sources by routing each
     // additional track index through the same bus configuration in parallel.
-    let extra_layers = if explicit_track_used {
-        0
-    } else {
-        extra_source_tracks.iter().map(Vec::len).max().unwrap_or(0)
-    };
     if extra_layers > 0 {
         let layer_indices: Vec<usize> = (0..extra_layers).collect();
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
@@ -1009,16 +1218,67 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         }
     }
 
+    let stem_ext = stem_fmt.extension();
+    let stem_bitrate = if stem_fmt.uses_lossy_bitrate() {
+        bitrate_opt.unwrap_or(0)
+    } else {
+        0
+    };
+    let mut stems = Vec::with_capacity(bus_names.len());
+    let mut written_stem_paths: Vec<std::path::PathBuf> = Vec::with_capacity(bus_names.len());
+    for (index, name) in bus_names.iter().enumerate() {
+        let signal = &report.bus_signals[index];
+        let stem_path = if stems_dir.is_empty() {
+            format!("{name}.{stem_ext}")
+        } else {
+            format!("{stems_dir}/{name}.{stem_ext}")
+        };
+        // The stems are derived files: a re-run overwrites them the way a
+        // re-render overwrites a previous output, while the program mix keeps
+        // the new-path rule every file operation carries.
+        let mut stem = Soundtrack::new(sample_rate, signal.channels(), signal.samples().to_vec());
+        stem.language = tracks[0].language;
+        stem.name = name.clone();
+        let loudness = crate::audio_mastering::measure(&stem);
+        if let Err(err) = write_media(
+            Path::new(&stem_path),
+            &MediaProgram::audio_only(vec![stem]),
+            Some(stem_ext),
+            stem_bitrate,
+        ) {
+            for p in &written_stem_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        written_stem_paths.push(std::path::PathBuf::from(&stem_path));
+        stems.push(json!({
+            "name": name,
+            "output": stem_path,
+            "format": stem_ext,
+            "frames": signal.frames(),
+            "channels": signal.channels(),
+            "peak": signal.peak(),
+            "loudness_lufs": loudness.integrated,
+        }));
+    }
+
     let out_program = MediaProgram {
         video_compressed: preserved_compressed,
         video_decoded: preserved_decoded,
         audio: out_audio,
     };
+    let out_bitrate = if out_fmt.uses_lossy_bitrate() {
+        bitrate_opt.unwrap_or(0)
+    } else {
+        0
+    };
     let source_refs: Vec<&str> = source_paths.iter().map(String::as_str).collect();
-    save_program(
+    match save_program_with_bitrate(
         x,
         &out_program,
         &source_refs,
+        out_bitrate,
         json!({
             "source_count": tracks.len(),
             "bus_count": bus_names.len(),
@@ -1027,7 +1287,15 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
             "output_limiter_reduction_db": report.output_gain_reduction_db,
             "buses": stems,
         }),
-    )
+    ) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            for p in &written_stem_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Optional user limits are shared by live track changes and file mixes.

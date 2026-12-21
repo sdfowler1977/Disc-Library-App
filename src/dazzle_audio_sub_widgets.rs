@@ -726,7 +726,11 @@ impl AudioMasteringSurface {
             Some(prog) => prog.clone(),
             None => crate::audio_io::MediaProgram::audio_only(vec![self.soundtrack.clone()]),
         };
-        crate::audio_io::write_media(path, &program, Some(&self.output_format), 0)?;
+        let bitrate_kbps = crate::engine_cli::configured_audio_bitrate_for_format(
+            path,
+            Some(&self.output_format),
+        )?;
+        crate::audio_io::write_media(path, &program, Some(&self.output_format), bitrate_kbps)?;
         Ok(())
     }
 

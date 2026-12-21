@@ -263,7 +263,7 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
         quants: [0; 1024],
     };
 
-    for _iter in 0..6 {
+    for _iter in 0..18 {
         let mut quants = [0i32; 1024];
         let mut sfb_cb = [0u8; 49];
         let mut sfb_sf = [0u8; 49];

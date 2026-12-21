@@ -680,20 +680,29 @@ fn write_matroska(
     mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
 }
 
+/// Verified receipt returned after writing and re-probing an output media file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteReceipt {
+    pub format: AudioFormat,
+    pub audio_tracks: usize,
+    pub video_preserved: bool,
+}
+
 /// Strictly verify that the written file on disk carries the genuine container
-/// and codec bytes promised by `format`, refusing any disguised or corrupt
-/// output (R5 anti-spoofing).
+/// and codec bytes promised by `format` and the exact expected audio stream
+/// count, refusing any disguised, truncated, or stream-mismatched output.
 pub fn verify_output_file(
     path: &Path,
     format: AudioFormat,
     expect_video: bool,
-) -> Result<(), String> {
+    expected_audio_tracks: usize,
+) -> Result<usize, String> {
     let bytes = fs::read(path).map_err(|e| format!("Verification cannot read output: {e}"))?;
     if bytes.is_empty() {
         return Err("Output verification failed: file is empty".into());
     }
     let sig = probe_magic(&bytes);
-    match format {
+    let actual_tracks = match format {
         AudioFormat::Wav => {
             if sig != Some(MediaSignature::Wave) {
                 return Err(format!(
@@ -704,6 +713,7 @@ pub fn verify_output_file(
             if decoded.frames() == 0 {
                 return Err("WAV output verification failed: zero audio frames".into());
             }
+            1
         }
         AudioFormat::Aiff | AudioFormat::Aifc => {
             if sig != Some(MediaSignature::Aiff) {
@@ -712,6 +722,7 @@ pub fn verify_output_file(
                 ));
             }
             aiff::verify_aiff(&bytes, matches!(format, AudioFormat::Aifc))?;
+            1
         }
         AudioFormat::Flac => {
             if sig != Some(MediaSignature::Flac) {
@@ -720,6 +731,7 @@ pub fn verify_output_file(
                 ));
             }
             flac::verify_flac(&bytes)?;
+            1
         }
         AudioFormat::Alac => {
             if sig != Some(MediaSignature::IsoBaseMedia) {
@@ -732,6 +744,7 @@ pub fn verify_output_file(
             if audio_tracks.is_empty() || audio_tracks.iter().any(|t| t.codec != "alac") {
                 return Err("ALAC output verification failed: missing ALAC sample entry".into());
             }
+            let count = audio_tracks.len();
             let receipt = crate::output_audit::audit_file(path)?;
             if !receipt.clean {
                 return Err(format!(
@@ -739,6 +752,7 @@ pub fn verify_output_file(
                     receipt.findings.join("; ")
                 ));
             }
+            count
         }
         AudioFormat::M4a => {
             if sig != Some(MediaSignature::IsoBaseMedia) {
@@ -747,7 +761,8 @@ pub fn verify_output_file(
                 ));
             }
             let tracks = mp4::read_tracks(path)?;
-            if !tracks.iter().any(|t| &t.handler == b"soun") {
+            let count = tracks.iter().filter(|t| &t.handler == b"soun").count();
+            if count == 0 {
                 return Err("M4A output verification failed: missing audio track".into());
             }
             let receipt = crate::output_audit::audit_file(path)?;
@@ -757,6 +772,7 @@ pub fn verify_output_file(
                     receipt.findings.join("; ")
                 ));
             }
+            count
         }
         AudioFormat::Mp3 => {
             if sig != Some(MediaSignature::Mp3) {
@@ -765,9 +781,11 @@ pub fn verify_output_file(
                 ));
             }
             mpeg_audio::verify_mpeg_audio(&bytes, 3)?;
+            1
         }
         AudioFormat::Mp2 => {
             mpeg_audio::verify_mpeg_audio(&bytes, 2)?;
+            1
         }
         AudioFormat::Aac => {
             if sig != Some(MediaSignature::AacAdts) {
@@ -779,6 +797,7 @@ pub fn verify_output_file(
             if decoded.frames() == 0 {
                 return Err("AAC output verification failed: zero decoded frames".into());
             }
+            1
         }
         AudioFormat::Ac3 => {
             let check = ac3::validate_stream(&bytes)?;
@@ -787,6 +806,7 @@ pub fn verify_output_file(
                     "AC-3 output verification failed: invalid syncframes or CRC error".into(),
                 );
             }
+            1
         }
         AudioFormat::Ogg => {
             if sig != Some(MediaSignature::Ogg) {
@@ -795,6 +815,7 @@ pub fn verify_output_file(
                 ));
             }
             ogg::verify_ogg_vorbis(&bytes)?;
+            ogg::decode_ogg(&bytes)?.len()
         }
         AudioFormat::Opus => {
             if sig != Some(MediaSignature::Ogg) {
@@ -803,6 +824,7 @@ pub fn verify_output_file(
                 ));
             }
             opus::verify_ogg_opus(&bytes)?;
+            ogg::decode_ogg(&bytes)?.len()
         }
         AudioFormat::Mp4 => {
             if sig != Some(MediaSignature::IsoBaseMedia) {
@@ -811,7 +833,8 @@ pub fn verify_output_file(
                 ));
             }
             let tracks = mp4::read_tracks(path)?;
-            if !tracks.iter().any(|t| &t.handler == b"soun") {
+            let count = tracks.iter().filter(|t| &t.handler == b"soun").count();
+            if count == 0 {
                 return Err("MP4 output verification failed: missing audio track".into());
             }
             if expect_video && !tracks.iter().any(|t| t.is_video()) {
@@ -826,6 +849,7 @@ pub fn verify_output_file(
                     receipt.findings.join("; ")
                 ));
             }
+            count
         }
         AudioFormat::Mov => {
             if sig != Some(MediaSignature::QuickTime) {
@@ -834,7 +858,8 @@ pub fn verify_output_file(
                 ));
             }
             let tracks = mp4::read_tracks(path)?;
-            if !tracks.iter().any(|t| &t.handler == b"soun") {
+            let count = tracks.iter().filter(|t| &t.handler == b"soun").count();
+            if count == 0 {
                 return Err("MOV output verification failed: missing audio track".into());
             }
             if expect_video && !tracks.iter().any(|t| t.is_video()) {
@@ -849,6 +874,7 @@ pub fn verify_output_file(
                     receipt.findings.join("; ")
                 ));
             }
+            count
         }
         AudioFormat::Mkv => {
             if sig != Some(MediaSignature::Matroska) {
@@ -872,24 +898,62 @@ pub fn verify_output_file(
                     receipt.findings.join("; ")
                 ));
             }
+            let decoded_audio = crate::legacy_footage::read_matroska_audio_only(path)?;
+            if decoded_audio.is_empty() || decoded_audio.iter().any(|t| t.frames() == 0) {
+                return Err(
+                    "MKV output verification failed: audio track decoded zero frames".into(),
+                );
+            }
+            decoded_audio.len()
         }
+    };
+    if actual_tracks != expected_audio_tracks {
+        return Err(format!(
+            "{} output verification failed: expected {} audio stream(s) on disk, found {}",
+            format.extension().to_ascii_uppercase(),
+            expected_audio_tracks,
+            actual_tracks
+        ));
     }
-    Ok(())
+    Ok(actual_tracks)
 }
 
 /// Write a `MediaProgram` to `path` in the requested format (validated against
-/// `path`'s extension), preserving all tracks (English first and default) and
-/// video streams where the container supports them, then verifying the written
-/// bytes on disk before returning `Ok`.
+/// `path`'s extension), refusing multi-track inputs on single-stream formats
+/// and out-of-range bitrates before touching disk, then verifying the written
+/// bytes and actual audio stream count on disk before returning `Ok`.
 pub fn write_media(
     path: &Path,
     program: &MediaProgram,
     format_opt: Option<&str>,
     bitrate_kbps: u32,
-) -> Result<AudioFormat, String> {
+) -> Result<WriteReceipt, String> {
     let fmt = AudioFormat::resolve_output(path, format_opt)?;
     let mut tracks = program.audio.clone();
     validate_soundtracks(&mut tracks)?;
+
+    if !fmt.supports_multi_track() && tracks.len() > 1 {
+        return Err(format!(
+            "Output format '{}' supports only 1 audio stream, but input has {} audio tracks; choose a multi-track container (mkv, mp4, mov, m4a, alac, ogg, opus), select a single track (`track`), or set `downmix` to true",
+            fmt.extension(),
+            tracks.len()
+        ));
+    }
+
+    if bitrate_kbps != 0 {
+        for tr in &tracks {
+            fmt.validate_bitrate_kbps(bitrate_kbps, Some(tr.channels), false)?;
+            if matches!(fmt, AudioFormat::M4a | AudioFormat::Mp4)
+                && !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8)
+            {
+                return Err(format!(
+                    "Output format '{}' encodes {}-channel audio as lossless ALAC and cannot apply bitrate_kbps {bitrate_kbps}",
+                    fmt.extension(),
+                    tr.channels
+                ));
+            }
+        }
+    }
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -991,9 +1055,98 @@ pub fn write_media(
         let _ = fs::remove_file(path);
         return Err(err);
     }
-    if let Err(err) = verify_output_file(path, fmt, expect_video) {
-        let _ = fs::remove_file(path);
-        return Err(err);
+    let verified_tracks = match verify_output_file(path, fmt, expect_video, tracks.len()) {
+        Ok(count) => count,
+        Err(err) => {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+    };
+    Ok(WriteReceipt {
+        format: fmt,
+        audio_tracks: verified_tracks,
+        video_preserved: expect_video,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_track(freq: f64, lang: [u8; 3], name: &str) -> Soundtrack {
+        let rate = 48_000u32;
+        let frames = 12_000usize;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let v =
+                    (2.0 * std::f64::consts::PI * freq * i as f64 / rate as f64).sin() as f32 * 0.2;
+                [v, v * 0.9]
+            })
+            .collect();
+        let mut s = Soundtrack::new(rate, 2, samples);
+        s.language = lang;
+        s.name = name.to_owned();
+        s
     }
-    Ok(fmt)
+
+    #[test]
+    fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
+        let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
+        let three_tracks = MediaProgram::audio_only(vec![
+            make_track(440.0, *b"eng", "English"),
+            make_track(550.0, *b"spa", "Spanish"),
+            make_track(660.0, *b"fra", "French"),
+        ]);
+
+        // Every single-stream format must reject a 3-track program and write no file.
+        for ext in ["wav", "aiff", "aifc", "flac", "mp3", "mp2", "aac", "ac3"] {
+            let out = dir.path.join(format!("rejected_multi.{ext}"));
+            let err = write_media(&out, &three_tracks, None, 0)
+                .expect_err(&format!("{ext} must reject 3-track input"));
+            assert!(
+                err.contains("supports only 1 audio stream") && err.contains("3 audio tracks"),
+                "{ext}: unexpected error {err}"
+            );
+            assert!(
+                !out.exists(),
+                "{ext}: rejected multi-track write must not create {}",
+                out.display()
+            );
+        }
+
+        // Multi-track formats write all 3 streams and return verified audio_tracks == 3.
+        for ext in ["mkv", "mp4", "mov", "m4a", "alac", "ogg", "opus"] {
+            let out = dir.path.join(format!("valid_multi.{ext}"));
+            let receipt = write_media(&out, &three_tracks, None, 0)
+                .unwrap_or_else(|e| panic!("{ext} failed: {e}"));
+            assert_eq!(receipt.audio_tracks, 3, "{ext}");
+            assert!(out.is_file(), "{ext}");
+            let reloaded = read_media(&out).unwrap();
+            assert_eq!(reloaded.audio.len(), 3, "{ext}");
+        }
+
+        // Out-of-range bitrates are rejected before writing any file across all lossy formats.
+        let one_track = MediaProgram::audio_only(vec![make_track(440.0, *b"eng", "English")]);
+        for (ext, bad_low, bad_high) in [
+            ("mp3", 5u32, 99_999u32),
+            ("mp2", 48, 385),
+            ("opus", 16, 511),
+            ("ac3", 32, 641),
+            ("aac", 16, 577),
+            ("m4a", 16, 577),
+            ("mp4", 16, 577),
+            ("ogg", 16, 501),
+        ] {
+            for bad in [bad_low, bad_high] {
+                let out = dir.path.join(format!("bad_br_{ext}_{bad}.{ext}"));
+                let err = write_media(&out, &one_track, None, bad)
+                    .expect_err(&format!("{ext} must reject bitrate_kbps={bad}"));
+                assert!(
+                    err.contains("bitrate_kbps"),
+                    "{ext}/{bad}: expected bitrate_kbps diagnostic, got {err}"
+                );
+                assert!(!out.exists(), "{ext}/{bad} must not create file");
+            }
+        }
+    }
 }

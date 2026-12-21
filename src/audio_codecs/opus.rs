@@ -3871,8 +3871,21 @@ pub fn encode_opus_packets(
     let total_48k_frames = pcm48.len() / ch;
 
     // Total bytes per 20ms packet distributed across streams proportionally to channels
-    let kbps = bitrate_kbps.clamp(32, 510);
-    let total_pkt_bytes = ((kbps as usize * 1000) / (8 * 50)).max(24 * cm.streams);
+    let min_kbps = if ch > 2 {
+        (8 * ch as u32).max(32)
+    } else {
+        32
+    };
+    let kbps = if bitrate_kbps == 0 {
+        (64 * ch as u32).clamp(64, 320)
+    } else if (min_kbps..=510).contains(&bitrate_kbps) {
+        bitrate_kbps
+    } else {
+        return Err(format!(
+            "Invalid Opus bitrate_kbps {bitrate_kbps} for {ch}-channel audio: must be between {min_kbps} and 510 kbps"
+        ));
+    };
+    let total_pkt_bytes = (kbps as usize * 1000) / (8 * 50);
 
     let mut encoders: Vec<CeltStreamEncoder> = (0..cm.streams)
         .map(|s| CeltStreamEncoder::new(if s < cm.coupled { 2 } else { 1 }))
