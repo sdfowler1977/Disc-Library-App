@@ -1570,6 +1570,15 @@ impl Studio {
         StudioGuard(self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
+    /// Reload the studio scene set from its persisted file after a scene
+    /// collection switch, import or rename wrote it.
+    fn reload_scenes_from_disk(&self) -> R<()> {
+        let set = crate::screen_capture::studio::scene::SceneSet::load()?;
+        let mut st = self.lock();
+        st.scenes = set;
+        Ok(())
+    }
+
     fn log(&self, st: &mut StudioState, kind: &str, detail: &str) -> StudioEvent {
         let event = StudioEvent {
             seq: st.next_seq,
@@ -4312,6 +4321,10 @@ impl State {
             .unwrap_or_default();
         (scenes, st.scenes.active, layers)
     }
+    pub(crate) fn studio_reload_scenes(&self) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.reload_scenes_from_disk()
+    }
     pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.scene_switch(target)
@@ -5053,6 +5066,17 @@ impl App for Desktop {
                 let refreshed_cfg = Config::load();
                 *self.cfg.lock().unwrap() = Some(refreshed_cfg.clone());
                 *self.changed.lock().unwrap() = Some(refreshed_cfg);
+                return Ok(result);
+            }
+            if k == "scene_collections" {
+                self.studio.refresh_settings()?;
+                let result = crate::engine_cli::operation(k, &input)?;
+                if matches!(
+                    result["action"].as_str().unwrap_or_default(),
+                    "switch" | "import" | "delete" | "rename" | "relink" | "profiles_apply"
+                ) {
+                    let _ = self.studio.reload_scenes_from_disk();
+                }
                 return Ok(result);
             }
             return crate::engine_cli::operation(k, &input);

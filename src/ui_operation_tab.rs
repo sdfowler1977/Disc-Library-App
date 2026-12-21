@@ -1383,6 +1383,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "scene_collections" {
+            let lines = format_scene_collections_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Results"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1426,6 +1432,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "scene_collections"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1612,7 +1619,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "scene_collections"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2031,6 +2038,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "scene_collections" {
+                "list"
             } else {
                 "render"
             };
@@ -2181,10 +2190,13 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
-                "scan" => "scan",
-                "report" => "report",
-                "save" => "save",
-                _ => return Err("Unknown action".into()),
+                _ => match widget_list(self.operation.kind, "actions")
+                    .into_iter()
+                    .find(|action| *action == value)
+                {
+                    Some(action) => action,
+                    None => return Err("Unknown action".into()),
+                },
             };
             return Ok(());
         }
@@ -2232,7 +2244,7 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let folder = matches!(field, "directory" | "source_folder" | "root" | "destination")
+            let folder = matches!(field, "directory" | "source_folder" | "search_folder" | "root" | "destination")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
@@ -2391,6 +2403,9 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "scene_collections" {
+                    let _ = self.mcp.studio_reload_scenes();
+                }
                 if let Some(frames) = self.operation.menu_result.take() {
                     self.operation.menu_frame = frames.try_recv().ok();
                     self.operation.menu_open = self.operation.menu_frame.is_some();
@@ -2947,12 +2962,18 @@ impl App {
         let result_y = submit_y + 48;
         if result_y < h - 64 {
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
-            if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
+            if matches!(self.operation.kind, "network_delivery" | "memory_budget" | "scene_collections") {
                     let start_y = result_y + 24;
                     let max_lines = ((h - 64 - start_y) / 20).max(0) as usize;
                     let formatted = if let Some(response) = self.operation.last_response.as_ref() {
                         if self.operation.kind == "network_delivery" {
                             format_network_delivery_lines(response, max_lines)
+                        } else if self.operation.kind == "scene_collections" {
+                            format_scene_collections_lines(response)
+                                .into_iter()
+                                .take(max_lines)
+                                .map(|line| (line, SOFT, false))
+                                .collect()
                         } else {
                             format_memory_budget_lines(response, max_lines)
                         }
@@ -3325,6 +3346,275 @@ fn format_network_delivery_lines(
         return lines;
     }
     lines.push((value.to_string(), SOFT, false));
+    lines
+}
+
+fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = value["action"].as_str().unwrap_or("");
+    match action {
+        "list" => {
+            let collections = value["collections"].as_array().cloned().unwrap_or_default();
+            lines.push(format!(
+                "Collections: {}  ·  Profiles: {}",
+                value["count"].as_u64().unwrap_or(collections.len() as u64),
+                value["profile_count"]
+                    .as_u64()
+                    .unwrap_or_else(|| value["profiles"].as_array().map_or(0, |p| p.len() as u64))
+            ));
+            for entry in collections {
+                let name = entry["name"].as_str().unwrap_or("—");
+                let mut summary = format!(
+                    "{}  ·  scenes: {}  ·  sources: {}  ·  profiles: {}",
+                    name,
+                    entry["scenes"].as_u64().unwrap_or(0),
+                    entry["sources"].as_u64().unwrap_or(0),
+                    entry["profiles"].as_u64().unwrap_or(0),
+                );
+                if let Some(active) = entry["active_scene"].as_str() {
+                    summary.push_str(&format!("  ·  scene: {active}"));
+                }
+                if let Some(active) = entry["active_profile"].as_str() {
+                    summary.push_str(&format!("  ·  profile: {active}"));
+                }
+                lines.push(summary);
+            }
+            if let Some(profiles) = value["profiles"].as_array() {
+                for profile in profiles {
+                    lines.push(format!(
+                        "Profile: {}  ·  {}x{} {}",
+                        profile["name"].as_str().unwrap_or("—"),
+                        profile["video"]["width"].as_u64().unwrap_or(0),
+                        profile["video"]["height"].as_u64().unwrap_or(0),
+                        profile["encoder"]["codec"].as_str().unwrap_or("auto"),
+                    ));
+                }
+            }
+        }
+        "show" => {
+            lines.push(format!(
+                "Collection: {}  ·  scenes: {}  ·  sources: {}  ·  profiles: {}",
+                value["name"].as_str().unwrap_or("—"),
+                value["scenes"].as_u64().unwrap_or(0),
+                value["sources"].as_u64().unwrap_or(0),
+                value["profiles"].as_u64().unwrap_or(0),
+            ));
+            if let Some(scenes) = value["collection"]["scenes"].as_array() {
+                for scene in scenes {
+                    let count = scene["items"].as_array().map_or(0, |items| items.len());
+                    lines.push(format!(
+                        "Scene: {}  ·  sources: {}",
+                        scene["name"].as_str().unwrap_or("—"),
+                        count
+                    ));
+                }
+            }
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+        }
+        "export" => {
+            lines.push(format!(
+                "Exported {} as {}  ·  {} scenes  ·  {} sources  ·  {} bytes",
+                value["name"].as_str().unwrap_or("—"),
+                value["format"].as_str().unwrap_or("—"),
+                value["scenes"].as_u64().unwrap_or(0),
+                value["sources"].as_u64().unwrap_or(0),
+                value["bytes"].as_u64().unwrap_or(0),
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+            if let Some(sha) = value["sha256"].as_str() {
+                lines.push(format!("SHA-256: {sha}"));
+            }
+        }
+        "import" => {
+            lines.push(format!(
+                "Imported {} from {}  ·  {} scenes  ·  {} sources",
+                value["name"].as_str().unwrap_or("—"),
+                value["format"].as_str().unwrap_or("—"),
+                value["scenes"].as_u64().unwrap_or(0),
+                value["sources"].as_u64().unwrap_or(0),
+            ));
+            if let Some(saved) = value["saved"].as_str() {
+                lines.push(format!("Saved: {saved}"));
+            }
+            if let Some(unmapped) = value["unmapped_sources"].as_array() {
+                for entry in unmapped {
+                    lines.push(format!(
+                        "Needs mapping: {}  ·  type: {}  ·  scene: {}",
+                        entry["name"].as_str().unwrap_or("—"),
+                        entry["source_id"].as_str().unwrap_or("—"),
+                        entry["scene"].as_str().unwrap_or("unassigned"),
+                    ));
+                }
+            }
+            if let Some(unassigned) = value["unassigned_sources"].as_array() {
+                for entry in unassigned {
+                    lines.push(format!(
+                        "Unassigned source: {}  ·  type: {}",
+                        entry["name"].as_str().unwrap_or("—"),
+                        entry["source_id"].as_str().unwrap_or("—"),
+                    ));
+                }
+            }
+        }
+        "duplicate" => {
+            lines.push(format!(
+                "Duplicated {} as {}  ·  {} scenes",
+                value["source"].as_str().unwrap_or("—"),
+                value["name"].as_str().unwrap_or("—"),
+                value["scenes"].as_u64().unwrap_or(0),
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+        }
+        "rename" => {
+            lines.push(format!(
+                "Renamed {} to {}",
+                value["from"].as_str().unwrap_or("—"),
+                value["name"].as_str().unwrap_or("—"),
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+        }
+        "delete" => {
+            lines.push(format!(
+                "Deleted collection {}",
+                value["name"].as_str().unwrap_or("—")
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Removed: {path}"));
+            }
+        }
+        "switch" => {
+            lines.push(format!(
+                "Active collection: {}  ·  {} scenes  ·  {} sources",
+                value["name"].as_str().unwrap_or("—"),
+                value["scenes"].as_u64().unwrap_or(0),
+                value["sources"].as_u64().unwrap_or(0),
+            ));
+            if let Some(profile) = value["active_profile"].as_str() {
+                lines.push(format!("Profile: {profile}"));
+            }
+            if let Some(scene) = value["active_scene"].as_str() {
+                lines.push(format!("Scene: {scene}"));
+            }
+        }
+        "detect_missing" => {
+            let missing = value["missing"].as_array().cloned().unwrap_or_default();
+            if missing.is_empty() {
+                lines.push(format!(
+                    "All media paths exist for {}",
+                    value["collection"].as_str().unwrap_or("—")
+                ));
+            } else {
+                lines.push(format!(
+                    "Missing files in {}: {}",
+                    value["collection"].as_str().unwrap_or("—"),
+                    missing.len()
+                ));
+                for entry in missing {
+                    let mut line = format!(
+                        "{}  ·  {}  ·  {}  ·  {}",
+                        entry["scene"].as_str().unwrap_or("—"),
+                        entry["source"].as_str().unwrap_or("—"),
+                        entry["field"].as_str().unwrap_or("—"),
+                        entry["path"].as_str().unwrap_or("—"),
+                    );
+                    if let Some(candidate) = entry["candidate"].as_str() {
+                        line.push_str(&format!("  ·  candidate: {candidate}"));
+                    }
+                    lines.push(line);
+                }
+            }
+        }
+        "relink" => {
+            let relinked = value["relinked"].as_array().cloned().unwrap_or_default();
+            let remaining = value["still_missing"].as_array().cloned().unwrap_or_default();
+            lines.push(format!(
+                "Relinked: {}  ·  Remaining: {}{}",
+                relinked.len(),
+                remaining.len(),
+                if value["dry_run"].as_bool().unwrap_or(false) {
+                    "  ·  dry run"
+                } else {
+                    ""
+                }
+            ));
+            for entry in relinked {
+                lines.push(format!(
+                    "{}  ·  {}  ->  {}",
+                    entry["source"].as_str().unwrap_or("—"),
+                    entry["from"].as_str().unwrap_or("—"),
+                    entry["to"].as_str().unwrap_or("—"),
+                ));
+            }
+            for entry in remaining {
+                lines.push(format!(
+                    "Still missing: {}  ·  {}  ·  {}",
+                    entry["scene"].as_str().unwrap_or("—"),
+                    entry["source"].as_str().unwrap_or("—"),
+                    entry["path"].as_str().unwrap_or("—"),
+                ));
+            }
+        }
+        "profiles_list" => {
+            let profiles = value["profiles"].as_array().cloned().unwrap_or_default();
+            lines.push(format!("Profiles: {}", profiles.len()));
+            for profile in profiles {
+                lines.push(format!(
+                    "{}  ·  {}x{}  ·  codec {}",
+                    profile["name"].as_str().unwrap_or("—"),
+                    profile["video"]["width"].as_u64().unwrap_or(0),
+                    profile["video"]["height"].as_u64().unwrap_or(0),
+                    profile["encoder"]["codec"].as_str().unwrap_or("auto"),
+                ));
+            }
+        }
+        "profiles_export" => {
+            lines.push(format!(
+                "Exported profile {} as {}  ·  {} bytes",
+                value["name"].as_str().unwrap_or("—"),
+                value["format"].as_str().unwrap_or("—"),
+                value["bytes"].as_u64().unwrap_or(0),
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+        }
+        "profiles_import" => {
+            lines.push(format!(
+                "Imported profile {}",
+                value["name"].as_str().unwrap_or("—")
+            ));
+            if let Some(saved) = value["saved"].as_str() {
+                lines.push(format!("Saved: {saved}"));
+            }
+        }
+        "profiles_apply" => {
+            lines.push(format!(
+                "Applied profile {} to {}",
+                value["profile"].as_str().unwrap_or("—"),
+                value["collection"].as_str().unwrap_or("—"),
+            ));
+            lines.push(format!(
+                "Active profile: {}",
+                value["active_profile"].as_str().unwrap_or("—")
+            ));
+            if let Some(path) = value["path"].as_str() {
+                lines.push(format!("Path: {path}"));
+            }
+        }
+        other => {
+            if !other.is_empty() {
+                lines.push(format!("Scene collections action: {other}"));
+            }
+        }
+    }
     lines
 }
 

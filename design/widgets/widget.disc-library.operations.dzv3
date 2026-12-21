@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:716a848f23f96fe74a04098548459da9a4740bc9bb51375597ebf71cc23517ac",
+  "content_digest": "sha256:de7bd33794f50dee6d3ec70dc5f9f6a89040d866345b7e92b81fb42342ed5260",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -56,6 +56,11 @@
       "label": "Network delivery",
       "actions": ["deliver", "verify", "recover"],
       "fields": ["source:path", "output:path", "file_name:text", "chunk_bytes:uint", "max_attempts:uint", "retry_backoff_ms:uint", "reserve_bytes:uint"]
+    },
+    "scene_collections": {
+      "label": "Scene collections and profiles",
+      "actions": ["list", "create", "show", "export", "import", "duplicate", "rename", "delete", "switch", "detect_missing", "relink", "profiles_list", "profiles_create", "profiles_duplicate", "profiles_rename", "profiles_delete", "profiles_export", "profiles_import", "profiles_apply"],
+      "fields": ["directory:path", "collection:text", "name:text", "new_name:text", "profile:text", "path:path", "format:choice:native|obs_json", "search_folder:path", "overwrite:bool", "dry_run:bool", "active_collection:text", "active_profile:text", "export_format:choice:native|obs_json", "relink_search_folder:path", "replacements:list:from.path|to.path"]
     },
     "memory_budget": {
       "label": "Memory budget",
