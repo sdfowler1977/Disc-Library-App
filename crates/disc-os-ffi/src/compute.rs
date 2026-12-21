@@ -4,6 +4,8 @@ thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
     pub static JOB_DEVICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    #[cfg(windows)]
+    static NPU_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +36,22 @@ mod execution;
 mod graph;
 #[cfg(windows)]
 pub(crate) mod half;
+#[cfg(all(test, not(windows)))]
+pub(crate) mod half;
 #[cfg(windows)]
 pub(crate) mod interpolation;
+#[cfg(all(test, not(windows)))]
+pub(crate) mod interpolation;
+#[cfg(any(windows, test))]
+mod npu_graph;
+#[cfg(any(windows, test))]
+mod npu_package;
+#[cfg(windows)]
+mod npu_power;
+#[cfg(any(windows, test))]
+mod npu_provider;
+#[cfg(any(windows, test))]
+mod npu_tiles;
 
 #[cfg(windows)]
 pub(super) struct Device {
@@ -105,30 +121,60 @@ pub fn probe() -> Report {
             outcome
         };
         let mut verified = Vec::with_capacity(report.devices.len());
-        let mut npu_err: Option<String> = None;
-        let mut gpu_err: Option<String> = None;
+        let mut npu_err: Vec<String> = Vec::new();
+        let mut gpu_err: Vec<String> = Vec::new();
         for device in report.devices {
             let npu = device.backend == "npu";
             match verify_adapter(npu, &device.id) {
-                Ok(()) => verified.push(device),
+                Ok(()) => {
+                    if npu {
+                        if let Some(detail) = NPU_DETAIL.with_borrow(|d| d.clone()) {
+                            report.npu = Ok(format!("{}: {detail}", device.name));
+                        }
+                    }
+                    verified.push(device)
+                }
                 Err(error) => {
-                    if npu { npu_err = Some(error); } else { gpu_err = Some(error); }
+                    if npu {
+                        npu_err.push(format!("{}: {error}", device.name));
+                    } else {
+                        gpu_err.push(format!("{}: {error}", device.name));
+                    }
                 }
             }
         }
         report.npu = verified
             .iter()
             .find(|d| d.backend == "npu")
-            .map(|d| d.name.clone())
-            .ok_or_else(|| npu_err.unwrap_or_else(|| report.npu.err().unwrap_or_else(|| "NPU unavailable".into())));
+            .map(|d| {
+                report
+                    .npu
+                    .as_ref()
+                    .ok()
+                    .cloned()
+                    .unwrap_or_else(|| d.name.clone())
+            })
+            .ok_or_else(|| {
+                if npu_err.is_empty() {
+                    report.npu.err().unwrap_or_else(|| "NPU unavailable".into())
+                } else {
+                    npu_err.join("; ")
+                }
+            });
         report.gpu = verified
             .iter()
             .find(|d| d.backend == "gpu")
             .map(|d| d.name.clone())
-            .ok_or_else(|| gpu_err.unwrap_or_else(|| report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())));
+            .ok_or_else(|| {
+                if gpu_err.is_empty() {
+                    report.gpu.err().unwrap_or_else(|| "GPU unavailable".into())
+                } else {
+                    gpu_err.join("; ")
+                }
+            });
         report.adapters = verified.iter().map(|d| d.name.clone()).collect();
         report.devices = verified;
-        if report.npu.is_ok() || report.gpu.is_ok() {
+        if report.gpu.is_ok() {
             report.direct_ml = Ok("graph execution verified by impulse readback".into());
         }
         report
@@ -180,7 +226,14 @@ pub fn dispatch(
     }
     #[cfg(windows)]
     {
-        execution::dispatch(npu, pixels, width, height, scale)
+        if npu {
+            let device = adapters::select_npu()?;
+            let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
+            NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+            Ok(values)
+        } else {
+            execution::dispatch(false, pixels, width, height, scale)
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -232,15 +285,29 @@ pub fn convolve(
     }
     #[cfg(windows)]
     {
-        execution::convolve(
-            npu,
-            pixels,
-            width,
-            height,
-            input_channels,
-            output_channels,
-            weights,
-        )
+        if npu {
+            let device = adapters::select_npu()?;
+            let (values, detail) = npu_tiles::convolve(
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            )?;
+            NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+            Ok(values)
+        } else {
+            execution::convolve(
+                npu,
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            )
+        }
     }
     #[cfg(target_os = "linux")]
     {

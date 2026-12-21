@@ -127,6 +127,10 @@ mod media_pipeline {
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;
 
+// The capture tree's footage decoder takes this one through the pipeline
+// root; on this platform pair only the Windows capture tree reaches it.
+#[cfg(windows)]
+pub(crate) use aac_lc::decode_audio;
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
@@ -1459,6 +1463,139 @@ mod planner {
 mod queue {
     pub fn home() -> std::path::PathBuf {
         std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Windows-only product modules the Studio tree and the settings layer
+// consume. The bin roots carry them at the crate root; this binary carries
+// the capture and settings subtrees, so the same crate references are
+// satisfied here with the real modules - the SRT tests drive real handshakes
+// over loopback UDP, so the transport is the product code, not a stand-in.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[path = "../src/transport_srt.rs"]
+mod transport_srt;
+#[cfg(windows)]
+#[path = "../src/stream.rs"]
+mod stream;
+#[cfg(windows)]
+#[path = "../src/streaming_outputs.rs"]
+mod streaming_outputs;
+#[cfg(windows)]
+#[path = "../src/settings_registry.rs"]
+mod settings_registry;
+#[cfg(windows)]
+#[path = "../src/audio_mastering.rs"]
+mod audio_mastering;
+#[cfg(windows)]
+#[path = "../src/hevc_av1.rs"]
+mod hevc_av1;
+// The real playback module reaches its route table through
+// `include!("audio_route.rs")`, and the route file takes its `R`, the
+// `json!` macro, `fs` and `Path` from the imports its includer carries.
+// This wrapper carries the same imports and the same include, so the route
+// table compiles here with its product semantics and the one item the
+// footage reader takes from playback - `iso639_2` - resolves.
+#[cfg(windows)]
+mod playback {
+    use crate::disc::R;
+    use serde_json::json;
+    use std::{fs, path::Path};
+    include!("../src/audio_route.rs");
+}
+#[cfg(windows)]
+#[path = "../src/dvd_reader.rs"]
+mod dvd_reader;
+#[cfg(windows)]
+#[path = "../src/css.rs"]
+mod css;
+// The legacy footage decoder, loaded through a shim copy of the source
+// file: a bare child declaration inside a path-loaded module resolves one
+// directory up, so the copy names each child with an explicit path instead.
+#[cfg(windows)]
+#[path = "support/legacy_footage_shim.rs"]
+mod legacy_footage;
+#[cfg(windows)]
+#[path = "../src/footage.rs"]
+mod footage;
+
+/// The two CLI entry points the Studio tree consumes. The real engine_cli
+/// reaches across a third of the crate root, so this binary carries these
+/// two functions with their product bodies copied verbatim: the same saved
+/// document read, the same registry fallback, the same passphrase rules.
+#[cfg(windows)]
+mod engine_cli {
+    use serde_json::Value;
+    use std::fs::File;
+    use std::io::Read;
+
+    const UNIFIED_KEYS: [&str; 5] = [
+        "accelerator",
+        "accelerator_tile",
+        "accelerator_halo",
+        "accelerator_budget_ms",
+        "denoise_grain.mode",
+    ];
+
+    fn remove_unified_overrides(document: &mut Value) {
+        if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+            for key in UNIFIED_KEYS {
+                saved.remove(key);
+            }
+        }
+    }
+
+    pub fn runtime_settings() -> Result<crate::settings_registry::SettingsRegistry, String> {
+        use crate::settings_registry::SettingsRegistry;
+        let path = crate::queue::home().join("studio.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut document: Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                remove_unified_overrides(&mut document);
+                SettingsRegistry::from_json_value(&document)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn stream_passphrase() -> Result<Option<String>, String> {
+        if let Some((_, value)) = crate::overrides::studio_environment("srt.passphrase")? {
+            return Ok(Some(value));
+        }
+        let file = match crate::overrides::studio_environment("srt.passphrase_file")? {
+            Some((_, value)) => value,
+            None => runtime_settings()?
+                .get_text("srt.passphrase_file")
+                .map_err(|e| e.to_string())?,
+        };
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let mut input =
+            File::open(file).map_err(|_| "Unable to open the stream passphrase file")?;
+        let meta = input
+            .metadata()
+            .map_err(|_| "Unable to inspect the stream passphrase file")?;
+        if !meta.is_file() {
+            return Err("Expected a regular stream passphrase file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err("Stream passphrase file must be private to its owner".into());
+            }
+        }
+        let mut text = String::new();
+        input
+            .read_to_string(&mut text)
+            .map_err(|_| "Unable to read the stream passphrase")?;
+        Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 }
 

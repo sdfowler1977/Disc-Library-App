@@ -142,20 +142,35 @@ impl App {
         );
         c.txt(x, top + 278, sw, "Picture accelerator", 15, true, WHITE);
         let requested = self.edit.extra.accelerator.clone();
-        let choices = crate::dazzle_catalog_widgets::accelerator_choices();
-        for (i, value) in choices.iter().enumerate() {
-            let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
+        let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+        let devices = crate::accelerator::devices();
+        for device in &devices {
+            if device["available"] == true {
+                if let Some(id) = device["id"].as_str() {
+                    if !choices.iter().any(|value| value == id) { choices.push(id.to_owned()); }
+                }
+            }
+        }
+        if !choices.contains(&requested) { choices.push(requested.clone()); }
+        for (i, value) in crate::dazzle_catalog_widgets::accelerator_choices().iter().enumerate() {
+            let label = if *value == "auto" { "Auto".into() } else { value.to_uppercase() };
             self.btn(c, x + i as i32 * 94, top + 306, 88, 32,
                 &format!("accel:{value}"), &label, if requested == *value { 2 } else { 0 });
         }
+        let index = choices.iter().position(|value| value == &requested).unwrap_or(0);
+        self.btn(c, x, top + 342, 44, 32, "accel:previous", "‹", 0);
+        let name = devices.iter().find(|device| device["id"] == requested)
+            .and_then(|device| device["name"].as_str()).unwrap_or("");
+        c.txt(x + 54, top + 347, sw - 108, &format!("{}  {}  ({}/{})", requested, name, index + 1, choices.len()), 14, true, WHITE);
+        self.btn(c, x + sw - 44, top + 342, 44, 32, "accel:next", "›", 0);
         let status = crate::dazzle_viewport::accelerator_status();
         let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
         let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-        c.txt(x, top + 339, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
+        c.txt(x, top + 375, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
         if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
-            c.txt(x, top + 356, sw, &format!("Invalid saved {key} value {value:?}"), 12, true, AMBER);
+            c.txt(x, top + 392, sw, &format!("Invalid saved {key} value {value:?}"), 12, true, AMBER);
         } else {
-            c.txt(x, top + 356, sw, reason, 12, false, MUTED);
+            c.txt(x, top + 392, sw, reason, 12, false, MUTED);
         }
         let controls = [
             ("Tile size", self.edit.extra.accelerator_tile.to_string(), "tile:less", "tile:more"),
@@ -163,7 +178,7 @@ impl App {
             ("Frame budget", format!("{} ms", self.edit.extra.accelerator_budget_ms), "budget:less", "budget:more"),
         ];
         for (index, (label, value, less, more)) in controls.iter().enumerate() {
-            let y = top + 375 + index as i32 * 29;
+            let y = top + 411 + index as i32 * 29;
             c.txt(x, y + 5, sw - 225, label, 13, true, WHITE);
             let field = ["tile", "halo", "budget"][index];
             let shown = self.accelerator_editing.as_ref()

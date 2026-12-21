@@ -946,26 +946,62 @@ impl Client {
     }
 }
 
-// Adapter IDs are host-local. Prefer an exact match, then a verified device
-// of the same class. Earlier peers expose only a list of optional GPU slots.
-fn peer_device<'a>(capabilities: &'a V, requested: &str) -> &'a str {
-    if requested == "cpu" { return "cpu"; }
+// Adapter IDs are host-local. An explicit ID must exist and be available on
+// the peer; a class-only preference can use any available device of that class.
+pub(crate) fn peer_device<'a>(capabilities: &'a V, requested: &str) -> R<&'a str> {
+    if requested == "cpu" {
+        return Ok("cpu");
+    }
+    if requested == "auto" {
+        if let Some(entries) = capabilities["devices"].as_array() {
+            for class in ["npu", "gpu", "dsp"] {
+                if let Some(id) = entries.iter().find(|d| d["available"] == true && d["backend"] == class)
+                    .and_then(|d| d["id"].as_str()) { return Ok(id); }
+            }
+        }
+        if let Some(id) = capabilities["optional_devices"].as_array()
+            .and_then(|slots| slots.iter().filter_map(V::as_str).find(|id| id.starts_with("cuda:"))) {
+            return Ok(id);
+        }
+        return Ok("cpu");
+    }
+    if !matches!(requested.split(':').next(), Some("gpu" | "npu" | "dsp" | "cuda")) {
+        return Err(format!("Unknown paired worker device {requested}"));
+    }
+    let explicit = requested.contains(':');
     let class = requested.split(':').next().unwrap_or(requested);
     let class = if class == "cuda" { "gpu" } else { class };
     if let Some(entries) = capabilities["devices"].as_array() {
         let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
             .filter_map(|d| d["id"].as_str());
-        return eligible.clone().find(|id| *id == requested)
-            .or_else(|| eligible.into_iter().next()).unwrap_or("cpu");
+        if let Some(id) = eligible.clone().find(|id| *id == requested) {
+            return Ok(id);
+        }
+        if explicit {
+            return Err(format!("Paired worker device {requested} is unavailable"));
+        }
+        return Ok(eligible.into_iter().next().unwrap_or("cpu"));
     }
     if class == "gpu" {
         if let Some(slots) = capabilities["optional_devices"].as_array() {
-            let ids = slots.iter().filter_map(V::as_str).filter(|id| id.starts_with("cuda:"));
-            return ids.clone().find(|id| *id == requested)
-                .or_else(|| ids.into_iter().next()).unwrap_or("cpu");
+            let ids = slots
+                .iter()
+                .filter_map(V::as_str)
+                .filter(|id| id.starts_with("cuda:"));
+            if let Some(id) = ids.clone().find(|id| *id == requested) {
+                return Ok(id);
+            }
+            if explicit {
+                return Err(format!("Paired worker device {requested} is unavailable"));
+            }
+            return Ok(ids.into_iter().next().unwrap_or("cpu"));
         }
     }
-    "cpu"
+    if explicit {
+        Err(format!("Paired worker device {requested} is unavailable"))
+    } else {
+        Ok("cpu")
+    }
 }
 
 impl Client {
@@ -983,7 +1019,7 @@ impl Client {
     ) -> R<()> {
         let engines = self.negotiate()?;
         let requested = device;
-        let device = peer_device(&engines, requested);
+        let device = peer_device(&engines, requested)?;
         if requested != device {
             tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
         }
@@ -1184,12 +1220,29 @@ mod checks {
         let peer = json!({"devices":[
             {"id":"gpu:offline","backend":"gpu","available":false},
             {"id":"gpu:local","backend":"gpu","available":true},
-            {"id":"gpu:second","backend":"gpu","available":true}]});
-        assert_eq!(peer_device(&peer, "gpu:other"), "gpu:local");
-        assert_eq!(peer_device(&peer, "gpu:second"), "gpu:second");
-        assert_eq!(peer_device(&peer, "npu:absent"), "cpu");
-        assert_eq!(peer_device(&peer, "cpu"), "cpu");
-        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local"), "cuda:0");
+            {"id":"gpu:second","backend":"gpu","available":true},
+            {"id":"npu:offline","backend":"npu","available":false},
+            {"id":"npu:ready","backend":"npu","available":true}]});
+        assert!(peer_device(&peer, "gpu:other").is_err());
+        assert_eq!(peer_device(&peer, "gpu:second").unwrap(), "gpu:second");
+        assert!(peer_device(&peer, "gpu:offline").is_err());
+        assert!(peer_device(&peer, "npu:absent").is_err());
+        assert!(peer_device(&peer, "npu:offline").is_err());
+        assert_eq!(peer_device(&peer, "npu:ready").unwrap(), "npu:ready");
+        assert_eq!(peer_device(&peer, "cpu").unwrap(), "cpu");
+        assert_eq!(peer_device(&peer, "auto").unwrap(), "npu:ready");
+        assert_eq!(peer_device(&json!({"devices":[{"id":"gpu:ready","backend":"gpu","available":true}]}), "auto").unwrap(), "gpu:ready");
+        assert_eq!(peer_device(&json!({"devices":[{"id":"dsp","backend":"dsp","available":true}]}), "auto").unwrap(), "dsp");
+        assert_eq!(peer_device(&json!({"devices":[]}), "auto").unwrap(), "cpu");
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "auto").unwrap(), "cuda:0");
+        assert!(peer_device(&peer, "bogus").is_err());
+        assert!(peer_device(&peer, "").is_err());
+        assert_eq!(peer_device(&peer, "gpu").unwrap(), "gpu:local");
+        assert!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local").is_err());
+        assert_eq!(
+            peer_device(&json!({"optional_devices":["cuda:0"]}), "cuda:0").unwrap(),
+            "cuda:0"
+        );
     }
     struct Test(PathBuf);
     impl App for Test {

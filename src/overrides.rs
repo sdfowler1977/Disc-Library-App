@@ -337,12 +337,42 @@ impl ExtraSettings {
                 self.invalid_policy_rows.retain(|(key, _)| key != k.trim());
             }
             match k.trim() {
-                "adv.accelerator" if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp") => self.accelerator = v.to_owned(),
-                "adv.accelerator_tile" if v.parse::<usize>().is_ok_and(|n| n > 0 && i64::try_from(n).is_ok()) => self.accelerator_tile = v.parse().expect("validated tile"),
-                "adv.accelerator_halo" if v.parse::<usize>().is_ok_and(|n| i64::try_from(n).is_ok()) => self.accelerator_halo = v.parse().expect("validated halo"),
-                "adv.accelerator_budget_ms" if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) => self.accelerator_budget_ms = v.parse().expect("validated budget"),
-                "adv.denoise_grain_mode" if matches!(v, "off" | "remove" | "preserve" | "synthesize") => self.denoise_grain_mode = v.to_owned(),
-                key @ ("adv.accelerator" | "adv.accelerator_tile" | "adv.accelerator_halo" | "adv.accelerator_budget_ms" | "adv.denoise_grain_mode") => self.invalid_policy_rows.push((key.to_owned(), raw_value.to_owned())),
+                "adv.accelerator"
+                    if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp")
+                        || ["gpu:", "npu:"].iter().any(|prefix| {
+                            v.strip_prefix(prefix).is_some_and(|id| !id.is_empty())
+                        }) =>
+                {
+                    self.accelerator = v.to_owned()
+                }
+                "adv.accelerator_tile"
+                    if v.parse::<usize>()
+                        .is_ok_and(|n| n > 0 && i64::try_from(n).is_ok()) =>
+                {
+                    self.accelerator_tile = v.parse().expect("validated tile")
+                }
+                "adv.accelerator_halo"
+                    if v.parse::<usize>().is_ok_and(|n| i64::try_from(n).is_ok()) =>
+                {
+                    self.accelerator_halo = v.parse().expect("validated halo")
+                }
+                "adv.accelerator_budget_ms"
+                    if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) =>
+                {
+                    self.accelerator_budget_ms = v.parse().expect("validated budget")
+                }
+                "adv.denoise_grain_mode"
+                    if matches!(v, "off" | "remove" | "preserve" | "synthesize") =>
+                {
+                    self.denoise_grain_mode = v.to_owned()
+                }
+                key @ ("adv.accelerator"
+                | "adv.accelerator_tile"
+                | "adv.accelerator_halo"
+                | "adv.accelerator_budget_ms"
+                | "adv.denoise_grain_mode") => self
+                    .invalid_policy_rows
+                    .push((key.to_owned(), raw_value.to_owned())),
                 "adv.data_dir" => self.data_dir = v.to_owned(),
                 "adv.ffmpeg_path" => self.ffmpeg_path = v.to_owned(),
                 "adv.vlc_path" => self.vlc_path = v.to_owned(),
@@ -786,9 +816,28 @@ pub fn save_grain_mode(mode: &str) -> Result<(), String> {
 }
 
 /// Persist the accelerator policy without changing other settings.
-pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, budget_ms: f64) -> Result<(), String> {
-    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp")
-        || tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+fn valid_accelerator(value: &str) -> bool {
+    if matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+        return true;
+    }
+    let report = disc_os_ffi::compute::probe();
+    report.devices.iter().any(|device| {
+        value == format!("{}:{}", device.backend, device.id)
+            && match device.backend.as_str() {
+                "gpu" => report.gpu.is_ok(),
+                "npu" => report.npu.is_ok(),
+                _ => false,
+            }
+    })
+}
+
+pub fn save_accelerator_options(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+) -> Result<(), String> {
+    if !valid_accelerator(accelerator) || tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
         return Err("Invalid accelerator policy".into());
     }
     save_setting_lines(&[
@@ -802,7 +851,7 @@ pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, bud
 /// Repair one persisted policy row without rewriting other policy rows.
 pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
     let valid = match key {
-        "adv.accelerator" => matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp"),
+        "adv.accelerator" => valid_accelerator(value),
         "adv.accelerator_tile" => value.parse::<usize>().is_ok_and(|n| n > 0),
         "adv.accelerator_halo" => value.parse::<usize>().is_ok(),
         "adv.accelerator_budget_ms" => value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0),
@@ -1551,6 +1600,14 @@ mod tests {
 
     #[test]
     fn invalid_policy_rows_remain_visible_and_round_trip_until_repaired() {
+        if std::env::var_os("DISC_LIBRARY_POLICY_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "overrides::tests::invalid_policy_rows_remain_visible_and_round_trip_until_repaired"])
+                .env("DISC_LIBRARY_POLICY_CHILD", "1")
+                .status().unwrap();
+            assert!(status.success(), "isolated invalid policy test failed");
+            return;
+        }
         let _lock = env_read_lock();
         let _data = TestDataDir::new("invalid-policy-rows");
         let path = unified_data_dir().join("settings");

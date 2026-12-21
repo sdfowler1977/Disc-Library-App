@@ -167,6 +167,7 @@ fn node_accelerators() -> Vec<Accelerator> {
 }
 
 /// The kernel driver a sysfs uevent names, when the OS records one.
+#[cfg(target_os = "linux")]
 fn driver_from_uevent(text: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix("DRIVER=").map(str::trim))

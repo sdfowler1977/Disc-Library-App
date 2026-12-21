@@ -833,6 +833,195 @@ fn rpc_device_schema_matches_measured_inventory() {
         let tool = catalog["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["properties"]["device"]["enum"],json!(ids));
     }
-    assert_eq!(server.call("set_configuration",json!({"device":"absent"}))["isError"],true);
-    assert_eq!(server.call("get_configuration",json!({}))["structuredContent"]["devices"],json!(devices));
+    assert_eq!(
+        server.call("set_configuration", json!({"device":"absent"}))["isError"],
+        true
+    );
+    assert_eq!(
+        server.call("get_configuration", json!({}))["structuredContent"]["devices"],
+        json!(devices)
+    );
+    let before = server.call("get_configuration", json!({}))["structuredContent"].clone();
+    for id in ["gpu:unavailable-device", "npu:unavailable-device"] {
+        let rejected = server.call("set_configuration", json!({"device":id}));
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        let after = server.call("get_configuration", json!({}));
+        assert_eq!(after["structuredContent"]["device"], before["device"]);
+    }
+}
+
+#[test]
+fn auto_backend_reports_actual_tiles_and_preserves_pixels() {
+    let data = data_dir();
+    let input = data.join("source.ppm");
+    let pixels = color_frame(&input, 39, 27);
+    let server = Server::start(&data);
+    let selected = server.call(
+        "accelerator.select",
+        json!({"accelerator":"auto","tile":16,"halo":2}),
+    );
+    assert_ne!(selected["isError"], true, "{selected}");
+    let output = data.join("auto");
+    let result = server.call(
+        "accelerator.bench",
+        json!({"input":input,"out":output,"scale":2}),
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let report = &result["structuredContent"];
+    assert_eq!(report["requested"], "auto");
+    let tiles = report["tiles"].as_u64().unwrap();
+    let cpu = report["cpu_tiles"].as_u64().unwrap();
+    let operators = report["device_operators"].as_array().unwrap();
+    assert_eq!(tiles, cpu + operators.len() as u64);
+    assert_eq!(report["device_tile_count"], operators.len());
+    for class in ["gpu", "npu", "dsp"] {
+        assert_eq!(
+            report[format!("{class}_tiles")],
+            operators.iter().filter(|op| op["backend"] == class).count()
+        );
+    }
+    check_frame(&output.join("frame.ppm"), &pixels, 39, 27, 2);
+}
+
+#[test]
+fn backend_overrides_are_scoped_and_report_measured_output() {
+    let data = data_dir();
+    let input = data.join("picture.ppm");
+    color_frame(&input, 37, 23);
+    let server = Server::start(&data);
+    let selected = server.call(
+        "accelerator.select",
+        json!({"accelerator":"cpu","tile":16,"halo":2}),
+    );
+    assert_eq!(selected["structuredContent"]["requested"], "cpu");
+    let inventory = server.call("accelerator.probe", json!({}))["structuredContent"]["devices"]
+        .as_array().cloned().unwrap();
+    let invalid = server.request(json!({"jsonrpc":"2.0","id":1,"method":"accelerator.bench",
+        "params":{"backend":"invalid","input":input,"out":data.join("invalid")}}));
+    assert!(invalid["error"].is_object(), "{invalid}");
+    assert!(!data.join("invalid/frame.ppm").exists());
+    let cli = |mode: &str, out: &Path, scale: usize| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .arg("--accel-bench")
+            .arg(&input)
+            .args(["--backend", mode, "--out"])
+            .arg(out)
+            .arg("--scale")
+            .arg(scale.to_string())
+            .output()
+            .unwrap()
+    };
+    let cli_probe = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--accel-probe", "--backend", "cpu"])
+        .output().unwrap();
+    assert!(cli_probe.status.success(), "{}", String::from_utf8_lossy(&cli_probe.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&cli_probe.stdout).unwrap()["requested"], "cpu");
+    assert!(!cli("invalid", &data.join("bad"), 1).status.success());
+    let conflict = server.request(json!({"jsonrpc":"2.0","id":3,"method":"accelerator.bench",
+        "params":{"input":input,"out":data.join("conflict"),"backend":"cpu","accelerator":"gpu"}}));
+    assert!(conflict["error"].is_object(), "{conflict}");
+    let alias = server.request(json!({"jsonrpc":"2.0","id":4,"method":"accelerator.bench",
+        "params":{"input":input,"out":data.join("alias"),"accelerator":"cpu"}}));
+    assert!(alias["error"].is_null(), "{alias}");
+    assert_eq!(alias["result"]["requested"], "cpu");
+    for scale in [1, 2] {
+        let cpu_dir = data.join(format!("reference-{scale}"));
+        let cpu = cli("cpu", &cpu_dir, scale);
+        assert!(
+            cpu.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cpu.stderr)
+        );
+        let (_, _, expected) = ppm(&cpu_dir.join("frame.ppm"));
+        for mode in ["gpu", "npu", "dsp"] {
+            let cli_dir = data.join(format!("cli-{mode}-{scale}"));
+            let output = cli(mode, &cli_dir, scale);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let rpc_dir = data.join(format!("rpc-{mode}-{scale}"));
+            let rpc = server.request(json!({"jsonrpc":"2.0","id":2,"method":"accelerator.bench",
+                "params":{"input":input,"out":rpc_dir,"scale":scale,"backend":mode}}));
+            assert!(rpc["error"].is_null(), "{rpc}");
+            for (report, dir) in [(&receipt, cli_dir), (&rpc["result"], rpc_dir)] {
+                assert_eq!(report["requested"], mode, "{report}");
+                assert_eq!(report["within_tolerance"], true, "{report}");
+                assert!(
+                    report["max_pixel_error"]
+                        .as_u64()
+                        .is_some_and(|error| error <= 1),
+                    "{report}"
+                );
+                let mse = report["mse"].as_f64().unwrap();
+                assert!(mse >= 0.0 && mse <= 1.0, "{report}");
+                assert!(
+                    if mse == 0.0 {
+                        report["psnr_db"].is_null()
+                    } else {
+                        report["psnr_db"].as_f64().is_some_and(|psnr| psnr >= 48.0)
+                    },
+                    "{report}"
+                );
+                let operators = report["device_operators"].as_array().unwrap();
+                let total = report["cpu_tiles"].as_u64().unwrap() + operators.len() as u64;
+                assert_eq!(report["tiles"], total);
+                assert_eq!(report["device_tile_count"], operators.len());
+                for class in ["gpu", "npu", "dsp"] {
+                    assert_eq!(
+                        report[format!("{class}_tiles")],
+                        operators.iter().filter(|op| op["backend"] == class).count()
+                    );
+                }
+                if report[format!("{mode}_tiles")] == 0 {
+                    assert!(
+                        report["fallback_reason"]
+                            .as_str()
+                            .is_some_and(|reason| !reason.is_empty()),
+                        "{report}"
+                    );
+                }
+                for op in operators {
+                    if let Some(id) = op["device_id"].as_str() {
+                        assert!(inventory.iter().any(|device| device["id"] == id && device["available"] == true), "{op}");
+                    } else {
+                        assert_eq!(op["backend"], "gpu", "{op}");
+                        assert!(!cfg!(windows), "{op}");
+                        assert!(inventory.iter().filter(|device| device["backend"] == "gpu" && device["available"] == true).count() > 1, "{op}");
+                    }
+                    assert!(
+                        op["max_pixel_error"]
+                            .as_u64()
+                            .is_some_and(|error| error <= 1),
+                        "{op}"
+                    );
+                    assert!(op["elapsed_us"].as_f64().is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0), "{op}");
+                    if op["backend"] == "npu" {
+                        assert_eq!(op["api"], "HTP", "{op}");
+                        assert_eq!(op["operators"], if scale == 1 { json!(["Conv2d"]) } else { json!(["Conv2d", "DepthToSpace"]) }, "{op}");
+                    } else if op["backend"] == "gpu" && cfg!(windows) {
+                        assert_eq!(op["api"], "DirectML", "{op}");
+                    }
+                }
+                let (width, height, actual) = ppm(&dir.join("frame.ppm"));
+                assert_eq!((width, height), (37 * scale, 23 * scale));
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{report}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        server.call("accelerator.probe", json!({}))["structuredContent"]["requested"],
+        "cpu"
+    );
 }
