@@ -2195,16 +2195,17 @@ fn probe_transport_file(path: &Path, family: LegacyFamily, size: u64) -> R<Legac
                 }
             }
             TsCodec::H264 => {
-                let (w, h) = crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(&track.bytes)
-                    .map(|d| (d.width() as u32, d.height() as u32))
-                    .unwrap_or((0, 0));
+                let (w, h, interlaced) =
+                    crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(&track.bytes)
+                        .map(|d| (d.width() as u32, d.height() as u32, d.is_interlaced_sps()))
+                        .unwrap_or((0, 0, false));
                 survey.video = Some(LegacyVideo {
                     codec: LegacyCodec::H264,
                     label: "h264".to_owned(),
                     width: w,
                     height: h,
                     fps: Some((25, 1)),
-                    interlaced: Some(false),
+                    interlaced: Some(interlaced),
                 });
             }
             TsCodec::Ac3 => {
@@ -2356,13 +2357,17 @@ fn probe_mp4_file(path: &Path, size: u64) -> R<LegacySurvey> {
             "mp4v" | "m2v1" | "mp2v" => LegacyCodec::Mpeg2,
             _ => LegacyCodec::Other,
         };
+        let interlaced = v.field_order.is_some_and(|(fields, _)| fields == 2)
+            || (matches!(v.codec.as_str(), "avc1" | "avc3")
+                && crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&v.avcc_record)
+                    .is_ok_and(|d| d.is_interlaced_sps()));
         survey.video = Some(LegacyVideo {
             codec,
             label: v.codec.clone(),
             width: v.width,
             height: v.height,
             fps,
-            interlaced: Some(false),
+            interlaced: Some(interlaced),
         });
         let frames = v.sizes.len() as u64;
         survey.frames = Some(frames);
@@ -2580,20 +2585,30 @@ pub fn validate_defaults(x: &Value) -> R<()> {
         }
     }
     if let Some(value) = obj.get("source") {
-        if !value.is_null() && !value.is_string() {
-            return Err("legacy_intake source must be a path string".into());
+        if value.is_null() {
+            return Err("source must not be null".into());
+        }
+        let s = value
+            .as_str()
+            .ok_or("legacy_intake source must be a path string")?;
+        if s.trim().is_empty() {
+            return Err("source must not be empty".into());
         }
     }
     if let Some(value) = obj.get("sources") {
-        if !value.is_null() {
-            let items = value
-                .as_array()
-                .ok_or("legacy_intake sources must be an array of paths")?;
-            for item in items {
-                match item.as_str() {
-                    Some(s) if !s.trim().is_empty() => {}
-                    _ => return Err("Every source of the intake must be a path".into()),
-                }
+        if value.is_null() {
+            return Err("sources must not be null".into());
+        }
+        let items = value
+            .as_array()
+            .ok_or("legacy_intake sources must be an array of paths")?;
+        if items.is_empty() {
+            return Err("sources must not be empty".into());
+        }
+        for item in items {
+            match item.as_str() {
+                Some(s) if !s.trim().is_empty() => {}
+                _ => return Err("Every source of the intake must be a non-empty path".into()),
             }
         }
     }
@@ -2692,6 +2707,11 @@ pub fn cli(a: &[String]) -> Option<String> {
     let paths: Vec<String> = a.iter().skip(2).cloned().collect();
     if paths.is_empty() {
         return Some(json!({"error": "Give the file to survey"}).to_string());
+    }
+    if paths.iter().any(|p| p.trim().is_empty()) {
+        return Some(
+            json!({"error": "Every source of the intake must be a non-empty path"}).to_string(),
+        );
     }
     let mut files = Vec::new();
     for path in &paths {

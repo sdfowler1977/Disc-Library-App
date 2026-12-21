@@ -1008,8 +1008,11 @@ fn parse_setup_f64(value: f64, name: &str) -> R<f64> {
 }
 
 fn parse_setup_str(raw: &str, name: &str) -> R<f64> {
-    let value: f64 = raw
-        .trim()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    let value: f64 = trimmed
         .parse()
         .map_err(|_| format!("{name} needs a finite number"))?;
     parse_setup_f64(value, name)
@@ -1018,7 +1021,7 @@ fn parse_setup_str(raw: &str, name: &str) -> R<f64> {
 fn parse_delay_limit_str(raw: &str, name: &str) -> R<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("{name} needs a positive whole number"));
+        return Err(format!("{name} must not be empty"));
     }
     if trimmed.starts_with('-') {
         return Err(format!("{name} must not be negative"));
@@ -1080,9 +1083,14 @@ fn parse_setup_json(value: &serde_json::Value, name: &str) -> R<f64> {
 
 fn option(args: &[String], index: &mut usize, name: &str) -> R<String> {
     *index += 1;
-    args.get(*index)
+    let val = args
+        .get(*index)
         .cloned()
-        .ok_or_else(|| format!("{name} needs a value"))
+        .ok_or_else(|| format!("{name} needs a value"))?;
+    if val.trim().is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(val)
 }
 
 /// Command line entry for one calibration pass.
@@ -1104,9 +1112,24 @@ pub fn run(args: &[String]) -> R<String> {
     let mut reference: Option<String> = None;
     let mut crop = false;
     let mut positional: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut index = 1usize;
     while index < args.len() {
         let arg = args[index].clone();
+        if matches!(
+            arg.as_str(),
+            "--size"
+                | "--levels"
+                | "--setup"
+                | "--no-border"
+                | "--no-chroma"
+                | "--delay-limit"
+                | "--reference"
+                | "--crop-border"
+        ) && !seen.insert(arg.clone())
+        {
+            return Err(format!("Duplicate option {arg}"));
+        }
         match arg.as_str() {
             "--size" => {
                 let value = option(args, &mut index, "--size")?;
@@ -1115,7 +1138,7 @@ pub fn run(args: &[String]) -> R<String> {
             "--levels" => {
                 let value = option(args, &mut index, "--levels")?;
                 let setup = settings.levels.setup_ire;
-                settings.levels = match value.to_ascii_lowercase().as_str() {
+                settings.levels = match value.trim().to_ascii_lowercase().as_str() {
                     "legal" => Levels::legal(setup),
                     "full" => Levels::full_range(setup),
                     other => {
@@ -1157,6 +1180,9 @@ pub fn run(args: &[String]) -> R<String> {
     };
     if positional.len() > 2 {
         return Err("Use --vhs-calibrate INPUT OUTPUT [options]".into());
+    }
+    if input.trim().is_empty() || output.trim().is_empty() {
+        return Err("The calibration source and output paths must not be empty".into());
     }
     let container_kind = crate::tape_media::resolve_output_container(
         std::path::Path::new(output),
@@ -1273,9 +1299,10 @@ fn parse_operation_options(
     }
     let read_opt_path = |name: &str| -> R<Option<String>> {
         match obj.get(name) {
-            None | Some(serde_json::Value::Null) => Ok(None),
+            None => Ok(None),
+            Some(serde_json::Value::Null) => Err(format!("{name} must not be null")),
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-            Some(serde_json::Value::String(_)) => Ok(None),
+            Some(serde_json::Value::String(_)) => Err(format!("{name} must not be empty")),
             Some(_) => Err(format!("The calibration {name} must be a path string")),
         }
     };
@@ -1301,73 +1328,76 @@ fn parse_operation_options(
     let mut crop = false;
 
     if let Some(value) = obj.get("size") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or("size needs WIDTHxHEIGHT")?;
-            if !text.trim().is_empty() {
-                size = Some(parse_size_str(text, "size")?);
-            }
+        if value.is_null() {
+            return Err("size must not be null".into());
         }
+        let text = value.as_str().ok_or("size needs WIDTHxHEIGHT")?;
+        if text.trim().is_empty() {
+            return Err("size must not be empty".into());
+        }
+        size = Some(parse_size_str(text, "size")?);
     }
     if let Some(value) = obj.get("levels") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or("Use legal or full for levels")?;
-            if !text.trim().is_empty() {
-                let setup = settings.levels.setup_ire;
-                settings.levels = match text.trim().to_ascii_lowercase().as_str() {
-                    "legal" => Levels::legal(setup),
-                    "full" => Levels::full_range(setup),
-                    other => return Err(format!("Use legal or full for levels, got {other}")),
-                };
-            }
+        if value.is_null() {
+            return Err("levels must not be null".into());
         }
+        let text = value.as_str().ok_or("Use legal or full for levels")?;
+        if text.trim().is_empty() {
+            return Err("levels must not be empty".into());
+        }
+        let setup = settings.levels.setup_ire;
+        settings.levels = match text.trim().to_ascii_lowercase().as_str() {
+            "legal" => Levels::legal(setup),
+            "full" => Levels::full_range(setup),
+            other => return Err(format!("Use legal or full for levels, got {other}")),
+        };
     }
     if let Some(value) = obj.get("setup") {
-        if !value.is_null() {
-            settings.levels.setup_ire = parse_setup_json(value, "setup")?;
+        if value.is_null() {
+            return Err("setup must not be null".into());
         }
+        settings.levels.setup_ire = parse_setup_json(value, "setup")?;
     }
     if let Some(value) = obj.get("border") {
-        if !value.is_null() {
-            settings.border = value
-                .as_bool()
-                .ok_or("border must be true or false")?;
+        if value.is_null() {
+            return Err("border must not be null".into());
         }
+        settings.border = value.as_bool().ok_or("border must be true or false")?;
     }
     if let Some(value) = obj.get("chroma") {
-        if !value.is_null() {
-            let enabled = value
-                .as_bool()
-                .ok_or("chroma must be true or false")?;
-            settings.chroma_phase = enabled;
-            settings.chroma_delay = enabled;
-            settings.chroma_dc = enabled;
+        if value.is_null() {
+            return Err("chroma must not be null".into());
         }
+        let enabled = value.as_bool().ok_or("chroma must be true or false")?;
+        settings.chroma_phase = enabled;
+        settings.chroma_delay = enabled;
+        settings.chroma_dc = enabled;
     }
     if let Some(value) = obj.get("delay_limit") {
-        if !value.is_null() {
-            settings.chroma_delay_limit = parse_delay_limit_json(value, "delay_limit")?;
+        if value.is_null() {
+            return Err("delay_limit must not be null".into());
         }
+        settings.chroma_delay_limit = parse_delay_limit_json(value, "delay_limit")?;
     }
     if let Some(value) = obj.get("reference") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or("reference must be \"bars\" or a file path")?;
-            if !text.trim().is_empty() {
-                reference = Some(text.to_owned());
-            }
+        if value.is_null() {
+            return Err("reference must not be null".into());
         }
+        let text = value
+            .as_str()
+            .ok_or("reference must be \"bars\" or a file path")?;
+        if text.trim().is_empty() {
+            return Err("reference must not be empty".into());
+        }
+        reference = Some(text.to_owned());
     }
     if let Some(value) = obj.get("crop_border") {
-        if !value.is_null() {
-            crop = value
-                .as_bool()
-                .ok_or("crop_border must be true or false")?;
+        if value.is_null() {
+            return Err("crop_border must not be null".into());
         }
+        crop = value
+            .as_bool()
+            .ok_or("crop_border must be true or false")?;
     }
     settings.validate()?;
     Ok(ParsedCalibrationOptions {

@@ -4349,6 +4349,10 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
     Ok(values)
 }
 
+pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
+    operation_defaults(name, text).map(|_| ())
+}
+
 fn merge_widget_state_layer(
     target: &mut serde_json::Map<String, Value>,
     incoming: serde_json::Map<String, Value>,
@@ -4899,13 +4903,21 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
             let descriptor = probe
                 .descriptor(key)
                 .ok_or_else(|| format!("unknown setting: {key}"))?;
-            let typed = SettingValue::from_json(json_value, descriptor.kind)
-                .map_err(|e| e.to_string())?;
-            let text = match typed {
-                SettingValue::Bool(v) => v.to_string(),
-                SettingValue::Int(v) => v.to_string(),
-                SettingValue::Float(v) => v.to_string(),
-                SettingValue::Text(v) => v,
+            let text = if crate::settings_registry::OPERATIONS
+                .iter()
+                .any(|op| op.0 == key)
+                && json_value.is_object()
+            {
+                json_value.to_string()
+            } else {
+                let typed = SettingValue::from_json(json_value, descriptor.kind)
+                    .map_err(|e| e.to_string())?;
+                match typed {
+                    SettingValue::Bool(v) => v.to_string(),
+                    SettingValue::Int(v) => v.to_string(),
+                    SettingValue::Float(v) => v.to_string(),
+                    SettingValue::Text(v) => v,
+                }
             };
             settings_command(&["--settings-set".to_owned(), format!("{key}={text}")])?
         }
