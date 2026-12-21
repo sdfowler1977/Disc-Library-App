@@ -306,13 +306,28 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
-            Some("integer") => v.is_u64(),
-            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
+            Some("integer") => {
+                if d.get("minimum").and_then(V::as_i64) == Some(0) {
+                    v.is_u64()
+                } else {
+                    v.is_i64() || v.is_u64()
+                }
+            }
+            Some("number") => {
+                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
+                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+                } else {
+                    v.as_f64().is_some_and(f64::is_finite)
+                }
+            }
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
+            Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
                 Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
                 Some("number") => v.is_number(),
+                Some("integer") => v.is_i64() || v.is_u64(),
+                Some("object") => v.is_object(),
                 _ => false,
             })),
             _ => false,

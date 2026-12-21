@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 
-use super::super::analysis::AudioChunk;
+use super::super::analysis::{analyze_frame, AudioChunk, FrameAnalysis, VisualKind};
 use super::super::config::EngineSettings;
 #[cfg(windows)]
 use super::super::engine::EngineMode;
@@ -40,10 +40,83 @@ use super::stream::{Endpoint, RtmpStreamSink, SrtStreamSink, StreamTracks};
 use super::StudioSession;
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
+/// Measured audio/video capture telemetry exported from each rendered studio
+/// frame into both live playbook trigger evaluation and automatic scene rules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveCaptureMetrics {
+    pub pts_ms: u64,
+    pub visual: &'static str,
+    pub mean_luma: u8,
+    pub motion_energy: u32,
+    pub chroma_saturation: u32,
+    pub dark_pct: u32,
+    pub bright_pct: u32,
+    pub audio_active: bool,
+    pub audio_rms_dbfs_tenths: i32,
+    pub audio_level: f64,
+    pub idle_ms: u64,
+}
+
+impl LiveCaptureMetrics {
+    /// Convert a measured [`FrameAnalysis`] sample into live capture telemetry.
+    pub fn from_analysis(pts_ms: u64, analysis: &FrameAnalysis, idle_ms: u64) -> Self {
+        let visual = match analysis.visual {
+            VisualKind::Black => "black",
+            VisualKind::Static => "static",
+            VisualKind::ActiveVideo => "active_video",
+            VisualKind::ScrollingCredits => "scrolling_credits",
+            VisualKind::CommercialAd => "commercial_ad",
+        };
+        let audio_level = if analysis.audio_rms_dbfs_tenths <= -2000 {
+            0.0
+        } else {
+            10.0_f64
+                .powf(f64::from(analysis.audio_rms_dbfs_tenths) / 200.0)
+                .clamp(0.0, 1.0)
+        };
+        Self {
+            pts_ms,
+            visual,
+            mean_luma: analysis.mean_luma,
+            motion_energy: analysis.motion_energy,
+            chroma_saturation: analysis.chroma_saturation,
+            dark_pct: analysis.dark_pct,
+            bright_pct: analysis.bright_pct,
+            audio_active: analysis.audio_active,
+            audio_rms_dbfs_tenths: analysis.audio_rms_dbfs_tenths,
+            audio_level,
+            idle_ms,
+        }
+    }
+
+    /// Project this telemetry sample into a [`disc_library::hotkey_macros::SceneObservation`]
+    /// for automatic scene-rule evaluation.
+    pub fn to_observation(
+        &self,
+        window_title: &str,
+        window_process: &str,
+        time_of_day_ms: u64,
+    ) -> disc_library::hotkey_macros::SceneObservation {
+        disc_library::hotkey_macros::SceneObservation {
+            now_ms: self.pts_ms,
+            window_title: window_title.to_owned(),
+            window_process: window_process.to_owned(),
+            audio_level: self.audio_level,
+            idle_ms: self.idle_ms,
+            time_of_day_ms,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LiveCaptureControl {
     pub scene: Option<String>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+    pub latest_metrics: Option<LiveCaptureMetrics>,
+    pub auto_switcher: Option<disc_library::hotkey_macros::SceneSwitcher>,
+    pub pending_scene_switches: Vec<disc_library::hotkey_macros::SceneSwitch>,
+    pub window_title: String,
+    pub window_process: String,
 }
 
 /// Track one is the program bus. Additional inputs follow the visible
@@ -302,6 +375,8 @@ fn run(
     let start = Instant::now();
     let mut count = 0u64;
     let mut audio = AudioSource::open();
+    let mut prev_canvas: Option<Frame> = None;
+    let mut idle_since_ms: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
@@ -319,6 +394,43 @@ fn run(
         }
         let chunk = mix_scene_audio(&mut session, pts, audio.read(), &tracks)?;
         let frame = session.step(pts, chunk.as_ref())?;
+        let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
+        if matches!(analysis.visual, VisualKind::Static | VisualKind::Black) && !analysis.audio_active {
+            idle_since_ms.get_or_insert(pts);
+        } else {
+            idle_since_ms = None;
+        }
+        let idle_ms = idle_since_ms.map_or(0, |since| pts.saturating_sub(since));
+        let metrics = LiveCaptureMetrics::from_analysis(pts, &analysis, idle_ms);
+        if let Some(control) = &control {
+            if let Ok(mut ctrl) = control.lock() {
+                ctrl.latest_metrics = Some(metrics.clone());
+                let title = if ctrl.window_title.is_empty() {
+                    session
+                        .scenes()
+                        .active_scene()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default()
+                } else {
+                    ctrl.window_title.clone()
+                };
+                let process = ctrl.window_process.clone();
+                let tod_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_millis() as u64) % 86_400_000)
+                    .unwrap_or(0);
+                let obs = metrics.to_observation(&title, &process, tod_ms);
+                if let Some(switcher) = ctrl.auto_switcher.as_mut() {
+                    if let Some(switch) = switcher.evaluate(&obs) {
+                        if session.scenes().scenes.iter().any(|s| s.name == switch.scene) {
+                            ctrl.scene = Some(switch.scene.clone());
+                        }
+                        ctrl.pending_scene_switches.push(switch);
+                    }
+                }
+            }
+        }
+        prev_canvas = Some(frame.canvas);
         if frame.video_kind != super::encoder::PacketKind::Config {
             count += 1;
             frames.store(count, Ordering::Relaxed);

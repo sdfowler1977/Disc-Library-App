@@ -155,36 +155,52 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         down = None
                     }
                 }
-                0x100 => {
-                    dirty = true;
-                    match msg.wp {
-                        27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                            a.accelerator_editing = None;
-                            a.all = false;
+                0x100 | 0x101 | 0x104 | 0x105 => {
+                    let key_event = key_event_from_msg(&msg);
+                    let hotkey_consumed = if let Some(ref ev) = key_event {
+                        let is_chord = !ev.stroke.modifiers().is_empty()
+                            || (ev.stroke.key().starts_with('f') && ev.stroke.key().len() >= 2);
+                        if is_chord || !a.is_text_input_focused() {
+                            a.dispatch_platform_hotkey(ev)
+                        } else {
+                            false
                         }
-                        27 => a.close(),
-                        13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                            if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
-                        }
-                        9 => {
-                            let len = a.hits.len().max(1);
-                            a.focus = if get_key_state(16) < 0 {
-                                a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                            } else {
-                                a.focus.wrapping_add(1) % len
+                    } else {
+                        false
+                    };
+                    if hotkey_consumed {
+                        dirty = true;
+                    } else if msg.id == 0x100 {
+                        dirty = true;
+                        match msg.wp {
+                            27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                a.accelerator_editing = None;
+                                a.all = false;
                             }
-                        }
-                        13 | 32 if a.focus < a.hits.len() => {
-                            hit = Some(a.focus);
-                        }
-                        65 if ctrl => a.all = true,
-                        86 if ctrl => a.input(&clip(win, None)),
-                        13 if a.page == Page::Details => {
-                            if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
-                                hit = Some(i)
+                            27 => a.close(),
+                            13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                             }
+                            9 => {
+                                let len = a.hits.len().max(1);
+                                a.focus = if get_key_state(16) < 0 {
+                                    a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+                                } else {
+                                    a.focus.wrapping_add(1) % len
+                                }
+                            }
+                            13 | 32 if a.focus < a.hits.len() => {
+                                hit = Some(a.focus);
+                            }
+                            65 if ctrl => a.all = true,
+                            86 if ctrl => a.input(&clip(win, None)),
+                            13 if a.page == Page::Details => {
+                                if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
+                                    hit = Some(i)
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 0x102 if !ctrl => {

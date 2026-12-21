@@ -959,7 +959,24 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         }
         "media_organizer" => {
             if let Some(folder) = x.get("source_folder").and_then(Value::as_str) {
-                let mut files = crate::media_organizer::media_in_folder(Path::new(folder))?;
+                let extensions = match x.get("extensions") {
+                    Some(Value::String(spec)) => crate::media_organizer::parse_extensions(spec),
+                    Some(Value::Array(list)) => list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .flat_map(crate::media_organizer::parse_extensions)
+                        .collect(),
+                    _ => crate::library::configured_extensions(),
+                };
+                let probe_content = x
+                    .get("probe_content")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(crate::library::configured_probe_content);
+                let mut files = crate::media_organizer::media_in_folder_with(
+                    Path::new(folder),
+                    &extensions,
+                    probe_content,
+                )?;
                 files.sort();
                 if files.is_empty() { return Err("No supported media in source folder".into()); }
                 let destination = Path::new(field(x, "output")?);

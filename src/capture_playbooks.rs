@@ -1642,6 +1642,26 @@ pub fn run(
     state: &VariableTable,
     executor: &dyn ActionExecutor,
 ) -> R<RunReport> {
+    run_inner(playbook, state, executor, true)
+}
+
+/// Evaluate only a playbook's trigger blocks against live runtime variables.
+/// Unconditional base action blocks are skipped so automatic event-stream
+/// evaluation runs actions only when a trigger condition actually holds.
+pub fn run_triggers(
+    playbook: &Playbook,
+    state: &VariableTable,
+    executor: &dyn ActionExecutor,
+) -> R<RunReport> {
+    run_inner(playbook, state, executor, false)
+}
+
+fn run_inner(
+    playbook: &Playbook,
+    state: &VariableTable,
+    executor: &dyn ActionExecutor,
+    include_base: bool,
+) -> R<RunReport> {
     let mut variables = playbook.variables.clone();
     variables.extend_from(state);
     let mut report = RunReport {
@@ -1650,7 +1670,9 @@ pub fn run(
         actions_run: 0,
         failures: Vec::new(),
     };
-    run_block(&playbook.base_actions, &variables, executor, &mut report);
+    if include_base {
+        run_block(&playbook.base_actions, &variables, executor, &mut report);
+    }
     for trigger in &playbook.triggers {
         let label = trigger
             .name
@@ -2436,5 +2458,42 @@ command_that_does_not_exist
         assert_eq!(report.actions_run, 0);
         assert_eq!(report.failures.len(), 1);
         assert!(report.failures[0].error.contains("does not know"));
+    }
+
+    #[test]
+    fn run_triggers_skips_base_actions_and_fires_matching_triggers() {
+        let source = "\
+# Live Trigger
+
+```action
+capture_stop
+```
+
+```trigger
+name: on-scene
+when: scene == 'Studio' and video.mean_luma > 20
+```
+
+```action
+audio_mute track=1 mute=true
+```
+";
+        let playbook = Playbook::parse(source).unwrap();
+        let recorder = Recorder::new(&[]);
+        let mut quiet = VariableTable::new();
+        quiet.insert("scene", Value::Str("Other".into())).unwrap();
+        quiet.insert("video.mean_luma", Value::Num(5.0)).unwrap();
+        let report = run_triggers(&playbook, &quiet, &recorder).unwrap();
+        assert!(report.triggers_fired.is_empty());
+        assert_eq!(report.actions_run, 0);
+        assert!(recorder.ran().is_empty());
+
+        let mut live = VariableTable::new();
+        live.insert("scene", Value::Str("Studio".into())).unwrap();
+        live.insert("video.mean_luma", Value::Num(80.0)).unwrap();
+        let report = run_triggers(&playbook, &live, &recorder).unwrap();
+        assert_eq!(report.triggers_fired, vec!["on-scene".to_string()]);
+        assert_eq!(report.actions_run, 1);
+        assert_eq!(recorder.ran(), vec!["audio_mute(2)".to_string()]);
     }
 }

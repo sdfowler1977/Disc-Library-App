@@ -44,16 +44,22 @@ const JOURNAL_FILE: &str = "journal.jsonl";
 // Titles
 // ---------------------------------------------------------------------------
 
-/// The file extensions the catalog recognizes as media.
+/// The file extensions the catalog recognizes as media, routed through the
+/// configurable `media_organizer` format union and signature prober.
 pub fn is_media(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|x| x.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "mp4" | "mkv" | "avi" | "m4v" | "mov" | "mpg" | "mpeg" | "ts" | "webm" | "wmv"
-    )
+    let extensions = crate::library::configured_extensions();
+    let probe = crate::library::configured_probe_content();
+    is_media_with(path, &extensions, probe)
+}
+
+/// Whether `path` matches an explicit extension list or, when enabled, a
+/// recognized media signature on disk.
+pub fn is_media_with<S: AsRef<str>>(
+    path: &Path,
+    extensions: &[S],
+    probe_content: bool,
+) -> bool {
+    crate::media_organizer::is_media_or_probe_with(path, extensions, probe_content)
 }
 
 /// The title a file name states.
@@ -745,6 +751,34 @@ impl Catalog {
             false
         });
         Ok(report)
+    }
+
+    /// Project the scanned catalog into a portable [`crate::media_organizer::MediaCatalog`]
+    /// for identity normalization and quality-ranked duplicate grouping.
+    pub fn to_media_catalog(&self) -> crate::media_organizer::MediaCatalog {
+        let mut catalog = crate::media_organizer::MediaCatalog::new();
+        for entry in self.entries.values() {
+            let path = Path::new(&entry.path);
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let tags = crate::media_organizer::auto_tag(path);
+            let facts = crate::media_organizer::QualityFacts {
+                size_bytes: entry.size,
+                height: tags.resolution,
+                bitrate_kbps: None,
+                video_codec: tags.video_codec,
+                audio_channels: tags.audio_channels,
+                hdr: tags.hdr,
+            };
+            let _ = catalog.add(file_name, tags, Some(facts));
+        }
+        catalog
+    }
+
+    /// Quality-ranked duplicate groups computed through [`crate::media_organizer::MediaCatalog`].
+    pub fn organizer_duplicate_groups(&self) -> Vec<crate::media_organizer::DuplicateGroup> {
+        self.to_media_catalog().duplicate_groups()
     }
 
     /// Takes the full content digest of every entry that does not hold

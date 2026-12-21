@@ -327,7 +327,7 @@ fn stream_deck_rpc_harness() {
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // Shared, product, studio and picture tools plus registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 20 + 4 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -374,6 +374,13 @@ fn stream_deck_rpc_harness() {
         "replay_save",
         "studio_export",
         "playbook_run",
+        "playbook_list",
+        "hotkey_profile_load",
+        "macro_run",
+        "scene_observe",
+        "organizer_scan",
+        "organizer_organize",
+        "organizer_ingest",
         "studio_events",
         "dvd_nav",
     ] {
@@ -600,6 +607,7 @@ audio_gain track=2 gain_db=\"-6\"
     assert_eq!(digest, export["sha256"].as_str().expect("the digest"));
     let bundle: V = serde_json::from_slice(&bytes).expect("the export parses");
     assert_eq!(bundle["format"], "studio-export 1");
+    assert!(bundle.get("exported_at_ms").is_none(), "studio export must carry no exported_at_ms timestamp trail");
     assert_eq!(bundle["encoder"], json!({"codec":"hevc","preference":"software"}));
     assert_eq!(bundle["replay"]["retention_ms"], json!(5400000));
     let exported_playbooks: Vec<&str> = bundle["playbooks"]
