@@ -123,10 +123,18 @@ fn resize_clip(
     if target_width < 16 {
         return Err("render width would be below 16".into());
     }
-    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
-        crate::media_pipeline::types::MemoryPolicy::Standard,
-        false,
-    );
+    let mem_policy = match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            crate::media_pipeline::types::MemoryPolicy::Standard
+        }
+        crate::memory_budget::ResourceMode::Performance => {
+            crate::media_pipeline::types::MemoryPolicy::Performance
+        }
+        crate::memory_budget::ResourceMode::Yolo => {
+            crate::media_pipeline::types::MemoryPolicy::Yolo
+        }
+    };
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(mem_policy, false);
     let total = clip.frames.len();
     for (index, frame) in clip.frames.iter_mut().enumerate() {
         let (y, u, v) =
@@ -572,16 +580,15 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     if poll_ms == 0 {
         return Err("poll_ms must be positive".into());
     }
-    let workers = usize::try_from(number(
-        input,
-        "workers",
-        std::thread::available_parallelism()
-            .map(|n| n.get() as u64)
-            .unwrap_or(1),
-    )?)
-    .map_err(|_| "workers exceeds platform range")?;
+    crate::engine_cli::sync_memory_budget_settings()?;
+    let host_cores = crate::memory_budget::host_cpu_cores();
+    let mut workers = usize::try_from(number(input, "workers", host_cores as u64)?)
+        .map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
+    }
+    if crate::memory_budget::shared_policy().mode.is_yolo() {
+        workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
         u32::try_from(number(input, key, if key == "factor" { 2 } else { 3 })?)
@@ -895,16 +902,15 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         "watch_status" => return Ok(watch_status()),
         _ => {}
     }
-    let workers = number(
-        input,
-        "workers",
-        std::thread::available_parallelism()
-            .map(|n| n.get() as u64)
-            .unwrap_or(1),
-    )?;
-    let workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
+    crate::engine_cli::sync_memory_budget_settings()?;
+    let host_cores = crate::memory_budget::host_cpu_cores();
+    let workers = number(input, "workers", host_cores as u64)?;
+    let mut workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
+    }
+    if crate::memory_budget::shared_policy().mode.is_yolo() {
+        workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {
         concurrency: workers,

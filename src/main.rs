@@ -120,6 +120,10 @@ fn main() {
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
+    a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),
