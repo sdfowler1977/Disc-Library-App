@@ -2464,6 +2464,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "recipe_history",
+        "Recorded recipe history and learned overrides (action inspect, warm_start, reset or diff; file; source or fingerprint)",
+        "{}",
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,

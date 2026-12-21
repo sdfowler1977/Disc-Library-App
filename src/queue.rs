@@ -20,6 +20,13 @@ pub fn home() -> PathBuf {
     }
     crate::overrides::resolve_data_dir(&ex).value
 }
+/// The file the product keeps the recipes of its finished jobs in: the
+/// history beside the queue's own state in the data directory. Every surface
+/// that reads or writes the product history without naming a file resolves
+/// through this one place.
+pub fn recipe_history_file() -> PathBuf {
+    home().join("recipe-history.json")
+}
 pub fn id() -> String {
     format!(
         "{}-{}",

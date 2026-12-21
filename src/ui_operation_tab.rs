@@ -428,6 +428,9 @@ impl OperationPanel {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         }
+        if self.kind == "recipe_history" {
+            fields.retain(|field| *field != "source:path" || self.action == "warm_start");
+        }
         fields
     }
     fn effective_bool(&self, key: &str) -> bool {
@@ -480,7 +483,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "recipe_history"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +853,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "recipe_history" {
+                "inspect"
             } else {
                 "render"
             };
@@ -963,6 +971,10 @@ impl App {
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
+                "inspect" => "inspect",
+                "warm_start" => "warm_start",
+                "reset" => "reset",
+                "diff" => "diff",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1464,7 +1476,7 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", "inspect" => "Inspect history", "warm_start" => "Warm start", "reset" => "Revert overrides", "diff" => "Diff recipes", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }

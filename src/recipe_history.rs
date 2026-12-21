@@ -133,6 +133,33 @@ pub fn source_fingerprint(content: &[u8]) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+/// The fingerprint the product records for a source file: its size and the
+/// leading and trailing windows of its bytes, hashed together so that a whole
+/// film does not have to be held in memory. The surface that records a
+/// finished job and the surface that warms a new one on a source read the
+/// file through this one shape, or a source never meets the record it was
+/// learned from.
+pub fn file_fingerprint(path: &Path) -> Result<u64, String> {
+    use std::io::{Read, Seek};
+    const WINDOW: usize = 1 << 16;
+    let read = |error: std::io::Error| format!("read {}: {error}", path.display());
+    let mut file = fs::File::open(path).map_err(read)?;
+    let length = file.metadata().map_err(read)?.len();
+    let head = WINDOW.min(length as usize);
+    let mut content = Vec::with_capacity(head + WINDOW + 8);
+    content.extend_from_slice(&length.to_be_bytes());
+    file.by_ref()
+        .take(head as u64)
+        .read_to_end(&mut content)
+        .map_err(read)?;
+    if length > head as u64 {
+        file.seek(std::io::SeekFrom::End(-(WINDOW as i64)))
+            .map_err(read)?;
+        file.read_to_end(&mut content).map_err(read)?;
+    }
+    Ok(source_fingerprint(&content))
+}
+
 /// Expand a fingerprint into a feature vector: each of the eight bytes becomes
 /// a value in zero to one. Sources with closely matching fingerprints land
 /// close together in this space; the distance between two vectors is Euclidean.
@@ -249,6 +276,45 @@ pub struct HistoryReport {
     pub classes: Vec<ClassReport>,
     /// The product baseline.
     pub baseline: Recipe,
+}
+
+/// One class's learned overrides measured against the product baseline: the
+/// recipe the class started from, the first override recorded for it, and the
+/// default its overrides have moved to. This is the diff of a class's recipe
+/// and overrides.
+#[derive(Clone, Debug)]
+pub struct ClassDiff {
+    /// The class anchor fingerprint.
+    pub anchor: u64,
+    /// Recorded jobs that fall inside the class radius of the anchor.
+    pub records: usize,
+    /// Override observations recorded for the class.
+    pub overrides: usize,
+    /// The product baseline the class started from.
+    pub baseline: Recipe,
+    /// The first override the class recorded, when it recorded any.
+    pub first_override: Option<Recipe>,
+    /// The class default the overrides hold now; it equals the baseline while
+    /// no consistent override has shifted it.
+    pub learned: Recipe,
+    /// True when the learned default differs from the product baseline.
+    pub changed: bool,
+}
+
+impl ClassDiff {
+    /// The JSON one class diff reports: the baseline, the first override and
+    /// the learned default as recipes, with the counts behind them.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "anchor": self.anchor,
+            "records": self.records,
+            "overrides": self.overrides,
+            "baseline": recipe_json(self.baseline),
+            "first_override": self.first_override.map(recipe_json),
+            "learned": recipe_json(self.learned),
+            "changed": self.changed,
+        })
+    }
 }
 
 /// True when two recipes agree within every dimension's tolerance.
@@ -582,6 +648,31 @@ impl RecipeHistory {
                 .collect(),
             baseline: Recipe::baseline(),
         }
+    }
+
+    /// One diff per class, ordered by anchor fingerprint: the product
+    /// baseline the class started from, the first override recorded for it,
+    /// and the default its overrides have moved to.
+    pub fn diff(&self) -> Vec<ClassDiff> {
+        let mut out: Vec<ClassDiff> = self
+            .classes
+            .values()
+            .map(|class| ClassDiff {
+                anchor: class.anchor,
+                records: self
+                    .records()
+                    .iter()
+                    .filter(|record| fingerprint_distance(record.fingerprint, class.anchor) <= CLASS_RADIUS)
+                    .count(),
+                overrides: class.observations.len(),
+                baseline: Recipe::baseline(),
+                first_override: class.observations.first().copied(),
+                learned: class.default,
+                changed: class.default != Recipe::baseline(),
+            })
+            .collect();
+        out.sort_by_key(|diff| diff.anchor);
+        out
     }
 
     /// Clear every record and class. The next job starts from the product
