@@ -183,7 +183,11 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
-                "shortcut" | "scene" | "preset" => continue,
+                "sources" if name == "legacy_intake" => {
+                    props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
+                }
+                "shortcut" | "scene" => continue,
+                "preset" if name != "restore_presets" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),
@@ -195,6 +199,27 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     _ => json!({"type":"string"}),
                 },
             }
+        }
+        if name == "vhs_calibration" {
+            props["delay_limit"] = json!({"type":"integer","minimum":1});
+            props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+        }
+        if name == "restore_presets" {
+            for dim_key in ["width", "height", "target"] {
+                props[dim_key] = json!({"type":"integer","minimum":1});
+            }
+        }
+        if name == "vhs_restore" {
+            props["head_switch"] = json!({"type":["number","string"]});
+            props["hum"] = json!({"type":["number","string"]});
+            props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+                props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            }
+            props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+            props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+            props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+            props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
         }
     }
     t
@@ -322,13 +347,36 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
+        let strict_vhs_op = matches!(
+            k,
+            "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+        );
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "vhs_calibration"
+                | "vhs_restore"
+                | "legacy_intake"
+                | "restore_presets"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
+        }
+        if strict_vhs_op && key != "input" {
+            if d.is_null() {
+                return Err(format!("Unknown {k} field {key:?}"));
+            }
+            if v.is_null() {
+                return Err(format!("{key} must not be null"));
+            }
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("{key} must not be empty"));
+            }
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let ok = match d["type"].as_str() {
@@ -336,25 +384,34 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
+                let min = d.get("minimum").and_then(V::as_i64);
+                let max = d.get("maximum").and_then(V::as_i64);
+                if let Some(n) = v.as_i64() {
+                    min.is_none_or(|lo| n >= lo) && max.is_none_or(|hi| n <= hi)
+                } else if let Some(n) = v.as_u64() {
+                    min.is_none_or(|lo| lo <= 0 || n >= lo as u64)
+                        && max.is_none_or(|hi| hi >= 0 && n <= hi as u64)
                 } else {
-                    v.is_i64() || v.is_u64()
+                    false
                 }
             }
             Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
+                let min = d.get("minimum").and_then(V::as_f64);
+                let max = d.get("maximum").and_then(V::as_f64);
+                let ex_min = d.get("exclusiveMinimum").and_then(V::as_f64);
+                v.as_f64().is_some_and(|n| {
+                    n.is_finite()
+                        && min.is_none_or(|lo| n >= lo)
+                        && max.is_none_or(|hi| n <= hi)
+                        && ex_min.is_none_or(|lo| n > lo)
+                })
             }
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
                 Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-                Some("number") => v.is_number(),
+                Some("number") => v.as_f64().is_some_and(f64::is_finite),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
                 Some("array") => v.is_array(),
@@ -505,9 +562,14 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     || matches!(
                         method,
                         "network_delivery"
-                            | "memory_budget" | "library_catalog"
+                            | "memory_budget"
+                            | "library_catalog"
                             | "workload_scheduler"
                             | "accel_kernels"
+                            | "vhs_calibration"
+                            | "vhs_restore"
+                            | "legacy_intake"
+                            | "restore_presets"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
