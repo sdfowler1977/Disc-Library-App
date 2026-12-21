@@ -4862,7 +4862,7 @@ impl Desktop {
                     "preset": {"type": "string"},
                     "source": {"type": "string"},
                     "output": {"type": "string"},
-                    "target_height": {"type": "integer"},
+                    "target_height": {"type": "integer", "minimum": 0},
                     "container": {"type": "string"},
                     "default_preset": {"type": "string"},
                     "ai_refine": {"type": "boolean"}
@@ -5278,6 +5278,12 @@ impl App for Desktop {
                     && crate::settings_registry::is_valid_compute_device_id(&raw_val)
                 {
                     reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
+                }
+                if key == "pipeline.steps" {
+                    crate::planner::pipeline_steps(Some(&raw_val))?;
+                }
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    crate::engine_cli::operation_defaults(key, &raw_val)?;
                 }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 }
