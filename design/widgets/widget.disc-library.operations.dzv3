@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8f65b932a7958e34755f59bafa1ef582d506489992c8fca214b68233a651c45a",
+  "content_digest": "sha256:76e90249aff44c0c97dd77436fa8d3be0ce019831e81cc08e6bb2380771b1b76",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -41,6 +41,7 @@
     "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
     "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint","polls:uint","confirmations:uint","duration_ms:uint","auto_eject:bool","paused:bool"]},
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
+    "detail_grain_finishing": {"label":"Detail and grain finishing","fields":["source:path","output:path","copies:list:source.path","format:choice:mp4|mov|mkv|png|ppm","bitrate_kbps:uint","block_size:uint","search_radius:uint","outlier_sigma:float","motion_threshold:float","min_frames:uint","workers:uint","deband_max_step:float","deband_strength:float","deband_iterations:uint","grain_amplitude:float","grain_chroma_scale:float","grain_seed:uint","dither_matrix_side:uint","dither_phase_x:uint","dither_phase_y:uint"]},
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
