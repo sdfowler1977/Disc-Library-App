@@ -139,13 +139,6 @@ impl Value {
             _ => None,
         }
     }
-
-    fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
-        match self {
-            Value::Array(items) => Some(items),
-            _ => None,
-        }
-    }
 }
 
 /// The cursor of the document reader.
@@ -1652,20 +1645,25 @@ impl Display {
 
     /// The display's rectangle in physical pixels.
     ///
-    /// Each edge is scaled by the display's own density and aligned to even
-    /// pixels: the near edges round up and the far edges round down, so the
-    /// rectangle never reaches past the display's own pixels and every edge
-    /// stays on the even grid. A display whose scaled size collapses, or
-    /// whose density is zero, carries no rectangle.
+    /// On a mixed-DPI virtual desktop, each display's origin `(x, y)` sits in
+    /// virtual-desktop space determined by neighboring displays (which may carry
+    /// different densities), while its extent `(width, height)` scales by its
+    /// own density. The near edges round up to even pixels and the far edges
+    /// round down to even pixels so adjacent displays of different densities
+    /// meet without a phantom gap and every edge stays on the even grid. A
+    /// display whose scaled size collapses, or whose density is zero, carries
+    /// no rectangle.
     pub fn physical(&self) -> Option<Bounds> {
         let scale = i64::from(self.scale_percent);
-        if scale == 0 {
+        if scale == 0 || self.width == 0 || self.height == 0 {
             return None;
         }
-        let left = scale_edge(i64::from(self.x) * scale, true);
-        let right = scale_edge((i64::from(self.x) + i64::from(self.width)) * scale, false);
-        let top = scale_edge(i64::from(self.y) * scale, true);
-        let bottom = scale_edge((i64::from(self.y) + i64::from(self.height)) * scale, false);
+        let left = (i64::from(self.x) + 1) & !1;
+        let top = (i64::from(self.y) + 1) & !1;
+        let raw_right = i64::from(self.x) + div_floor(i64::from(self.width) * scale, 100);
+        let raw_bottom = i64::from(self.y) + div_floor(i64::from(self.height) * scale, 100);
+        let right = raw_right & !1;
+        let bottom = raw_bottom & !1;
         if right <= left || bottom <= top {
             return None;
         }
@@ -1680,32 +1678,6 @@ impl Display {
             width: width as u32,
             height: height as u32,
         })
-    }
-}
-
-/// One scaled edge, aligned to even pixels. The near edge rounds up and the
-/// far edge rounds down, so a scaled rectangle stays inside the display it
-/// measures.
-fn scale_edge(value: i64, near: bool) -> i64 {
-    let scaled = if near {
-        div_ceil(value, 100)
-    } else {
-        div_floor(value, 100)
-    };
-    if near {
-        (scaled + 1) & !1
-    } else {
-        scaled & !1
-    }
-}
-
-/// Division rounded up, for any sign.
-fn div_ceil(value: i64, divisor: i64) -> i64 {
-    let quotient = value.div_euclid(divisor);
-    if value.rem_euclid(divisor) == 0 {
-        quotient
-    } else {
-        quotient + 1
     }
 }
 
@@ -2093,7 +2065,7 @@ pub fn measure(frame: &Frame<'_>, settings: &MeasureSettings) -> Result<Crop, St
 // ---------------------------------------------------------------------------
 
 /// The largest share of one dimension an adviser may give up on one side.
-const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
+pub const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
 
 /// One tightened crop proposal from an adviser.
 ///
@@ -2445,6 +2417,19 @@ mod tests {
             .insert("content_digest".to_owned(), Value::Text(digest));
     }
 
+    /// The mutable list a document holds under one key.
+    fn array_mut<'a>(document: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
+        match document
+            .as_object_mut()
+            .expect("the declaration is an object")
+            .get_mut(key)
+            .expect("the key is held")
+        {
+            Value::Array(items) => items,
+            _ => panic!("{} is not a list", key),
+        }
+    }
+
     /// Find one node of the object tree by its identifier.
     fn find_node_mut<'a>(document: &'a mut Value, id: &str) -> Option<&'a mut Value> {
         let tree = document.as_object_mut()?.get_mut("object_tree")?;
@@ -2460,7 +2445,10 @@ mod tests {
         if found {
             return Some(node);
         }
-        let children = node.as_object_mut()?.get_mut("children")?.as_array_mut()?;
+        let children = match node.as_object_mut()?.get_mut("children")? {
+            Value::Array(items) => items,
+            _ => return None,
+        };
         for child in children {
             if let Some(found) = find_in_node(child, id) {
                 return Some(found);
@@ -2572,13 +2560,7 @@ mod tests {
     #[test]
     fn a_slot_outside_the_catalog_is_refused() {
         let mut document = parse_declaration();
-        let slots = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("slots")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let slots = array_mut(&mut document, "slots");
         slots[0]
             .as_object_mut()
             .unwrap()
@@ -2621,13 +2603,7 @@ mod tests {
     #[test]
     fn a_forbidden_word_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[2]
             .as_object_mut()
             .unwrap()
@@ -2655,13 +2631,7 @@ mod tests {
     #[test]
     fn a_version_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[0]
             .as_object_mut()
             .unwrap()
@@ -2925,13 +2895,58 @@ mod tests {
             Crop {
                 left: 100,
                 top: 100,
-                right: 7000,
+                right: 5760,
                 bottom: 2000
             }
         );
         let one = layout.focus_scope(Focus::Single(0)).unwrap();
         let whole = layout.focus_scope(Focus::Both).unwrap();
         assert!(whole.area() > one.area());
+        assert_eq!(whole, Bounds { x: 0, y: 0, width: 5760, height: 2160 });
+    }
+
+    #[test]
+    fn mixed_dpi_virtual_desktop_origin_does_not_scale_into_a_gap() {
+        let primary = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        let secondary = Display {
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 150,
+        };
+        let left_negative = Display {
+            x: -2560,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 200,
+        };
+        assert_eq!(
+            primary.physical(),
+            Some(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
+        );
+        // Secondary sits at virtual-desktop x=1920 (right edge of primary), NOT 1920*1.5=2880.
+        assert_eq!(
+            secondary.physical(),
+            Some(Bounds { x: 1920, y: 0, width: 1920, height: 1080 })
+        );
+        // Negative-origin monitor keeps its virtual-desktop origin and meets x=0 cleanly.
+        assert_eq!(
+            left_negative.physical(),
+            Some(Bounds { x: -2560, y: 0, width: 2560, height: 1440 })
+        );
+        let layout = MonitorLayout::measure(&[left_negative, primary, secondary]);
+        assert_eq!(
+            layout.focus_scope(Focus::Both).unwrap(),
+            Bounds { x: -2560, y: 0, width: 2560 + 1920 + 1920, height: 1440 }
+        );
     }
 
     #[test]

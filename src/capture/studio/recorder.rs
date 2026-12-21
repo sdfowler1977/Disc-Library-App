@@ -150,6 +150,75 @@ impl DisplaySource {
         Self { rect, pts_ms }
     }
 
+    /// The region the studio records: honors saved `capture.source`,
+    /// `capture.region`, `capture.region_mode`, and `capture.dpi_framing`,
+    /// falling back to the primary display when no specific selection stands.
+    pub fn configured_display(settings: &EngineSettings) -> R<CaptureRect> {
+        let dpi_aware = devices::set_dpi_awareness();
+        let monitors = devices::enumerate_monitors();
+        if monitors.is_empty() {
+            return Err("No display reports a capture region".into());
+        }
+        let has_explicit = !matches!(
+            settings.basic.focus,
+            super::super::config::MonitorFocus::AutoDetect
+        ) || settings.basic.capture_region.is_some()
+            || settings.basic.region_mode.eq_ignore_ascii_case("ai")
+            || !settings.basic.dpi_framing;
+        if !has_explicit {
+            return Self::primary_display();
+        }
+        let windows = if matches!(
+            settings.basic.focus,
+            super::super::config::MonitorFocus::Window(_)
+        ) {
+            devices::enumerate_windows()
+        } else {
+            Vec::new()
+        };
+        let mut rect = super::super::basic::resolve_basic_capture_rect(
+            &settings.basic,
+            &monitors,
+            &windows,
+            dpi_aware,
+        )?
+        .even();
+        if settings.basic.capture_region.is_none()
+            && settings.basic.region_mode.eq_ignore_ascii_case("ai")
+        {
+            if let Ok((fw, fh, bgra)) = devices::capture_region_bgra(rect) {
+                let luma: Vec<u8> = bgra
+                    .chunks_exact(4)
+                    .map(|px| {
+                        (((77 * i32::from(px[2]) + 150 * i32::from(px[1]) + 29 * i32::from(px[0]))
+                            >> 8)
+                            .clamp(0, 255)) as u8
+                    })
+                    .collect();
+                if let Ok(view) =
+                    disc_library::dazzle_monitor_picker::Frame::new(fw as u32, fh as u32, &luma)
+                {
+                    if let Ok(measured) = disc_library::dazzle_monitor_picker::measure(
+                        &view,
+                        &disc_library::dazzle_monitor_picker::MeasureSettings::default(),
+                    ) {
+                        rect = CaptureRect::new(
+                            rect.x + measured.left,
+                            rect.y + measured.top,
+                            measured.width(),
+                            measured.height(),
+                        )
+                        .even();
+                    }
+                }
+            }
+        }
+        if rect.width < 2 || rect.height < 2 {
+            return Err("The display region is too small to record".into());
+        }
+        Ok(rect)
+    }
+
     /// The region the studio records: the primary display when the platform
     /// reports one, otherwise the first display it finds.
     pub fn primary_display() -> R<CaptureRect> {
@@ -319,7 +388,7 @@ fn run(
 ) -> R<StudioSummary> {
     let mut session = StudioSession::load(settings)?;
     let clock: Clock = Arc::new(AtomicU64::new(0));
-    register_scene_sources(&mut session, &clock)?;
+    register_scene_sources(&mut session, settings, &clock)?;
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file.
@@ -400,7 +469,7 @@ fn run(
                 let index = session.scenes().scenes.iter().position(|scene| scene.name == name)
                     .ok_or_else(|| format!("Scene {name:?} is unavailable to the capture"))?;
                 session.scenes_mut().active = index;
-                register_scene_sources(&mut session, &clock)?;
+                register_scene_sources(&mut session, settings, &clock)?;
         }
         let chunk = mix_scene_audio(&mut session, pts, audio.read(), &tracks)?;
         let frame = session.step(pts, chunk.as_ref())?;
@@ -502,12 +571,16 @@ fn mix_scene_audio(
     Ok(Some(AudioChunk { sample_rate: 48_000, channels: 2, samples }))
 }
 
-fn register_scene_sources(session: &mut StudioSession, clock: &Clock) -> R<()> {
+fn register_scene_sources(
+    session: &mut StudioSession,
+    settings: &EngineSettings,
+    clock: &Clock,
+) -> R<()> {
     let visible: Vec<_> = session.scenes().active_scene().into_iter()
         .flat_map(|scene| scene.layers.iter().filter(|layer| layer.visible).map(|layer| (layer.source.kind, layer.source.id.clone(), scene.width, scene.height)))
         .collect();
     if visible.is_empty() || visible.iter().any(|(kind, _, _, _)| *kind == SourceKind::Screen) {
-        let rect = DisplaySource::primary_display()?;
+        let rect = DisplaySource::configured_display(settings)?;
         attach_display(session, rect, clock.clone());
     }
     for (kind, id, width, height) in visible {

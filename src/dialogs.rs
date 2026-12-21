@@ -525,6 +525,357 @@ impl App {
             _ => Page::Main,
         }
     }
+    /// Build the `dazzle_monitor_picker::MonitorLayout` from the enumerated displays
+    /// using the live DPI framing setting.
+    fn cap_picker_layout(&self) -> crate::dazzle_monitor_picker::MonitorLayout {
+        let displays: Vec<crate::dazzle_monitor_picker::Display> = self
+            .cap_displays
+            .iter()
+            .map(|display| display.picker(self.cap_dpi_framing))
+            .collect();
+        crate::dazzle_monitor_picker::MonitorLayout::measure(&displays)
+    }
+    /// Synchronize `self.cap_picker` (`PickerState`) through `dazzle_monitor_picker`'s
+    /// `select_focus`, `set_assist`, `set_crop`, and `reset_crop`.
+    fn sync_cap_picker_state(&mut self) {
+        use crate::dazzle_monitor_picker as picker;
+        let layout = self.cap_picker_layout();
+        let chosen: Vec<usize> = self
+            .cap_picks
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .map(|(index, _)| index)
+            .collect();
+        let desired_focus = if chosen.len() == 1 && self.cap_win_idx.is_none() {
+            picker::Focus::Single(chosen[0])
+        } else {
+            picker::Focus::Both
+        };
+        if let Ok(next) = picker::select_focus(&self.cap_picker, &layout, desired_focus) {
+            self.cap_picker = next;
+        }
+        let assist = self.cap_region_mode == crate::capture_select::RegionMode::Ai;
+        if let Ok(next) =
+            picker::set_assist(&self.cap_picker, assist, self.cap_picker.max_shrink_percent)
+        {
+            self.cap_picker = next;
+        }
+        let trimmed = self.cap_region_text.trim();
+        if trimmed.is_empty() {
+            self.cap_picker = picker::reset_crop(&self.cap_picker);
+        } else if let Ok((x, y, w, h)) = crate::capture_select::parse_region(trimmed) {
+            let raw = picker::Crop {
+                left: x,
+                top: y,
+                right: x.saturating_add(w as i32),
+                bottom: y.saturating_add(h as i32),
+            };
+            if let Ok(next) = picker::set_crop(&self.cap_picker, &layout, &raw) {
+                self.cap_picker = next;
+            }
+        }
+    }
+    /// Enumerates the desktop for the monitor picker and carries the persisted
+    /// selection into the picker.
+    fn refresh_cap_picker(&mut self) {
+        self.cap_displays = crate::capture_select::list_displays();
+        self.cap_windows = crate::capture_select::list_windows();
+        self.load_cap_selection();
+    }
+    /// Carries the persisted capture selection from unified `studio.json` into
+    /// the picker: the picker shows what the product really runs with.
+    fn load_cap_selection(&mut self) {
+        let registry = match crate::capture_select::load_registry() {
+            Ok(registry) => registry,
+            Err(e) => {
+                self.status = e;
+                self.cap_picks = vec![false; self.cap_displays.len()];
+                self.cap_win_idx = None;
+                self.sync_cap_picker_state();
+                return;
+            }
+        };
+        let (source, _) =
+            crate::capture_select::capture_setting(&registry, crate::capture_select::SOURCE_KEY);
+        let (region, _) =
+            crate::capture_select::capture_setting(&registry, crate::capture_select::REGION_KEY);
+        let (mode, _) = crate::capture_select::capture_setting(
+            &registry,
+            crate::capture_select::REGION_MODE_KEY,
+        );
+        let (framing, _) = crate::capture_select::capture_setting(
+            &registry,
+            crate::capture_select::DPI_FRAMING_KEY,
+        );
+        self.cap_dpi_framing = framing.as_bool().unwrap_or(true);
+        self.cap_region_mode = crate::capture_select::RegionMode::parse(
+            mode.as_text().unwrap_or("manual"),
+        )
+        .unwrap_or(crate::capture_select::RegionMode::Manual);
+        self.cap_picks = vec![false; self.cap_displays.len()];
+        self.cap_win_idx = None;
+        if let Ok(selection) =
+            crate::capture_select::SourceSelection::parse(source.as_text().unwrap_or("auto"))
+        {
+            match selection {
+                crate::capture_select::SourceSelection::Monitor(index) => {
+                    if let Some(slot) = self.cap_picks.get_mut(index) {
+                        *slot = true;
+                    }
+                }
+                crate::capture_select::SourceSelection::Monitors(indices) => {
+                    for index in indices {
+                        if let Some(slot) = self.cap_picks.get_mut(index) {
+                            *slot = true;
+                        }
+                    }
+                }
+                crate::capture_select::SourceSelection::DisplayId(id) => {
+                    if let Some(index) = self.cap_displays.iter().position(|d| d.matches_id(&id)) {
+                        if let Some(slot) = self.cap_picks.get_mut(index) {
+                            *slot = true;
+                        }
+                    }
+                }
+                crate::capture_select::SourceSelection::DisplayIds(ids) => {
+                    for id in ids {
+                        if let Some(index) =
+                            self.cap_displays.iter().position(|d| d.matches_id(&id))
+                        {
+                            if let Some(slot) = self.cap_picks.get_mut(index) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                crate::capture_select::SourceSelection::All => {
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = true;
+                    }
+                }
+                crate::capture_select::SourceSelection::Window(id) => {
+                    self.cap_win_idx = self.cap_windows.iter().position(|window| window.id == id);
+                }
+                _ => {}
+            }
+        }
+        self.cap_region_text = region.as_text().unwrap_or("").trim().to_owned();
+        self.cap_ai_text.clear();
+        self.sync_cap_picker_state();
+    }
+    /// The picker's selection as the source selection the product carries,
+    /// using stable display IDs whenever concrete displays are chosen.
+    fn cap_selection(&self) -> crate::capture_select::SourceSelection {
+        if let Some(index) = self.cap_win_idx {
+            if let Some(window) = self.cap_windows.get(index) {
+                return crate::capture_select::SourceSelection::Window(window.id);
+            }
+        }
+        let chosen: Vec<usize> = self
+            .cap_picks
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .map(|(index, _)| index)
+            .collect();
+        match chosen.len() {
+            0 => crate::capture_select::SourceSelection::Auto,
+            1 => self
+                .cap_displays
+                .get(chosen[0])
+                .map(|d| crate::capture_select::SourceSelection::DisplayId(d.id.clone()))
+                .unwrap_or(crate::capture_select::SourceSelection::Monitor(chosen[0])),
+            _ => {
+                let ids: Vec<String> = chosen
+                    .iter()
+                    .filter_map(|&idx| self.cap_displays.get(idx).map(|d| d.id.clone()))
+                    .collect();
+                if ids.len() == chosen.len() {
+                    crate::capture_select::SourceSelection::DisplayIds(ids)
+                } else {
+                    crate::capture_select::SourceSelection::Monitors(chosen)
+                }
+            }
+        }
+    }
+    /// Carries the picker's selection, region, region mode, and DPI framing
+    /// into unified `studio.json`, the window capture source list, and the
+    /// capture engine settings.
+    fn apply_cap_selection(&mut self) {
+        self.sync_cap_picker_state();
+        let selection = self.cap_selection();
+        let region = self.cap_region_text.trim().to_owned();
+        if !region.is_empty() && crate::capture_select::parse_region(&region).is_err() {
+            self.status = "The region is x,y,w,h in physical pixels.".into();
+            return;
+        }
+        let stable_selection = match selection.resolve_stable(&self.cap_displays, &self.cap_windows)
+        {
+            Ok(stable) => stable,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let mut registry = match crate::capture_select::load_registry() {
+            Ok(registry) => registry,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let carried: [(&str, String); 4] = [
+            (crate::capture_select::SOURCE_KEY, stable_selection.serialize()),
+            (crate::capture_select::REGION_KEY, region),
+            (
+                crate::capture_select::REGION_MODE_KEY,
+                self.cap_region_mode.as_str().to_owned(),
+            ),
+            (
+                crate::capture_select::DPI_FRAMING_KEY,
+                if self.cap_dpi_framing { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        for (key, text) in carried {
+            match crate::capture_select::validate_capture_setting(
+                key,
+                &text,
+                &self.cap_displays,
+                &self.cap_windows,
+            ) {
+                Ok(value) => {
+                    if let Err(e) = registry.set_user(key, value) {
+                        self.status = format!("{key} cannot be saved: {e}");
+                        return;
+                    }
+                    registry.clear_layer(crate::settings_registry::Origin::Profile, key);
+                }
+                Err(e) => {
+                    self.status = format!("{key} refuses '{text}': {e}");
+                    return;
+                }
+            }
+        }
+        if let Err(e) = crate::capture_select::save_registry(&registry) {
+            self.status = e;
+        }
+        // Sync the window capture source list selection (`cap_src:i`).
+        let wanted = match &stable_selection {
+            crate::capture_select::SourceSelection::Monitor(index) => format!("monitor:{index}"),
+            crate::capture_select::SourceSelection::DisplayId(id) => self
+                .cap_displays
+                .iter()
+                .position(|d| d.matches_id(id))
+                .map(|index| format!("monitor:{index}"))
+                .unwrap_or_default(),
+            crate::capture_select::SourceSelection::Window(id) => format!("hwnd:{id}"),
+            _ => String::new(),
+        };
+        if !wanted.is_empty() {
+            if let Some(position) = self.cap_sources.iter().position(|src| src.id == wanted) {
+                self.cap_idx = position;
+            } else if let Some(idx_str) = wanted.strip_prefix("monitor:") {
+                let alt = format!("screen:{idx_str}");
+                if let Some(position) = self.cap_sources.iter().position(|src| src.id == alt) {
+                    self.cap_idx = position;
+                }
+            }
+        }
+        // The capture engine opens the focus written to the capture settings.
+        let mut rows = crate::overrides::load_capture_rows();
+        let focus = stable_selection.to_monitor_focus().serialize();
+        match rows.iter_mut().find(|row| row.0 == "cap.basic.focus") {
+            Some(row) => row.1 = focus,
+            None => rows.push(("cap.basic.focus".to_owned(), focus)),
+        }
+        if let Err(e) = crate::overrides::save_capture_rows(&rows) {
+            self.status = e;
+        }
+    }
+    /// Compute the scope-relative proposed region for a frame grabbed at
+    /// `resolved.grab` inside `resolved.scope`, clamped through
+    /// `dazzle_monitor_picker::crop_overlay`.
+    fn propose_crop_for_frame(
+        &self,
+        resolved: &crate::capture_select::ResolvedCapture,
+        frame: &crate::capture_select::GrabbedFrame,
+    ) -> R<(crate::dazzle_monitor_picker::Crop, crate::dazzle_monitor_picker::DecisionSource)> {
+        use crate::dazzle_monitor_picker as picker;
+        let luma = frame.luma();
+        let advisor = crate::capture_select::ContentAdvisor::new(&luma, frame.width as usize);
+        let detect_state = picker::PickerState {
+            crop: None,
+            assist: true,
+            ..self.cap_picker
+        };
+        let verified =
+            picker::apply_crop(&detect_state, &luma, frame.width, frame.height, Some(&advisor))?;
+        let offset_x = resolved.grab.x - resolved.scope.x;
+        let offset_y = resolved.grab.y - resolved.scope.y;
+        let rel_crop = picker::Crop {
+            left: offset_x + verified.bounds.left,
+            top: offset_y + verified.bounds.top,
+            right: offset_x + verified.bounds.right,
+            bottom: offset_y + verified.bounds.bottom,
+        };
+        let layout = self.cap_picker_layout();
+        let clamped = picker::crop_overlay(&layout, self.cap_picker.focus, &rel_crop)
+            .unwrap_or(rel_crop);
+        Ok((clamped, verified.source))
+    }
+    /// Measures the content region of the chosen source via
+    /// `dazzle_monitor_picker::apply_crop` and stores the scope-relative
+    /// advisory proposal so "Use proposed" aligns accurately on multi-monitor
+    /// virtual desktops.
+    fn detect_cap_region(&mut self) {
+        let selection = self.cap_selection();
+        let region = if self.cap_region_text.trim().is_empty() {
+            None
+        } else {
+            match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+                Ok(region) => Some(region),
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
+        };
+        let resolved = match crate::capture_select::resolve_selection(
+            &selection,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            self.cap_dpi_framing,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let frame = match crate::capture_select::grab_frame(&resolved.grab) {
+            Ok(frame) => frame,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        match self.propose_crop_for_frame(&resolved, &frame) {
+            Ok((proposed, source)) => {
+                self.cap_ai_text = crate::capture_select::format_region(&proposed);
+                let src_label = match source {
+                    crate::dazzle_monitor_picker::DecisionSource::Deterministic => "deterministic",
+                    crate::dazzle_monitor_picker::DecisionSource::Refined => "refined",
+                };
+                self.status = format!(
+                    "Advisory proposal {} · {} · the measured crop stands on its own",
+                    self.cap_ai_text, src_label
+                );
+            }
+            Err(e) => self.status = e,
+        }
+    }
     fn input(&mut self, s: &str) {
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
@@ -711,6 +1062,7 @@ impl App {
                 "bitrate" => &mut self.edit.extra.capture_video_bitrate_kbps,
                 "fps" => &mut self.edit.extra.capture_fps,
                 "audio_tracks" => &mut self.edit.extra.capture_audio_tracks,
+                "region" => &mut self.cap_region_text,
                 _ => &mut self.cap_title,
             };
             for ch in s.chars() {
@@ -905,6 +1257,7 @@ impl App {
                     self.cap_idx = 0;
                 }
                 self.cap_src_page = 0;
+                self.refresh_cap_picker();
                 self.refresh_playbooks_state();
                 self.refresh_hotkeys_state();
                 if self.capture.is_none() {
@@ -1036,6 +1389,34 @@ impl App {
                     self.cap_idx = 0;
                 }
                 self.cap_src_page = 0;
+                self.refresh_cap_picker();
+            }
+            // The monitor picker bound to `dazzle_monitor_picker`: displays, pagination,
+            // windows, manual/AI crop, DPI framing and region mode.
+            k if k.starts_with("cap_mon:") => {
+                let index: usize = k["cap_mon:".len()..].parse().unwrap_or(usize::MAX);
+                if let Some(slot) = self.cap_picks.get_mut(index) {
+                    *slot = !*slot;
+                    self.cap_win_idx = None;
+                }
+                self.apply_cap_selection();
+            }
+            "cap_mon_all" => {
+                let all_on = !self.cap_picks.is_empty() && self.cap_picks.iter().all(|on| *on);
+                for slot in self.cap_picks.iter_mut() {
+                    *slot = !all_on;
+                }
+                self.cap_win_idx = None;
+                self.apply_cap_selection();
+            }
+            "cap_mon_prev" => {
+                self.cap_display_page = self.cap_display_page.saturating_sub(1);
+            }
+            "cap_mon_next" => {
+                let pages = self.cap_displays.len().div_ceil(3).max(1);
+                if self.cap_display_page + 1 < pages {
+                    self.cap_display_page += 1;
+                }
             }
             "cap_src_prev" => {
                 self.cap_src_page = self.cap_src_page.saturating_sub(1);
@@ -1045,6 +1426,119 @@ impl App {
                 if self.cap_src_page + 1 < pages {
                     self.cap_src_page += 1;
                 }
+            }
+            "cap_win_toggle" => {
+                if self.cap_win_idx.is_some() {
+                    self.cap_win_idx = None;
+                } else if !self.cap_windows.is_empty() {
+                    self.cap_win_idx = Some(0);
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = false;
+                    }
+                }
+                self.apply_cap_selection();
+            }
+            "cap_win_prev" | "cap_win_next" => {
+                if !self.cap_windows.is_empty() {
+                    let next = match self.cap_win_idx {
+                        None => 0,
+                        Some(index) if key == "cap_win_next" => {
+                            (index + 1) % self.cap_windows.len()
+                        }
+                        Some(index) => (index + self.cap_windows.len() - 1)
+                            % self.cap_windows.len(),
+                    };
+                    self.cap_win_idx = Some(next);
+                    for slot in self.cap_picks.iter_mut() {
+                        *slot = false;
+                    }
+                    self.apply_cap_selection();
+                }
+            }
+            "cap_region_clear" => {
+                self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                self.cap_region_text.clear();
+                self.cap_editing.clear();
+                self.apply_cap_selection();
+            }
+            "cap_crop_apply" => {
+                let text = self.cap_region_text.trim().to_owned();
+                if text.is_empty() {
+                    self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                    self.apply_cap_selection();
+                } else {
+                    match crate::capture_select::parse_region(&text) {
+                        Ok((x, y, w, h)) => {
+                            let layout = self.cap_picker_layout();
+                            let raw = crate::dazzle_monitor_picker::Crop {
+                                left: x,
+                                top: y,
+                                right: x.saturating_add(w as i32),
+                                bottom: y.saturating_add(h as i32),
+                            };
+                            match crate::dazzle_monitor_picker::set_crop(
+                                &self.cap_picker,
+                                &layout,
+                                &raw,
+                            ) {
+                                Ok(next) => {
+                                    self.cap_picker = next;
+                                    if let Some(placed) = self.cap_picker.crop {
+                                        self.cap_region_text =
+                                            crate::capture_select::format_region(&placed);
+                                    }
+                                    self.apply_cap_selection();
+                                    self.status = "Crop applied.".into();
+                                }
+                                Err(e) => self.status = e,
+                            }
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            "cap_ai_detect" => self.detect_cap_region(),
+            "cap_ai_accept" => {
+                if let Ok((x, y, w, h)) =
+                    crate::capture_select::parse_region(self.cap_ai_text.trim())
+                {
+                    let layout = self.cap_picker_layout();
+                    let raw = crate::dazzle_monitor_picker::Crop {
+                        left: x,
+                        top: y,
+                        right: x.saturating_add(w as i32),
+                        bottom: y.saturating_add(h as i32),
+                    };
+                    let placed = match crate::dazzle_monitor_picker::set_crop(
+                        &self.cap_picker,
+                        &layout,
+                        &raw,
+                    ) {
+                        Ok(next) => {
+                            self.cap_picker = next;
+                            next.crop.unwrap_or(raw)
+                        }
+                        Err(_) => raw,
+                    };
+                    self.cap_region_text = crate::capture_select::format_region(&placed);
+                    self.cap_region_mode = crate::capture_select::RegionMode::Ai;
+                    self.apply_cap_selection();
+                    self.status = "The proposed region stands; edit it to override.".into();
+                } else {
+                    self.status = "Detect the region first.".into();
+                }
+            }
+            "cap_dpi_framing" => {
+                self.cap_dpi_framing = !self.cap_dpi_framing;
+                self.apply_cap_selection();
+            }
+            "cap_region_mode:manual" => {
+                self.cap_region_mode = crate::capture_select::RegionMode::Manual;
+                self.apply_cap_selection();
+            }
+            "cap_region_mode:ai" => {
+                self.cap_region_mode = crate::capture_select::RegionMode::Ai;
+                self.apply_cap_selection();
             }
             "cap_cat:movie" => {
                 self.cap_is_tv = false;
@@ -1083,6 +1577,10 @@ impl App {
                             } else {
                                 candidate
                             };
+                            // The picker's selection is carried into the product
+                            // before the capture starts, so the source the capture
+                            // opens is the one the picker shows.
+                            self.apply_cap_selection();
                             let src = self
                                 .cap_sources
                                 .get(self.cap_idx)
@@ -1122,6 +1620,7 @@ impl App {
                             self.status = format!("Capturing {} [{}]...", src.label, src.id);
                         }
                         mode => {
+                            self.apply_cap_selection();
                             let engine_mode = mode.engine_mode().ok_or("This capture mode has no engine mode")?;
                             self.start_real_engine_capture(engine_mode, mode.label())?;
                         }
@@ -1130,8 +1629,35 @@ impl App {
             }
             k if k.starts_with("cap_src:") => {
                 if let Ok(idx) = k["cap_src:".len()..].parse::<usize>() {
-                    if idx < self.cap_sources.len() {
+                    if let Some(src) = self.cap_sources.get(idx).cloned() {
                         self.cap_idx = idx;
+                        for slot in self.cap_picks.iter_mut() {
+                            *slot = false;
+                        }
+                        self.cap_win_idx = None;
+                        if let Some(hwnd_str) = src.id.strip_prefix("hwnd:") {
+                            if let Ok(win_id) = hwnd_str.parse::<u64>() {
+                                self.cap_win_idx =
+                                    self.cap_windows.iter().position(|w| w.id == win_id);
+                            }
+                        } else if let Some(mon_str) = src
+                            .id
+                            .strip_prefix("monitor:")
+                            .or_else(|| src.id.strip_prefix("screen:"))
+                        {
+                            if let Ok(mon_idx) = mon_str.parse::<usize>() {
+                                if let Some(slot) = self.cap_picks.get_mut(mon_idx) {
+                                    *slot = true;
+                                }
+                            } else if let Some(mon_idx) =
+                                self.cap_displays.iter().position(|d| d.matches_id(&src.id))
+                            {
+                                if let Some(slot) = self.cap_picks.get_mut(mon_idx) {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                        self.apply_cap_selection();
                     }
                 }
             }
@@ -2036,12 +2562,7 @@ fn capture_engine_settings_from(
             "cap.basic.inpaint_overlays" => out.basic.inpaint_overlays = capture_row_truthy(v),
             "cap.basic.keep_screen_awake" => out.basic.keep_screen_awake = capture_row_truthy(v),
             "cap.basic.suppress_hotkeys" => out.basic.suppress_hotkeys = capture_row_truthy(v),
-            "cap.basic.focus" => {
-                out.basic.focus = match v.trim() {
-                    "primary" => MonitorFocus::Primary,
-                    other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
-                }
-            }
+            "cap.basic.focus" => out.basic.focus = MonitorFocus::parse(v),
             "cap.basic.fps" => out.basic.fps = v.parse().unwrap_or(out.basic.fps),
             "cap.basic.motion_threshold" => {
                 out.basic.motion_threshold = v.parse().unwrap_or(out.basic.motion_threshold)

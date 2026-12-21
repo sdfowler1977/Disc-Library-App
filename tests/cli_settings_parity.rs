@@ -38,8 +38,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../src/net.rs"]
-mod net;
 use ai_providers::{Capability, Registry};
 use overrides::{ExtraSettings, OverrideSource};
 
@@ -55,6 +53,11 @@ mod overrides;
 mod disc {
     pub type R<T> = Result<T, String>;
 }
+// The provider registry's local-peer transport answers through the product's
+// in-process engine, so the real transport module is pulled in by path as
+// well; it carries no crate:: references of its own.
+#[path = "../src/net.rs"]
+mod net;
 #[path = "../src/ai_providers.rs"]
 mod ai_providers;
 

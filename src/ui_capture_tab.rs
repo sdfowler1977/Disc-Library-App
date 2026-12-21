@@ -39,6 +39,332 @@ impl App {
         );
     }
 
+    /// The monitor picker bound to `dazzle_monitor_picker`: paginated displays
+    /// (never overlapping even with 6+ displays), restored `cap_src:i` capture
+    /// source list, window selector, manual crop region + Reset/Apply,
+    /// Detect/Use proposed, and live DPI framing and region mode controls.
+    fn draw_monitor_picker(&mut self, c: &mut Canvas, top: i32, lw: i32) {
+        const DISPLAYS_PER_PAGE: usize = 3;
+        const SOURCES_PER_PAGE: usize = 4;
+
+        let left_x = 40;
+        let left_w = 244;
+        let right_x = left_x + left_w + 12;
+        let right_w = (24 + lw - 16) - right_x;
+
+        // Displays header + All toggle + pagination when more than 3 displays exist.
+        let total_displays = self.cap_displays.len();
+        let display_pages = total_displays.div_ceil(DISPLAYS_PER_PAGE).max(1);
+        if self.cap_display_page >= display_pages {
+            self.cap_display_page = display_pages - 1;
+        }
+        let all_selected =
+            !self.cap_picks.is_empty() && self.cap_picks.iter().all(|on| *on) && self.cap_win_idx.is_none();
+        c.txt(left_x, top + 27, 64, "Displays", 12, true, SOFT);
+        self.btn(
+            c,
+            left_x + 68,
+            top + 26,
+            38,
+            16,
+            "cap_mon_all",
+            "All",
+            if all_selected { 2 } else { 0 },
+        );
+        if total_displays > DISPLAYS_PER_PAGE {
+            let page_text = format!("{}/{}", self.cap_display_page + 1, display_pages);
+            self.btn(c, left_x + left_w - 82, top + 26, 20, 16, "cap_mon_prev", "<", 0);
+            c.txt(left_x + left_w - 58, top + 28, 34, &page_text, 11, false, MUTED);
+            self.btn(c, left_x + left_w - 20, top + 26, 20, 16, "cap_mon_next", ">", 0);
+        }
+
+        let start = self.cap_display_page * DISPLAYS_PER_PAGE;
+        let end = (start + DISPLAYS_PER_PAGE).min(total_displays);
+        let rows: Vec<(usize, String, bool)> = self.cap_displays[start..end]
+            .iter()
+            .map(|display| {
+                let (pw, ph) = display.physical_size(self.cap_dpi_framing);
+                let label: String = format!(
+                    "D{} {} {}x{}",
+                    display.index, display.name, pw, ph
+                )
+                .chars()
+                .take(30)
+                .collect();
+                let on = self.cap_picks.get(display.index).copied().unwrap_or(false);
+                (display.index, label, on)
+            })
+            .collect();
+        for (slot, (index, label, on)) in rows.iter().enumerate() {
+            let row_y = top + 44 + slot as i32 * 17;
+            self.btn(
+                c,
+                left_x,
+                row_y,
+                left_w,
+                16,
+                &format!("cap_mon:{index}"),
+                label,
+                if *on { 2 } else { 0 },
+            );
+        }
+        if total_displays == 0 {
+            c.txt(left_x, top + 48, left_w, "No displays found. Press Refresh.", 12, false, MUTED);
+        }
+
+        // Restored Capture source list (`cap_src:i`), paginated so it never overlaps Mode.
+        let total_sources = self.cap_sources.len();
+        let src_pages = total_sources.div_ceil(SOURCES_PER_PAGE).max(1);
+        if self.cap_src_page >= src_pages {
+            self.cap_src_page = src_pages - 1;
+        }
+        c.txt(left_x, top + 97, 110, "Capture source", 12, true, SOFT);
+        if total_sources > SOURCES_PER_PAGE {
+            let page_text = format!("{}/{}", self.cap_src_page + 1, src_pages);
+            self.btn(c, left_x + left_w - 82, top + 96, 20, 16, "cap_src_prev", "<", 0);
+            c.txt(left_x + left_w - 58, top + 98, 34, &page_text, 11, false, MUTED);
+            self.btn(c, left_x + left_w - 20, top + 96, 20, 16, "cap_src_next", ">", 0);
+        }
+        let src_start = self.cap_src_page * SOURCES_PER_PAGE;
+        let src_end = (src_start + SOURCES_PER_PAGE).min(total_sources);
+        let visible_sources: Vec<(usize, String)> = self.cap_sources[src_start..src_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, src)| {
+                let idx = src_start + offset;
+                let label: String = src.label.chars().take(16).collect();
+                (idx, label)
+            })
+            .collect();
+        if visible_sources.is_empty() {
+            c.txt(left_x, top + 116, left_w, "No capture sources. Press Refresh.", 11, false, MUTED);
+        } else {
+            let btn_w = (left_w - 4) / 2;
+            for (slot, (idx, label)) in visible_sources.iter().enumerate() {
+                let col = (slot % 2) as i32;
+                let row = (slot / 2) as i32;
+                self.btn(
+                    c,
+                    left_x + col * (btn_w + 4),
+                    top + 114 + row * 17,
+                    btn_w,
+                    16,
+                    &format!("cap_src:{idx}"),
+                    label,
+                    if *idx == self.cap_idx { 2 } else { 0 },
+                );
+            }
+        }
+
+        // Right sub-column: window picker, manual crop region + Reset, Detect/Use/Apply,
+        // live DPI framing toggle and region mode switch, and physical crop overlay summary.
+        let standing = self.cap_win_idx.unwrap_or(0);
+        let title: String = self
+            .cap_windows
+            .get(standing)
+            .map(|window| window.title.as_str())
+            .unwrap_or("No windows")
+            .chars()
+            .take(24)
+            .collect();
+        let row_win = top + 26;
+        self.btn(c, right_x, row_win, 24, 18, "cap_win_prev", "@back", 0);
+        self.btn(
+            c,
+            right_x + 28,
+            row_win,
+            right_w - 56,
+            18,
+            "cap_win_toggle",
+            &title,
+            if self.cap_win_idx.is_some() { 2 } else { 0 },
+        );
+        self.btn(c, right_x + right_w - 24, row_win, 24, 18, "cap_win_next", "@go", 0);
+
+        let region_y = top + 46;
+        let region = self.cap_region_text.clone();
+        self.cap_field(
+            c,
+            right_x,
+            region_y,
+            right_w - 54,
+            18,
+            "capedit:region",
+            &region,
+            "Region (whole selection)",
+        );
+        self.btn(
+            c,
+            right_x + right_w - 50,
+            region_y,
+            50,
+            18,
+            "cap_region_clear",
+            "Reset",
+            0,
+        );
+
+        let ai_y = top + 66;
+        let third_w = (right_w - 8) / 3;
+        self.btn(c, right_x, ai_y, third_w, 18, "cap_ai_detect", "Detect crop", 0);
+        self.btn(
+            c,
+            right_x + third_w + 4,
+            ai_y,
+            third_w,
+            18,
+            "cap_ai_accept",
+            "Use proposed",
+            0,
+        );
+        self.btn(
+            c,
+            right_x + (third_w + 4) * 2,
+            ai_y,
+            right_w - (third_w + 4) * 2,
+            18,
+            "cap_crop_apply",
+            "Apply crop",
+            if self.cap_picker.crop.is_some() { 2 } else { 0 },
+        );
+
+        // Live GUI controls for DPI framing and region mode.
+        let opts_y = top + 86;
+        let dpi_w = 132;
+        let mode_w = (right_w - dpi_w - 8) / 2;
+        self.btn(
+            c,
+            right_x,
+            opts_y,
+            dpi_w,
+            18,
+            "cap_dpi_framing",
+            if self.cap_dpi_framing {
+                "DPI framing: On"
+            } else {
+                "DPI framing: Off"
+            },
+            if self.cap_dpi_framing { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            right_x + dpi_w + 4,
+            opts_y,
+            mode_w,
+            18,
+            "cap_region_mode:manual",
+            "Manual",
+            if self.cap_region_mode == crate::capture_select::RegionMode::Manual {
+                2
+            } else {
+                0
+            },
+        );
+        self.btn(
+            c,
+            right_x + dpi_w + 4 + mode_w + 4,
+            opts_y,
+            right_w - (dpi_w + 4 + mode_w + 4),
+            18,
+            "cap_region_mode:ai",
+            "AI crop",
+            if self.cap_region_mode == crate::capture_select::RegionMode::Ai {
+                2
+            } else {
+                0
+            },
+        );
+
+        // Physical crop readout resolved through `dazzle_monitor_picker::crop_overlay`.
+        let crop_line = self.cap_crop_line();
+        c.txt(right_x, top + 108, right_w, &crop_line, 11, false, SOFT);
+        if !self.cap_ai_text.is_empty() {
+            c.txt(
+                right_x,
+                top + 122,
+                right_w,
+                &format!("Proposal {} · advisory", self.cap_ai_text),
+                11,
+                false,
+                AMBER,
+            );
+        }
+    }
+
+    /// The physical crop the picker's selection, region, and DPI framing
+    /// resolve to through `dazzle_monitor_picker`, as the line under the controls.
+    fn cap_crop_line(&self) -> String {
+        let selection = self.cap_selection();
+        let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+            Ok(region) => Some(region),
+            Err(_) => self.cap_picker.crop.map(|crop| {
+                (crop.left, crop.top, crop.width(), crop.height())
+            }),
+        };
+        let resolved = match crate::capture_select::resolve_selection(
+            &selection,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            self.cap_dpi_framing,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => return e,
+        };
+        let layout = self.cap_picker_layout();
+        let overlay = self.cap_picker.crop.and_then(|crop| {
+            crate::dazzle_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
+        });
+        let owner = match &selection {
+            crate::capture_select::SourceSelection::Monitor(index) => {
+                self.cap_displays.get(*index)
+            }
+            crate::capture_select::SourceSelection::Monitors(indices) => {
+                self.cap_displays.get(indices[0])
+            }
+            crate::capture_select::SourceSelection::DisplayId(id) => {
+                self.cap_displays.iter().find(|d| d.matches_id(id))
+            }
+            crate::capture_select::SourceSelection::DisplayIds(ids) => ids
+                .first()
+                .and_then(|id| self.cap_displays.iter().find(|d| d.matches_id(id))),
+            crate::capture_select::SourceSelection::Primary => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Window(id) => self
+                .cap_windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .and_then(|index| self.cap_displays.get(index))
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Auto
+            | crate::capture_select::SourceSelection::All => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+        };
+        let scale = owner
+            .map(|display| {
+                if self.cap_dpi_framing && display.bounds_are_logical {
+                    display.scale_percent.max(1)
+                } else {
+                    100
+                }
+            })
+            .unwrap_or(100);
+        let mode_label = self.cap_region_mode.as_str();
+        let (w, h, x, y) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
+            (crop.width(), crop.height(), resolved.scope.x + crop.left, resolved.scope.y + crop.top)
+        } else {
+            (resolved.width, resolved.height, resolved.grab.x, resolved.grab.y)
+        };
+        format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
+    }
+
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let professional = crate::overrides::capture_mode_is_advanced(&self.edit.extra);
@@ -98,113 +424,63 @@ impl App {
             1,
         );
         let top = 118;
-        let ph = 204;
-        let lw = 552;
-        let rx = 24 + lw + 48;
+        let ph = 232;
+        let lw = 576;
+        let rx = 24 + lw + 16;
         let rw = w - rx - 24;
-        // Left column: capture source, title, library and the record control (both modes).
+        // Left column: the monitor picker, capture sources, title, library and record control.
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        c.txt(48, top + 8, 220, "Capture source", 15, true, WHITE);
-        let src_pages = self.cap_sources.len().div_ceil(4).max(1);
-        self.cap_src_page = self.cap_src_page.min(src_pages - 1);
-        if src_pages > 1 {
-            self.btn(c, 24 + lw - 216, top + 4, 24, 24, "cap_src_prev", "<", 0);
-            c.center(
-                24 + lw - 190,
-                top + 4,
-                40,
-                24,
-                &format!("{}/{}", self.cap_src_page + 1, src_pages),
-                11,
-                false,
-                SOFT,
-            );
-            self.btn(c, 24 + lw - 148, top + 4, 24, 24, "cap_src_next", ">", 0);
-        }
-        self.btn(
-            c,
-            24 + lw - 120,
-            top + 4,
-            96,
-            24,
-            "capture_refresh",
-            "Refresh",
-            0,
-        );
-        let page_start = self.cap_src_page * 4;
-        let page_end = (page_start + 4).min(self.cap_sources.len());
-        let src_bw = (lw - 56) / 2;
-        for (slot, i) in (page_start..page_end).enumerate() {
-            let src = &self.cap_sources[i];
-            let label: String = src.label.chars().take(28).collect();
-            let col = (slot % 2) as i32;
-            let row = (slot / 2) as i32;
-            self.btn(
-                c,
-                48 + col * (src_bw + 8),
-                top + 32 + row * 28,
-                src_bw,
-                24,
-                &format!("cap_src:{i}"),
-                &label,
-                if i == self.cap_idx { 2 } else { 0 },
-            );
-        }
-        if self.cap_sources.is_empty() {
-            c.txt(
-                48,
-                top + 36,
-                lw - 48,
-                "No capture sources found. Press Refresh.",
-                13,
-                false,
-                MUTED,
-            );
-        }
-        // Capture-engine mode: what the recording engine follows. It sits beside the source
-        // list because it decides how the selected source is captured.
-        c.txt(48, top + 92, 90, "Mode", 13, true, WHITE);
+        let picker_title = self
+            .cap_picker_decl
+            .as_ref()
+            .map(|decl| decl.title.clone())
+            .unwrap_or_else(|| "Capture monitor picker".to_owned());
+        c.txt(40, top + 6, 300, &picker_title, 14, true, WHITE);
+        self.btn(c, 24 + lw - 92, top + 4, 76, 20, "capture_refresh", "Refresh", 0);
+        self.draw_monitor_picker(c, top, lw);
+        // Capture-engine mode: what the recording engine follows.
+        c.txt(40, top + 152, 86, "Mode", 13, true, WHITE);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
             self.btn(
                 c,
-                150 + i as i32 * 136,
-                top + 90,
-                130,
-                22,
+                134 + i as i32 * 150,
+                top + 150,
+                144,
+                18,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
                 engine_mode.label(),
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(48, top + 116, 90, "Title", 13, true, WHITE);
+        c.txt(40, top + 172, 86, "Title", 13, true, WHITE);
         let title = self.cap_title.clone();
         self.cap_field(
             c,
-            150,
-            top + 114,
-            lw - 150,
-            22,
+            134,
+            top + 170,
+            lw - 126,
+            18,
             "capedit:",
             &title,
             "Stream Capture",
         );
-        c.txt(48, top + 140, 90, "Library", 13, true, WHITE);
+        c.txt(40, top + 192, 86, "Library", 13, true, WHITE);
         self.btn(
             c,
-            150,
-            top + 138,
-            120,
-            22,
+            134,
+            top + 190,
+            96,
+            18,
             "cap_cat:movie",
             "Movies",
             if !self.cap_is_tv { 2 } else { 0 },
         );
         self.btn(
             c,
-            278,
-            top + 138,
-            120,
-            22,
+            234,
+            top + 190,
+            96,
+            18,
             "cap_cat:tv",
             "TV Shows",
             if self.cap_is_tv { 2 } else { 0 },
@@ -230,13 +506,13 @@ impl App {
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(48, top + 162, lw - 48, &status_line, 11, false, SOFT);
+        c.txt(338, top + 193, lw - 330, &status_line, 11, false, SOFT);
         self.btn(
             c,
-            48,
-            top + 176,
-            lw - 48,
-            22,
+            40,
+            top + 210,
+            lw - 32,
+            18,
             "capture_toggle",
             if self.capture.is_some() {
                 "Stop capture"

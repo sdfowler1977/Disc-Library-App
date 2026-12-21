@@ -81,9 +81,33 @@ struct App {
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
-    /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting.
+    /// title; "scene"/"layers"/"stream"/"card" edit the matching Advanced capture setting;
+    /// "region" edits the monitor picker's manual capture region.
     cap_editing: String,
-    /// Current page in the Capture source list (4 sources per page, no cap).
+    /// The displays the monitor picker enumerated, each with the physical facts the capture
+    /// resolves against.
+    cap_displays: Vec<crate::capture_select::DisplayRecord>,
+    /// The windows the monitor picker enumerated, each with the display that carries it.
+    cap_windows: Vec<crate::capture_select::WindowRecord>,
+    /// Which display the monitor picker carries, by enumeration index.
+    cap_picks: Vec<bool>,
+    /// The index of the window the monitor picker points at, when a window is chosen.
+    cap_win_idx: Option<usize>,
+    /// The manual capture region the monitor picker draws, as x,y,w,h in physical pixels.
+    cap_region_text: String,
+    /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
+    cap_ai_text: String,
+    /// Validated declaration bound from `dazzle_monitor_picker::validate()`.
+    cap_picker_decl: Option<crate::dazzle_monitor_picker::Declaration>,
+    /// Live monitor picker widget state (`focus`, `crop`, `assist`).
+    cap_picker: crate::dazzle_monitor_picker::PickerState,
+    /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
+    cap_dpi_framing: bool,
+    /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
+    cap_region_mode: crate::capture_select::RegionMode,
+    /// Current display list page index so >= 6 displays paginate cleanly without overlap.
+    cap_display_page: usize,
+    /// Current capture source list page index for `cap_src:i` pagination.
     cap_src_page: usize,
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
@@ -164,6 +188,10 @@ impl App {
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
+        let cap_displays = crate::capture_select::list_displays();
+        let cap_picks = vec![false; cap_displays.len()];
+        let cap_windows = crate::capture_select::list_windows();
+        let cap_picker_decl = crate::dazzle_monitor_picker::validate().ok();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -216,6 +244,17 @@ impl App {
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
+            cap_displays,
+            cap_windows,
+            cap_picks,
+            cap_win_idx: None,
+            cap_region_text: String::new(),
+            cap_ai_text: String::new(),
+            cap_picker_decl,
+            cap_picker: crate::dazzle_monitor_picker::PickerState::default(),
+            cap_dpi_framing: true,
+            cap_region_mode: crate::capture_select::RegionMode::Manual,
+            cap_display_page: 0,
             cap_src_page: 0,
             accelerator_editing: None,
             adv_open: false,
@@ -274,6 +313,7 @@ impl App {
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
         }
+        a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
         a.refresh_playbooks_state();
@@ -2029,6 +2069,194 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn capture_tab_picker_wiring_controls_coordinates_and_six_plus_displays_no_overlap() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-picker-gui");
+        let mut a = App::new(start(true));
+        let mut c = Canvas::new(1200, 750);
+        a.page = Page::Capture;
+
+        // Bound declaration from dazzle_monitor_picker::validate().
+        assert!(
+            a.cap_picker_decl.is_some(),
+            "Capture tab must validate and bind monitor picker declaration"
+        );
+
+        // Populate 8 displays (including negative origin and mixed DPI) + 5 capture sources.
+        a.cap_displays = (0..8)
+            .map(|i| crate::capture_select::DisplayRecord {
+                index: i,
+                id: format!("monitor:DP-{i}"),
+                name: format!("DP-{i}"),
+                x: if i == 0 { -1920 } else { ((i - 1) as i32) * 1920 },
+                y: 0,
+                width: if i == 2 { 1280 } else { 1920 },
+                height: if i == 2 { 720 } else { 1080 },
+                scale_percent: if i == 2 { 150 } else { 100 },
+                dpi_x1000: if i == 2 { 144_000 } else { 96_000 },
+                primary: i == 1,
+                bounds_are_logical: i == 2,
+            })
+            .collect();
+        a.cap_picks = vec![false; 8];
+        a.cap_sources = (0..5)
+            .map(|i| crate::capture::CaptureSource {
+                id: format!("monitor:{i}"),
+                label: format!("Display {i}"),
+                hwnd: if i == 0 { 0 } else { -(i as isize) },
+            })
+            .collect();
+
+        // Check zero pairwise hitbox overlap across all display pages in both Basic and Professional mode.
+        let assert_no_hitbox_overlap = |hits: &[Hit], ctx: &str| {
+            for i in 0..hits.len() {
+                for j in (i + 1)..hits.len() {
+                    let a_hit = &hits[i];
+                    let b_hit = &hits[j];
+                    let overlap_x = a_hit.x < b_hit.x + b_hit.w && b_hit.x < a_hit.x + a_hit.w;
+                    let overlap_y = a_hit.y < b_hit.y + b_hit.h && b_hit.y < a_hit.y + a_hit.h;
+                    assert!(
+                        !(overlap_x && overlap_y),
+                        "{ctx}: overlapping hitboxes '{}' ({},{},{}x{}) and '{}' ({},{},{}x{})",
+                        a_hit.action, a_hit.x, a_hit.y, a_hit.w, a_hit.h,
+                        b_hit.action, b_hit.x, b_hit.y, b_hit.w, b_hit.h
+                    );
+                }
+            }
+        };
+
+        for mode_action in ["capmode:basic", "capmode:professional"] {
+            a.action(mode_action).unwrap();
+            a.cap_display_page = 0;
+            for page in 0..3 {
+                a.draw(&mut c);
+                assert_no_hitbox_overlap(&a.hits, &format!("{mode_action} page {page}"));
+                let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+                if page == 0 {
+                    for required in [
+                        "cap_src:0",
+                        "cap_src:1",
+                        "cap_src_next",
+                        "cap_mon:0",
+                        "cap_mon:1",
+                        "cap_mon:2",
+                        "cap_mon_next",
+                        "cap_mon_all",
+                        "cap_dpi_framing",
+                        "cap_region_mode:manual",
+                        "cap_region_mode:ai",
+                        "cap_ai_detect",
+                        "cap_ai_accept",
+                        "cap_crop_apply",
+                        "cap_region_clear",
+                    ] {
+                        assert!(keys.contains(&required), "{mode_action} missing {required}");
+                    }
+                    assert!(
+                        !keys.contains(&"cap_mon:5"),
+                        "display 5 must paginate cleanly rather than overflowing onto Mode row"
+                    );
+                }
+                a.action("cap_mon_next").unwrap();
+            }
+        }
+
+        // Restored cap_src:i selects display 2 (mixed-DPI 150%) and drives PickerState::focus.
+        a.action("cap_src:2").unwrap();
+        assert_eq!(a.cap_idx, 2);
+        assert!(a.cap_picks[2]);
+        assert_eq!(
+            a.cap_picker.focus,
+            crate::dazzle_monitor_picker::Focus::Single(2)
+        );
+        // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
+        assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
+        a.action("cap_dpi_framing").unwrap();
+        assert!(!a.cap_dpi_framing);
+        assert!(a.cap_crop_line().contains("1280x720"), "{}", a.cap_crop_line());
+        a.action("cap_dpi_framing").unwrap();
+        assert!(a.cap_dpi_framing);
+
+        // Live region mode switch updates PickerState::assist and persists to studio.json.
+        a.action("cap_region_mode:ai").unwrap();
+        assert_eq!(a.cap_region_mode, crate::capture_select::RegionMode::Ai);
+        assert!(a.cap_picker.assist);
+        let reg = crate::capture_select::load_registry().unwrap();
+        let saved = crate::capture_select::load_capture_settings(&reg).unwrap();
+        assert_eq!(saved.source.serialize(), "monitor:DP-2");
+        assert_eq!(saved.region_mode, crate::capture_select::RegionMode::Ai);
+        assert!(saved.dpi_framing);
+        assert!(home().join("studio.json").is_file());
+        assert!(!home().join("capture-settings.json").exists());
+
+        // Apply crop & Reset crop wire directly through dazzle_monitor_picker::{set_crop, reset_crop}.
+        a.cap_region_text = "11,21,401,301".into();
+        a.action("cap_crop_apply").unwrap();
+        let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
+        assert!(applied_crop.even());
+        assert_eq!(a.cap_region_text, crate::capture_select::format_region(&applied_crop));
+        a.action("cap_region_clear").unwrap();
+        assert_eq!(a.cap_picker.crop, None);
+        assert!(a.cap_region_text.is_empty());
+
+        // "Use proposed" coordinate math on BOTH positive-offset secondary display (x=1920)
+        // and negative-offset left display (x=-1920) with a letterboxed 400x300 synthetic frame.
+        let make_letterboxed_frame = |w: u32, h: u32, bar_x: u32, bar_y: u32| {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for y in bar_y..(h - bar_y) {
+                for x in bar_x..(w - bar_x) {
+                    let p = ((y * w + x) * 4) as usize;
+                    bgra[p] = 180;
+                    bgra[p + 1] = 180;
+                    bgra[p + 2] = 180;
+                    bgra[p + 3] = 255;
+                }
+            }
+            crate::capture_select::GrabbedFrame { width: w, height: h, bgra }
+        };
+
+        for (mon_idx, expected_origin_x) in [(2usize, 1920i32), (0usize, -1920i32)] {
+            a.cap_picks = vec![false; 8];
+            a.cap_picks[mon_idx] = true;
+            a.cap_region_text.clear();
+            a.cap_ai_text.clear();
+            a.sync_cap_picker_state();
+            let sel = a.cap_selection();
+            let resolved = crate::capture_select::resolve_selection(
+                &sel,
+                &a.cap_displays,
+                &a.cap_windows,
+                None,
+                a.cap_dpi_framing,
+            )
+            .unwrap();
+            assert_eq!(resolved.scope.x, expected_origin_x);
+            let frame = make_letterboxed_frame(resolved.width, resolved.height, 80, 60);
+            let (proposed, _) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
+            // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
+            assert_eq!(proposed.left, 80);
+            assert_eq!(proposed.top, 60);
+            assert_eq!(proposed.width(), resolved.width - 160);
+            assert_eq!(proposed.height(), resolved.height - 120);
+            a.cap_ai_text = crate::capture_select::format_region(&proposed);
+            a.action("cap_ai_accept").unwrap();
+            let accepted = crate::capture_select::parse_region(&a.cap_region_text).unwrap();
+            let re_resolved = crate::capture_select::resolve_selection(
+                &sel,
+                &a.cap_displays,
+                &a.cap_windows,
+                Some(accepted),
+                a.cap_dpi_framing,
+            )
+            .unwrap();
+            assert_eq!(re_resolved.grab.x, expected_origin_x + 80);
+            assert_eq!(re_resolved.grab.y, 60);
+            assert_eq!(re_resolved.width, resolved.width - 160);
+            assert_eq!(re_resolved.height, resolved.height - 120);
+        }
     }
 
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
