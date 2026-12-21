@@ -553,6 +553,12 @@ pub fn clear_cli_overrides() {
     }
 }
 
+pub fn remove_cli_override(key: &str) {
+    if let Ok(mut map) = cli_store().lock() {
+        map.remove(key);
+    }
+}
+
 pub fn get_cli_override(key: &str) -> Option<(String, String)> {
     cli_store().lock().ok()?.get(key).cloned()
 }

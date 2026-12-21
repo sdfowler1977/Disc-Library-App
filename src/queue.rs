@@ -1210,9 +1210,19 @@ fn parallel_encode_slots() -> usize {
     if crate::overrides::resolve_sequential(&extra).value {
         return 1;
     }
+    let _ = crate::engine_cli::sync_memory_budget_settings();
+    let resolved = crate::overrides::resolve_parallel_encodes(&extra);
+    if resolved.source == crate::overrides::OverrideSource::Default
+        && crate::memory_budget::shared_config().mode.is_yolo()
+    {
+        return crate::memory_budget::shared_policy()
+            .runtime_limits()
+            .parallel_encodes
+            .max(1);
+    }
     // compute.parallel_encodes is a runtime setting: the default of two is the
     // starting point, any value >= 1 is honoured, and no ceiling clamps it.
-    crate::overrides::resolve_parallel_encodes(&extra).value as usize
+    resolved.value as usize
 }
 
 struct EncodePermit;
@@ -1278,6 +1288,44 @@ fn parallel_encode_permit_allows_bounded_concurrency() {
     let p1 = EncodePermit::acquire();
     assert_eq!(parallel_encode_slots(), 5);
     drop(p1);
+}
+
+#[test]
+fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
+    let _lock = crate::overrides::test_env_lock();
+    crate::overrides::clear_cli_overrides();
+    std::env::remove_var("DISC_SEQUENTIAL");
+    std::env::remove_var("DISC_PARALLEL_ENCODES");
+    let data = crate::overrides::TestDataDir::new("encode-slots-yolo");
+    let saved = crate::memory_budget::shared_config();
+    struct Restore(crate::memory_budget::BudgetConfig);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::memory_budget::apply_shared_config(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+
+    fs::write(
+        data.path.join("studio.json"),
+        r#"{"overrides":{"memory_budget.mode":"standard"}}"#,
+    )
+    .unwrap();
+    assert_eq!(parallel_encode_slots(), 2);
+
+    fs::write(
+        data.path.join("studio.json"),
+        r#"{"overrides":{"memory_budget.mode":"yolo"}}"#,
+    )
+    .unwrap();
+    assert_eq!(parallel_encode_slots(), crate::memory_budget::host_cpu_cores());
+
+    fs::write(
+        data.path.join("studio.json"),
+        r#"{"overrides":{"memory_budget.mode":"standard"}}"#,
+    )
+    .unwrap();
+    assert_eq!(parallel_encode_slots(), 2);
 }
 
 #[cfg(test)]

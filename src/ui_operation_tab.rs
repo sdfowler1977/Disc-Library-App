@@ -1652,6 +1652,31 @@ impl App {
                     );
                     continue;
                 }
+                if self.operation.kind == "memory_budget" && key == "mode" {
+                    let current = self.operation.field(key);
+                    let active = if current.is_empty() {
+                        crate::memory_budget::shared_config().mode.key()
+                    } else {
+                        current
+                    };
+                    self.seg_row(
+                        c,
+                        fx,
+                        fy + 22,
+                        col,
+                        35,
+                        &[
+                            ("op:choice:mode:standard", "Standard", active == "standard"),
+                            (
+                                "op:choice:mode:performance",
+                                "Performance",
+                                active == "performance",
+                            ),
+                            ("op:choice:mode:yolo", "YOLO", active == "yolo"),
+                        ],
+                    );
+                    continue;
+                }
                 for (n, choice) in choices.iter().enumerate() {
                     self.btn(
                         c,
@@ -2127,8 +2152,36 @@ fn format_network_delivery_lines(
         }
         return lines;
     }
-    lines.push((value.to_string(), SOFT, false));
+    lines.push((
+        "Network delivery operation completed.".to_owned(),
+        SOFT,
+        false,
+    ));
     lines
+}
+
+fn format_runtime_limits_line(runtime: &OperationValue) -> Option<String> {
+    if !runtime.is_object() {
+        return None;
+    }
+    let cores = runtime["cpu_cores"].as_u64()?;
+    let encodes = runtime["parallel_encodes"].as_u64().unwrap_or(1);
+    let ring = runtime["replay_ring_bytes"]
+        .as_u64()
+        .map(format_ceiling_human)
+        .unwrap_or_else(|| "—".to_owned());
+    let chunk = runtime["io_chunk_bytes"]
+        .as_u64()
+        .map(format_bytes_human)
+        .unwrap_or_else(|| "—".to_owned());
+    let caps = if runtime["software_caps_lifted"].as_bool().unwrap_or(false) {
+        "Lifted (YOLO)"
+    } else {
+        "Active"
+    };
+    Some(format!(
+        "Runtime: {cores} CPU cores  ·  Parallel encodes: {encodes}  ·  Replay ring: {ring}  ·  I/O chunk: {chunk}  ·  Caps: {caps}"
+    ))
 }
 
 fn format_memory_budget_lines(
@@ -2174,7 +2227,10 @@ fn format_memory_budget_lines(
         };
         let sys_ceil = value["system_ceiling"].as_u64().unwrap_or(0);
         let acc_ceil = value["accelerator_ceiling"].as_u64().unwrap_or(0);
-        let reserve = value["reserve_bytes"].as_u64().unwrap_or(0);
+        let reserve = value["effective_reserve_bytes"]
+            .as_u64()
+            .or_else(|| value["reserve_bytes"].as_u64())
+            .unwrap_or(0);
         let measured = &value["measured"];
         let host_total = measured["system_total"].as_u64().unwrap_or(0);
         let host_avail = measured["system_available"].as_u64().unwrap_or(0);
@@ -2193,7 +2249,7 @@ fn format_memory_budget_lines(
                 "System ceiling: {}  ·  Reserve: {}  ·  Accelerator ceiling: {}",
                 format_ceiling_human(sys_ceil),
                 format_bytes_human(reserve),
-                format_bytes_human(acc_ceil),
+                format_ceiling_human(acc_ceil),
             ),
             SOFT,
             false,
@@ -2207,6 +2263,9 @@ fn format_memory_budget_lines(
             SOFT,
             false,
         ));
+        if let Some(runtime_line) = format_runtime_limits_line(&value["runtime"]) {
+            lines.push((runtime_line, SOFT, false));
+        }
         return lines;
     }
     let has_nested_status = value.get("status").is_some_and(OperationValue::is_object);
@@ -2274,7 +2333,10 @@ fn format_memory_budget_lines(
     let over_budget = status["over_budget"].as_bool().unwrap_or(false);
     let sys_ceil = status["system_ceiling"].as_u64().unwrap_or(0);
     let acc_ceil = status["accelerator_ceiling"].as_u64().unwrap_or(0);
-    let reserve = status["reserve_bytes"].as_u64().unwrap_or(0);
+    let reserve = status["effective_reserve_bytes"]
+        .as_u64()
+        .or_else(|| status["reserve_bytes"].as_u64())
+        .unwrap_or(0);
     let configured_note = status["ceiling_bytes"]
         .as_u64()
         .map(|b| format!(" ({b} B)"))
@@ -2322,7 +2384,7 @@ fn format_memory_budget_lines(
             "System ceiling: {}{configured_note}  ·  Reserve: {}  ·  Accelerator ceiling: {}",
             format_ceiling_human(sys_ceil),
             format_bytes_human(reserve),
-            format_bytes_human(acc_ceil),
+            format_ceiling_human(acc_ceil),
         ),
         SOFT,
         false,
@@ -2346,6 +2408,9 @@ fn format_memory_budget_lines(
         SOFT,
         false,
     ));
+    if let Some(runtime_line) = format_runtime_limits_line(&status["runtime"]) {
+        lines.push((runtime_line, SOFT, false));
+    }
     lines.push((format!("Modules ({mod_count}): {mod_summary}"), SOFT, false));
     lines
 }
@@ -2945,5 +3010,141 @@ mod operation_tests {
         assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 0 verified  ·  1 failed")));
         assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("FAILED  sample.bin")));
         assert!(failed_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
+    }
+
+    #[test]
+    fn yolo_mode_segmented_controls_and_readable_results_across_operations_and_settings_ui() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let data = crate::overrides::TestDataDir::new("yolo-ui-segmented");
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::overrides::clear_cli_overrides();
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Operations UI offers Standard / Performance / YOLO segmented controls.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:memory_budget").unwrap();
+        app.draw(&mut canvas);
+        for ctrl in [
+            "op:choice:mode:standard",
+            "op:choice:mode:performance",
+            "op:choice:mode:yolo",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == ctrl),
+                "Operations UI missing segmented control {ctrl}"
+            );
+        }
+
+        // Configure YOLO via Operations UI and confirm readable lines (zero raw JSON, zero Live Config).
+        app.action("op:action:configure").unwrap();
+        app.action("op:choice:mode:yolo").unwrap();
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("YOLO configure response present");
+        assert_eq!(resp["mode"], serde_json::json!("YOLO"));
+        let lines = format_memory_budget_lines(resp, 8);
+        assert!(
+            lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{') && !t.contains("Live Config")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(t, _, _)| t.contains("YOLO mode") && t.contains("Unbounded")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(t, _, _)| t.contains("Runtime:") && t.contains("Lifted (YOLO)")),
+            "{lines:?}"
+        );
+
+        // Switch back to Standard via Operations UI and confirm 50% budget is restored.
+        app.action("op:choice:mode:standard").unwrap();
+        execute(&mut app, &mut canvas);
+        let std_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("Standard configure response present");
+        assert_eq!(std_resp["mode"], serde_json::json!("Standard"));
+        let std_lines = format_memory_budget_lines(std_resp, 8);
+        assert!(
+            std_lines.iter().any(|(t, _, _)| t.contains("Standard mode")),
+            "{std_lines:?}"
+        );
+        assert!(
+            std_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')),
+            "{std_lines:?}"
+        );
+
+        // 2. Settings UI Tab 0 (Overview) & Tab 4 (Disc, Tape & Compute) & Tab 5 (All Settings):
+        //    segmented Standard / Performance / YOLO controls work and have clean geometry.
+        app.action("settings_page").unwrap();
+        for tab in [0usize, 4, 5] {
+            app.action(&format!("cfg:tab:{tab}")).unwrap();
+            for &(w, h) in &[(1200, 750), (1600, 1100)] {
+                let mut c = Canvas::new(w, h);
+                app.draw(&mut c);
+                super::ui_tests::assert_clean_hit_geometry(&app, w, h, &format!("yolo-settings-tab-{tab}-{w}x{h}"));
+            }
+        }
+        app.action("cfg:tab:0").unwrap();
+        app.draw(&mut canvas);
+        for ctrl in [
+            "cfg:set:memory_budget.mode:standard",
+            "cfg:set:memory_budget.mode:performance",
+            "cfg:set:memory_budget.mode:yolo",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == ctrl),
+                "Settings Overview missing segmented control {ctrl}"
+            );
+        }
+
+        // Click YOLO on Settings Overview -> persists studio.json and activates live YOLO budget.
+        app.action("cfg:set:memory_budget.mode:yolo").unwrap();
+        assert_eq!(
+            app.studio_settings.get_text("memory_budget.mode").unwrap(),
+            "yolo"
+        );
+        assert_eq!(
+            crate::memory_budget::shared_status().mode,
+            crate::memory_budget::ResourceMode::Yolo
+        );
+        assert_eq!(
+            crate::memory_budget::shared_status().system_ceiling,
+            crate::memory_budget::UNBOUNDED_CEILING
+        );
+        let disk = fs::read_to_string(data.path.join("studio.json")).unwrap();
+        assert!(disk.contains("\"memory_budget.mode\":\"yolo\"") || disk.contains("\"yolo\""), "{disk}");
+
+        // Search memory_budget.mode on Tab 4 (Disc, Tape & Compute): segmented control renders there too.
+        app.action("cfg:tab:4").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("memory_budget.mode");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "cfg:set:memory_budget.mode:yolo"));
+        assert!(app.hits.iter().any(|h| h.action == "cfg:set:memory_budget.mode:standard"));
+
+        // Switch back to Standard -> persists studio.json and restores 50% ceiling.
+        app.action("cfg:set:memory_budget.mode:standard").unwrap();
+        assert_eq!(
+            app.studio_settings.get_text("memory_budget.mode").unwrap(),
+            "standard"
+        );
+        let after = crate::memory_budget::shared_status();
+        assert_eq!(after.mode, crate::memory_budget::ResourceMode::Standard);
+        assert_eq!(after.system_ceiling, after.measured_system_total / 2);
     }
 }

@@ -595,6 +595,7 @@ impl Delivery {
             match request.resources {
                 ResourceMode::Standard => MemoryPolicy::Standard,
                 ResourceMode::Performance => MemoryPolicy::Performance,
+                ResourceMode::Yolo => MemoryPolicy::Yolo,
             },
             request.hardware,
         );

@@ -70,6 +70,7 @@ impl Rect {
 pub enum MemoryPolicy {
     Standard,
     Performance,
+    Yolo,
 }
 
 /// The output container the pipeline writes.

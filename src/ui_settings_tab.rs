@@ -102,7 +102,13 @@ impl App {
                 .set_user(key, parsed)
                 .map_err(|e| e.to_string())?;
         }
+        if key == "memory_budget.mode" {
+            crate::overrides::remove_cli_override("memory_budget_mode");
+        }
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
+        if key.starts_with("memory_budget.") {
+            crate::engine_cli::sync_memory_budget_settings()?;
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
@@ -169,7 +175,7 @@ impl App {
                 ("cfg:tab:2", "Audio & Video", self.settings_tab == 2),
                 ("cfg:tab:3", "NLE & Color", self.settings_tab == 3),
                 ("cfg:tab:4", "Disc, Tape & Compute", self.settings_tab == 4),
-                ("cfg:tab:5", "Studio JSON", self.settings_tab == 5),
+                ("cfg:tab:5", "All Settings", self.settings_tab == 5),
             ],
         );
 
@@ -495,9 +501,66 @@ impl App {
                 qw,
                 26,
                 "cfg:tab:5",
-                "Open Full Studio JSON Editor",
+                "Open All Settings",
                 1,
             );
+
+            // R16 Resource Budget segmented control (Standard | Performance | YOLO)
+            let budget_y = qrow3_y + 34;
+            let cur_budget_mode = self
+                .studio_settings
+                .get_text("memory_budget.mode")
+                .unwrap_or_else(|_| crate::memory_budget::shared_config().mode.key().to_owned());
+            c.txt(x2, budget_y, sw2, "Resource budget", 12, true, WHITE);
+            self.seg_row(
+                c,
+                x2,
+                budget_y + 18,
+                sw2,
+                26,
+                &[
+                    (
+                        "cfg:set:memory_budget.mode:standard",
+                        "Standard",
+                        cur_budget_mode == "standard",
+                    ),
+                    (
+                        "cfg:set:memory_budget.mode:performance",
+                        "Performance",
+                        cur_budget_mode == "performance",
+                    ),
+                    (
+                        "cfg:set:memory_budget.mode:yolo",
+                        "YOLO",
+                        cur_budget_mode == "yolo",
+                    ),
+                ],
+            );
+            let live_budget = crate::memory_budget::shared_status();
+            let rt = live_budget.runtime_limits;
+            let budget_line_1 = format!(
+                "Mode: {}  ·  Ceiling: {}  ·  Reserve: {}",
+                live_budget.mode.label(),
+                format_ceiling_human(live_budget.system_ceiling),
+                format_bytes_human(live_budget.effective_reserve),
+            );
+            let budget_line_2 = format!(
+                "Runtime: {} cores  ·  Encodes: {}  ·  Replay: {}  ·  I/O: {}",
+                rt.cpu_cores,
+                rt.parallel_encodes,
+                format_ceiling_human(rt.replay_ring_bytes),
+                format_bytes_human(rt.io_chunk_bytes as u64),
+            );
+            c.txt(
+                x2,
+                budget_y + 50,
+                sw2,
+                &budget_line_1,
+                11,
+                true,
+                if live_budget.mode.is_yolo() { AMBER } else { CYAN },
+            );
+            c.txt(x2, budget_y + 66, sw2, &budget_line_2, 11, false, SOFT);
         } else {
             // =================================================================
             // TABS 1..5: FULL SETTINGS CATEGORY EDITOR & STUDIO JSON VIEW
@@ -648,6 +711,33 @@ impl App {
                             if on { 2 } else { 0 },
                         );
                     }
+                    crate::settings_registry::Rule::Choice(_) if view.key == "memory_budget.mode" => {
+                        let cur_mode = view.value.as_text().unwrap_or("standard");
+                        self.seg_row(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            &[
+                                (
+                                    "cfg:set:memory_budget.mode:standard",
+                                    "Standard",
+                                    cur_mode == "standard",
+                                ),
+                                (
+                                    "cfg:set:memory_budget.mode:performance",
+                                    "Performance",
+                                    cur_mode == "performance",
+                                ),
+                                (
+                                    "cfg:set:memory_budget.mode:yolo",
+                                    "YOLO",
+                                    cur_mode == "yolo",
+                                ),
+                            ],
+                        );
+                    }
                     crate::settings_registry::Rule::Choice(_) => {
                         self.btn(
                             c,
@@ -736,25 +826,105 @@ impl App {
         self.btn(c, ix + iw - 120, fy, 56, 26, if self.settings_page > 0 { "cfg:prev" } else { "" }, "Prev", 0);
         self.btn(c, ix + iw - 58, fy, 58, 26, if self.settings_page + 1 < pages { "cfg:next" } else { "" }, "Next", 0);
 
-        // Right-side live studio.json document preview pane on Tab 5 ("Studio JSON")
+        // Right-side formatted configuration summary pane on Tab 5 ("All Settings"):
+        // human-readable labeled lines only, zero raw JSON rendered on canvas.
         if is_json_tab {
             let gap = 10;
             let jx = x + list_w + gap;
             let jw = w - list_w - gap;
-            let jb = c.dock_pane(jx, y, jw, h, "LIVE studio.json DOCUMENT", "ATOMIC JSON", GREEN);
-            let pretty = serde_json::to_string_pretty(&self.studio_settings.to_json())
-                .unwrap_or_else(|_| self.studio_settings.to_json_string());
-            let max_lines = ((y + h - jb - 16) / 16).max(4) as usize;
-            for (idx, line) in pretty.lines().take(max_lines).enumerate() {
+            let jb = c.dock_pane(jx, y, jw, h, "CONFIGURATION SUMMARY", "VALIDATED", GREEN);
+            let live_budget = crate::memory_budget::shared_status();
+            let rt = live_budget.runtime_limits;
+            let mut summary_lines: Vec<(String, u32, bool)> = vec![
+                (
+                    format!("Product mode: {}", self.studio_settings.mode().label()),
+                    WHITE,
+                    true,
+                ),
+                (
+                    format!(
+                        "Resource budget: {}  ·  Ceiling: {}",
+                        live_budget.mode.label(),
+                        format_ceiling_human(live_budget.system_ceiling),
+                    ),
+                    if live_budget.mode.is_yolo() { AMBER } else { CYAN },
+                    true,
+                ),
+                (
+                    format!(
+                        "Accelerator ceiling: {}  ·  Reserve: {}",
+                        format_ceiling_human(live_budget.accelerator_ceiling),
+                        format_bytes_human(live_budget.effective_reserve),
+                    ),
+                    SOFT,
+                    false,
+                ),
+                (
+                    format!(
+                        "Runtime: {} cores  ·  Encodes: {}  ·  Replay: {}  ·  I/O: {}",
+                        rt.cpu_cores,
+                        rt.parallel_encodes,
+                        format_ceiling_human(rt.replay_ring_bytes),
+                        format_bytes_human(rt.io_chunk_bytes as u64),
+                    ),
+                    SOFT,
+                    false,
+                ),
+                (format!("Status: {}", self.settings_validation), CYAN, false),
+                (
+                    format!(
+                        "Active overrides ({}):",
+                        self.studio_settings.override_count()
+                    ),
+                    WHITE,
+                    true,
+                ),
+            ];
+            let mut override_rows = 0usize;
+            for item in self.studio_settings.describe() {
+                if item.origin == crate::settings_registry::Origin::UserOverride
+                    && item.key != crate::settings_registry::MODE_KEY
+                {
+                    let val_display = match &item.value {
+                        crate::settings_registry::SettingValue::Bool(b) => {
+                            if *b { "On".to_owned() } else { "Off".to_owned() }
+                        }
+                        crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                        crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
+                        crate::settings_registry::SettingValue::Text(s) => {
+                            if s.is_empty() {
+                                "(empty)".to_owned()
+                            } else {
+                                s.chars().take(28).collect()
+                            }
+                        }
+                    };
+                    summary_lines.push((
+                        format!("{} = {}", item.label, val_display),
+                        SOFT,
+                        false,
+                    ));
+                    override_rows += 1;
+                }
+            }
+            if override_rows == 0 {
+                summary_lines.push((
+                    "All settings at mode presets and defaults.".to_owned(),
+                    MUTED,
+                    false,
+                ));
+            }
+            let max_lines = ((y + h - jb - 16) / 18).max(4) as usize;
+            for (idx, (line, color, bold)) in summary_lines.iter().take(max_lines).enumerate() {
                 let clipped: String = line.chars().take(54).collect();
                 c.txt(
                     jx + 10,
-                    jb + 8 + idx as i32 * 16,
+                    jb + 8 + idx as i32 * 18,
                     jw - 20,
                     &clipped,
                     11,
-                    false,
-                    if line.contains(':') { CYAN } else { SOFT },
+                    *bold,
+                    *color,
                 );
             }
         }
@@ -827,8 +997,9 @@ impl App {
                 self.settings_editing = None;
                 return Some(crate::engine_cli::runtime_settings().map(|reg| {
                     self.studio_settings = reg;
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.refresh_settings_validation();
-                    self.status = "Reloaded live studio.json configuration from disk.".into();
+                    self.status = "Reloaded settings configuration from disk.".into();
                 }));
             }
             "cfg:save" => {
@@ -836,9 +1007,10 @@ impl App {
                     return Some(Err(e));
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
-                        "Saved live studio.json ({}).",
+                        "Saved settings configuration ({}).",
                         crate::engine_cli::studio_settings_path().display()
                     );
                 }));
@@ -849,12 +1021,20 @@ impl App {
                 }
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
+                crate::overrides::remove_cli_override("memory_budget_mode");
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.refresh_settings_validation();
-                    self.status = "Reset studio.json overrides to mode presets and defaults.".into();
+                    self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
             }
             _ => {}
+        }
+        if let Some(rest) = key.strip_prefix("cfg:set:") {
+            let Some((setting_key, setting_val)) = rest.split_once(':') else {
+                return Some(Err("Invalid setting assignment".into()));
+            };
+            return Some(self.apply_studio_json_setting(setting_key, setting_val));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:toggle:") {
             let cur = self.studio_settings.get_bool(setting_key).unwrap_or(false);
@@ -958,7 +1138,13 @@ impl App {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));
             }
             self.studio_settings.clear_user_override(setting_key);
+            if setting_key == "memory_budget.mode" {
+                crate::overrides::remove_cli_override("memory_budget_mode");
+            }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                if setting_key.starts_with("memory_budget.") {
+                    let _ = crate::engine_cli::sync_memory_budget_settings();
+                }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");
             }));

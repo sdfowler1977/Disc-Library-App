@@ -896,6 +896,62 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
     })
 }
 
+/// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
+/// `--memory-budget-mode=MODE`, and the `--yolo` shorthand) from `args`,
+/// validate them strictly, and record the chosen mode as a CLI override.
+pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
+    let mut clean = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        clean.push(first.clone());
+    }
+    let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
+    let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
+        if let Some((prev_flag, prev_mode)) = &chosen {
+            if *prev_mode != mode {
+                return Err(format!(
+                    "Conflicting memory budget flags: {prev_flag} and {flag}"
+                ));
+            }
+            return Err(format!("Duplicate memory budget flag: {flag}"));
+        }
+        chosen = Some((flag.to_owned(), mode));
+        Ok(())
+    };
+    let mut i = 1usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--memory-budget-mode" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --memory-budget-mode value (expected standard, performance, or yolo)")?;
+            let mode = crate::memory_budget::ResourceMode::parse(value)
+                .ok_or_else(|| format!("Unknown memory budget mode {value}"))?;
+            record("--memory-budget-mode", mode)?;
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--memory-budget-mode=") {
+            if value.trim().is_empty() {
+                return Err("Missing --memory-budget-mode value (expected standard, performance, or yolo)".into());
+            }
+            let mode = crate::memory_budget::ResourceMode::parse(value)
+                .ok_or_else(|| format!("Unknown memory budget mode {value}"))?;
+            record("--memory-budget-mode", mode)?;
+            i += 1;
+        } else if token == "--yolo" {
+            record("--yolo", crate::memory_budget::ResourceMode::Yolo)?;
+            i += 1;
+        } else {
+            clean.push(token.clone());
+            i += 1;
+        }
+    }
+    if let Some((flag, mode)) = chosen {
+        crate::overrides::set_cli_override("memory_budget_mode", &flag, mode.key());
+        let _ = sync_memory_budget_settings();
+    }
+    Ok(clean)
+}
+
 /// Report the memory budget in force and the residency under it.
 ///
 /// `--memory-budget-status` answers with the resource mode, the resident
@@ -911,6 +967,20 @@ pub fn memory_budget_status(a: &[String]) -> R<String> {
     Ok(memory_budget_json(&crate::memory_budget::shared_status()).to_string())
 }
 
+fn runtime_limits_json(limits: &crate::memory_budget::RuntimeLimits) -> Value {
+    json!({
+        "mode": limits.mode.key(),
+        "cpu_cores": limits.cpu_cores,
+        "parallel_encodes": limits.parallel_encodes,
+        "queue_memory_capped": limits.queue_memory_capped,
+        "replay_ring_bytes": limits.replay_ring_bytes,
+        "io_chunk_bytes": limits.io_chunk_bytes,
+        "io_sync_each_chunk": limits.io_sync_each_chunk,
+        "accelerators_uncapped": limits.accelerators_uncapped,
+        "software_caps_lifted": limits.software_caps_lifted,
+    })
+}
+
 /// The telemetry of one memory budget as the CLI reports it.
 pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value {
     json!({
@@ -922,9 +992,11 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
         },
         "ceiling_bytes": status.ceiling.bytes(),
         "reserve_bytes": status.reserve,
+        "effective_reserve_bytes": status.effective_reserve,
         "system_ceiling": status.system_ceiling,
         "accelerator_ceiling": status.accelerator_ceiling,
         "combined_ceiling": status.combined_ceiling,
+        "runtime": runtime_limits_json(&status.runtime_limits),
         "measured": {
             "system_total": status.measured_system_total,
             "system_available": status.measured_system_available,
@@ -1031,6 +1103,7 @@ fn network_delivery_operation(input: &Value) -> R<Value> {
 
 /// The delivery options a request names, over the shipped defaults.
 fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions> {
+    sync_memory_budget_settings()?;
     let uint = |name: &str| -> R<Option<u64>> {
         match input.get(name) {
             None | Some(Value::Null) => Ok(None),
@@ -1041,12 +1114,19 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
         }
     };
     let mut options = crate::network_delivery::DeliveryOptions::default();
+    let policy = crate::memory_budget::shared_policy();
     if let Some(chunk) = uint("chunk_bytes")? {
         if chunk == 0 {
             return Err("The delivery chunk_bytes must be at least one".into());
         }
         options.chunk_bytes = usize::try_from(chunk)
             .map_err(|_| "The delivery chunk_bytes does not fit this host".to_owned())?;
+    } else if policy.mode.is_yolo() {
+        options.chunk_bytes =
+            crate::memory_budget::delivery_chunk_bytes(&policy, options.chunk_bytes);
+    }
+    if policy.mode.is_yolo() {
+        options.sync_each_chunk = false;
     }
     if let Some(attempts) = uint("max_attempts")? {
         if attempts == 0 {
@@ -1175,8 +1255,17 @@ fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
         let descriptor = settings
             .descriptor(key)
             .ok_or_else(|| format!("Unknown setting {key}"))?;
-        let value = match crate::overrides::studio_environment(key)? {
-            Some((variable, raw)) => {
+        let value = if key == "memory_budget.mode" {
+            if let Some((flag, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
+                let value = parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{flag}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{flag}: {e}"))?;
+                entries_sig.push_str(&format!("{key}={flag}={raw};"));
+                Some(value)
+            } else if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
                 let value = parse_text_value(descriptor.kind, &raw)
                     .map_err(|e| format!("{variable}: {e}"))?;
                 descriptor
@@ -1185,8 +1274,7 @@ fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
                     .map_err(|e| format!("{variable}: {e}"))?;
                 entries_sig.push_str(&format!("{key}={variable}={raw};"));
                 Some(value)
-            }
-            None => {
+            } else {
                 let (saved, origin) = settings
                     .get_with_origin(key)
                     .map_err(|e| e.to_string())?;
@@ -1195,6 +1283,30 @@ fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
                 } else {
                     entries_sig.push_str(&format!("{key}={};", saved.to_json()));
                     Some(saved)
+                }
+            }
+        } else {
+            match crate::overrides::studio_environment(key)? {
+                Some((variable, raw)) => {
+                    let value = parse_text_value(descriptor.kind, &raw)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    descriptor
+                        .rule
+                        .check(descriptor.kind, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    entries_sig.push_str(&format!("{key}={variable}={raw};"));
+                    Some(value)
+                }
+                None => {
+                    let (saved, origin) = settings
+                        .get_with_origin(key)
+                        .map_err(|e| e.to_string())?;
+                    if origin == Origin::BuiltInDefault {
+                        None
+                    } else {
+                        entries_sig.push_str(&format!("{key}={};", saved.to_json()));
+                        Some(saved)
+                    }
                 }
             }
         };
@@ -1290,6 +1402,57 @@ pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::Budget
     }
 }
 
+/// Persist memory budget changes to `studio.json` and update the sync marker
+/// so `studio.json`, `settings_get`/`settings.get`, `--memory-budget-status`,
+/// and the in-process shared ledger stay unified with zero split-brain.
+fn persist_memory_budget_changes(
+    mode: Option<crate::memory_budget::ResourceMode>,
+    ceiling: Option<crate::memory_budget::Ceiling>,
+    reserve: Option<u64>,
+) -> R<()> {
+    use crate::settings_registry::SettingValue;
+    if mode.is_some() {
+        crate::overrides::remove_cli_override("memory_budget_mode");
+    }
+    let mut settings = runtime_settings()?;
+    if let Some(m) = mode {
+        settings
+            .set_user("memory_budget.mode", SettingValue::Text(m.key().to_owned()))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(c) = ceiling {
+        match c {
+            crate::memory_budget::Ceiling::Auto => {
+                settings
+                    .set_user("memory_budget.ceiling_bytes", SettingValue::Int(0))
+                    .map_err(|e| e.to_string())?;
+            }
+            crate::memory_budget::Ceiling::Bytes(bytes) => {
+                if let Ok(signed) = i64::try_from(bytes) {
+                    settings
+                        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(signed))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            crate::memory_budget::Ceiling::Uncapped => {}
+        }
+    }
+    if let Some(r) = reserve {
+        if let Ok(signed) = i64::try_from(r) {
+            settings
+                .set_user("memory_budget.reserve_bytes", SettingValue::Int(signed))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    save_runtime_settings(&settings)?;
+    if let Ok(parsed) = read_memory_budget_settings() {
+        if let Ok(mut last) = LAST_MEMORY_BUDGET_SYNC.lock() {
+            *last = Some(parsed.signature);
+        }
+    }
+    Ok(())
+}
+
 /// The memory budget operation: report the budget in force, configure the
 /// mode, the ceiling and the reservation, or drive the residency the running
 /// program keeps.
@@ -1308,6 +1471,14 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
                 crate::memory_budget::CeilingSource::Configured => "configured",
             };
             let report = crate::memory_budget::apply_shared_config(config);
+            persist_memory_budget_changes(
+                Some(config.mode),
+                input.get("ceiling_bytes").map(|_| config.ceiling),
+                input
+                    .get("reserve_bytes")
+                    .filter(|v| !v.is_null())
+                    .and_then(|_| config.reserve),
+            )?;
             Ok(json!({
                 "mode": report.mode.label(),
                 "ceiling_source": source,
@@ -1331,6 +1502,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
                     .ok_or("The memory reservation must be a whole number of bytes")?,
             };
             let report = crate::memory_budget::set_shared_reserve(reserve);
+            persist_memory_budget_changes(None, None, Some(reserve))?;
             Ok(json!({
                 "mode": report.mode.label(),
                 "evicted": report.evicted,
@@ -1347,6 +1519,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }
             let ceiling = budget_ceiling(input)?;
             let report = crate::memory_budget::set_shared_ceiling(ceiling);
+            persist_memory_budget_changes(None, Some(ceiling), None)?;
             Ok(json!({
                 "mode": report.mode.label(),
                 "evicted": report.evicted,
@@ -1434,6 +1607,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
 /// The telemetry of one effective budget policy.
 pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) -> Value {
     let capacity = policy.effective_capacity();
+    let runtime = policy.runtime_limits();
     json!({
         "mode": policy.mode.label(),
         "ceiling": policy.ceiling.label(),
@@ -1444,9 +1618,11 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
         },
         "bounded": policy.bounded(),
         "reserve_bytes": policy.reserve,
+        "effective_reserve_bytes": policy.effective_reserve(),
         "system_ceiling": policy.system_ceiling(),
         "accelerator_ceiling": policy.accelerator_ceiling(),
         "combined_ceiling": policy.combined_ceiling(),
+        "runtime": runtime_limits_json(&runtime),
         "measured": {
             "system_total": policy.capacity.system_total,
             "system_available": policy.capacity.system_available,
@@ -1466,9 +1642,10 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
 
 /// The resource mode a request names, over the mode in force.
 fn budget_mode(input: &Value) -> R<crate::memory_budget::ResourceMode> {
-    match input.get("mode").and_then(Value::as_str) {
-        Some(mode) => crate::memory_budget::ResourceMode::parse(mode)
+    match input.get("mode") {
+        Some(Value::String(mode)) => crate::memory_budget::ResourceMode::parse(mode)
             .ok_or_else(|| format!("Unknown memory budget mode {mode}")),
+        Some(_) => Err("The memory budget mode must be text".into()),
         None => Ok(crate::memory_budget::shared_config().mode),
     }
 }
@@ -4012,6 +4189,7 @@ pub fn help() -> String {
          --accel-probe | --accel-bench INPUT --out DIR [--scale N]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
+         --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
@@ -4101,19 +4279,24 @@ fn remove_unified_overrides(document: &mut Value) {
 }
 
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
-    use crate::settings_registry::SettingsRegistry;
+    use crate::settings_registry::{SettingValue, SettingsRegistry};
     let path = crate::queue::home().join("studio.json");
-    match std::fs::read_to_string(&path) {
+    let mut reg = match std::fs::read_to_string(&path) {
         Ok(text) => {
             let mut document: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
             SettingsRegistry::from_json_value(&document)
-                .map_err(|e| format!("{}: {e}", path.display()))
+                .map_err(|e| format!("{}: {e}", path.display()))?
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
+        reg.set_session("memory_budget.mode", SettingValue::Text(raw))
+            .map_err(|e| e.to_string())?;
     }
+    Ok(reg)
 }
 
 // Consult the unified picture store only for requested values. An invalid
@@ -4332,7 +4515,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     value.to_json()
                 }
                 None if origin == Origin::BuiltInDefault
-                    && (fields.contains_key(field) || saved.to_json() == "") =>
+                    && (fields.contains_key(field)
+                        || saved.to_json() == ""
+                        || (name == "network_delivery" && field == "chunk_bytes")) =>
                 {
                     continue
                 }
@@ -4612,12 +4797,18 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;
             }
+            if row.key == "memory_budget.mode" {
+                crate::overrides::remove_cli_override("memory_budget_mode");
+            }
             settings
                 .set_user(row.key, row.value.clone())
                 .map_err(|e| e.to_string())?;
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             save_settings_store(&settings, &dir)?;
+            if row.key.starts_with("memory_budget.") {
+                sync_memory_budget_settings()?;
+            }
             view_to_json(&row)
         }
     };
