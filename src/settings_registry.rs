@@ -3011,6 +3011,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "dvd_remote",
+        "Virtual remote over a DVD or Blu-ray structure (source, action, button, title, chapter, angle, audio, subtitle)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3088,6 +3093,60 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, value) in [
+        (
+            "dvd_remote.auto_skip_warnings",
+            "Skip the disc structure warnings the virtual remote reports",
+            false,
+        ),
+        (
+            "dvd_remote.resume_last_position",
+            "Resume the last playback position when the virtual remote reopens a disc",
+            false,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in [
+        (
+            "dvd_remote.default_audio_language",
+            "Default audio language the virtual remote selects when a title starts",
+        ),
+        (
+            "dvd_remote.default_subtitle_language",
+            "Default subtitle language the virtual remote selects when a title starts",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "dvd_remote.repeat_delay_ms",
+        "Repeat delay of the virtual remote in milliseconds",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(250),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     entries.push(descriptor(
         "studio.track_page",
         "Tracks per status page",

@@ -1621,7 +1621,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "dvd_remote"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2054,6 +2054,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "dvd_remote" {
+                "inspect"
             } else {
                 "render"
             };
@@ -2193,6 +2195,10 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "inspect" if self.operation.kind == "dvd_remote" => "inspect",
+                "press" if self.operation.kind == "dvd_remote" => "press",
+                "jump" if self.operation.kind == "dvd_remote" => "jump",
+                "keymap" if self.operation.kind == "dvd_remote" => "keymap",
                 "summary" => "summary",
                 "deliver" => "deliver",
                 "verify" => "verify",
@@ -2258,6 +2264,7 @@ impl App {
             let folder = matches!(field, "directory" | "source_folder" | "root" | "destination")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
+                || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {

@@ -24,6 +24,9 @@ pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
 pub mod render_queue;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod dvd_remote;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 
