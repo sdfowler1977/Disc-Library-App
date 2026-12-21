@@ -106,7 +106,6 @@ mod picture;
 mod render;
 mod stream;
 mod playback;
-mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
 mod dvd_nav;
 mod planner;
@@ -116,7 +115,7 @@ mod picture_clock;
 mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, overlay_removal, settings_registry, transport_srt};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
 mod ui;
@@ -300,8 +299,28 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {
-        println!("{}", smart_crop::cli(&a).unwrap_or_default());
-        return;
+        let legacy_layout = a.get(2).map(String::as_str) == Some("--layout") && a.len() == 4;
+        let legacy_path = a.len() == 3
+            && a.get(2).is_some_and(|arg| {
+                let trimmed = arg.trim_start();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with('{')
+                    && !trimmed.starts_with('-')
+                    && !matches!(arg.as_str(), "detect" | "layout" | "apply")
+            });
+        if legacy_layout || legacy_path {
+            let out = smart_crop::cli(&a).unwrap_or_default();
+            if serde_json::from_str::<serde_json::Value>(&out)
+                .ok()
+                .and_then(|v| v.get("error").cloned())
+                .is_some()
+            {
+                eprintln!("{out}");
+                std::process::exit(1);
+            }
+            println!("{out}");
+            return;
+        }
     }
     if a.get(1).is_some_and(|s| s == "--output-audit") {
         println!("{}", output_audit::cli(&a).unwrap_or_default());

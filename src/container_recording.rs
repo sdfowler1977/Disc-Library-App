@@ -2482,6 +2482,33 @@ struct QtSample {
     keyframe: bool,
 }
 
+struct QtAudioTrack {
+    fourcc: [u8; 4],
+    entry: Vec<u8>,
+    timescale: u32,
+    pcm_bytes_per_frame: Option<u32>,
+    language: [u8; 3],
+    name: String,
+    enabled: bool,
+    samples: Vec<QtSample>,
+}
+
+fn pack_iso639_2_qt(lang: &[u8; 3]) -> u16 {
+    let norm = [
+        lang[0].to_ascii_lowercase(),
+        lang[1].to_ascii_lowercase(),
+        lang[2].to_ascii_lowercase(),
+    ];
+    let code = if norm.iter().all(|b| b.is_ascii_lowercase()) {
+        norm
+    } else {
+        *b"und"
+    };
+    (((u16::from(code[0]) - 0x60) & 31) << 10)
+        | (((u16::from(code[1]) - 0x60) & 31) << 5)
+        | ((u16::from(code[2]) - 0x60) & 31)
+}
+
 struct QuickTimeWriter {
     file: File,
     quicktime_brand: bool,
@@ -2493,11 +2520,7 @@ struct QuickTimeWriter {
     v_fourcc: [u8; 4],
     v_entry: Vec<u8>,
     v_samples: Vec<QtSample>,
-    a_fourcc: Option<[u8; 4]>,
-    a_entry: Vec<u8>,
-    a_timescale: u32,
-    a_pcm_bytes_per_frame: Option<u32>,
-    a_samples: Vec<QtSample>,
+    audio_tracks: Vec<QtAudioTrack>,
 }
 
 impl QuickTimeWriter {
@@ -2663,6 +2686,20 @@ impl QuickTimeWriter {
             }
         }
 
+        let mut audio_tracks = Vec::new();
+        if let Some(fourcc) = a_fourcc {
+            audio_tracks.push(QtAudioTrack {
+                fourcc,
+                entry: a_entry,
+                timescale: audio_rate.max(1),
+                pcm_bytes_per_frame: a_pcm_bytes_per_frame,
+                language: *b"eng",
+                name: "SoundHandler".to_owned(),
+                enabled: true,
+                samples: Vec::new(),
+            });
+        }
+
         Ok(Self {
             file,
             quicktime_brand,
@@ -2674,12 +2711,53 @@ impl QuickTimeWriter {
             v_fourcc,
             v_entry,
             v_samples: Vec::new(),
-            a_fourcc,
-            a_entry,
-            a_timescale: audio_rate.max(1),
-            a_pcm_bytes_per_frame,
-            a_samples: Vec::new(),
+            audio_tracks,
         })
+    }
+
+    fn create_multi_aac(
+        path: &Path,
+        quicktime_brand: bool,
+        options: &ContainerEncodeOptions,
+        v_fourcc: [u8; 4],
+        v_config: &[u8],
+        audio_specs: &[(String, [u8; 3], u32, u16, [u8; 2], u32)],
+    ) -> R<Self> {
+        let mut writer = Self::create(
+            path,
+            quicktime_brand,
+            options,
+            v_fourcc,
+            v_config,
+            None,
+            0,
+            0,
+        )?;
+        for (idx, (name, language, rate, channels, asc, bitrate_bps)) in
+            audio_specs.iter().enumerate()
+        {
+            let mut a_entry = Vec::with_capacity(64);
+            a_entry.extend_from_slice(&[0u8; 6]);
+            a_entry.extend_from_slice(&1u16.to_be_bytes());
+            a_entry.extend_from_slice(&[0u8; 8]);
+            a_entry.extend_from_slice(&channels.to_be_bytes());
+            a_entry.extend_from_slice(&16u16.to_be_bytes());
+            a_entry.extend_from_slice(&0u16.to_be_bytes());
+            a_entry.extend_from_slice(&0u16.to_be_bytes());
+            a_entry.extend_from_slice(&(rate << 16).to_be_bytes());
+            a_entry.extend_from_slice(&build_esds_box(asc, *bitrate_bps));
+            writer.audio_tracks.push(QtAudioTrack {
+                fourcc: *b"mp4a",
+                entry: a_entry,
+                timescale: (*rate).max(1),
+                pcm_bytes_per_frame: None,
+                language: *language,
+                name: name.clone(),
+                enabled: idx == 0,
+                samples: Vec::new(),
+            });
+        }
+        Ok(writer)
     }
 
     fn write_video(&mut self, data: &[u8], duration: u32, keyframe: bool) -> R<()> {
@@ -2696,13 +2774,17 @@ impl QuickTimeWriter {
     }
 
     fn write_audio(&mut self, data: &[u8], duration: u32) -> R<()> {
-        if self.a_fourcc.is_none() || data.is_empty() {
+        self.write_audio_track(0, data, duration)
+    }
+
+    fn write_audio_track(&mut self, track_index: usize, data: &[u8], duration: u32) -> R<()> {
+        if track_index >= self.audio_tracks.len() || data.is_empty() {
             return Ok(());
         }
         let offset = self.mdat_size_pos + 16 + self.mdat_payload_len;
         self.file.write_all(data).map_err(|e| e.to_string())?;
         self.mdat_payload_len += data.len() as u64;
-        self.a_samples.push(QtSample {
+        self.audio_tracks[track_index].samples.push(QtSample {
             offset,
             size: data.len() as u32,
             duration,
@@ -2723,13 +2805,17 @@ impl QuickTimeWriter {
 
         let v_ticks: u64 = self.v_samples.iter().map(|s| u64::from(s.duration)).sum();
         let v_ms = ((v_ticks.saturating_mul(1000)) / u64::from(self.video_timescale.max(1))) as u32;
-        let a_ticks: u64 = self.a_samples.iter().map(|s| u64::from(s.duration)).sum();
-        let a_ms = if self.a_fourcc.is_some() {
-            ((a_ticks.saturating_mul(1000)) / u64::from(self.a_timescale.max(1))) as u32
-        } else {
-            0
-        };
-        let movie_ms = v_ms.max(a_ms);
+        let mut movie_ms = v_ms;
+        let mut active_audio_count = 0u32;
+        for track in &self.audio_tracks {
+            if !track.samples.is_empty() {
+                active_audio_count += 1;
+                let a_ticks: u64 = track.samples.iter().map(|s| u64::from(s.duration)).sum();
+                let a_ms =
+                    ((a_ticks.saturating_mul(1000)) / u64::from(track.timescale.max(1))) as u32;
+                movie_ms = movie_ms.max(a_ms);
+            }
+        }
 
         let mut moov_body = Vec::new();
         let mut mvhd = Vec::with_capacity(96);
@@ -2742,15 +2828,17 @@ impl QuickTimeWriter {
         mvhd.extend_from_slice(&[0u8; 10]);
         mvhd.extend_from_slice(&qt_identity_matrix());
         mvhd.extend_from_slice(&[0u8; 24]);
-        let next_track_id = if self.a_fourcc.is_some() && !self.a_samples.is_empty() { 3u32 } else { 2u32 };
+        let next_track_id = 2u32 + active_audio_count;
         mvhd.extend_from_slice(&next_track_id.to_be_bytes());
         moov_body.extend_from_slice(&mp4_full_box(b"mvhd", 0, 0, &mvhd));
 
         moov_body.extend_from_slice(&build_qt_trak(
             1,
             self.quicktime_brand,
+            true,
             *b"vide",
             "VideoHandler",
+            *b"und",
             self.width,
             self.height,
             self.video_timescale,
@@ -2761,22 +2849,29 @@ impl QuickTimeWriter {
             None,
         ));
 
-        if let Some(afourcc) = self.a_fourcc {
-            if !self.a_samples.is_empty() {
+        let mut next_id = 2u32;
+        for track in &self.audio_tracks {
+            if !track.samples.is_empty() {
+                let a_ticks: u64 = track.samples.iter().map(|s| u64::from(s.duration)).sum();
+                let a_ms =
+                    ((a_ticks.saturating_mul(1000)) / u64::from(track.timescale.max(1))) as u32;
                 moov_body.extend_from_slice(&build_qt_trak(
-                    2,
+                    next_id,
                     self.quicktime_brand,
+                    track.enabled,
                     *b"soun",
-                    "SoundHandler",
+                    &track.name,
+                    track.language,
                     0,
                     0,
-                    self.a_timescale,
+                    track.timescale,
                     a_ms,
-                    afourcc,
-                    &self.a_entry,
-                    &self.a_samples,
-                    self.a_pcm_bytes_per_frame,
+                    track.fourcc,
+                    &track.entry,
+                    &track.samples,
+                    track.pcm_bytes_per_frame,
                 ));
+                next_id += 1;
             }
         }
 
@@ -2799,8 +2894,10 @@ fn qt_identity_matrix() -> [u8; 36] {
 fn build_qt_trak(
     track_id: u32,
     quicktime_brand: bool,
+    enabled: bool,
     handler: [u8; 4],
     handler_name: &str,
+    language: [u8; 3],
     width: u32,
     height: u32,
     timescale: u32,
@@ -2825,7 +2922,12 @@ fn build_qt_trak(
     tkhd.extend_from_slice(&qt_identity_matrix());
     tkhd.extend_from_slice(&(width << 16).to_be_bytes());
     tkhd.extend_from_slice(&(height << 16).to_be_bytes());
-    let tkhd_flags = if quicktime_brand { 0x0000_000F } else { 0x0000_0003 };
+    let tkhd_flags = match (quicktime_brand, enabled) {
+        (true, true) => 0x0000_000F,
+        (true, false) => 0x0000_000E,
+        (false, true) => 0x0000_0003,
+        (false, false) => 0x0000_0002,
+    };
     let tkhd_box = mp4_full_box(b"tkhd", 0, tkhd_flags, &tkhd);
 
     let media_ticks: u64 = samples.iter().map(|s| u64::from(s.duration)).sum();
@@ -2834,12 +2936,11 @@ fn build_qt_trak(
     mdhd.extend_from_slice(&0u32.to_be_bytes());
     mdhd.extend_from_slice(&timescale.to_be_bytes());
     mdhd.extend_from_slice(&(media_ticks.min(u64::from(u32::MAX)) as u32).to_be_bytes());
-    // ISO 639-2 "eng" packed: (('e'-0x60)<<10) | (('n'-0x60)<<5) | ('g'-0x60) = 0x15C7
-    mdhd.extend_from_slice(&if quicktime_brand { 0u16 } else { 0x15C7u16 }.to_be_bytes());
+    mdhd.extend_from_slice(&pack_iso639_2_qt(&language).to_be_bytes());
     mdhd.extend_from_slice(&0u16.to_be_bytes());
     let mdhd_box = mp4_full_box(b"mdhd", 0, 0, &mdhd);
 
-    let mut hdlr = Vec::with_capacity(24 + handler_name.len());
+    let mut hdlr = Vec::with_capacity(24 + handler_name.len() + 1);
     // QuickTime uses component_type `mhlr` ("media handler"); ISO BMFF uses 0.
     if quicktime_brand {
         hdlr.extend_from_slice(b"mhlr");
@@ -2848,14 +2949,8 @@ fn build_qt_trak(
     }
     hdlr.extend_from_slice(&handler);
     hdlr.extend_from_slice(&[0u8; 12]);
-    if quicktime_brand {
-        // QuickTime Pascal-style or NUL-terminated component name
-        hdlr.push(handler_name.len() as u8);
-        hdlr.extend_from_slice(handler_name.as_bytes());
-    } else {
-        hdlr.extend_from_slice(handler_name.as_bytes());
-        hdlr.push(0);
-    }
+    hdlr.extend_from_slice(handler_name.as_bytes());
+    hdlr.push(0);
     let hdlr_box = mp4_full_box(b"hdlr", 0, 0, &hdlr);
 
     let mhd = if is_sound {
@@ -3026,7 +3121,7 @@ struct MatroskaWriter {
     segment_size_pos: u64,
     segment_data_start: u64,
     duration_float_pos: u64,
-    has_audio: bool,
+    audio_track_count: usize,
     cluster_open: bool,
     cluster_start_ms: u64,
     cluster_buf: Vec<u8>,
@@ -3074,9 +3169,6 @@ impl MatroskaWriter {
         // 3. Info (0x1549A966): TimestampScale = 1_000_000 ns (1 ms), Duration = 8-byte f64 placeholder
         let mut info_body = Vec::new();
         ebml_push_uint(&mut info_body, 0x2AD7B1, 1_000_000);
-        // Empty MuxingApp (0x4D80) and WritingApp (0x5741) satisfy Matroska v4 mandatory elements with zero digital trail.
-        ebml_push_bytes(&mut info_body, 0x4D80, b"");
-        ebml_push_bytes(&mut info_body, 0x5741, b"");
         // Duration (0x4489): 2-byte ID + 1-byte VINT size `0x88` + 8-byte f64
         let duration_rel_in_info = info_body.len() + 3;
         info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
@@ -3118,7 +3210,7 @@ impl MatroskaWriter {
         tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_track));
 
         // Track 2: Audio (optional)
-        let mut has_audio = false;
+        let mut audio_track_count = 0usize;
         if let Some(ac) = audio_coder {
             let mut a_track = Vec::new();
             ebml_push_uint(&mut a_track, 0xD7, 2); // TrackNumber = 2
@@ -3152,7 +3244,7 @@ impl MatroskaWriter {
             }
             a_track.extend_from_slice(&ebml_elem(0xE1, &a_settings));
             tracks_body.extend_from_slice(&ebml_elem(0xAE, &a_track));
-            has_audio = true;
+            audio_track_count = 1;
         }
         let tracks_elem = ebml_elem(0x1654_AE6B, &tracks_body);
         file.write_all(&tracks_elem).map_err(|e| e.to_string())?;
@@ -3163,7 +3255,127 @@ impl MatroskaWriter {
             segment_size_pos,
             segment_data_start,
             duration_float_pos,
-            has_audio,
+            audio_track_count,
+            cluster_open: false,
+            cluster_start_ms: 0,
+            cluster_buf: Vec::new(),
+            cues: Vec::new(),
+        })
+    }
+
+    fn create_multi_aac(
+        path: &Path,
+        options: &ContainerEncodeOptions,
+        v_fourcc: [u8; 4],
+        v_config: &[u8],
+        audio_specs: &[(String, [u8; 3], u32, u16, [u8; 2])],
+    ) -> R<Self> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+
+        let mut ebml_body = Vec::new();
+        ebml_push_uint(&mut ebml_body, 0x4286, 1);
+        ebml_push_uint(&mut ebml_body, 0x42F7, 1);
+        ebml_push_uint(&mut ebml_body, 0x42F2, 4);
+        ebml_push_uint(&mut ebml_body, 0x42F3, 8);
+        ebml_push_bytes(&mut ebml_body, 0x4282, b"matroska");
+        ebml_push_uint(&mut ebml_body, 0x4287, 4);
+        ebml_push_uint(&mut ebml_body, 0x4285, 2);
+        let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
+        file.write_all(&ebml_hdr).map_err(|e| e.to_string())?;
+
+        file.write_all(&0x1853_8067u32.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+        let segment_size_pos = ebml_hdr.len() as u64 + 4;
+        file.write_all(&0x01FF_FFFF_FFFF_FFFFu64.to_be_bytes())
+            .map_err(|e| e.to_string())?;
+        let segment_data_start = segment_size_pos + 8;
+
+        let mut info_body = Vec::new();
+        ebml_push_uint(&mut info_body, 0x2AD7B1, 1_000_000);
+        let duration_rel_in_info = info_body.len() + 3;
+        info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
+        info_body.extend_from_slice(&0.0f64.to_be_bytes());
+        let info_hdr_prefix = 4 + ebml_vint_len(info_body.len());
+        let duration_float_pos = segment_data_start + (info_hdr_prefix + duration_rel_in_info) as u64;
+        let info_elem = ebml_elem(0x1549_A966, &info_body);
+        file.write_all(&info_elem).map_err(|e| e.to_string())?;
+
+        let mut tracks_body = Vec::new();
+        let mut v_track = Vec::new();
+        ebml_push_uint(&mut v_track, 0xD7, 1);
+        ebml_push_uint(&mut v_track, 0x73C5, 1);
+        ebml_push_uint(&mut v_track, 0x83, 1);
+        let default_dur_ns =
+            (1_000_000_000u64 * u64::from(options.fps.1.max(1))) / u64::from(options.fps.0.max(1));
+        ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
+        let codec_id: &[u8] = if v_fourcc == *b"hvc1" {
+            b"V_MPEGH/ISO/HEVC"
+        } else {
+            b"V_MPEG4/ISO/AVC"
+        };
+        ebml_push_bytes(&mut v_track, 0x86, codec_id);
+        ebml_push_bytes(&mut v_track, 0x63A2, v_config);
+        let mut v_settings = Vec::new();
+        ebml_push_uint(&mut v_settings, 0xB0, options.width as u64);
+        ebml_push_uint(&mut v_settings, 0xBA, options.height as u64);
+        if options.write_colr_nclx {
+            let mut colour = Vec::new();
+            ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
+            ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
+            ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
+            ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
+            v_settings.extend_from_slice(&ebml_elem(0x55B0, &colour));
+        }
+        v_track.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+        tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_track));
+
+        for (idx, (name, lang, rate, channels, asc)) in audio_specs.iter().enumerate() {
+            let track_num = (2 + idx) as u64;
+            let mut a_track = Vec::new();
+            ebml_push_uint(&mut a_track, 0xD7, track_num);
+            ebml_push_uint(&mut a_track, 0x73C5, track_num);
+            ebml_push_uint(&mut a_track, 0x83, 2);
+            ebml_push_uint(&mut a_track, 0x88, u64::from(idx == 0));
+            let lower_lang = [
+                lang[0].to_ascii_lowercase(),
+                lang[1].to_ascii_lowercase(),
+                lang[2].to_ascii_lowercase(),
+            ];
+            let lang_code = if lower_lang.iter().all(u8::is_ascii_lowercase) {
+                lower_lang
+            } else {
+                *b"und"
+            };
+            ebml_push_bytes(&mut a_track, 0x22B59C, &lang_code);
+            if !name.is_empty() {
+                ebml_push_bytes(&mut a_track, 0x536E, name.as_bytes());
+            }
+            ebml_push_bytes(&mut a_track, 0x86, b"A_AAC");
+            ebml_push_bytes(&mut a_track, 0x63A2, asc);
+            let mut a_settings = Vec::new();
+            a_settings.extend_from_slice(&[0xB5, 0x88]);
+            a_settings.extend_from_slice(&f64::from(*rate).to_be_bytes());
+            ebml_push_uint(&mut a_settings, 0x9F, u64::from((*channels).max(1)));
+            a_track.extend_from_slice(&ebml_elem(0xE1, &a_settings));
+            tracks_body.extend_from_slice(&ebml_elem(0xAE, &a_track));
+        }
+
+        let tracks_elem = ebml_elem(0x1654_AE6B, &tracks_body);
+        file.write_all(&tracks_elem).map_err(|e| e.to_string())?;
+        file.sync_data().map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            file,
+            segment_size_pos,
+            segment_data_start,
+            duration_float_pos,
+            audio_track_count: audio_specs.len(),
             cluster_open: false,
             cluster_start_ms: 0,
             cluster_buf: Vec::new(),
@@ -3204,10 +3416,10 @@ impl MatroskaWriter {
         Ok(())
     }
 
-    fn write_simple_block(&mut self, track_num: u8, pts_ms: u64, keyframe: bool, payload: &[u8]) {
+    fn write_simple_block(&mut self, track_num: usize, pts_ms: u64, keyframe: bool, payload: &[u8]) {
         let rel = (pts_ms as i64 - self.cluster_start_ms as i64).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
-        let mut block = Vec::with_capacity(4 + payload.len());
-        block.push(0x80 | track_num);
+        let mut block = Vec::with_capacity(5 + payload.len());
+        ebml_write_size(&mut block, track_num);
         block.extend_from_slice(&rel.to_be_bytes());
         block.push(if keyframe { 0x80 } else { 0x00 });
         block.extend_from_slice(payload);
@@ -3221,11 +3433,15 @@ impl MatroskaWriter {
     }
 
     fn write_audio(&mut self, sample: &[u8], pts_ms: u64) -> R<()> {
-        if !self.has_audio || sample.is_empty() {
+        self.write_audio_track(0, sample, pts_ms)
+    }
+
+    fn write_audio_track(&mut self, track_index: usize, sample: &[u8], pts_ms: u64) -> R<()> {
+        if track_index >= self.audio_track_count || sample.is_empty() {
             return Ok(());
         }
         self.ensure_cluster(pts_ms, false)?;
-        self.write_simple_block(2, pts_ms, true, sample);
+        self.write_simple_block(2 + track_index, pts_ms, true, sample);
         Ok(())
     }
 
@@ -3334,6 +3550,292 @@ fn ebml_push_uint(out: &mut Vec<u8>, id: u32, val: u64) {
     let b = val.to_be_bytes();
     let first_nz = b.iter().position(|&x| x != 0).unwrap_or(7);
     ebml_push_bytes(out, id, &b[first_nz..]);
+}
+
+/// Borrowed view of one decoded PCM soundtrack for multi-track container muxing.
+pub struct ContainerAudioTrack<'a> {
+    pub name: &'a str,
+    pub language: [u8; 3],
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub samples: &'a [f32],
+}
+
+/// Encode RGB24 video frames together with all source soundtracks (`0..N` tracks,
+/// preserving track count, ISO-639-2 language codes, track names, sample rates,
+/// channel layouts, and audible PCM waveforms) into an MP4, QuickTime MOV, or
+/// Matroska MKV container.
+#[allow(clippy::too_many_arguments)]
+pub fn write_rgb_container_with_audio(
+    path: &Path,
+    container: RecordingContainer,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    video_bitrate_kbps: u32,
+    frames: &[Vec<u8>],
+    audio: &[ContainerAudioTrack<'_>],
+) -> R<u64> {
+    if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "Container output needs even dimensions of at least 16 pixels (requested {width}x{height})"
+        ));
+    }
+    if fps.0 == 0 || fps.1 == 0 || video_bitrate_kbps == 0 {
+        return Err("Invalid picture rate or bitrate".into());
+    }
+    if frames.is_empty() {
+        return Err("The output carries no pictures".into());
+    }
+    let expected_rgb = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if frames.iter().any(|f| f.len() != expected_rgb) {
+        return Err("A processed picture has an invalid RGB24 length".into());
+    }
+    for sound in audio {
+        if !matches!(sound.channels, 1 | 2 | 6)
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+        }
+        if sound.samples.iter().any(|sample| !sample.is_finite()) {
+            return Err("The soundtrack contains a nonfinite sample".into());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let rounded_fps =
+        ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
+    let options = ContainerEncodeOptions::basic_default(
+        container,
+        width,
+        height,
+        fps,
+        video_bitrate_kbps,
+        None,
+    );
+    let mut hcfg = H264EncoderConfig::new(width, height, rounded_fps, video_bitrate_kbps.max(64));
+    hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
+    hcfg.use_cabac = true;
+    hcfg.rate_control = RateControlMode::Vbr;
+    hcfg.texture_cleanup = TextureCleanup::Balanced;
+    hcfg.encoder_preference = H264Pref::PreferHardware;
+    let mut v_encoder = RealH264Encoder::with_config(hcfg);
+    let avcc_record = v_encoder.avcc_record();
+    let mem_policy = match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
+    };
+    let topology = ComputeTopology::discover(mem_policy, false);
+
+    struct EncodedTrack {
+        name: String,
+        language: [u8; 3],
+        rate: u32,
+        channels: u16,
+        asc: [u8; 2],
+        bitrate_bps: u32,
+        packets: Vec<crate::media_pipeline::aac::EncodedAudioFrame>,
+    }
+
+    let mut encoded_audio = Vec::with_capacity(audio.len());
+    for sound in audio {
+        let rate = if matches!(
+            sound.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            sound.sample_rate
+        } else {
+            48_000
+        };
+        let audio_kbps = if sound.channels == 6 {
+            (video_bitrate_kbps / 4).clamp(192, 640)
+        } else {
+            (video_bitrate_kbps / 8).clamp(96, 512)
+        };
+        let enc = AacEncoder::new(rate, sound.channels as u16, audio_kbps);
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if rate != sound.sample_rate {
+            pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                &pcm,
+                sound.channels,
+                sound.sample_rate,
+                rate,
+            );
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.is_empty() {
+            pcm.resize(frame_len, 0);
+        } else if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        let packets = enc.encode_pcm(&pcm, 0);
+        let lower_lang = [
+            sound.language[0].to_ascii_lowercase(),
+            sound.language[1].to_ascii_lowercase(),
+            sound.language[2].to_ascii_lowercase(),
+        ];
+        let language = if lower_lang.iter().all(u8::is_ascii_lowercase) {
+            lower_lang
+        } else {
+            *b"und"
+        };
+        encoded_audio.push(EncodedTrack {
+            name: sound.name.to_owned(),
+            language,
+            rate: enc.sample_rate,
+            channels: enc.channels,
+            asc: enc.audio_specific_config(),
+            bitrate_bps: audio_kbps * 1_000,
+            packets,
+        });
+    }
+
+    match container {
+        RecordingContainer::Mp4 => {
+            let mut writer = Mp4Writer::create(
+                path,
+                width as u32,
+                height as u32,
+                rounded_fps,
+                &MediaTags::default(),
+                &[],
+            )?;
+            writer.set_picture_rate(fps.0, fps.1)?;
+            writer.set_video_config(avcc_record);
+            let mut track_ids = Vec::with_capacity(encoded_audio.len());
+            for track in &encoded_audio {
+                let id = writer.add_audio(AudioTrackSpec::aac(
+                    &track.name,
+                    track.language,
+                    track.rate,
+                    track.channels,
+                    track.asc,
+                ));
+                track_ids.push(id);
+            }
+            for (idx, rgb) in frames.iter().enumerate() {
+                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                let pts_us =
+                    (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+                let (sample, _) =
+                    v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
+                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            }
+            for (id, track) in track_ids.into_iter().zip(&encoded_audio) {
+                for pkt in &track.packets {
+                    writer.set_audio_frame_samples(id, pkt.samples_per_channel);
+                    writer.write_audio_sample(id, &pkt.data)?;
+                }
+            }
+            writer.finish()?;
+        }
+        RecordingContainer::QuickTime => {
+            let specs: Vec<(String, [u8; 3], u32, u16, [u8; 2], u32)> = encoded_audio
+                .iter()
+                .map(|t| {
+                    (
+                        t.name.clone(),
+                        t.language,
+                        t.rate,
+                        t.channels,
+                        t.asc,
+                        t.bitrate_bps,
+                    )
+                })
+                .collect();
+            let mut writer = QuickTimeWriter::create_multi_aac(
+                path,
+                true,
+                &options,
+                *b"avc1",
+                &avcc_record,
+                &specs,
+            )?;
+            for (idx, rgb) in frames.iter().enumerate() {
+                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                let pts_us =
+                    (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+                let (sample, _) =
+                    v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
+                writer.write_video(&sample.avcc_sample, options.fps.1, sample.keyframe)?;
+            }
+            for (t_idx, track) in encoded_audio.iter().enumerate() {
+                for pkt in &track.packets {
+                    writer.write_audio_track(t_idx, &pkt.data, pkt.samples_per_channel)?;
+                }
+            }
+            writer.finish()?;
+        }
+        RecordingContainer::Matroska => {
+            let specs: Vec<(String, [u8; 3], u32, u16, [u8; 2])> = encoded_audio
+                .iter()
+                .map(|t| (t.name.clone(), t.language, t.rate, t.channels, t.asc))
+                .collect();
+            let mut writer =
+                MatroskaWriter::create_multi_aac(path, &options, *b"avc1", &avcc_record, &specs)?;
+            let mut audio_cursors = vec![0usize; encoded_audio.len()];
+            let mut max_pts_ms = 0u64;
+            for (idx, rgb) in frames.iter().enumerate() {
+                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+                let pts_us =
+                    (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+                let pts_ms = pts_us / 1_000;
+                max_pts_ms = max_pts_ms.max(pts_ms);
+                let next_video_us =
+                    (((idx + 1) as u128) * 1_000_000 * u128::from(fps.1) / u128::from(fps.0))
+                        as u64;
+                let (sample, _) =
+                    v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
+                writer.write_video(&sample.avcc_sample, pts_ms, sample.keyframe)?;
+                for (t_idx, track) in encoded_audio.iter().enumerate() {
+                    while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
+                        if pkt.pts_us < next_video_us {
+                            let a_ms = pkt.pts_us / 1_000;
+                            max_pts_ms = max_pts_ms.max(a_ms);
+                            writer.write_audio_track(t_idx, &pkt.data, a_ms)?;
+                            audio_cursors[t_idx] += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            for (t_idx, track) in encoded_audio.iter().enumerate() {
+                while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
+                    let a_ms = pkt.pts_us / 1_000;
+                    max_pts_ms = max_pts_ms.max(a_ms);
+                    writer.write_audio_track(t_idx, &pkt.data, a_ms)?;
+                    audio_cursors[t_idx] += 1;
+                }
+            }
+            let frame_dur_ms = (1_000.0 * f64::from(fps.1)) / f64::from(fps.0);
+            let v_dur_ms = frames.len() as f64 * frame_dur_ms;
+            let duration_ms = v_dur_ms.max(max_pts_ms as f64 + 21.3);
+            writer.finish(duration_ms)?;
+        }
+        other => {
+            return Err(format!(
+                "Container {} is not supported for multi-track file export",
+                other.key()
+            ));
+        }
+    }
+    std::fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

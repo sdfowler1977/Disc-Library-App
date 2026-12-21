@@ -4919,6 +4919,69 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "overlay_removal" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["detect", "remove"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "frames": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "oneOf": [
+                                {"type": "string", "minLength": 1},
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["path"],
+                                    "properties": {
+                                        "path": {"type": "string", "minLength": 1}
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "fps": {"type": ["number", "string"]},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "profile": {"type": "string", "enum": ["screen_capture", "tape_restoration"]},
+                    "change_threshold": {"type": "number", "minimum": 0.0},
+                    "relative_change": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+                    "ring_noise_floor": {"type": "number", "minimum": 0.0},
+                    "min_region_area": {"type": "integer", "minimum": 1},
+                    "max_region_fraction": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+                    "dilate_radius": {"type": "integer", "minimum": 0, "maximum": 64},
+                    "ring_margin": {"type": "integer", "minimum": 1},
+                    "corner_margin_fraction": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
+                    "ticker_activity": {"type": "number", "minimum": 0.0},
+                    "ticker_min_rows": {"type": "integer", "minimum": 1},
+                    "ticker_max_height_fraction": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+                    "intermittent_shift": {"type": "number", "minimum": 1.0},
+                    "intermittent_band": {"type": "number", "minimum": 0.5},
+                    "intermittent_min_frames": {"type": "integer", "minimum": 2},
+                    "temporal_half_life": {"type": "number", "exclusiveMinimum": 0.0},
+                    "inpaint_radius": {"type": "integer", "minimum": 1},
+                    "inpaint_iterations": {"type": "integer", "minimum": 1},
+                    "inpaint_conductance": {"type": "number", "exclusiveMinimum": 0.0},
+                    "inpaint_epsilon": {"type": "number", "exclusiveMinimum": 0.0}
+                });
+            } else if name == "smart_crop" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["detect", "layout", "apply"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "layout": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "fps": {"type": ["number", "string"]},
+                    "black_luma": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "min_bar": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "max_bar_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "peer_max_shrink_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5055,7 +5118,13 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "workload_scheduler"
+                    | "accel_kernels"
+                    | "overlay_removal"
+                    | "smart_crop"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

@@ -417,6 +417,126 @@ fn temporal_stats(frames: &[LumaFrame]) -> TemporalStats {
     TemporalStats { mean, std }
 }
 
+/// A quantile `q` in `[0.0, 1.0]` of a slice, by sorting a copy.
+fn quantile_of(values: &[f64], q: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Persistent spatial contrast across the perimeter of `mask`: in every frame,
+/// measures the upper-half mean intensity jump between inner perimeter pixels
+/// and outward background pixels two steps outside `mask`, then returns the
+/// lower-quartile (25th-percentile) contrast that persists across the clip.
+/// Genuine static overlays maintain crisp graphic contrast across frames,
+/// whereas level-set contours of smooth background surfaces do not.
+fn persistent_boundary_contrast(
+    frames: &[LumaFrame],
+    mask: &[bool],
+    candidate: &[bool],
+    width: usize,
+    height: usize,
+) -> f64 {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let p = y * width + x;
+            if !mask[p] || !candidate[p] {
+                continue;
+            }
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                let nx1 = x as i64 + dx;
+                let ny1 = y as i64 + dy;
+                if nx1 < 0 || ny1 < 0 || nx1 >= width as i64 || ny1 >= height as i64 {
+                    continue;
+                }
+                let q1 = ny1 as usize * width + nx1 as usize;
+                if mask[q1] {
+                    continue;
+                }
+                // Step one additional pixel outward when available so 1-pixel
+                // codec deblocking transitions across a logo edge are straddled.
+                let nx2 = x as i64 + 2 * dx;
+                let ny2 = y as i64 + 2 * dy;
+                let q = if nx2 >= 0
+                    && ny2 >= 0
+                    && nx2 < width as i64
+                    && ny2 < height as i64
+                    && !mask[ny2 as usize * width + nx2 as usize]
+                {
+                    ny2 as usize * width + nx2 as usize
+                } else {
+                    q1
+                };
+                // Step one pixel inward when available to avoid deblocked rim blur.
+                let ix = x as i64 - dx;
+                let iy = y as i64 - dy;
+                let pin = if ix >= 0
+                    && iy >= 0
+                    && ix < width as i64
+                    && iy < height as i64
+                    && mask[iy as usize * width + ix as usize]
+                    && candidate[iy as usize * width + ix as usize]
+                {
+                    iy as usize * width + ix as usize
+                } else {
+                    p
+                };
+                pairs.push((pin, q));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    let mut per_frame = Vec::with_capacity(frames.len());
+    let mut diffs = Vec::with_capacity(pairs.len());
+    for frame in frames {
+        diffs.clear();
+        for &(pin, q) in &pairs {
+            diffs.push((frame.samples[pin] as f64 - frame.samples[q] as f64).abs());
+        }
+        diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let half = diffs.len() / 2;
+        per_frame.push(mean_of(diffs[half..].iter().copied()));
+    }
+    quantile_of(&per_frame, 0.25)
+}
+
+/// Checks whether a localized overlay bounding box sits inside a genuinely
+/// localized graphic footprint rather than spanning a full-width or full-height
+/// background slab or wispy compression-block crack.
+fn is_localized_overlay_shape(
+    pixel_count: usize,
+    bounds: &Bounds,
+    width: usize,
+    height: usize,
+    max_region_fraction: f64,
+) -> bool {
+    let total = width.saturating_mul(height);
+    if total == 0 || (pixel_count as f64) > max_region_fraction * (total as f64) {
+        return false;
+    }
+    let bw = bounds.x1.saturating_sub(bounds.x0) + 1;
+    let bh = bounds.y1.saturating_sub(bounds.y0) + 1;
+    let box_area = bw.saturating_mul(bh).max(1);
+    if width >= 16 && height >= 16 {
+        // Reject full-width / near-full-width or near-full-height quiet background bands.
+        if bw * 4 > width * 3 || bh * 4 > height * 3 {
+            return false;
+        }
+        let max_box_frac = max_region_fraction.min(0.25);
+        if (box_area as f64) > max_box_frac * (total as f64) {
+            return false;
+        }
+    }
+    let solidity = pixel_count as f64 / box_area as f64;
+    solidity >= 0.20
+}
 /// The median of a slice, by sorting a copy.
 fn median_of(values: &[f64]) -> f64 {
     if values.is_empty() {
@@ -530,6 +650,15 @@ fn erode(mask: &[bool], width: usize, height: usize, radius: usize) -> Vec<bool>
 fn close(mask: &[bool], width: usize, height: usize, radius: usize) -> Vec<bool> {
     let grown = dilate(mask, width, height, radius);
     erode(&grown, width, height, radius)
+}
+
+/// Opens the mask: shrinks it through the radius and grows it back, which
+/// deletes isolated pixels and the thin bridges they form while leaving solid
+/// regions of their outer shape alone. Opening is anti-extensive, so it can
+/// only ever drop candidate pixels, never add one.
+fn open(mask: &[bool], width: usize, height: usize, radius: usize) -> Vec<bool> {
+    let shrunk = erode(mask, width, height, radius);
+    dilate(&shrunk, width, height, radius)
 }
 
 /// The 4-connected components of the mask, each as the sorted list of its
@@ -747,33 +876,44 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
     let mut present_in_frame = vec![vec![false; count]; frames_total];
 
     // The quiet-region pass: a pixel is a candidate when its temporal
-    // spread sits at or below the absolute threshold, or at or below the
-    // clip-wide median scaled by the relative gate. A layer of opacity `a`
-    // over moving content lets `(1 - a)` of the variance through, so the
-    // relative gate is what catches the semi-transparent layers.
-    let clip_median_std = median_of(&stats.std);
+    // spread sits at or below the absolute threshold, or (when the whole
+    // scene is moving, measured at the lower quartile so stationary sky or
+    // wall halves never flood the mask) at or below the relative gate.
+    let _clip_median_std = median_of(&stats.std);
+    let clip_q25_std = quantile_of(&stats.std, 0.25);
     let mut candidate = vec![false; count];
     for p in 0..count {
         candidate[p] = stats.std[p] <= settings.change_threshold
-            || stats.std[p] <= settings.relative_change * clip_median_std;
+            || stats.std[p] <= settings.relative_change * clip_q25_std;
     }
-    let closed = close(&candidate, width, height, settings.dilate_radius);
-    for pixels in components(&closed, width, height) {
-        if pixels.len() < settings.min_region_area {
+    // Opening first strips the isolated codec-noise pixels that would
+    // otherwise let a full-width letterbox bar closing-bridge into a nearby
+    // compact overlay and drag the overlay out through the shape gate.
+    let opened = open(&candidate, width, height, 1);
+    let closed = close(&opened, width, height, settings.dilate_radius);
+    for raw_pixels in components(&closed, width, height) {
+        if raw_pixels.len() < settings.min_region_area {
             continue;
         }
-        if (pixels.len() as f64) > settings.max_region_fraction * (count as f64) {
+        let raw_bounds = bounds_of(&raw_pixels, width);
+        if !is_localized_overlay_shape(
+            raw_pixels.len(),
+            &raw_bounds,
+            width,
+            height,
+            settings.max_region_fraction,
+        ) {
             continue;
         }
         let mut mask = vec![false; count];
-        for p in &pixels {
+        for p in &raw_pixels {
             mask[*p] = true;
         }
         let ring_mask = dilate(&mask, width, height, settings.ring_margin);
         let ring: Vec<usize> = (0..count)
             .filter(|p| ring_mask[*p] && !mask[*p])
             .collect();
-        let core: Vec<usize> = pixels.iter().copied().filter(|p| candidate[*p]).collect();
+        let core: Vec<usize> = raw_pixels.iter().copied().filter(|p| candidate[*p]).collect();
         if core.is_empty() || ring.is_empty() {
             continue;
         }
@@ -785,8 +925,118 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         if region_std > settings.relative_change * ring_std {
             continue;
         }
-        let alpha = opacity_from_spreads(region_std, ring_std, settings.ring_noise_floor);
+
+        // Require an abrupt drop in temporal spread right across the boundary,
+        // rejecting smooth aperture-problem patches and compression block islands
+        // where temporal spread merely drifts across the threshold contour.
+        let eroded_inner = erode(&mask, width, height, 2);
+        let inner_rim_std = mean_of(
+            core.iter()
+                .copied()
+                .filter(|&p| !eroded_inner[p])
+                .map(|p| stats.std[p]),
+        );
+        let min_std_drop = settings.ring_noise_floor.max(3.0);
+        if ring_std - inner_rim_std < min_std_drop
+            || inner_rim_std > (settings.relative_change + 0.08).min(0.92) * ring_std
+        {
+            continue;
+        }
+
+        // Require moving content on at least two non-border sides of the
+        // region (and at least half of all available non-border sides), so a
+        // moving subject brushing one edge of a static background never turns
+        // the static background into an overlay.
+        let mut available_sides = 0usize;
+        let mut active_sides = 0usize;
+        for (avail, side_iter) in [
+            (
+                raw_bounds.x0 >= 2,
+                ring.iter()
+                    .copied()
+                    .filter(|&p| (p % width) < raw_bounds.x0)
+                    .collect::<Vec<usize>>(),
+            ),
+            (
+                raw_bounds.x1 + 2 < width,
+                ring.iter()
+                    .copied()
+                    .filter(|&p| (p % width) > raw_bounds.x1)
+                    .collect::<Vec<usize>>(),
+            ),
+            (
+                raw_bounds.y0 >= 2,
+                ring.iter()
+                    .copied()
+                    .filter(|&p| (p / width) < raw_bounds.y0)
+                    .collect::<Vec<usize>>(),
+            ),
+            (
+                raw_bounds.y1 + 2 < height,
+                ring.iter()
+                    .copied()
+                    .filter(|&p| (p / width) > raw_bounds.y1)
+                    .collect::<Vec<usize>>(),
+            ),
+        ] {
+            if avail && !side_iter.is_empty() {
+                available_sides += 1;
+                let side_std = mean_of(side_iter.into_iter().map(|p| stats.std[p]));
+                if side_std >= settings.ring_noise_floor
+                    && region_std <= settings.relative_change * side_std
+                {
+                    active_sides += 1;
+                }
+            }
+        }
+        if available_sides >= 2 && (active_sides < 2 || active_sides * 2 < available_sides) {
+            continue;
+        }
+
+        // Require temporally persistent graphic edge contrast around the
+        // boundary across the clip so flat interior sky/wall/shirt patches are
+        // rejected even when surrounded by moving texture.
+        let edge_contrast =
+            persistent_boundary_contrast(frames, &mask, &candidate, width, height);
+        if edge_contrast < 10.0 {
+            continue;
+        }
+
+        // Absorb at most a 2-pixel codec deblocking / chroma-subsampling halo
+        // around opaque overlays where temporal spread is still strongly
+        // attenuated (<= 55% of ring_std). On sharp uncompressed boundaries,
+        // exterior pixels jump straight to ring_std and zero halo pixels are
+        // added, keeping sharp boundaries pixel-exact.
+        let mut final_mask = mask.clone();
+        if region_std <= settings.change_threshold {
+            let halo_cap = 0.55 * ring_std;
+            for _ in 0..2 {
+                let grown = dilate(&final_mask, width, height, 1);
+                let mut added = false;
+                for p in 0..count {
+                    if grown[p] && !final_mask[p] && stats.std[p] <= halo_cap {
+                        final_mask[p] = true;
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+        let pixels: Vec<usize> = (0..count).filter(|&p| final_mask[p]).collect();
         let bounds = bounds_of(&pixels, width);
+        if !is_localized_overlay_shape(
+            pixels.len(),
+            &bounds,
+            width,
+            height,
+            settings.max_region_fraction,
+        ) {
+            continue;
+        }
+
+        let alpha = opacity_from_spreads(region_std, ring_std, settings.ring_noise_floor);
         let kind = classify_kind(&bounds, width, height, settings);
         let id = regions.len() as u32;
         let claimed = claim_pixels(&mut region_of_pixel, &mut present_in_frame, &pixels, id);
@@ -804,7 +1054,8 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
     }
 
     // The ticker pass: score every row by its mean frame-to-frame change
-    // and claim the active bands anchored to the top and bottom edges.
+    // and claim the active bands anchored to the top and bottom edges when
+    // they form a distinct edge banner with a sharp activity drop inward.
     let mut row_acc = vec![0.0f64; height];
     for pair in 1..frames_total {
         for y in 0..height {
@@ -834,6 +1085,30 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
                 Some(band) => band,
                 None => continue,
             };
+            let inward_row = if from_bottom {
+                band.0.checked_sub(1)
+            } else {
+                (band.1 + 1 < height).then_some(band.1 + 1)
+            };
+            if inward_row.is_some_and(|r| row_activity[r] >= settings.ticker_activity) {
+                continue;
+            }
+            let band_act = mean_of((band.0..=band.1).map(|y| row_activity[y]));
+            let band_len = band.1 - band.0 + 1;
+            let strip_act = if from_bottom {
+                let start = band.0.saturating_sub(band_len);
+                mean_of((start..band.0).map(|y| row_activity[y]))
+            } else {
+                let end = (band.1 + band_len).min(height.saturating_sub(1));
+                if band.1 + 1 <= end {
+                    mean_of(((band.1 + 1)..=end).map(|y| row_activity[y]))
+                } else {
+                    0.0
+                }
+            };
+            if inward_row.is_some() && strip_act > 0.45 * band_act {
+                continue;
+            }
             for y in band.0..=band.1 {
                 claimed_rows[y] = true;
             }
@@ -901,6 +1176,30 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
                 Some(band) => band,
                 None => continue,
             };
+            let inward_col = if from_right {
+                band.0.checked_sub(1)
+            } else {
+                (band.1 + 1 < width).then_some(band.1 + 1)
+            };
+            if inward_col.is_some_and(|c| col_activity_free[c] >= settings.ticker_activity) {
+                continue;
+            }
+            let band_act = mean_of((band.0..=band.1).map(|x| col_activity_free[x]));
+            let band_len = band.1 - band.0 + 1;
+            let strip_act = if from_right {
+                let start = band.0.saturating_sub(band_len);
+                mean_of((start..band.0).map(|x| col_activity_free[x]))
+            } else {
+                let end = (band.1 + band_len).min(width.saturating_sub(1));
+                if band.1 + 1 <= end {
+                    mean_of(((band.1 + 1)..=end).map(|x| col_activity_free[x]))
+                } else {
+                    0.0
+                }
+            };
+            if inward_col.is_some() && strip_act > 0.45 * band_act {
+                continue;
+            }
             let pixels: Vec<usize> = (band.0..=band.1)
                 .flat_map(|x| (0..height).map(move |y| y * width + x))
                 .collect();
@@ -928,25 +1227,40 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
 
     // The intermittent pass: the densest value cluster of each pixel is the
     // background, and the frames that sit far from it are the frames the
-    // overlay covers.
+    // overlay covers. Genuine intermittent overlays hold a steady graphic
+    // level while active and switch on and off coherently across the region,
+    // distinguishing them from moving scene objects sweeping across space.
     let mut cluster_mean = vec![0.0f64; count];
     let mut intermittent_candidate = vec![false; count];
     for p in 0..count {
         let mut column: Vec<u8> = frames.iter().map(|f| f.samples[p]).collect();
-        let (cluster, _) = densest_cluster(&mut column, settings.intermittent_band);
+        let (cluster, cluster_count) = densest_cluster(&mut column, settings.intermittent_band);
         cluster_mean[p] = cluster;
         let shift = (stats.mean[p] - cluster).abs();
         let mut outliers = 0usize;
+        let mut out_sum = 0.0f64;
+        let mut out_sq = 0.0f64;
         for frame in frames {
-            if (frame.samples[p] as f64 - cluster).abs() >= settings.intermittent_shift {
+            let v = frame.samples[p] as f64;
+            if (v - cluster).abs() >= settings.intermittent_shift {
                 outliers += 1;
+                out_sum += v;
+                out_sq += v * v;
             }
         }
         let clean = frames_total - outliers;
+        let outlier_std = if outliers > 0 {
+            let m = out_sum / outliers as f64;
+            ((out_sq / outliers as f64) - m * m).max(0.0).sqrt()
+        } else {
+            f64::MAX
+        };
         intermittent_candidate[p] = shift >= settings.intermittent_shift
             && outliers >= settings.intermittent_min_frames
             && outliers < clean
-            && clean >= 2;
+            && clean >= 2
+            && cluster_count * 4 >= clean * 3
+            && outlier_std <= settings.change_threshold;
     }
     let closed_intermittent =
         close(&intermittent_candidate, width, height, settings.dilate_radius);
@@ -954,24 +1268,65 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         if pixels.len() < settings.min_region_area {
             continue;
         }
-        let mut claimed_pixels = Vec::new();
-        let id = regions.len() as u32;
-        for p in &pixels {
-            if region_of_pixel[*p] != NO_REGION {
-                continue;
-            }
-            region_of_pixel[*p] = id;
-            claimed_pixels.push(*p);
-        }
-        if claimed_pixels.is_empty() {
+        let bounds = bounds_of(&pixels, width);
+        if !is_localized_overlay_shape(
+            pixels.len(),
+            &bounds,
+            width,
+            height,
+            settings.max_region_fraction,
+        ) {
             continue;
         }
+        let unclaimed: Vec<usize> = pixels
+            .iter()
+            .copied()
+            .filter(|&p| region_of_pixel[p] == NO_REGION)
+            .collect();
+        if unclaimed.len() < settings.min_region_area {
+            continue;
+        }
+
+        // Verify synchronized frame-level appearance and disappearance across
+        // the component: in active frames >= 70% of the graphic is present at
+        // once, and in inactive frames <= 20% is outliers.
+        let mut active_frames = 0usize;
+        let mut bimodal = true;
+        for frame in frames {
+            let active_px = unclaimed
+                .iter()
+                .filter(|&&p| {
+                    (frame.samples[p] as f64 - cluster_mean[p]).abs()
+                        >= settings.intermittent_shift
+                })
+                .count();
+            let frac = active_px as f64 / unclaimed.len() as f64;
+            if frac >= 0.70 {
+                active_frames += 1;
+            } else if frac > 0.20 {
+                bimodal = false;
+                break;
+            }
+        }
+        let inactive_frames = frames_total.saturating_sub(active_frames);
+        if !bimodal
+            || active_frames < settings.intermittent_min_frames
+            || inactive_frames < 2
+            || active_frames >= inactive_frames
+        {
+            continue;
+        }
+
+        let id = regions.len() as u32;
+        for &p in &unclaimed {
+            region_of_pixel[p] = id;
+        }
         for t in 0..frames_total {
-            for p in &claimed_pixels {
-                if (frames[t].samples[*p] as f64 - cluster_mean[*p]).abs()
+            for &p in &unclaimed {
+                if (frames[t].samples[p] as f64 - cluster_mean[p]).abs()
                     >= settings.intermittent_shift
                 {
-                    present_in_frame[t][*p] = true;
+                    present_in_frame[t][p] = true;
                 }
             }
         }
@@ -986,13 +1341,12 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
                 .map(|p| stats.std[p]),
         );
         let mean_change = mean_of(pixels.iter().map(|p| stats.std[*p]));
-        let bounds = bounds_of(&pixels, width);
         let kind = classify_kind(&bounds, width, height, settings);
         regions.push(Region {
             kind,
             bounds,
             opacity: 255,
-            pixel_count: claimed_pixels.len(),
+            pixel_count: unclaimed.len(),
             mean_change: mean_change as f32,
             ring_change: ring_change as f32,
         });
@@ -1059,12 +1413,13 @@ fn band_strip(
     }
 }
 
-/// Refills every pixel the known mask leaves out by an edge-aware
-/// diffusion: each pass moves every open pixel towards the weighted mean of
-/// its neighbourhood, with the weights falling off with distance and cut by
-/// the gradient at the neighbour, so the fill stops at strong edges instead
-/// of smearing across them. The sweep direction alternates every pass, which
-/// keeps the result independent of where the fill started.
+/// Refills every pixel the known mask leaves out by an isotropic boundary
+/// harmonic seed followed by synchronous (double-buffered) edge-aware
+/// diffusion: every open pixel starts from the inverse-squared-distance
+/// blend of the known perimeter around its hole component (eliminating
+/// one-sided streaks and artificial step seams), and each diffusion pass
+/// updates all open pixels simultaneously without odd-even checkerboard
+/// parity oscillation.
 fn diffuse(
     values: &mut [f64],
     known: &[bool],
@@ -1073,137 +1428,143 @@ fn diffuse(
     settings: &Settings,
 ) {
     let count = width.saturating_mul(height);
-    // Seed every open pixel with the nearest known value so the first sweep
-    // has something to read even deep inside a large hole.
-    let mut seed = vec![usize::MAX; count];
-    for p in 0..count {
-        if known[p] {
-            seed[p] = p;
-        }
+    let open_pixels: Vec<usize> = (0..count).filter(|&p| !known[p]).collect();
+    if open_pixels.is_empty() {
+        return;
     }
-    for y in 0..height {
-        for x in 0..width {
-            let p = y * width + x;
-            if known[p] {
-                continue;
-            }
-            if y > 0 && seed[p - width] != usize::MAX {
-                seed[p] = seed[p - width];
-            } else if x > 0 && seed[p - 1] != usize::MAX {
-                seed[p] = seed[p - 1];
-            }
-        }
-    }
-    for y in (0..height).rev() {
-        for x in (0..width).rev() {
-            let p = y * width + x;
-            if known[p] || seed[p] != usize::MAX {
-                continue;
-            }
-            if y + 1 < height && seed[p + width] != usize::MAX {
-                seed[p] = seed[p + width];
-            } else if x + 1 < width && seed[p + 1] != usize::MAX {
-                seed[p] = seed[p + 1];
+
+    let hole_mask: Vec<bool> = known.iter().map(|&k| !k).collect();
+    let mut rim_seen = vec![false; count];
+    for hole in components(&hole_mask, width, height) {
+        let mut rim: Vec<usize> = Vec::new();
+        for &p in &hole {
+            let x = (p % width) as i64;
+            let y = (p / width) as i64;
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= width as i64 || ny >= height as i64 {
+                        continue;
+                    }
+                    let q = ny as usize * width + nx as usize;
+                    if known[q] && !rim_seen[q] {
+                        rim_seen[q] = true;
+                        rim.push(q);
+                    }
+                }
             }
         }
-    }
-    for p in 0..count {
-        if known[p] || seed[p] != usize::MAX {
+        for &q in &rim {
+            rim_seen[q] = false;
+        }
+        if rim.is_empty() {
+            for q in 0..count {
+                if known[q] {
+                    rim.push(q);
+                }
+            }
+        }
+        if rim.is_empty() {
             continue;
         }
-        // A pixel no sweep reached: brute-force the nearest known one.
-        let px = (p % width) as i64;
-        let py = (p / width) as i64;
-        let mut best = usize::MAX;
-        let mut best_dist = f64::MAX;
-        for q in 0..count {
-            if !known[q] {
-                continue;
+        let step = rim.len().div_ceil(192).max(1);
+        let sampled_rim: Vec<(f64, f64, f64)> = rim
+            .iter()
+            .step_by(step)
+            .map(|&q| ((q % width) as f64, (q / width) as f64, values[q]))
+            .collect();
+        for &p in &hole {
+            let px = (p % width) as f64;
+            let py = (p / width) as f64;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for &(qx, qy, qv) in &sampled_rim {
+                let dx = px - qx;
+                let dy = py - qy;
+                let w = 1.0 / (dx * dx + dy * dy).max(0.25);
+                acc += w * qv;
+                wsum += w;
             }
-            let dx = (q % width) as i64 - px;
-            let dy = (q / width) as i64 - py;
-            let dist = (dx * dx + dy * dy) as f64;
-            if dist < best_dist {
-                best_dist = dist;
-                best = q;
+            if wsum > 0.0 {
+                values[p] = acc / wsum;
             }
-        }
-        seed[p] = best;
-    }
-    for p in 0..count {
-        if !known[p] && seed[p] != usize::MAX {
-            values[p] = values[seed[p]];
         }
     }
 
     let radius = settings.inpaint_radius as i64;
     let radius_f = settings.inpaint_radius as f64;
-    let sigma2 = radius_f * radius_f * 0.5;
+    let sigma2 = (radius_f * radius_f * 0.5).max(0.5);
     let conductance2 = settings.inpaint_conductance * settings.inpaint_conductance;
-    for pass in 0..settings.inpaint_iterations {
-        let backward = pass % 2 == 1;
+    let mut scratch = values.to_vec();
+    for _pass in 0..settings.inpaint_iterations {
         let mut max_delta = 0.0f64;
-        let y_range: Vec<usize> = if backward {
-            (0..height).rev().collect()
-        } else {
-            (0..height).collect()
-        };
-        for y in y_range {
-            let x_range: Vec<usize> = if backward {
-                (0..width).rev().collect()
-            } else {
-                (0..width).collect()
-            };
-            for x in x_range {
-                let p = y * width + x;
-                if known[p] {
+        for &p in &open_pixels {
+            let x = (p % width) as i64;
+            let y = (p / width) as i64;
+            let mut acc = 0.0f64;
+            let mut total = 0.0f64;
+            for dy in -radius..=radius {
+                let ny = y + dy;
+                if ny < 0 || ny >= height as i64 {
                     continue;
                 }
-                let mut acc = 0.0f64;
-                let mut total = 0.0f64;
-                for dy in -radius..=radius {
-                    let ny = y as i64 + dy;
-                    if ny < 0 || ny >= height as i64 {
+                let nyu = ny as usize;
+                for dx in -radius..=radius {
+                    if dx == 0 && dy == 0 {
                         continue;
                     }
-                    let nyu = ny as usize;
-                    for dx in -radius..=radius {
-                        let nx = x as i64 + dx;
-                        if nx < 0 || nx >= width as i64 {
-                            continue;
-                        }
-                        let d2 = (dx * dx + dy * dy) as f64;
-                        if d2 > radius_f * radius_f {
-                            continue;
-                        }
-                        let nxu = nx as usize;
-                        let q = nyu * width + nxu;
-                        // The gradient at the neighbour, central differences
-                        // clamped at the picture edge.
-                        let xm = if nx > 0 { nx - 1 } else { 0 } as usize;
-                        let xp = if nx + 1 < width as i64 { nx + 1 } else { width as i64 - 1 } as usize;
-                        let ym = if ny > 0 { ny - 1 } else { 0 } as usize;
-                        let yp = if ny + 1 < height as i64 { ny + 1 } else { height as i64 - 1 } as usize;
-                        let gx = (values[nyu * width + xp] - values[nyu * width + xm]) * 0.5;
-                        let gy = (values[yp * width + nxu] - values[ym * width + nxu]) * 0.5;
-                        let g2 = gx * gx + gy * gy;
-                        let conductance = conductance2 / (conductance2 + g2);
-                        let weight = (-d2 / sigma2).exp() * conductance;
-                        acc += weight * values[q];
-                        total += weight;
+                    let nx = x + dx;
+                    if nx < 0 || nx >= width as i64 {
+                        continue;
                     }
-                }
-                if total > 0.0 {
-                    let next = acc / total;
-                    max_delta = max_delta.max((next - values[p]).abs());
-                    values[p] = next;
+                    let d2 = (dx * dx + dy * dy) as f64;
+                    if d2 > radius_f * radius_f {
+                        continue;
+                    }
+                    let nxu = nx as usize;
+                    let q = nyu * width + nxu;
+                    let xm = if nx > 0 { nx - 1 } else { 0 } as usize;
+                    let xp = if nx + 1 < width as i64 { nx + 1 } else { width as i64 - 1 } as usize;
+                    let ym = if ny > 0 { ny - 1 } else { 0 } as usize;
+                    let yp = if ny + 1 < height as i64 { ny + 1 } else { height as i64 - 1 } as usize;
+                    let gx = (values[nyu * width + xp] - values[nyu * width + xm]) * 0.5;
+                    let gy = (values[yp * width + nxu] - values[ym * width + nxu]) * 0.5;
+                    let g2 = gx * gx + gy * gy;
+                    let raw_cond = conductance2 / (conductance2 + g2);
+                    let cond = if d2 <= 1.0 { raw_cond.max(0.20) } else { raw_cond };
+                    let anchor = if known[q] { 1.5 } else { 1.0 };
+                    let weight = anchor * (-d2 / sigma2).exp() * cond;
+                    acc += weight * values[q];
+                    total += weight;
                 }
             }
+            if total > 0.0 {
+                let next = acc / total;
+                max_delta = max_delta.max((next - values[p]).abs());
+                scratch[p] = next;
+            } else {
+                scratch[p] = values[p];
+            }
+        }
+        for &p in &open_pixels {
+            values[p] = scratch[p];
         }
         if max_delta < settings.inpaint_epsilon {
             break;
         }
     }
+}
+
+/// Whether a detected region is a genuine semi-transparent overlay whose
+/// underlying moving background can be unmixed cleanly without amplifying
+/// codec quantization noise into block artifacts.
+fn region_can_unmix(region: &Region, settings: &Settings) -> bool {
+    let alpha = region.opacity as f64 / 255.0;
+    (0.05..=0.72).contains(&alpha) && (region.mean_change as f64) > settings.change_threshold
 }
 
 /// Rebuilds every pixel the overlay map covers, frame by frame. A pixel the
@@ -1235,30 +1596,31 @@ pub fn reconstruct(
     }
 
     // The per-region unmixing estimate: the level the semi-transparent
-    // layer itself carries, read from the mean the region shows against the
-    // mean of the ring that surrounds it.
+    // layer itself carries, read from the temporal mean against a smooth
+    // diffused estimate of the background mean beneath the region.
     let mut unmix_overlay: Vec<Vec<f64>> = vec![Vec::new(); clip.regions.len()];
     for (index, region) in clip.regions.iter().enumerate() {
-        let alpha = region.opacity as f64 / 255.0;
-        if !(0.02..0.98).contains(&alpha) {
+        if !region_can_unmix(region, settings) {
             continue;
         }
+        let alpha = region.opacity as f64 / 255.0;
         let mut mask = vec![false; count];
+        let mut bg_known = vec![true; count];
         for p in 0..count {
             if clip.region_of_pixel[p] == index as u32 {
                 mask[p] = true;
+                bg_known[p] = false;
             }
         }
-        let ring_mask = dilate(&mask, width, height, settings.ring_margin);
-        let ring_mean = mean_of(
-            (0..count)
-                .filter(|p| ring_mask[*p] && !mask[*p])
-                .map(|p| temporal_mean[p]),
-        );
+        let mut bg_mean = temporal_mean.clone();
+        if bg_known.iter().any(|&k| k) {
+            diffuse(&mut bg_mean, &bg_known, width, height, settings);
+        }
         let mut overlay = vec![0.0f64; count];
         for p in 0..count {
             if mask[p] {
-                overlay[p] = ((temporal_mean[p] - (1.0 - alpha) * ring_mean) / alpha).clamp(0.0, 255.0);
+                overlay[p] =
+                    ((temporal_mean[p] - (1.0 - alpha) * bg_mean[p]) / alpha).clamp(0.0, 255.0);
             }
         }
         unmix_overlay[index] = overlay;
@@ -1306,8 +1668,9 @@ pub fn reconstruct(
             if id == NO_REGION {
                 continue;
             }
-            let alpha = clip.regions[id as usize].opacity as f64 / 255.0;
-            if (0.02..0.98).contains(&alpha) {
+            let region = &clip.regions[id as usize];
+            let alpha = region.opacity as f64 / 255.0;
+            if region_can_unmix(region, settings) && !unmix_overlay[id as usize].is_empty() {
                 let value = (frame.samples[p] as f64 - alpha * unmix_overlay[id as usize][p])
                     / (1.0 - alpha);
                 work[p] = value.clamp(0.0, 255.0);
@@ -1984,6 +2347,28 @@ mod tests {
                 assert_eq!(closed[y * width + x], expected, "the close at {x},{y}");
             }
         }
+
+        // The open deletes an isolated noise pixel and leaves a solid region
+        // of its outer shape alone.
+        let mut specked = vec![false; width * height];
+        for y in 3..=5 {
+            for x in 3..=5 {
+                specked[y * width + x] = true;
+            }
+        }
+        specked[0] = true;
+        let opened = open(&specked, width, height, 1);
+        assert!(!opened[0], "the open deletes the isolated pixel");
+        for y in 3..=5 {
+            for x in 3..=5 {
+                assert!(opened[y * width + x], "the open keeps the solid block at {x},{y}");
+            }
+        }
+        assert_eq!(
+            opened.iter().filter(|v| **v).count(),
+            9,
+            "the open leaves only the solid block"
+        );
     }
 
     #[test]
