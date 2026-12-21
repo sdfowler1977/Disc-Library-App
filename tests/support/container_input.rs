@@ -76,7 +76,7 @@ pub fn write(
     if clip.frames.iter().any(|frame| frame.len() != frame_bytes) {
         return Err("Picture size mismatch".into());
     }
-    if let Some(sound) = clip.audio.first() {
+    for sound in &clip.audio {
         if sound.sample_rate == 0
             || sound.channels == 0
             || sound.samples.len() % sound.channels != 0
@@ -119,7 +119,8 @@ pub fn write(
     child(&mut video_track, &[0x63, 0xA2], &encoder.avcc_record())?;
     child(&mut video_track, &[0xE0], &video)?;
     let mut tracks = element(&[0xAE], &video_track)?;
-    if let Some(sound) = clip.audio.first() {
+    for (index, sound) in clip.audio.iter().enumerate() {
+        let number = 2 + index;
         let mut audio = Vec::new();
         child(
             &mut audio,
@@ -129,8 +130,8 @@ pub fn write(
         audio.extend(uint(&[0x9F], sound.channels as u64)?);
         audio.extend(uint(&[0x62, 0x64], 32)?);
         let mut track = Vec::new();
-        track.extend(uint(&[0xD7], 2)?);
-        track.extend(uint(&[0x73, 0xC5], 2)?);
+        track.extend(uint(&[0xD7], number as u64)?);
+        track.extend(uint(&[0x73, 0xC5], number as u64)?);
         track.extend(uint(&[0x83], 2)?);
         child(&mut track, &[0x86], b"A_PCM/FLOAT/IEEE")?;
         child(&mut track, &[0xE1], &audio)?;
@@ -173,7 +174,7 @@ pub fn write(
         file.write_all(&element(&[0x12, 0x54, 0xC3, 0x67], &catalog)?)
             .map_err(|e| e.to_string())?;
     }
-    let mut audio_offset = 0usize;
+    let mut audio_offsets = vec![0usize; clip.audio.len()];
     for (index, rgb) in clip.frames.iter().enumerate() {
         let time_ms =
             (index as u128 * 1000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
@@ -181,37 +182,41 @@ pub fn write(
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, index == 0);
         cluster.extend(block(1, 0, sample.keyframe, &sample.avcc_sample)?);
-        if let Some(sound) = clip.audio.first() {
-            let end_ms = ((index + 1) as u128 * 1000 * u128::from(clip.fps.1)
-                / u128::from(clip.fps.0)) as u64;
+        let end_ms = ((index + 1) as u128 * 1000 * u128::from(clip.fps.1)
+            / u128::from(clip.fps.0)) as u64;
+        for (track, sound) in clip.audio.iter().enumerate() {
             let end = ((end_ms as u128 * u128::from(sound.sample_rate) / 1000) as usize)
                 .saturating_mul(sound.channels)
                 .min(sound.samples.len());
-            if end > audio_offset {
-                let mut pcm = Vec::with_capacity((end - audio_offset) * 4);
-                for sample in &sound.samples[audio_offset..end] {
+            if end > audio_offsets[track] {
+                let mut pcm = Vec::with_capacity((end - audio_offsets[track]) * 4);
+                for sample in &sound.samples[audio_offsets[track]..end] {
                     pcm.extend_from_slice(&sample.to_le_bytes());
                 }
-                cluster.extend(block(2, 0, true, &pcm)?);
-                audio_offset = end;
+                cluster.extend(block((2 + track) as u8, 0, true, &pcm)?);
+                audio_offsets[track] = end;
             }
         }
         file.write_all(&element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
             .map_err(|e| e.to_string())?;
     }
-    if let Some(sound) = clip.audio.first() {
-        if audio_offset < sound.samples.len() {
-            let time_ms = (clip.frames.len() as u128 * 1000 * u128::from(clip.fps.1)
-                / u128::from(clip.fps.0)) as u64;
-            let mut cluster = uint(&[0xE7], time_ms)?;
-            let mut pcm = Vec::with_capacity((sound.samples.len() - audio_offset) * 4);
-            for sample in &sound.samples[audio_offset..] {
+    let mut tail = Vec::new();
+    for (track, sound) in clip.audio.iter().enumerate() {
+        if audio_offsets[track] < sound.samples.len() {
+            let mut pcm = Vec::with_capacity((sound.samples.len() - audio_offsets[track]) * 4);
+            for sample in &sound.samples[audio_offsets[track]..] {
                 pcm.extend_from_slice(&sample.to_le_bytes());
             }
-            cluster.extend(block(2, 0, true, &pcm)?);
-            file.write_all(&element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
-                .map_err(|e| e.to_string())?;
+            tail.extend(block((2 + track) as u8, 0, true, &pcm)?);
         }
+    }
+    if !tail.is_empty() {
+        let time_ms = (clip.frames.len() as u128 * 1000 * u128::from(clip.fps.1)
+            / u128::from(clip.fps.0)) as u64;
+        let mut cluster = uint(&[0xE7], time_ms)?;
+        cluster.extend(tail);
+        file.write_all(&element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
+            .map_err(|e| e.to_string())?;
     }
     let end = file.stream_position().map_err(|e| e.to_string())?;
     let bytes = end

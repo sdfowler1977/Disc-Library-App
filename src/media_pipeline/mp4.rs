@@ -1731,11 +1731,15 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+        let config_box = match &code {
+            b"hvc1" | b"hev1" => b"hvcC",
+            b"av01" => b"av1C",
+            _ => b"avcC",
+        };
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }

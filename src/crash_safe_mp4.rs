@@ -81,7 +81,32 @@ impl Track {
         language: [u8; 3],
         avc_config: &[u8],
     ) -> Track {
-        let mut entry = Vec::with_capacity(78 + 8 + avc_config.len());
+        Track::picture_with_codec(
+            width,
+            height,
+            timescale,
+            language,
+            *b"avc1",
+            *b"avcC",
+            avc_config,
+        )
+    }
+
+    /// A picture track carrying the codec named by `codec`, described by the
+    /// configuration box `config_box`: an `hvcC` for HEVC, an `av1C` for AV1.
+    ///
+    /// `config` is the configuration record the box carries, written into the
+    /// sample entry unchanged after the fixed visual fields.
+    pub fn picture_with_codec(
+        width: u32,
+        height: u32,
+        timescale: u32,
+        language: [u8; 3],
+        codec: [u8; 4],
+        config_box: [u8; 4],
+        config: &[u8],
+    ) -> Track {
+        let mut entry = Vec::with_capacity(78 + 8 + config.len());
         entry.extend_from_slice(&[0u8; 6]);
         entry.extend_from_slice(&1u16.to_be_bytes());
         entry.extend_from_slice(&[0u8; 16]);
@@ -94,11 +119,11 @@ impl Track {
         entry.extend_from_slice(&[0u8; 32]);
         entry.extend_from_slice(&0x0018u16.to_be_bytes());
         entry.extend_from_slice(&(-1i16).to_be_bytes());
-        entry.extend_from_slice(&box_of(b"avcC", avc_config));
+        entry.extend_from_slice(&box_of(&config_box, config));
         Track {
             name: "Picture".into(),
             handler: *b"vide",
-            codec: *b"avc1",
+            codec,
             timescale,
             media_start: 0,
             start_delay_ms: 0,
