@@ -4919,6 +4919,34 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "legacy_intake" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["probe", "inspect", "demux", "convert", "remux"]},
+                    "source": {"type": "string"},
+                    "source_path": {"type": "string"},
+                    "path": {"type": "string"},
+                    "file": {"type": "string"},
+                    "output": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "destination": {"type": "string"},
+                    "out": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "dir": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "output_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "format": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "codec_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "tv_system": {"type": "string", "enum": ["auto", "ntsc", "pal"]},
+                    "default_output_container": {"type": "string", "enum": ["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]},
+                    "default_tv_system": {"type": "string", "enum": ["auto", "ntsc", "pal"]},
+                    "preserve_timecode": {"type": "boolean"},
+                    "strict_header_validation": {"type": "boolean"},
+                    "demux_extract_audio": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5055,7 +5083,12 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "workload_scheduler"
+                    | "accel_kernels"
+                    | "legacy_intake"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

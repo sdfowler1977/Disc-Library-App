@@ -324,7 +324,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "legacy_intake"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
