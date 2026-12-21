@@ -2511,6 +2511,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
+        "file_intake",
+        "File intake survey of a folder or a file (action, source, output, recursive, include, exclude)",
+        r#"{"recursive":true}"#,
+    ),
+    (
+        "legacy_intake",
+        "Legacy tape and disc survey, and frame packet extraction (action, source, output)",
+        "{}",
+    ),
+    (
+        "delivery_profiles",
+        "Delivery profile plan, size estimate, free space check, or delivery (action, source, output, profile, reserve_bytes)",
+        r#"{"profile":"living-room-1080p","reserve_bytes":0}"#,
+    ),
+    (
         "scene_transitions",
         "Scene transition (second, shape, duration_seconds)",
         r#"{"shape":"equal_power"}"#,

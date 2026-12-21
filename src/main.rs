@@ -33,7 +33,6 @@ mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
-#[allow(dead_code)] mod legacy_intake;
 mod drive_watcher;
 #[allow(dead_code)] mod overrides;
 mod css;
@@ -53,8 +52,6 @@ mod series_planner;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)] mod dazzle_studio_widgets;
-#[allow(dead_code)]
-mod delivery_profiles;
 #[allow(dead_code)] mod dazzle_codec_widgets;
 mod detail;
 mod detail_reconstruct;
@@ -62,7 +59,6 @@ mod engine_cli;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
-mod file_intake;
 #[allow(dead_code)]
 mod hevc_av1;
 #[allow(dead_code)]
@@ -70,6 +66,7 @@ mod hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
 mod hw_encoder_tuning;
+mod intake_delivery;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
@@ -110,6 +107,7 @@ mod queue;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
+use disc_library::{delivery_profiles, file_intake, intake_cli, legacy_intake};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
@@ -144,14 +142,6 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--providers") {
         let path = ai_providers::config_path(&queue::home());
         println!("{}", ai_providers::cli(&a, &path).unwrap_or_default());
-        return;
-    }
-    if a.get(1).is_some_and(|s| s == "--intake") {
-        println!("{}", file_intake::cli(&a).unwrap_or_default());
-        return;
-    }
-    if a.get(1).is_some_and(|s| s == "--legacy-intake") {
-        println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {

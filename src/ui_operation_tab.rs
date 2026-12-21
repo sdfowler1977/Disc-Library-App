@@ -1288,7 +1288,14 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "file_intake"
+                | "legacy_intake"
+                | "delivery_profiles"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1692,6 +1699,12 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "file_intake" {
+                "scan"
+            } else if value == "legacy_intake" {
+                "survey"
+            } else if value == "delivery_profiles" {
+                "list"
             } else {
                 "render"
             };
@@ -1833,6 +1846,15 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "probe" => "probe",
+                "scan" => "scan",
+                "fingerprint" => "fingerprint",
+                "report" => "report",
+                "survey" => "survey",
+                "demux" => "demux",
+                "plan" => "plan",
+                "estimate" => "estimate",
+                "space_check" => "space_check",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1884,6 +1906,9 @@ impl App {
             let folder = matches!(field, "directory" | "source_folder")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
+                || (self.operation.kind == "file_intake"
+                    && field == "source"
+                    && matches!(self.operation.action, "scan" | "report"))
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {
