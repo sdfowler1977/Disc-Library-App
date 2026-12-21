@@ -1038,11 +1038,19 @@ fn extract_from_movie(
     });
     match kind {
         ExtractKind::Eia608 => {
-            let packets = samples
+            let mut packets = samples
                 .iter()
                 .filter(|s| s.format == TrackFormat::Cea608 && s.field == Some(field))
                 .map(|s| (s.bytes.clone(), s.at_ms))
                 .collect::<Vec<_>>();
+            if packets.is_empty() {
+                // A movie can carry the captions inside the user data of
+                // its MPEG-2 picture samples instead of holding a caption
+                // track of its own.
+                let pairs = video_sample_captions(media)?;
+                report["payloads"] = json!(pairs.len());
+                packets = mpeg_cc::analog(&pairs, channel);
+            }
             let cues = decode_cea608(&packets, if channel > 2 { channel - 2 } else { channel });
             report["cues"] = json!(cues
                 .iter()
@@ -1079,6 +1087,44 @@ fn extract_from_movie(
         }
     }
     Ok(report)
+}
+
+/// The closed captions a movie carries inside its picture samples.
+///
+/// A movie that holds no caption track of its own can still carry the
+/// captions as user data inside the MPEG-2 video samples. The samples are
+/// read in decode order and timed from the track tables, so the pairs
+/// follow the timeline of the movie.
+fn video_sample_captions(media: &Path) -> R<Vec<mpeg_cc::Pair>> {
+    use crate::media_pipeline::mp4;
+    let tracks = mp4::read_tracks(media)?;
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .ok_or_else(|| format!("{}: the movie holds no picture track", media.display()))?;
+    if video.timescale == 0 || video.sample_durations.len() != video.sizes.len() {
+        return Err(format!(
+            "{}: the picture track holds an invalid clock",
+            media.display()
+        ));
+    }
+    let mut file =
+        fs::File::open(media).map_err(|error| format!("{}: {error}", media.display()))?;
+    let mut data = Vec::new();
+    let mut marks = Vec::with_capacity(video.sizes.len());
+    let mut decode_tick = 0i128;
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index)?;
+        let offset = i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+        let at_ms = u64::try_from(
+            (decode_tick + offset).saturating_mul(1000) / i128::from(video.timescale),
+        )
+        .unwrap_or(0);
+        marks.push((data.len(), Some(at_ms)));
+        data.extend_from_slice(&sample);
+        decode_tick += i128::from(video.sample_durations[index]);
+    }
+    Ok(mpeg_cc::scan_samples(&data, &marks))
 }
 
 /// The fault a reader reports when it meets a frame rate it does not know.

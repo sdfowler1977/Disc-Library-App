@@ -1561,3 +1561,164 @@ fn picture_embedded_ga94_survives_dvd_mux_and_extracts() {
         "external decoder reads HI"
     );
 }
+
+#[test]
+fn mp4_picture_ga94_extracts_with_the_movies_own_timing() {
+    if !(tool_available("ffmpeg") && tool_available("ffprobe")) {
+        return;
+    }
+    let dir = scratch("mp4-captions");
+    let data = dir.join("data");
+    write_settings(&data, &[]);
+    let server = Server::start(&data);
+
+    // A real MPEG-2 movie: twenty-five frames a second for two seconds.
+    let elementary = dir.join("pictures.m2v");
+    let created = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=25",
+            "-t",
+            "2",
+            "-c:v",
+            "mpeg2video",
+            "-f",
+            "mpeg2video",
+            "-y",
+        ])
+        .arg(&elementary)
+        .output()
+        .expect("ffmpeg runs");
+    assert!(
+        created.status.success(),
+        "MPEG-2 pictures encode: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    // The captions ride inside the picture samples as user data, the way a
+    // movie carries them when it holds no caption track of its own. One cue
+    // loads at the twenty-fifth picture (one second) and the next at the
+    // fortieth (one and a half seconds).
+    let mut data = fs::read(&elementary).expect("elementary video exists");
+    let parity = |byte: u8| byte | if byte.count_ones() % 2 == 0 { 0x80 } else { 0 };
+    let mut pictures = Vec::new();
+    let mut from = 0;
+    while let Some(at) = find_bytes(&data[from..], b"\0\0\x01\x00").map(|p| p + from) {
+        pictures.push(at);
+        from = at + 4;
+    }
+    assert!(
+        pictures.len() >= 45,
+        "the MPEG-2 video has at least forty-five pictures, found {}",
+        pictures.len()
+    );
+    // Inserted from the back so the earlier picture offsets stay true.
+    for (picture, text) in [(40usize, "BY"), (25, "HI")] {
+        let records: Vec<(u8, u8, u8)> = [
+            (0x14, 0x2e),
+            (0x14, 0x60),
+            (text.as_bytes()[0], text.as_bytes()[1]),
+            (0x14, 0x2f),
+        ]
+        .iter()
+        .map(|&(first, second)| (0, parity(first), parity(second)))
+        .collect();
+        let payload = caption_pes(0, b"GA94\x03", &records);
+        // The user data goes in front of the picture's first slice, after
+        // the picture header and its coding extension.
+        let slice = find_bytes(&data[pictures[picture]..], b"\0\0\x01\x01")
+            .map(|p| pictures[picture] + p)
+            .expect("the picture holds a first slice");
+        data.splice(slice..slice, payload[14..].iter().copied());
+    }
+    fs::write(&elementary, data).expect("picture user data is written");
+    let media = dir.join("film.mp4");
+    let muxed = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&elementary)
+        .args(["-c", "copy", "-y"])
+        .arg(&media)
+        .output()
+        .expect("ffmpeg runs");
+    assert!(
+        muxed.status.success(),
+        "the movie muxes: {}",
+        String::from_utf8_lossy(&muxed.stderr)
+    );
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&media)
+        .output()
+        .expect("ffprobe runs");
+    assert!(probe.status.success());
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "mpeg2video");
+
+    let output = dir.join("film.srt");
+    let cli = run(&[
+        "--captions",
+        "--extract-608",
+        media.to_str().expect("path"),
+        "--out",
+        output.to_str().expect("path"),
+        "--format",
+        "srt",
+    ]);
+    assert_eq!(
+        cli.status,
+        0,
+        "picture captions of a movie extract: {}",
+        cli.stderr
+    );
+    let report = cli.report();
+    let cues = report["extracted"]["cues"]
+        .as_array()
+        .expect("the report holds the cues");
+    assert_eq!(cues.len(), 2, "both captions are read: {report}");
+    // The timings come from the movie's own track tables, one and one and a
+    // half seconds in; a frame of slack covers a false start code.
+    let first = cues[0]["start_ms"].as_u64().expect("a start time");
+    assert!(
+        (900..=1300).contains(&first),
+        "the first cue starts at the second it was loaded on: {first}"
+    );
+    let second = cues[1]["start_ms"].as_u64().expect("a start time");
+    assert!(
+        (1500..=1900).contains(&second),
+        "the second cue starts at the time it was loaded on: {second}"
+    );
+    let document = fs::read_to_string(&output).expect("the caption file is read");
+    assert!(document.contains("HI"), "the first caption reads HI: {document}");
+    assert!(document.contains("BY"), "the second caption reads BY: {document}");
+
+    let rpc = server.call_tool(
+        "captions_extract",
+        json!({
+            "media": media.to_str().expect("path"), "extract": "eia608", "channel": 1
+        }),
+    );
+    assert_eq!(
+        rpc["extracted"]["count"],
+        report["extracted"]["count"],
+        "the served surface reads the same captions: {rpc}"
+    );
+}
+
+/// The offset of the first occurrence of the bytes in the slice.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}

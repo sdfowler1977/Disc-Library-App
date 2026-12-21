@@ -222,6 +222,20 @@ pub(super) fn scan(data: &[u8]) -> Vec<Pair> {
     output
 }
 
+/// Scan caption pairs out of an elementary stream assembled from the
+/// samples of a container.
+///
+/// Every mark gives the offset one sample starts at together with the
+/// presentation time that sample carries in the container, so the pairs
+/// follow the timeline of the container instead of the frame count of the
+/// stream.
+pub(super) fn scan_samples(data: &[u8], marks: &[(usize, Option<u64>)]) -> Vec<Pair> {
+    let mut output = Vec::new();
+    picture_data(data, marks, &mut output);
+    output.sort_by_key(|pair| pair.at_ms);
+    output
+}
+
 pub(super) fn analog(pairs: &[Pair], channel: u8) -> Vec<(Vec<u8>, u64)> {
     let field = if channel <= 2 { 0 } else { 1 };
     pairs
@@ -399,6 +413,25 @@ mod tests {
                 .map(|p| (p.at_ms, p.first))
                 .collect::<Vec<_>>(),
             vec![(0, b'C'), (33, b'A')]
+        );
+    }
+
+    #[test]
+    fn container_samples_are_timed_by_their_own_marks() {
+        let mut first = vec![0, 0, 1, 0, 0, 0];
+        first.extend_from_slice(b"\0\0\x01\xb2GA94\x03\x41\xff\xfcAB\xff");
+        let mut second = vec![0, 0, 1, 0, 0, 0];
+        second.extend_from_slice(b"\0\0\x01\xb2GA94\x03\x41\xff\xfcCD\xff");
+        let marks = [(0, Some(1_000)), (first.len(), Some(2_500))];
+        let mut data = first;
+        data.extend_from_slice(&second);
+        let pairs = scan_samples(&data, &marks);
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|p| (p.at_ms, p.first, p.second))
+                .collect::<Vec<_>>(),
+            vec![(1_000, b'A', b'B'), (2_500, b'C', b'D')]
         );
     }
 }
