@@ -12,7 +12,6 @@
 
 pub mod aac;
 pub mod aac_lc;
-pub use aac_lc::decode_audio_with_rate;
 pub mod ac3;
 pub mod analysis;
 pub mod cleanup;

@@ -646,7 +646,7 @@ impl CabacEncoder {
         }
     }
 
-    /// Code an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    /// Code an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8, §9.3.2.1 FL LSB-first).
     pub fn encode_intra4x4_pred_mode(
         &mut self,
         ctx: &mut [CabacCtx; 460],
@@ -656,7 +656,7 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[68], u8::from(mode == predicted));
         if mode != predicted {
             let rem = if mode < predicted { mode } else { mode - 1 };
-            for shift in (0..3).rev() {
+            for shift in 0..3 {
                 self.encode_decision(&mut ctx[69], (rem >> shift) & 1);
             }
         }
@@ -1158,7 +1158,7 @@ impl<'a> CabacDecoder<'a> {
     }
 
 
-    /// Decode an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    /// Decode an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8, §9.3.2.1 FL LSB-first).
     /// The predicted mode is the lesser of the available left and upper modes.
     pub fn decode_intra4x4_pred_mode(
         &mut self,
@@ -1169,8 +1169,8 @@ impl<'a> CabacDecoder<'a> {
             return predicted;
         }
         let mut rem = 0u8;
-        for _ in 0..3 {
-            rem = (rem << 1) | self.decode_decision(&mut ctx[69]);
+        for bit in 0..3 {
+            rem |= self.decode_decision(&mut ctx[69]) << bit;
         }
         if rem < predicted { rem } else { rem + 1 }
     }

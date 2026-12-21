@@ -1305,7 +1305,7 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                         Soundtrack::new(
                             track.sample_rate,
                             channels,
-                            crate::media_pipeline::decode_audio_with_rate(
+                            crate::media_pipeline::aac_lc::decode_audio_with_rate(
                                 &samples,
                                 channels,
                                 track.sample_rate,

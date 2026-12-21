@@ -38,7 +38,7 @@ fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, Strin
                     &mut file, track, index,
                 )?);
             }
-            let pcm = crate::media_pipeline::decode_audio_with_rate(
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                 &samples,
                 usize::from(track.channels),
                 track.sample_rate,

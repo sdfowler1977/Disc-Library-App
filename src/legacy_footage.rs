@@ -280,7 +280,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         let (mut sound_rate, mut sound_channels) = (rate, channels);
         let samples = match codec {
             0x00ff => {
-                crate::media_pipeline::decode_audio_with_rate(&audio_packets[index], channels, rate)?
+                crate::media_pipeline::aac_lc::decode_audio_with_rate(&audio_packets[index], channels, rate)?
             }
             0x0050 => {
                 let decoded = crate::media_pipeline::mp2::decode_pcm(&audio_bytes[index])?;
@@ -456,7 +456,7 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
             return Err("Unsupported FLV AAC channel configuration".into());
         }
         let samples =
-            crate::media_pipeline::decode_audio_with_rate(&aac_packets, channels, rate)?;
+            crate::media_pipeline::aac_lc::decode_audio_with_rate(&aac_packets, channels, rate)?;
         Some(Soundtrack::new(rate, channels, samples))
     } else if let Some((format, bits, channels, rate)) = sound_format {
         let mut samples = pcm_samples(&audio, 1, bits)?;
@@ -1072,7 +1072,7 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         let mut pcm = Vec::new();
         let mut sound = match track.codec.as_str() {
             "A_AAC" => {
-                let data = crate::media_pipeline::decode_audio_with_rate(
+                let data = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                     &samples,
                     track.channels,
                     track.rate,
@@ -1080,7 +1080,7 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
                 Soundtrack::new(track.rate, track.channels, data)
             }
             s if s.starts_with("A_AAC/") => {
-                let data = crate::media_pipeline::decode_audio_with_rate(
+                let data = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                     &samples,
                     track.channels,
                     track.rate,

@@ -781,7 +781,7 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
                 .iter()
                 .map(|packet| packet.bytes.clone())
                 .collect::<Vec<_>>();
-            let pcm = crate::media_pipeline::decode_audio_with_rate(
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                 &frames,
                 format.channels,
                 format.rate,
@@ -793,7 +793,7 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             for packet in &packets {
                 frames.extend(split_adts(&packet.bytes)?);
             }
-            let pcm = crate::media_pipeline::decode_audio_with_rate(
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                 &frames,
                 format.channels,
                 format.rate,

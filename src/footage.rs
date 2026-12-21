@@ -249,7 +249,11 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
             let pcm = if rate == 48_000 {
                 crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
             } else {
-                crate::media_pipeline::decode_audio_with_rate(&samples, usize::from(channels), rate)?
+                crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                    &samples,
+                    usize::from(channels),
+                    rate,
+                )?
             };
             Soundtrack::new(
                 rate,
@@ -454,7 +458,7 @@ fn decode_adts(data: &[u8]) -> Result<Soundtrack, String> {
             .ok_or("AAC file offset overflow")?;
     }
     let (rate, channels) = format.ok_or("The AAC file has no frames")?;
-    let pcm = crate::media_pipeline::decode_audio_with_rate(&samples, channels, rate)?;
+    let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(&samples, channels, rate)?;
     Ok(Soundtrack::new(rate, channels, pcm))
 }
 

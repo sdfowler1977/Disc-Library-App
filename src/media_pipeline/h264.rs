@@ -5569,6 +5569,8 @@ struct RefPic {
     poc: i32,
     top_poc: i32,
     bottom_poc: i32,
+    has_top_field: bool,
+    has_bottom_field: bool,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -6607,6 +6609,7 @@ struct MbSlot {
     is_i4x4: bool,
     is_skipped: bool,
     is_direct: bool,
+    direct_sub8_mask: u8,
     transform_8x8: bool,
     chroma_pred_mode: u8,
     qp: u8,
@@ -7111,7 +7114,8 @@ impl PicWorkBuf {
         let curr_field = self.mb_coords(mb_addr).3;
         let sx4 = (sub8 % 2) * 2;
         let sy4 = (sub8 / 2) * 2;
-        let col_pic = ref_l1.first().and_then(|&idx| dpb.get(idx));
+        let dpb_idx_of = |entry: usize| if self.field_pic { entry >> 1 } else { entry };
+        let col_pic = ref_l1.first().and_then(|&idx| dpb.get(dpb_idx_of(idx)));
         let w4 = self.mb_w * 4;
 
         let col_sub_at = |dx: usize, dy: usize| -> Option<ColSubBlock> {
@@ -7215,14 +7219,14 @@ impl PicWorkBuf {
                         col_mv = (i32::from(cmv.0), i32::from(cmv.1));
                         if let Some(pos) = ref_l0
                             .iter()
-                            .position(|&di| dpb.get(di).is_some_and(|p| p.pic_id == cid))
+                            .position(|&di| dpb.get(dpb_idx_of(di)).is_some_and(|p| p.pic_id == cid))
                         {
                             r0 = pos as i8;
                         }
                     }
                 }
                 if let Some(&di0) = ref_l0.get(r0.max(0) as usize) {
-                    if let Some(p0) = dpb.get(di0) {
+                    if let Some(p0) = dpb.get(dpb_idx_of(di0)) {
                         poc0 = p0.poc;
                     }
                 }
@@ -7230,7 +7234,7 @@ impl PicWorkBuf {
                 let (mv0, mv1) = if td == 0
                     || ref_l0
                         .get(r0.max(0) as usize)
-                        .and_then(|&di| dpb.get(di))
+                        .and_then(|&di| dpb.get(dpb_idx_of(di)))
                         .is_some_and(|p| p.long_term_idx.is_some())
                 {
                     (col_mv, (0, 0))
@@ -7361,10 +7365,15 @@ impl PicWorkBuf {
         let term = |opt: Option<(usize, usize, usize)>| -> bool {
             let Some((m, x, y)) = opt else { return false };
             let slot = &self.mbs[m];
-            if m != mb_addr && (slot.is_intra || slot.is_skipped || slot.is_direct) {
+            let blk = y * 4 + x;
+            let sub8 = (y / 2) * 2 + (x / 2);
+            if slot.is_intra
+                || slot.is_skipped
+                || slot.is_direct
+                || ((slot.direct_sub8_mask >> sub8) & 1) != 0
+            {
                 return false;
             }
-            let blk = y * 4 + x;
             let raw = if list == 0 { slot.ref_l0[blk] } else { slot.ref_l1[blk] };
             if raw < 0 {
                 return false;
@@ -7596,16 +7605,17 @@ impl PicWorkBuf {
                     frame_idx,
                 ))
             } else if self.field_pic {
-                let par = usize::from(self.bottom_field);
-                let &dpb_i = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                let &entry = list_refs.get(r_u).or_else(|| list_refs.first())?;
+                let dpb_i = entry >> 1;
+                let ref_par = entry & 1;
                 let pic = dpb.get(dpb_i)?;
                 Some((
                     pic,
-                    par * self.coded_w,
+                    ref_par * self.coded_w,
                     2 * self.coded_w,
-                    par * cw,
+                    ref_par * cw,
                     2 * cw,
-                    Some(par as u8),
+                    Some(ref_par as u8),
                     r_u,
                 ))
             } else {
@@ -7922,6 +7932,7 @@ impl PicWorkBuf {
         slot.is_field = is_f;
         slot.is_skipped = true;
         slot.is_direct = sh.slice_type == 1;
+        slot.direct_sub8_mask = if sh.slice_type == 1 { 0x0F } else { 0 };
         slot.qp = cur_qp;
         slot.deblock_idc = sh.deblock_idc;
         slot.alpha_off = sh.alpha_off;
@@ -8599,6 +8610,7 @@ fn decode_slice_cabac(
             if is_b && mb_type == 0 {
                 // B_Direct_16x16
                 buf.mbs[mb_addr].is_direct = true;
+                buf.mbs[mb_addr].direct_sub8_mask = 0x0F;
                 no_sub_lt_8x8 = sps.direct_8x8_inference;
                 for sub8 in 0..4usize {
                     let d4 = buf.derive_b_direct_sub8(
@@ -8639,6 +8651,7 @@ fn decode_slice_cabac(
                     if is_b {
                         if sub_types[s] == 0 {
                             sub_dir[s] = 0;
+                            buf.mbs[mb_addr].direct_sub8_mask |= 1 << s;
                             if !sps.direct_8x8_inference {
                                 no_sub_lt_8x8 = false;
                             }
@@ -9516,6 +9529,7 @@ fn decode_slice_cavlc(
                     if is_b {
                         if sub_types[s] == 0 {
                             sub_dir[s] = 0;
+                            buf.mbs[mb_addr].direct_sub8_mask |= 1 << s;
                             if !sps.direct_8x8_inference {
                                 no_sub_lt_8x8 = false;
                             }
@@ -9820,23 +9834,65 @@ fn decode_slice_cavlc(
 fn build_intra16_pred(
     recon_y: &[u8],
     w: usize,
-    _h: usize,
+    h: usize,
     mbx: usize,
     mby: usize,
     mode: u32,
 ) -> [u8; 256] {
-    intra16_pred_strided(
-        recon_y,
-        0,
-        w,
-        w,
-        mbx * 16,
-        mby * 16,
-        mode,
-        mby > 0,
-        mbx > 0,
-        mbx > 0 && mby > 0,
-    )
+    let bx = mbx * 16;
+    let by = mby * 16;
+    let mut pred = [128u8; 256];
+    match mode {
+        0 => {
+            if mby > 0 {
+                let trow = (by - 1).min(h - 1) * w;
+                for dy in 0..16 {
+                    for dx in 0..16 {
+                        pred[dy * 16 + dx] = recon_y[trow + (bx + dx).min(w - 1)];
+                    }
+                }
+            }
+        }
+        1 => {
+            if mbx > 0 {
+                for dy in 0..16 {
+                    let lv = recon_y[(by + dy).min(h - 1) * w + (bx - 1)];
+                    pred[dy * 16..dy * 16 + 16].fill(lv);
+                }
+            }
+        }
+        3 => {
+            if mbx > 0 && mby > 0 {
+                return build_intra16_plane_pred(recon_y, w, h, mbx, mby);
+            }
+        }
+        _ => {
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            if mby > 0 {
+                let trow = (by - 1).min(h - 1) * w;
+                for dx in 0..16 {
+                    sum += u32::from(recon_y[trow + (bx + dx).min(w - 1)]);
+                }
+                cnt += 16;
+            }
+            if mbx > 0 {
+                for dy in 0..16 {
+                    sum += u32::from(recon_y[(by + dy).min(h - 1) * w + (bx - 1)]);
+                }
+                cnt += 16;
+            }
+            let dc = if cnt == 32 {
+                ((sum + 16) >> 5) as u8
+            } else if cnt == 16 {
+                ((sum + 8) >> 4) as u8
+            } else {
+                128
+            };
+            pred.fill(dc);
+        }
+    }
+    pred
 }
 
 fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
@@ -9885,7 +9941,7 @@ pub struct BaselineH264Decoder {
     prev_poc_lsb: i32,
     prev_frame_num: i32,
     prev_frame_num_offset: i32,
-    pending_field_frame: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, bool)>,
+    pending_field_frame: Option<(i32, bool, Vec<u8>, Vec<u8>, Vec<u8>, bool)>,
 }
 
 impl BaselineH264Decoder {
@@ -10135,12 +10191,46 @@ impl BaselineH264Decoder {
             .collect();
         long_indices.sort_by_key(|&i| self.dpb[i].long_term_idx.unwrap_or(0));
 
+        let interleave_fields = |frames: &[usize]| -> Vec<usize> {
+            let curr_par = usize::from(sh.bottom_field);
+            let opp_par = 1 - curr_par;
+            let has_par = |p: &RefPic, par: usize| {
+                if par == 0 { p.has_top_field } else { p.has_bottom_field }
+            };
+            let same: Vec<usize> = frames
+                .iter()
+                .copied()
+                .filter(|&i| has_par(&self.dpb[i], curr_par))
+                .map(|i| (i << 1) | curr_par)
+                .collect();
+            let opp: Vec<usize> = frames
+                .iter()
+                .copied()
+                .filter(|&i| has_par(&self.dpb[i], opp_par))
+                .map(|i| (i << 1) | opp_par)
+                .collect();
+            let mut out = Vec::with_capacity(same.len() + opp.len());
+            let common = same.len().min(opp.len());
+            for k in 0..common {
+                out.push(same[k]);
+                out.push(opp[k]);
+            }
+            out.extend_from_slice(&same[common..]);
+            out.extend_from_slice(&opp[common..]);
+            out
+        };
+
         let mut l0 = Vec::new();
         let mut l1 = Vec::new();
         if sh.slice_type == 0 {
             short_indices.sort_by(|&a, &b| pic_num_of(&self.dpb[b]).cmp(&pic_num_of(&self.dpb[a])));
-            l0.extend_from_slice(&short_indices);
-            l0.extend_from_slice(&long_indices);
+            if sh.field_pic {
+                l0.extend(interleave_fields(&short_indices));
+                l0.extend(interleave_fields(&long_indices));
+            } else {
+                l0.extend_from_slice(&short_indices);
+                l0.extend_from_slice(&long_indices);
+            }
         } else {
             let mut before: Vec<usize> = short_indices
                 .iter()
@@ -10154,9 +10244,16 @@ impl BaselineH264Decoder {
                 .collect();
             before.sort_by(|&a, &b| self.dpb[b].poc.cmp(&self.dpb[a].poc));
             after.sort_by(|&a, &b| self.dpb[a].poc.cmp(&self.dpb[b].poc));
-            l0.extend_from_slice(&before);
-            l0.extend_from_slice(&after);
-            l0.extend_from_slice(&long_indices);
+            if sh.field_pic {
+                let mut short0 = before;
+                short0.extend_from_slice(&after);
+                l0.extend(interleave_fields(&short0));
+                l0.extend(interleave_fields(&long_indices));
+            } else {
+                l0.extend_from_slice(&before);
+                l0.extend_from_slice(&after);
+                l0.extend_from_slice(&long_indices);
+            }
 
             let mut after1: Vec<usize> = short_indices
                 .iter()
@@ -10170,9 +10267,16 @@ impl BaselineH264Decoder {
                 .collect();
             after1.sort_by(|&a, &b| self.dpb[a].poc.cmp(&self.dpb[b].poc));
             before1.sort_by(|&a, &b| self.dpb[b].poc.cmp(&self.dpb[a].poc));
-            l1.extend_from_slice(&after1);
-            l1.extend_from_slice(&before1);
-            l1.extend_from_slice(&long_indices);
+            if sh.field_pic {
+                let mut short1 = after1;
+                short1.extend_from_slice(&before1);
+                l1.extend(interleave_fields(&short1));
+                l1.extend(interleave_fields(&long_indices));
+            } else {
+                l1.extend_from_slice(&after1);
+                l1.extend_from_slice(&before1);
+                l1.extend_from_slice(&long_indices);
+            }
             if l1.len() > 1 && l1 == l0 {
                 l1.swap(0, 1);
             }
@@ -10185,6 +10289,76 @@ impl BaselineH264Decoder {
             while list.len() < active {
                 let fill = list[0];
                 list.push(fill);
+            }
+            if sh.field_pic {
+                let curr_par = usize::from(sh.bottom_field);
+                let max_pic_num = 2 * max_fn;
+                let curr_pic_num = 2 * sh.frame_num + 1;
+                let mut pred_pn = curr_pic_num;
+                let mut ref_idx = 0usize;
+                let find_short_field = |target: i32| -> Option<usize> {
+                    for (di, p) in self.dpb.iter().enumerate() {
+                        if p.long_term_idx.is_some() {
+                            continue;
+                        }
+                        let fw = pic_num_of(p);
+                        for f_par in 0..2usize {
+                            let present = if f_par == 0 { p.has_top_field } else { p.has_bottom_field };
+                            if !present {
+                                continue;
+                            }
+                            let fpn = 2 * fw + i32::from(f_par == curr_par);
+                            if fpn == target {
+                                return Some((di << 1) | f_par);
+                            }
+                        }
+                    }
+                    None
+                };
+                for &op in ops {
+                    if ref_idx >= active {
+                        break;
+                    }
+                    let found = match op {
+                        RplmOp::SubDiff(d) => {
+                            let pn = (pred_pn - (d as i32)).rem_euclid(max_pic_num);
+                            pred_pn = pn;
+                            let target = if pn > curr_pic_num { pn - max_pic_num } else { pn };
+                            find_short_field(target)
+                        }
+                        RplmOp::AddDiff(d) => {
+                            let pn = (pred_pn + (d as i32)).rem_euclid(max_pic_num);
+                            pred_pn = pn;
+                            let target = if pn > curr_pic_num { pn - max_pic_num } else { pn };
+                            find_short_field(target)
+                        }
+                        RplmOp::LongTerm(lt_field) => {
+                            let lt_idx = lt_field >> 1;
+                            let f_par = if (lt_field & 1) == 0 { curr_par } else { 1 - curr_par };
+                            self.dpb
+                                .iter()
+                                .position(|p| {
+                                    p.long_term_idx == Some(lt_idx)
+                                        && if f_par == 0 { p.has_top_field } else { p.has_bottom_field }
+                                })
+                                .map(|di| (di << 1) | f_par)
+                        }
+                    };
+                    if let Some(entry) = found {
+                        list.insert(ref_idx, entry);
+                        let mut k = ref_idx + 1;
+                        while k < list.len() {
+                            if list[k] == entry {
+                                list.remove(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        ref_idx += 1;
+                    }
+                }
+                list.truncate(active);
+                return;
             }
             let mut pred_pn = sh.frame_num;
             let mut ref_idx = 0usize;
@@ -10250,6 +10424,16 @@ impl BaselineH264Decoder {
             for (i, &nz) in slot.nz_luma.iter().enumerate() {
                 if nz != 0 {
                     nz_mask |= 1 << i;
+                }
+            }
+            if slot.transform_8x8 {
+                for sub8 in 0..4usize {
+                    let sx = (sub8 % 2) * 2;
+                    let sy = (sub8 / 2) * 2;
+                    let quad_mask = (3u16 << (sy * 4 + sx)) | (3u16 << ((sy + 1) * 4 + sx));
+                    if (nz_mask & quad_mask) != 0 {
+                        nz_mask |= quad_mask;
+                    }
                 }
             }
             let mut mv0 = [(0i16, 0i16); 16];
@@ -10368,7 +10552,12 @@ impl BaselineH264Decoder {
                     };
                     let (fx, fy, _) = buf.luma_subblock_origin(mb_addr, bx4, by4);
                     let gx = (fx as usize / 4).min(w4.saturating_sub(1));
-                    let gy = (fy as usize / 4).min(h4.saturating_sub(1));
+                    let gy = if buf.field_pic {
+                        ((fy as usize / 4) * 2 + usize::from(buf.bottom_field))
+                            .min(h4.saturating_sub(1))
+                    } else {
+                        (fy as usize / 4).min(h4.saturating_sub(1))
+                    };
                     grid[gy * w4 + gx] = cs;
                 }
             }
@@ -10411,12 +10600,56 @@ impl BaselineH264Decoder {
                 poc,
                 top_poc,
                 bottom_poc,
+                has_top_field: !sh.field_pic || !sh.bottom_field,
+                has_bottom_field: !sh.field_pic || sh.bottom_field,
                 y,
                 u,
                 v,
                 col_grid,
             });
             return;
+        }
+
+        if sh.field_pic {
+            let coded_w = sps.mb_w * 16;
+            let coded_h = sps.frame_mb_h * 16;
+            let cw = coded_w / 2;
+            let fh = coded_h / 2;
+            let fch = fh / 2;
+            let par = usize::from(sh.bottom_field);
+            if let Some(last) = self.dpb.last_mut() {
+                let complements = last.frame_num == sh.frame_num
+                    && ((sh.bottom_field && !last.has_bottom_field)
+                        || (!sh.bottom_field && !last.has_top_field));
+                if complements && last.y.len() == y.len() {
+                    for r in 0..fh {
+                        let off = (2 * r + par) * coded_w;
+                        last.y[off..off + coded_w].copy_from_slice(&y[off..off + coded_w]);
+                    }
+                    for r in 0..fch {
+                        let off = (2 * r + par) * cw;
+                        last.u[off..off + cw].copy_from_slice(&u[off..off + cw]);
+                        last.v[off..off + cw].copy_from_slice(&v[off..off + cw]);
+                    }
+                    let w4 = sps.mb_w * 4;
+                    let h4 = coded_h / 4;
+                    for gy in 0..h4 {
+                        if (gy & 1) == par && (gy + 1) * w4 <= last.col_grid.len() && (gy + 1) * w4 <= col_grid.len() {
+                            last.col_grid[gy * w4..(gy + 1) * w4]
+                                .copy_from_slice(&col_grid[gy * w4..(gy + 1) * w4]);
+                        }
+                    }
+                    if sh.bottom_field {
+                        last.bottom_poc = bottom_poc;
+                        last.has_bottom_field = true;
+                    } else {
+                        last.top_poc = top_poc;
+                        last.has_top_field = true;
+                    }
+                    last.poc = last.top_poc.min(last.bottom_poc);
+                    return;
+                }
+            }
         }
 
         let mut curr_lt: Option<u32> = None;
@@ -10480,6 +10713,8 @@ impl BaselineH264Decoder {
             poc,
             top_poc,
             bottom_poc,
+            has_top_field: !sh.field_pic || !sh.bottom_field,
+            has_bottom_field: !sh.field_pic || sh.bottom_field,
             y,
             u,
             v,
@@ -10551,6 +10786,9 @@ impl BaselineH264Decoder {
         let mut top_poc = 0i32;
         let mut bottom_poc = 0i32;
         let mut slice_id = 0u32;
+        let mut two_fields_in_sample = false;
+        let mut first_field_poc = 0i32;
+        let mut first_field_idr = false;
 
         for nal in slice_nals {
             let is_idr = (nal[0] & 0x1F) == 5;
@@ -10581,6 +10819,9 @@ impl BaselineH264Decoder {
             });
             if is_new_field {
                 if let (Some(mut b0), Some(sh0)) = (work_buf.take(), last_sh.take()) {
+                    two_fields_in_sample = true;
+                    first_field_poc = curr_poc;
+                    first_field_idr = sh0.is_idr;
                     self.deblock_picture(&mut b0);
                     let cg0 = self.build_col_grid(&b0);
                     let y_copy = b0.y.clone();
@@ -10627,7 +10868,7 @@ impl BaselineH264Decoder {
                     sh.bottom_field,
                 );
                 if sh.field_pic {
-                    if let Some((_, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame {
+                    if let Some((_, _, ref py, ref pu, ref pv, prev_bot)) = self.pending_field_frame {
                         if prev_bot != sh.bottom_field && py.len() == b.y.len() {
                             b.y.copy_from_slice(py);
                             b.u.copy_from_slice(pu);
@@ -10667,20 +10908,43 @@ impl BaselineH264Decoder {
             .ok_or("missing active SPS")?
             .clone();
         self.deblock_picture(&mut buf);
-        if buf.field_pic {
-            self.pending_field_frame = Some((
-                curr_poc,
-                buf.y.clone(),
-                buf.u.clone(),
-                buf.v.clone(),
-                buf.bottom_field,
-            ));
+        let mut out_poc = curr_poc;
+        let mut out_idr = sh.is_idr;
+        if two_fields_in_sample {
+            self.pending_field_frame = None;
+            out_poc = first_field_poc.min(curr_poc);
+            out_idr = first_field_idr || sh.is_idr;
+        } else if buf.field_pic {
+            if let Some((prev_poc, prev_idr, _, _, _, prev_bot)) = self.pending_field_frame {
+                if prev_bot != buf.bottom_field {
+                    self.pending_field_frame = None;
+                    out_poc = prev_poc.min(curr_poc);
+                    out_idr = prev_idr || sh.is_idr;
+                } else {
+                    self.pending_field_frame = Some((
+                        curr_poc,
+                        sh.is_idr,
+                        buf.y.clone(),
+                        buf.u.clone(),
+                        buf.v.clone(),
+                        buf.bottom_field,
+                    ));
+                }
+            } else {
+                self.pending_field_frame = Some((
+                    curr_poc,
+                    sh.is_idr,
+                    buf.y.clone(),
+                    buf.u.clone(),
+                    buf.v.clone(),
+                    buf.bottom_field,
+                ));
+            }
         } else {
             self.pending_field_frame = None;
         }
         let cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
         let col_grid = self.build_col_grid(&buf);
-        let is_idr = sh.is_idr;
         self.store_in_dpb(
             &sh,
             &sps,
@@ -10692,7 +10956,7 @@ impl BaselineH264Decoder {
             buf.v,
             col_grid,
         );
-        Ok((cropped, curr_poc, is_idr))
+        Ok((cropped, out_poc, out_idr))
     }
 
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
@@ -10732,6 +10996,7 @@ impl BaselineH264Decoder {
         let mut out = Vec::new();
         let mut cur_au: Vec<&[u8]> = Vec::new();
         let mut cur_has_vcl = false;
+        let mut held_half_field: Option<(DecodedYuvFrame, i32, bool)> = None;
 
         let flush_gop = |gop: &mut Vec<(i32, usize, DecodedYuvFrame)>, out: &mut Vec<DecodedYuvFrame>| {
             gop.sort_by_key(|(poc, idx, _)| (*poc, *idx));
@@ -10760,11 +11025,22 @@ impl BaselineH264Decoder {
             };
             if starts_new_au {
                 let (frame, poc, is_idr) = self.decode_nal_list(&cur_au)?;
-                if is_idr && !gop.is_empty() {
-                    flush_gop(&mut gop, &mut out);
+                if self.pending_field_frame.is_some() {
+                    if let Some((hf, hpoc, hidr)) = held_half_field.replace((frame, poc, is_idr)) {
+                        if hidr && !gop.is_empty() {
+                            flush_gop(&mut gop, &mut out);
+                        }
+                        let seq = gop.len();
+                        gop.push((hpoc, seq, hf));
+                    }
+                } else {
+                    held_half_field = None;
+                    if is_idr && !gop.is_empty() {
+                        flush_gop(&mut gop, &mut out);
+                    }
+                    let seq = gop.len();
+                    gop.push((poc, seq, frame));
                 }
-                let seq = gop.len();
-                gop.push((poc, seq, frame));
                 cur_au.clear();
                 cur_has_vcl = false;
             }
@@ -10777,11 +11053,29 @@ impl BaselineH264Decoder {
         }
         if cur_has_vcl {
             let (frame, poc, is_idr) = self.decode_nal_list(&cur_au)?;
-            if is_idr && !gop.is_empty() {
+            if self.pending_field_frame.is_some() {
+                if let Some((hf, hpoc, hidr)) = held_half_field.replace((frame, poc, is_idr)) {
+                    if hidr && !gop.is_empty() {
+                        flush_gop(&mut gop, &mut out);
+                    }
+                    let seq = gop.len();
+                    gop.push((hpoc, seq, hf));
+                }
+            } else {
+                held_half_field = None;
+                if is_idr && !gop.is_empty() {
+                    flush_gop(&mut gop, &mut out);
+                }
+                let seq = gop.len();
+                gop.push((poc, seq, frame));
+            }
+        }
+        if let Some((hf, hpoc, hidr)) = held_half_field.take() {
+            if hidr && !gop.is_empty() {
                 flush_gop(&mut gop, &mut out);
             }
             let seq = gop.len();
-            gop.push((poc, seq, frame));
+            gop.push((hpoc, seq, hf));
         }
         flush_gop(&mut gop, &mut out);
         Ok(out)
