@@ -1386,3 +1386,495 @@ fn settings_describe_lists_the_delivery_and_budget_controls() {
     let budget = find("memory_budget");
     assert_eq!(budget["value"], json!("{}"));
 }
+
+#[test]
+fn yolo_cli_flags_runtime_caps_and_standard_restore() {
+    let scratch = Scratch::new("yolo-cli-runtime");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1)
+        .max(1);
+
+    // 1. CLI flags: --memory-budget-mode yolo, --memory-budget-mode=yolo, and --yolo shorthand.
+    for args in [
+        vec!["--memory-budget-mode", "yolo", "--memory-budget-status"],
+        vec!["--memory-budget-mode=yolo", "--memory-budget-status"],
+        vec!["--yolo", "--memory-budget-status"],
+        vec!["--memory-budget-status", "--yolo"],
+    ] {
+        let status = cli_ok(&data, &args, &[]);
+        assert_eq!(status["mode"], json!("YOLO"), "{args:?}");
+        assert_eq!(status["system_ceiling"], json!(u64::MAX), "{args:?}");
+        assert_eq!(status["accelerator_ceiling"], json!(u64::MAX), "{args:?}");
+        assert_eq!(status["combined_ceiling"], json!(u64::MAX), "{args:?}");
+        assert_eq!(status["effective_reserve_bytes"], json!(0), "{args:?}");
+        assert_eq!(status["runtime"]["software_caps_lifted"], json!(true), "{args:?}");
+        assert_eq!(status["runtime"]["queue_memory_capped"], json!(false), "{args:?}");
+        assert_eq!(status["runtime"]["accelerators_uncapped"], json!(true), "{args:?}");
+        assert_eq!(status["runtime"]["replay_ring_bytes"], json!(u64::MAX), "{args:?}");
+        assert_eq!(status["runtime"]["io_chunk_bytes"], json!(16u64 << 20), "{args:?}");
+        assert_eq!(status["runtime"]["io_sync_each_chunk"], json!(false), "{args:?}");
+        assert_eq!(status["runtime"]["parallel_encodes"], json!(host_cores), "{args:?}");
+    }
+
+    // Strict CLI flag refusals: unknown mode, missing value, duplicates, and conflicts.
+    for bad_args in [
+        vec!["--memory-budget-mode", "warp", "--memory-budget-status"],
+        vec!["--memory-budget-mode=turbo", "--memory-budget-status"],
+        vec!["--memory-budget-mode", "--memory-budget-status"],
+        vec!["--yolo", "--yolo", "--memory-budget-status"],
+        vec!["--memory-budget-mode", "standard", "--yolo", "--memory-budget-status"],
+    ] {
+        let err = cli_fails(&data, &bad_args, &[]);
+        assert!(!err.is_empty(), "expected error for {bad_args:?}");
+    }
+
+    // Real MPEG-2 source clip, PPM frame, and 2.3 MiB delivery payload.
+    let clip = scratch.path().join("source.m2v");
+    fs::write(
+        &clip,
+        mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 32,
+            aspect: mpeg2::VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        }),
+    )
+    .unwrap();
+    let ppm = scratch.path().join("frame.ppm");
+    fs::write(
+        &ppm,
+        b"P6\n2 2\n255\n\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0",
+    )
+    .unwrap();
+
+    // 2. Save tight software caps: 1-byte memory ceiling + render.workers=1.
+    settings_set(&data, "memory_budget.ceiling_bytes=1");
+    settings_set(&data, "render.workers=1");
+
+    // Standard refuses pipeline and accel-bench under the 1-byte cap, and caps render_queue to 1 worker.
+    let blocked_mp4 = scratch.path().join("blocked.mp4");
+    let err = cli_fails(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            blocked_mp4.to_str().unwrap(),
+            "living-room-1080p",
+            "--cpu",
+        ],
+        &[],
+    );
+    assert!(err.contains("budget allows 1"), "{err}");
+    assert!(!blocked_mp4.exists());
+
+    let bench_blocked = scratch.path().join("bench-blocked");
+    let err = cli_fails(
+        &data,
+        &[
+            "--accel-bench",
+            ppm.to_str().unwrap(),
+            "--out",
+            bench_blocked.to_str().unwrap(),
+            "--scale",
+            "2",
+        ],
+        &[],
+    );
+    assert!(err.contains("1 allowed"), "{err}");
+
+    let std_queue = cli_ok(&data, &["--batch-queue-status"], &[]);
+    assert_eq!(std_queue["budget"]["ceiling_bytes"], json!(1));
+
+    let std_render_out = scratch.path().join("render-std.mp4");
+    let std_render = cli_ok(
+        &data,
+        &[
+            "--render-queue",
+            "render",
+            &json!({
+                "source": clip.display().to_string(),
+                "output": std_render_out.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(std_render["workers"], json!(1));
+    assert!(std_render_out.is_file());
+
+    // 3. YOLO lifts EVERY cap on real runs: pipeline, accel-bench, batch-queue, render-queue, and delivery I/O.
+    let yolo_mp4 = scratch.path().join("yolo.mp4");
+    let yolo_pipe = cli_ok(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            yolo_mp4.to_str().unwrap(),
+            "living-room-1080p",
+            "--cpu",
+            "--yolo",
+        ],
+        &[],
+    );
+    assert!(yolo_mp4.is_file());
+    assert_eq!(yolo_pipe["ceiling_system"], json!(u64::MAX));
+
+    // Conflicting --standard and --yolo on --pipeline must fail cleanly.
+    let conflict_mp4 = scratch.path().join("conflict.mp4");
+    let conflict_err = cli_fails(
+        &data,
+        &[
+            "--pipeline",
+            clip.to_str().unwrap(),
+            conflict_mp4.to_str().unwrap(),
+            "living-room-1080p",
+            "--standard",
+            "--yolo",
+        ],
+        &[],
+    );
+    assert!(conflict_err.contains("Conflicting"), "{conflict_err}");
+
+    let bench_yolo = scratch.path().join("bench-yolo");
+    let bench_ok = cli_ok(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "yolo",
+            "--accel-bench",
+            ppm.to_str().unwrap(),
+            "--out",
+            bench_yolo.to_str().unwrap(),
+            "--scale",
+            "2",
+        ],
+        &[],
+    );
+    assert!(Path::new(bench_ok["output"].as_str().unwrap()).is_file());
+
+    let yolo_queue = cli_ok(&data, &["--yolo", "--batch-queue-status"], &[]);
+    assert_eq!(yolo_queue["budget"]["ceiling_bytes"], json!(u64::MAX));
+
+    let yolo_render_out = scratch.path().join("render-yolo.mp4");
+    let yolo_render = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--render-queue",
+            "render",
+            &json!({
+                "source": clip.display().to_string(),
+                "output": yolo_render_out.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(yolo_render["workers"], json!(host_cores));
+    assert!(yolo_render_out.is_file());
+
+    // Delivery I/O: 2.3 MiB file splits into 3x 1 MiB chunks in Standard, 1x 16 MiB chunk in YOLO.
+    let dest = scratch.path().join("delivery-dest");
+    fs::create_dir_all(&dest).unwrap();
+    let payload = source_bytes(2_300_000);
+    let payload_path = scratch.path().join("payload.bin");
+    fs::write(&payload_path, &payload).unwrap();
+    let digest = sha256_hex(&payload);
+
+    let std_delivery = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            payload_path.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "std-payload.bin",
+        ],
+        &[],
+    );
+    assert_eq!(std_delivery["verified"], json!(true));
+    assert_eq!(std_delivery["digest"], json!(digest));
+    assert_eq!(std_delivery["chunks"], json!(3));
+
+    let yolo_delivery = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--deliver-network",
+            payload_path.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "yolo-payload.bin",
+        ],
+        &[],
+    );
+    assert_eq!(yolo_delivery["verified"], json!(true));
+    assert_eq!(yolo_delivery["digest"], json!(digest));
+    assert_eq!(yolo_delivery["chunks"], json!(1));
+    assert_eq!(fs::read(dest.join("yolo-payload.bin")).unwrap(), payload);
+
+    // 4. Persisting YOLO via --settings-set and switching back to Standard restores the 50% budget.
+    settings_set(&data, "memory_budget.ceiling_bytes=0");
+    let saved_yolo = settings_set(&data, "memory_budget.mode=yolo");
+    assert_eq!(saved_yolo["value"], json!("yolo"));
+    let yolo_status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(yolo_status["mode"], json!("YOLO"));
+    assert_eq!(yolo_status["system_ceiling"], json!(u64::MAX));
+
+    settings_set(&data, "memory_budget.mode=standard");
+    let restored_status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(restored_status["mode"], json!("Standard"));
+    assert_eq!(restored_status["runtime"]["software_caps_lifted"], json!(false));
+    assert_eq!(restored_status["runtime"]["io_chunk_bytes"], json!(1u64 << 20));
+    assert_eq!(restored_status["runtime"]["parallel_encodes"], json!(2));
+    #[cfg(target_os = "linux")]
+    {
+        let (mem_total, _) = host_meminfo_bytes();
+        assert_eq!(restored_status["system_ceiling"], json!(mem_total / 2));
+    }
+}
+
+#[test]
+fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
+    let scratch = Scratch::new("yolo-serve-rpc");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let wav = scratch.path().join("tone.wav");
+    write_test_wave(&wav);
+
+    let server = Server::start(&data);
+    server.handshake();
+
+    // 1. MCP settings_set -> "yolo" updates settings_get, dotted settings.get,
+    //    memory_budget, studio_status, AND fresh CLI --memory-budget-status with zero split-brain.
+    let set_mcp = server.call(
+        "settings_set",
+        json!({ "key": "memory_budget.mode", "value": "yolo" }),
+    );
+    assert_eq!(set_mcp["value"], json!("yolo"));
+
+    let get_mcp = server.call("settings_get", json!({ "key": "memory_budget.mode" }));
+    assert_eq!(get_mcp["value"], json!("yolo"));
+
+    let get_dotted = server.rpc("settings.get", json!({ "key": "memory_budget.mode" }));
+    assert_eq!(get_dotted["value"], json!("yolo"));
+
+    let budget_status = server.call("memory_budget", json!({ "action": "status" }));
+    assert_eq!(budget_status["mode"], json!("YOLO"));
+    assert_eq!(budget_status["system_ceiling"], json!(u64::MAX));
+    assert_eq!(budget_status["accelerator_ceiling"], json!(u64::MAX));
+    assert_eq!(budget_status["runtime"]["software_caps_lifted"], json!(true));
+
+    let studio_yolo = server.call("studio_status", json!({}));
+    assert_eq!(studio_yolo["replay"]["resource_mode"], json!("YOLO"));
+    assert_eq!(studio_yolo["replay"]["budget_bytes"], json!(u64::MAX));
+
+    let cli_status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(cli_status["mode"], json!("YOLO"));
+    assert_eq!(cli_status["system_ceiling"], json!(u64::MAX));
+
+    // Oversized module loads cleanly in YOLO (exceeding host RAM & VRAM) with zero eviction.
+    let loaded = server.call(
+        "memory_budget",
+        json!({
+            "action": "load",
+            "name": "yolo-giant",
+            "system_bytes": 512u64 << 30,
+            "accelerator_bytes": 64u64 << 30,
+        }),
+    );
+    assert_eq!(loaded["name"], json!("yolo-giant"));
+    assert_eq!(loaded["evicted"], json!([]));
+    assert_eq!(loaded["resident_system"], json!(512u64 << 30));
+
+    // 2. Dotted settings.set -> "standard" immediately restores Standard (50% ceiling,
+    //    256 MiB replay ring) across every surface and evicts the oversized module.
+    let set_dotted = server.rpc(
+        "settings.set",
+        json!({ "key": "memory_budget.mode", "value": "standard" }),
+    );
+    assert_eq!(set_dotted["value"], json!("standard"));
+
+    assert_eq!(
+        server.call("settings_get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("standard")
+    );
+    assert_eq!(
+        server.rpc("settings.get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("standard")
+    );
+    let back_status = server.call("memory_budget", json!({ "action": "status" }));
+    assert_eq!(back_status["mode"], json!("Standard"));
+    assert_eq!(back_status["modules"], json!([]));
+    #[cfg(target_os = "linux")]
+    {
+        let (mem_total, _) = host_meminfo_bytes();
+        assert_eq!(back_status["system_ceiling"], json!(mem_total / 2));
+    }
+    let studio_std = server.call("studio_status", json!({}));
+    assert_eq!(studio_std["replay"]["resource_mode"], json!("Standard"));
+    assert_eq!(studio_std["replay"]["budget_bytes"], json!(256u64 << 20));
+    assert_eq!(
+        cli_ok(&data, &["--memory-budget-status"], &[])["mode"],
+        json!("Standard")
+    );
+
+    // 3. memory_budget configure -> "yolo" ALSO persists to studio.json (zero split-brain!).
+    let configured = server.call(
+        "memory_budget",
+        json!({ "action": "configure", "mode": "yolo" }),
+    );
+    assert_eq!(configured["mode"], json!("YOLO"));
+    assert_eq!(configured["ceiling_system"], json!(u64::MAX));
+    assert_eq!(
+        server.call("settings_get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("yolo")
+    );
+    assert_eq!(
+        server.rpc("settings.get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("yolo")
+    );
+    assert_eq!(
+        server.call("studio_status", json!({}))["replay"]["resource_mode"],
+        json!("YOLO")
+    );
+    assert_eq!(
+        cli_ok(&data, &["--memory-budget-status"], &[])["mode"],
+        json!("YOLO")
+    );
+
+    // 4. replay_save with resource_mode: "yolo" lifts even a 1-byte saved ceiling.
+    server.call(
+        "memory_budget",
+        json!({ "action": "configure", "mode": "standard", "ceiling_bytes": 1 }),
+    );
+    let blocked_replay = server.fails(
+        "replay_save",
+        json!({
+            "duration_seconds": 1,
+            "name": "std-blocked-clip",
+            "source_wav": wav.display().to_string(),
+        }),
+    );
+    assert!(blocked_replay.contains("1 allowed"), "{blocked_replay}");
+
+    let yolo_clip = server.call(
+        "replay_save",
+        json!({
+            "duration_seconds": 1,
+            "name": "yolo-clip",
+            "source_wav": wav.display().to_string(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert!(Path::new(yolo_clip["saved"].as_str().unwrap()).is_file());
+    assert_eq!(
+        server.call("studio_status", json!({}))["replay"]["resource_mode"],
+        json!("YOLO")
+    );
+
+    // 5. Strict validation over --serve: reject unknown modes, wrong JSON types, unknown fields.
+    for bad_args in [
+        json!({ "key": "memory_budget.mode", "value": "turbo" }),
+        json!({ "key": "memory_budget.mode", "value": 123 }),
+        json!({ "key": "memory_budget.mode", "value": true }),
+        json!({ "key": "memory_budget.mode", "value": "yolo", "extra": 1 }),
+    ] {
+        let _ = server.fails("settings_set", bad_args.clone());
+        let (http, resp) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "settings.set",
+            "params": bad_args,
+        }));
+        assert_eq!(http, 200);
+        assert!(resp.get("error").is_some(), "settings.set must reject {resp}");
+    }
+    let (_, bad_get) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "settings.get",
+        "params": { "key": "memory_budget.mode", "bogus": 1 },
+    }));
+    assert!(bad_get.get("error").is_some(), "settings.get must reject unknown fields: {bad_get}");
+
+    for bad_budget in [
+        json!({ "action": "configure", "mode": "warp" }),
+        json!({ "action": "configure", "mode": 123 }),
+        json!({ "action": "configure", "mode": true }),
+        json!({ "action": "policy", "mode": 42 }),
+        json!({ "action": "configure", "mode": "yolo", "bogus": 1 }),
+    ] {
+        let _ = server.fails("memory_budget", bad_budget);
+    }
+
+    drop(server);
+
+    // 6. Launch --serve with --yolo CLI flag: starts in YOLO across all endpoints,
+    //    and dotted settings.set -> "standard" supersedes it with zero split-brain.
+    let cli_data = scratch.path().join("serve-cli-yolo-data");
+    fs::create_dir_all(&cli_data).unwrap();
+    seed_settings(&cli_data, None);
+    let port = free_port();
+    let mut child = command(&cli_data, &["--yolo", "--serve", &port.to_string()], &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("server starts with --yolo");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.trim().starts_with("http://127.0.0.1:"), "{line}");
+    let key = fs::read_to_string(cli_data.join("harness-v2.key")).unwrap();
+    let yolo_server = Server {
+        port,
+        key: key.trim().to_string(),
+        child,
+    };
+    yolo_server.handshake();
+    assert_eq!(
+        yolo_server.call("memory_budget", json!({ "action": "status" }))["mode"],
+        json!("YOLO")
+    );
+    assert_eq!(
+        yolo_server.call("settings_get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("yolo")
+    );
+    assert_eq!(
+        yolo_server.rpc("settings.get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("yolo")
+    );
+    yolo_server.rpc(
+        "settings.set",
+        json!({ "key": "memory_budget.mode", "value": "standard" }),
+    );
+    assert_eq!(
+        yolo_server.call("memory_budget", json!({ "action": "status" }))["mode"],
+        json!("Standard")
+    );
+    assert_eq!(
+        yolo_server.rpc("settings.get", json!({ "key": "memory_budget.mode" }))["value"],
+        json!("standard")
+    );
+
+    // 7. Verify both .dzv3 widget declarations include yolo and self-verify content_digest.
+    for rel in [
+        "design/widgets/widget.disc-library.operations.dzv3",
+        "design/widgets/widget.disc-library.memory-budget.dzv3",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let raw = fs::read_to_string(&path).expect("read dzv3");
+        assert!(raw.contains("yolo"), "{rel} must declare yolo");
+        let doc: Value = serde_json::from_str(&raw).expect("parse dzv3");
+        let declared = doc["content_digest"].as_str().expect("content_digest");
+        let mut body = doc.clone();
+        body.as_object_mut().unwrap().remove("content_digest");
+        let canonical = serde_json::to_string(&body).unwrap();
+        let computed = format!("sha256:{}", sha256_hex(canonical.as_bytes()));
+        assert_eq!(declared, computed, "{rel} content_digest mismatch");
+    }
+}

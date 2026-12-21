@@ -2493,11 +2493,26 @@ impl SettingsRegistry {
         document: &Value,
         compute_devices: Option<Vec<ComputeDevice>>,
     ) -> Result<Self, RegistryError> {
+        const ALLOWED_TOP_LEVEL: &[&str] = &[
+            "mode",
+            "capture_mode",
+            "adv.capture_mode",
+            "profile",
+            "overrides",
+            "proposals",
+        ];
         let object = document
             .as_object()
             .ok_or_else(|| RegistryError::Malformed {
                 reason: "the document is not an object".to_owned(),
             })?;
+        for key in object.keys() {
+            if !ALLOWED_TOP_LEVEL.contains(&key.as_str()) {
+                return Err(RegistryError::Malformed {
+                    reason: format!("unknown settings document field {key:?}"),
+                });
+            }
+        }
         let mut registry = SettingsRegistry::new();
         if let Some(devices) = compute_devices {
             registry.set_compute_devices(devices);
@@ -2765,8 +2780,33 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
         Ok(value) => value,
         Err(e) => return rpc_error(&format!("the request is not a settings request: {e}")),
     };
-    let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(object) = parsed.as_object() else {
+        return rpc_error("the settings request must be a JSON object");
+    };
+    let Some(method) = object.get("method").and_then(|v| v.as_str()) else {
+        return rpc_error("the settings request must name a method");
+    };
+    let allowed_fields: &[&str] = match method {
+        "settings.describe" | "settings.audit" => &["method"],
+        "settings.get" | "settings.accept" => &["method", "key"],
+        "settings.set" | "settings.propose" => &["method", "key", "value"],
+        other => {
+            return rpc_error(&format!("the settings request does not know {other:?}"));
+        }
+    };
+    for field in object.keys() {
+        if !allowed_fields.contains(&field.as_str()) {
+            return rpc_error(&format!("unknown settings request field {field:?}"));
+        }
+    }
+    let require_key = || -> Result<&str, String> {
+        match object.get("key") {
+            Some(Value::String(text)) if !text.is_empty() => Ok(text.as_str()),
+            Some(Value::String(_)) => Err("the settings request key cannot be empty".to_owned()),
+            Some(_) => Err("the settings request key must be text".to_owned()),
+            None => Err("the settings request needs a key".to_owned()),
+        }
+    };
 
     let result: Result<Value, String> = match method {
         "settings.describe" => Ok(json!(registry
@@ -2774,16 +2814,19 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             .iter()
             .map(view_to_json)
             .collect::<Vec<_>>())),
-        "settings.get" => registry
-            .view(key)
-            .map(|view| view_to_json(&view))
-            .map_err(|e| e.to_string()),
+        "settings.get" => require_key().and_then(|key| {
+            registry
+                .view(key)
+                .map(|view| view_to_json(&view))
+                .map_err(|e| e.to_string())
+        }),
         "settings.set" => (|| -> Result<Value, String> {
+            let key = require_key()?;
             let kind = registry
                 .descriptor(key)
                 .map(|d| d.kind)
                 .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
-            let value = parsed
+            let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
             let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
@@ -2796,11 +2839,12 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
                 .map_err(|e| e.to_string())
         })(),
         "settings.propose" => (|| -> Result<Value, String> {
+            let key = require_key()?;
             let kind = registry
                 .descriptor(key)
                 .map(|d| d.kind)
                 .ok_or_else(|| RegistryError::UnknownKey { key: key.to_owned() }.to_string())?;
-            let value = parsed
+            let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
             let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
@@ -2809,16 +2853,18 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
                 .map_err(|e| e.to_string())?;
             Ok(json!(key))
         })(),
-        "settings.accept" => registry
-            .accept_ai_proposal(key)
-            .map(|_| json!(key))
-            .map_err(|e| e.to_string()),
+        "settings.accept" => require_key().and_then(|key| {
+            registry
+                .accept_ai_proposal(key)
+                .map(|_| json!(key))
+                .map_err(|e| e.to_string())
+        }),
         "settings.audit" => Ok(json!(registry
             .audit()
             .iter()
             .map(|f| json!({"key": f.key, "reason": f.reason}))
             .collect::<Vec<_>>())),
-        other => Err(format!("the settings request does not know {other:?}")),
+        _ => unreachable!(),
     };
 
     match result {
@@ -3099,7 +3145,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Text,
         Unit::Choice,
         SettingValue::Text("standard".into()),
-        Rule::Choice(&["standard", "performance"]),
+        Rule::Choice(&["standard", "performance", "yolo"]),
         BOTH_MODES,
         1,
     ));
@@ -3773,6 +3819,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("enc.")
         || key.starts_with("render.")
         || key.starts_with("daemon.")
+        || key.starts_with("memory_budget.")
+        || key.starts_with("network_delivery.")
     {
         "disc_tape_compute"
     } else {

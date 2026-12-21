@@ -859,7 +859,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -2349,7 +2349,7 @@ mod ui_tests {
         );
     }
 
-    fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
+    pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
         assert!(!app.hits.is_empty(), "{context}: no hit targets rendered");
         for (i, a) in app.hits.iter().enumerate() {
             assert!(

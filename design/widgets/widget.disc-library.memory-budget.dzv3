@@ -2,6 +2,7 @@
   "acceptance_scenarios": [
     "widget.disc-library.memory-budget.standard_default",
     "widget.disc-library.memory-budget.performance_selection",
+    "widget.disc-library.memory-budget.yolo_selection",
     "widget.disc-library.memory-budget.gauge_tracks_residency",
     "widget.disc-library.memory-budget.unmeasured_capacity_is_honest",
     "widget.disc-library.memory-budget.over_budget_reports_binding",
@@ -124,7 +125,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:19b65c83fa02db47f8d3a55a87a6e1151b45f84aa07e5440fe210bbce67ea0de",
+  "content_digest": "sha256:34f25ec821d17e56af1a1517e1e13e3998e8d47961ba7337880ab2c562d2d886",
   "data_contracts": [
     "memory.budget.residency"
   ],
@@ -292,6 +293,44 @@
                 "stable_id": "5fc53344-eca4-568c-aa13-041ab6baf01d",
                 "type": "component.v3.layout.group",
                 "widget_class": "group"
+              },
+              {
+                "children": [],
+                "id": "widget.disc-library.memory-budget.content.memory_mode.yolo",
+                "layout": {
+                  "container_queries": "required",
+                  "minimum_height_dip": 34,
+                  "minimum_width_dip": 120,
+                  "order": 2,
+                  "overflow": "clip",
+                  "placement": "fill",
+                  "slot": "content",
+                  "translation_expansion_percent": 100
+                },
+                "properties": {
+                  "control": "segmented_option",
+                  "default": false,
+                  "enabled": true,
+                  "label": "YOLO",
+                  "option": "yolo",
+                  "title": "YOLO",
+                  "visible": true
+                },
+                "semantics": {
+                  "chart_or_scene_alternative": "not_applicable",
+                  "description": "YOLO resource budget: lifts software memory, thread, queue, replay-ring, and I/O caps while preserving clean cancellation and truthful allocation-failure recovery.",
+                  "focusable": true,
+                  "keyboard_operation": "complete",
+                  "name": "YOLO",
+                  "non_drag_alternative": "required",
+                  "protected": false,
+                  "role": "button",
+                  "status_announcements": "required"
+                },
+                "slot": "content",
+                "stable_id": "1de83612-ecf7-5a30-800c-2f8ac2d3ca7e",
+                "type": "component.v3.layout.group",
+                "widget_class": "group"
               }
             ],
             "id": "widget.disc-library.memory-budget.content.memory_mode",
@@ -311,7 +350,8 @@
               "enabled": true,
               "options": [
                 "standard",
-                "performance"
+                "performance",
+                "yolo"
               ],
               "title": "Memory Mode",
               "visible": true
@@ -628,7 +668,8 @@
           "label": "Select Memory Mode",
           "parameters": [
             "standard",
-            "performance"
+            "performance",
+            "yolo"
           ]
         },
         "semantics": {

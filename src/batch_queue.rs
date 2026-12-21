@@ -379,7 +379,7 @@ impl Item {
             "note": self.note,
             "progress": self.progress as f64,
             "resident_bytes": self.resident_bytes,
-            "resource_mode": self.resource_mode.map(|m| m.label().to_ascii_lowercase()),
+            "resource_mode": self.resource_mode.map(ResourceMode::key),
             "work_bytes": self.work_bytes,
             "enqueued_ms": self.enqueued_ms,
             "active_since_ms": self.active_since_ms,
@@ -1067,8 +1067,8 @@ impl BatchQueue {
         self.checkpoint()
     }
 
-    /// Select an R16 resource mode (`Standard` 50% or `Performance`) for one
-    /// batch job, or `None` to inherit the queue's active budget mode.
+    /// Select an R16 resource mode (`Standard`, `Performance`, or `Yolo`) for
+    /// one batch job, or `None` to inherit the queue's active budget mode.
     pub fn set_resource_mode(&mut self, id: &str, mode: Option<ResourceMode>) -> R<()> {
         let item = self
             .items
@@ -1168,14 +1168,17 @@ impl BatchQueue {
     }
 
     fn sync_ledger_mode(&mut self) {
-        let any_perf_running = self.items.values().any(|item| {
-            item.phase == Phase::Running
-                && item.resource_mode.unwrap_or(self.base_mode) == ResourceMode::Performance
-        });
-        let target = if any_perf_running {
-            ResourceMode::Performance
-        } else {
+        let target = self
+            .items
+            .values()
+            .filter(|item| item.phase == Phase::Running)
+            .map(|item| item.resource_mode.unwrap_or(self.base_mode))
+            .max_by_key(|mode| mode.rank())
+            .unwrap_or(self.base_mode);
+        let target = if self.base_mode.rank() > target.rank() {
             self.base_mode
+        } else {
+            target
         };
         if self.ledger.policy().mode != target {
             self.ledger.set_mode(target);
@@ -1255,9 +1258,8 @@ impl BatchQueue {
             ));
         }
         let previous_mode = self.ledger.policy().mode;
-        if item_policy.mode == ResourceMode::Performance && previous_mode != ResourceMode::Performance
-        {
-            self.ledger.set_mode(ResourceMode::Performance);
+        if item_policy.mode.rank() > previous_mode.rank() {
+            self.ledger.set_mode(item_policy.mode);
         }
         if let Err(e) = self.ledger.load(&ledger_name(id), requested, 0) {
             if self.ledger.policy().mode != previous_mode {
@@ -2307,5 +2309,62 @@ mod tests {
             .unwrap();
         assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Standard);
         assert!(matches!(reloaded.next(at(3_100)), Dispatch::Ready(_)));
+    }
+
+    #[test]
+    fn yolo_mode_lifts_dispatch_budget_cap_and_persists_per_job_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("batch-queue-yolo-mode");
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let gib = 1u64 << 30;
+        // Save a tight 1 KiB ceiling in Standard mode: a 64 GiB item is blocked.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"memory_budget.mode":"standard","memory_budget.ceiling_bytes":1024}}"#,
+        )
+        .unwrap();
+        let (_scratch, path) = fresh_unlocked("yolo-queue");
+        let mut queue = BatchQueue::open(&path).unwrap();
+        queue.set_capacity(MemoryCapacity::new(32 * gib, 20 * gib, 0, 0, false));
+        let giant = queue.enqueue("Giant", Origin::file("/media/giant.mkv")).unwrap();
+        queue.set_resident_bytes(&giant.id, 64 * gib).unwrap();
+        assert!(matches!(queue.next(at(1_000)), Dispatch::Blocked(_)));
+
+        // Per-job YOLO mode persists across checkpoint reload and lifts the cap.
+        queue
+            .set_resource_mode(&giant.id, Some(ResourceMode::Yolo))
+            .unwrap();
+        let mut reloaded = BatchQueue::open(&path).unwrap();
+        reloaded.set_capacity(MemoryCapacity::new(32 * gib, 20 * gib, 0, 0, false));
+        assert_eq!(
+            reloaded.get(&giant.id).unwrap().resource_mode,
+            Some(ResourceMode::Yolo)
+        );
+        assert!(matches!(reloaded.next(at(1_000)), Dispatch::Ready(_)));
+        reloaded.start(&giant.id, at(1_000)).unwrap();
+        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Yolo);
+        assert_eq!(
+            reloaded.budget_state().ceiling_bytes,
+            crate::memory_budget::UNBOUNDED_CEILING
+        );
+        reloaded.finish(&giant.id, Outcome::done(), at(2_000)).unwrap();
+        assert_eq!(reloaded.ledger().policy().mode, ResourceMode::Standard);
+
+        // Queue-wide YOLO mode lifts dispatch caps for every item; switching
+        // back to Standard restores the configured/50% ceiling.
+        reloaded.set_mode(ResourceMode::Yolo);
+        let second = reloaded.enqueue("Second", Origin::file("/media/second.mkv")).unwrap();
+        reloaded.set_resident_bytes(&second.id, 128 * gib).unwrap();
+        assert!(matches!(reloaded.next(at(3_000)), Dispatch::Ready(_)));
+        reloaded.set_mode(ResourceMode::Standard);
+        assert!(matches!(reloaded.next(at(3_000)), Dispatch::Blocked(_)));
     }
 }

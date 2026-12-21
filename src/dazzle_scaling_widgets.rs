@@ -2079,10 +2079,11 @@ mod tests {
     fn focus_order_covers_every_focusable_control() {
         let memory = memory_widget();
         let ids = focusable_control_ids(&memory);
-        assert_eq!(ids.len(), 6, "{ids:?}");
+        assert_eq!(ids.len(), 7, "{ids:?}");
         assert!(ids.iter().any(|id| id.ends_with("memory_mode")));
         assert!(ids.iter().any(|id| id.ends_with("standard")));
         assert!(ids.iter().any(|id| id.ends_with("performance")));
+        assert!(ids.iter().any(|id| id.ends_with("yolo")));
         assert!(ids.iter().any(|id| id.ends_with("select_memory_mode")));
         assert!(ids.iter().any(|id| id.ends_with("load_module")));
         assert!(ids.iter().any(|id| id.ends_with("release_module")));
@@ -2093,25 +2094,25 @@ mod tests {
         // Traversal is total: every press has a defined outcome, focus wraps,
         // Home and End jump, and a disabled control is never landed on.
         let mut navigator = focus_order(&memory);
-        assert_eq!(navigator.count(), 6);
+        assert_eq!(navigator.count(), 7);
         assert!(navigator.has_focusable());
         assert_eq!(navigator.focused(), Some(0));
         assert!(matches!(
             navigator.press(NavKey::Tab),
             NavOutcome::Focused(1)
         ));
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert!(matches!(navigator.press(NavKey::Tab), NavOutcome::Focused(_)));
         }
-        // Five presses have landed on the last control; one more wraps to the first.
-        assert!(matches!(navigator.focused(), Some(5)));
+        // Six presses have landed on the last control; one more wraps to the first.
+        assert!(matches!(navigator.focused(), Some(6)));
         assert!(matches!(
             navigator.press(NavKey::Tab),
             NavOutcome::Focused(0)
         ));
         assert!(matches!(
             navigator.press(NavKey::ShiftTab),
-            NavOutcome::Focused(5)
+            NavOutcome::Focused(6)
         ));
         assert!(matches!(
             navigator.press(NavKey::Home),
@@ -2119,16 +2120,16 @@ mod tests {
         ));
         assert!(matches!(
             navigator.press(NavKey::End),
-            NavOutcome::Focused(5)
+            NavOutcome::Focused(6)
         ));
         assert!(matches!(
             navigator.press(NavKey::Enter),
-            NavOutcome::Activated(5)
+            NavOutcome::Activated(6)
         ));
         assert!(matches!(navigator.press(NavKey::Escape), NavOutcome::Dismissed));
         // Disabling the focused control moves focus to a live control.
-        navigator.set_enabled(5, false);
-        assert_ne!(navigator.focused(), Some(5));
+        navigator.set_enabled(6, false);
+        assert_ne!(navigator.focused(), Some(6));
         assert!(navigator.has_focusable());
         // An all-disabled order defines every outcome.
         let mut none = focus_order(&memory);
@@ -2164,8 +2165,37 @@ mod tests {
         assert_eq!(ResourceMode::parse("standard"), Some(ResourceMode::Standard));
         assert_eq!(ResourceMode::parse("Performance"), Some(ResourceMode::Performance));
         assert_eq!(ResourceMode::parse(" performance "), Some(ResourceMode::Performance));
+        assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
+        assert_eq!(ResourceMode::parse(" YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse("turbo"), None);
         let _ = ledger.set_mode(ResourceMode::Standard);
+    }
+
+    #[test]
+    fn yolo_selection_lifts_all_ceilings_and_standard_restores_half() {
+        let mut ledger = test_ledger();
+        let view = select_memory_mode(&mut ledger, ResourceMode::Yolo);
+        assert_eq!(view.mode, ResourceMode::Yolo);
+        assert_eq!(view.mode_label, "YOLO");
+        assert_eq!(view.system_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.accelerator_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.combined_ceiling, UNBOUNDED_CEILING);
+        assert_eq!(view.system_percent, None);
+        assert_eq!(view.accelerator_percent, None);
+        assert!(view.evicted.is_empty());
+        // Oversized module loads cleanly in YOLO without eviction or budget refusal.
+        let attempt = load_module(&mut ledger, "max-work", 28 * GIB, 12 * GIB);
+        assert!(attempt.ok);
+        assert!(attempt.failure.is_none());
+        assert_eq!(attempt.view.resident_system, 28 * GIB);
+        assert_eq!(attempt.view.resident_accelerator, 12 * GIB);
+        // Switching back to Standard immediately enforces the 50% ceiling and evicts.
+        let back = select_memory_mode(&mut ledger, ResourceMode::Standard);
+        assert_eq!(back.mode, ResourceMode::Standard);
+        assert_eq!(back.system_ceiling, 16 * GIB);
+        assert_eq!(back.accelerator_ceiling, 4 * GIB);
+        assert_eq!(back.evicted, vec!["max-work".to_owned()]);
+        assert_eq!(back.resident_total, 0);
     }
 
     #[test]
