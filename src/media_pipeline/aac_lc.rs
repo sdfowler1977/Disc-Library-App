@@ -222,12 +222,13 @@ fn mdct_2048_sine(prev: &[f64; 1024], cur: &[f64; 1024]) -> [f64; 1024] {
 struct QuantizedChannel {
     max_sfb: usize,
     global_gain: u8,
-    sfb_cb: [u8; 49],
-    sfb_sf: [u8; 49],
+    sfb_cb: [u8; 51],
+    sfb_sf: [u8; 51],
     quants: [i32; 1024],
 }
 
-fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel {
+fn quantize_channel(mdct: &[f64; 1024], target_bits: usize, swb_long: &[usize]) -> QuantizedChannel {
+    let num_sfb = (swb_long.len().saturating_sub(1)).min(51);
     let mut peak = 0.0f64;
     for &x in mdct.iter() {
         peak = peak.max(x.abs());
@@ -236,8 +237,8 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
         return QuantizedChannel {
             max_sfb: 0,
             global_gain: 0,
-            sfb_cb: [0; 49],
-            sfb_sf: [0; 49],
+            sfb_cb: [0; 51],
+            sfb_sf: [0; 51],
             quants: [0; 1024],
         };
     }
@@ -258,21 +259,21 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
     let mut best = QuantizedChannel {
         max_sfb: 0,
         global_gain: base_sf.clamp(0, 255) as u8,
-        sfb_cb: [0; 49],
-        sfb_sf: [0; 49],
+        sfb_cb: [0; 51],
+        sfb_sf: [0; 51],
         quants: [0; 1024],
     };
 
     for _iter in 0..6 {
         let mut quants = [0i32; 1024];
-        let mut sfb_cb = [0u8; 49];
-        let mut sfb_sf = [0u8; 49];
+        let mut sfb_cb = [0u8; 51];
+        let mut sfb_sf = [0u8; 51];
         let mut max_sfb = 0usize;
         let mut est_bits = 48usize;
 
-        for sfb in 0..49 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+        for sfb in 0..num_sfb {
+            let start = swb_long[sfb];
+            let end = swb_long[sfb + 1];
             let mut band_peak = 0.0f64;
             for &x in &mdct[start..end] {
                 band_peak = band_peak.max(x.abs());
@@ -342,11 +343,11 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
     best
 }
 
-fn write_ics_info(bw: &mut AacBitWriter, max_sfb: usize) {
+fn write_ics_info(bw: &mut AacBitWriter, max_sfb: usize, num_sfb: usize) {
     bw.write_bit(false); // ics_reserved_bit
     bw.write_bits(0, 2); // window_sequence = ONLY_LONG_SEQUENCE
     bw.write_bit(false); // window_shape = sine (0)
-    bw.write_bits((max_sfb.min(49)) as u32, 6);
+    bw.write_bits((max_sfb.min(num_sfb)) as u32, 6);
     bw.write_bit(false); // predictor_data_present = 0
 }
 
@@ -361,10 +362,17 @@ fn write_escape_val(bw: &mut AacBitWriter, abs_val: u32) {
     bw.write_bits(abs_val - base, (n + 4) as u8);
 }
 
-fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, max_sfb: usize) {
+fn write_ics(
+    bw: &mut AacBitWriter,
+    qc: &QuantizedChannel,
+    common_window: bool,
+    max_sfb: usize,
+    swb_long: &[usize],
+) {
+    let num_sfb = swb_long.len().saturating_sub(1);
     bw.write_bits(u32::from(qc.global_gain), 8);
     if !common_window {
-        write_ics_info(bw, max_sfb);
+        write_ics_info(bw, max_sfb, num_sfb);
     }
 
     // 1. section_data (ONLY_LONG_SEQUENCE: 5-bit sect_len_incr, esc = 31)
@@ -405,8 +413,8 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
     // 4. spectral_data (Codebook 11)
     for sfb in 0..max_sfb {
         if qc.sfb_cb[sfb] == 11 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+            let start = swb_long[sfb];
+            let end = swb_long[sfb + 1];
             let mut k = start;
             while k < end {
                 let x = qc.quants[k];
@@ -435,27 +443,34 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
     }
 }
 
-fn write_sce(bw: &mut AacBitWriter, tag: u32, qc: &QuantizedChannel) {
+fn write_sce(bw: &mut AacBitWriter, tag: u32, qc: &QuantizedChannel, swb_long: &[usize]) {
     bw.write_bits(0, 3); // ID_SCE
     bw.write_bits(tag & 0xF, 4);
-    write_ics(bw, qc, false, qc.max_sfb);
+    write_ics(bw, qc, false, qc.max_sfb, swb_long);
 }
 
-fn write_cpe(bw: &mut AacBitWriter, tag: u32, left: &QuantizedChannel, right: &QuantizedChannel) {
+fn write_cpe(
+    bw: &mut AacBitWriter,
+    tag: u32,
+    left: &QuantizedChannel,
+    right: &QuantizedChannel,
+    swb_long: &[usize],
+) {
     let max_sfb = left.max_sfb.max(right.max_sfb);
+    let num_sfb = swb_long.len().saturating_sub(1);
     bw.write_bits(1, 3); // ID_CPE
     bw.write_bits(tag & 0xF, 4);
     bw.write_bit(true); // common_window = 1
-    write_ics_info(bw, max_sfb);
+    write_ics_info(bw, max_sfb, num_sfb);
     bw.write_bits(0, 2); // ms_mask_present = 0
-    write_ics(bw, left, true, max_sfb);
-    write_ics(bw, right, true, max_sfb);
+    write_ics(bw, left, true, max_sfb, swb_long);
+    write_ics(bw, right, true, max_sfb, swb_long);
 }
 
-fn write_lfe(bw: &mut AacBitWriter, tag: u32, qc: &QuantizedChannel) {
+fn write_lfe(bw: &mut AacBitWriter, tag: u32, qc: &QuantizedChannel, swb_long: &[usize]) {
     bw.write_bits(3, 3); // ID_LFE
     bw.write_bits(tag & 0xF, 4);
-    write_ics(bw, qc, false, qc.max_sfb);
+    write_ics(bw, qc, false, qc.max_sfb, swb_long);
 }
 
 /// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state prev_pcm.
@@ -466,7 +481,8 @@ pub(crate) fn encode_aac_lc_frame(
     sample_rate: u32,
     bitrate_kbps: u32,
 ) -> Vec<u8> {
-    let sr = sample_rate.max(8_000) as usize;
+    let sr = sample_rate.max(7_350) as usize;
+    let (swb_long, _, _, _) = swb_tables_for_rate(sample_rate);
     // The configured bitrate passes through: the old 64 kbps frame floor and
     // the 400-bit per-channel floor were artificial and silently rewrote every
     // lower choice. Only the division guards stay.
@@ -481,23 +497,23 @@ pub(crate) fn encode_aac_lc_frame(
         }
         let mdct = mdct_2048_sine(&prev_pcm[c], &cur);
         prev_pcm[c] = cur;
-        qcs.push(quantize_channel(&mdct, per_ch_bits));
+        qcs.push(quantize_channel(&mdct, per_ch_bits, swb_long));
     }
 
     let mut bw = AacBitWriter::new();
     match channels {
         1 => {
-            write_sce(&mut bw, 0, &qcs[0]);
+            write_sce(&mut bw, 0, &qcs[0], swb_long);
         }
         6 => {
             // ISO 14496-3 5.1 channel order: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1), LFE
-            write_sce(&mut bw, 0, &qcs[2]);
-            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
-            write_cpe(&mut bw, 1, &qcs[4], &qcs[5]);
-            write_lfe(&mut bw, 0, &qcs[3]);
+            write_sce(&mut bw, 0, &qcs[2], swb_long);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1], swb_long);
+            write_cpe(&mut bw, 1, &qcs[4], &qcs[5], swb_long);
+            write_lfe(&mut bw, 0, &qcs[3], swb_long);
         }
         _ => {
-            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1], swb_long);
         }
     }
     bw.write_bits(7, 3); // ID_END

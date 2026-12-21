@@ -2787,6 +2787,12 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
             let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            if key == "audio_waveform" {
+                let raw = value
+                    .as_text()
+                    .ok_or_else(|| "Saved audio_waveform defaults must be a JSON object".to_owned())?;
+                validate_audio_waveform_operation_defaults(raw)?;
+            }
             registry
                 .set(key, value, Origin::UserOverride)
                 .map_err(|e| e.to_string())?;
@@ -2804,6 +2810,12 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
             let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            if key == "audio_waveform" {
+                let raw = value
+                    .as_text()
+                    .ok_or_else(|| "Saved audio_waveform defaults must be a JSON object".to_owned())?;
+                validate_audio_waveform_operation_defaults(raw)?;
+            }
             registry
                 .stage_ai_proposal(key, value)
                 .map_err(|e| e.to_string())?;
@@ -2830,6 +2842,95 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
 /// The answer to a request that was refused.
 fn rpc_error(reason: &str) -> String {
     json!({"ok": false, "error": reason}).to_string()
+}
+
+/// Validate a saved JSON defaults object for `audio_waveform`.
+///
+/// Only non-path configuration parameters (`silence_threshold_db`,
+/// `min_silence_ms`, `keep_padding_ms`, `ringtone_seconds`,
+/// `aac_bitrate_kbps`, `output_format`) may be persisted, and each must
+/// satisfy the waveform editor's runtime types, ranges, and choices.
+pub fn validate_audio_waveform_operation_defaults(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Saved audio_waveform defaults must be a JSON object".to_owned());
+    }
+    let parsed: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let Some(values) = parsed.as_object() else {
+        return Err("Saved audio_waveform defaults must be a JSON object".to_owned());
+    };
+    for (key, val) in values {
+        match key.as_str() {
+            "source" | "source_path" | "output" | "output_folder" | "action"
+            | "start_seconds" | "end_seconds" | "second" | "id" | "passphrase"
+            | "passphrase_file" | "packet" | "palette" => {
+                return Err(format!(
+                    "Provide {key} with the operation, not as a saved default"
+                ));
+            }
+            "output_format" => {
+                let Some(fmt) = val.as_str() else {
+                    return Err("Invalid output_format".to_owned());
+                };
+                if !matches!(fmt, "wav" | "mp3" | "m4a" | "m4r" | "flac" | "ogg") {
+                    return Err(
+                        "The waveform editor writes wav, mp3, m4a, m4r, flac or ogg".to_owned(),
+                    );
+                }
+            }
+            "silence_threshold_db" => {
+                let Some(n) = val.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("Invalid silence_threshold_db".to_owned());
+                };
+                if n > 0.0 {
+                    return Err(
+                        "The silence threshold must be a level at or below full scale".to_owned(),
+                    );
+                }
+            }
+            "min_silence_ms" => {
+                let Some(n) = val.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("Invalid min_silence_ms".to_owned());
+                };
+                if n < 0.0 {
+                    return Err("The minimum silence must not be negative".to_owned());
+                }
+            }
+            "keep_padding_ms" => {
+                let Some(n) = val.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("Invalid keep_padding_ms".to_owned());
+                };
+                if n < 0.0 {
+                    return Err("The kept padding must not be negative".to_owned());
+                }
+            }
+            "ringtone_seconds" => {
+                let Some(n) = val.as_f64().filter(|n| n.is_finite()) else {
+                    return Err("Invalid ringtone_seconds".to_owned());
+                };
+                if n <= 0.0 {
+                    return Err("The ringtone length must be positive".to_owned());
+                }
+            }
+            "aac_bitrate_kbps" => {
+                let Some(n) = val
+                    .as_i64()
+                    .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+                else {
+                    return Err("Invalid aac_bitrate_kbps".to_owned());
+                };
+                if n <= 0 {
+                    return Err("The AAC bitrate must be positive".to_owned());
+                }
+                if n > i64::from(u32::MAX) {
+                    return Err("The AAC bitrate is out of range".to_owned());
+                }
+            }
+            other => {
+                return Err(format!("audio_waveform: unknown field {other:?}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // Each command accepts the same JSON object locally and over the bridge.
@@ -2911,6 +3012,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "audio_waveform",
+        "Waveform analysis, region finding, silence trim, cut, ringtone and export (action, source, output, output_format)",
+        r#"{}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
@@ -2969,6 +3075,79 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    // The waveform editor reads its silence, ringtone, bitrate, format and
+    // folder settings from here; the operation input merges them under their
+    // field names.
+    entries.push(descriptor(
+        "audio_waveform.silence_threshold_db",
+        "Level below which the waveform editor calls a stretch silent",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-40.0),
+        Rule::SoundLevel,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.min_silence_ms",
+        "Shortest silent stretch the waveform editor removes",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.keep_padding_ms",
+        "Silence the waveform editor keeps at each end of a removed stretch",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.ringtone_seconds",
+        "Length of the ringtone the waveform editor cuts",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(15.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.aac_bitrate_kbps",
+        "Bitrate of the AAC or MP3 track the waveform editor writes into M4A, M4R or MP3",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.output_format",
+        "Format the waveform editor writes",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("wav".into()),
+        Rule::Choice(&["wav", "mp3", "m4a", "m4r", "flac", "ogg"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.output_folder",
+        "Folder the waveform editor writes its output into",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),

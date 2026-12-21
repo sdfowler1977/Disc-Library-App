@@ -1,11 +1,19 @@
 //! File-backed studio audio operations. All processing uses the product's WAV
 //! decoder and signal engines; inputs and results are explicit media files.
 use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+use crate::audio_waveform_editor::{
+    build_mp3, choose_ringtone_window, cut_ringtone, is_mp3_xing_or_vbri_frame, kept_regions,
+    measure, parse_mp3_frame, slice_mp3_frames, sound_regions, walk_mp3_frames, write_flac,
+    write_mp4, write_ogg_flac, AacConfig, AudioBuffer, Mp3Cut, Mp3Frame, Mp4AudioTrack, Region,
+    RingtoneSettings, SilenceSettings, WaveformEditor,
+};
+use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::studio_audio_mixer::{
     Block, BusSettings, EqBand, EqKind, EqSettings, Mixer, Route, TrackSettings,
 };
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn field<'a>(x: &'a Value, key: &str) -> Result<&'a str, String> {
     x.get(key)
@@ -115,6 +123,9 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
 /// Execute a file-backed audio workflow. `source` and `output` are WAV paths;
 /// transitions and synchronization also take `second`.
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
+    if name == "audio_waveform" {
+        return audio_waveform_operation(x);
+    }
     if matches!(
         name,
         "studio_audio_mixer"
@@ -1124,4 +1135,809 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
         _ => return Err("Unknown media operation".into()),
     };
     media_save(x, &result, &sources)
+}
+
+// ---------------------------------------------------------------------------
+// The audio waveform editor
+// ---------------------------------------------------------------------------
+
+/// The settings the waveform editor works with.
+///
+/// Every field is a registered setting; the operation input merges them
+/// under their field names and the request may name any of them.
+struct WaveformSettings {
+    threshold_db: f64,
+    min_silence_ms: f64,
+    keep_padding_ms: f64,
+    ringtone_seconds: f64,
+    aac_bitrate_kbps: f64,
+    format: String,
+    output_folder: String,
+}
+
+/// The source the waveform editor works on.
+///
+/// A source the pipeline decodes is held as samples. An MPEG Layer III audio
+/// source is held as the bytes of its frames, because the product holds no
+/// Layer III decoder and frame-for-frame cutting preserves the stream losslessly.
+enum WaveformMaterial {
+    Decoded(AudioBuffer),
+    Mpeg(Vec<u8>),
+}
+
+/// What a written output file holds.
+struct WaveformWritten {
+    container: &'static str,
+    codec: &'static str,
+    frames: u64,
+    sample_rate: u32,
+    channels: usize,
+    duration_seconds: f64,
+}
+
+impl WaveformWritten {
+    fn into_json(self) -> Value {
+        json!({
+            "container": self.container,
+            "codec": self.codec,
+            "frames": self.frames,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "duration_seconds": self.duration_seconds,
+        })
+    }
+}
+
+/// Read the settings the waveform editor works with.
+///
+/// The silence threshold, the minimum silence, the kept padding, the
+/// ringtone length, the AAC bitrate, the output format and the output folder
+/// are the registered settings the operation reads. Each one is validated
+/// here, so a request that names a bad value fails before any file is read.
+fn waveform_settings(x: &Value) -> Result<WaveformSettings, String> {
+    let threshold_db = number(x, "silence_threshold_db", -40.0)?;
+    let min_silence_ms = number(x, "min_silence_ms", 120.0)?;
+    let keep_padding_ms = number(x, "keep_padding_ms", 25.0)?;
+    let ringtone_seconds = number(x, "ringtone_seconds", 15.0)?;
+    let aac_bitrate_kbps = match x.get("aac_bitrate_kbps") {
+        None => 192.0,
+        Some(val) => {
+            let Some(n) = val
+                .as_i64()
+                .or_else(|| val.as_u64().and_then(|u| i64::try_from(u).ok()))
+            else {
+                return Err("Invalid aac_bitrate_kbps".into());
+            };
+            if n <= 0 {
+                return Err("The AAC bitrate must be positive".into());
+            }
+            if n > i64::from(u32::MAX) {
+                return Err("The AAC bitrate is out of range".into());
+            }
+            n as f64
+        }
+    };
+    let format = match x.get("output_format") {
+        None => "wav".to_owned(),
+        Some(Value::String(s)) => s.to_ascii_lowercase(),
+        Some(_) => return Err("Invalid output_format".into()),
+    };
+    let output_folder = match x.get("output_folder") {
+        None => String::new(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("The waveform editor needs a non-empty output_folder".into());
+            }
+            trimmed.to_owned()
+        }
+        Some(_) => return Err("Invalid output_folder".into()),
+    };
+    if !(threshold_db.is_finite() && threshold_db <= 0.0) {
+        return Err("The silence threshold must be a level at or below full scale".into());
+    }
+    if !(min_silence_ms.is_finite() && min_silence_ms >= 0.0) {
+        return Err("The minimum silence must not be negative".into());
+    }
+    if !(keep_padding_ms.is_finite() && keep_padding_ms >= 0.0) {
+        return Err("The kept padding must not be negative".into());
+    }
+    if !(ringtone_seconds.is_finite() && ringtone_seconds > 0.0) {
+        return Err("The ringtone length must be positive".into());
+    }
+    if !(aac_bitrate_kbps.is_finite() && aac_bitrate_kbps > 0.0) {
+        return Err("The AAC bitrate must be positive".into());
+    }
+    if !matches!(format.as_str(), "wav" | "mp3" | "m4a" | "m4r" | "flac" | "ogg") {
+        return Err("The waveform editor writes wav, mp3, m4a, m4r, flac or ogg".into());
+    }
+    Ok(WaveformSettings {
+        threshold_db,
+        min_silence_ms,
+        keep_padding_ms,
+        ringtone_seconds,
+        aac_bitrate_kbps,
+        format,
+        output_folder,
+    })
+}
+
+pub(crate) fn validate_waveform_settings(x: &Value) -> Result<(), String> {
+    waveform_settings(x).map(|_| ())
+}
+
+/// Whether the bytes are an MPEG Layer III (MP3) elementary stream.
+///
+/// MPEG Layer I/II streams are decoded by the product's audio decoder, while
+/// Layer III streams (bare or prefixed with an ID3 tag) are handled
+/// frame-for-frame.
+fn waveform_is_mpeg_layer3(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"ID3") {
+        return walk_mp3_frames(bytes)
+            .map(|frames| frames.first().is_some_and(|frame| frame.layer == 3))
+            .unwrap_or(false);
+    }
+    bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xE0) == 0xE0
+        && (bytes[1] & 0x06) == 0x02
+        && parse_mp3_frame(bytes, 0).is_ok()
+}
+
+/// Read the source and decide how the waveform editor works on it.
+fn waveform_material(path: &Path) -> Result<WaveformMaterial, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if waveform_is_mpeg_layer3(&bytes) {
+        let frames = walk_mp3_frames(&bytes)?;
+        if frames.is_empty() {
+            return Err(format!("{} holds no MPEG audio frames", path.display()));
+        }
+        return Ok(WaveformMaterial::Mpeg(bytes));
+    }
+    let clip =
+        crate::footage::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let track = clip
+        .audio
+        .first()
+        .ok_or_else(|| format!("{} carries no audio track", path.display()))?;
+    if track.samples.is_empty() {
+        return Err(format!("{} carries an empty audio track", path.display()));
+    }
+    if track.samples.iter().any(|value| !value.is_finite()) {
+        return Err(format!("{} carries samples outside the range", path.display()));
+    }
+    let buffer = AudioBuffer::from_f32(&track.samples, track.channels, track.sample_rate)
+        .map_err(|error| error.to_string())?;
+    Ok(WaveformMaterial::Decoded(buffer))
+}
+
+/// The samples of a decoded source.
+fn waveform_decoded(material: &WaveformMaterial) -> Result<&AudioBuffer, String> {
+    match material {
+        WaveformMaterial::Decoded(buffer) => Ok(buffer),
+        WaveformMaterial::Mpeg(_) => Err(
+            "An MPEG audio source holds no decoded samples; analyze reports its frame structure \
+             and cut, ringtone and export slice it frame-for-frame"
+                .into(),
+        ),
+    }
+}
+
+/// Resolve the output path the request and the settings name.
+///
+/// The output folder setting moves the file into the folder it names, and
+/// the folder is made when it does not exist. The extension must name the
+/// format the output is written in, so bytes never sit under a mismatched
+/// container extension.
+fn waveform_output(
+    x: &Value,
+    settings: &WaveformSettings,
+    source: &str,
+) -> Result<PathBuf, String> {
+    let output = field(x, "output")?;
+    let named = Path::new(output);
+    let file_name = named
+        .file_name()
+        .ok_or_else(|| format!("The output {output} names no file"))?;
+    let destination = if settings.output_folder.is_empty() {
+        named.to_path_buf()
+    } else {
+        Path::new(&settings.output_folder).join(file_name)
+    };
+    let expected = settings.format.as_str();
+    let extension = destination
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    let matches_extension = match expected {
+        "m4a" => matches!(extension.as_deref(), Some("m4a") | Some("m4r")),
+        "m4r" => extension.as_deref() == Some("m4r"),
+        "wav" => extension.as_deref() == Some("wav"),
+        "mp3" => extension.as_deref() == Some("mp3"),
+        "flac" => extension.as_deref() == Some("flac"),
+        "ogg" => extension.as_deref() == Some("ogg"),
+        _ => false,
+    };
+    if !matches_extension {
+        return Err(format!(
+            "The output must name a {expected} file, because the output format is {expected}"
+        ));
+    }
+    if destination.exists() || destination == Path::new(source) {
+        return Err("The output must be a new path, distinct from the source".into());
+    }
+    if !settings.output_folder.is_empty() {
+        std::fs::create_dir_all(&settings.output_folder)
+            .map_err(|error| format!("{}: {error}", settings.output_folder))?;
+    }
+    Ok(destination)
+}
+
+/// Write edited sound to the output path in the exact container and codec requested.
+///
+/// - `wav`: genuine RIFF WAVE 32-bit IEEE float PCM.
+/// - `m4a` / `m4r`: genuine ISO BMFF (`ftyp`/`moov`/`mdat`) carrying AAC-LC
+///   (`mp4a`/`esds`) for standard AAC channel/rate layouts, or lossless ALAC
+///   (`alac`) for extended channel counts (3/4/5/7/8) or rates outside AAC.
+/// - `flac`: genuine RFC 9639 lossless FLAC (`fLaC` + `STREAMINFO` + MD5 + frames).
+/// - `ogg`: genuine RFC 3533 Ogg container carrying RFC 9639 Ogg FLAC.
+/// - `mp3`: genuine ISO/IEC 11172-3 / 13818-3 MPEG-1/2/2.5 Layer III stream.
+fn waveform_write(
+    destination: &Path,
+    settings: &WaveformSettings,
+    buffer: &AudioBuffer,
+) -> Result<WaveformWritten, String> {
+    if buffer.frames() == 0 {
+        return Err("Nothing remained to write".into());
+    }
+    match settings.format.as_str() {
+        "wav" => {
+            let track = Soundtrack::new(
+                buffer.sample_rate(),
+                buffer.channels(),
+                buffer.to_f32(),
+            );
+            write_wave(destination, &track, WaveFormat::Float32)
+                .map_err(|error| error.to_string())?;
+            Ok(WaveformWritten {
+                container: "wav",
+                codec: "pcm-float32",
+                frames: buffer.frames(),
+                sample_rate: buffer.sample_rate(),
+                channels: buffer.channels(),
+                duration_seconds: buffer.duration().as_secs_f64(),
+            })
+        }
+        "m4a" | "m4r" => {
+            let container = if settings.format == "m4r"
+                || destination
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("m4r"))
+            {
+                "m4r"
+            } else {
+                "m4a"
+            };
+            let channels = buffer.channels();
+            let track = if matches!(channels, 1 | 2 | 6) {
+                match AacConfig::low_complexity(buffer.sample_rate(), channels) {
+                    Ok(config) => {
+                        let rounded = settings.aac_bitrate_kbps.round();
+                        if !rounded.is_finite() || rounded < 1.0 || rounded > u32::MAX as f64 {
+                            return Err("The AAC bitrate is out of range".into());
+                        }
+                        let bitrate = rounded as u32;
+                        let encoder = AacEncoder::new(buffer.sample_rate(), channels as u16, bitrate);
+                        let mut stream = AacPcmStream::new(encoder);
+                        let pcm = buffer.to_i16();
+                        let mut encoded = stream.push(&pcm);
+                        encoded.extend(stream.finish());
+                        Mp4AudioTrack::Aac {
+                            frames: encoded.iter().map(|frame| frame.data.clone()).collect(),
+                            config,
+                        }
+                    }
+                    Err(_) => Mp4AudioTrack::Alac {
+                        buffer: buffer.clone(),
+                        block_frames: 4096,
+                    },
+                }
+            } else if (1..=8).contains(&channels) {
+                Mp4AudioTrack::Alac {
+                    buffer: buffer.clone(),
+                    block_frames: 4096,
+                }
+            } else {
+                return Err(format!(
+                    "M4A/M4R export supports 1 to 8 channels, not {channels}"
+                ));
+            };
+            write_mp4(destination, &track)?;
+            let (codec, frames) = match &track {
+                Mp4AudioTrack::Aac { frames, .. } => ("aac-lc", frames.len() as u64 * 1024),
+                Mp4AudioTrack::Alac { buffer, .. } => ("alac", buffer.frames()),
+                Mp4AudioTrack::Pcm { buffer, .. } => ("pcm", buffer.frames()),
+            };
+            Ok(WaveformWritten {
+                container,
+                codec,
+                frames,
+                sample_rate: buffer.sample_rate(),
+                channels,
+                duration_seconds: frames as f64 / buffer.sample_rate() as f64,
+            })
+        }
+        "flac" => {
+            write_flac(destination, buffer)?;
+            Ok(WaveformWritten {
+                container: "flac",
+                codec: "flac",
+                frames: buffer.frames(),
+                sample_rate: buffer.sample_rate(),
+                channels: buffer.channels(),
+                duration_seconds: buffer.duration().as_secs_f64(),
+            })
+        }
+        "ogg" => {
+            write_ogg_flac(destination, buffer)?;
+            Ok(WaveformWritten {
+                container: "ogg",
+                codec: "ogg-flac",
+                frames: buffer.frames(),
+                sample_rate: buffer.sample_rate(),
+                channels: buffer.channels(),
+                duration_seconds: buffer.duration().as_secs_f64(),
+            })
+        }
+        "mp3" => {
+            let rounded = settings.aac_bitrate_kbps.round();
+            if !rounded.is_finite() || rounded < 1.0 || rounded > u32::MAX as f64 {
+                return Err("The bitrate is out of range".into());
+            }
+            let bitrate = rounded as u32;
+            let encoded = build_mp3(buffer, bitrate)?;
+            let held = walk_mp3_frames(&encoded)?;
+            if held.is_empty() || !held.iter().all(|frame| frame.layer == 3) {
+                return Err("MP3 encoder produced no valid MPEG Layer III frames".into());
+            }
+            std::fs::write(destination, &encoded)
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            let audio_frames: u64 = held.iter().map(|frame| frame.samples as u64).sum();
+            Ok(WaveformWritten {
+                container: "mp3",
+                codec: "mp3",
+                frames: audio_frames,
+                sample_rate: held[0].sample_rate,
+                channels: held[0].channels,
+                duration_seconds: audio_frames as f64 / held[0].sample_rate as f64,
+            })
+        }
+        _ => Err(
+            "The waveform editor writes wav, mp3, m4a, m4r, flac or ogg".into(),
+        ),
+    }
+}
+
+/// Exclude a leading Xing/Info/VBRI non-audio header frame when counting audio samples or duration.
+fn waveform_mp3_audio_frames<'a>(bytes: &[u8], frames: &'a [Mp3Frame]) -> &'a [Mp3Frame] {
+    if frames.len() > 1 && is_mp3_xing_or_vbri_frame(bytes, &frames[0]) {
+        &frames[1..]
+    } else {
+        frames
+    }
+}
+
+/// Write cut MPEG Layer III audio bytes to the output path.
+fn waveform_write_mpeg(destination: &Path, cut: &Mp3Cut) -> Result<WaveformWritten, String> {
+    let held = walk_mp3_frames(&cut.bytes)?;
+    if held.is_empty() || !held.iter().all(|frame| frame.layer == 3) {
+        return Err("MPEG output requires genuine MPEG Layer III frames".into());
+    }
+    std::fs::write(destination, &cut.bytes)
+        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    let audio_only = waveform_mp3_audio_frames(&cut.bytes, &held);
+    let audio_frames: u64 = audio_only.iter().map(|frame| frame.samples as u64).sum();
+    Ok(WaveformWritten {
+        container: "mp3",
+        codec: "mpeg_audio",
+        frames: audio_frames,
+        sample_rate: audio_only[0].sample_rate,
+        channels: audio_only[0].channels,
+        duration_seconds: cut.duration.as_secs_f64(),
+    })
+}
+
+/// The total time of an MPEG audio source.
+fn waveform_mpeg_duration(bytes: &[u8], frames: &[Mp3Frame]) -> Duration {
+    waveform_mp3_audio_frames(bytes, frames)
+        .iter()
+        .map(|frame| frame.duration())
+        .sum()
+}
+
+/// Run the audio waveform editor over a real file.
+///
+/// The operation reads a real audio file, measures or edits it with the
+/// waveform editor engine, and writes a real output file. The action names
+/// the work: `analyze` measures the sound, `regions` finds where the sound
+/// and the silence sit, `trim_silence` removes the silence, `cut` takes a
+/// span of time, `ringtone` cuts the best window of the length asked for,
+/// and `export` writes the sound in the format asked for.
+pub fn audio_waveform_operation(x: &Value) -> Result<Value, String> {
+    let action = field(x, "action")?;
+    let source = field(x, "source")?;
+    let source_path = Path::new(source);
+    let settings = waveform_settings(x)?;
+    let material = waveform_material(source_path)?;
+    match action {
+        "analyze" => {
+            let mut result = json!({
+                "operation": "audio_waveform",
+                "action": action,
+                "source": source,
+            });
+            match &material {
+                WaveformMaterial::Decoded(buffer) => {
+                    let report = measure(buffer)?;
+                    result["carrier"] = json!("decoded");
+                    result["sample_rate"] = json!(buffer.sample_rate());
+                    result["channels"] = json!(buffer.channels());
+                    result["sample_format"] = json!(format!("{:?}", buffer.format()));
+                    result["frames"] = json!(buffer.frames());
+                    result["duration_seconds"] = json!(buffer.duration().as_secs_f64());
+                    result["measurement"] = json!({
+                        "integrated_lufs": report.integrated_lufs,
+                        "max_momentary_lufs": report.max_momentary_lufs,
+                        "max_short_term_lufs": report.max_short_term_lufs,
+                        "true_peak_dbfs": report.true_peak_dbfs,
+                        "sample_peak_dbfs": report.sample_peak_dbfs,
+                        "rms_dbfs": report.rms_dbfs,
+                    });
+                }
+                WaveformMaterial::Mpeg(bytes) => {
+                    let frames = walk_mp3_frames(bytes)?;
+                    let audio_only = waveform_mp3_audio_frames(bytes, &frames);
+                    let duration = waveform_mpeg_duration(bytes, &frames);
+                    let audio_frames: u64 =
+                        audio_only.iter().map(|frame| frame.samples as u64).sum();
+                    result["carrier"] = json!("mpeg_audio");
+                    result["sample_rate"] = json!(audio_only[0].sample_rate);
+                    result["channels"] = json!(audio_only[0].channels);
+                    result["frames"] = json!(audio_frames);
+                    result["mp3_frames"] = json!(audio_only.len());
+                    result["duration_seconds"] = json!(duration.as_secs_f64());
+                    result["bytes"] = json!(bytes.len());
+                }
+            }
+            Ok(result)
+        }
+        "regions" => {
+            let buffer = waveform_decoded(&material)?.clone();
+            let silence = SilenceSettings {
+                threshold_dbfs: settings.threshold_db,
+                minimum_silence_ms: settings.min_silence_ms,
+                keep_margin_ms: settings.keep_padding_ms,
+            };
+            let region = Region::new(0, buffer.frames())?;
+            let sound = sound_regions(&buffer, region, &silence)?;
+            let kept = kept_regions(&buffer, region, &silence)?;
+            let rate = buffer.sample_rate() as f64;
+            let describe = |parts: &Vec<Region>| -> Vec<Value> {
+                parts
+                    .iter()
+                    .map(|part| {
+                        json!({
+                            "start_seconds": part.start() as f64 / rate,
+                            "end_seconds": part.end() as f64 / rate,
+                            "duration_seconds": part.len() as f64 / rate,
+                        })
+                    })
+                    .collect()
+            };
+            Ok(json!({
+                "operation": "audio_waveform",
+                "action": action,
+                "source": source,
+                "sample_rate": buffer.sample_rate(),
+                "channels": buffer.channels(),
+                "frames": buffer.frames(),
+                "duration_seconds": buffer.duration().as_secs_f64(),
+                "sound_regions": describe(&sound),
+                "kept_regions": describe(&kept),
+                "settings": {
+                    "silence_threshold_db": settings.threshold_db,
+                    "min_silence_ms": settings.min_silence_ms,
+                    "keep_padding_ms": settings.keep_padding_ms,
+                },
+            }))
+        }
+        "trim_silence" => {
+            let buffer = waveform_decoded(&material)?.clone();
+            let silence = SilenceSettings {
+                threshold_dbfs: settings.threshold_db,
+                minimum_silence_ms: settings.min_silence_ms,
+                keep_margin_ms: settings.keep_padding_ms,
+            };
+            let mut editor = WaveformEditor::new(buffer.clone())?;
+            editor.trim_silence(0, &silence)?;
+            let trimmed = editor.program()?;
+            if trimmed.frames() == 0 {
+                return Err(
+                    "All audio fell below the silence threshold; nothing remained to write".into(),
+                );
+            }
+            let removed = buffer.frames().saturating_sub(trimmed.frames());
+            let destination = waveform_output(x, &settings, source)?;
+            let written = waveform_write(&destination, &settings, &trimmed)?;
+            let mut result = json!({
+                "operation": "audio_waveform",
+                "action": action,
+                "source": source,
+                "output": destination.to_string_lossy(),
+                "removed_frames": removed,
+                "removed_seconds": removed as f64 / buffer.sample_rate() as f64,
+            });
+            let detail = written.into_json();
+            if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                for (key, value) in extra {
+                    map.insert(key, value);
+                }
+            }
+            Ok(result)
+        }
+        "cut" => {
+            let start_seconds = number(x, "start_seconds", 0.0)?;
+            if start_seconds < 0.0 {
+                return Err("start_seconds must not be negative".into());
+            }
+            let end_seconds = match x.get("end_seconds") {
+                Some(value) => Some(
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .ok_or_else(|| "Invalid end_seconds".to_string())?,
+                ),
+                None => None,
+            };
+            if let Some(end) = end_seconds {
+                if end < 0.0 {
+                    return Err("end_seconds must not be negative".into());
+                }
+                if end <= start_seconds {
+                    return Err("The cut span must end after it starts".into());
+                }
+            }
+            match &material {
+                WaveformMaterial::Decoded(buffer) => {
+                    let rate = buffer.sample_rate() as f64;
+                    let total = buffer.frames() as f64 / rate;
+                    if start_seconds >= total {
+                        return Err("start_seconds is beyond the end of the source".into());
+                    }
+                    let end = end_seconds.unwrap_or(total);
+                    if end > total + 1e-6 {
+                        return Err("end_seconds exceeds the duration of the source".into());
+                    }
+                    if end <= start_seconds {
+                        return Err("The cut span must end after it starts".into());
+                    }
+                    let first = (start_seconds * rate).round() as u64;
+                    let last = (end.min(total) * rate).round() as u64;
+                    if last <= first || last > buffer.frames() {
+                        return Err("The cut span holds no time".into());
+                    }
+                    let region = Region::new(first, last)?;
+                    let cut = buffer.slice(region)?;
+                    let destination = waveform_output(x, &settings, source)?;
+                    let written = waveform_write(&destination, &settings, &cut)?;
+                    let mut result = json!({
+                        "operation": "audio_waveform",
+                        "action": action,
+                        "source": source,
+                        "output": destination.to_string_lossy(),
+                        "start_seconds": first as f64 / rate,
+                        "end_seconds": last as f64 / rate,
+                    });
+                    let detail = written.into_json();
+                    if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                        for (key, value) in extra {
+                            map.insert(key, value);
+                        }
+                    }
+                    Ok(result)
+                }
+                WaveformMaterial::Mpeg(bytes) => {
+                    if settings.format != "mp3" {
+                        return Err(
+                            "An MPEG audio source is cut frame-for-frame; the output format must be mp3"
+                                .into(),
+                        );
+                    }
+                    let frames = walk_mp3_frames(bytes)?;
+                    let total = waveform_mpeg_duration(bytes, &frames).as_secs_f64();
+                    if start_seconds >= total {
+                        return Err("start_seconds is beyond the end of the source".into());
+                    }
+                    let end_val = end_seconds.unwrap_or(total);
+                    if end_val > total + 1e-6 {
+                        return Err("end_seconds exceeds the duration of the source".into());
+                    }
+                    if end_val <= start_seconds {
+                        return Err("The cut span must end after it starts".into());
+                    }
+                    let start = Duration::from_secs_f64(start_seconds);
+                    let end = Duration::from_secs_f64(end_val.min(total));
+                    let cut = slice_mp3_frames(bytes, start, end)?;
+                    let destination = waveform_output(x, &settings, source)?;
+                    let written = waveform_write_mpeg(&destination, &cut)?;
+                    let mut result = json!({
+                        "operation": "audio_waveform",
+                        "action": action,
+                        "source": source,
+                        "output": destination.to_string_lossy(),
+                        "start_seconds": cut.start.as_secs_f64(),
+                        "end_seconds": (cut.start + cut.duration).as_secs_f64(),
+                    });
+                    let detail = written.into_json();
+                    if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                        for (key, value) in extra {
+                            map.insert(key, value);
+                        }
+                    }
+                    Ok(result)
+                }
+            }
+        }
+        "ringtone" => {
+            let start_seconds = match x.get("start_seconds") {
+                Some(value) => Some(
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .ok_or_else(|| "Invalid start_seconds".to_string())?,
+                ),
+                None => None,
+            };
+            if let Some(start) = start_seconds {
+                if start < 0.0 {
+                    return Err("start_seconds must not be negative".into());
+                }
+            }
+            let ring = RingtoneSettings {
+                target_duration: Duration::from_secs_f64(settings.ringtone_seconds),
+                start: start_seconds.map(Duration::from_secs_f64),
+            };
+            match &material {
+                WaveformMaterial::Decoded(buffer) => {
+                    let total = buffer.frames() as f64 / buffer.sample_rate() as f64;
+                    if let Some(start) = start_seconds {
+                        if start >= total {
+                            return Err("start_seconds is beyond the end of the source".into());
+                        }
+                        if start + settings.ringtone_seconds > total + 1e-6 {
+                            return Err(
+                                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                                    .into(),
+                            );
+                        }
+                    }
+                    let window = choose_ringtone_window(buffer, &ring)?;
+                    let region = Region::new(
+                        window.start_frame,
+                        window.start_frame + window.frames,
+                    )?;
+                    let cut = buffer.slice(region)?;
+                    let destination = waveform_output(x, &settings, source)?;
+                    let written = waveform_write(&destination, &settings, &cut)?;
+                    let mut result = json!({
+                        "operation": "audio_waveform",
+                        "action": action,
+                        "source": source,
+                        "output": destination.to_string_lossy(),
+                        "window": {
+                            "start_seconds": window.start.as_secs_f64(),
+                            "duration_seconds": window.duration.as_secs_f64(),
+                        },
+                    });
+                    let detail = written.into_json();
+                    if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                        for (key, value) in extra {
+                            map.insert(key, value);
+                        }
+                    }
+                    Ok(result)
+                }
+                WaveformMaterial::Mpeg(bytes) => {
+                    if settings.format != "mp3" {
+                        return Err(
+                            "An MPEG audio source is cut frame-for-frame; the output format must be mp3"
+                                .into(),
+                        );
+                    }
+                    let frames = walk_mp3_frames(bytes)?;
+                    let total = waveform_mpeg_duration(bytes, &frames).as_secs_f64();
+                    if let Some(start) = start_seconds {
+                        if start >= total {
+                            return Err("start_seconds is beyond the end of the source".into());
+                        }
+                        if start + settings.ringtone_seconds > total + 1e-6 {
+                            return Err(
+                                "start_seconds plus ringtone_seconds exceeds the duration of the source"
+                                    .into(),
+                            );
+                        }
+                    }
+                    let cut = cut_ringtone(bytes, &ring)?;
+                    let destination = waveform_output(x, &settings, source)?;
+                    let written = waveform_write_mpeg(&destination, &cut)?;
+                    let mut result = json!({
+                        "operation": "audio_waveform",
+                        "action": action,
+                        "source": source,
+                        "output": destination.to_string_lossy(),
+                        "window": {
+                            "start_seconds": cut.start.as_secs_f64(),
+                            "duration_seconds": cut.duration.as_secs_f64(),
+                        },
+                    });
+                    let detail = written.into_json();
+                    if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                        for (key, value) in extra {
+                            map.insert(key, value);
+                        }
+                    }
+                    Ok(result)
+                }
+            }
+        }
+        "export" => match &material {
+            WaveformMaterial::Decoded(buffer) => {
+                let destination = waveform_output(x, &settings, source)?;
+                let written = waveform_write(&destination, &settings, buffer)?;
+                let mut result = json!({
+                    "operation": "audio_waveform",
+                    "action": action,
+                    "source": source,
+                    "output": destination.to_string_lossy(),
+                });
+                let detail = written.into_json();
+                if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                    for (key, value) in extra {
+                        map.insert(key, value);
+                    }
+                }
+                Ok(result)
+            }
+            WaveformMaterial::Mpeg(bytes) => {
+                if settings.format != "mp3" {
+                    return Err(
+                        "An MPEG audio source is exported frame-for-frame; the output format must be mp3"
+                            .into(),
+                    );
+                }
+                let frames = walk_mp3_frames(bytes)?;
+                let total = waveform_mpeg_duration(bytes, &frames);
+                let cut = slice_mp3_frames(bytes, Duration::ZERO, total)?;
+                let destination = waveform_output(x, &settings, source)?;
+                let written = waveform_write_mpeg(&destination, &cut)?;
+                let mut result = json!({
+                    "operation": "audio_waveform",
+                    "action": action,
+                    "source": source,
+                    "output": destination.to_string_lossy(),
+                });
+                let detail = written.into_json();
+                if let (Some(map), Value::Object(extra)) = (result.as_object_mut(), detail) {
+                    for (key, value) in extra {
+                        map.insert(key, value);
+                    }
+                }
+                Ok(result)
+            }
+        },
+        _ => Err(format!(
+            "Unknown action {action}; the waveform editor runs analyze, regions, trim_silence, cut, ringtone or export"
+        )),
+    }
 }

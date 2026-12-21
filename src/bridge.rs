@@ -4864,6 +4864,29 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "audio_waveform" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["analyze", "regions", "trim_silence", "cut", "ringtone", "export"]
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "start_seconds": {"type": "number", "minimum": 0},
+                    "end_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "ringtone_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "silence_threshold_db": {"type": "number", "maximum": 0},
+                    "min_silence_ms": {"type": "number", "minimum": 0},
+                    "keep_padding_ms": {"type": "number", "minimum": 0},
+                    "aac_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "output_format": {
+                        "type": "string",
+                        "enum": ["wav", "mp3", "m4a", "m4r", "flac", "ogg"]
+                    },
+                    "output_folder": {"type": "string", "minLength": 1}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,7 +5021,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "library_catalog" | "audio_waveform"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
