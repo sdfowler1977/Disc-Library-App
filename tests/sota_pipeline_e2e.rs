@@ -1465,6 +1465,7 @@ mod queue {
 }
 
 pub use disc_library::settings_registry;
+pub use disc_library::subtitles_chapters;
 #[cfg(windows)]
 pub use disc_library::{streaming_outputs, transport_srt};
 
