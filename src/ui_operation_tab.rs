@@ -1314,6 +1314,70 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_tape_audio_repair_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let measured = response["measured"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        if measured {
+            "Tape audio repair: measured only (no file written)".to_owned()
+        } else {
+            "Tape audio repair: repaired".to_owned()
+        },
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let rate = response["sample_rate"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Audio: {rate} Hz  ·  {channels} channel(s)  ·  {frames} frames"),
+    );
+    let mains_choice = response["mains"].as_str().unwrap_or("measured");
+    let mains_hz = response["mains_hz"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Mains: {mains_choice}  ·  Measured: {mains_hz:.1} Hz"),
+    );
+    let clicks = response["clicks_removed"].as_u64().unwrap_or(0);
+    let pitch_shift = response["pitch_max_shift"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Clicks removed: {clicks}  ·  Max pitch shift: {pitch_shift:.3} samples"),
+    );
+    let hum_in = response["hum_level_in"].as_f64().unwrap_or(0.0);
+    let hum_out = response["hum_level_out"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Hum level: {hum_in:.4} -> {hum_out:.4}"),
+    );
+    let floor_in = response["noise_floor_in"].as_f64().unwrap_or(0.0);
+    let floor_out = response["noise_floor_out"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Noise floor: {floor_in:.5} -> {floor_out:.5}"),
+    );
+    let level_in = response["level_in"].as_f64().unwrap_or(0.0);
+    let level_out = response["level_out"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Level (RMS): {level_in:.4} -> {level_out:.4}"),
+    );
+    if let Some(format) = response["output_format"].as_str().filter(|s| !s.is_empty()) {
+        let bytes = response["output_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Output format: {format}  ·  Bytes: {bytes}"),
+        );
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1325,6 +1389,12 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "tape_audio_repair" {
+            let lines = format_tape_audio_repair_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1426,6 +1496,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "tape_audio_repair"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1672,6 +1743,10 @@ impl OperationPanel {
                 if !keep {
                     continue;
                 }
+            }
+            if self.kind == "tape_audio_repair" && self.effective_bool("measure") && key == "output"
+            {
+                continue;
             }
             let raw = self.field(key);
             if raw.is_empty() {
@@ -2252,6 +2327,8 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -2730,6 +2807,9 @@ impl App {
         };
         let col = (width - 64) / 3;
         let mut fields = self.operation.visible_fields();
+        if self.operation.kind == "tape_audio_repair" && self.operation.effective_bool("measure") {
+            fields.retain(|spec| spec.split(':').next() != Some("output"));
+        }
         if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -4521,5 +4601,143 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn tape_audio_repair_operations_tab_formats_labeled_lines_and_clears_stale_response() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tape-audio-ops-tab");
+        let source = data.path.join("tape.wav");
+        let output = data.path.join("repaired.wav");
+        let rate = 48_000u32;
+        let frames = rate as usize * 2;
+        let mut samples = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let mut v = 0.25 * (std::f64::consts::TAU * 60.0 * t).sin()
+                + 0.3 * (std::f64::consts::TAU * 1_000.0 * t).sin();
+            if i == 10_000 {
+                v += 0.6;
+            }
+            samples.push(v as f32);
+        }
+        crate::audio_mastering::write_wave(
+            &source,
+            &crate::audio_mastering::Soundtrack::new(rate, 1, samples),
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:tape_audio_repair").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:measure"),
+            "measure toggle must be exposed on tape_audio_repair"
+        );
+
+        // 1. Measure mode formats labeled lines with zero raw JSON and writes no output.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:toggle:measure").unwrap();
+        assert!(app.operation.effective_bool("measure"));
+        execute(&mut app, &mut canvas);
+        let (measure_lines, label) = operation_result_lines(
+            "tape_audio_repair",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tape_audio_repair measure formats human-readable lines");
+        assert_eq!(label, "Details");
+        assert!(
+            measure_lines[0].contains("measured only"),
+            "{measure_lines:?}"
+        );
+        for required in [
+            "Source:",
+            "Audio: 48000 Hz",
+            "1 channel(s)",
+            "96000 frames",
+            "Mains: measured",
+            "Measured: 60.0 Hz",
+            "Clicks removed:",
+            "Max pitch shift:",
+            "Hum level:",
+            "Noise floor:",
+            "Level (RMS):",
+        ] {
+            assert!(
+                measure_lines.iter().any(|l| l.contains(required)),
+                "missing label {required:?} in {measure_lines:?}"
+            );
+        }
+        assert!(
+            measure_lines.iter().all(|l| !l.contains('{')),
+            "must never display raw JSON: {measure_lines:?}"
+        );
+        assert!(!output.exists());
+
+        // 2. Repair mode writes output and formats output path, format, and byte count.
+        app.action("op:toggle:measure").unwrap();
+        assert!(!app.operation.effective_bool("measure"));
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(output.is_file());
+        let (repair_lines, _) = operation_result_lines(
+            "tape_audio_repair",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tape_audio_repair repair formats human-readable lines");
+        assert_eq!(repair_lines[0], "Tape audio repair: repaired");
+        for required in [
+            "Source:",
+            "Output:",
+            "Audio: 48000 Hz",
+            "Mains:",
+            "Clicks removed:",
+            "Max pitch shift:",
+            "Hum level:",
+            "Noise floor:",
+            "Level (RMS):",
+            "Output format: float32",
+            "Bytes:",
+        ] {
+            assert!(
+                repair_lines.iter().any(|l| l.contains(required)),
+                "missing label {required:?} in {repair_lines:?}"
+            );
+        }
+        assert!(
+            repair_lines.iter().all(|l| !l.contains('{')),
+            "must never display raw JSON: {repair_lines:?}"
+        );
+        assert!(app.operation.last_response.is_some());
+
+        // 3. Invalid input on op:execute clears stale last_response and shows wrapped Error lines.
+        app.action("op:field:hum_harmonics").unwrap();
+        app.input("not-a-number");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "invalid payload input must clear stale last_response"
+        );
+        let (err_lines, _) = operation_result_lines(
+            "tape_audio_repair",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tape_audio_repair error formats wrapped lines");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines.iter().any(|l| l.contains("hum_harmonics")),
+            "{err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.contains('{')),
+            "error output must contain zero raw JSON: {err_lines:?}"
+        );
     }
 }

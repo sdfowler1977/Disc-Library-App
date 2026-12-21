@@ -1156,6 +1156,9 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "tape_audio_repair" => {
+            crate::tape_audio::validate_request_fields(fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4046,6 +4049,8 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
+         --tape-audio-repair INPUT OUTPUT [--mains auto|50|60] [--hum-harmonics 1..12] [--click-threshold F] [--hiss-reduction F] [--pitch-strength F] [--output-format pcm16|pcm24|pcm32|float32] [--track N]\n\
+         --tape-audio-measure INPUT [--mains auto|50|60] [--hum-harmonics 1..12] [--click-threshold F] [--hiss-reduction F] [--pitch-strength F] [--track N]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
@@ -4080,7 +4085,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, tape_audio.mains, tape_audio.hum_harmonics, tape_audio.click_threshold, tape_audio.hiss_reduction, tape_audio.pitch_strength, tape_audio.output_format.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4402,6 +4407,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "tape_audio_repair" {
+        crate::tape_audio::validate_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -4481,7 +4489,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery" | "memory_budget" | "library_catalog" | "tape_audio_repair"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4514,12 +4522,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "tape_audio_repair"
         ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
             } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else if name == "tape_audio_repair" {
+                crate::tape_audio::ALLOWED_DEFAULT_FIELDS
             } else {
                 &["directory"]
             };
@@ -4540,6 +4550,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "tape_audio_repair" => Some("tape_audio."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4645,6 +4656,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "tape_audio_repair" => tape_audio::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

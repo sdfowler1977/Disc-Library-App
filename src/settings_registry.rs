@@ -513,6 +513,12 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A whole number within an inclusive physical range.
+    IntRange { min: i64, max: i64, quantity: &'static str },
+    /// A finite ratio strictly above zero and at most one.
+    PositiveRatio,
+    /// A finite ratio between zero and an inclusive physical maximum.
+    FloatRange { min: f64, max: f64, quantity: &'static str },
     /// A sound level, never above full scale.
     SoundLevel,
     /// One of a fixed set of names.
@@ -593,8 +599,26 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::Fraction => match value {
-                SettingValue::Float(v) if *v < 0.0 || *v > 1.0 => {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 1.0 => {
                     Err("the fraction must be between zero and one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::IntRange { min, max, .. } => match value {
+                SettingValue::Int(v) if *v < *min || *v > *max => {
+                    Err(format!("the value must be between {min} and {max}"))
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveRatio => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1.0 => {
+                    Err("the ratio must be greater than zero and at most one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::FloatRange { min, max, .. } => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < *min || *v > *max => {
+                    Err(format!("the value must be between {min} and {max}"))
                 }
                 _ => Ok(()),
             },
@@ -906,6 +930,18 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Fraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
+        },
+        Rule::IntRange { max, quantity, .. } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(*max),
+            quantity,
+        },
+        Rule::PositiveRatio => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(1.0),
+            quantity: "full scale",
+        },
+        Rule::FloatRange { max, quantity, .. } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(*max),
+            quantity,
         },
         Rule::PositiveU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
@@ -2911,6 +2947,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "tape_audio_repair",
+        "Restore analog tape audio: remove clicks, notch mains hum, steady pitch and wow, and reduce hiss",
+        r#"{}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
@@ -3759,6 +3800,82 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    // The analog tape audio repair operation reads each of these. The engine
+    // injects a registered value into the operation request when the request
+    // does not name the field, so the value the person sets is the value the
+    // repair runs with.
+    entries.push(descriptor(
+        "tape_audio.mains",
+        "Mains frequency the hum notch is built at",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Choice(&["auto", "50", "60"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.hum_harmonics",
+        "Highest mains harmonic the hum notch covers (1 to 12)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(8),
+        Rule::IntRange {
+            min: 1,
+            max: 12,
+            quantity: "mains hum harmonics",
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.click_threshold",
+        "How far a sample must jump from its neighbours to count as a click, as a ratio of full scale",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.35),
+        Rule::PositiveRatio,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.hiss_reduction",
+        "How far below the measured noise floor the hiss is pushed",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(2.0),
+        Rule::FloatRange {
+            min: 0.0,
+            max: 6.0,
+            quantity: "the hiss over-subtraction ceiling",
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.pitch_strength",
+        "How much of the measured pitch and wow-flutter correction is applied",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(1.0),
+        Rule::FloatRange {
+            min: 0.0,
+            max: 1.0,
+            quantity: "full correction strength",
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.output_format",
+        "The encoding the repaired audio is written with",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("float32".to_owned()),
+        Rule::Choice(&["pcm16", "pcm24", "pcm32", "float32"]),
+        BOTH_MODES,
+        1,
+    ));
 }
 
 /// Group any registered setting key into its Settings tab category.
@@ -3789,6 +3906,7 @@ pub fn setting_category(key: &str) -> &'static str {
         "nle_color"
     } else if key.starts_with("disc.")
         || key.starts_with("vhs.")
+        || key.starts_with("tape_audio.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")
         || key.starts_with("accelerator")

@@ -4864,6 +4864,21 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "tape_audio_repair" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "measure": {"type": "boolean"},
+                    "track": {"type": "integer", "minimum": 0},
+                    "mains": {"type": "string", "enum": ["auto", "50", "60"]},
+                    "hum_harmonics": {"type": "integer", "minimum": 1, "maximum": 12},
+                    "click_threshold": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+                    "hiss_reduction": {"type": "number", "minimum": 0.0, "maximum": 6.0},
+                    "pitch_strength": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "output_format": {"type": "string", "enum": ["pcm16", "pcm24", "pcm32", "float32"]}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,7 +5013,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "library_catalog" | "tape_audio_repair"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
