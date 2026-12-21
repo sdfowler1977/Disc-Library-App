@@ -1012,6 +1012,142 @@ mod platform {
         }
     }
 
+    fn local_display_socket_exists() -> bool {
+        let Ok(disp) = std::env::var("DISPLAY") else {
+            return false;
+        };
+        let trimmed = disp.trim();
+        let Some(rest) = trimmed.strip_prefix(':') else {
+            return false;
+        };
+        let num = rest.split('.').next().unwrap_or("");
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        std::path::Path::new(&format!("/tmp/.X11-unix/X{num}")).exists()
+            || std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()
+    }
+
+    /// Open `$DISPLAY`, retrying briefly when a local X server (such as Xvfb
+    /// without `-noreset`) is mid-generation-reset after a prior client closed.
+    unsafe fn open_display_resilient(x: &XLib) -> P {
+        let first = unsafe { (x.open_display)(std::ptr::null_mut()) };
+        if !first.is_null() {
+            return first;
+        }
+        if !local_display_socket_exists() {
+            return std::ptr::null_mut();
+        }
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let retry = unsafe { (x.open_display)(std::ptr::null_mut()) };
+            if !retry.is_null() {
+                return retry;
+            }
+            if !local_display_socket_exists() {
+                break;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    /// Persistent X11 screen capture session that holds one `Display*` open
+    /// across frames so single-client X servers (like Xvfb) do not reset on
+    /// every captured frame.
+    pub struct X11CaptureSession {
+        x: &'static XLib,
+        display: P,
+        root: usize,
+        bounds: CaptureRect,
+    }
+
+    // SAFETY: Each `X11CaptureSession` exclusively owns its `Display*` and is
+    // only accessed through `&mut self`, never shared concurrently across threads.
+    unsafe impl Send for X11CaptureSession {}
+
+    impl X11CaptureSession {
+        pub fn open() -> super::R<Self> {
+            let x = xlib().ok_or_else(|| "X11 library not available".to_string())?;
+            // SAFETY: open_display_resilient connects to $DISPLAY and null-checks the handle.
+            unsafe {
+                let display = open_display_resilient(x);
+                if display.is_null() {
+                    return Err(
+                        "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
+                            .to_string(),
+                    );
+                }
+                (x.set_error_handler)(Some(ignore_x_error));
+                let screen = (x.default_screen)(display);
+                let root = (x.root_window)(display, screen);
+                let width = (x.display_width)(display, screen).max(2) as u32;
+                let height = (x.display_height)(display, screen).max(2) as u32;
+                Ok(Self {
+                    x,
+                    display,
+                    root,
+                    bounds: CaptureRect::new(0, 0, width, height),
+                })
+            }
+        }
+
+        pub fn bounds(&self) -> CaptureRect {
+            self.bounds
+        }
+
+        pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
+            let width = (rect.width as i32).max(2) & !1;
+            let height = (rect.height as i32).max(2) & !1;
+            let mut out = vec![0u8; width as usize * height as usize * 4];
+            // SAFETY: self.display is exclusively owned and valid; the XImage
+            // returned by XGetImage is null-checked, stride-validated, and destroyed.
+            unsafe {
+                let image = (self.x.get_image)(
+                    self.display,
+                    self.root,
+                    rect.x,
+                    rect.y,
+                    width as u32,
+                    height as u32,
+                    !0u64,
+                    2, // ZPixmap
+                );
+                if image.is_null() {
+                    return Err("XGetImage returned null".to_string());
+                }
+                let stride = (*image).bytes_per_line.max(0) as usize;
+                let copyable = !(*image).data.is_null()
+                    && (*image).bits_per_pixel == 32
+                    && stride >= width as usize * 4;
+                if copyable {
+                    for row in 0..height as usize {
+                        let source = std::slice::from_raw_parts(
+                            ((*image).data as *const u8).add(row * stride),
+                            width as usize * 4,
+                        );
+                        out[row * width as usize * 4..(row + 1) * width as usize * 4]
+                            .copy_from_slice(source);
+                    }
+                }
+                (self.x.destroy_image)(image);
+                if !copyable {
+                    return Err("XGetImage returned an unsupported pixel layout".to_string());
+                }
+            }
+            Ok((width as usize, height as usize, out))
+        }
+    }
+
+    impl Drop for X11CaptureSession {
+        fn drop(&mut self) {
+            if !self.display.is_null() {
+                // SAFETY: self.display was opened by XOpenDisplay and is closed once here.
+                unsafe { (self.x.close_display)(self.display) };
+                self.display = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// Enumerate displays through X11. XRandr is not linked, so a multi-head
     /// X server reports its primary screen as one entry; this matches the
     /// engine's need for bounds and scale, not for per-output topology.
@@ -1019,10 +1155,10 @@ mod platform {
         let Some(x) = xlib() else {
             return Vec::new();
         };
-        // SAFETY: XOpenDisplay(null) connects to $DISPLAY; a null display means
+        // SAFETY: open_display_resilient connects to $DISPLAY; a null display means
         // no X server is reachable and the empty result is honest.
         unsafe {
-            let display = (x.open_display)(std::ptr::null_mut());
+            let display = open_display_resilient(x);
             if display.is_null() {
                 return Vec::new();
             }
@@ -1049,57 +1185,8 @@ mod platform {
 
     /// Grab one virtual-screen region as top-down BGRA through XGetImage.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
-        let Some(x) = xlib() else {
-            return Err("X11 library not available".to_string());
-        };
-        let width = (rect.width as i32).max(2) & !1;
-        let height = (rect.height as i32).max(2) & !1;
-        let mut out = vec![0u8; width as usize * height as usize * 4];
-        // SAFETY: the display and image pointers are null-checked and every
-        // allocation is freed before returning; only 32-bit ZPixmap rows are
-        // copied and the stride is validated before the slice is built.
-        unsafe {
-            let display = (x.open_display)(std::ptr::null_mut());
-            if display.is_null() {
-                return Err("no X11 DISPLAY available".to_string());
-            }
-            (x.set_error_handler)(Some(ignore_x_error));
-            let screen = (x.default_screen)(display);
-            let root = (x.root_window)(display, screen);
-            let image = (x.get_image)(
-                display,
-                root,
-                rect.x,
-                rect.y,
-                width as u32,
-                height as u32,
-                !0u64,
-                2, // ZPixmap
-            );
-            if image.is_null() {
-                (x.close_display)(display);
-                return Err("XGetImage returned null".to_string());
-            }
-            let stride = (*image).bytes_per_line.max(0) as usize;
-            let copyable =
-                !(*image).data.is_null() && (*image).bits_per_pixel == 32 && stride >= width as usize * 4;
-            if copyable {
-                for row in 0..height as usize {
-                    let source = std::slice::from_raw_parts(
-                        ((*image).data as *const u8).add(row * stride),
-                        width as usize * 4,
-                    );
-                    out[row * width as usize * 4..(row + 1) * width as usize * 4]
-                        .copy_from_slice(source);
-                }
-            }
-            (x.destroy_image)(image);
-            (x.close_display)(display);
-            if !copyable {
-                return Err("XGetImage returned an unsupported pixel layout".to_string());
-            }
-        }
-        Ok((width as usize, height as usize, out))
+        let mut session = X11CaptureSession::open()?;
+        session.capture_region_bgra(rect)
     }
 
     /// Linux keep-awake is a no-op here; the caller still gets a true answer so
@@ -1167,6 +1254,10 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
         Err("no screen capture path on this platform".to_string())
     }
 }
+
+/// Persistent screen capture session for multi-frame Linux X11 recordings.
+#[cfg(target_os = "linux")]
+pub use platform::X11CaptureSession;
 
 /// Hold the system and display awake for the lifetime of a recording.
 pub fn set_keep_awake(enable: bool) -> bool {

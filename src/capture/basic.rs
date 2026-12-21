@@ -1529,6 +1529,22 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, fre
 pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
+    #[cfg(target_os = "linux")]
+    let mut x11_session = cd::X11CaptureSession::open()?;
+    #[cfg(target_os = "linux")]
+    let monitors = vec![cd::MonitorInfo {
+        id: "monitor:0".to_string(),
+        index: 0,
+        name: format!(
+            "X11 display ({}x{})",
+            x11_session.bounds().width,
+            x11_session.bounds().height
+        ),
+        bounds: x11_session.bounds(),
+        primary: true,
+        scale_percent: 100,
+    }];
+    #[cfg(not(target_os = "linux"))]
     let monitors = cd::enumerate_monitors();
     if monitors.is_empty() {
         return Err(
@@ -1549,18 +1565,64 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
         .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
     let fps = settings.basic.fps.max(1);
+    let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
     let settings = settings.clone();
 
+    struct ActiveBasicSink {
+        sink: crate::container_recording::ContainerMediaSink,
+        path: PathBuf,
+        target_w: usize,
+        target_h: usize,
+        fps_num: u128,
+        fps_den: u128,
+        started: Instant,
+        sink_frames: u64,
+        vfr_pending: Option<(Vec<u8>, u64)>,
+    }
+
+    let finish_active_sink = |mut active: ActiveBasicSink,
+                              cfr: bool,
+                              recorded_frames: &mut u64,
+                              frames_c: &AtomicU64| -> R<Option<PathBuf>> {
+        if cfr {
+            if active.sink_frames > 0 {
+                let denom = 1_000_000_000 * active.fps_den;
+                let final_target = ((active.started.elapsed().as_nanos() * active.fps_num + denom / 2)
+                    / denom)
+                    .max(1) as u64;
+                while active.sink_frames < final_target {
+                    active.sink.push_duplicate_frame()?;
+                    active.sink_frames += 1;
+                    *recorded_frames += 1;
+                    frames_c.store(*recorded_frames, Ordering::Relaxed);
+                }
+                active.sink.finish()?;
+                return Ok(Some(active.path));
+            }
+        } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
+            let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
+            let end_us = active.started.elapsed().as_micros() as u64;
+            let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            active.sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            active.sink_frames += 1;
+            *recorded_frames += 1;
+            frames_c.store(*recorded_frames, Ordering::Relaxed);
+            active.sink.finish()?;
+            return Ok(Some(active.path));
+        }
+        Ok(None)
+    };
+
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         let started = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
         let mut session = BasicSession::new(&settings.basic);
         session.set_model(load_sr_model());
-        let mut sink_opt: Option<(crate::container_recording::ContainerMediaSink, PathBuf, usize, usize)> = None;
+        let mut sink_opt: Option<ActiveBasicSink> = None;
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
         let mut recorded_frames = 0u64;
@@ -1568,6 +1630,9 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
             let pts_ms = started.elapsed().as_millis() as u64;
+            #[cfg(target_os = "linux")]
+            let (gw, gh, bgra) = x11_session.capture_region_bgra(region)?;
+            #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
             let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;
 
@@ -1580,9 +1645,10 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                     if let AutomationEvent::Stop(reason) = step.action {
                         last_stop_reason = Some(reason);
                     }
-                    if let Some((sink, path, _, _)) = sink_opt.take() {
-                        sink.finish()?;
-                        last_output = Some(path);
+                    if let Some(active) = sink_opt.take() {
+                        if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                            last_output = Some(path);
+                        }
                     }
                 }
                 _ => {}
@@ -1610,30 +1676,74 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                     let _ = opts.apply_registry(&reg);
                 }
                 opts.container = container;
+                opts.cfr = cfr;
                 opts.rate_control = settings.basic.rate_control.clone();
                 opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(
                     &settings.basic.video_codec,
                 )?;
+                let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
                 let created = crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
-                sink_opt = Some((created, out_path, w, h));
+                sink_opt = Some(ActiveBasicSink {
+                    sink: created,
+                    path: out_path,
+                    target_w: w,
+                    target_h: h,
+                    fps_num,
+                    fps_den,
+                    started: Instant::now(),
+                    sink_frames: 0,
+                    vfr_pending: None,
+                });
             }
 
-            if let Some((sink, _, target_w, target_h)) = sink_opt.as_mut() {
-                let fitted = fit_to_encoder(&out_frame, *target_w as u32, *target_h as u32)?;
-                sink.push_bgra(&fitted.bgra)?;
-                recorded_frames += 1;
-                frames_c.store(recorded_frames, Ordering::Relaxed);
+            if let Some(active) = sink_opt.as_mut() {
+                let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                if cfr {
+                    if active.sink_frames > 0 {
+                        let slots_before = ((active.started.elapsed().as_nanos() * active.fps_num)
+                            / (1_000_000_000 * active.fps_den)) as u64;
+                        while active.sink_frames < slots_before {
+                            active.sink.push_duplicate_frame()?;
+                            active.sink_frames += 1;
+                            recorded_frames += 1;
+                            frames_c.store(recorded_frames, Ordering::Relaxed);
+                        }
+                    }
+                    active.sink.push_bgra(&fitted.bgra)?;
+                    active.sink_frames += 1;
+                    recorded_frames += 1;
+                    frames_c.store(recorded_frames, Ordering::Relaxed);
+                } else {
+                    let capture_pts_us = if active.vfr_pending.is_none() {
+                        0
+                    } else {
+                        active.started.elapsed().as_micros() as u64
+                    };
+                    if let Some((prev_bgra, prev_pts_us)) =
+                        active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                    {
+                        let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                        active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                        active.sink_frames += 1;
+                        recorded_frames += 1;
+                        frames_c.store(recorded_frames, Ordering::Relaxed);
+                    }
+                }
             }
 
             let spent = tick.elapsed();
             if spent < interval {
-                std::thread::sleep(interval - spent);
+                let mut remain = interval - spent;
+                while !remain.is_zero() && !stop_c.load(Ordering::Relaxed) {
+                    let step_sleep = remain.min(Duration::from_millis(10));
+                    std::thread::sleep(step_sleep);
+                    remain = remain.saturating_sub(step_sleep);
+                }
             }
         }
 
-        if let Some((sink, path, _, _)) = sink_opt.take() {
-            if recorded_frames > 0 {
-                sink.finish()?;
+        if let Some(active) = sink_opt.take() {
+            if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
                 last_output = Some(path);
             }
         }

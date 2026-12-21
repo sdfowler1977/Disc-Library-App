@@ -258,15 +258,90 @@ fn assert_ffmpeg_decodes_cleanly(path: &Path) {
     );
 }
 
+struct XvfbSession {
+    child: Child,
+    display: String,
+}
+
+impl XvfbSession {
+    fn start(screen_spec: &str) -> Self {
+        let mut child = Command::new("Xvfb")
+            .args(["-displayfd", "1", "-noreset", "-screen", "0", screen_spec, "-nolisten", "tcp"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Xvfb must be installed in test environment");
+        let mut line = String::new();
+        let read = BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap_or(0);
+        let num = line.trim();
+        if read == 0 || num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "Xvfb failed to report a ready display (stdout={line:?}, stderr={err_buf})"
+            );
+        }
+        Self {
+            child,
+            display: format!(":{num}"),
+        }
+    }
+}
+
+impl Drop for XvfbSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn is_etxtbsy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
+fn output_retrying_etxtbsy(cmd: &mut Command) -> std::process::Output {
+    for attempt in 0..30 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if is_etxtbsy(&e) && attempt + 1 < 30 => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => panic!("failed to run command {cmd:?}: {e}"),
+        }
+    }
+    unreachable!()
+}
+
+fn spawn_retrying_etxtbsy(cmd: &mut Command) -> Child {
+    for attempt in 0..30 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(e) if is_etxtbsy(&e) && attempt + 1 < 30 => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => panic!("failed to spawn command {cmd:?}: {e}"),
+        }
+    }
+    unreachable!()
+}
+
 fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> String {
     let bin = env!("CARGO_BIN_EXE_disc-library");
-    let mut cmd = Command::new("xvfb-run");
+    let xvfb = XvfbSession::start("640x360x24");
+    let mut cmd = Command::new(bin);
     cmd.env("DISC_LIBRARY_DATA", &work.0);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
-    cmd.args(["-a", "-s", "-screen 0 640x360x24", "--", bin]);
+    cmd.env("DISPLAY", &xvfb.display);
+    cmd.env_remove("XAUTHORITY");
     cmd.args(extra_args);
     cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
-    let out = cmd.output().expect("xvfb-run screen capture");
+    let out = output_retrying_etxtbsy(&mut cmd);
     assert!(
         out.status.success(),
         "CLI screen capture failed (args={extra_args:?}): stdout={} stderr={}",
@@ -918,18 +993,20 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
     let src_bin = PathBuf::from(env!("CARGO_BIN_EXE_disc-library"));
     let reloc_bin = bin_dir.join("disc-library");
-    fs::copy(&src_bin, &reloc_bin).unwrap();
+    if fs::hard_link(&src_bin, &reloc_bin).is_err() {
+        fs::copy(&src_bin, &reloc_bin).unwrap();
+    }
     assert!(!bin_dir.join("design").exists());
     assert!(!run_cwd.join("design").exists());
 
     // 2a. Relocated CLI succeeds.
-    let cli_out = Command::new(&reloc_bin)
+    let mut cli_cmd = Command::new(&reloc_bin);
+    cli_cmd
         .current_dir(&run_cwd)
         .env("DISC_LIBRARY_DATA", &data_dir)
         .env("CUDA_VISIBLE_DEVICES", "")
-        .args(["--settings-get", "capture.mode"])
-        .output()
-        .unwrap();
+        .args(["--settings-get", "capture.mode"]);
+    let cli_out = output_retrying_etxtbsy(&mut cli_cmd);
     assert!(
         cli_out.status.success(),
         "relocated CLI failed: {}",
@@ -944,14 +1021,14 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         .local_addr()
         .unwrap()
         .port();
-    let srv_child = Command::new(&reloc_bin)
+    let mut srv_cmd = Command::new(&reloc_bin);
+    srv_cmd
         .current_dir(&run_cwd)
         .env("DISC_LIBRARY_DATA", &data_dir)
         .env("CUDA_VISIBLE_DEVICES", "")
         .args(["--serve", &port.to_string()])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped());
+    let srv_child = spawn_retrying_etxtbsy(&mut srv_cmd);
     let mut srv = Server {
         child: srv_child,
         addr: format!("127.0.0.1:{port}"),
@@ -978,24 +1055,22 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
     // 2c. Relocated GUI --snapshot under Xvfb succeeds without design/ on disk,
     //     and renders real distinct Preview (Amber) and Program (Blue) monitor pictures.
+    let xvfb = XvfbSession::start("1600x1000x24");
     for screen in ["settings", "studio", "capture"] {
         let png = snap_dir.join(format!("{screen}.png"));
-        let snap_out = Command::new("xvfb-run")
+        let mut snap_cmd = Command::new(&reloc_bin);
+        snap_cmd
             .current_dir(&run_cwd)
             .env("DISC_LIBRARY_DATA", &data_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
             .args([
-                "-a",
-                "-s",
-                "-screen 0 1600x1000x24",
-                "--",
-                reloc_bin.to_str().unwrap(),
                 "--snapshot",
                 png.to_str().unwrap(),
                 screen,
-            ])
-            .output()
-            .unwrap();
+            ]);
+        let snap_out = output_retrying_etxtbsy(&mut snap_cmd);
         assert!(
             snap_out.status.success(),
             "relocated GUI --snapshot {screen} failed: stdout={} stderr={}",
@@ -1037,4 +1112,134 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         pgm_px[2] > 130 && pgm_px[0] < 60,
         "Program monitor must render real Blue program scene frame, got RGB {pgm_px:?}"
     );
+}
+
+#[test]
+fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
+    for (timing, extra) in [("cfr", &["--capture-timing", "cfr"][..]), ("vfr", &["--capture-timing", "vfr"][..])] {
+        let work = Work::new(&format!("timing-{timing}"));
+        let target = work.file(&format!("capture_{timing}.mp4"));
+        let receipt = run_cli_screen_capture(&work, &target, extra);
+        assert!(target.is_file(), "{timing} capture missing: {receipt}");
+
+        let probe = ffprobe_json(&target);
+        let dur: f64 = probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (0.85..=2.5).contains(&dur),
+            "{timing} 1s capture must preserve wall-clock duration, got {dur}s (receipt={receipt})"
+        );
+        let v_stream = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .unwrap();
+        assert_eq!(v_stream["codec_name"], "h264");
+        if timing == "cfr" {
+            let nb_frames: u64 = v_stream["nb_frames"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                nb_frames >= 25,
+                "CFR 1s capture at 30fps must emit held frames to cover wall time, got {nb_frames} frames (dur={dur}s)"
+            );
+        }
+        assert_ffmpeg_decodes_cleanly(&target);
+    }
+}
+
+#[test]
+fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
+    use disc_library::timeline_edl::{AudioChannel, Rational, Timeline, TrackKind};
+    use std::collections::BTreeSet;
+
+    for count in [12usize, 80usize] {
+        let work = Work::new(&format!("nle-all-discrete-{count}"));
+        work.set_setting("capture.mode", "professional");
+        work.set_setting("studio.audio_tracks", &count.to_string());
+        work.set_setting("nle.interchange_format", "all");
+        work.set_setting("nle.audio_track_layout", "all_discrete");
+        work.set_setting("nle.timecode_source", "zero_start");
+
+        let src_media = work.media_fixture_with_sound("discrete_src", 120, 440.0, 660.0);
+        let server = Server::start(&work);
+        server.call("scene_new", json!({"name": "DiscreteScene", "width": 96, "height": 64}));
+        server.call(
+            "source_switch",
+            json!({"kind": "media", "id": src_media, "scene": "DiscreteScene"}),
+        );
+        server.call(
+            "capture_start",
+            json!({"name": format!("discrete_{count}"), "scene": "DiscreteScene"}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server.call("studio_status", json!({}));
+            if st["capture"]["frames"].as_u64().unwrap_or(0) >= 6 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timeout waiting for frames in discrete_{count}");
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let stopped = server.call("capture_stop", json!({}));
+        let sidecars = stopped["interchange_files"]
+            .as_array()
+            .expect("interchange_files sidecars");
+        assert_eq!(sidecars.len(), 3);
+
+        let mut saw_xml = false;
+        let mut saw_edl = false;
+        let mut saw_aaf = false;
+        for s in sidecars {
+            let path = PathBuf::from(s.as_str().unwrap());
+            let body = fs::read_to_string(&path).unwrap();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("fcpxml") => {
+                    saw_xml = true;
+                    let tl = Timeline::from_xml(&body).unwrap();
+                    let channels: Vec<AudioChannel> = tl
+                        .tracks
+                        .iter()
+                        .filter_map(|t| match t.kind {
+                            TrackKind::Audio(ch) => Some(ch),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(channels.len(), count);
+                    let unique: BTreeSet<AudioChannel> = channels.iter().copied().collect();
+                    assert_eq!(unique.len(), count);
+                    let desigs: BTreeSet<String> = channels.iter().map(|c| c.designation()).collect();
+                    assert_eq!(desigs.len(), count);
+                }
+                Some("edl") => {
+                    saw_edl = true;
+                    let tl = Timeline::from_edl_text(&body, Rational::from_int(30)).unwrap();
+                    let channels: Vec<AudioChannel> = tl
+                        .tracks
+                        .iter()
+                        .filter_map(|t| match t.kind {
+                            TrackKind::Audio(ch) => Some(ch),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(channels.len(), count);
+                    let unique: BTreeSet<AudioChannel> = channels.iter().copied().collect();
+                    assert_eq!(unique.len(), count);
+                }
+                Some("aaf") => {
+                    saw_aaf = true;
+                    assert!(body.contains("audio_layout=\"all_discrete\""));
+                    assert!(body.contains(&format!("name=\"A{count}\"")));
+                }
+                other => panic!("unexpected sidecar extension: {other:?}"),
+            }
+        }
+        assert!(saw_xml && saw_edl && saw_aaf);
+    }
 }

@@ -1639,8 +1639,13 @@ impl Studio {
                         .filter(|e| e.at_ms >= started_at_ms)
                         .map(|e| (e.kind.clone(), e.at_ms.saturating_sub(started_at_ms), e.detail.clone()))
                         .collect();
-                    let active_audio_sources =
-                        1 + crate::screen_capture::studio::recorder::audio_sources(&st.scenes).len();
+                    let configured_tracks = usize::try_from(
+                        st.limits.get_int("studio.audio_tracks").unwrap_or(0).max(0),
+                    )
+                    .unwrap_or(0);
+                    let active_audio_sources = (1
+                        + crate::screen_capture::studio::recorder::audio_sources(&st.scenes).len())
+                    .max(configured_tracks);
                     let post = finalize_recording_deliverables(
                         &summary.output,
                         summary.frames,
@@ -5133,9 +5138,9 @@ fn finalize_recording_deliverables(
                 AudioChannel::Mono { group: 2, index: 1 },
                 AudioChannel::Mono { group: 2, index: 2 },
             ],
-            "all_discrete" => (0..active_audio_sources.clamp(1, 8))
+            "all_discrete" => (0..active_audio_sources.max(1))
                 .map(|i| AudioChannel::Mono {
-                    group: if i < 4 { 1 } else { 2 },
+                    group: ((i / 4) + 1) as u32,
                     index: ((i % 4) + 1) as u8,
                 })
                 .collect(),
@@ -5335,6 +5340,90 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {
+        use disc_library::timeline_edl::{AudioChannel, Rational, Timeline, TrackKind};
+        use std::collections::BTreeSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dl-nle-all-discrete-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut reg = crate::settings_registry::SettingsRegistry::new();
+        reg.set_mode(crate::settings_registry::Mode::Professional);
+        reg.set_user(
+            "nle.interchange_format",
+            crate::settings_registry::SettingValue::Text("all".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            "nle.audio_track_layout",
+            crate::settings_registry::SettingValue::Text("all_discrete".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            "nle.timecode_source",
+            crate::settings_registry::SettingValue::Text("zero_start".into()),
+        )
+        .unwrap();
+
+        for (sources, expected) in [(0usize, 1usize), (12, 12), (80, 80)] {
+            let media = dir.join(format!("discrete_{sources}.mp4"));
+            fs::write(&media, b"placeholder").unwrap();
+            let post = finalize_recording_deliverables(&media, 30, 30, &reg, &[], sources);
+            assert_eq!(post.interchange_files.len(), 3);
+
+            let xml_path = dir.join(format!("discrete_{sources}.fcpxml"));
+            let edl_path = dir.join(format!("discrete_{sources}.edl"));
+            let aaf_path = dir.join(format!("discrete_{sources}.aaf"));
+
+            let xml_text = fs::read_to_string(&xml_path).unwrap();
+            let parsed_xml = Timeline::from_xml(&xml_text).unwrap();
+            let xml_audio: Vec<AudioChannel> = parsed_xml
+                .tracks
+                .iter()
+                .filter_map(|t| match t.kind {
+                    TrackKind::Audio(ch) => Some(ch),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(xml_audio.len(), expected, "fcpxml audio count for {sources}");
+            let unique_channels: BTreeSet<AudioChannel> = xml_audio.iter().copied().collect();
+            assert_eq!(
+                unique_channels.len(),
+                expected,
+                "fcpxml must assign unique (group, index) per channel for {sources}"
+            );
+            let unique_desigs: BTreeSet<String> =
+                xml_audio.iter().map(|c| c.designation()).collect();
+            assert_eq!(
+                unique_desigs.len(),
+                expected,
+                "fcpxml must assign unique channel designations for {sources}"
+            );
+
+            let edl_text = fs::read_to_string(&edl_path).unwrap();
+            let parsed_edl = Timeline::from_edl_text(&edl_text, Rational::from_int(30)).unwrap();
+            let edl_audio: Vec<AudioChannel> = parsed_edl
+                .tracks
+                .iter()
+                .filter_map(|t| match t.kind {
+                    TrackKind::Audio(ch) => Some(ch),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(edl_audio.len(), expected, "edl audio count for {sources}");
+            assert_eq!(edl_audio, xml_audio, "edl and fcpxml channels must match");
+
+            let aaf_text = fs::read_to_string(&aaf_path).unwrap();
+            assert!(aaf_text.contains(&format!("name=\"A{expected}\"")));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn settings_grid() {

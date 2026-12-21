@@ -581,16 +581,16 @@ fn drop_frame_index(reading: Timecode, nominal: u32) -> Result<i64, TimelineErro
 pub enum AudioChannel {
     /// One sound channel of a group.
     Mono {
-        /// The group the channel belongs to: one or two.
-        group: u8,
-        /// The place of the channel inside the group: one to four.
+        /// The 1-based channel group (groups 1 and 2 use traditional A/B; 3+ use G<n>).
+        group: u32,
+        /// The 1-based place of the channel inside the group (1..=4 per group).
         index: u8,
     },
     /// A pair of sound channels.
     Stereo {
-        /// The group the pair belongs to: one or two.
-        group: u8,
-        /// The place of the pair inside the group: one or four.
+        /// The 1-based channel group (groups 1 and 2 use traditional AA/BB; 3+ use G<n>).
+        group: u32,
+        /// The 1-based place of the pair inside the group (1..=4 per group).
         index: u8,
     },
 }
@@ -600,19 +600,31 @@ impl AudioChannel {
     pub fn designation(&self) -> String {
         match *self {
             AudioChannel::Mono { group, index } => {
-                let group = if group <= 1 { 'A' } else { 'B' };
-                if index <= 1 {
-                    group.to_string()
+                let g = group.max(1);
+                let idx = index.max(1);
+                if g <= 2 && idx <= 4 {
+                    let letter = if g == 1 { 'A' } else { 'B' };
+                    if idx == 1 {
+                        letter.to_string()
+                    } else {
+                        format!("{letter}{idx}")
+                    }
                 } else {
-                    format!("{group}{index}")
+                    format!("G{g}C{idx}")
                 }
             }
             AudioChannel::Stereo { group, index } => {
-                let group = if group <= 1 { 'A' } else { 'B' };
-                if index <= 1 {
-                    format!("{group}{group}")
+                let g = group.max(1);
+                let idx = index.max(1);
+                if g <= 2 && idx <= 4 {
+                    let letter = if g == 1 { 'A' } else { 'B' };
+                    if idx == 1 {
+                        format!("{letter}{letter}")
+                    } else {
+                        format!("{letter}{letter}{idx}")
+                    }
                 } else {
-                    format!("{group}{group}{index}")
+                    format!("G{g}S{idx}")
                 }
             }
         }
@@ -621,11 +633,30 @@ impl AudioChannel {
     /// The channel a name in an edit list stands for.
     pub fn from_designation(text: &str) -> Option<AudioChannel> {
         let text = text.to_ascii_uppercase();
+        if let Some(rest) = text.strip_prefix('G') {
+            if let Some((g_str, i_str)) = rest.split_once('C') {
+                let group: u32 = g_str.parse().ok()?;
+                let index: u8 = i_str.parse().ok()?;
+                if group == 0 || index == 0 {
+                    return None;
+                }
+                return Some(AudioChannel::Mono { group, index });
+            }
+            if let Some((g_str, i_str)) = rest.split_once('S') {
+                let group: u32 = g_str.parse().ok()?;
+                let index: u8 = i_str.parse().ok()?;
+                if group == 0 || index == 0 {
+                    return None;
+                }
+                return Some(AudioChannel::Stereo { group, index });
+            }
+            return None;
+        }
         let mut characters = text.chars();
         let group_char = characters.next()?;
         let group = match group_char {
-            'A' => 1u8,
-            'B' => 2u8,
+            'A' => 1u32,
+            'B' => 2u32,
             _ => return None,
         };
         let rest: String = characters.collect();

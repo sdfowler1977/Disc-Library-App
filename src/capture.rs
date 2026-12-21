@@ -210,21 +210,31 @@ pub fn list_sources() -> Vec<CaptureSource> {
         .collect()
 }
 
-pub fn start_capture_with(
-    source: &CaptureSource,
-    out: PathBuf,
-    video: disc_os_ffi::encode_settings::VideoEncodeSettings,
-    audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
-    cfr: bool,
-) -> R<CaptureHandle> {
-    let reg = crate::engine_cli::runtime_settings().ok();
-    let container = reg
-        .as_ref()
-        .and_then(|r| r.get_text("output.container").ok())
-        .and_then(|c| crate::container_recording::RecordingContainer::parse(&c))
-        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
-    let out = crate::container_recording::with_container_extension(&out, container);
-    start_capture_with_container(source, out, video, audio, cfr, container, reg.as_ref())
+fn sleep_until_or_stop(start: Instant, target_ns: u128, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now_ns = start.elapsed().as_nanos();
+        if now_ns >= target_ns {
+            return false;
+        }
+        let remain_ns = (target_ns - now_ns).min(10_000_000) as u64;
+        thread::sleep(Duration::from_nanos(remain_ns));
+    }
+}
+
+fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
+    (u128::from(slot) * 1_000_000_000 * fps_den) / fps_num
+}
+
+fn cfr_elapsed_slots(elapsed_ns: u128, fps_num: u128, fps_den: u128) -> u64 {
+    ((elapsed_ns * fps_num) / (1_000_000_000 * fps_den)) as u64
+}
+
+fn cfr_final_frame_target(elapsed_ns: u128, fps_num: u128, fps_den: u128) -> u64 {
+    let denom = 1_000_000_000 * fps_den;
+    ((elapsed_ns * fps_num + denom / 2) / denom).max(1) as u64
 }
 
 #[cfg(not(windows))]
@@ -233,20 +243,30 @@ pub fn start_capture_with_container(
     out: PathBuf,
     video: disc_os_ffi::encode_settings::VideoEncodeSettings,
     audio: Vec<disc_os_ffi::encode_settings::AudioTrackSettings>,
-    _cfr: bool,
+    cfr: bool,
     container: crate::container_recording::RecordingContainer,
     registry: Option<&disc_library::settings_registry::SettingsRegistry>,
 ) -> R<CaptureHandle> {
     use disc_os_ffi::capture_devices as cd;
-    let monitors = cd::enumerate_monitors();
-    if monitors.is_empty() {
-        return Err(
-            "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
-                .into(),
-        );
-    }
-    let idx = (source.hwnd.max(0) as usize).min(monitors.len() - 1);
-    let rect = monitors[idx].bounds.even();
+    #[cfg(target_os = "linux")]
+    let (mut x11_session, rect) = {
+        let _display_idx = source.hwnd.max(0) as usize;
+        let session = cd::X11CaptureSession::open()?;
+        let rect = session.bounds().even();
+        (session, rect)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let rect = {
+        let monitors = cd::enumerate_monitors();
+        if monitors.is_empty() {
+            return Err(
+                "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
+                    .into(),
+            );
+        }
+        let idx = (source.hwnd.max(0) as usize).min(monitors.len() - 1);
+        monitors[idx].bounds.even()
+    };
     if rect.width < 16 || rect.height < 16 {
         return Err(format!(
             "Display region {}x{} is too small to record",
@@ -270,11 +290,13 @@ pub fn start_capture_with_container(
         opts.apply_registry(reg)?;
     }
     opts.container = container;
+    opts.cfr = cfr;
     opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
     opts.rate_control = video.rate_control.as_str().to_owned();
     if video.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = video.keyframe_interval_frames;
     }
+    let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
     let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
@@ -287,53 +309,127 @@ pub fn start_capture_with_container(
 
     let worker = thread::spawn(move || -> R<CaptureSummary> {
         let start_time = Instant::now();
-        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
+        let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
         let mut count = 0u64;
         let mut audio_emitted = 0u64;
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
 
-        while !stop_c.load(Ordering::Relaxed) {
-            let tick = Instant::now();
+        let mut grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
+            #[cfg(target_os = "linux")]
+            let (gw, gh, bgra) = x11_session.capture_region_bgra(rect)?;
+            #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
             if gw == w && gh == h {
-                sink.push_bgra(&bgra)?;
+                Ok(bgra)
             } else {
                 let frame = crate::screen_capture::frame::Frame::from_bgra(
                     gw as u32,
                     gh as u32,
-                    start_time.elapsed().as_millis() as u64,
+                    pts_ms,
                     bgra,
                 )?;
                 let fitted = crate::screen_capture::basic::fit_to_encoder(&frame, w as u32, h as u32)?;
-                sink.push_bgra(&fitted.bgra)?;
+                Ok(fitted.bgra)
             }
-            count += 1;
-            frames_c.store(count, Ordering::Relaxed);
+        };
 
-            if a_rate > 0 && a_ch > 0 {
-                let target_frames = (count * u64::from(a_rate)) / u64::from(fps);
-                if target_frames > audio_emitted {
-                    let delta = (target_frames - audio_emitted) as usize;
-                    let silence = vec![0.0f32; delta * a_ch];
-                    sink.push_audio(&silence)?;
-                    audio_emitted = target_frames;
+        let emit_audio_to = |sink: &mut crate::container_recording::ContainerMediaSink,
+                             audio_emitted: &mut u64,
+                             target_frames: u64| -> R<()> {
+            if a_rate > 0 && a_ch > 0 && target_frames > *audio_emitted {
+                let delta = (target_frames - *audio_emitted) as usize;
+                let silence = vec![0.0f32; delta * a_ch];
+                sink.push_audio(&silence)?;
+                *audio_emitted = target_frames;
+            }
+            Ok(())
+        };
+
+        if cfr {
+            while !stop_c.load(Ordering::Relaxed) {
+                if count > 0 {
+                    let next_ns = cfr_slot_time_ns(count, fps_num, fps_den);
+                    if sleep_until_or_stop(start_time, next_ns, &stop_c) {
+                        break;
+                    }
+                }
+                let capture_elapsed = start_time.elapsed();
+                if count > 0 {
+                    let slots_before = cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
+                    while count < slots_before {
+                        sink.push_duplicate_frame()?;
+                        count += 1;
+                        frames_c.store(count, Ordering::Relaxed);
+                    }
+                }
+                let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
+                sink.push_bgra(&bgra)?;
+                count += 1;
+                frames_c.store(count, Ordering::Relaxed);
+
+                let target_audio = ((u128::from(count) * u128::from(a_rate) * fps_den) / fps_num) as u64;
+                emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
+            }
+
+            let final_elapsed = start_time.elapsed();
+            if count == 0 {
+                let bgra = grab_fitted(0)?;
+                sink.push_bgra(&bgra)?;
+                count = 1;
+                frames_c.store(1, Ordering::Relaxed);
+            }
+            let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
+            while count < final_target {
+                sink.push_duplicate_frame()?;
+                count += 1;
+                frames_c.store(count, Ordering::Relaxed);
+            }
+            let target_audio = ((u128::from(count) * u128::from(a_rate) * fps_den) / fps_num) as u64;
+            emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
+        } else {
+            let mut pending: Option<(Vec<u8>, u64)> = None;
+            let mut last_capture_ns: u128 = 0;
+
+            while !stop_c.load(Ordering::Relaxed) {
+                if pending.is_some()
+                    && sleep_until_or_stop(start_time, last_capture_ns + min_frame_ns, &stop_c)
+                {
+                    break;
+                }
+                let elapsed = start_time.elapsed();
+                let capture_pts_us = if pending.is_none() {
+                    0
+                } else {
+                    elapsed.as_micros() as u64
+                };
+                last_capture_ns = elapsed.as_nanos();
+                let bgra = grab_fitted(elapsed.as_millis() as u64)?;
+                if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
+                    let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                    sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                    count += 1;
+                    frames_c.store(count, Ordering::Relaxed);
+                    let target_audio =
+                        (u128::from(prev_pts_us.saturating_add(dur_us)) * u128::from(a_rate) / 1_000_000) as u64;
+                    emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
                 }
             }
 
-            let spent = tick.elapsed();
-            if spent < interval {
-                thread::sleep(interval - spent);
+            let end_us = start_time.elapsed().as_micros() as u64;
+            if pending.is_none() {
+                let bgra = grab_fitted(0)?;
+                pending = Some((bgra, 0));
             }
-        }
-
-        // Ensure at least 1 picture is written even if stop() raced immediately after start.
-        if count == 0 {
-            let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
-            let frame = crate::screen_capture::frame::Frame::from_bgra(gw as u32, gh as u32, 0, bgra)?;
-            let fitted = crate::screen_capture::basic::fit_to_encoder(&frame, w as u32, h as u32)?;
-            sink.push_bgra(&fitted.bgra)?;
-            count = 1;
-            frames_c.store(1, Ordering::Relaxed);
+            if let Some((last_bgra, last_pts_us)) = pending {
+                let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+                sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+                count += 1;
+                frames_c.store(count, Ordering::Relaxed);
+                let target_audio =
+                    (u128::from(last_pts_us.saturating_add(dur_us)) * u128::from(a_rate) / 1_000_000) as u64;
+                emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
+            }
         }
 
         sink.finish()?;
@@ -415,6 +511,8 @@ pub fn start_capture_with_container(
             opts.apply_registry(reg)?;
         }
         opts.container = container;
+        opts.cfr = cfr;
+        let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
@@ -424,31 +522,95 @@ pub fn start_capture_with_container(
         let worker = thread::spawn(move || -> R<CaptureSummary> {
             let wasapi = ffi::WasapiLoopback::open();
             let mut bgra = vec![0u8; w * h * 4];
-            let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+            let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
+            let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
             let start_time = Instant::now();
             let mut v_idx = 0u64;
-            while !stop_c.load(Ordering::Relaxed) {
-                let tick = Instant::now();
-                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
-                sink.push_bgra(&bgra)?;
-                if let Some(ref wa) = wasapi {
-                    let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
-                    if !pcm.is_empty() {
-                        sink.push_audio_i16_le(&pcm)?;
+            if cfr {
+                while !stop_c.load(Ordering::Relaxed) {
+                    if v_idx > 0 {
+                        let next_ns = cfr_slot_time_ns(v_idx, fps_num, fps_den);
+                        if sleep_until_or_stop(start_time, next_ns, &stop_c) {
+                            break;
+                        }
+                    }
+                    let capture_elapsed = start_time.elapsed();
+                    if v_idx > 0 {
+                        let slots_before =
+                            cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
+                        while v_idx < slots_before {
+                            sink.push_duplicate_frame()?;
+                            v_idx += 1;
+                            frames_c.store(v_idx, Ordering::Relaxed);
+                        }
+                    }
+                    ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                    sink.push_bgra(&bgra)?;
+                    if let Some(ref wa) = wasapi {
+                        let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        if !pcm.is_empty() {
+                            sink.push_audio_i16_le(&pcm)?;
+                        }
+                    }
+                    v_idx += 1;
+                    frames_c.store(v_idx, Ordering::Relaxed);
+                }
+                let final_elapsed = start_time.elapsed();
+                if v_idx == 0 {
+                    ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                    sink.push_bgra(&bgra)?;
+                    v_idx = 1;
+                    frames_c.store(1, Ordering::Relaxed);
+                }
+                let final_target = cfr_final_frame_target(final_elapsed.as_nanos(), fps_num, fps_den);
+                while v_idx < final_target {
+                    sink.push_duplicate_frame()?;
+                    v_idx += 1;
+                    frames_c.store(v_idx, Ordering::Relaxed);
+                }
+            } else {
+                let mut pending: Option<(Vec<u8>, u64)> = None;
+                let mut last_capture_ns: u128 = 0;
+                while !stop_c.load(Ordering::Relaxed) {
+                    if pending.is_some()
+                        && sleep_until_or_stop(start_time, last_capture_ns + min_frame_ns, &stop_c)
+                    {
+                        break;
+                    }
+                    let elapsed = start_time.elapsed();
+                    let capture_pts_us = if pending.is_none() {
+                        0
+                    } else {
+                        elapsed.as_micros() as u64
+                    };
+                    last_capture_ns = elapsed.as_nanos();
+                    ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                    if let Some(ref wa) = wasapi {
+                        let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        if !pcm.is_empty() {
+                            sink.push_audio_i16_le(&pcm)?;
+                        }
+                    }
+                    if let Some((prev_bgra, prev_pts_us)) =
+                        pending.replace((bgra.clone(), capture_pts_us))
+                    {
+                        let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                        sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                        v_idx += 1;
+                        frames_c.store(v_idx, Ordering::Relaxed);
                     }
                 }
-                v_idx += 1;
-                frames_c.store(v_idx, Ordering::Relaxed);
-                let spent = tick.elapsed();
-                if spent < interval {
-                    thread::sleep(interval - spent);
+                let end_us = start_time.elapsed().as_micros() as u64;
+                if pending.is_none() {
+                    ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                    pending = Some((bgra.clone(), 0));
                 }
-            }
-            if v_idx == 0 {
-                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
-                sink.push_bgra(&bgra)?;
-                v_idx = 1;
-                frames_c.store(1, Ordering::Relaxed);
+                if let Some((last_bgra, last_pts_us)) = pending {
+                    let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+                    sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+                    v_idx += 1;
+                    frames_c.store(v_idx, Ordering::Relaxed);
+                }
             }
             sink.finish()?;
             Ok(CaptureSummary {

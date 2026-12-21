@@ -627,3 +627,58 @@ fn the_engine_hands_back_what_it_was_given() {
     assert!(quick.value_at(seconds(1)).expect("the curve holds a value") > 25.0);
     assert!(quick.value_at(seconds(3)).expect("the curve holds a value") > 75.0);
 }
+
+#[test]
+fn discrete_audio_channels_round_trip_beyond_eight_without_collisions() {
+    use std::collections::BTreeSet;
+
+    let base = Timebase::new(Rational::new(30, 1));
+    for count in [12usize, 80usize] {
+        let mut timeline = Timeline::new(&format!("Discrete{count}"), Rational::new(30, 1));
+        let v = timeline.add_track(TrackKind::Video, "V1", base);
+        timeline
+            .add_clip(v, Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)))
+            .expect("video clip fits");
+
+        let mut expected = Vec::with_capacity(count);
+        let mut designations = BTreeSet::new();
+        for i in 0..count {
+            let ch = AudioChannel::Mono {
+                group: ((i / 4) + 1) as u32,
+                index: ((i % 4) + 1) as u8,
+            };
+            let desig = ch.designation();
+            assert_eq!(AudioChannel::from_designation(&desig), Some(ch));
+            assert!(designations.insert(desig), "collision at audio track {i}");
+            expected.push(ch);
+            let slot = timeline.add_track(TrackKind::Audio(ch), &format!("A{}", i + 1), base);
+            timeline
+                .add_clip(slot, Clip::new("Program", "AX", seconds(0), seconds(2), seconds(0)))
+                .expect("audio clip fits");
+        }
+
+        let xml = timeline.to_xml().expect("xml writes");
+        let back_xml = Timeline::from_xml(&xml).expect("xml reads back");
+        let xml_channels: Vec<AudioChannel> = back_xml
+            .tracks
+            .iter()
+            .filter_map(|t| match t.kind {
+                TrackKind::Audio(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xml_channels, expected);
+
+        let edl = timeline.to_edl_text().expect("edl writes");
+        let back_edl = Timeline::from_edl_text(&edl, Rational::new(30, 1)).expect("edl reads back");
+        let edl_channels: Vec<AudioChannel> = back_edl
+            .tracks
+            .iter()
+            .filter_map(|t| match t.kind {
+                TrackKind::Audio(ch) => Some(ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edl_channels, expected);
+    }
+}

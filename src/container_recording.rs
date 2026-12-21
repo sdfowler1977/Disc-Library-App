@@ -180,6 +180,7 @@ pub struct ContainerEncodeOptions {
     pub width: usize,
     pub height: usize,
     pub fps: (u32, u32),
+    pub cfr: bool,
     pub video_bitrate_kbps: u32,
     pub max_bitrate_kbps: Option<u32>,
     pub rate_control: String,
@@ -231,6 +232,7 @@ impl ContainerEncodeOptions {
             width,
             height,
             fps: (fps.0.max(1), fps.1.max(1)),
+            cfr: true,
             video_bitrate_kbps: video_bitrate_kbps.max(64),
             max_bitrate_kbps: None,
             rate_control: "vbr".into(),
@@ -1195,6 +1197,10 @@ pub struct ContainerMediaSink {
     input_frames: u64,
     output_frames: u64,
     audio_samples_emitted: u64,
+    vfr_durations: Vec<u32>,
+    vfr_total_us: u64,
+    last_hevc_sample: Option<Vec<u8>>,
+    last_bgra: Option<Vec<u8>>,
 }
 
 impl ContainerMediaSink {
@@ -1405,6 +1411,10 @@ impl ContainerMediaSink {
             input_frames: 0,
             output_frames: 0,
             audio_samples_emitted: 0,
+            vfr_durations: Vec::new(),
+            vfr_total_us: 0,
+            last_hevc_sample: None,
+            last_bgra: None,
         })
     }
 
@@ -1439,7 +1449,11 @@ impl ContainerMediaSink {
                     &MediaTags::default(),
                     &[],
                 )?;
-                writer.set_picture_rate(options.fps.0, options.fps.1)?;
+                if options.cfr {
+                    writer.set_picture_rate(options.fps.0, options.fps.1)?;
+                } else {
+                    writer.set_picture_rate(90_000, 1)?;
+                }
                 writer.set_video_config(v_config);
                 let pending_audio_spec = match audio_coder {
                     Some(AudioCoder::Aac { asc, .. }) => Some(AudioTrackSpec::aac(
@@ -1474,11 +1488,12 @@ impl ContainerMediaSink {
             }
             RecordingContainer::HybridMp4 | RecordingContainer::FragmentedMp4 => {
                 let mut tracks = Vec::with_capacity(2);
+                let v_timescale = if options.cfr { options.fps.0 } else { 90_000 };
                 let v_track = if v_fourcc == *b"avc1" {
                     FragTrack::picture(
                         options.width as u32,
                         options.height as u32,
-                        options.fps.0,
+                        v_timescale,
                         *b"eng",
                         &v_config,
                     )
@@ -1488,7 +1503,7 @@ impl ContainerMediaSink {
                         b"hvcC",
                         options.width as u32,
                         options.height as u32,
-                        options.fps.0,
+                        v_timescale,
                         *b"eng",
                         &v_config,
                     )
@@ -1632,7 +1647,6 @@ impl ContainerMediaSink {
 
         let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
-        let seg_pts_ms = seg_pts_us / 1_000;
         let force_idr = self.segment_frames == 0;
 
         let (sample_bytes, keyframe) = match &mut self.video_coder {
@@ -1641,14 +1655,159 @@ impl ContainerMediaSink {
                     enc.encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr);
                 (sample.avcc_sample, sample.keyframe)
             }
-            VideoCoder::Hevc(enc) => (enc.encode_idr_hvcc(&y, &u, &v), true),
+            VideoCoder::Hevc(enc) => {
+                let idr = enc.encode_idr_hvcc(&y, &u, &v);
+                self.last_hevc_sample = Some(idr.clone());
+                (idr, true)
+            }
         };
+        if self.options.split_mode != "none" {
+            self.last_bgra = Some(bgra.to_vec());
+        }
+        self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
+    }
+
+    /// Repeat the most recently encoded video picture for one CFR frame slot
+    /// without re-running color conversion or motion estimation.
+    pub fn push_duplicate_frame(&mut self) -> R<()> {
+        if self.frame_index == 0 {
+            return Err("Cannot duplicate a video frame before any frame has been written".into());
+        }
+        let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        let pts_ms = pts_us / 1_000;
+        let split_due = if self.segment_frames > 0 {
+            match self.options.split_mode.as_str() {
+                "time" if self.options.split_minutes > 0 => {
+                    pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                }
+                "size" if self.options.split_megabytes > 0 => {
+                    self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if split_due {
+            self.rotate_segment()?;
+        }
+
+        if self.segment_frames == 0 {
+            if let Some(bgra) = self.last_bgra.clone() {
+                return self.push_bgra(&bgra);
+            }
+        }
+
+        let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        let (sample_bytes, keyframe) = match &mut self.video_coder {
+            VideoCoder::H264(enc) => {
+                let sample = enc
+                    .encode_duplicate_frame(seg_pts_us)
+                    .ok_or("No reference picture available to hold")?;
+                (sample.avcc_sample, sample.keyframe)
+            }
+            VideoCoder::Hevc(_) => {
+                let sample = self
+                    .last_hevc_sample
+                    .clone()
+                    .ok_or("No encoded HEVC picture available to hold")?;
+                (sample, true)
+            }
+        };
+        self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
+    }
+
+    /// Encode and mux one top-down BGRA8888 frame with an explicit VFR
+    /// presentation timestamp and on-screen duration in microseconds.
+    pub fn push_bgra_vfr(&mut self, bgra: &[u8], pts_us: u64, duration_us: u64) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if bgra.len() != pixels.checked_mul(4).ok_or("Picture dimensions overflow")? {
+            return Err(format!(
+                "Picture has invalid BGRA byte length {} (expected {})",
+                bgra.len(),
+                pixels * 4
+            ));
+        }
+        let (y, u, v) = if self.options.matrix_coefficients == 1 && !self.options.full_range {
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            for px in bgra.chunks_exact(4) {
+                rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            }
+            rgb24_to_yuv420p(&rgb, self.options.width, self.options.height)?
+        } else {
+            bgra_to_yuv420p_with_color(
+                bgra,
+                self.options.width,
+                self.options.height,
+                self.options.matrix_coefficients,
+                self.options.full_range,
+            )
+        };
+
+        let split_due = if self.segment_frames > 0 {
+            match self.options.split_mode.as_str() {
+                "time" if self.options.split_minutes > 0 => {
+                    self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
+                }
+                "size" if self.options.split_megabytes > 0 => {
+                    self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if split_due {
+            self.rotate_segment()?;
+        }
+
+        let clamped_dur_us = duration_us.max(1_000);
+        let seg_pts_us = if self.segment_index == 1 {
+            pts_us
+        } else {
+            self.vfr_total_us
+        };
+        let duration_90k = ((u128::from(clamped_dur_us) * 90_000 + 500_000) / 1_000_000)
+            .clamp(1, u128::from(u32::MAX)) as u32;
+        let force_idr = self.segment_frames == 0;
+
+        let (sample_bytes, keyframe) = match &mut self.video_coder {
+            VideoCoder::H264(enc) => {
+                let (sample, _) =
+                    enc.encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr);
+                (sample.avcc_sample, sample.keyframe)
+            }
+            VideoCoder::Hevc(enc) => {
+                let idr = enc.encode_idr_hvcc(&y, &u, &v);
+                self.last_hevc_sample = Some(idr.clone());
+                (idr, true)
+            }
+        };
+        self.vfr_durations.push(duration_90k);
+        self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+        self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, duration_90k)
+    }
+
+    fn write_video_sample_to_backend(
+        &mut self,
+        sample_bytes: &[u8],
+        keyframe: bool,
+        seg_pts_us: u64,
+        duration_ticks: u32,
+    ) -> R<()> {
+        let seg_pts_ms = seg_pts_us / 1_000;
         self.segment_bytes += sample_bytes.len() as u64;
 
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
         match backend {
             MuxBackend::StandardMp4(writer, _, _) => {
-                writer.write_video_sample(&sample_bytes, keyframe)?;
+                writer.write_video_sample(sample_bytes, keyframe)?;
             }
             MuxBackend::CrashSafeMp4 { recorder, .. } => {
                 // Flush any completed fragment right before a new keyframe (after frame 0)
@@ -1664,8 +1823,8 @@ impl ContainerMediaSink {
                 recorder.add_sample(
                     0,
                     &FragSample {
-                        data: &sample_bytes,
-                        duration: self.options.fps.1,
+                        data: sample_bytes,
+                        duration: duration_ticks,
                         is_key: keyframe,
                         composition_offset: 0,
                     },
@@ -1675,16 +1834,16 @@ impl ContainerMediaSink {
                 }
             }
             MuxBackend::Matroska(mkv) => {
-                mkv.write_video(&sample_bytes, seg_pts_ms, keyframe)?;
+                mkv.write_video(sample_bytes, seg_pts_ms, keyframe)?;
             }
             MuxBackend::QuickTime(qt) => {
-                qt.write_video(&sample_bytes, self.options.fps.1, keyframe)?;
+                qt.write_video(sample_bytes, duration_ticks, keyframe)?;
             }
             MuxBackend::MpegTs(ts) => {
-                ts.write_video(&self.video_coder, &sample_bytes, seg_pts_us, keyframe)?;
+                ts.write_video(&self.video_coder, sample_bytes, seg_pts_us, keyframe)?;
             }
             MuxBackend::Flv(flv) => {
-                flv.write_video(&sample_bytes, seg_pts_ms as u32, keyframe)?;
+                flv.write_video(sample_bytes, seg_pts_ms as u32, keyframe)?;
             }
         }
         self.frame_index += 1;
@@ -1693,17 +1852,28 @@ impl ContainerMediaSink {
     }
 
     fn rotate_segment(&mut self) -> R<()> {
-        let seg_video_ms = (u128::from(self.segment_frames)
-            * 1_000
-            * u128::from(self.options.fps.1)
-            / u128::from(self.options.fps.0.max(1))) as f64;
-        if let Some(prev) = self.backend.take() {
+        let seg_video_ms = if !self.options.cfr && self.vfr_total_us > 0 {
+            (self.vfr_total_us as f64) / 1_000.0
+        } else {
+            (u128::from(self.segment_frames)
+                * 1_000
+                * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0.max(1))) as f64
+        };
+        if let Some(mut prev) = self.backend.take() {
+            if !self.options.cfr && !self.vfr_durations.is_empty() {
+                if let MuxBackend::StandardMp4(ref mut writer, _, _) = prev {
+                    writer.set_video_durations(&self.vfr_durations)?;
+                }
+            }
             Self::finalize_backend(prev, seg_video_ms)?;
         }
         self.segment_index += 1;
         self.segment_frames = 0;
         self.segment_bytes = 0;
         self.audio_samples_emitted = 0;
+        self.vfr_durations.clear();
+        self.vfr_total_us = 0;
         let stem = self
             .base_path
             .file_stem()
@@ -1998,12 +2168,21 @@ impl ContainerMediaSink {
         let tail_audio = self.encode_audio_packets(&[], true);
         self.write_encoded_audio_packets(tail_audio)?;
 
-        let total_video_ms = (u128::from(self.segment_frames)
-            * 1_000
-            * u128::from(self.options.fps.1)
-            / u128::from(self.options.fps.0.max(1))) as f64;
+        let total_video_ms = if !self.options.cfr && self.vfr_total_us > 0 {
+            (self.vfr_total_us as f64) / 1_000.0
+        } else {
+            (u128::from(self.segment_frames)
+                * 1_000
+                * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0.max(1))) as f64
+        };
 
-        let backend = self.backend.take().ok_or("Recording already finished")?;
+        let mut backend = self.backend.take().ok_or("Recording already finished")?;
+        if !self.options.cfr && !self.vfr_durations.is_empty() {
+            if let MuxBackend::StandardMp4(ref mut writer, _, _) = backend {
+                writer.set_video_durations(&self.vfr_durations)?;
+            }
+        }
         Self::finalize_backend(backend, total_video_ms)
     }
 
@@ -2468,7 +2647,7 @@ impl QuickTimeWriter {
             mdat_payload_len: 0,
             width: options.width as u32,
             height: options.height as u32,
-            video_timescale: options.fps.0.max(1),
+            video_timescale: if options.cfr { options.fps.0.max(1) } else { 90_000 },
             v_fourcc,
             v_entry,
             v_samples: Vec::new(),
