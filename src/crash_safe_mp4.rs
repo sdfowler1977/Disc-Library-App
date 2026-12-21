@@ -25,6 +25,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use serde_json::{json, Value};
+
 use crate::media_pipeline::metadata;
 
 /// Size of the buffer used to copy surviving samples from one file to the
@@ -178,6 +180,9 @@ pub struct Summary {
     /// Trailing bytes of the file that recovery did not carry forward. Zero
     /// when every byte of the recording survived.
     pub dropped_bytes: u64,
+    /// How many bytes the file held before recovery. Paired with
+    /// `dropped_bytes` this says how much of the recording was torn.
+    pub file_bytes: u64,
 }
 
 /// A recording in progress.
@@ -1095,6 +1100,7 @@ struct FoundSample {
 
 /// Everything a recovery needs, gathered from a recording.
 struct Collected {
+    file_length: u64,
     ftyp: Vec<u8>,
     shapes: Vec<TrackShape>,
     tables: Vec<TrackTables>,
@@ -1135,6 +1141,91 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
     }
 }
 
+/// The product entry for crash recovery: finish the hybrid recordings a
+/// crash left behind and report what each one holds.
+///
+/// The path names either one recording or a directory of them. A directory is
+/// scanned one level deep: every regular file directly inside it is inspected,
+/// and the files that carry a movie header - the ones this writer produced -
+/// are recovered in place. A file that belongs to another writer, or that
+/// holds no movie header, is left alone; in a directory scan it is not
+/// reported, and named directly it fails the call, because a named file is a
+/// request about that file. A recording that already holds no fragment is
+/// reported as not recovered: `recover` leaves it exactly as it is.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    let requested = input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "crash_safe_recover requires a path".to_owned())?;
+    let path = Path::new(requested);
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("crash_safe_recover: {}: {e}", path.display()))?;
+    let candidates = if metadata.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("crash_safe_recover: {}: {e}", path.display()))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| candidate.is_file())
+            .collect();
+        files.sort();
+        files
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let single = candidates.len() == 1;
+    let mut reports = Vec::new();
+    let mut recovered = 0usize;
+    for candidate in candidates {
+        let found = match inspect(&candidate) {
+            Ok(summary) if !summary.tracks.is_empty() => summary,
+            Ok(_) => {
+                if single {
+                    return Err(format!(
+                        "crash_safe_recover: {} holds no movie header to recover",
+                        candidate.display()
+                    ));
+                }
+                continue;
+            }
+            Err(e) => {
+                if single {
+                    return Err(format!("crash_safe_recover: {e}"));
+                }
+                continue;
+            }
+        };
+        // The receipt reports the recording as recovery found it - the
+        // fragments it held, its size before recovery, and the torn tail
+        // recovery dropped - together with what the recovered file holds now.
+        let fragments = found.fragments;
+        let dropped = found.dropped_bytes;
+        let file_bytes = found.file_bytes;
+        let summary = recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+        if fragments > 0 {
+            recovered += 1;
+        }
+        reports.push(json!({
+            "path": candidate.to_string_lossy(),
+            "recovered": fragments > 0,
+            "fragments": fragments,
+            "dropped_bytes": dropped,
+            "file_bytes": file_bytes,
+            "tracks": summary.tracks.iter().map(|track| json!({
+                "samples": track.samples,
+                "keyframes": track.keyframes,
+                "duration_ms": track.duration_ms,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "recovered": recovered,
+        "files": reports,
+    }))
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".recovering");
@@ -1155,6 +1246,7 @@ fn summarize(collected: &Collected) -> Summary {
         tracks,
         fragments: collected.fragments,
         dropped_bytes: collected.dropped_bytes,
+        file_bytes: collected.file_length,
     }
 }
 
@@ -1382,6 +1474,7 @@ fn collect(path: &Path) -> Result<Collected, String> {
 
     if parsed.is_empty() {
         return Ok(Collected {
+            file_length,
             ftyp,
             shapes: Vec::new(),
             tables: Vec::new(),
@@ -1407,6 +1500,7 @@ fn collect(path: &Path) -> Result<Collected, String> {
         .unwrap_or(0);
 
     Ok(Collected {
+        file_length,
         ftyp,
         shapes: parsed.iter().map(|track| track.shape.clone()).collect(),
         tables,
@@ -2380,6 +2474,147 @@ mod tests {
             bytes,
             "recovering a finished file changed it"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_finishes_an_interrupted_recording_and_reports_it() {
+        let dir = scratch("operation-single");
+        let path = dir.join("recording.mp4");
+        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
+        for index in 0..6usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            if index == 2 {
+                recorder.flush_fragment().expect("fragment");
+            }
+        }
+        // The recorder is dropped without finishing, and the tail of the last
+        // fragment is cut short: exactly what an interruption leaves behind.
+        drop(recorder);
+        let length = std::fs::metadata(&path).expect("metadata").len();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+        file.set_len(length - 16).expect("truncate");
+        drop(file);
+
+        let input = json!({"path": path.to_string_lossy()});
+        let result = operation(&input).expect("operation");
+        assert_eq!(result["recovered"], 1);
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["recovered"], true);
+        assert_eq!(files[0]["fragments"], 1);
+        assert_eq!(files[0]["dropped_bytes"], 16);
+        assert_eq!(files[0]["tracks"][0]["samples"], 3);
+        assert_eq!(files[0]["tracks"][1]["samples"], 2);
+
+        let after = inspect(&path).expect("inspect");
+        assert_eq!(after.fragments, 0);
+        assert_eq!(after.tracks[0].samples, 3);
+        assert_eq!(after.tracks[1].samples, 2);
+
+        // A second run finds nothing left to recover and leaves the file be.
+        let bytes = std::fs::read(&path).expect("read");
+        let again = operation(&input).expect("operation again");
+        assert_eq!(again["recovered"], 0);
+        assert_eq!(again["files"][0]["recovered"], false);
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_scans_a_directory_and_leaves_other_files_alone() {
+        let dir = scratch("operation-dir");
+        let interrupted = dir.join("a-interrupted.mp4");
+        let mut recorder = Recorder::create(&interrupted, &tracks()).expect("create");
+        for index in 0..3usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            recorder.flush_fragment().expect("fragment");
+        }
+        drop(recorder);
+
+        let finished = dir.join("b-finished.mp4");
+        let mut recorder = Recorder::create(&finished, &tracks()).expect("create");
+        for index in 0..2usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            recorder.flush_fragment().expect("fragment");
+        }
+        recorder.finish().expect("finish");
+
+        std::fs::write(dir.join("c-notes.txt"), b"not a recording").expect("write");
+
+        let input = json!({"path": dir.to_string_lossy()});
+        let result = operation(&input).expect("operation");
+        assert_eq!(result["recovered"], 1);
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2, "the plain text file is not a recording");
+        assert_eq!(files[0]["path"], interrupted.to_string_lossy().to_string());
+        assert_eq!(files[0]["recovered"], true);
+        assert_eq!(files[1]["path"], finished.to_string_lossy().to_string());
+        assert_eq!(files[1]["recovered"], false);
+
+        let after = inspect(&interrupted).expect("inspect");
+        assert_eq!(after.fragments, 0);
+        assert_eq!(after.tracks[0].samples, 3);
+        assert_eq!(after.tracks[1].samples, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_requires_a_path_and_refuses_a_file_that_is_not_a_recording() {
+        let dir = scratch("operation-errors");
+        assert!(operation(&json!({})).is_err());
+        assert!(operation(&json!({"path": "  "})).is_err());
+
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"plain text").expect("write");
+        let error = operation(&json!({"path": notes.to_string_lossy()}))
+            .expect_err("a named file without a movie header fails");
+        assert!(error.contains("no movie header"), "{error}");
+
+        let missing = dir.join("missing.mp4");
+        assert!(operation(&json!({"path": missing.to_string_lossy()})).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

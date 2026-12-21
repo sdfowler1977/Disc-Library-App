@@ -588,7 +588,14 @@ impl Delivery {
         }
         let (clock, picture_ticks) = mp4::delayed_rate(fps, 1, tracks[0].start_delay_ms)?;
         tracks[0].timescale = clock;
+        let sound_count = soundtracks.len() + preserved.len() + preserved_matroska.len();
         let recorder = Recorder::create(&request.output, &tracks)?;
+        // The container must carry the picture track plus exactly one track
+        // per soundtrack. A disagreement would send a soundtrack's samples to
+        // the wrong track instead of failing here.
+        if recorder.track_count() != sound_count + 1 {
+            return Err("The container does not carry one track per soundtrack".into());
+        }
         report(follower, Stage::Pictures, 0, 0, "The container is open");
         let topology = ComputeTopology::discover(
             match request.resources {
@@ -607,13 +614,24 @@ impl Delivery {
             engine,
             topology,
             colour,
-            sound_count: soundtracks.len() + preserved.len() + preserved_matroska.len(),
+            sound_count,
             pictures: 0,
             video_bytes: 0,
             audio_bytes: 0,
             route: Route::Software,
             engine_report: String::new(),
         })
+    }
+
+    /// Offer one sample to the container, making what is already waiting
+    /// durable first when it would grow past the ceiling the run was fitted
+    /// into. A very long group of pictures must not hold more resident memory
+    /// than the budget allows.
+    fn feed(&mut self, track: usize, sample: &Sample) -> R<()> {
+        if self.recorder.pending_bytes() as u64 >= self.topology.memory.resident_ceiling_bytes {
+            self.recorder.flush_fragment()?;
+        }
+        self.recorder.add_sample(track, sample)
     }
 
     /// Deliver every picture of the source into the container.
@@ -757,7 +775,14 @@ impl Delivery {
             is_key: frame.keyframe,
             composition_offset: 0,
         };
-        self.recorder.add_sample(0, &sample)?;
+        // A group of pictures ends where the next keyframe begins. Flushing
+        // there makes every earlier group durable, so a crash mid-run leaves
+        // the recording as a hybrid file that recovery can finish instead of
+        // a header with nothing behind it.
+        if keyframe && index > 0 && self.recorder.pending_samples(0) > 0 {
+            self.recorder.flush_fragment()?;
+        }
+        self.feed(0, &sample)?;
         self.pictures += 1;
         self.video_bytes += frame.avcc_sample.len() as u64;
         Ok(())
@@ -793,7 +818,7 @@ impl Delivery {
                 is_key: true,
                 composition_offset: 0,
             };
-            self.recorder.add_sample(index + 1, &sample)?;
+            self.feed(index + 1, &sample)?;
             self.audio_bytes += frame.data.len() as u64;
         }
         Ok(())
@@ -806,7 +831,7 @@ impl Delivery {
                 if duration == 0 { return Err("The source AAC sample has zero duration".into()); }
                 let mut data = mp4::read_sample(&mut file, track, sample_index)?;
                 mp4::clean_aac_sample(&mut data)?;
-                self.recorder.add_sample(track_index + 1, &Sample {
+                self.feed(track_index + 1, &Sample {
                     data: &data, duration, is_key: true, composition_offset: 0,
                 })?;
                 self.audio_bytes += data.len() as u64;
@@ -827,7 +852,7 @@ impl Delivery {
                 if duration == 0 { return Err("The source AAC sample has zero duration".into()); }
                 let mut data = data.clone();
                 mp4::clean_aac_sample(&mut data)?;
-                self.recorder.add_sample(track_index + 1, &Sample {
+                self.feed(track_index + 1, &Sample {
                     data: &data, duration, is_key: true, composition_offset: 0,
                 })?;
                 self.audio_bytes += data.len() as u64;
