@@ -4749,7 +4749,10 @@ impl App for Desktop {
             }
             "settings_get" => {
                 let key = field(x, "key")?;
-                let reg = crate::engine_cli::runtime_settings()?;
+                let mut reg = crate::engine_cli::runtime_settings()?;
+                if key == "enc.device" {
+                    crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                }
                 let desc = reg
                     .descriptor(key)
                     .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
@@ -4783,6 +4786,10 @@ impl App for Desktop {
                         "container": res["container"],
                     }));
                 }
+                let changing_encode_device = key == "enc.device";
+                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                    return Err("Settings unlock when all jobs finish or stop.".into());
+                }
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 let desc = reg
                     .descriptor(key)
@@ -4805,16 +4812,35 @@ impl App for Desktop {
                             .trim()
                             .parse::<f64>()
                             .map_err(|_| format!("Setting '{key}' expects a number"))?;
+                        if !f.is_finite() {
+                            return Err(format!("Setting '{key}' expects a finite number"));
+                        }
                         crate::settings_registry::SettingValue::Float(f)
                     }
                     crate::settings_registry::ValueType::Text => {
                         crate::settings_registry::SettingValue::Text(raw_val.clone())
                     }
                 };
+                if changing_encode_device
+                    && !matches!(raw_val.as_str(), "cpu" | "auto")
+                    && crate::settings_registry::is_valid_compute_device_id(&raw_val)
+                {
+                    reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
+                }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
-                crate::engine_cli::save_runtime_settings(&reg)?;
-                self.studio.refresh_settings()?;
                 let (applied, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
+                let encode_device = changing_encode_device
+                    .then(|| applied.as_text())
+                    .flatten();
+                crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                if let Some(device) = encode_device {
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                self.studio.refresh_settings()?;
                 Ok(json!({
                     "key": key,
                     "value": applied.to_json(),
@@ -5683,5 +5709,223 @@ mod tests {
             assert!(d.dispatch("set_configuration",&json!({"height":2160})).is_err());
             assert_eq!(d.cfg.lock().unwrap().as_ref(),Some(&base));
         }
+    }
+
+    struct PairedPeerApp {
+        root: PathBuf,
+        devices: V,
+    }
+
+    impl net::App for PairedPeerApp {
+        fn name(&self) -> &str {
+            "paired-worker"
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![net::tool(
+                "request_upscale",
+                "Process an upload on the paired worker.",
+                "upload_id height:n",
+            )]
+        }
+        fn dispatch(&self, method: &str, _args: &V) -> R<V> {
+            match method {
+                "list_upscalers" => Ok(json!({
+                    "devices": self.devices,
+                    "local": ["standard", "adaptive"],
+                })),
+                _ => Err("Unsupported test method".into()),
+            }
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            net::input(&self.root, id)
+        }
+    }
+
+    #[test]
+    fn mcp_settings_set_syncs_enc_device_cfg_job_lock_and_paired_peer() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mcp-enc-device");
+        let movies = data.path.join("movies");
+        fs::create_dir_all(&movies).unwrap();
+        let settings_path = data.path.join("settings");
+        fs::write(
+            &settings_path,
+            format!(
+                "{}\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+                movies.display()
+            ),
+        )
+        .unwrap();
+
+        let desktop = Arc::new(Desktop::default());
+        let initial_cfg = Config::load();
+        assert_eq!(initial_cfg.device, "cpu");
+        *desktop.cfg.lock().unwrap() = Some(initial_cfg);
+
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let client_peer = data.path.join("self.peer");
+        fs::write(&client_peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&client_peer).unwrap();
+
+        let read_line_13 = || -> String {
+            fs::read_to_string(&settings_path)
+                .unwrap()
+                .lines()
+                .nth(12)
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let read_studio_device = || -> Option<String> {
+            let text = fs::read_to_string(data.path.join("studio.json")).ok()?;
+            let doc: V = serde_json::from_str(&text).ok()?;
+            doc.pointer("/overrides/enc.device")
+                .and_then(V::as_str)
+                .map(str::to_owned)
+        };
+
+        // 1. tools/call settings_set updates studio.json, settings line 13, self.cfg, and self.changed.
+        let set_auto = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "auto"}}),
+            )
+            .unwrap();
+        assert_eq!(set_auto["isError"], false, "{set_auto}");
+        assert_eq!(set_auto["structuredContent"]["value"], "auto");
+        assert_eq!(read_studio_device().as_deref(), Some("auto"));
+        assert_eq!(read_line_13(), "auto");
+        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "auto");
+        assert_eq!(
+            desktop.changed.lock().unwrap().take().unwrap().device,
+            "auto"
+        );
+
+        let get_auto = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
+            )
+            .unwrap();
+        assert_eq!(get_auto["isError"], false, "{get_auto}");
+        assert_eq!(get_auto["structuredContent"]["value"], "auto");
+
+        // 2. Active jobs lock enc.device changes on tools/call settings_set.
+        *desktop.jobs.lock().unwrap() = vec![Job {
+            phase: "Converting".into(),
+            ..Default::default()
+        }];
+        let locked = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "cpu"}}),
+            )
+            .unwrap();
+        assert_eq!(locked["isError"], true, "{locked}");
+        assert!(
+            locked["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Settings unlock when all jobs finish or stop."),
+            "{locked}"
+        );
+        assert_eq!(read_studio_device().as_deref(), Some("auto"));
+        assert_eq!(read_line_13(), "auto");
+        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "auto");
+        assert!(desktop.changed.lock().unwrap().is_none());
+        desktop.jobs.lock().unwrap().clear();
+
+        // 3. Paired peer device discovery allows available peer devices and rejects offline/unknown ones.
+        let peer_root = data.path.join("peer");
+        fs::create_dir_all(&peer_root).unwrap();
+        let peer_key = net::random();
+        let peer_app = Arc::new(PairedPeerApp {
+            root: peer_root,
+            devices: json!([
+                {"id": "cpu", "name": "CPU", "backend": "cpu", "available": true},
+                {"id": "npu:peer-htp", "name": "Peer NPU", "backend": "npu", "available": true},
+                {"id": "npu:peer-offline", "name": "Offline Peer NPU", "backend": "npu", "available": false}
+            ]),
+        });
+        let peer_server = net::listen(peer_app, &peer_key, 0, None, false).unwrap();
+        fs::write(
+            data.path.join("worker.peer"),
+            format!("127.0.0.1:{}\n{peer_key}", peer_server.port()),
+        )
+        .unwrap();
+
+        let set_peer = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": "npu:peer-htp"}}),
+            )
+            .unwrap();
+        assert_eq!(set_peer["isError"], false, "{set_peer}");
+        assert_eq!(set_peer["structuredContent"]["value"], "npu:peer-htp");
+        assert_eq!(read_studio_device().as_deref(), Some("npu:peer-htp"));
+        assert_eq!(read_line_13(), "npu:peer-htp");
+        assert_eq!(
+            desktop.cfg.lock().unwrap().as_ref().unwrap().device,
+            "npu:peer-htp"
+        );
+        assert_eq!(
+            desktop.changed.lock().unwrap().take().unwrap().device,
+            "npu:peer-htp"
+        );
+
+        let get_peer = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
+            )
+            .unwrap();
+        assert_eq!(get_peer["isError"], false, "{get_peer}");
+        assert_eq!(get_peer["structuredContent"]["value"], "npu:peer-htp");
+
+        for bad in ["npu:peer-offline", "npu:absent", "gpu", "npu", "bogus"] {
+            let rejected = client
+                .rpc(
+                    "tools/call",
+                    json!({"name": "settings_set", "arguments": {"key": "enc.device", "value": bad}}),
+                )
+                .unwrap();
+            assert_eq!(rejected["isError"], true, "bad={bad}: {rejected}");
+            assert_eq!(read_studio_device().as_deref(), Some("npu:peer-htp"));
+            assert_eq!(read_line_13(), "npu:peer-htp");
+            assert_eq!(
+                desktop.cfg.lock().unwrap().as_ref().unwrap().device,
+                "npu:peer-htp"
+            );
+            assert!(desktop.changed.lock().unwrap().is_none());
+        }
+
+        // 4. Reverse sync: set_configuration updates settings line 13 + self.cfg,
+        //    and tools/call settings_get immediately returns the updated device.
+        let cfg_cpu = client
+            .rpc(
+                "tools/call",
+                json!({"name": "set_configuration", "arguments": {"device": "cpu"}}),
+            )
+            .unwrap();
+        assert_eq!(cfg_cpu["isError"], false, "{cfg_cpu}");
+        assert_eq!(desktop.cfg.lock().unwrap().as_ref().unwrap().device, "cpu");
+        let get_cpu = client
+            .rpc(
+                "tools/call",
+                json!({"name": "settings_get", "arguments": {"key": "enc.device"}}),
+            )
+            .unwrap();
+        assert_eq!(get_cpu["isError"], false, "{get_cpu}");
+        assert_eq!(get_cpu["structuredContent"]["value"], "cpu");
+
+        drop(peer_server);
+        drop(server);
     }
 }
